@@ -4,6 +4,7 @@ import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { errorText, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
+import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { Emblem } from './hud';
 import { useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
@@ -15,7 +16,7 @@ import { presets, wallpaperFor } from './types';
 import type { CoreTab, Preset, Tab } from './types';
 import { Notice, themeAsset } from './ui';
 
-const coreTabs = ['topology', 'commander', 'drop'] as const;
+type NavSlot = ReturnType<typeof extensionSlots>[number];
 const routes = {
   topology: { label: '多机拓扑图', short: '拓扑', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
   commander: { label: '总指挥', short: '总指挥', icon: CmdIcon, view: lazy(() => import('./views/CommanderView')) },
@@ -37,6 +38,13 @@ export function shellMode(tab: Tab) {
   if (tab === 'topology') return ' is-topology';
   if (tab === 'commander') return ' is-commander is-ops';
   return tab === 'drop' ? ' is-ops' : '';
+}
+
+export function navLayout(slots: readonly NavSlot[], compact: boolean) {
+  const reserved = [...slots, ...Array<null>(Math.max(0, 2 - slots.length)).fill(null)];
+  return compact
+    ? ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)] as const
+    : ['topology', 'commander', 'drop', ...reserved] as const;
 }
 
 export default function App() {
@@ -138,19 +146,27 @@ export default function App() {
       root.classList.remove('is-vv-kbd'); root.style.removeProperty('--vv-h'); root.style.removeProperty('--vv-top'); };
   }, [mobile]);
 
-  const nav = (compact = false) => <nav class={compact ? 'mobile-tabs' : undefined}
-    style={compact ? { '--tab-count': coreTabs.length + navSlots.length } : undefined} aria-label="主页面">
-    {coreTabs.map(id => {
-      const { label, short, icon: Icon } = routes[id];
-      return <button type="button" key={id} class={compact && id === 'commander' ? 'is-center-cmd' : undefined}
-        aria-label={label} aria-current={tab === id ? 'page' : undefined} onClick={() => { location.hash = '#' + id; }}>
-        <span class="nav-ico"><Icon/></span><span>{compact ? short : label}</span>
-        {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={pending + ' 项待审批'}>{pending}</b>}
-      </button>;
-    })}
-    {navSlots.map(({ key, ext, slot }) => <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
-      onClick={() => { location.hash = '#' + key; }}><span class="nav-ico"><Emblem/></span><span>{slot.label || ext.name}</span></button>)}
-  </nav>;
+  const nav = (compact = false) => {
+    const items = navLayout(navSlots, compact);
+    return <nav class={compact ? 'mobile-tabs' : undefined}
+      style={compact ? { '--tab-count': items.length } : undefined} aria-label="主页面">
+      {items.map((item, index) => {
+        if (!item) return <ExtensionPlaceholder key={'empty-' + index} variant={compact ? 'mobile' : 'nav'}/>;
+        if (typeof item !== 'string') {
+          const { key, ext, slot } = item;
+          return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
+            onClick={() => { location.hash = '#' + key; }}><span class="nav-ico"><Emblem/></span><span>{slot.label || ext.name}</span></button>;
+        }
+        const id = item;
+        const { label, short, icon: Icon } = routes[id];
+        return <button type="button" key={id} class={compact && id === 'commander' ? 'is-center-cmd' : undefined}
+          aria-label={label} aria-current={tab === id ? 'page' : undefined} onClick={() => { location.hash = '#' + id; }}>
+          <span class="nav-ico"><Icon/></span><span>{compact ? short : label}</span>
+          {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={pending + ' 项待审批'}>{pending}</b>}
+        </button>;
+      })}
+    </nav>;
+  };
 
   return <div class={'app' + shellMode(tab)
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>

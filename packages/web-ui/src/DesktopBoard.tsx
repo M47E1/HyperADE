@@ -3,7 +3,8 @@ import { useEffect, useRef, useState, type ReactNode } from './kit';
 import { Send, ShieldCheck } from './icons';
 import { ArrowUpRight, Cable, ChevronDown, Cpu, Monitor, Radio, Route, Smartphone, Terminal } from './IconsExtra';
 import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
-import { ExtensionHost } from './extensions';
+import { ExtensionHost, extensionSlots } from './extensions';
+import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { nodeIsOnline } from './state';
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
 import { AgentCard } from './UnitCards';
@@ -174,7 +175,9 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
       <button type="button" className="transit-node" disabled={pairDisabled} onClick={onPair}><Radio/><div><strong>Tailscale 发现与配对</strong><small>DISCOVER / PAIR</small></div><ArrowUpRight size={14}/></button>
       <a className="transit-node" href="#commander"><Terminal/><div><strong>总指挥</strong><small>COMMANDER</small></div><ArrowUpRight size={14}/></a>
       <a className="transit-node" href="#drop"><Send/><div><strong>文件传输口</strong><small>DROP V2</small></div><ArrowUpRight size={14}/></a>
-      <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
+      {!data.demo && extensionSlots(data.extensions, { kind: 'patch_bay_item' }).length
+        ? <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
+        : <ExtensionPlaceholder variant="patch"/>}
      </div>
      <div className="module-foot">
       <div className="barcode"/>

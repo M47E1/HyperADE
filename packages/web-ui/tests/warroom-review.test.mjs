@@ -258,13 +258,50 @@ test('ported CSS keeps sprite breakouts, bounded editor, center navigation and n
   assert.equal(styles('.cmd-dock .cmd-input-wrap textarea')['max-height'], 'clamp(72px,22vh,180px)');
   assert.equal(styles('.cmd-dock .compose-actions').flex, 'none');
   assert.equal(styles('.desktop-shell:has(.war-deck[data-chat=true]) .top')['min-height'], '34px');
-  assert.match(styles('.mobile-tabs')['grid-template-columns'], /var\(--tab-count,3\)/);
-  assert.equal(styles('.mobile-tabs button.is-center-cmd .nav-ico')['border-radius'], '50%');
+  assert.match(styles('.mobile-tabs')['grid-template-columns'], /var\(--tab-count,5\)/);
+  const raised = styles('.mobile-tabs button.is-center-cmd .nav-ico');
+  assert.equal(raised['border-radius'], '0');
+  assert.equal(raised['clip-path'], 'var(--chamfer-8)');
+  assert.equal(raised['margin-top'], '-12px');
+  assert.match(styles('.mobile-tabs button.is-center-cmd').filter, /^drop-shadow\(/);
   assert.doesNotMatch(style + ops + reader, /\bborder-(?:left|inline-start)\b/i);
   assert.doesNotMatch(topology, /\b(?:ops|replyReader)\.css\b/);
 });
 
 const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
+
+test('desktop reserves two extension positions and mobile keeps Commander in slot three', async () => {
+  const { navLayout } = await viewFunctions('App.tsx', ['navLayout']);
+  const a = { key: 'ext/a/0' }, b = { key: 'ext/b/0' }, c = { key: 'ext/c/0' };
+  for (const [slots, reserved] of [[[], [null, null]], [[a], [a, null]], [[a, b], [a, b]], [[a, b, c], [a, b, c]]]) {
+    assert.deepEqual(navLayout(slots, false), ['topology', 'commander', 'drop', ...reserved]);
+    const mobile = navLayout(slots, true);
+    assert.deepEqual(mobile, ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)]);
+    assert.equal(mobile.length, Math.max(5, 3 + slots.length));
+  }
+});
+
+test('empty extension cartridges route to settings and use non-scaling dashed chamfers', async () => {
+  const { ExtensionPlaceholder } = await import(await moduleUrl('ExtensionPlaceholder.tsx', {
+    './IconsExtra': dataModule('export const Plus = () => null;'),
+    'preact/jsx-runtime': jsx,
+  }));
+  for (const variant of ['nav', 'mobile', 'patch']) {
+    const link = ExtensionPlaceholder({ variant });
+    assert.equal(link.type, 'a');
+    assert.equal(link.props.href, '#theme');
+    assert.equal(link.props['aria-label'], link.props.title);
+    const [mark] = link.props.children;
+    const [outline] = mark.props.children;
+    assert.equal(outline.props.class, 'slot-dash');
+    assert.equal(outline.props['aria-hidden'], 'true');
+    const polygon = outline.props.children;
+    assert.equal(polygon.type, 'polygon');
+    assert.equal(polygon.props.points.split(' ').length, 6);
+    assert.equal(polygon.props['stroke-dasharray'], '4 3');
+    assert.equal(polygon.props['vector-effect'], 'non-scaling-stroke');
+  }
+});
 
 test('probe state is scoped to node and adapter, aborts on unmount and ignores late results', async t => {
   const calls = [];

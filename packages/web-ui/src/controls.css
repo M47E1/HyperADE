@@ -80,7 +80,7 @@ body:before{z-index:-1}
  .topology-page .mission-pill{font-size:8px;gap:4px;padding-inline:7px}
 }
 @media(min-width:891px){
- .relay .classic-tools:has(> :nth-child(4)) {grid-auto-rows:minmax(25px,auto);overflow:auto}
+ .relay .classic-tools:has(> :nth-child(4):not(.slot-patch)) {grid-auto-rows:minmax(25px,auto);overflow:auto}
 }
 
 @media(min-width:891px) and (max-width:1150px){
@@ -89,3 +89,16 @@ body:before{z-index:-1}
   --shift:calc((100% - var(--grid-cw) - 2 * var(--gutter-width)) * .02380952381)
  }
 }
+
+/* Empty extension cartridges: the SVG keeps the diagonal strokes intact. */
+.extension-placeholder{position:relative;display:inline-flex;align-items:center;justify-content:center;color:var(--muted)}
+.extension-placeholder .slot-mark{display:grid;place-items:center;flex:none}
+.extension-placeholder .slot-dash{position:absolute;inset:0;width:100%;height:100%;color:color-mix(in srgb,var(--hair) 88%,var(--muted));pointer-events:none}
+.slot-mark>svg:not(.slot-dash){width:14px;height:14px}
+.extension-placeholder:is(:hover,:focus-visible){color:var(--accent-ink)}
+.extension-placeholder:is(:hover,:focus-visible) .slot-dash{color:var(--accent-ink)}
+.extension-placeholder:is(:hover,:focus-visible) polygon{fill:color-mix(in srgb,var(--accent) 12%,transparent)}
+.top nav .slot-nav{height:28px;min-width:64px;align-self:center;border-bottom:0;flex:none}
+.mobile-tabs .slot-mobile .slot-mark{position:relative;width:24px;height:20px}
+.app .relay .classic-tools .slot-patch{clip-path:none;background:transparent}
+.slot-patch .slot-caption{min-width:0}
