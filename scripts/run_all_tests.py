@@ -25,6 +25,10 @@ SUITES = {
     "adapters/pi-rpc": ("adapters/base", "drop-v2", "protocol", *ADAPTER_FIXTURES),
     "node-agent": (*NODE_CORE, *ADAPTERS, *(p + "/tests" for p in ADAPTERS)),
     "hub-gateway": (*NODE_CORE, "node-agent", *ADAPTERS),
+    "notify": (),
+    "git-diff": (),
+    "qr-svg": (),
+    "ops-dx": (*NODE_CORE, "qr-svg", "node-agent", "hub-gateway", *ADAPTERS),
 }
 
 

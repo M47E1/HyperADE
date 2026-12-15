@@ -26,6 +26,10 @@ where = [
     "packages/adapters/pi-rpc",
     "packages/node-agent",
     "packages/hub-gateway",
+    "packages/notify",
+    "packages/git-diff",
+    "packages/qr-svg",
+    "packages/ops-dx",
 ]
 include = ["hyperade_*"]
 namespaces = false

@@ -1,0 +1,124 @@
+"""Bounded asynchronous notification delivery."""
+
+import math
+import threading
+import time
+from collections import OrderedDict, deque
+from copy import deepcopy
+
+from .channels import default_transport, format_request
+from .events import NotifyMessage, normalize_agent_event
+
+
+class NotifyDispatcher:
+    def __init__(self, channels, *, max_queue=128, dedup_ttl=30.0, min_interval=0.0,
+                 timeout=5.0, transport=None, clock=time.monotonic):
+        if (type(max_queue) is not int or max_queue < 1
+                or not all(math.isfinite(x) and x >= 0 for x in (dedup_ttl, min_interval, timeout))
+                or timeout == 0):
+            raise ValueError("Invalid notification limits")
+        try:
+            self._channels = tuple(deepcopy(dict(config)) for config in channels)
+        except (TypeError, ValueError):
+            raise ValueError("Invalid notification channels") from None
+        self._max_queue = max_queue
+        self._dedup_limit = min(4096, max(128, max_queue * 4))
+        self._ttl, self._interval, self._timeout = dedup_ttl, min_interval, timeout
+        self._transport = default_transport if transport is None else transport
+        self._clock = clock
+        self._cv = threading.Condition()
+        self._queue = deque()
+        self._seen = OrderedDict()
+        self._last = [None] * len(self._channels)
+        self._active = self._closed = False
+        self._stats = dict(enqueued=0, ignored=0, dropped=0, deduplicated=0,
+                           rate_limited=0, sent=0, failed=0)
+        self._worker = threading.Thread(target=self._run, name="hyperade-notify", daemon=True)
+        self._worker.start()
+
+    def enqueue(self, event_or_message) -> bool:
+        message = (event_or_message if isinstance(event_or_message, NotifyMessage)
+                   else normalize_agent_event(event_or_message))
+        with self._cv:
+            if message is None:
+                self._stats["ignored"] += 1
+                return False
+            if self._closed or len(self._queue) >= self._max_queue:
+                self._stats["dropped"] += 1
+                return False
+            self._queue.append(message)
+            self._stats["enqueued"] += 1
+            self._cv.notify_all()
+        return True
+
+    def _inc(self, counter):
+        with self._cv:
+            self._stats[counter] += 1
+
+    def _deliver(self, message):
+        if self._ttl and message.dedup_key:
+            now = self._clock()
+            while self._seen and next(iter(self._seen.values())) <= now:
+                self._seen.popitem(last=False)
+            if message.dedup_key in self._seen:
+                self._inc("deduplicated")
+                return
+            self._seen[message.dedup_key] = now + self._ttl
+            if len(self._seen) > self._dedup_limit:
+                self._seen.popitem(last=False)
+        for index, config in enumerate(self._channels):
+            try:
+                now = self._clock()
+                last = self._last[index]
+                if self._interval and last is not None and now - last < self._interval:
+                    self._inc("rate_limited")
+                    continue
+                request = format_request(config, message)
+                self._last[index] = now
+                self._transport(request, timeout=self._timeout)
+            except Exception:
+                self._inc("failed")
+            else:
+                self._inc("sent")
+
+    def _run(self):
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._queue or self._closed)
+                if not self._queue:
+                    return
+                message = self._queue.popleft()
+                self._active = True
+            try:
+                self._deliver(message)
+            except Exception:
+                self._inc("failed")
+            finally:
+                with self._cv:
+                    self._active = False
+                    self._cv.notify_all()
+
+    def stats(self) -> dict:
+        with self._cv:
+            return dict(self._stats, queued=len(self._queue), active=self._active, closed=self._closed)
+
+    def flush(self, timeout=5.0) -> bool:
+        """Wait for quiescence; True does not imply successful delivery."""
+        with self._cv:
+            return self._cv.wait_for(lambda: not self._queue and not self._active, timeout=timeout)
+
+    def close(self, timeout=2.0) -> bool:
+        """Stop accepting work, drain what is queued, and wait at most timeout seconds."""
+        with self._cv:
+            self._closed = True
+            self._cv.notify_all()
+        if threading.current_thread() is self._worker:
+            return False
+        self._worker.join(timeout)
+        return not self._worker.is_alive()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

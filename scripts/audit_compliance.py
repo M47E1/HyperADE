@@ -34,6 +34,8 @@ WAVE1 = {
     "protocol": "hyperade_protocol", "loopback-auth": "hyperade_loopback_auth",
     "mesh-auth": "hyperade_mesh_auth", "drop-v2": "hyperade_drop",
     "artifact-sandbox": "hyperade_artifact_sandbox",
+    "notify": "hyperade_notify", "git-diff": "hyperade_git_diff",
+    "qr-svg": "hyperade_qr",
 }
 OPTIONAL_LOCAL_IMPORTS = {
     Path("packages/mesh-auth/hyperade_mesh_auth/ed25519.py"): {"cryptography"},
