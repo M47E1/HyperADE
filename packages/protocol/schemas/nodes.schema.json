@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HyperADE nodes registry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "hub", "nodes"],
+  "properties": {"schema": {"type": "integer", "const": 1}, "hub": {"$ref": "#/$defs/hub"}, "nodes": {"type": "array", "items": {"$ref": "#/$defs/node"}}},
+  "$defs": {
+    "hub": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ingress_mode"],
+      "properties": {
+        "listen": {"type": "string", "minLength": 1, "default": "0.0.0.0:18089"},
+        "ingress_mode": {"type": "string", "enum": ["tailscale-direct", "cloudflare-access"]},
+        "allowed_cidrs": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[0-9.]+/(?:[0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$"
+          },
+          "default": ["127.0.0.0/8", "100.64.0.0/10"]
+        },
+        "cloudflare_access": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "issuer", "aud", "owner_email"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "issuer": {"type": "string", "minLength": 1},
+            "aud": {"type": "string", "minLength": 1},
+            "owner_email": {"type": "string", "minLength": 1}
+          }
+        }
+      }
+    },
+    "node": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "tailscale_ip", "port", "public_key", "adapters", "drop_enabled"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "name": {"type": "string", "minLength": 1},
+        "icon": {"type": "string", "minLength": 1, "default": "chip"},
+        "tailscale_ip": {"type": "string", "pattern": "^[0-9A-Fa-f:.]+$", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},
+        "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "public_key": {"type": "string", "pattern": "^ed25519:[A-Za-z0-9+/=]{43,44}$"},
+        "adapters": {"type": "array", "items": {"type": "string", "enum": ["codex", "agy-acp", "claude-code"]}},
+        "drop_enabled": {"type": "boolean"}
+      }
+    }
+  }
+}

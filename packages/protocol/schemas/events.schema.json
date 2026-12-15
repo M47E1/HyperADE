@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HyperADE SSE AgentEvent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["seq", "ts", "node_id", "adapter_id", "type", "payload"],
+  "properties": {
+    "seq": {"type": "integer", "minimum": 0},
+    "ts": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?Z$",
+      "format": "date-time"
+    },
+    "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "adapter_id": {"type": "string", "enum": ["codex", "agy-acp", "claude-code"]},
+    "type": {
+      "type": "string",
+      "enum": [
+        "thread.updated",
+        "turn.started",
+        "turn.delta",
+        "turn.approval_required",
+        "turn.artifact",
+        "turn.completed",
+        "turn.failed",
+        "heartbeat"
+      ]
+    },
+    "thread_id": {"type": "string", "minLength": 1},
+    "payload": {"type": "object"}
+  },
+  "if": {
+    "properties": {"type": {"const": "heartbeat"}}
+  },
+  "else": {"required": ["thread_id"]}
+}

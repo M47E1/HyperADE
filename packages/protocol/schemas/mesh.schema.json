@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HyperADE mesh messages",
+  "anyOf": [
+    {"$ref": "#/$defs/stateResponse"},
+    {"$ref": "#/$defs/discoverResponse"},
+    {"$ref": "#/$defs/pairRequest"},
+    {"$ref": "#/$defs/pairResponse"},
+    {"$ref": "#/$defs/handshakeRequest"},
+    {"$ref": "#/$defs/handshakeResponse"}
+  ],
+  "$defs": {
+    "peer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "tailscale_ip", "port", "public_key"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "name": {"type": "string", "minLength": 1},
+        "tailscale_ip": {"type": "string", "pattern": "^[0-9A-Fa-f:.]+$", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},
+        "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
+        "public_key": {"type": "string", "pattern": "^ed25519:[A-Za-z0-9+/=]{43,44}$"}
+      }
+    },
+    "stateResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["self", "peers"],
+      "properties": {"self": {"$ref": "#/$defs/peer"}, "peers": {"type": "array", "items": {"$ref": "#/$defs/peer"}}}
+    },
+    "discoverResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["peers"],
+      "properties": {"peers": {"type": "array", "items": {"$ref": "#/$defs/peer"}}}
+    },
+    "pairRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "peer"],
+      "properties": {"code": {"type": "string", "pattern": "^[0-9]{6}$"}, "peer": {"$ref": "#/$defs/peer"}}
+    },
+    "pairLocal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "public_key"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "name": {"type": "string", "minLength": 1},
+        "public_key": {"type": "string", "pattern": "^ed25519:[A-Za-z0-9+/=]{43,44}$"}
+      }
+    },
+    "pairResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["paired"],
+      "properties": {
+        "paired": {"type": "boolean"},
+        "local": {"$ref": "#/$defs/pairLocal"},
+        "peer": {"$ref": "#/$defs/peer"},
+        "error": {"type": "string"}
+      }
+    },
+    "handshakeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["initiator", "responder", "timestamp", "nonce", "ephemeral", "signature"],
+      "properties": {
+        "initiator": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "responder": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "timestamp": {"type": "string", "pattern": "^[0-9]+$"},
+        "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "ephemeral": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+      }
+    },
+    "handshakeResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ephemeral", "ttl_seconds", "signature"],
+      "properties": {
+        "ephemeral": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "ttl_seconds": {"type": "integer", "minimum": 1},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+      }
+    }
+  }
+}

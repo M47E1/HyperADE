@@ -1,0 +1,259 @@
+"""Run on host: python -B -X utf8 -m unittest discover -s packages/protocol/tests -v."""
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from typing import get_args
+
+PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE))
+
+import hyperade_protocol as p
+
+
+def schema(name):
+    return p.decode_json((PACKAGE / "schemas" / f"{name}.schema.json").read_bytes())
+
+
+def registry():
+    return {
+        "schema": 1,
+        "hub": {"ingress_mode": "tailscale-direct"},
+        "nodes": [{
+            "id": "node-a", "name": "Workstation", "tailscale_ip": "100.64.0.2", "port": 18089,
+            "public_key": "ed25519:" + "A" * 43 + "=", "adapters": ["codex"], "drop_enabled": True,
+        }],
+    }
+
+
+def event():
+    return {
+        "seq": 0, "ts": "2028-02-29T12:00:00.123456789Z", "node_id": "node-a",
+        "adapter_id": "codex", "type": "turn.delta", "thread_id": "thread-1", "payload": {"text": "hi"},
+    }
+
+
+class SchemaTests(unittest.TestCase):
+    def test_valid_json_dialect_and_local_references(self):
+        def walk(value, definitions):
+            if isinstance(value, dict):
+                if "$ref" in value:
+                    self.assertTrue(value["$ref"].startswith("#/$defs/"))
+                    self.assertIn(value["$ref"].rsplit("/", 1)[1], definitions)
+                for child in value.values():
+                    walk(child, definitions)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child, definitions)
+
+        names = ("nodes", "events", "drop", "mesh")
+        self.assertEqual({f"{name}.schema.json" for name in names},
+                         {path.name for path in (PACKAGE / "schemas").glob("*.json")})
+        for name in names:
+            with self.subTest(schema=name):
+                document = schema(name)
+                self.assertEqual(document["$schema"], "https://json-schema.org/draft/2020-12/schema")
+                walk(document, document.get("$defs", {}))
+
+    def test_registry_and_events_contract(self):
+        nodes = schema("nodes")
+        hub, node = nodes["$defs"]["hub"], nodes["$defs"]["node"]
+        events = schema("events")
+        for definition, model in ((nodes, p.NodesRegistry), (hub, p.HubConfig), (node, p.NodeConfig)):
+            self.assertEqual(set(definition["required"]), set(model.__required_keys__))
+            self.assertEqual(set(definition["properties"]) - set(definition["required"]),
+                             set(model.__optional_keys__))
+        self.assertEqual(hub["properties"]["listen"]["default"], p.DEFAULT_LISTEN)
+        self.assertEqual(tuple(hub["properties"]["allowed_cidrs"]["default"]), p.DEFAULT_ALLOWED_CIDRS)
+        self.assertEqual(node["properties"]["icon"]["default"], p.DEFAULT_ICON)
+        self.assertEqual(tuple(node["properties"]["adapters"]["items"]["enum"]), p.ADAPTER_IDS)
+        self.assertEqual(get_args(p.AdapterId), p.ADAPTER_IDS)
+        self.assertEqual(tuple(events["properties"]["type"]["enum"]), p.EVENT_TYPES)
+        self.assertEqual(tuple(events["properties"]["adapter_id"]["enum"]), p.ADAPTER_IDS)
+        self.assertEqual(events["else"]["required"], ["thread_id"])
+
+    def test_drop_and_mesh_contract(self):
+        drop = schema("drop")["$defs"]
+        mesh = schema("mesh")["$defs"]
+        for definition, model in (
+            (drop["initRequest"], p.DropInitRequest), (drop["initResponse"], p.DropInitResponse),
+            (drop["sessionRequest"], p.DropFinishRequest), (drop["finishResponse"], p.DropReceipt),
+            (drop["cancelResponse"], p.DropCancelResponse), (mesh["peer"], p.MeshPeer),
+            (mesh["stateResponse"], p.MeshStateResponse), (mesh["discoverResponse"], p.MeshDiscoverResponse),
+            (mesh["pairRequest"], p.PairRequest), (mesh["pairResponse"], p.PairResponse),
+            (mesh["pairLocal"], p.PairResponse.__annotations__["local"]),
+            (mesh["handshakeRequest"], p.HandshakeRequest), (mesh["handshakeResponse"], p.HandshakeResponse),
+        ):
+            with self.subTest(model=model.__name__):
+                required = set(definition["required"])
+                self.assertEqual(required, set(model.__required_keys__))
+                self.assertEqual(set(definition["properties"]) - required, set(model.__optional_keys__))
+                self.assertFalse(definition["additionalProperties"])
+        self.assertEqual(drop["finishRequest"], drop["cancelRequest"])
+        size = {"type": "integer", "minimum": 1, "maximum": 107_374_182_400}
+        for name in ("initRequest", "initResponse", "finishResponse"):
+            self.assertEqual(drop[name]["properties"]["size"], size)
+        self.assertEqual(p.MAX_FILE, size["maximum"])
+        self.assertEqual(drop["initResponse"]["properties"]["chunk_size"]["maximum"], p.MAX_CHUNK)
+        self.assertLessEqual(p.CHUNK_SIZE, p.MAX_CHUNK)
+        unix_seconds = {"type": "number", "exclusiveMinimum": 0}
+        self.assertEqual(drop["finishResponse"]["properties"]["saved_at"], unix_seconds)
+        self.assertEqual(set(mesh["peer"]["required"]), {"id", "name", "tailscale_ip", "port", "public_key"})
+        self.assertEqual(set(mesh["pairLocal"]["required"]), {"id", "name", "public_key"})
+        self.assertEqual(mesh["pairResponse"]["required"], ["paired"])
+        self.assertEqual(mesh["pairResponse"]["properties"], {
+            "paired": {"type": "boolean"}, "local": {"$ref": "#/$defs/pairLocal"},
+            "peer": {"$ref": "#/$defs/peer"}, "error": {"type": "string"},
+        })
+        client = mesh["handshakeRequest"]["properties"]
+        server = mesh["handshakeResponse"]["properties"]
+        self.assertEqual(set(client), {"initiator", "responder", "timestamp", "nonce", "ephemeral", "signature"})
+        self.assertEqual(set(server), {"ephemeral", "ttl_seconds", "signature"})
+        node_id = schema("nodes")["$defs"]["node"]["properties"]["id"]
+        for field in ("initiator", "responder"):
+            self.assertEqual(client[field], node_id)
+        self.assertEqual(mesh["peer"]["properties"]["id"], node_id)
+        self.assertEqual(mesh["pairLocal"]["properties"]["id"], node_id)
+        self.assertEqual(client["timestamp"], {"type": "string", "pattern": "^[0-9]+$"})
+        self.assertEqual(server["ttl_seconds"], {"type": "integer", "minimum": 1})
+        for field, length in (("nonce", 32), ("ephemeral", 64), ("signature", 128)):
+            with self.subTest(handshake_field=field):
+                self.assertEqual(client[field], {"type": "string", "pattern": f"^[0-9a-f]{{{length}}}$"})
+                if field != "nonce":
+                    self.assertEqual(server[field], client[field])
+        self.assertEqual(p.HandshakeRequest.__annotations__["timestamp"], str)
+        self.assertEqual(p.HandshakeResponse.__annotations__["ttl_seconds"], int)
+        code = mesh["pairRequest"]["properties"]["code"]["pattern"]
+        self.assertIsNotNone(re.fullmatch(code, "001234"))
+        for invalid in ("12345", "1234567", "1234ab", "123456\n"):
+            self.assertIsNone(re.fullmatch(code, invalid))
+
+    def test_python_and_typescript_constants_agree(self):
+        source = (PACKAGE / "ts" / "index.ts").read_text(encoding="utf-8")
+        for name in (
+            "HEADERS", "ROUTE_PREFIXES", "ADAPTER_IDS", "EVENT_TYPES", "DEFAULT_LISTEN",
+            "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "CHUNK_SIZE", "MAX_CHUNK",
+            "MAX_FILE", "HEARTBEAT_INTERVAL", "DEFAULT_MAX_JSON_BYTES",
+        ):
+            with self.subTest(constant=name):
+                literal = re.search(rf"^export const {name} = (.*?)(?: as const)?;", source, re.M | re.S)
+                self.assertIsNotNone(literal)
+                expected = getattr(p, name)
+                actual = int(literal[1]) if isinstance(expected, int) else json.loads(literal[1])
+                self.assertEqual(actual, list(expected) if isinstance(expected, tuple) else expected)
+        self.assertEqual(p.HEADERS["session_id"], "X-HyperADE-Session-Id")
+        self.assertEqual(p.HEADERS["mac"], "X-HyperADE-MAC")
+
+
+class CodecTests(unittest.TestCase):
+    def test_round_trip_and_byte_budget(self):
+        value = {"word": "\u00e9", "nested": [1, 1.25, False, None]}
+        encoded = p.encode_json(value)
+        self.assertIsInstance(encoded, bytes)
+        for wire in (encoded, encoded.decode("utf-8")):
+            self.assertEqual(p.decode_json(wire, max_bytes=len(encoded)), value)
+            with self.assertRaises(ValueError):
+                p.decode_json(wire, max_bytes=len(encoded) - 1)
+        with self.assertRaises(ValueError):
+            p.decode_json(b" " * p.DEFAULT_MAX_JSON_BYTES + b"0")
+
+    def test_rejects_non_finite_numbers_and_coerced_keys(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                p.encode_json({"nested": [value]})
+        with self.assertRaises(ValueError):
+            p.encode_json({"nested": [{1: "one", "1": "duplicate"}]})
+
+    def test_rejects_bad_wire_json(self):
+        for wire in (
+            b'{"x":1,"x":2}', b'{"items":[{"a":1,"\\u0061":2}]}', "NaN", "Infinity",
+            "-Infinity", "1e999", "-1e999", b'"\xff"', b"\xef\xbb\xbf{}", '{"x":}',
+        ):
+            with self.subTest(wire=wire), self.assertRaises(ValueError):
+                p.decode_json(wire)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_node_id_boundaries(self):
+        for value in ("0", "node-a", "a" * 32, "laptop_2"):
+            self.assertEqual(p.validate_node_id(value), value)
+        for value in ("", "-node", "A", "n.dot", "node-a\n", "a" * 33, "\u00e9", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                p.validate_node_id(value)
+
+    def test_valid_registry_keeps_wire_shape(self):
+        value = registry()
+        self.assertEqual(p.validate_nodes_registry(value), value)
+        self.assertNotIn("listen", value["hub"])
+        value["hub"].update(
+            listen="[::]:18089", ingress_mode="cloudflare-access",
+            allowed_cidrs=["192.0.2.0/24", "2001:db8::/32"],
+            cloudflare_access={"enabled": True, "issuer": "https://example.com",
+                               "aud": "app", "owner_email": "a@example.com"},
+        )
+        value["nodes"][0].update(tailscale_ip="fd7a:115c:a1e0::1", port=65535, icon="chip")
+        self.assertEqual(p.validate_nodes_registry(value), value)
+
+    def test_rejects_malformed_registry(self):
+        base = registry()
+        for changes in (
+            {"schema": True}, {"schema": 2}, {"schema": 1.0}, {"nodes": {}},
+            {"nodes": base["nodes"] * 2}, {"unexpected": "field"},
+            *({"hub": {"ingress_mode": "tailscale-direct", **hub}} for hub in (
+                {"listen": 10}, {"ingress_mode": "public"}, {"allowed_cidrs": "127.0.0.0/8"},
+                {"allowed_cidrs": ["100.64.0.0/33"]}, {"allowed_cidrs": ["192.0.2.1/24"]},
+                {"allowed_cidrs": ["100.999.0.0/10"]}, {"cloudflare_access": {"enabled": False}},
+            )),
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                p.validate_nodes_registry({**base, **changes})
+
+        for changes in (
+            {"id": "Uppercase"}, {"port": 1023}, {"port": 65536}, {"port": 18089.0},
+            {"public_key": "ed25519:short"}, {"drop_enabled": 1}, {"tailscale_ip": "999.1.1.1"},
+            {"tailscale_ip": "fe80::1%eth0"}, {"adapters": ["other"]}, {"adapters": "codex"},
+            {"name": ""}, {"icon": None},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                p.validate_nodes_registry({**base, "nodes": [{**base["nodes"][0], **changes}]})
+
+    def test_valid_agent_events(self):
+        for event_type in p.EVENT_TYPES:
+            value = {**event(), "type": event_type}
+            with self.subTest(event_type=event_type):
+                self.assertEqual(p.validate_agent_event(value), value)
+        value = {**event(), "type": "heartbeat"}
+        del value["thread_id"]
+        self.assertEqual(p.validate_agent_event(value), value)
+
+    def test_rejects_malformed_events(self):
+        for changes in (
+            {"seq": -1}, {"seq": True}, {"seq": 1.0}, {"ts": 1.5},
+            {"ts": "2027-02-29T12:00:00Z"}, {"ts": "2028-02-29T12:00:00+00:00"},
+            {"ts": "2028-02-29T12:00:60Z"}, {"node_id": "invalid.node"},
+            {"adapter_id": "unknown"}, {"type": "unknown"}, {"payload": []},
+            {"thread_id": None}, {"type": "heartbeat", "thread_id": None}, {"extra": 1},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                p.validate_agent_event({**event(), **changes})
+        value = event()
+        del value["thread_id"]
+        with self.assertRaises(ValueError):
+            p.validate_agent_event(value)
+
+    def test_turn_request_and_protocol_error(self):
+        for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1"}):
+            self.assertEqual(p.validate_turn_request(value), value)
+        for value in ({}, {"prompt": False}, {"prompt": " \t"}, {"prompt": "x", "thread_id": ""},
+                      {"prompt": "x", "extra": 1}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                p.validate_turn_request(value)
+        problem = p.ProtocolError(400, "invalid_request", "Invalid request")
+        self.assertEqual((problem.status, problem.code, problem.message, str(problem)),
+                         (400, "invalid_request", "Invalid request", "Invalid request"))
+
+
+if __name__ == "__main__":
+    unittest.main()

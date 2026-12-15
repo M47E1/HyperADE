@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HyperADE Drop v2 messages",
+  "anyOf": [
+    {"$ref": "#/$defs/initRequest"},
+    {"$ref": "#/$defs/initResponse"},
+    {"$ref": "#/$defs/finishRequest"},
+    {"$ref": "#/$defs/finishResponse"},
+    {"$ref": "#/$defs/cancelRequest"},
+    {"$ref": "#/$defs/cancelResponse"}
+  ],
+  "$defs": {
+    "initRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "size"],
+      "properties": {"name": {"type": "string", "minLength": 1}, "size": {"type": "integer", "minimum": 1, "maximum": 107374182400}}
+    },
+    "initResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id", "node_id", "name", "size", "chunk_size"],
+      "properties": {
+        "session_id": {"type": "string", "minLength": 1},
+        "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "name": {"type": "string", "minLength": 1},
+        "size": {"type": "integer", "minimum": 1, "maximum": 107374182400},
+        "chunk_size": {"type": "integer", "minimum": 1, "maximum": 16777216}
+      }
+    },
+    "sessionRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["session_id"],
+      "properties": {"session_id": {"type": "string", "minLength": 1}}
+    },
+    "finishRequest": {"$ref": "#/$defs/sessionRequest"},
+    "finishResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "node_id", "name", "size", "saved_at"],
+      "properties": {
+        "ok": {"type": "boolean"},
+        "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "name": {"type": "string", "minLength": 1},
+        "size": {"type": "integer", "minimum": 1, "maximum": 107374182400},
+        "saved_at": {"type": "number", "exclusiveMinimum": 0}
+      }
+    },
+    "cancelRequest": {"$ref": "#/$defs/sessionRequest"},
+    "cancelResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {"ok": {"type": "boolean"}}
+    }
+  }
+}

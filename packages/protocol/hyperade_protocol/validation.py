@@ -1,0 +1,164 @@
+"""Strict JSON codec and validators for common wire messages."""
+
+import ipaddress
+import json
+import math
+import re
+from datetime import date
+from typing import cast
+
+from .constants import ADAPTER_IDS, DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
+from .types import AgentEvent, NodesRegistry, TurnRequest
+
+_NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_KEY = re.compile(r"^ed25519:[A-Za-z0-9+/=]{43,44}$")
+_IP = re.compile(r"[0-9A-Fa-f:.]+")
+_CIDR = re.compile(r"^(?:[0-9.]+/(?:[0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$")
+_UTC = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z$")
+
+
+def _check_keys(value: object) -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError("JSON object keys must be strings")
+            _check_keys(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_keys(item)
+
+
+def encode_json(value: object) -> bytes:
+    """Return compact UTF-8 JSON without non-finite numbers or coerced keys."""
+    try:
+        _check_keys(value)
+        return json.dumps(
+            value, allow_nan=False, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8")
+    except RecursionError as exc:
+        raise ValueError("JSON nesting is too deep or circular") from exc
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _reject_constant(token: str) -> None:
+    raise ValueError(f"invalid JSON number: {token}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("JSON number exceeds finite float range")
+    return value
+
+
+def decode_json(data: str | bytes, *, max_bytes: int = DEFAULT_MAX_JSON_BYTES) -> object:
+    """Read UTF-8 JSON with a byte budget, unique keys and finite numbers."""
+    if type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError("max_bytes must be a non-negative integer")
+    if len(data) > max_bytes or (isinstance(data, str) and len(data.encode("utf-8")) > max_bytes):
+        raise ValueError("JSON exceeds byte limit")
+    try:
+        return json.loads(
+            data.decode("utf-8") if isinstance(data, bytes) else data,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting is too deep") from exc
+
+
+def _record(value: object, where: str, required: str, optional: str = "") -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be an object")
+    needed = set(required.split())
+    if not needed <= value.keys() or value.keys() - needed - set(optional.split()):
+        raise ValueError(f"{where} has missing or unexpected fields")
+    return value
+
+
+def _text(value: object, field: str, pattern: re.Pattern[str] | None = None) -> str:
+    if not isinstance(value, str) or not value or (pattern is not None and not pattern.fullmatch(value)):
+        raise ValueError(f"invalid {field}")
+    return value
+
+
+def validate_node_id(value: object) -> str:
+    return _text(value, "node ID", _NODE_ID)
+
+
+def validate_nodes_registry(value: object) -> NodesRegistry:
+    registry = _record(value, "registry", "schema hub nodes")
+    if type(registry["schema"]) is not int or registry["schema"] != 1:
+        raise ValueError("schema must be integer 1")
+    hub = _record(registry["hub"], "hub", "ingress_mode", "listen allowed_cidrs cloudflare_access")
+    if hub["ingress_mode"] not in ("tailscale-direct", "cloudflare-access"):
+        raise ValueError("invalid ingress_mode")
+    if "listen" in hub:
+        _text(hub["listen"], "listen")
+    if "allowed_cidrs" in hub:
+        if not isinstance(hub["allowed_cidrs"], list):
+            raise ValueError("allowed_cidrs must be an array")
+        for cidr in hub["allowed_cidrs"]:
+            ipaddress.ip_network(_text(cidr, "CIDR", _CIDR))
+    if "cloudflare_access" in hub:
+        access = _record(hub["cloudflare_access"], "cloudflare_access", "enabled issuer aud owner_email")
+        if type(access["enabled"]) is not bool:
+            raise ValueError("cloudflare_access.enabled must be boolean")
+        for field in ("issuer", "aud", "owner_email"):
+            _text(access[field], field)
+
+    if not isinstance(registry["nodes"], list):
+        raise ValueError("nodes must be an array")
+    seen: set[str] = set()
+    for raw in registry["nodes"]:
+        node = _record(raw, "node", "id name tailscale_ip port public_key adapters drop_enabled", "icon")
+        node_id = validate_node_id(node["id"])
+        if node_id in seen:
+            raise ValueError("duplicate node ID")
+        seen.add(node_id)
+        _text(node["name"], "name")
+        if "icon" in node:
+            _text(node["icon"], "icon")
+        ipaddress.ip_address(_text(node["tailscale_ip"], "tailscale_ip", _IP))
+        if type(node["port"]) is not int or not 1024 <= node["port"] <= 65535:
+            raise ValueError("port must be an integer in [1024, 65535]")
+        _text(node["public_key"], "public_key", _KEY)
+        if not isinstance(node["adapters"], list) or any(a not in ADAPTER_IDS for a in node["adapters"]):
+            raise ValueError("invalid adapters array")
+        if type(node["drop_enabled"]) is not bool:
+            raise ValueError("drop_enabled must be boolean")
+    return cast(NodesRegistry, registry)
+
+
+def validate_agent_event(value: object) -> AgentEvent:
+    event = _record(value, "event", "seq ts node_id adapter_id type payload", "thread_id")
+    ts = _text(event["ts"], "UTC timestamp", _UTC)
+    date.fromisoformat(ts[:10])
+    if type(event["seq"]) is not int or event["seq"] < 0:
+        raise ValueError("seq must be a non-negative integer")
+    validate_node_id(event["node_id"])
+    if event["adapter_id"] not in ADAPTER_IDS or event["type"] not in EVENT_TYPES:
+        raise ValueError("unknown event type or adapter ID")
+    if "thread_id" in event or event["type"] != "heartbeat":
+        _text(event.get("thread_id"), "thread_id")
+    if not isinstance(event["payload"], dict):
+        raise ValueError("payload must be an object")
+    return cast(AgentEvent, event)
+
+
+def validate_turn_request(value: object) -> TurnRequest:
+    turn = _record(value, "turn request", "prompt", "thread_id")
+    if not _text(turn["prompt"], "prompt").strip():
+        raise ValueError("prompt must not be blank")
+    if "thread_id" in turn:
+        _text(turn["thread_id"], "thread_id")
+    return cast(TurnRequest, turn)
