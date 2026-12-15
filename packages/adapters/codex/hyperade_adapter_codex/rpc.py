@@ -1,0 +1,184 @@
+"""One resident, non-replaying Codex app-server connection."""
+
+import json
+import re
+import subprocess
+from concurrent.futures import Future, TimeoutError
+from itertools import count
+from queue import Queue
+from threading import Event, Lock, Thread, current_thread
+
+from hyperade_adapter_base import AdapterError, strict_json_loads
+
+MAX_LINE = 4 << 20
+FLAGS = ("--enable", "default_mode_request_user_input",
+         "--disable", "defer_async_user_messaging")
+
+
+class RpcConnection:
+    def __init__(self, argv, spawn, on_message, on_lost, timeout):
+        try:
+            self.proc = spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+        except OSError as exc:
+            raise AdapterError(503, "offline", "Cannot start Codex") from exc
+        self.timeout, self.on_message, self.on_lost = timeout, on_message, on_lost
+        self.identity = object()
+        self.lock, self.dead, self.outbox = Lock(), Event(), Queue()
+        self.ids, self.pending, self.writes = count(1), {}, set()
+        self.stderr_tail = b""
+        self.ready = False
+        self.workers = [Thread(target=fn, daemon=True)
+                        for fn in (self._drain, self._write, self._read)]
+        for worker in self.workers:
+            worker.start()
+
+    @property
+    def alive(self):
+        return not self.dead.is_set() and self.proc.poll() is None
+
+    @classmethod
+    def connect(cls, exe, spawn, on_message, on_lost, timeout):
+        for flags in (FLAGS, ()):
+            conn = cls([exe, "app-server", *flags, "--listen", "stdio://"],
+                       spawn, on_message, on_lost, timeout)
+            try:
+                conn.call("initialize", {
+                    "clientInfo": {"name": "hyperade", "version": "0.1.0"},
+                    "capabilities": {"experimentalApi": True},
+                })
+                conn.send({"method": "initialized", "params": {}})
+                conn.ready = True
+                return conn
+            except AdapterError:
+                conn.close()
+                # Only retry startup, and only with evidence that flags were rejected.
+                if not flags or not re.search(
+                    rb"(unexpected|unknown|unrecognized|unsupported|invalid)[^\n]*"
+                    rb"(--enable|--disable|default_mode_request_user_input|defer_async_user_messaging)",
+                    conn.stderr_tail.lower(),
+                ):
+                    raise
+
+    def _submit(self, message, request_id=None):
+        try:
+            wire = json.dumps(message, allow_nan=False).encode() + b"\n"
+        except (ValueError, TypeError) as exc:
+            raise AdapterError(400, "invalid_request", "Invalid RPC payload") from exc
+        if len(wire) > MAX_LINE:
+            raise AdapterError(400, "invalid_request", "RPC payload is too large")
+        future = Future()
+        with self.lock:
+            if not self.alive:
+                raise AdapterError(503, "disconnected", "Codex connection is closed")
+            if request_id is None:
+                self.writes.add(future)
+            else:
+                self.pending[request_id] = future
+            self.outbox.put((wire, future if request_id is None else None))
+        try:
+            return future.result(timeout=self.timeout)
+        except TimeoutError as exc:
+            self._fail()
+            raise AdapterError(504, "timed_out", "Codex RPC timed out") from exc
+
+    def send(self, message):
+        self._submit(message)
+
+    def call(self, method, params):
+        with self.lock:
+            request_id = next(self.ids)
+        reply = self._submit({"method": method, "id": request_id, "params": params}, request_id)
+        if "error" not in reply:
+            return reply["result"]
+        error = reply["error"]
+        message = str(error.get("message", "Codex RPC failed"))
+        lower = message.lower()
+        if error.get("code") == -32601:
+            raise AdapterError(400, "unsupported", message)
+        if error.get("code") in (404, -32004) or any(term in lower for term in (
+            "not found", "no rollout", "unknown thread", "no such thread", "no thread with",
+        )):
+            raise AdapterError(404, "not_found", message)
+        raise AdapterError(400, "rpc_error", message)
+
+    def _read(self):
+        try:
+            while not self.dead.is_set():
+                line = self.proc.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                    raise ValueError("Invalid RPC frame")
+                msg = strict_json_loads(line, max_bytes=MAX_LINE)
+                if not isinstance(msg, dict) or msg.get("jsonrpc", "2.0") != "2.0":
+                    raise ValueError("Invalid RPC message")
+                if "method" in msg:
+                    if not isinstance(msg["method"], str) or (
+                        "id" in msg and type(msg["id"]) not in (str, int)
+                    ):
+                        raise ValueError("Invalid RPC method")
+                    self.on_message(self, msg)
+                else:
+                    if type(msg.get("id")) is not int or ("result" in msg) == ("error" in msg) or (
+                        "error" in msg and not isinstance(msg["error"], dict)
+                    ):
+                        raise ValueError("Invalid RPC response")
+                    with self.lock:
+                        future = self.pending.pop(msg.get("id"), None)
+                        if future is not None:
+                            future.set_result(msg)
+        except (AdapterError, ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError):
+            self._fail("protocol_error")
+        finally:
+            self._fail()
+
+    def _write(self):
+        try:
+            while (item := self.outbox.get()) is not None and not self.dead.is_set():
+                wire, future = item
+                self.proc.stdin.write(wire)
+                self.proc.stdin.flush()
+                with self.lock:
+                    if future in self.writes:
+                        self.writes.remove(future)
+                        future.set_result(None)
+        except (OSError, ValueError):
+            self._fail()
+
+    def _drain(self):
+        try:
+            while chunk := self.proc.stderr.read1(4096):
+                self.stderr_tail = (self.stderr_tail + chunk)[-8192:]
+        except (OSError, ValueError):
+            pass
+
+    def _fail(self, code="disconnected"):
+        with self.lock:
+            if self.dead.is_set():
+                return
+            self.dead.set()
+            for future in (*self.pending.values(), *self.writes):
+                future.set_exception(AdapterError(503, code, "Codex connection lost"))
+            self.pending.clear()
+            self.writes.clear()
+            self.outbox.put(None)
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+        self.on_lost(self, code)
+
+    def close(self):
+        self._fail()
+        try:
+            self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=1)
+        for worker, pipe in zip(self.workers, (self.proc.stderr, self.proc.stdin, self.proc.stdout)):
+            if worker is not current_thread():
+                worker.join(timeout=1)
+                if not worker.is_alive():
+                    pipe.close()

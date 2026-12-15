@@ -1,0 +1,198 @@
+"""Resident ACP v1 transport. A replacement connection never inherits writes."""
+
+import json
+import subprocess
+from concurrent.futures import Future, TimeoutError
+from itertools import count
+from queue import Queue
+from threading import Event, Lock, Thread
+
+from hyperade_adapter_base import AdapterError, strict_json_loads
+
+MAX_LINE = 4 << 20
+UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
+
+
+class AcpConnection:
+    def __init__(self, argv, spawn, on_update):
+        try:
+            self.proc = spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+        except OSError as exc:
+            raise AdapterError(503, "offline", "Cannot start Antigravity ACP") from exc
+        self.on_update, self.ready = on_update, False
+        self.dead, self.lock, self.outbox = Event(), Lock(), Queue()
+        self.ids, self.pending = count(1), {}
+        self.workers = [Thread(target=fn, daemon=True)
+                        for fn in (self._read, self._write, self._drain)]
+        for worker in self.workers:
+            worker.start()
+
+    @property
+    def alive(self):
+        return not self.dead.is_set() and self.proc.poll() is None
+
+    def _submit(self, fields, request=False):
+        with self.lock:
+            if not self.alive:
+                raise AdapterError(503, "disconnected", "ACP connection is closed")
+            if request:
+                fields["id"] = next(self.ids)
+            try:
+                wire = json.dumps(dict(fields, jsonrpc="2.0"), allow_nan=False).encode() + b"\n"
+            except (TypeError, ValueError) as exc:
+                raise AdapterError(400, "invalid_request", "Invalid ACP payload") from exc
+            if len(wire) > MAX_LINE:
+                raise AdapterError(400, "invalid_request", "ACP payload is too large")
+            future = None
+            if request:
+                future = self.pending[fields["id"]] = Future()
+            self.outbox.put(wire)
+            return future
+
+    def begin(self, method, params):
+        return self._submit({"method": method, "params": params}, request=True)
+
+    def wait(self, future, timeout):
+        try:
+            return future.result(timeout)
+        except TimeoutError as exc:
+            self._fail()
+            raise AdapterError(504, "timed_out", "ACP request timed out") from exc
+
+    def call(self, method, params, timeout):
+        return self.wait(self.begin(method, params), timeout)
+
+    def cancel(self, session_id):
+        self._submit({"method": "session/cancel", "params": {"sessionId": session_id}})
+
+    def _read(self):
+        try:
+            while not self.dead.is_set():
+                line = self.proc.stdout.readline(MAX_LINE + 1)
+                if not line:
+                    break
+                if len(line) > MAX_LINE or not line.endswith(b"\n"):
+                    raise ValueError("Invalid ACP frame")
+                msg = strict_json_loads(line, max_bytes=MAX_LINE)
+                if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                    raise ValueError("Invalid ACP envelope")
+                if isinstance(msg.get("method"), str):
+                    if "id" in msg:
+                        self._submit({"id": msg["id"], "error": {
+                            "code": -32601, "message": "Client method not supported",
+                        }})
+                    elif msg["method"] == "session/update":
+                        p = msg["params"]
+                        self.on_update(self, p["sessionId"], p["update"])
+                    continue
+                if type(msg.get("id")) is not int or ("result" in msg) == ("error" in msg):
+                    raise ValueError("Invalid ACP response")
+                error = _rpc_error(msg["error"]) if "error" in msg else None
+                with self.lock:
+                    future = self.pending.pop(msg["id"], None)
+                    if future is not None:
+                        if error:
+                            future.set_exception(error)
+                        else:
+                            future.set_result(msg["result"])
+        except (AdapterError, OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+            self._fail("protocol_error")
+        finally:
+            self._fail()
+
+    def _write(self):
+        try:
+            while (wire := self.outbox.get()) is not None and not self.dead.is_set():
+                self.proc.stdin.write(wire)
+                self.proc.stdin.flush()
+        except (OSError, ValueError):
+            self._fail()
+
+    def _drain(self):
+        try:
+            while self.proc.stderr.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass
+
+    def _fail(self, code="disconnected"):
+        with self.lock:
+            if self.dead.is_set():
+                return
+            self.dead.set()
+            for future in self.pending.values():
+                future.set_exception(AdapterError(503, code, "ACP connection lost"))
+            self.pending.clear()
+            self.outbox.put(None)
+        if self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+            except OSError:
+                pass
+
+    def close(self):
+        self._fail()
+        try:
+            self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=1)
+        for worker, pipe in zip(self.workers, (self.proc.stdout, self.proc.stdin, self.proc.stderr)):
+            worker.join(timeout=1)
+            if not worker.is_alive():
+                pipe.close()
+
+
+def _rpc_error(error):
+    message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
+    lower = (message + " " + str(error.get("data", ""))).lower().replace("_", " ")
+    if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):
+        return AdapterError(401, "auth_required", message)
+    if code == 504 or any(s in lower for s in ("timed out", "timeout", "deadline exceeded")):
+        return AdapterError(504, "timed_out", message)
+    if code == 409 or any(s in lower for s in ("busy", "already in progress")):
+        return AdapterError(409, "session_busy", message)
+    if code in (404, -32002) or "not found" in lower:
+        return AdapterError(404, "not_found", message)
+    if code == -32601:
+        return AdapterError(400, "unsupported", message)
+    return AdapterError(400, "rpc_error", message)
+
+
+class AcpClient:
+    def __init__(self, exe, app_data_dir, on_update, *, spawn=None, timeout=15):
+        self.argv = [exe, "acp", "--app-data-dir", str(app_data_dir), "--dangerously-skip-permissions"]
+        self.spawn, self.on_update, self.timeout = spawn or subprocess.Popen, on_update, timeout
+        self.conn, self.closed, self.lock = None, False, Lock()
+
+    def connection(self):
+        with self.lock:
+            if self.closed or not self.argv[0]:
+                raise AdapterError(503, "offline", "Antigravity ACP is not available")
+            if self.conn:
+                if self.conn.alive:
+                    return self.conn
+                self.conn.close()
+                self.conn = None
+            conn = AcpConnection(self.argv, self.spawn, self.on_update)
+            try:
+                result = conn.call("initialize", {
+                    "protocolVersion": 1, "clientCapabilities": {},
+                    "clientInfo": {"name": "hyperade", "version": "0.1.0"},
+                }, self.timeout)
+                if not isinstance(result, dict) or result.get("protocolVersion") != 1:
+                    raise AdapterError(502, "protocol_error", "ACP v1 was not negotiated")
+            except AdapterError:
+                conn.close()
+                raise
+            conn.ready = True
+            self.conn = conn
+            return conn
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            if self.conn:
+                self.conn.close()
+                self.conn = None

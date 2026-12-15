@@ -1,0 +1,354 @@
+"""Codex app-server projection of the shared adapter contract."""
+
+import os
+import shutil
+import stat
+import subprocess
+from collections import OrderedDict
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from typing import ClassVar
+from uuid import uuid4
+
+from hyperade_adapter_base import (
+    AdapterError,
+    EventHub,
+    IdempotencyLedger,
+    strict_json_loads,
+)
+
+from .rpc import MAX_LINE, RpcConnection
+
+APPROVALS = {
+    "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+    "item/tool/requestUserInput",
+}
+UNCERTAIN = {"disconnected", "timed_out", "protocol_error"}
+
+
+class CodexAdapter:
+    id = "codex"
+    display_name = "Codex"
+    capabilities: ClassVar[dict[str, bool]] = {
+        "steer": True, "approvals": True, "media": True, "models": True, "workspaces": True,
+    }
+
+    def __init__(self, node_id="local", *, exe=None, codex_home=None, spawn=None, timeout=15):
+        self.exe = os.fspath(exe) if exe is not None else shutil.which("codex")
+        self.home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        self.spawn, self.timeout = spawn or subprocess.Popen, timeout
+        if codex_home is not None:
+            self.spawn = partial(self.spawn, env=dict(os.environ, CODEX_HOME=str(self.home.absolute())))
+        self.conn, self.closed = None, False
+        self.connect_lock, self.state_lock, self.submit_lock = Lock(), Lock(), Lock()
+        self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
+        self.active, self.approvals, self.finished = {}, {}, OrderedDict()
+        self.pages, self.generation, self.workspace_ids = {}, 0, {}
+
+    def health(self):
+        conn = self.conn
+        return {"adapter_id": self.id,
+                "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
+                "connected": bool(not self.closed and conn and conn.ready and conn.alive)}
+
+    def _connection(self):
+        with self.connect_lock:
+            if self.closed or not self.exe:
+                raise AdapterError(503, "offline", "Codex is not available")
+            if self.conn and not self.conn.alive:
+                self.conn.close()
+                self.conn = None
+            if self.conn is None:
+                self.conn = RpcConnection.connect(
+                    self.exe, self.spawn, self._message, self._lost, self.timeout)
+            return self.conn
+
+    def list_workspaces(self):
+        rows = []
+        try:
+            path = self.home / ".codex-global-state.json"
+            info = path.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                with path.open("rb") as source:
+                    current = os.fstat(source.fileno())
+                    if os.path.samestat(info, current) and current.st_nlink == 1:
+                        local = strict_json_loads(source.read(MAX_LINE + 1), max_bytes=MAX_LINE)
+                        if isinstance(local, dict):
+                            items = local.get("local-projects", [])
+                            if isinstance(items, dict):
+                                rows.extend(dict(value, path=path) if isinstance(value, dict)
+                                            else path for path, value in items.items())
+                            elif isinstance(items, list):
+                                rows.extend(items)
+        except (OSError, ValueError, AdapterError, RecursionError):
+            pass
+        conn = self.conn
+        if not self.closed and conn and conn.ready and conn.alive:
+            try:
+                result = conn.call("project/list", {})
+                rows.extend(result if isinstance(result, list) else
+                            result.get("projects", result.get("data", [])))
+            except AdapterError:
+                pass
+        projects = {}
+        for row in rows:
+            row = {"path": row} if isinstance(row, str) else row
+            path = (row.get("path") or row.get("cwd")) if isinstance(row, dict) else None
+            if isinstance(path, str) and os.path.isabs(path):
+                projects[os.path.normcase(os.path.normpath(path))] = {
+                    "id": str(row.get("id") or path),
+                    "name": str(row.get("name") or Path(path).name or path), "path": path,
+                }
+        ids = {key: row["id"] for key, row in projects.items()}
+        with self.state_lock:
+            if self.workspace_ids != ids:
+                self.workspace_ids = ids
+                self._invalidate()
+        return list(projects.values())
+
+    def _summary(self, thread):
+        tid, path = thread["id"], thread.get("cwd") or ""
+        stamp = thread.get("updatedAt")
+        if isinstance(stamp, (int, float)):
+            stamp = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+        return {"id": tid, "title": thread.get("name") or thread.get("title") or "Untitled",
+                "updated_at": stamp or "", "preview": thread.get("preview") or "",
+                "running": tid in self.active or (thread.get("status") or {}).get("type") == "active",
+                "workspace_id": self.workspace_ids.get(os.path.normcase(os.path.normpath(path)), path or None)}
+
+    def list_threads(self, *, cursor=None, limit=40):
+        if type(limit) is not int or limit < 1 or (cursor is not None and not isinstance(cursor, str)):
+            raise AdapterError(400, "invalid_request", "Invalid pagination")
+        conn, key = self._connection(), (cursor, limit)
+        with self.state_lock:
+            cached = self.pages.get(key)
+            if cached and cached[0] > monotonic():
+                return deepcopy(cached[1])
+            generation = self.generation
+        result = conn.call("thread/list", {"sortKey": "updated_at", "sortDirection": "desc",
+                                          "limit": limit, "cursor": cursor})
+        with self.state_lock:
+            next_cursor = result.get("nextCursor")
+            page = {"threads": [self._summary(row) for row in result["data"]],
+                    "next_cursor": next_cursor, "has_more": next_cursor is not None}
+            if generation == self.generation:
+                if len(self.pages) >= 64:
+                    self.pages.pop(next(iter(self.pages)))
+                self.pages[key] = (monotonic() + 5, page)
+            return deepcopy(page)
+
+    def get_thread(self, thread_id):
+        conn, params = self._connection(), {"threadId": thread_id}
+        thread = conn.call("thread/read", params)["thread"]
+        turns, seen = [], set()
+        try:
+            while True:
+                page = conn.call("thread/turns/list", dict(params, sortDirection="asc",
+                                                         limit=20, itemsView="full"))
+                turns.extend(page["data"])
+                cursor = page.get("nextCursor")
+                if cursor is None:
+                    break
+                if cursor in seen:
+                    raise AdapterError(502, "protocol_error", "Repeated turn cursor")
+                seen.add(cursor)
+                params["cursor"] = cursor
+        except AdapterError as exc:
+            if exc.code != "unsupported":
+                raise
+            turns = conn.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
+        messages = []
+        for turn in turns:
+            for item in turn.get("items", []):
+                if item["type"] == "userMessage":
+                    text = "\n".join(part["text"] for part in item["content"] if part["type"] == "text")
+                    messages.append({"role": "user", "text": text})
+                elif item["type"] == "agentMessage":
+                    messages.append({"role": "assistant", "text": item["text"]})
+        with self.state_lock:
+            return dict(self._summary(thread), messages=messages, pending_approvals=deepcopy([
+                row[3] for row in self.approvals.values() if row[1] == thread_id and row[0].alive
+            ]))
+
+    def start_turn(self, req):
+        if not isinstance(req.prompt, str) or not req.prompt.strip():
+            raise AdapterError(400, "invalid_request", "Prompt must not be blank")
+        inputs = [{"type": "text", "text": req.prompt}]
+        for part in req.attachments:
+            if not isinstance(part, dict):
+                raise AdapterError(400, "invalid_request", "Expected a Codex image attachment")
+            kind = part.get("type")
+            key = {"image": "url", "localImage": "path"}.get(kind)
+            if not key or not isinstance(part.get(key), str) or not part[key]:
+                raise AdapterError(400, "invalid_request", "Expected a Codex image attachment")
+            inputs.append({"type": kind, key: part[key]})
+        with self.submit_lock:
+            previous = self.ledger.get(req.request_id) if req.request_id else None
+            if isinstance(previous, AdapterError):
+                raise AdapterError(previous.status, previous.code, str(previous))
+            if previous is not None:
+                return dict(previous)
+            conn, params = self._connection(), {}
+            if req.workspace_id is not None:
+                for workspace in self.list_workspaces():
+                    if req.workspace_id in (workspace["id"], workspace["path"]):
+                        params["cwd"] = workspace["path"]
+                        break
+                else:
+                    raise AdapterError(400, "invalid_request", "Unknown workspace")
+            try:
+                if req.thread_id:
+                    thread = conn.call("thread/resume", dict(params, threadId=req.thread_id, excludeTurns=True))
+                else:
+                    thread = conn.call("thread/start", params)
+                tid = thread["thread"]["id"]
+                params = dict(params, threadId=tid, input=inputs)
+                for key in ("model", "effort"):
+                    if (value := getattr(req, key)) is not None:
+                        params[key] = value
+                turn = conn.call("turn/start", params)["turn"]
+            except AdapterError as exc:
+                if req.request_id and exc.code in UNCERTAIN:
+                    self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
+                raise
+            with self.state_lock:
+                self._started(conn, tid, turn["id"])
+                if not conn.alive and self.active.get(tid) == (conn, turn["id"]):
+                    self._ended(conn, tid, turn["id"], "failed", {"code": "disconnected"})
+            result = {"thread_id": tid, "turn_id": turn["id"], "status": turn.get("status", "inProgress")}
+            if req.request_id:
+                self.ledger.put(req.request_id, result)
+            return dict(result)
+
+    def steer_or_stop(self, thread_id, action, text=""):
+        if action not in ("steer", "stop") or (
+            action == "steer" and (not isinstance(text, str) or not text.strip())
+        ):
+            raise AdapterError(400, "invalid_request", "Expected stop or steer with text")
+        with self.state_lock:
+            active = self.active.get(thread_id)
+            self._invalidate()
+        if not active or not active[0].alive:
+            raise AdapterError(404, "not_found", "No active turn on this connection")
+        conn, turn = active
+        if action == "stop":
+            return conn.call("turn/interrupt", {"threadId": thread_id, "turnId": turn})
+        return conn.call("turn/steer", {"threadId": thread_id, "expectedTurnId": turn,
+                                       "input": [{"type": "text", "text": text}]})
+
+    def answer_approval(self, thread_id, request_id, decision):
+        with self.state_lock:
+            key = str(request_id)
+            entry = self.approvals.get(key)
+            if not entry or entry[1] != thread_id or not entry[0].alive:
+                raise AdapterError(404, "not_found", "No pending approval on this connection")
+            conn, _, wire_id, payload = entry
+            if payload["method"] == "item/tool/requestUserInput":
+                if not isinstance(decision, dict) or not all(
+                    isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("answers"), list)
+                    and all(isinstance(a, str) for a in v["answers"]) for k, v in decision.items()
+                ):
+                    raise AdapterError(400, "invalid_request", "Expected question IDs mapped to answers")
+                result = {"answers": {k: {"answers": v["answers"]} for k, v in decision.items()}}
+            else:
+                if not isinstance(decision, str) or decision not in ("accept", "decline", "cancel"):
+                    raise AdapterError(400, "invalid_request", "Expected accept, decline or cancel")
+                result = {"decision": decision}
+            del self.approvals[key]
+            self._invalidate()
+        conn.send({"id": wire_id, "result": result})
+
+    def _invalidate(self):
+        self.pages.clear()
+        self.generation += 1
+
+    def _updated(self, tid):
+        self._invalidate()
+        self.events.publish("thread.updated", {"running": tid in self.active}, thread_id=tid)
+
+    def _started(self, conn, tid, turn):
+        if (conn.identity, tid, turn) not in self.finished and self.active.get(tid) != (conn, turn):
+            self.active[tid] = (conn, turn)
+            self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
+            self._updated(tid)
+
+    def _ended(self, conn, tid, turn, status, payload):
+        key = (conn.identity, tid, turn)
+        if key in self.finished:
+            return
+        self.finished[key] = None
+        if len(self.finished) > 512:
+            self.finished.popitem(last=False)
+        if self.active.get(tid) == (conn, turn):
+            del self.active[tid]
+        for req, entry in list(self.approvals.items()):
+            if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
+                del self.approvals[req]
+        kind = "turn.completed" if status == "completed" else "turn.failed"
+        self.events.publish(kind, dict(payload, turn_id=turn, status=status), thread_id=tid)
+        self._updated(tid)
+
+    def _message(self, conn, msg):
+        method, p = msg["method"], msg.get("params") or {}
+        tid = p.get("threadId") or (p.get("thread") or {}).get("id")
+        if "id" in msg and (method not in APPROVALS or not isinstance(tid, str)):
+            conn.send({"id": msg["id"], "error": {"code": -32601, "message": "Method not supported"}})
+            return
+        with self.state_lock:
+            if self.closed or not conn.alive:
+                return
+            if "id" in msg:
+                key = uuid4().hex
+                payload = dict(p, request_id=key, method=method)
+                self.approvals[key] = (conn, tid, msg["id"], payload)
+                self.events.publish("turn.approval_required", payload, thread_id=tid)
+                self._updated(tid)
+            elif method == "serverRequest/resolved":
+                for key, entry in list(self.approvals.items()):
+                    if entry[:3] == (conn, tid, p.get("requestId")):
+                        del self.approvals[key]
+                        self._updated(tid)
+            elif method == "turn/started" and tid:
+                self._started(conn, tid, p["turn"]["id"])
+            elif method == "turn/completed" and tid:
+                turn = p["turn"]
+                if tid not in self.active:
+                    self._started(conn, tid, turn["id"])
+                self._ended(conn, tid, turn["id"], turn["status"], p)
+            elif method == "error" and not p.get("willRetry"):
+                if tid and p.get("turnId"):
+                    self._ended(conn, tid, p["turnId"], "failed", p)
+                else:
+                    self.events.publish("turn.failed", p, thread_id=tid)
+            elif method == "item/agentMessage/delta" and tid:
+                self.events.publish("turn.delta", dict(p, turn_id=p.get("turnId")), thread_id=tid)
+            elif method.startswith("thread/") and tid:
+                self._updated(tid)
+
+    def _lost(self, conn, code):
+        with self.state_lock:
+            self._invalidate()
+            for tid, (owner, turn) in list(self.active.items()):
+                if owner is conn:
+                    self._ended(conn, tid, turn, "failed", {"code": code})
+            for key, entry in list(self.approvals.items()):
+                if entry[0] is conn:
+                    del self.approvals[key]
+
+    def stream_events(self, *, since_seq=0):
+        return self.events.stream(since_seq)
+
+    def close(self):
+        with self.connect_lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.conn:
+                self.conn.close()
+                self.conn = None
+            self.events.close()

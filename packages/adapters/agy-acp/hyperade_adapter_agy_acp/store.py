@@ -1,0 +1,111 @@
+"""Read-only transcript projection; cached rows are reused only after prefix verification."""
+
+import os
+import re
+import stat
+from collections import OrderedDict
+from hashlib import blake2b
+from pathlib import Path
+from threading import Lock
+
+from hyperade_adapter_base import AdapterError, strict_json_loads
+
+from .transport import MAX_LINE
+
+
+def _safe(path, directory=False):
+    for part in (*reversed(path.parents), path):
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise OSError("Linked transcript path")
+        if part != path or directory:
+            if not stat.S_ISDIR(info.st_mode):
+                raise OSError("Expected a directory")
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("Expected an unlinked regular transcript")
+    return info
+
+
+def _message(line):
+    try:
+        row = strict_json_loads(line, max_bytes=MAX_LINE)
+        role = {"USER_INPUT": "user", "PLANNER_RESPONSE": "assistant"}.get(row.get("type"))
+        raw = row.get("text") or row.get("content") or row.get("data")
+        if isinstance(raw, dict):
+            raw = raw.get("text") or raw.get("content")
+        if isinstance(raw, list):
+            raw = "\n".join(part["text"] for part in raw if isinstance(part, dict)
+                            and isinstance(part.get("text"), str))
+        return {"role": role, "text": raw.strip()} if role and isinstance(raw, str) and raw.strip() else None
+    except (AdapterError, ValueError, TypeError, AttributeError, RecursionError):
+        return None
+
+
+class TranscriptStore:
+    def __init__(self, brain_dir, workspace_roots=()):
+        self.brain = Path(os.path.abspath(brain_dir))
+        self.roots = tuple(dict.fromkeys(os.path.abspath(os.path.expanduser(p)) for p in workspace_roots))
+        self.cache, self.lock = OrderedDict(), Lock()
+
+    def list_workspaces(self):
+        return [{"id": p, "name": Path(p).name or p, "path": p} for p in self.roots if os.path.isdir(p)]
+
+    def _transcript(self, thread_id):
+        if (not isinstance(thread_id, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}", thread_id)
+                or thread_id.endswith(".") or Path(thread_id).is_reserved()):
+            raise OSError("Invalid transcript ID")
+        return self.brain / thread_id / ".system_generated" / "logs" / "transcript.jsonl"
+
+    def timestamps(self):
+        stamps = {}
+        try:
+            _safe(self.brain, directory=True)
+            entries = list(self.brain.iterdir())
+        except OSError:
+            return stamps
+        for entry in entries:
+            try:
+                stamps[entry.name] = _safe(self._transcript(entry.name)).st_mtime
+            except OSError:
+                pass
+        return stamps
+
+    def read(self, thread_id):
+        with self.lock:
+            try:
+                path = self._transcript(thread_id)
+                info = _safe(path)
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                with os.fdopen(fd, "rb") as source:
+                    actual = os.fstat(source.fileno())
+                    if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
+                            or not os.path.samestat(info, actual)
+                            or not os.path.samestat(_safe(path), actual)):
+                        raise OSError("Transcript changed before read")
+                    return self._project(thread_id, source), actual.st_mtime
+            except OSError:
+                self.cache.pop(thread_id, None)
+                return None, 0
+
+    def _project(self, thread_id, source):
+        offset, old_hash, cached = self.cache.pop(thread_id, (0, None, ()))
+        digest, remaining = blake2b(), offset
+        while remaining and (chunk := source.read(min(remaining, 65536))):
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if offset and (remaining or digest.digest() != old_hash):
+            source.seek(0)
+            offset, digest, cached = 0, blake2b(), ()
+        rows = list(cached)
+        while line := source.readline(MAX_LINE + 1):
+            if not line.endswith(b"\n") or len(line) > MAX_LINE:
+                break
+            offset += len(line)
+            digest.update(line)
+            if row := _message(line):
+                rows.append(row)
+        self.cache[thread_id] = (offset, digest.digest(), tuple(rows))
+        if len(self.cache) > 64:
+            self.cache.popitem(last=False)
+        return [dict(row) for row in rows]

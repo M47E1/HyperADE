@@ -1,0 +1,268 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from itertools import islice
+from pathlib import Path
+from subprocess import TimeoutExpired, run
+from threading import Event, Thread
+from time import monotonic, sleep
+
+from hyperade_adapter_agy_acp import AgyAcpAdapter
+from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+
+
+def pipe():
+    read, write = os.pipe()
+    return os.fdopen(read, "rb"), os.fdopen(write, "wb")
+
+
+class PipeProcess:
+    def __init__(self, handler):
+        source, self.stdin = pipe()
+        self.stdout, output = pipe()
+        self.stderr, stderr = pipe()
+        self.done = Event()
+
+        def run():
+            with source, output, stderr:
+                try:
+                    handler(source, output)
+                except OSError:
+                    pass
+                finally:
+                    self.done.set()
+
+        Thread(target=run, daemon=True).start()
+
+    def poll(self):
+        return 0 if self.done.is_set() else None
+
+    def terminate(self):
+        self.stdin.close()
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        if not self.done.wait(timeout):
+            raise TimeoutExpired("fake acp", timeout)
+        return 0
+
+
+class FakeAcp:
+    def __init__(self):
+        self.argv, self.received = [], []
+        self.hold = self.drop = self.malformed = self.ask_client = self.auth = False
+        self.serial = 0
+
+    def spawn(self, argv, **kwargs):
+        self.argv.append(argv)
+
+        def handler(source, output):
+            prompts = {}
+
+            def send(**message):
+                output.write(json.dumps(dict(message, jsonrpc="2.0")).encode() + b"\n")
+                output.flush()
+
+            def update(tid, kind, **fields):
+                send(method="session/update", params={
+                    "sessionId": tid, "update": dict(fields, sessionUpdate=kind),
+                })
+
+            for line in source:
+                msg = json.loads(line)
+                self.received.append(msg)
+                method, p, request = msg.get("method"), msg.get("params", {}), msg.get("id")
+                result = {}
+                if method == "initialize":
+                    result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+                elif method == "session/new":
+                    if self.auth:
+                        send(id=request, error={"code": -32000, "message": "Authentication required"})
+                        continue
+                    self.serial += 1
+                    result = {"sessionId": f"session-{self.serial}", "configOptions": [
+                        {"id": "model", "category": "model", "type": "select", "currentValue": "default"},
+                    ]}
+                elif method == "session/load":
+                    update(p["sessionId"], "agent_message_chunk", content={"type": "text", "text": "Replay"})
+                elif method == "session/prompt":
+                    tid = p["sessionId"]
+                    if self.drop:
+                        self.drop = False
+                        return
+                    if self.malformed:
+                        output.write(b'{"jsonrpc":"2.0","jsonrpc":"2.0","method":"session/update"}\n')
+                        output.flush()
+                        continue
+                    update("other-session", "agent_message_chunk", content={"type": "text", "text": "Ignore"})
+                    update(tid, "agent_thought_chunk", content={"type": "text", "text": "Thinking"})
+                    update(tid, "tool_call", toolCallId="tool-1", title="Example")
+                    update(tid, "tool_call_update", toolCallId="tool-1", status="completed")
+                    update(tid, "agent_message_chunk", content={"type": "text", "text": "Reply"})
+                    if self.ask_client:
+                        send(id="peer", method="session/request_permission", params={"sessionId": tid})
+                    if self.hold:
+                        prompts[tid] = request
+                        continue
+                    result = {"stopReason": "end_turn"}
+                elif method == "session/cancel":
+                    send(id=prompts.pop(p["sessionId"]), result={"stopReason": "cancelled"})
+                    continue
+                elif method is None:
+                    continue
+                elif method != "session/set_config_option":
+                    send(id=request, error={"code": -32601, "message": "Method not found"})
+                    continue
+                send(id=request, result=result)
+
+        return PipeProcess(handler)
+
+
+class AcpTests(AdapterContractMixin, unittest.TestCase):
+    def make_adapter(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.brain = self.root / "brain"
+        self.fake = FakeAcp()
+        for tid in ("saved-1", "saved-2"):
+            self._write(tid, b'{"type":"USER_INPUT","text":"Hello"}\n'
+                            b'{"type":"PLANNER_RESPONSE","text":"Hi"}\n')
+        adapter = AgyAcpAdapter(exe=sys.executable, app_data_dir=self.root, brain_dir=self.brain,
+                                workspace_roots=(self.root,), spawn=self.fake.spawn,
+                                timeout=2, prompt_timeout=2)
+        self.addCleanup(adapter.close)
+        return adapter
+
+    def _write(self, tid, data):
+        path = self.brain / tid / ".system_generated" / "logs" / "transcript.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def _until(self, predicate):
+        end = monotonic() + 2
+        while not predicate():
+            if monotonic() >= end:
+                self.fail("Timed out waiting for the fake ACP peer")
+            sleep(0.005)
+
+    def _events(self, adapter):
+        return list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+
+    def test_projection_partial_append_and_same_size_prefix_rewrite(self):
+        adapter = self.make_adapter()
+        draft = b'{"type":"USER_INPUT","text":" draft "}\n'
+        first = draft + b'not-json\n{"type":"SYSTEM","text":"not a message"}\n'
+        path = self._write("tail", first)
+        self.assertEqual(adapter.get_thread("tail")["messages"], [{"role": "user", "text": "draft"}])
+        with path.open("ab") as out:
+            out.write(b'{"type":"PLANNER_RESPONSE","data":{"text":"Answer')
+        self.assertEqual(len(adapter.get_thread("tail")["messages"]), 1)
+        with path.open("ab") as out:
+            out.write(b'"}}\n')
+        self.assertEqual(adapter.get_thread("tail")["messages"][-1]["text"], "Answer")
+        info = path.stat()
+        with path.open("r+b") as out:
+            out.write(draft.replace(b"draft", b"fresh"))
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        self.assertEqual([r["text"] for r in adapter.get_thread("tail")["messages"]], ["fresh", "Answer"])
+        self.assertEqual(self.fake.argv, [])
+
+    def test_rejects_path_traversal_and_hard_link_even_after_caching(self):
+        adapter = self.make_adapter()
+        td = adapter.get_thread("saved-1")
+        self.assertEqual(td["id"], "saved-1")
+        original = self.brain / "saved-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            os.link(original, self.root / "second-link")
+        except OSError as exc:
+            self.skipTest(f"Filesystem does not allow hard links: {exc}")
+        for tid in ("../saved-1", str(original), "saved-1"):
+            with self.assertRaises(AdapterError) as error:
+                adapter.get_thread(tid)
+            self.assertEqual(error.exception.status, 404)
+
+    def test_rejects_linked_transcript_parent(self):
+        adapter = self.make_adapter()
+        link, target = self.brain / "linked", self.brain / "saved-1"
+        if os.name == "nt":
+            run(["cmd.exe", "/d", "/c", "mklink", "/J", link.name, target.name],
+                cwd=self.brain, check=True, capture_output=True)
+            self.addCleanup(link.rmdir)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+            self.addCleanup(link.unlink)
+        self.assertTrue((link / ".system_generated" / "logs" / "transcript.jsonl").is_file())
+        with self.assertRaises(AdapterError) as error:
+            adapter.get_thread("linked")
+        self.assertEqual(error.exception.status, 404)
+        self.assertNotIn("linked", {row["id"] for row in adapter.list_threads()["threads"]})
+
+    def test_cancel_and_server_request_rejection(self):
+        adapter = self.make_adapter()
+        self.assertTrue(adapter.health()["online"])
+        self.assertFalse(adapter.health()["connected"])
+        self.fake.hold = self.fake.ask_client = True
+        tid = adapter.start_turn(TurnRequest("Hello", thread_id="saved-1"))["thread_id"]
+        self.assertEqual(self.fake.argv[0][1:], ["acp", "--app-data-dir", str(self.root),
+                                                 "--dangerously-skip-permissions"])
+        self.assertEqual(self.fake.received[0]["params"], {
+            "protocolVersion": 1, "clientCapabilities": {},
+            "clientInfo": {"name": "hyperade", "version": "0.1.0"},
+        })
+        with self.assertRaises(AdapterError) as error:
+            adapter.start_turn(TurnRequest("Second prompt", thread_id=tid))
+        self.assertEqual(error.exception.code, "session_busy")
+        self._until(lambda: any(m.get("id") == "peer" for m in self.fake.received))
+        answer = next(m for m in self.fake.received if m.get("id") == "peer")
+        self.assertEqual(answer["error"]["code"], -32601)
+        adapter.steer_or_stop(tid, "stop")
+        self._until(lambda: not adapter.get_thread(tid)["running"])
+        cancel = next(m for m in self.fake.received if m.get("method") == "session/cancel")
+        self.assertNotIn("id", cancel)
+        self.assertEqual(cancel["params"], {"sessionId": tid})
+        events = self._events(adapter)
+        self.assertEqual([e.payload["status"] for e in events if e.type == "turn.completed"], ["cancelled"])
+        self.assertEqual([e.payload["sessionUpdate"] for e in events if e.type == "turn.delta"],
+                         ["agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"])
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "Reply")
+
+    def test_strict_json_rejects_duplicate_keys(self):
+        adapter = self.make_adapter()
+        self.fake.malformed = True
+        adapter.start_turn(TurnRequest("hello"))
+        self._until(lambda: any(e.type == "turn.failed" for e in self._events(adapter)))
+        failure = next(e for e in self._events(adapter) if e.type == "turn.failed")
+        self.assertEqual(failure.payload["code"], "protocol_error")
+        self.assertFalse(adapter.health()["connected"])
+
+    def test_disconnect_never_replays_prompt(self):
+        adapter = self.make_adapter()
+        self.fake.drop = True
+        req = TurnRequest("Only once", request_id="retry-key")
+        accepted = adapter.start_turn(req)
+        self._until(lambda: any(e.type == "turn.failed" for e in self._events(adapter)))
+        self.assertEqual(adapter.start_turn(req), accepted)
+        self.assertEqual(len(self.fake.argv), 1)
+        adapter.start_turn(TurnRequest("Separate request", thread_id=accepted["thread_id"]))
+        self._until(lambda: any(e.type == "turn.completed" for e in self._events(adapter)))
+        self.assertEqual(len(self.fake.argv), 2)
+        self.assertEqual(sum(m.get("method") == "session/load" for m in self.fake.received), 1)
+        self.assertEqual([m["params"]["prompt"][0]["text"] for m in self.fake.received
+                          if m.get("method") == "session/prompt"], ["Only once", "Separate request"])
+
+    def test_auth_error_and_model_config(self):
+        adapter = self.make_adapter()
+        self.fake.auth = True
+        with self.assertRaises(AdapterError) as error:
+            adapter.start_turn(TurnRequest("hello"))
+        self.assertEqual(error.exception.code, "auth_required")
+        self.fake.auth = False
+        adapter.start_turn(TurnRequest("hello", model="chosen"))
+        self._until(lambda: any(e.type == "turn.completed" for e in self._events(adapter)))
+        config = next(m["params"] for m in self.fake.received if m.get("method") == "session/set_config_option")
+        self.assertEqual((config["configId"], config["value"]), ("model", "chosen"))
