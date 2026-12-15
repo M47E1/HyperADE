@@ -1,0 +1,286 @@
+"""HTTP/1.1, browser tickets, ingress policy, and SSE streaming."""
+
+import hashlib
+import http.client
+import ipaddress
+import re
+import socket
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tempfile import SpooledTemporaryFile
+from urllib.parse import parse_qs, unquote, urlsplit
+from xml.etree.ElementTree import ParseError
+
+from hyperade_adapter_base import AdapterError
+from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
+from hyperade_loopback_auth import (
+    HEADER_NONCE,
+    HEADER_PROOF,
+    HEADER_TOKEN,
+    BrowserSessions,
+    accepts,
+    create,
+    proof,
+)
+from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json
+
+from . import __version__
+from .assets import THEME_LIMIT, serve_theme
+from .local import chunk_args, object_body
+from .remote import PREFIX, SSE, CursorReset, RemoteNode, reply
+from .theme import multipart_theme
+
+COOKIE = "hyperade_session"
+
+
+class GatewayServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+    def __init__(self, address, gateway, *, token=None, isolated_token=False):
+        self.gateway, self.browser = gateway, BrowserSessions()
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, Handler)
+        gateway.port = self.server_port
+        try:
+            self.token = token if token is not None else create(isolated=isolated_token)
+        except BaseException:
+            super().server_close()
+            raise
+
+    def server_close(self):
+        self.gateway.close()
+        super().server_close()
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def log_message(self, *_):
+        pass  # Do not log URL tickets, queries, or credential-bearing requests.
+
+    def _one(self, name, default=None):
+        values = self.headers.get_all(name, [])
+        if len(values) > 1:
+            raise ValueError("Duplicate HTTP header")
+        return values[0] if values else default
+
+    def _send(self, result):
+        status, headers, data = result
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        if status != 304:
+            self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD" and status != 304:
+            self.wfile.write(data)
+
+    def _deny(self, status, error):
+        self.close_connection = True
+        try:
+            self._send(reply({"error": error}, status))
+        except OSError:
+            pass
+
+    def _length(self):
+        length = self._one("Content-Length", "0")
+        if not re.fullmatch(r"[0-9]{1,10}", length):
+            raise ValueError("Invalid content length")
+        return int(length)
+
+    def _body(self, limit):
+        size = self._length()
+        if size > limit:
+            raise DropError(413, "Payload too large")
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise ValueError("Incomplete request body")
+        return data
+
+    def _ingress(self, gateway):
+        peer = ipaddress.ip_address(self.client_address[0])
+        peer = getattr(peer, "ipv4_mapped", None) or peer
+        host = self._one("Host", "")
+        if not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
+            return None
+        hostname = urlsplit("//" + host).hostname
+        bound = ipaddress.ip_address(self.connection.getsockname()[0])
+        bound = getattr(bound, "ipv4_mapped", None) or bound
+        if not any(peer in network for network in gateway.networks):
+            return None
+        if self._one("Sec-Fetch-Site") == "cross-site":
+            return None
+        origin = self._one("Origin")
+        if origin not in (None, "http://" + host, "https://" + host):
+            return None
+        if peer.is_loopback and hostname not in {"localhost", str(bound)}:
+            return None
+        if not peer.is_loopback and gateway.ingress == "tailscale-direct" and hostname != str(bound):
+            return None
+        return peer
+
+    def _handle(self):
+        srv, hub = self.server, self.server.gateway
+        try:
+            url = urlsplit(self.path)
+            path = unquote(url.path, errors="strict")
+            if (url.netloc or url.scheme or not path.startswith("/") or url.fragment
+                    or re.search(r"[%\\\x00-\x1f\x7f]", path)
+                    or re.search(r"%2f", url.path, re.IGNORECASE) or any(p in (".", "..") for p in path.split("/"))
+                    or self._one("Transfer-Encoding") is not None
+                    or self.command != "POST" and self._length()):
+                return self._deny(400, "invalid_request")
+            peer = self._ingress(hub)
+            if peer is None:
+                return self._deny(403, "ingress_denied")
+            loop = peer.is_loopback
+            method = "GET" if self.command == "HEAD" else self.command
+            if method == "GET" and path == "/api/health":
+                result = reply({"ok": True, "service": "hyperade-hub", "version": __version__,
+                                    "shell_protocol": 1, "demo_mode": hub.demo_mode})
+                nonce = self._one(HEADER_NONCE)
+                if loop and nonce and nonce.isascii() and len(nonce) <= 256:
+                    result[1][HEADER_PROOF] = proof(srv.token, nonce)
+                return self._send(result)
+            token = loop and accepts(srv.token, self._one(HEADER_TOKEN))
+            if method == "POST" and path == "/api/browser/ticket":
+                if not token:
+                    return self._deny(401, "token_required")
+                if self._length():
+                    return self._deny(400, "unexpected_body")
+                try:
+                    ticket = srv.browser.issue()
+                except OverflowError:
+                    return self._deny(429, "too_many_tickets")
+                return self._send((200, {"Content-Type": "text/plain", "Cache-Control": "no-store"},
+                                   ticket.encode("ascii")))
+            if loop and self.command == "GET" and path == "/" and url.query:
+                tickets = parse_qs(url.query, max_num_fields=16).get("ticket")
+                if tickets:
+                    session = srv.browser.claim(tickets[0]) if len(tickets) == 1 else None
+                    if not session:
+                        return self._deny(401, "invalid_ticket")
+                    return self._send((302, {"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                             "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
+            cookie = SimpleCookie(self._one("Cookie", ""))
+            if loop:
+                authorized = token or (COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value))
+            else:
+                authorized = hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
+            if not authorized:
+                return self._deny(401, "authentication_required")
+            return self._dispatch(method, path, url)
+        except CursorReset:
+            return self._deny(409, "event_cursor_out_of_window")
+        except (AdapterError, DropError) as exc:
+            return self._deny(exc.status, getattr(exc, "code", "invalid_drop"))
+        except (ValueError, ParseError, CookieError):
+            return self._deny(400, "invalid_request")
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
+        except (OSError, http.client.HTTPException):
+            self._deny(502, "request_failed")
+
+    def _dispatch(self, method, path, url):
+        hub = self.server.gateway
+        if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
+            return self._deny(405, "method_not_allowed")
+        if method == "GET":
+            if path == "/api/events":
+                seq = parse_qs(url.query, keep_blank_values=True, max_num_fields=16).get("since", [])
+                last = self._one("Last-Event-ID")
+                cursors = seq + ([last] if last else [])
+                if len(seq) > 1 or any(not re.fullmatch(r"[0-9]{1,20}", x) for x in cursors):
+                    raise ValueError("Invalid event cursor")
+                stream = hub.log.read(max(map(int, cursors), default=None), hub.closed)
+                self.close_connection = True
+                self.send_response(200)
+                for k, v in {"Content-Type": SSE, "Cache-Control": "no-store", "Connection": "close",
+                             "X-Accel-Buffering": "no"}.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                try:
+                    for frame in stream:
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                return
+            if path == "/api/mesh/state":
+                return self._send(reply(hub.state()))
+            if path == "/api/mesh/discover":
+                return self._send(reply(hub.discover_nodes()))
+            if path == "/api/theme":
+                return self._send(reply(hub.theme_store.preferences()))
+            if path.startswith("/theme-custom/"):
+                return self._send(serve_theme(hub.theme, path[len("/theme-custom/"):]))
+            if not path.startswith("/api"):
+                return self._send(hub.assets.get(path, self.headers))
+        if method == "POST" and path == "/api/theme":
+            return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
+        if method == "POST" and path == "/api/theme/upload":
+            mime = self._one("Content-Type", "")
+            if mime.partition(";")[0].lower() == "multipart/form-data":
+                upload = multipart_theme(mime, self._body(THEME_LIMIT + (16 << 10)))
+            else:
+                name = unquote(self._one("X-HyperADE-Filename", ""), errors="strict")
+                upload = (name, mime, self._body(THEME_LIMIT), self._one("X-HyperADE-Theme-Kind"),
+                          self._one("X-HyperADE-Node-Id"))
+            return self._send(reply(hub.theme_store.upload(*upload), 201))
+        if method == "POST" and path == "/api/demo/toggle":
+            args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            if type(args.get("enabled")) is not bool:
+                raise ValueError("Expected enabled boolean")
+            hub.toggle_demo(args["enabled"])
+            return self._send(reply({"enabled": args["enabled"]}))
+        if method == "POST" and path == "/api/mesh/pair":
+            return self._send(hub.pair_node(object_body(self._body(DEFAULT_MAX_JSON_BYTES))))
+        node, target = hub.route_node(method, url.path, url.query)
+        if node is None:
+            return self._deny(404, "not_found")
+        try:
+            result = self._forward(node, method, target)
+        except (OSError, http.client.HTTPException):
+            return self._deny(502, "node_transport_failed")
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            if isinstance(node, RemoteNode):
+                return self._deny(502, "invalid_node_response")
+            raise ValueError("Invalid node request") from exc
+        return self._send(result)
+
+    def _forward(self, node, method, target):
+        headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
+                   if (val := self._one(key)) is not None}
+        path, separator, _ = target.partition("?")
+        if path != PREFIX + "/drop/chunk":
+            limit = DEFAULT_MAX_JSON_BYTES
+            if path == PREFIX + "/media":
+                limit = 25 << 20 if headers.get("Content-Type", "").lower() == "application/octet-stream" else THEME_LIMIT
+            body = self._body(limit) if method == "POST" else None
+            return node.request(method, target, headers, body)
+        if separator:
+            raise AdapterError(400, "invalid_request", "Unexpected drop chunk query")
+        session_id, offset, length = chunk_args(headers)
+        source = ChunkInput(self.rfile, self.connection, length)
+        if not isinstance(node, RemoteNode):
+            result = node.request(method, target, headers, source)
+            if source.remaining:
+                self.close_connection = True
+            return result
+        with SpooledTemporaryFile(max_size=256 << 10) as stream:
+            digest = hashlib.sha256()
+            while source.remaining:
+                block = source.read()
+                stream.write(block)
+                digest.update(block)
+            content_hash = headers["X-HyperADE-Content-SHA256"] = digest.hexdigest()
+            metadata = encode_json({"session_id": session_id, "offset": offset, "length": length,
+                                    "content_sha256": content_hash})
+            return node.request(method, target, headers, stream,
+                                binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
+
+    do_GET = do_HEAD = do_POST = _handle

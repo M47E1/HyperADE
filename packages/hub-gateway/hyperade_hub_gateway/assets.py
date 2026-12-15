@@ -1,0 +1,141 @@
+"""Bounded static asset cache and isolated custom theme images."""
+
+import gzip
+import hashlib
+import mimetypes
+import os
+import re
+import secrets
+import stat
+from pathlib import Path
+from xml.etree import ElementTree
+
+from hyperade_artifact_sandbox import SVG_CSP
+from hyperade_artifact_sandbox._fs import checked_read, normalize_path
+from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
+from hyperade_drop.fs import Directory, Part
+
+THEME_LIMIT = 6 << 20
+THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".webp": "image/webp", ".svg": "image/svg+xml"}
+HASHED = re.compile(r"[-.](?:[a-f0-9]{8,64}|(?=[a-zA-Z0-9_-]*[A-Z0-9])[a-zA-Z0-9_-]{8,16})\.[a-zA-Z0-9.]+$")
+TEXT_TYPES = {".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
+              ".json": "application/json", ".svg": "image/svg+xml", ".txt": "text/plain"}
+
+
+def safe_read(path, limit):
+    path = normalize_path(path)
+    return checked_read(path, limit, checked_read(path, limit))
+
+
+def plain_directory(path):
+    try:
+        info = path.lstat()
+        return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
+    except OSError:
+        return False
+
+
+def _gzip_ok(header):
+    weights = {}
+    for entry in header.lower().split(","):
+        name, _, params = entry.strip().partition(";")
+        match = re.search(r"(?:^|;)\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)\s*(?:;|$)", params)
+        weights[name.strip()] = float(match[1]) if match else float(not params)
+    return weights.get("gzip", weights.get("*", 0)) > 0
+
+
+class AssetCache:
+    def __init__(self, root):
+        self.files = {}
+        root = Path(os.path.abspath(root))
+        budget = 64 << 20
+        if not plain_directory(root):
+            return
+        for directory, dirs, files in os.walk(root):
+            dirs[:] = [name for name in dirs if plain_directory(Path(directory) / name)
+                       and plain_segment(name) and not sensitive_segment(name)]
+            for name in files:
+                path = Path(directory) / name
+                url = "/" + path.relative_to(root).as_posix()
+                try:
+                    data = safe_read(path, min(8 << 20, budget))
+                except (OSError, ValueError):
+                    continue
+                mime = TEXT_TYPES.get(path.suffix.lower())
+                zipped = gzip.compress(data, compresslevel=6, mtime=0) if mime else None
+                mime = mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
+                budget -= len(data) + len(zipped or b"")
+                tag = 'W/"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+                policy = ("public, max-age=31536000, immutable" if url.startswith("/assets/")
+                          and HASHED.search(name) else "no-cache")
+                self.files[url] = data, zipped, mime, tag, policy
+                if budget <= 0 or len(self.files) >= 8192:
+                    return
+
+    def get(self, path, headers):
+        if path not in self.files and (path.startswith("/assets/") or "." in path.rsplit("/", 1)[-1]):
+            return 404, {}, b""
+        entry = self.files.get(path, self.files.get("/index.html"))
+        if entry is None:
+            return 404, {}, b""
+        data, zipped, mime, tag, policy = entry
+        out = {"Content-Type": mime, "ETag": tag, "Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
+        if zipped is not None:
+            out["Vary"] = "Accept-Encoding"
+            if _gzip_ok(headers.get("Accept-Encoding", "")):
+                out["Content-Encoding"], data = "gzip", zipped
+        candidates = [x.strip().removeprefix("W/") for x in headers.get("If-None-Match", "").split(",")]
+        return (304, out, b"") if "*" in candidates or tag[2:] in candidates else (200, out, data)
+
+
+def image_matches(mime, data):
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff") and data.endswith(b"\xff\xd9")
+    if mime == "image/webp":
+        return (len(data) >= 20 and data[:4] == b"RIFF" and data[8:16] in
+                (b"WEBPVP8 ", b"WEBPVP8L", b"WEBPVP8X") and int.from_bytes(data[4:8], "little") == len(data) - 8)
+    text = data.decode("utf-8")
+    return "<!" not in text and ElementTree.fromstring(text).tag == "{http://www.w3.org/2000/svg}svg"
+
+
+def upload_theme(root, name, mime, data):
+    if not plain_segment(name) or sensitive_segment(name) or len(name) > 160:
+        raise ValueError("Unsafe theme filename")
+    suffix = Path(name).suffix.lower()
+    if len(data) > THEME_LIMIT or suffix not in THEME_TYPES or THEME_TYPES[suffix] != mime or not image_matches(mime, data):
+        raise ValueError("Unsupported theme image")
+    stem = re.sub(r"[^a-zA-Z0-9_-]+", "-", Path(name).stem).strip("-_")[:64] or "theme"
+    key = secrets.token_hex(12)
+    filename = f"theme-{stem}-{key}{suffix}"
+    part = Part(root, f".hyperade-drop-{key}.part")
+    try:
+        part.write(data)
+        part.commit(filename)
+    except BaseException:
+        part.discard()
+        raise
+    finally:
+        part.close()
+    return filename
+
+
+def serve_theme(root, name):
+    mime = THEME_TYPES.get(Path(name).suffix.lower())
+    if mime and plain_segment(name) and not sensitive_segment(name):
+        try:
+            out = {"Content-Type": mime, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+            if mime == "image/svg+xml":
+                out["Content-Security-Policy"] = SVG_CSP
+            return 200, out, safe_read(root / name, THEME_LIMIT)
+        except (OSError, ValueError):
+            pass
+    return 404, {}, b""
+
+
+def themes(root):
+    with Directory(root) as directory:
+        return sorted("/theme-custom/" + name for name in os.listdir(directory.scan_path)
+                      if re.fullmatch(r"theme-[a-zA-Z0-9_-]+-[0-9a-f]{24}\.[a-z]+", name))

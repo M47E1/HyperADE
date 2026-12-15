@@ -1,0 +1,14 @@
+{
+  "id": "/",
+  "name": "HyperADE 控制台",
+  "short_name": "HyperADE",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#111621",
+  "theme_color": "#111621",
+  "icons": [
+    { "src": "/favicon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}

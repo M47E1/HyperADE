@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HyperADE Live Demo</title>
+<style>
+  body{max-width:44rem;margin:2rem auto;padding:0 1rem;background:#f6f7f4;color:#222;font:1rem system-ui}
+  section{background:#fff;padding:1rem;margin:1rem 0;border-radius:.6rem}
+  textarea,iframe{display:block;width:100%;box-sizing:border-box;margin:.6rem 0}
+  label,button{margin-right:.5rem} pre{white-space:pre-wrap;max-height:14rem;overflow:auto}
+</style>
+<h1>HyperADE Live Demo</h1>
+<p id="status" role="status"></p>
+<button id="enable" hidden>Start offline demo</button>
+<main id="demo" hidden>
+  <section>
+    <label>Node <select id="node"></select></label>
+    <label>Adapter <select id="adapter"></select></label>
+    <label>Prompt <textarea id="prompt">Prepare a release checklist and ask for approval.</textarea></label>
+    <button id="start">Start turn</button><button id="steer">Steer</button><button id="stop">Stop</button>
+    <button id="approve" hidden>Approve simulated action</button><button id="decline" hidden>Decline</button>
+    <pre id="log" aria-live="polite"></pre>
+    <iframe id="preview" title="Sandboxed demo artifact" sandbox hidden></iframe>
+  </section>
+  <section>
+    <label>Simulate Drop <input id="file" type="file"></label>
+    <button id="upload">Send to selected node</button>
+    <ul id="recent"></ul>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let active, pending;
+const json = body => ({method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+const api = async (url, options) => {
+  const response = await fetch(url, options);
+  if (!response.ok) throw Error("Request failed (HTTP " + response.status + ")");
+  return response.json();
+};
+const options = (select, values) => select.replaceChildren(...values.map(([id,name]) => new Option(name,id)));
+const base = () => "/api/nodes/" + $("node").value;
+const agents = () => base() + "/agents/" + $("adapter").value;
+const run = work => async () => { try { await work(); } catch (e) { $("status").textContent = e.message; } };
+const recent = async () => {
+  const {files} = await api(base() + "/drop/recent");
+  $("recent").replaceChildren(...files.map(f => {
+    const item = document.createElement("li"); item.textContent = f.name + " (" + f.size + " bytes)"; return item;
+  }));
+};
+async function boot() {
+  const state = await api("/api/mesh/state");
+  $("enable").hidden = state.demo_mode;
+  $("demo").hidden = !state.demo_mode;
+  $("status").textContent = state.demo_mode ? "Offline simulation. No real CLI or remote node is used."
+    : "Supply a web build to manage real nodes, or start the offline demo.";
+  if (!state.demo_mode) return;
+  options($("node"), state.nodes.map(n => [n.id,n.name]));
+  options($("adapter"), state.nodes[0].adapters.map(a => [a,a]));
+  const events = new EventSource("/api/events");
+  events.onmessage = msg => {
+    const event = JSON.parse(msg.data); const p = event.payload;
+    if (event.node_id !== $("node").value || event.adapter_id !== $("adapter").value) return;
+    if (event.type === "turn.started") active = agents() + "/threads/" + encodeURIComponent(event.thread_id);
+    if (event.type === "turn.delta" || event.type === "turn.completed") {
+      $("log").textContent += p.text || "";
+      if (event.type === "turn.completed") active = pending = undefined;
+    }
+    if (event.type === "turn.approval_required") pending = p.request_id;
+    $("approve").hidden = $("decline").hidden = !pending;
+    if (event.type === "turn.artifact" && p.kind === "html" && p.url.startsWith(base() + "/artifacts/html/")) {
+      $("preview").src = p.url; $("preview").hidden = false;
+    }
+  };
+  await recent();
+}
+$("enable").onclick = run(async () => { await api("/api/demo/toggle", json({enabled:true})); location.reload(); });
+$("start").onclick = run(async () => {
+  $("log").textContent = "";
+  const out = await api(agents() + "/turns", json({prompt:$("prompt").value}));
+  active = agents() + "/threads/" + encodeURIComponent(out.thread_id);
+});
+$("steer").onclick = run(async () => { if (active) await api(active + "/steer", json({text:$("prompt").value})); });
+$("stop").onclick = run(async () => { if (active) await api(active + "/stop", json({})); });
+for (const key of ["approve","decline"]) {
+  $(key).onclick = run(async () => { if (active && pending)
+    await api(active + "/approve", json({request_id:pending,decision:{approved:key==="approve"}})); });
+}
+$("node").onchange = run(async () => { active = pending = undefined; $("approve").hidden = $("decline").hidden = true; await recent(); });
+$("adapter").onchange = () => { active = pending = undefined; $("approve").hidden = $("decline").hidden = true; };
+$("upload").onclick = run(async () => {
+  const file = $("file").files[0]; if (!file) return;
+  const drop = base() + "/drop/";
+  const init = await api(drop + "init", json({name:file.name,size:file.size}));
+  const session_id = init.session_id;
+  try {
+    for (let offset = 0; offset < file.size; offset += init.chunk_size)
+      await api(drop + "chunk", {method:"POST",body:file.slice(offset,offset+init.chunk_size),
+        headers:{"Content-Type":"application/octet-stream","X-HyperADE-Drop-Session":session_id,"X-HyperADE-Drop-Offset":String(offset)}});
+    await api(drop + "finish", json({session_id}));
+  } catch (e) { await api(drop + "cancel", json({session_id})).catch(() => {}); throw e; }
+  await recent();
+});
+run(boot)();
+</script>
+</html>

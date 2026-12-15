@@ -1,0 +1,281 @@
+"""Registry, dispatch, and one replayable event sequence across node sources."""
+
+import http.client
+import ipaddress
+import os
+import re
+import tempfile
+from collections import deque
+from pathlib import Path
+from threading import Condition, Event, RLock, Thread
+
+from hyperade_adapter_base import AdapterError
+from hyperade_loopback_auth import current
+from hyperade_loopback_auth.fs import write_private
+from hyperade_mesh_auth import (
+    format_public_key,
+    generate_keypair,
+    is_allowed_ip,
+    public_key_from_seed,
+)
+from hyperade_protocol import (
+    ADAPTER_IDS,
+    DEFAULT_ALLOWED_CIDRS,
+    HEARTBEAT_INTERVAL,
+    decode_json,
+    encode_json,
+    validate_node_id,
+    validate_nodes_registry,
+)
+
+from .access import AccessVerifier
+from .assets import AssetCache
+from .demo import DemoNode
+from .local import create_local_node
+from .remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
+from .tailscale import TAILNET, discover_peers
+from .theme import ThemeStore
+
+_ROUTE = re.compile(
+    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/(?:codex|agy-acp|claude-code)/"
+    r"(?:health|workspaces|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
+    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent)))"
+)
+
+
+class EventLog:
+    def __init__(self):
+        self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
+        self.bytes = 0
+
+    def add(self, event):
+        with self.ready:
+            seq = self.seq + 1
+            frame = b"id: %d\ndata: %s\n\n" % (seq, encode_json(dict(event, seq=seq)))
+            if len(frame) > 2 << 20:
+                return
+            while len(self.rows) == self.rows.maxlen or self.bytes + len(frame) > 16 << 20:
+                self.bytes -= len(self.rows.popleft()[1])
+            self.seq = seq
+            self.rows.append((seq, frame))
+            self.bytes += len(frame)
+            self.ready.notify_all()
+
+    def read(self, since, stop):
+        with self.ready:
+            first = self.rows[0][0] - 1 if self.rows else self.floor
+            since = first if since is None else since
+            if not first <= since <= self.seq:
+                raise CursorReset()
+            return self._stream(since, stop, self.floor)
+
+    def reset(self):
+        with self.ready:
+            self.seq += 1
+            self.floor = self.seq
+            self.rows.clear()
+            self.bytes = 0
+            self.ready.notify_all()
+
+    def _stream(self, since, stop, floor):
+        while not stop.is_set():
+            with self.ready:
+                self.ready.wait_for(lambda cursor=since: cursor < self.seq or stop.is_set(), HEARTBEAT_INTERVAL)
+                if stop.is_set() or self.floor != floor or self.rows and since < self.rows[0][0] - 1:
+                    return
+                rows = [(seq, frame) for seq, frame in self.rows if seq > since]
+            if not rows:
+                yield b": heartbeat\n\n"
+            for seq, frame in rows:
+                if self.floor != floor:
+                    return
+                since = seq
+                yield frame
+
+
+class Gateway:
+    def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
+                 discover=discover_peers, pair=pair_remote_node):
+        data = Path(os.path.abspath(data_dir))
+        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.config, self.theme = Path(config) if config else data / "nodes.json", data / "theme-custom"
+        self.theme.mkdir(mode=0o700, exist_ok=True)
+        self.theme_store = ThemeStore(self.theme)
+        try:
+            with self.config.open("rb") as stream:
+                registry = decode_json(stream.read((1 << 20) + 1))
+        except FileNotFoundError:
+            registry = {"schema": 1, "hub": {"ingress_mode": "tailscale-direct"}, "nodes": []}
+        self.registry = validate_nodes_registry(registry)
+        cfg = registry["hub"]
+        self.networks = tuple(map(ipaddress.ip_network, cfg.get("allowed_cidrs", DEFAULT_ALLOWED_CIDRS)))
+        self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
+        self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
+        self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
+        self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
+        self.demo_mode, self.discover, self.pair = demo, discover, pair
+        self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
+        self.local_id = validate_node_id(getattr(local_node, "node_id", "local"))
+        self.local_ip = "127.0.0.1"
+        self.seed, self.public = generate_keypair()
+        self.simulated = {node: DemoNode(node, name, self._publish_demo) for node, name in
+                          (("workstation-1", "Workstation"), ("laptop-2", "Laptop"))}
+        if not demo:
+            self._real()
+
+    def _real(self):
+        if self.local is None:
+            self.local = create_local_node(self.data)
+        peers = self._peers()
+        if not self.remote:
+            try:
+                self.seed = bytes.fromhex(current(self.seed_path))
+                self.public = public_key_from_seed(self.seed)
+            except FileNotFoundError:
+                if peers:
+                    raise ValueError("Paired peers require the original hub identity") from None
+            for row in peers:
+                self._connect(row)
+        if not getattr(self, "_local_started", False):
+            self._local_started = True
+            if hasattr(self.local, "events"):
+                Thread(target=self._pump, args=(self.local_id, self.local.events), daemon=True).start()
+            else:
+                for adapter in self.local.adapters.values():
+                    def source(since, a=adapter):
+                        return (ev.to_dict() for ev in a.stream_events(since_seq=since))
+                    Thread(target=self._pump, args=(self.local_id, source), daemon=True).start()
+
+    def _publish_demo(self, event):
+        with self.lock:
+            if self.demo_mode and not self.closed.is_set():
+                self.log.add(event)
+
+    def _pump(self, node_id, source):
+        since = 0
+        while not self.closed.is_set():
+            if self.demo_mode:
+                self.closed.wait(0.5)
+                continue
+            try:
+                for event in source(since):
+                    if self.closed.is_set() or self.demo_mode:
+                        break
+                    if event["seq"] > since:
+                        since = event["seq"]
+                        with self.lock:
+                            if not self.demo_mode and event["type"] != "heartbeat":
+                                self.log.add(dict(event, node_id=node_id))
+            except CursorReset:
+                since = 0
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
+                pass
+            self.closed.wait(0.5)
+
+    def _connect(self, row):
+        client = RemoteNode(row, self.local_id, self.seed)
+        self.remote[row["id"]] = client
+        Thread(target=self._pump, args=(row["id"], client.events), daemon=True).start()
+
+    def _self(self, address="127.0.0.1"):
+        return {"id": self.local_id, "name": "Local node", "port": getattr(self, "port", 18089), "tailscale_ip": address,
+                    "public_key": format_public_key(self.public)}
+
+    def _peers(self):
+        return [row for row in self.registry["nodes"] if row["id"] != self.local_id]
+
+    def state(self):
+        peers = self._peers()
+        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True}
+                  for node in self.simulated.values()] if self.demo_mode else
+                 [{"id": self.local_id, "name": self.local.name, "adapters": list(self.local.adapters),
+                       "drop_enabled": True}, *peers])
+        keys = ("id", "name", "tailscale_ip", "port", "public_key")
+        return {"self": self._self(self.local_ip), "peers": [] if self.demo_mode else [{k: n[k] for k in keys} for n in peers],
+                    "nodes": nodes, "demo_mode": self.demo_mode}
+
+    def discover_nodes(self):
+        if self.demo_mode:
+            return {"tailscale_available": False, "self": None, "peers": []}
+        result = self.discover(self._peers())
+        if result["self"]:
+            self.local_ip = result["self"]["tailscale_ip"]
+        return result
+
+    def pair_node(self, request):
+        with self.pair_lock:
+            if self.demo_mode:
+                return reply({"error": "pairing_disabled_in_demo"}, 409)
+            target = request.get("peer", request)
+            if not isinstance(target, dict):
+                raise AdapterError(400, "invalid_request", "Expected a peer object")
+            ip, port, code = target.get("tailscale_ip"), target.get("port", 18090), request.get("code")
+            if (not is_allowed_ip(ip, TAILNET) or type(port) is not int or not 1024 <= port <= 65535
+                    or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)):
+                raise ValueError("Expected a tailnet IP, node port and six-digit code")
+            ip = str(ipaddress.ip_address(ip))
+            if any(n["tailscale_ip"] == ip and n["port"] == port for n in self.registry["nodes"]):
+                return reply({"error": "node_already_paired"}, 409)
+            status = self.discover_nodes()
+            local = status["self"]
+            if not local:
+                return reply({"error": "tailscale_unavailable"}, 503)
+            try:
+                self.seed = bytes.fromhex(current(self.seed_path))
+                self.public = public_key_from_seed(self.seed)
+            except FileNotFoundError:
+                write_private(self.seed_path, self.seed.hex().encode("ascii"))
+            peer = self.pair(ip, port, code, self._self(local["tailscale_ip"]))
+            if peer["id"] in {self.local_id, *self.remote}:
+                return reply({"error": "node_id_already_registered"}, 409)
+            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=True)
+            registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
+            self.config.parent.mkdir(parents=True, exist_ok=True)
+            tmp = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=self.config.parent, delete=False) as stream:
+                    tmp = Path(stream.name)
+                    stream.write(encode_json(registry))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, self.config)
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+            self.registry = registry
+            self._connect(row)
+            return reply({"paired": True, "peer": peer}, 201)
+
+    def toggle_demo(self, enabled):
+        with self.pair_lock, self.lock:
+            if enabled != self.demo_mode:
+                if not enabled:
+                    self._real()
+                self.demo_mode = enabled
+                self.log.reset()
+
+    def route_node(self, method, path, query):
+        match = _ROUTE.fullmatch(path)
+        if not match:
+            return None, ""
+        node_id, suffix = match.groups()
+        post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel") or (
+            suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
+            and ("/threads/" not in suffix or suffix.count("/") == 5))
+        if (method == "POST") != post:
+            return None, ""
+        node = (self.simulated.get(node_id) if self.demo_mode else
+                self.local if node_id == self.local_id else self.remote.get(node_id))
+        if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not node.peer["drop_enabled"]
+                or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.peer["adapters"]):
+            return None, ""
+        return node, PREFIX + suffix + ("?" + query if query else "")
+
+    def close(self):
+        self.closed.set()
+        with self.log.ready:
+            self.log.ready.notify_all()
+        for client in tuple(self.remote.values()):
+            client.close()
+        if self.local is not None:
+            self.local.close()

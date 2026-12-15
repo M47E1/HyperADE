@@ -1,0 +1,111 @@
+using System.Runtime.InteropServices;
+using System.Windows.Interop;
+
+namespace HyperADE.DesktopShell;
+
+internal sealed class TrayIcon : IDisposable
+{
+    private const int Callback = 0x8001; // WM_APP + 1
+    private const int Add = 0, Delete = 2, SetVersion = 4;
+    private readonly HwndSource source;
+    private readonly Action show, exit;
+    private readonly int taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+    private NotifyData data;
+    internal bool Available { get; private set; }
+
+    internal TrayIcon(HwndSource source, Action show, Action exit)
+    {
+        this.source = source;
+        this.show = show;
+        this.exit = exit;
+        data = new NotifyData
+        {
+            Size = Marshal.SizeOf<NotifyData>(), Window = source.Handle, Id = 1, Flags = 0x87, // message | icon | tip | show tip
+            Message = Callback, Icon = LoadIcon(0, 32512), Tip = "HyperADE", Info = "", InfoTitle = ""
+        };
+        source.AddHook(OnMessage);
+        Register();
+    }
+
+    private void Register()
+    {
+        Available = ShellNotify(Add, ref data);
+        if (Available)
+        {
+            data.Version = 4; // NOTIFYICON_VERSION_4, including keyboard activation
+            ShellNotify(SetVersion, ref data);
+        }
+        else source.Dispatcher.BeginInvoke(show);
+    }
+
+    private nint OnMessage(nint hwnd, int message, nint wp, nint lp, ref bool handled)
+    {
+        if (message == taskbarCreated) Register();
+        if (message != Callback) return 0;
+        handled = true;
+        switch ((int)lp & 0xffff)
+        {
+            case 0x400: // NIN_SELECT
+            case 0x401: // NIN_KEYSELECT
+            case 0x203: // WM_LBUTTONDBLCLK
+                source.Dispatcher.BeginInvoke(show);
+                break;
+            case 0x007B: // WM_CONTEXTMENU
+                if (GetCursorPos(out var cursor)) OpenMenu(hwnd, cursor.X, cursor.Y);
+                break;
+        }
+        return 0;
+    }
+
+    private void OpenMenu(nint hwnd, int x, int y)
+    {
+        nint menu = CreatePopupMenu();
+        if (menu == 0) return;
+        try
+        {
+            AppendMenu(menu, 0, 1, "Show");
+            AppendMenu(menu, 0, 2, "Exit");
+            SetForegroundWindow(hwnd);
+            int result = TrackPopupMenu(menu, 0x0102, x, y, 0, hwnd, 0); // RETURNCMD | RIGHTBUTTON
+            PostMessage(hwnd, 0, 0, 0); // Let the menu dismiss on an outside click.
+            if (result is 1 or 2) source.Dispatcher.BeginInvoke(result == 1 ? show : exit);
+        }
+        finally { DestroyMenu(menu); }
+    }
+
+    public void Dispose()
+    {
+        if (Available) ShellNotify(Delete, ref data);
+        Available = false;
+        source.RemoveHook(OnMessage);
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NotifyData
+    {
+        public int Size;
+        public nint Window;
+        public int Id, Flags, Message;
+        public nint Icon;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Tip;
+        public int State, StateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string Info;
+        public int Version;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string InfoTitle;
+        public int InfoFlags;
+        public Guid Guid;
+        public nint BalloonIcon;
+    }
+
+    [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
+    [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")] private static extern bool ShellNotify(int message, ref NotifyData data);
+    [DllImport("user32.dll", EntryPoint = "LoadIconW")] private static extern nint LoadIcon(nint instance, nint resource);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] private static extern nint CreatePopupMenu();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(nint menu, int flags, nuint id, string label);
+    [DllImport("user32.dll")] private static extern int TrackPopupMenu(nint menu, int flags, int x, int y, int reserved, nint owner, nint rect);
+    [DllImport("user32.dll")] private static extern bool DestroyMenu(nint menu);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
+    [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(nint hwnd, int msg, nint wp, nint lp);
+}

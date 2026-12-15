@@ -1,0 +1,359 @@
+import hashlib
+import os
+import re
+import tempfile
+import unittest
+from dataclasses import asdict
+from http.client import HTTPConnection
+from pathlib import Path
+from threading import Event, Thread
+from time import monotonic
+
+from hyperade_adapter_base import CAPABILITY_KEYS, AdapterError, EventHub, TurnRequest
+from hyperade_artifact_sandbox import HTML_CSP, verify_proxy_headers
+from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
+from hyperade_mesh_auth import (
+    ClientHandshake,
+    ServerHello,
+    SessionStore,
+    format_public_key,
+    generate_keypair,
+    parse_public_key,
+    sign_request,
+    sign_session_request,
+)
+from hyperade_node_agent import NodeApp, NodeServer, PluginRegistry
+from hyperade_protocol import decode_json, encode_json
+
+BASE = "/node/v1"
+
+
+class DummyAdapter:
+    id, display_name = "codex", "Dummy"
+    capabilities = dict.fromkeys(CAPABILITY_KEYS, True)
+
+    def __init__(self, artifact, adapter_id="codex"):
+        self.id, self.artifact = adapter_id, artifact
+        self.health_calls, self.calls, self.threads = 0, [], {}
+        self.hub = EventHub("adapter-local", self.id)
+
+    def health(self):
+        self.health_calls += 1
+        return {"online": True, "adapter_id": self.id, "internal": "not public"}
+
+    def list_workspaces(self):
+        return [{"id": "ws", "name": "Fixture"}]
+
+    def list_threads(self, *, cursor=None, limit=40):
+        self.calls.append((cursor, limit))
+        return {"threads": list(self.threads.values()), "next_cursor": None, "has_more": False}
+
+    def get_thread(self, thread_id):
+        if thread_id not in self.threads:
+            raise AdapterError(404, "not_found", "No thread")
+        return {"id": thread_id, "messages": [
+            {"role": "assistant", "text": f"[Report]({self.artifact.as_uri()})"},
+        ]}
+
+    def start_turn(self, req):
+        assert isinstance(req, TurnRequest)
+        self.calls.append(req)
+        tid = req.thread_id or "thread/one"
+        self.threads[tid] = {"id": tid}
+        self.hub.publish("turn.started", {}, thread_id=tid)
+        return {"status": "started", "thread_id": tid}
+
+    def steer_or_stop(self, thread_id, action, text=""):
+        self.calls.append((thread_id, action, text))
+        return {"ok": True}
+
+    def answer_approval(self, thread_id, request_id, decision):
+        self.calls.append((thread_id, request_id, decision))
+
+    def stream_events(self, *, since_seq=0):
+        return self.hub.stream(since_seq)
+
+    def close(self):
+        self.hub.close()
+
+
+class NodeAgentTest(unittest.TestCase):
+    def setUp(self):
+        directory = self.enter_temp()
+        self.root = directory
+        self.drop = directory / "drop" / "incoming"
+        self.artifact = directory / "report.html"
+        self.artifact.write_bytes(b"<h1>Fixture</h1>")
+        self.adapter = DummyAdapter(self.artifact)
+        self.seed, self.key = generate_keypair(backend="pure-python")
+        self.peer = {"id": "client", "name": "Client", "public_key": format_public_key(self.key),
+                     "tailscale_ip": "100.64.0.2", "port": 18090}
+
+    def enter_temp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        return Path(temp.name).resolve()
+
+    def start_server(self, **kwargs):
+        app = NodeApp("desk", "Desk", data_dir=self.root / "state", drop_dir=self.drop,
+                      allowed_roots=[self.root], adapters={self.adapter.id: self.adapter}, **kwargs)
+        server = NodeServer(app, port=0)
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join, 3)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.conn = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        self.addCleanup(self.conn.close)
+        return app
+
+    def request(self, method, path, body=b"", headers=None):
+        self.conn.request(method, path, body if method != "GET" or body else None, headers or {})
+        with self.conn.getresponse() as reply:
+            return reply.status, reply.getheaders(), reply.read()
+
+    def json(self, method, path, value=None, *, session=None, headers=None):
+        body = encode_json(value) if value is not None else b""
+        headers = headers or {}
+        if session is not None:
+            headers = headers | sign_session_request(session, method, path, body)
+        status, _, raw = self.request(method, path, body, headers)
+        return status, decode_json(raw)
+
+    def pair(self, app):
+        challenge = app.issue_pairing_code()
+        self.assertRegex(challenge.code, r"^[0-9]{6}$")
+        payload = {"code": challenge.code, "peer": self.peer}
+        status, response = self.json("POST", BASE + "/pair", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual(response["local"]["public_key"], app.public_key)
+        self.assertEqual(response["peer"], self.peer)
+        self.assertEqual(self.json("POST", BASE + "/pair", payload)[0], 403)
+        saved = decode_json((app.data_dir / "peers.json").read_bytes())
+        self.assertEqual(saved["client"], self.peer)
+
+    def handshake(self, app):
+        client = ClientHandshake("client", "desk", self.seed, parse_public_key(app.public_key), SessionStore())
+        payload = asdict(client.hello)
+        status, response = self.json("POST", BASE + "/handshake", payload)
+        self.assertEqual(status, 200)
+        session = client.finish(ServerHello(**response))
+        self.assertEqual(self.json("POST", BASE + "/handshake", payload)[0], 401)
+        return session
+
+    def test_loopback_lifecycle_and_replay(self):
+        app = self.start_server()
+        status, health = self.json("GET", BASE + "/health")
+        first_socket = self.conn.sock
+        self.assertEqual((status, health["node_id"], health["icon"]), (200, "desk", "chip"))
+        self.assertEqual(health["adapters"]["codex"], {
+            "id": "codex", "display_name": "Dummy", "online": True, "capabilities": self.adapter.capabilities})
+        self.assertEqual(self.json("GET", BASE + "/health"), (200, health))
+        self.assertIs(self.conn.sock, first_socket)
+        self.assertEqual(self.adapter.health_calls, 1)
+        self.assertEqual(self.json("GET", BASE + "/health?bad")[0], 400)
+        agents = BASE + "/agents/codex"
+        workspaces = agents + "/workspaces"
+        self.assertEqual(self.json("GET", workspaces)[0], 401)
+        self.assertEqual(self.json("GET", agents + "/health")[0], 401)
+        unpaired = ClientHandshake("client", "desk", self.seed, parse_public_key(app.public_key), SessionStore())
+        self.assertEqual(self.json("POST", BASE + "/handshake", asdict(unpaired.hello))[0], 401)
+        self.pair(app)
+        session = self.handshake(app)
+        self.assertEqual(self.json("GET", agents + "/health", session=session),
+                         (200, {"online": True, "adapter_id": "codex", "internal": "not public"}))
+        self.assertEqual(self.json("GET", BASE + "/agents/missing/health", session=session)[0], 404)
+        legacy = sign_request("client", self.seed, "GET", workspaces)
+        self.assertEqual(self.json("GET", workspaces, headers=legacy)[0], 200)
+        signed = sign_session_request(session, "GET", workspaces)
+        self.assertEqual(self.json("GET", workspaces, headers=signed), (200, self.adapter.list_workspaces()))
+        fresh_legacy = sign_request("client", self.seed, "GET", workspaces)
+        self.assertEqual(self.json("GET", workspaces, headers=signed | fresh_legacy)[0], 401)
+        self.assertEqual(self.json("GET", workspaces, headers=fresh_legacy)[0], 200)
+        self.assertEqual(self.json("POST", agents + "/turns", {"prompt": " hello ", "request_id": "r"},
+                                   session=session), (200, {"status": "started", "thread_id": "thread/one"}))
+        self.assertEqual(self.adapter.calls[-1], TurnRequest(prompt=" hello ", request_id="r"))
+        status, page = self.json("GET", agents + "/threads?cursor=a%2Bb&limit=4", session=session)
+        self.assertEqual((status, page["threads"], self.adapter.calls[-1]), (200, [{"id": "thread/one"}], ("a+b", 4)))
+        thread = agents + "/threads/thread%2Fone"
+        status, detail = self.json("GET", thread, session=session)
+        self.assertEqual(status, 200)
+        text = detail["messages"][0]["text"]
+        self.assertNotIn(self.artifact.as_uri(), text)
+        cap = re.fullmatch(r"\[Report\]\(/api/nodes/desk/artifacts/html/(desk_[0-9a-f]{32})\)", text)[1]
+        for action, payload, expected in (
+            ("steer", {"text": "note"}, ("thread/one", "steer", "note")),
+            ("stop", None, ("thread/one", "stop", "")),
+            ("approve", {"request_id": "approval", "decision": "accept"}, ("thread/one", "approval", "accept")),
+        ):
+            self.assertEqual(self.json("POST", thread + "/" + action, payload, session=session), (200, {"ok": True}))
+            self.assertEqual(self.adapter.calls[-1], expected)
+        path = BASE + "/artifacts/html/" + cap
+        status, headers, data = self.request("GET", path, headers=sign_session_request(session, "GET", path))
+        self.assertEqual((status, data), (200, self.artifact.read_bytes()))
+        self.assertEqual(dict(headers)["Content-Security-Policy"], HTML_CSP)
+        self.assertTrue(verify_proxy_headers("html", headers))
+        path, body = BASE + "/media", b"image bytes"
+        headers = sign_session_request(session, "POST", path, body)
+        headers.update({"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": "../picture.png"})
+        status, _, raw = self.request("POST", path, body, headers)
+        receipt = decode_json(raw)
+        self.assertEqual((status, receipt["name"], receipt["size"]), (201, "picture.png", len(body)))
+        self.assertEqual((app.data_dir / "media" / receipt["media_id"] / receipt["name"]).read_bytes(), body)
+        path = BASE + "/events?since=0"
+        self.conn.request("GET", path, headers=sign_session_request(session, "GET", path))
+        with self.conn.getresponse() as response:
+            self.assertEqual((response.status, response.getheader("Content-Type")), (200, "text/event-stream"))
+            self.assertEqual(response.getheader("Transfer-Encoding"), "chunked")
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertEqual(response.getheader("X-Accel-Buffering"), "no")
+            self.assertEqual(response.readline(), b"id: 1\n")
+            event = decode_json(response.readline()[6:])
+            self.assertEqual((event["node_id"], event["type"], event["thread_id"]), ("desk", "turn.started", "thread/one"))
+            self.assertEqual(response.readline(), b"\n")
+            app.close()
+            self.assertEqual(response.read(), b"")
+
+    def test_streamed_drop_hash_and_offset_binding(self):
+        self.assertFalse(self.drop.exists())
+        app = self.start_server()
+        self.assertTrue(self.drop.is_dir())
+        self.pair(app)
+        session = self.handshake(app)
+        base = BASE + "/drop"
+        first, middle, last = b"x" * (128 << 10), b"query", b"done"
+        whole = first + middle + last
+        status, init = self.json("POST", base + "/init", {"name": "sample.txt", "size": len(whole)}, session=session)
+        self.assertEqual(status, 201)
+        sid = init["session_id"]
+
+        def upload(offset, body, expected, *, mode="metadata", wrong_offset=False, replay=False):
+            digest = hashlib.sha256(expected).hexdigest()
+            path = base + "/chunk"
+            fields = {"session_id": sid, "offset": offset, "length": len(expected)}
+            if mode == "query":
+                path += f"?session_id={sid}&offset={offset}&length={len(expected)}"
+            if mode in ("query", "gateway"):
+                binding = {"content_sha256": digest}
+            else:
+                binding = {"metadata_sha256": hashlib.sha256(encode_json(dict(fields, content_sha256=digest))).hexdigest()}
+            headers = sign_session_request(session, "POST", path, **binding)
+            headers.update({HEADER_SESSION: sid, HEADER_OFFSET: str(offset + wrong_offset),
+                            "Content-Type": "application/octet-stream", "X-HyperADE-Content-SHA256": digest})
+            status, _, raw = self.request("POST", path, body, headers)
+            if replay:
+                self.assertEqual(self.request("POST", path, body, headers)[0], 401)
+            return status, decode_json(raw)
+
+        self.assertEqual(upload(0, first[:-1] + b"z", first)[0], 400)
+        self.assertEqual(upload(0, first, first, wrong_offset=True)[0], 401)
+        self.assertEqual(upload(0, first, first)[1]["received"], len(first))
+        self.assertEqual(upload(len(first), middle, middle, mode="query", wrong_offset=True)[0], 400)
+        self.assertEqual(upload(len(first), middle, middle, mode="query")[0], 200)
+        offset = len(first) + len(middle)
+        self.assertEqual(upload(offset, b"nope", last, mode="gateway")[0], 400)
+        status, reply = upload(offset, last, last, mode="gateway", replay=True)
+        self.assertEqual((status, reply["received"]), (200, len(whole)))
+        payload = {"session_id": sid}
+        self.assertEqual(self.json("POST", base + "/finish", payload, session=session)[0], 201)
+        self.assertEqual((self.drop / "sample.txt").read_bytes(), whole)
+        self.assertEqual(self.json("GET", base + "/recent", session=session)[1]["files"][0]["name"], "sample.txt")
+        _, pending = self.json("POST", base + "/init", {"name": "other.txt", "size": 2}, session=session)
+        self.assertEqual(self.json("POST", base + "/cancel", {"session_id": pending["session_id"]},
+                                   session=session), (200, {"ok": True}))
+        self.assertFalse(list(self.drop.glob("*.part")))
+
+    def test_ip_denied_even_with_forwarded_ip(self):
+        self.start_server(allowed_cidrs=("100.64.0.0/10",))
+        self.assertEqual(self.request("GET", BASE + "/health", headers={"X-Forwarded-For": "100.64.0.2"})[0], 403)
+
+    def test_header_and_body_limits(self):
+        self.start_server()
+        self.assertEqual(self.request("GET", BASE + "/health", headers={"X-Large": "x" * 17000})[0], 431)
+        headers = {"Content-Length": str((25 << 20) + 1), "Content-Type": "application/octet-stream"}
+        self.assertEqual(self.request("POST", BASE + "/media", headers=headers)[0], 413)
+        self.assertEqual(self.request("POST", BASE + "/drop/chunk", headers={"Transfer-Encoding": "chunked"})[0], 400)
+
+    def test_stable_paired_identity(self):
+        # Inject the stable seed on systems where this daemon never stores a plaintext private key.
+        config = {"private_seed": bytes(32)} if os.name == "nt" else {}
+        kwargs = dict(data_dir=self.root / "state", adapters={}, drop_enabled=False, **config)
+        first = NodeApp("desk", "Desk", **kwargs)
+        first.redeem_pairing_code(first.issue_pairing_code().code, self.peer)
+        first.close()
+        second = NodeApp("desk", "Desk", **kwargs)
+        self.addCleanup(second.close)
+        self.assertEqual(first.public_key, second.public_key)
+        if os.name != "nt":
+            self.assertEqual((first.data_dir / "node.key").stat().st_mode & 0o777, 0o600)
+        client = ClientHandshake("client", "desk", self.seed, parse_public_key(second.public_key), SessionStore())
+        self.assertIsNotNone(client.finish(ServerHello(**second.accept_handshake(asdict(client.hello)))))
+
+    def test_plugin_and_shared_event_cursor(self):
+        plugins = PluginRegistry()
+        plugin = object()
+        plugins.register("example-hook", plugin)
+        self.assertIs(plugins.get("example-hook"), plugin)
+        with self.assertRaises(ValueError):
+            plugins.register("example-hook", object())
+        second = DummyAdapter(self.artifact, "agy-acp")
+        app = NodeApp("desk", data_dir=self.root / "state", drop_enabled=False, plugins=plugins,
+                      adapters={"codex": self.adapter, "agy-acp": second})
+        self.addCleanup(app.close)
+        self.assertIs(app.plugins.get("example-hook"), plugin)
+        stop = Event()
+        stream = app.stream_events(heartbeat_seconds=0.02, stop_event=stop)
+        for aid in ("codex", "agy-acp"):
+            app.start_turn(aid, {"prompt": "fixture"})
+            deadline = monotonic() + 2
+            while monotonic() < deadline:
+                event = next(stream)
+                if event is not None:
+                    break
+            self.assertIsNotNone(event)
+            self.assertEqual((event.seq, event.node_id, event.adapter_id), (1 if aid == "codex" else 2, "desk", aid))
+        resumed = app.stream_events(since_seq=1)
+        self.assertEqual(next(resumed).seq, 2)
+        stop.set()
+        with self.assertRaises(StopIteration):
+            next(stream)
+        app.close()
+        with self.assertRaises(StopIteration):
+            next(resumed)
+
+    def test_background_discovery_does_not_block_health(self):
+        registry = PluginRegistry()
+        entered, release, ready = Event(), Event(), Event()
+
+        def delayed(*, node_id):
+            self.assertEqual(node_id, "desk")
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("Test never released discovery")
+            return self.adapter
+
+        second = DummyAdapter(self.artifact, "agy-acp")
+        third = DummyAdapter(self.artifact, "claude-code")
+
+        def last(*, node_id):
+            ready.set()
+            return third
+
+        registry.register("adapter:codex", delayed)
+        registry.register("adapter:agy-acp", lambda **_: second)
+        registry.register("adapter:claude-code", last)
+        app = NodeApp("desk", data_dir=self.root / "state", drop_enabled=False, plugins=registry)
+        self.addCleanup(app.close)
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(2))
+        self.assertEqual(app.health()["adapters"], {})
+        release.set()
+        self.assertTrue(ready.wait(2))
+        adapters = app.health()["adapters"]
+        self.assertIn("codex", adapters)
+        self.assertIn("agy-acp", adapters)
+        self.assertEqual(self.adapter.health_calls, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
