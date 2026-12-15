@@ -28,6 +28,7 @@ from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
 
+from . import __version__
 from .extensions import NodeExtensions
 from .plugins import PluginRegistry
 from .routes import dispatch, split_target
@@ -206,7 +207,7 @@ class NodeEventBus:
 
 class NodeApp:
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
-                 allowed_roots=(), adapters=None, private_seed=None, public_key=None,
+                 allowed_roots=None, adapters=None, private_seed=None, public_key=None,
                  allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
@@ -243,8 +244,10 @@ class NodeApp:
         self._sessions = sessions = mesh.SessionStore()
         self._acceptor = mesh.SessionAcceptor(node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
+        if allowed_roots is None:
+            allowed_roots = (self.data_dir / "artifacts",)
         self.artifacts, self.events = ArtifactStore(allowed_roots, node_id=node_id), NodeEventBus(node_id)
-        self.drop_dir = Path(drop_dir if drop_dir is not None else Path.home() / "Downloads").absolute()
+        self.drop_dir = Path(drop_dir if drop_dir is not None else self.data_dir / "drop").absolute()
         if self.drop_enabled and not self.drop_dir.exists():
             parent = next((p for p in self.drop_dir.parents if p.exists() or p.is_symlink()), None)
             if not all(map(plain_segment, self.drop_dir.parts[1:])) or not is_plain_local(parent):
@@ -257,7 +260,7 @@ class NodeApp:
         self._receipts, self._pending = {}, {}
         self.extensions = None
         if adapters is None:
-            Thread(target=self._discover, daemon=True).start()
+            Thread(target=self.discover_adapters, daemon=True).start()
         else:
             try:
                 for aid, adapter in adapters.items():
@@ -270,7 +273,8 @@ class NodeApp:
         if ext_dirs:
             self.extensions = NodeExtensions(self, ext_dirs)
 
-    def _discover(self):
+    def discover_adapters(self, *, skip_agy_permissions=False):
+        """Register defaults in order; only the embedding Hub opts into permission bypass."""
         from importlib import import_module
         from .discovery import optional_adapters
 
@@ -280,9 +284,12 @@ class NodeApp:
             if self._closed.is_set():
                 break
             try:
+                options = {}
                 if factory is None:
                     factory = getattr(import_module("hyperade_adapter_" + aid.replace("-", "_")), defaults[aid])
-                self._attach(aid, factory(node_id=self.node_id))
+                    if aid == "agy-acp" and skip_agy_permissions:
+                        options["skip_permissions"] = True
+                self._attach(aid, factory(node_id=self.node_id, **options))
             except Exception:  # noqa: BLE001 - Optional adapters fail independently.
                 _LOG.warning("Adapter discovery failed for %s", aid)
         if not self._closed.is_set():
@@ -370,10 +377,16 @@ class NodeApp:
         self.events.wake()
         return {"revoked": True, "peer_id": peer_id, "revoked_sessions": count}
 
+    def public_health(self):
+        """Discovery only. Never read adapter state or telemetry on this path."""
+        return {"ok": True, "node_id": self.node_id, "name": self.name,
+                "protocol_version": 1, "version": __version__}
+
     def health(self):
+        """Full snapshot for trusted in-process callers and session-authenticated /status."""
         extensions = self.extensions.snapshot() if self.extensions is not None else {}
         with self._lock:
-            return {"ok": True, "node_id": self.node_id, "name": self.name, "icon": self.icon,
+            return {**self.public_health(), "icon": self.icon,
                     "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy(self._health),
                     "extensions": extensions}
 

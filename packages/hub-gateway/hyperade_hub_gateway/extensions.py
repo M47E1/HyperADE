@@ -1,5 +1,6 @@
 """Hub extension lifecycle and authenticated, confined UI assets."""
 
+import gzip
 from pathlib import Path
 from urllib.parse import quote
 
@@ -11,7 +12,7 @@ from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_ext_
 from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRegistry, resolve_ext_dirs
 from hyperade_protocol.extensions import extension_subpath
 
-from .assets import TEXT_TYPES, THEME_TYPES, safe_read
+from .assets import TEXT_TYPES, THEME_TYPES, _gzip_ok, safe_read
 from .remote import reply
 
 _ASSET_TYPES = {ext: TEXT_TYPES[ext] for ext in (".js", ".mjs", ".css", ".json")}
@@ -86,7 +87,7 @@ class HubExtensions(ExtensionRegistry):
         self._ui_roots = {row["id"]: self._contexts[row["id"]].ext_dir
                           for row in self._rows if row["status"] == "active" and "ui" in row}
 
-    def asset(self, ext_id, relative):
+    def asset(self, ext_id, relative, accept_encoding=""):
         root = self._ui_roots.get(validate_ext_id(ext_id))
         if root is not None:
             try:
@@ -97,5 +98,10 @@ class HubExtensions(ExtensionRegistry):
                 headers = {"Content-Type": mime, "X-Content-Type-Options": "nosniff", "Cache-Control": "no-cache"}
                 if mime == "image/svg+xml":
                     headers["Content-Security-Policy"] = SVG_CSP
+                if Path(relative).suffix.lower() in TEXT_TYPES:
+                    headers["Vary"] = "Accept-Encoding"
+                    if _gzip_ok(accept_encoding):
+                        data = gzip.compress(data, compresslevel=6, mtime=0)
+                        headers["Content-Encoding"] = "gzip"
                 return 200, headers, data
         return reply({"error": "not_found"}, 404)

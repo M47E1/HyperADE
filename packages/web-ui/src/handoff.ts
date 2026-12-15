@@ -2,6 +2,7 @@ import type { MediaReceipt } from './types';
 
 export interface QueuedHandoff extends MediaReceipt {
   targetNode: string;
+  targetAdapter?: string;
   mime?: string;
   mode?: string;
 }
@@ -19,8 +20,10 @@ export function subscribeHandoffs(fn: () => void): () => void {
   return () => { listeners.delete(fn); };
 }
 
-export function takeHandoffs(targetNode: string): QueuedHandoff[] {
-  const matched = pending.filter(row => row.targetNode === targetNode);
-  if (matched.length) pending = pending.filter(row => row.targetNode !== targetNode);
+export function takeHandoffs(targetNode: string, targetAdapter?: string): QueuedHandoff[] {
+  const match = (row: QueuedHandoff) =>
+    row.targetNode === targetNode && (!row.targetAdapter || !targetAdapter || row.targetAdapter === targetAdapter);
+  const matched = pending.filter(match);
+  if (matched.length) pending = pending.filter(row => !match(row));
   return matched;
 }

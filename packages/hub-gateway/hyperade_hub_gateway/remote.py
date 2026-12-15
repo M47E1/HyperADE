@@ -114,11 +114,13 @@ class _Connection(http.client.HTTPConnection):
 class RemoteNode:
     def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4, on_connection_change=None):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
-        self.adapters = {aid: aid for aid in peer["adapters"]}
+        # Registry adapter IDs are a routing policy, not installation evidence.
+        self.adapters = {}
         self.extensions = {}
+        self.drop_enabled = False
         self.connected = False
         self._on_connection_change = on_connection_change
-        configured = set(self.adapters)
+        configured = set(peer["adapters"])
         self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
@@ -195,7 +197,7 @@ class RemoteNode:
         health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
         if health:
             validate_adapter_id(health[1])
-            target = PREFIX + "/health"  # Wave 3A exposes all adapter health in one node-wide snapshot.
+            target = PREFIX + "/status"
         kind = target.split("?")[0].split("/")[4] if target.startswith(PREFIX + "/artifacts/") else None
         if metadata:
             # Reuse the SSE session, but never make SSE wait on a metadata handshake or socket.
@@ -263,19 +265,23 @@ class RemoteNode:
                 raise ValueError("Expected node JSON")
             value = decode_json(_bounded(response, JSON_LIMIT), max_bytes=JSON_LIMIT)
             if health:
+                self._validate_snapshot(value)
                 value = value["adapters"].get(health[1])
-                if value is None:
+                if not isinstance(value, dict):
                     return reply({"error": "not_found"}, 404)
             return reply(value, response.status)
 
-    def refresh_adapters(self, *, metadata=False):
-        status, _, raw = self.request("GET", PREFIX + "/health", {}, None, metadata=metadata)
-        if status != 200:
-            raise ValueError("Node health unavailable")
-        value = decode_json(raw, max_bytes=JSON_LIMIT)
+    def _validate_snapshot(self, value):
         if (not isinstance(value, dict) or value.get("node_id") != self.peer["id"] or
                 value.get("public_key") != self.peer["public_key"] or not isinstance(value.get("adapters"), dict)):
             raise ValueError("Invalid peer adapter snapshot")
+
+    def refresh_adapters(self, *, metadata=False):
+        status, _, raw = self.request("GET", PREFIX + "/status", {}, None, metadata=metadata)
+        if status != 200:
+            raise ValueError("Node status unavailable")
+        value = decode_json(raw, max_bytes=JSON_LIMIT)
+        self._validate_snapshot(value)
         adapters = {}
         for aid, row in value["adapters"].items():
             try:
@@ -284,7 +290,6 @@ class RemoteNode:
                 continue
             if isinstance(row, dict) and (self.allowlist is None or aid in self.allowlist):
                 adapters[aid] = dict(row, id=aid)
-        self.adapters = adapters
         extensions = {}
         received = value.get("extensions")
         if isinstance(received, dict):
@@ -294,7 +299,8 @@ class RemoteNode:
                     extensions[ext_id] = validate_ext_telemetry(snapshot)
                 except (ValueError, TypeError):
                     continue
-        self.extensions = extensions
+        self.adapters, self.extensions = adapters, extensions
+        self.drop_enabled = value.get("drop_enabled") is True
 
     def schedule_adapters(self):
         if self.stopped.is_set() or time.monotonic() < self._next_refresh or not self._refresh_lock.acquire(False):

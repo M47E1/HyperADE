@@ -308,7 +308,7 @@ export const Card=memo(function Card({id,family,title,code,sub,active,status,pha
  </article>
 })
 
-type Link={from:string;to:string;color:string;live:boolean;rail?:boolean}
+type Link={from:string;to:string;color:string;live:boolean;rail?:boolean;offset?:number}
 const touches=(l:Link,id:string|null)=>id===l.from||id===l.to
 const nodeAt=(el:EventTarget|null)=>el instanceof Element?el.closest<HTMLElement>('[data-node]')?.dataset.node??null:null
 
@@ -334,7 +334,7 @@ export function beamGeo(l:Link,a:DOMRect,z:DOMRect,b:DOMRect,stacked:boolean){
  let y=a.top-b.top+a.height/2,ty=z.top-b.top+z.height/2
  if(l.to==='ts')y=Math.max(a.top-b.top+10,Math.min(a.bottom-b.top-10,ty))
  if(l.from==='ts')ty=Math.max(z.top-b.top+10,Math.min(z.bottom-b.top-10,y))
- const mid=outside?Math.max(x,tx)+8:(x+tx)/2
+ const mid=(outside?Math.max(x,tx)+8:(x+tx)/2)+(l.offset??0)
  let d:string
  if(l.rail){
   const r=Math.min(8,Math.abs(mid-x),Math.abs(tx-mid),Math.abs(ty-y)/2)
@@ -362,9 +362,10 @@ export const Beams=memo(function Beams({links,focusedNode}:{links:Link[];focused
  const svg=useRef<SVGSVGElement>(null),[paths,setPaths]=useState<(Link&{d:string;x:number;y:number;tx:number;ty:number})[]>([])
  const reduced=useReducedMotion()
  useLayoutEffect(()=>{const box=svg.current?.parentElement;if(!box)return; let raf=0,follow=0
- const nodes=new Map(Array.from(box.querySelectorAll<HTMLElement>('[data-node]'),el=>[el.dataset.node,el]))
  const stacked=window.matchMedia('(max-width:890px)')
- function draw(){if(!box)return;const b=box.getBoundingClientRect();const result=links.flatMap(l=>{
+ function draw(){if(!box)return;const b=box.getBoundingClientRect();
+  const nodes=new Map(Array.from(box.querySelectorAll<HTMLElement>('[data-node]'),el=>[el.dataset.node,el]))
+  const result=links.flatMap(l=>{
    const pick=(id:string)=>id==='ts'?nodes.get(id)?.querySelector<HTMLElement>('.orb')??nodes.get(id):nodes.get(id)
    const a=pick(l.from),z=pick(l.to)
    return a&&z?[{...l,...beamGeo(l,a.getBoundingClientRect(),z.getBoundingClientRect(),b,stacked.matches)}]:[]

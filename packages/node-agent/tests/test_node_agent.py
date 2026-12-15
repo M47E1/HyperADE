@@ -176,7 +176,7 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("POST", BASE + "/handshake", payload)[0], 401)
         return session
 
-    def test_sample_extension_requires_session_and_publishes_health(self):
+    def test_sample_extension_requires_session_and_publishes_only_in_status(self):
         sample = Path(__file__).resolve().parents[3] / "examples/sample-extension"
         app = self.start_server(ext_dirs=(sample,))
         path = BASE + "/ext/hello-warroom/info"
@@ -191,21 +191,64 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.request("POST", path, headers={"Content-Length": str((1 << 20) + 1)})[0], 413)
         deadline = monotonic() + 3
         while monotonic() < deadline:
-            status, health = self.json("GET", BASE + "/health")
+            status, health = self.json("GET", BASE + "/status", session=session)
             if health["extensions"]:
                 break
             sleep(.01)
         self.assertEqual((status, health["extensions"]["hello-warroom"]["status"]), (200, "sample"))
+        self.assertTrue(health["drop_enabled"])
+        self.assertIn("codex", health["adapters"])
+        with patch.object(app.extensions, "snapshot", side_effect=AssertionError("public read of telemetry")):
+            self.assertEqual(self.json("GET", BASE + "/health"), (200, {
+                "ok": True, "node_id": "desk", "name": "Desk", "version": "0.3.5", "protocol_version": 1}))
         self.assertTrue((app.data_dir / "ext" / "hello-warroom").is_dir())
+
+    def test_status_requires_fresh_session_mac_not_legacy_diagnostic_signature(self):
+        app = self.start_server(drop_enabled=False)
+        path = BASE + "/status"
+        self.assertEqual(self.json("GET", path)[0], 401)
+        self.pair(app)
+        self.assertEqual(self.json("GET", path, headers=sign_request("client", self.seed, "GET", path))[0], 401)
+        signed = sign_session_request(self.handshake(app), "GET", path)
+        status, snapshot = self.json("GET", path, headers=signed)
+        self.assertEqual((status, snapshot["version"], snapshot["protocol_version"]), (200, "0.3.5", 1))
+        self.assertEqual(snapshot["public_key"], app.public_key)
+        self.assertIs(snapshot["drop_enabled"], False)
+        self.assertEqual(snapshot["extensions"], {})
+        self.assertEqual(snapshot["icon"], "chip")
+        self.assertEqual(snapshot["adapters"]["codex"], {
+            "id": "codex", "display_name": "Dummy", "online": True, "capabilities": self.adapter.capabilities})
+        self.assertEqual(self.json("GET", path, headers=signed)[0], 401)
+
+    def test_cli_receive_and_artifact_roots_default_and_override(self):
+        from hyperade_node_agent.__main__ import main
+
+        for custom in (False, True):
+            data = self.root / ("custom" if custom else "default")
+            argv = ["node", "--data-dir", str(data)]
+            if custom:
+                argv += ["--drop-dir", str(self.drop), "--artifact-root", str(data / "first"),
+                         "--artifact-root", str(data / "second")]
+            with self.subTest(custom=custom), patch.object(sys, "argv", argv), \
+                    patch("hyperade_node_agent.__main__.NodeServer") as server, \
+                    patch.object(NodeApp, "discover_adapters"):
+                main()
+                app = server.call_args.args[0]
+                self.addCleanup(app.close)
+                self.assertEqual(app.drop_dir, self.drop if custom else data / "drop")
+                self.assertTrue(app.drop_dir.is_dir())
+                self.assertEqual(app.artifacts.allowed_roots, (data / "first", data / "second") if custom
+                                 else (data / "artifacts",))
+        disabled = NodeApp(data_dir=self.root / "empty", adapters={}, allowed_roots=())
+        self.addCleanup(disabled.close)
+        self.assertEqual(disabled.artifacts.allowed_roots, ())
 
     def test_loopback_lifecycle_and_replay(self):
         app = self.start_server()
         status, health = self.json("GET", BASE + "/health")
-        self.assertEqual(health["extensions"], {})
+        self.assertEqual(set(health), {"ok", "node_id", "name", "protocol_version", "version"})
         first_socket = self.conn.sock
-        self.assertEqual((status, health["node_id"], health["icon"]), (200, "desk", "chip"))
-        self.assertEqual(health["adapters"]["codex"], {
-            "id": "codex", "display_name": "Dummy", "online": True, "capabilities": self.adapter.capabilities})
+        self.assertEqual((status, health["node_id"]), (200, "desk"))
         self.assertEqual(self.json("GET", BASE + "/health"), (200, health))
         self.assertIs(self.conn.sock, first_socket)
         self.assertEqual(self.adapter.health_calls, 1)

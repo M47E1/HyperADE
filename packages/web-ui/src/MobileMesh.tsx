@@ -83,4 +83,3 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
   </div>
  </section>
 })
-

@@ -126,12 +126,12 @@ def validate_extension_manifest(value: object) -> dict:
         if not isinstance(slots, list) or not 1 <= len(slots) <= 16:
             raise ValueError("Invalid extension slots")
         for slot in slots:
-            _record(slot, "kind", "id label icon position node_scope order badge_endpoint")
+            _record(slot, "kind", "id label short_label icon position node_scope order badge_endpoint")
             if slot["kind"] not in UI_SLOT_KINDS:
                 raise ValueError("Invalid slot kind")
             if "id" in slot:
                 validate_ext_id(slot["id"])
-            for key, limit in (("label", 40), ("icon", 32)):
+            for key, limit in (("label", 40), ("short_label", 16), ("icon", 32)):
                 if key in slot:
                     _text(slot[key], limit)
             if "position" in slot and slot["position"] not in ("before_agents", "after_agents"):

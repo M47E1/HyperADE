@@ -22,8 +22,9 @@ class OptionalAdaptersTest(unittest.TestCase):
                 root = Path(folder).resolve()
                 app = NodeApp(data_dir=root, drop_enabled=False, adapters={})
                 try:
-                    app._discover()
+                    app.discover_adapters()
                     adapters = app.health()["adapters"]
+                    self.assertEqual(list(adapters)[:3], ["codex", "agy-acp", "claude-code"])
                     expected = {"codex", "agy-acp", "claude-code"}
                     if installed:
                         expected |= {"opencode", "pi-rpc", "kimi-code", "extra"}

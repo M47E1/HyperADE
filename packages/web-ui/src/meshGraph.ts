@@ -51,7 +51,13 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
     for (const [j, agent] of node.adapters.entries()) {
       const name = agentDisplay(agent.id, agent.display_name), live = data.running(node, agent), card = cardId(node, agent);
       const agentColor = spriteFamily(agent.id)[1], demoWire = data.demo && linked && local && agent.id === 'codex';
-      const [ax, ay] = anchors[j] ?? [x + (j - 1) * (mobile ? 56 : 90), y + (mobile ? 28 : 96)];
+      const base = anchors[j];
+      const shiftX = !local && peerIndex > 0 ? (peerIndex % 2 ? -24 : 24) : 0;
+      const shiftY = !local && peerIndex > 0 ? peerIndex * (mobile ? 10 : 18) : 0;
+      const rawX = (base ? base[0] : x + (j - 1) * (mobile ? 46 : 74)) + shiftX;
+      const rawY = (base ? base[1] : y + (mobile ? 26 : 86)) + shiftY;
+      const ax = Math.max(mobile ? 28 : 54, Math.min(mobile ? 332 : 906, rawX));
+      const ay = Math.max(mobile ? 18 : 34, Math.min(mobile ? 158 : 386, rawY));
       nodes.push({ id: card, x: ax, y: ay,
         label: (mobile ? compactNames.get(agent.id) : undefined) ?? trim(name, mobile ? 10 : 14),
         sub: name + ' · ' + (live ? (data.simulated(node,agent) ? '演示运行' : '已观测运行') : availability(node)),

@@ -1,7 +1,7 @@
 <h1 align="center">HyperADE</h1>
 
 <p align="center">
-  <strong>Lightweight multi-machine AI Agent control room + 100 GiB LAN file drop.</strong><br/>No Docker. No Electron. Zero required pip packages. Run one cockpit across the machines you already own.
+  <strong>One control plane for local GPU workloads and AI agents.</strong><br/>Run it across a GPU workstation, a portable secondary device, and a mobile PWA. Switch local models, coordinate agents, take over customer conversations, and move files up to 100 GiB over your private network.
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.60%20MiB-Windows%20Portable-334155" alt="2.60 MiB Windows Portable" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.95%20MiB-Windows%20Portable-334155" alt="2.95 MiB Windows Portable" /></a>
 </p>
 
 <p align="center">
@@ -18,8 +18,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.svg" />
-    <img src="docs/hero-light.svg" alt="HyperADE dual-node Tailscale mesh visual" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png" />
+    <img src="docs/hero-light.png" alt="HyperADE v0.3.5 War-Room HUD desktop and mobile interface" width="100%" />
   </picture>
 </p>
 
@@ -27,15 +27,23 @@
 
 ## Why HyperADE?
 
-Running coding agents across a workstation, a spare laptop, and your phone usually drags in Docker stacks, Electron shells, or fragile terminal forwarding. **HyperADE** keeps every machine symmetric and featherweight:
+In a **full production deployment**, HyperADE gives you one place to run local AI workloads, coordinate agents, and pick up work from another device without moving your models to the cloud.
 
-- **One cockpit for desktop and mobile:** Follow sessions, stop or steer supported runs, and answer approvals with the choices offered by the agent. Pending approvals are visible across known live threads; returning to the page or regaining connectivity triggers a resync.
-- **Projects, models, and chat attachments:** Create a project under a node workspace with optional Git initialization. Choose a model and reasoning effort where the adapter supports them, or keep its defaults. Attach files or images by picking, dropping, or pasting an image (up to eight files per turn, 25 MiB each).
-- **Safe writes and process cleanup:** A per-thread write lease and sequence check protect against conflicting browser writes. Agents use OS process-tree supervision (Windows Job Objects or POSIX process groups); supported steering is either native or stop-and-resume, as indicated in the composer.
-- **Zero-dependency Python 3.10+ core:** Both `hub-gateway` and `node-agent` run on pure Python standard library (`dependencies = []`) — no containers, no virtualenvs, no heavy frameworks.
-- **Symmetric multi-machine Tailscale mesh:** Auto-discover tailnet peers, pair in 60 seconds with a 6-digit one-time code, complete a **1-RTT Ed25519 + X25519** forward-secret handshake, then authenticate every request with C-accelerated **HMAC-SHA256**.
-- **100 GiB LAN Drop v2 & sandboxed previews:** Upload in 8 MiB chunks and resume interrupted transfers from the receiver's confirmed offset while the session remains active. An unconfirmed finish is not shown as success. Preview HTML and images under strict CSP and sandboxing.
-- **Built-in LIVE DEMO & custom theming:** Explore the full UI in seconds with zero CLI logins required; switch between flat dark/light presets, upload local wallpapers and node icons, or toggle an optional community companion sprite pack.
+- **One control plane across three devices:** Dispatch and monitor work from a GPU workstation, a portable secondary device, or the mobile PWA commander. The phone is a control surface, not just a status display.
+- **Hot-swappable GPU model slots:** Switch between self-hosted LLMs, commercial customer-service RAG, and local audio/video generation. A mutex and a switch queue serialize model changes so competing workloads cannot claim the same GPU at once.
+- **Live agent topology and telemetry:** Coordinate Codex, Antigravity (`agy-acp`), Claude Code, and DSH across devices. A silent background sentinel under 10 MB supports real-time monitoring, including hardware and audio telemetry.
+- **Live customer-service takeover:** Switch an active conversation between AI and human handling. Both modes share persistent anti-resend write locks; a missing delivery receipt leaves the send unconfirmed and never triggers an automatic resend.
+- **Briefings and 100 GiB LAN Drop:** Deduplicated briefings keep devices in sync without repeating the same updates. Drop v2 transfers up to **100 GiB per file** in 8 MiB chunks by default, resumes from the receiver's confirmed offset while the session is active, and sandboxes HTML and image previews.
+- **Lightweight native runtime:** A native Windows WebView2 shell and mobile PWA, with no Electron, no Docker, and zero required pip packages for the control-plane runtime. The production warm-path figure is **P95 < 0.3 ms**; it is not an end-to-end latency measurement or a result from the v0.2 table below.
+- **Private, zero-trust mesh:** Node-to-node traffic stays on Tailscale. Windows device identity uses hardware-backed **RSA-3072** via Windows CNG; mesh peers use a **1-RTT Ed25519 + X25519** handshake and **HMAC-SHA256** request authentication. Cloudflare Access gates mobile sign-in with OTP and JWT validation. No HyperADE service ports are exposed to the public internet.
+
+### What this MIT open-core repository ships (v0.3.5)
+
+The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
+
+Use the bundled UI to follow sessions, inspect read-only Git diffs, steer or stop supported runs, and handle approvals. Model and reasoning settings depend on the adapter; project creation and chat attachments are available. Per-thread write leases protect against conflicting writes. LIVE DEMO uses simulated nodes and requires no agent login.
+
+The diagram, v0.3.5 measurements, and quickstart below describe the open-core bundle.
 
 ```mermaid
 flowchart LR
@@ -47,16 +55,16 @@ flowchart LR
     Remote --> RemoteAgents["Remote CLI adapters"]
 ```
 
-## Small by design, measured at v0.2
+## Small by design, measured at v0.3.5
 
-| Measure | HyperADE (v0.2 measured) | Heavyweight reference |
+| Measure | HyperADE (v0.3.5 measured) | Heavyweight reference |
 | --- | --- | --- |
-| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
-| Web UI bundle (gzip) | **19.40 KiB** entry JS · **23.44 KiB** entry JS + CSS · **31.26 KiB** entry + default `Commander` route (budget `< 60 KiB`) | Preact + Vite; 4 lazy route chunks |
-| Windows desktop package | **2.60 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all adapters + Web UI); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
-| Mesh control-plane handshake | **13.56 ms** stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
-| Mesh data-plane auth | **15.5 µs/op** C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |
-| Drop v2 streaming | **2,409 MiB/s** local 64 MiB streaming benchmark; up to **100 GiB/file**, **8 MiB** chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
+| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
+| Web UI bundle (gzip) | **40.24 KiB** entry JS + CSS · **55.62 KiB** desktop board · **56.99 KiB** mobile topology · **57.71 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
+| Windows desktop package | **2.95 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all 18 modules + Web UI + license notices); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
+| Mesh control-plane handshake | **13.56 ms** (v0.2 baseline) stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
+| Mesh data-plane auth | **15.5 µs/op** (v0.2 baseline) C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |
+| Drop v2 streaming | **2,409 MiB/s** (v0.2 local 64 MiB benchmark); up to **100 GiB/file**, **8 MiB** chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
 
 *Measured on Python 3.10.11 with zero third-party pip packages (`python -S`). Windows portable size excludes system-installed .NET 8 Desktop Runtime, WebView2 Evergreen Runtime, and Python. The shell verifies loopback Nonce/Proof before exchanging a one-use browser ticket and supervises its spawned Hub inside a Windows Job Object for clean child-tree exit.*
 
@@ -93,7 +101,7 @@ $ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_pack
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
-> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` to assemble the **2.60 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
+> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` (or `scripts/package-win.ps1 -Commercial` for a zero-sprite MIT commercial build) to assemble the **2.95 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
 
 ## Tailscale auto-discovery + 6-digit pairing
 
@@ -104,7 +112,7 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. In the Hub's **Mesh** view (`节点组网`), pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`).
+3. In the Hub's **Topology** view (`多机拓扑图`), open **Tailscale 发现与配对** from the center Patch Bay, pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`).
 4. Confirm the peer's Ed25519 public key out of band. Both Hub (`identity/`) and Node Agent (`node.key`, protected by Windows DACL or POSIX `0600`) persist their identities across restarts automatically.
 5. To end a pairing, use **Revoke & Unpair** (`解除配对`). The Hub always removes its local pairing on success; if the peer is unreachable, remote revocation is not confirmed.
 
@@ -135,4 +143,4 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 ## License & artwork notice
 
 - **Source code:** [MIT License](LICENSE).
-- **Optional companion sprites (`packages/web-ui/public/theme/sprites/`):** Off by default and **excluded from MIT**. Derived from [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)) and original character art by **ZipZipPipe（胖次狐）** / **上善无形** — **non-commercial use only**. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md) for full attribution and commercial-build exclusion instructions.
+- **Optional companion sprites (`packages/web-ui/public/theme/sprites/`):** Enabled by default in standard non-commercial builds (can be toggled off in Appearance settings) and **excluded from MIT**. Derived from [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)) and original character art by **ZipZipPipe（胖次狐）** / **上善无形** — **non-commercial use only**. For commercial redistribution under MIT, build with `npm run build:commercial` or `scripts/package-win.ps1 -Commercial`, which strips all sprites and disables built-in sprite loading. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md) for full attribution.

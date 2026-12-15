@@ -253,7 +253,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):
                 ext_id, sep, relative = path[len("/api/ext-assets/"):].partition("/")
-                return self._send(hub.extensions.asset(ext_id, relative)) if sep else self._deny(404, "not_found")
+                if not sep:
+                    return self._deny(404, "not_found")
+                return self._send(hub.extensions.asset(ext_id, relative, self._one("Accept-Encoding", "")))
             if path == "/api/mesh/discover":
                 return self._send(reply(hub.discover_nodes()))
             if path == "/api/theme":

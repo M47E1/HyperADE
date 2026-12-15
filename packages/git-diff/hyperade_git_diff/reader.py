@@ -2,6 +2,7 @@
 
 import codecs
 import difflib
+import json
 import math
 import os
 import re
@@ -16,6 +17,8 @@ from .policy import is_sensitive_path, relative_path, target_info, workspace_pat
 
 _METADATA_LIMIT = 16 * 1024 * 1024
 _UNTRACKED_LIMIT = 1024 * 1024
+# Leave space below 1 MiB for the node's workspace fields, well below the Hub's 4 MiB.
+_JSON_LIMIT = (1 << 20) - (64 << 10)
 _CONFLICT = frozenset(("DD", "AU", "UD", "UA", "DU", "AA", "UU"))
 _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative",
          "--submodule=short", "--ignore-submodules=all", "--find-renames",
@@ -164,6 +167,11 @@ def _limit(value, minimum=0):
     return value
 
 
+def _json_size(value):
+    # Match the compact UTF-8 wire encoding, including escapes, without a protocol dependency.
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
     _limit(max_files)
     git = _Git(workspace_path(workspace), timeout)
@@ -177,7 +185,7 @@ def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
     branch, entries = _status(git)
     result.update(branch=branch, head=head, unborn=head is None, dirty=bool(entries),
                   truncated=len(entries) > max_files)
-    for n, (path, old, x, y) in enumerate(entries):
+    for _, _, x, y in entries:
         if x + y == "??":
             counts["untracked"] += 1
         elif x + y in _CONFLICT:
@@ -185,10 +193,18 @@ def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
         else:
             counts["staged"] += x != " "
             counts["unstaged"] += y != " "
-        if n < max_files:
-            result["files"].append(dict(path=path, orig_path=old, index_status=x,
-                                        worktree_status=y, redacted=not (
-                                            _safe(git, path) and (old is None or _safe(git, old)))))
+    remaining = _JSON_LIMIT - _json_size(result)
+    if remaining < 0:
+        result.update(branch=None, head=None, truncated=True)
+        return result
+    for path, old, x, y in entries[:max_files]:
+        row = dict(path=path, orig_path=old, index_status=x, worktree_status=y,
+                   redacted=not (_safe(git, path) and (old is None or _safe(git, old))))
+        remaining -= _json_size(row) + 1
+        if remaining < 0:
+            result["truncated"] = True
+            break
+        result["files"].append(row)
     return result
 
 
@@ -326,11 +342,44 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
     if not repo:
         return result
 
+    # Reserve 20 digits per counter before Git fills in stats. Boolean flags
+    # can only shrink (false -> true). Charge patch text twice: row and aggregate.
+    remaining = _JSON_LIMIT - _json_size(result) - 40
+    budget = max_bytes
+
     def add(path, old=None, *, redacted=False, untracked=False):
+        nonlocal remaining
         entry = dict(path=path, orig_path=old, diff="", additions=0, deletions=0, binary=False,
                      redacted=redacted, truncated=False, untracked=untracked)
+        size = _json_size(entry) + 1 + 40
+        if size > remaining:
+            result["truncated"] = True
+            return None
+        remaining -= size
         result["files"].append(entry)
         return entry
+
+    def read_patch(entry, reader, *args):
+        nonlocal budget, remaining
+        reader(*args, entry, context_lines, min(budget, remaining // 2))
+        text = entry["diff"]
+        if not text:
+            return
+        size = 2 * (_json_size(text) - 2)
+        if size > remaining:
+            # Control characters can expand sixfold. Slice Unicode, never encoded JSON.
+            low, high = 0, len(text)
+            while low < high:
+                mid = (low + high + 1) // 2
+                if 2 * (_json_size(text[:mid]) - 2) <= remaining:
+                    low = mid
+                else:
+                    high = mid - 1
+            text = text[:low]
+            entry.update(diff=text, truncated=True)
+            size = 2 * (_json_size(text) - 2)
+        remaining -= size
+        budget -= len(text.encode("utf-8"))
 
     if selected is not None and is_sensitive_path(selected):
         add(selected, redacted=True)
@@ -338,7 +387,6 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
         rev = () if scope == "unstaged" else ("--cached",) if scope == "staged" else (
             git.head() or git.run("hash-object", "-t", "tree", "--stdin")[1].strip().decode("ascii"),
         )
-        budget = max_bytes
         candidates = {}
         for path, old, indirect in _candidates(git, rev):
             pair = (path, old)
@@ -349,23 +397,25 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
                 continue
             redacted = indirect or not _safe(git, path) or (old is not None and not _safe(git, old))
             entry = add(path, old, redacted=redacted)
+            if entry is None:
+                break
             if not redacted:
                 validated[path, old] = entry
         _tracked_stats(git, rev, validated)
         for entry in validated.values():
-            _tracked_patch(git, rev, entry, context_lines, budget)
-            budget -= len(entry["diff"].encode("utf-8"))
-        if include_untracked or selected is not None:
+            read_patch(entry, _tracked_patch, git, rev)
+        if not result["truncated"] and (include_untracked or selected is not None):
             _, entries = _status(git)
             for path, _, x, y in entries:
                 if x + y != "??" or selected is not None and path != selected:
                     continue
                 entry = add(path, redacted=not _safe(git, path), untracked=True)
+                if entry is None:
+                    break
                 if not entry["redacted"]:
-                    _untracked_patch(git, entry, context_lines, budget)
-                    budget -= len(entry["diff"].encode("utf-8"))
+                    read_patch(entry, _untracked_patch, git)
     files = result["files"]
     result.update(diff="".join(f["diff"] for f in files),
                   **{k: sum(f[k] for f in files) for k in ("additions", "deletions")},
-                  **{k: any(f[k] for f in files) for k in ("redacted", "binary", "truncated")})
+                  **{k: result[k] or any(f[k] for f in files) for k in ("redacted", "binary", "truncated")})
     return result

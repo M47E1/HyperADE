@@ -33,6 +33,8 @@ class BundleBuilderTests(unittest.TestCase):
         self.out = self.root / "output"
 
     def test_commercial_manifest_launchers_and_both_archives(self):
+        for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json"):
+            (self.web / "assets" / name).write_bytes(b"runtime only")
         manifest = build_portable(ROOT, self.out, web_dist=self.web, commercial=True, archive="both")
         self.assertTrue(manifest["commercial"])
         self.assertEqual(json.loads((self.out / "manifest.json").read_text(encoding="utf-8")), manifest)
@@ -41,6 +43,7 @@ class BundleBuilderTests(unittest.TestCase):
         self.assertTrue((self.out / "packages/hub-gateway/hyperade_hub_gateway/demo-web/index.html").is_file())
         rows = manifest["files"]
         names = [row["path"] for row in rows]
+        self.assertEqual([name for name in names if name.startswith("web-dist/assets/")], ["web-dist/assets/main.js"])
         for legal in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             self.assertIn(legal, names)
             self.assertEqual((self.out / legal).read_bytes(), (ROOT / legal).read_bytes())

@@ -110,18 +110,18 @@ export default function DropView() {
     size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName, nodeId: row.node }] : []);
   const directory = (recent?.files ?? []).map(file => ({ ...file, id: `file/${selected}/${file.name}`, time: file.mtime, node: node?.name, nodeId: selected }));
   const receipts = dropRecordRows(recordMode, delivered, directory, query) as (typeof delivered[number])[];
-  const agentNodes = nodes.filter(row => row.adapters.length > 0 && row.online !== false);
+  const agentNodes = nodes.filter(row => row.online !== false && row.adapters.some(a => a.online !== false && a.capabilities?.media !== false));
   const chosenTarget = agentNodes.find(row => row.id === handoffTarget) ?? agentNodes.find(row => row.id === selected) ?? agentNodes[0];
+  const chosenAdapter = chosenTarget?.adapters.find(a => a.online !== false && a.capabilities?.media !== false);
 
   async function sendToCommander(row: typeof delivered[number]) {
     const srcId = row.nodeId || selected;
-    if (!srcId || !chosenTarget || handoffBusy) return;
+    if (!srcId || !chosenTarget || !chosenAdapter || handoffBusy) return;
     setHandoffBusy(row.id); setError('');
     try {
       const saved = await handoffDrop({ source_node_id: srcId, target_node_id: chosenTarget.id, filename: row.name });
-      queueHandoff({ targetNode: saved.target_node_id, media_id: saved.media_id, name: saved.name, size: saved.size, mime: saved.mime, mode: saved.mode });
-      const firstAdapter = chosenTarget.adapters.find(a => a.online !== false) ?? chosenTarget.adapters[0];
-      if (firstAdapter) selectCommander({ node: chosenTarget.id, adapter: firstAdapter.id, workspace: '', thread: '' });
+      queueHandoff({ targetNode: saved.target_node_id, targetAdapter: chosenAdapter.id, media_id: saved.media_id, name: saved.name, size: saved.size, mime: saved.mime, mode: saved.mode });
+      selectCommander({ node: chosenTarget.id, adapter: chosenAdapter.id, workspace: '', thread: '' });
       location.hash = '#commander';
     } catch (err) { setError(errorText(err)); }
     finally { setHandoffBusy(''); }
@@ -157,7 +157,7 @@ export default function DropView() {
     <section class="readiness">
       <div class="read-link">
         <div class="read-device"><NodeIcon src={source && (icons?.[source.id] ?? source.icon)}/>
-          <div><b>{source?.name ?? '—'}</b><small>源节点</small></div></div>
+          <div><b>{source?.name ?? '当前终端'}</b><small>当前终端 / HUB</small></div></div>
         <div class="read-route"><b>{source?.id === node?.id && node ? 'LOCAL' : 'Tailscale'}</b>
           <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div><small>{route}</small></div>
         <div class="read-device sink"><NodeIcon src={node && (icons?.[node.id] ?? node.icon)}/>

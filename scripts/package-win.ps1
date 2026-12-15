@@ -21,7 +21,7 @@ function Copy-CleanTree($Source, $Destination) {
     $null = New-Item -ItemType Directory -Path $Destination -Force
     foreach ($child in Get-ChildItem -LiteralPath $Source -Force) {
         if ($child.Name -match '^(tests|__pycache__|node_modules|data|\.git|\.venv)$' -or
-            $child.Name -match '^(nodes\.json|\.env(\..*)?|state_5\.sqlite.*)$|\.(py[co]|token|key|pem|pfx|part)$') { continue }
+            $child.Name -match '^((nodes|notify|peers|workspaces)\.json|\.env(\..*)?|state_5\.sqlite.*)$|\.(py[co]|token|key|pem|pfx|part)$') { continue }
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked build input: $($child.FullName)" }
         $out = Join-Path $Destination $child.Name
         if ($child.PSIsContainer) { Copy-CleanTree $child.FullName $out }
@@ -53,6 +53,13 @@ if (-not (Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'WebView2Load
 }
 foreach ($doc in Get-ChildItem -LiteralPath $stage -File -Filter 'Microsoft.Web.WebView2.*.xml') {
     Remove-Item -LiteralPath $doc.FullName
+}
+foreach ($name in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+    $doc = Get-Item -LiteralPath (Join-Path $root $name) -Force
+    if ($doc.PSIsContainer -or ($doc.Attributes -band [IO.FileAttributes]::ReparsePoint) -or !$doc.Length) {
+        throw "Invalid distribution notice: $name"
+    }
+    Copy-Item -LiteralPath $doc.FullName -Destination (Join-Path $stage $name)
 }
 
 $packages = Join-Path $root 'packages'

@@ -7,13 +7,14 @@ $env:PYTHONPATH = (@(
     "packages/hub-gateway", "packages/node-agent", "packages/protocol", "packages/mesh-auth",
     "packages/loopback-auth", "packages/artifact-sandbox", "packages/drop-v2",
     "packages/notify", "packages/git-diff", "packages/qr-svg", "packages/ops-dx",
-    "packages/adapters/base", "packages/adapters/codex", "packages/adapters/claude-code"
+    "packages/adapters/base", "packages/adapters/acp", "packages/adapters/agy-acp",
+    "packages/adapters/codex", "packages/adapters/claude-code", "packages/adapters/dsh", "packages/adapters/pi-rpc"
 ) | ForEach-Object { Join-Path $PWD $_ }) -join [IO.Path]::PathSeparator
 
 python -B -m hyperade_hub_gateway --demo --web-dist packages/web-ui/dist --data-dir .\data
 ```
 
-- 不带 `--demo` 即为真实模式。没有 `nodes.json` 也能启动。内嵌 `NodeApp` 不启动第二个监听服务，默认启用可导入的 Codex、Claude Code 适配器。缺少 `hyperade_node_agent` 时，本机节点操作返回 `503 node_agent_unavailable`，演示和远端节点仍可用。演示不启动 CLI、不连接真实节点，Drop 不保存上传内容。
+- 不带 `--demo` 即为真实模式。没有 `nodes.json` 也能启动。内嵌 `NodeApp` 不启动第二个监听服务，依次注册 Codex、Antigravity ACP、Claude Code，再发现可选引擎。缺少 `hyperade_node_agent` 时，本机节点操作返回 `503 node_agent_unavailable`，演示和远端节点仍可用。演示不启动 CLI、不连接真实节点，Drop 不保存上传内容。
 - 先构建 `packages/web-ui/dist`，用 `--web-dist PATH` 服务同一套 Web UI。省略该参数时仅显示启动提示。其他参数是 `--listen HOST:PORT`（默认 `127.0.0.1:18089`）、`--config PATH`（默认 `DATA_DIR/nodes.json`）、`--data-dir PATH`、`--isolated-token`、`--parent-stdin`。后者在父进程管道到达 EOF 时关停。
 - 本机浏览器由桌面壳领票；也可以在另一终端执行 `python -B -c "from hyperade_loopback_auth import browser_ticket; print(browser_ticket())"`，立即访问 `http://127.0.0.1:18089/?ticket=<输出>`。票据仅用一次。默认使用工作区已有的本机 token 存储约定；隔离模式不写 token 文件，可由父进程传入 `HYPERADE_LOOPBACK_TOKEN`。
 - 局域网直连用监听地址对应的 IP 访问，来源必须命中配置的 CIDR。公网不直接开放；启用 Cloudflare Access 后，非回环请求还必须通过 JWT 和所有者邮箱校验。入口按实际 TCP 源地址判断，不信任转发 IP 请求头；把代理部署在独立的可信地址，并显式配置允许的 CIDR。
@@ -21,7 +22,8 @@ python -B -m hyperade_hub_gateway --demo --web-dist packages/web-ui/dist --data-
 ## 对接
 
 - Hub 配对：`POST /api/mesh/pair` 接收 `{"code":"123456","peer":{"tailscale_ip":"100.64.0.2","port":18090}}`，也接受扁平字段。六位码在远端生成；仅向 Tailscale 地址发起配对。保存 `nodes.json` 和私有目录 `DATA_DIR/identity/`，否则已配对节点不再认可 Hub 身份。
-- 节点接口：将 `/api/nodes/{id}` 替换为 `/node/v1`，保留原始 path/query；适配器 health 从节点级 `/node/v1/health` 中提取。Drop 块用 session MAC 签名绑定会话、偏移、长度和内容摘要，标准 8 MiB 块不落临时盘。只有节点返回 `401` 且带 `X-HyperADE-Auth-Failed: 1` 时才重新握手并重试；适配器错误和传输失败不会触发 POST 重发。
+- 节点接口：将 `/api/nodes/{id}` 替换为 `/node/v1`，保留原始 path/query。远端适配器 health、扩展遥测和 Drop 能力来自会话认证的 `GET /node/v1/status`，不是公开的 `GET /node/v1/health`。首次收到有效快照前，远端引擎列表为空，Drop 不可用。
+- Drop 块用 session MAC 签名绑定会话、偏移、长度和内容摘要，标准 8 MiB 块不落临时盘。只有节点返回 `401` 且带 `X-HyperADE-Auth-Failed: 1` 时才重新握手并重试；适配器错误和传输失败不会触发 POST 重发。
 - 可注入本机节点：`Gateway(local_node=...)` 接收带 `node_id`、`name`、`adapters`、`request(method, target, headers, body)` 和 `close()` 的对象。返回 `(status, headers, bytes)`。Drop 块的 `body` 是可增量读取的输入；其他 POST 是 bytes。事件可提供 `events(since)`（产出线协议字典），或使用适配器的 `stream_events(since_seq=...)`。
 - 聚合 SSE 用 `id` / JSON 中的 `seq` 续读。显式传 `since` 时，会取它和 `Last-Event-ID` 中较新的游标；出窗口返回 `409`。重新获取页面数据后，不带 `since` 从实时位置重连。空闲时收到浏览器可监听的 `heartbeat`，不改变游标。切换真实/演示模式会断开旧流并清空回放。
 - `GET /api/theme` 返回缓存的主题偏好和 `files`，`POST /api/theme` 保存部分更新。上传只接受 `POST /api/theme/upload` 的原始图片字节，加上 `Content-Type` 和 `X-HyperADE-Filename`（可 URL 编码）。用 `X-HyperADE-Theme-Kind: wallpaper` 设置壁纸；用 `node_icon` 时同时传 `X-HyperADE-Node-Id`。返回同源 `url` 和更新后的 `theme`。主题文件总限额为 64 MiB / 64 个，不含单独限额的偏好文件。

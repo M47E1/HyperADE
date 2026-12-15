@@ -26,4 +26,8 @@ notify.json
 .env.*
 state_5.sqlite*
 data/
+/data-demo/
+/data-local/
+/data-node/
+/received/
 .hyperade-drop-*.part

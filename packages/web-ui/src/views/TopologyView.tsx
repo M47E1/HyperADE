@@ -4,13 +4,13 @@ import { discoverMesh, errorText, pairPeer, unpairPeer } from '../api';
 import { Activity, LayoutGrid, Sparkles } from '../icons';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw } from '../IconsExtra';
-import { DesktopBoard } from '../DesktopBoard';
 import { useTopology } from '../topologyData';
 import { nodeRtt } from '../hud';
 import { beginWrite, getState, refreshMesh, useStore } from '../state';
 import type { DiscoveredPeer, Discovery } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';
 
+const DesktopBoard = lazy(() => import('../DesktopBoard').then(m => ({ default: m.DesktopBoard })));
 const DesktopCloud = lazy(() => import('../DesktopCloud').then(m => ({ default: m.DesktopCloud })));
 const MobileHome = lazy(() => import('../MobileHome').then(m => ({ default: m.MobileHome })));
 const QrModal = lazy(() => import('./QrModal'));
@@ -27,12 +27,13 @@ function LiveClock() {
 function Statusline({ online, running }: { online: number; running: number }) {
   const state = useStore(s => s);
   const pending = state.pendingApprovals;
+  const linkTag = state.demo ? 'SIM' : state.connection === 'live' ? 'SSE' : state.connection === 'offline' ? 'OFFLINE' : 'SYNC';
   return <div class="statusline">
     <div><span class="sig-bars" aria-hidden="true"><i/><i/><i/><i/></span><b>{state.demo ? 'SANDBOX' : 'TELEMETRY'}</b><i/>
       {state.demo ? '隔离演示' : state.connection === 'live' ? '已连接' : state.connection === 'offline' ? '重连中' : '正在连接'}</div>
     <div class="status-center"><span class="mission-pill" data-idle={!running}><i/><b>{running ? 'ACTIVE' : 'IDLE'}</b>
-      <span>{online} 在线 · {running} 已观测运行 · {pending} 待审批</span></span></div>
-    <div><span class="dim">LOCAL TIME</span><LiveClock/><span title="状态接口往返时间"><Activity size={13}/> SSE · HUB RTT</span>
+      <span>{online} 在线 · {running} {state.demo ? '模拟运行' : '已观测运行'} · {pending} 待审批</span></span></div>
+    <div><span class="dim">LOCAL TIME</span><LiveClock/><span title="状态接口往返时间"><Activity size={13}/> {linkTag} · HUB RTT</span>
       {state.demo ? 'SIM' : nodeRtt(state.connection === 'offline' ? undefined : state.hubRtt)}</div>
   </div>;
 }
@@ -152,7 +153,7 @@ export default function TopologyView() {
           <p><span>多节点协同 · 联机作战终端</span></p></div>
         <div class="edition"><small>OPEN CORE</small><b>0<span>3</span></b><small>WARROOM HUD</small></div>
       </div>
-      <Statusline online={data.online} running={data.observedCount}/>
+      <Statusline online={data.online} running={data.demo ? data.nodes.reduce((n, row) => n + row.adapters.filter(a => data.running(row, a)).length, 0) : data.observedCount}/>
     </>}
     {notice && <Notice>{notice}</Notice>}
     <Suspense fallback={<Notice>正在加载拓扑…</Notice>}>
@@ -165,7 +166,7 @@ export default function TopologyView() {
         </div><i class="rail-cap"/></div>
       </div>}
     </Suspense>
-    {!mobile && <footer class="page-foot"><span>OPEN CORE // MESH</span><span>Hyper ADE · v0.3.0</span></footer>}
+    {!mobile && <footer class="page-foot"><span>OPEN CORE // MESH</span><span>Hyper ADE · v0.3.5</span></footer>}
     {discovering && !target && <Modal title="Tailscale 发现与配对" close={() => setDiscovering(false)}>
       <div class="stack">
         <div class="row spread"><span class="eyebrow">PATCH BAY / DISCOVERY</span>

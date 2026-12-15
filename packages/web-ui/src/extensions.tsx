@@ -6,6 +6,19 @@ import type { ExtensionResponse } from './api';
 import { getState } from './state';
 import type { ExtensionEntry, ExtensionSlot, MeshNode, SlotKind } from './types';
 
+export type ExtLink = { from: string; to: string; color: string; live: boolean; rail?: boolean; offset?: number };
+const extLinkMap = new Map<string, ExtLink[]>();
+const linkListeners = new Set<() => void>();
+const notifyLinkSubs = () => linkListeners.forEach(fn => fn());
+export const getExtLinks = () => [...extLinkMap.values()].flat();
+export function subscribeExtLinks(fn: () => void) { linkListeners.add(fn); return () => { linkListeners.delete(fn); }; }
+function setExtLinks(key: string, links: ExtLink[]) {
+  if (links.length) extLinkMap.set(key, links.slice(0, 12));
+  else extLinkMap.delete(key);
+  notifyLinkSubs();
+  window.dispatchEvent(new Event('hud-layout'));
+}
+
 type ExtensionAPI = {
   extId: string;
   nodeId?: string;
@@ -14,6 +27,9 @@ type ExtensionAPI = {
   theme: ReturnType<typeof getState>['theme'];
   fetchExt: <T = unknown>(path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
   fetchNodeExt: <T = unknown>(nodeId: string, path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
+  setLinks: (links: ExtLink[]) => void;
+  notifyBadges: () => void;
+  notifyLayout: () => void;
 };
 type ExtensionModule = { mount(slot: ExtensionSlot, container: HTMLElement, api: ExtensionAPI): (() => void) | void };
 interface Placement { key: string; ext: ExtensionEntry; slot: ExtensionSlot; entry: string; style?: string }
@@ -87,6 +103,7 @@ function MountedSlot({ placement, nodeId }: { placement: Placement; nodeId?: str
       if (!extensionModeAllowed() || lifetime.signal.aborted) throw new Error('当前模式不可调用真实扩展。');
       return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal };
     };
+    const linkKey = `${placement.key}:${nodeId ?? ''}`;
     const api: ExtensionAPI = {
       extId: ext.id, nodeId,
       get node() { return nodeId ? getState().nodes.find(row => row.id === nodeId) : undefined; },
@@ -94,6 +111,9 @@ function MountedSlot({ placement, nodeId }: { placement: Placement; nodeId?: str
       get theme() { return getState().theme; },
       fetchExt: async (path, init) => requestExtension(ext.id, path, withinLifetime(init)),
       fetchNodeExt: async (id, path, init) => requestExtension(ext.id, path, withinLifetime(init), id),
+      setLinks: links => { if (!disposed && Array.isArray(links)) setExtLinks(linkKey, links); },
+      notifyBadges: () => window.dispatchEvent(new Event('hyperade-badge-refresh')),
+      notifyLayout: () => window.dispatchEvent(new Event('hud-layout')),
     };
     void loadModule(entry).then(mod => {
       if (disposed || !extensionModeAllowed()) return;
@@ -106,6 +126,7 @@ function MountedSlot({ placement, nodeId }: { placement: Placement; nodeId?: str
     return () => {
       disposed = true;
       lifetime.abort();
+      setExtLinks(linkKey, []);
       try { if (typeof cleanup === 'function') cleanup(); }
       catch (error) { console.warn('扩展清理失败', ext.id, error); }
       finally { release?.(); container.replaceChildren(); }

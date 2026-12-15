@@ -64,7 +64,8 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
     poll();
     const id = setInterval(poll, 25_000);
     window.addEventListener('focus', poll);
-    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', poll); };
+    window.addEventListener('hyperade-badge-refresh', poll);
+    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', poll); window.removeEventListener('hyperade-badge-refresh', poll); };
   }, [extId, endpoint]);
   return count > 0 ? <b class="nav-count" aria-label={count + ' 条未读'}>{count}</b> : null;
 }
@@ -73,7 +74,7 @@ export function navLayout(slots: readonly NavSlot[], compact: boolean) {
   const reserved = [...slots, ...Array<null>(Math.max(0, 2 - slots.length)).fill(null)];
   return compact
     ? ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)] as const
-    : ['topology', 'commander', 'drop', ...reserved] as const;
+    : ['topology', 'commander', ...reserved, 'drop'] as const;
 }
 
 export default function App() {
@@ -166,7 +167,8 @@ export default function App() {
     if (!mobile || !viewport) return;
     const root = document.documentElement;
     const size = () => {
-      root.classList.toggle('is-vv-kbd', window.innerHeight - viewport.height > 140);
+      const focused = document.activeElement?.matches?.('input,textarea,[contenteditable]') ?? false;
+      root.classList.toggle('is-vv-kbd', focused && window.innerHeight - viewport.height > 140);
       root.style.setProperty('--vv-h', viewport.height + 'px');
       root.style.setProperty('--vv-top', viewport.offsetTop + 'px');
     };
@@ -185,7 +187,7 @@ export default function App() {
           const { key, ext, slot } = item;
           return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
             onClick={() => { location.hash = '#' + key; }}>
-            <span class="nav-ico">{navSlotIcon(slot.icon)}</span><span>{slot.label || ext.name}</span>
+            <span class="nav-ico">{navSlotIcon(slot.icon)}</span><span>{compact ? (slot.short_label || slot.label || ext.name) : (slot.label || ext.name)}</span>
             {slot.badge_endpoint && <ExtensionTabBadge extId={ext.id} endpoint={slot.badge_endpoint}/>}
           </button>;
         }
@@ -204,7 +206,7 @@ export default function App() {
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>跳到正文</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
-      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper<span>ADE</span></b><small>v0.3.0</small></a>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper<span>ADE</span></b><small>v0.3.5</small></a>
       {!mobile && nav()}
       <div class="top-right">
         <div class="theme-switch" role="group" aria-label="主题预设">

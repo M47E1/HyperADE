@@ -58,7 +58,6 @@ dialog::backdrop{background:#110b1cc4}.dialog-heading{margin-bottom:12px}
 body{isolation:isolate}
 body:before{z-index:-1}
 .app[data-wallpaper=false] .mast-photo{background-image:radial-gradient(ellipse 68% 95% at 72% 48%,color-mix(in srgb,var(--accent) 52%,transparent),transparent 68%),radial-gradient(ellipse 46% 74% at 88% 22%,color-mix(in srgb,var(--second) 58%,transparent),transparent 66%),repeating-linear-gradient(90deg,transparent 0 38px,color-mix(in srgb,var(--ink) 5%,transparent) 38px 39px),linear-gradient(118deg,var(--bg) 0%,var(--panel) 48%,color-mix(in srgb,var(--accent) 30%,var(--bg)) 100%)}
-:root[data-theme=light]:has(.app[data-wallpaper=true]) body:before{display:block}
 @media(max-width:890px){
  .app.is-mobile{position:fixed;inset:0;height:100dvh;min-height:0}
  .app.is-mobile .top{column-gap:5px}

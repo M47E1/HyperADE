@@ -22,7 +22,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
       - name: Test Python suites and compliance
-        run: python -B -X utf8 scripts/run_all_tests.py
+        run: python -B -X utf8 -S scripts/run_all_tests.py
       - run: npm install
         working-directory: packages/web-ui
       - name: Test Web UI and Drop client
@@ -33,6 +33,38 @@ jobs:
         run: ./scripts/package-win.ps1
       - name: Audit the shipped Web UI bundle
         run: python -B -S -X utf8 scripts/audit_compliance.py --check-bundle
+      - name: Verify Windows notices, backend modules and runtime exclusions
+        shell: pwsh
+        run: |
+          $package = 'dist/HyperADE-win-x64'
+          foreach ($name in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+            $file = Join-Path $package $name
+            if (!(Test-Path -LiteralPath $file -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $name).Hash) {
+              throw "Missing or mismatched distribution notice: $name"
+            }
+          }
+          $modules = @(
+            'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
+            'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
+            'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_adapter_base',
+            'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
+            'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
+          )
+          foreach ($module in $modules) {
+            if (!(Test-Path -LiteralPath "$package/hub/$module/__init__.py" -PathType Leaf)) {
+              throw "Missing backend module: $module"
+            }
+          }
+          foreach ($module in 'hyperade_hub_gateway', 'hyperade_node_agent') {
+            if (!(Test-Path -LiteralPath "$package/hub/$module/__main__.py" -PathType Leaf)) {
+              throw "Missing backend entry: $module"
+            }
+          }
+          if (Get-ChildItem -LiteralPath $package -Recurse -Force |
+              Where-Object Name -Match '^((nodes|notify|peers|workspaces)\.json|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$') {
+            throw 'Runtime data in Windows package'
+          }
       - name: Archive and publish
         env:
           GH_TOKEN: ${{ github.token }}

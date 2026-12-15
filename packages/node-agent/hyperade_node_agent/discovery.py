@@ -11,14 +11,13 @@ def optional_adapters(node_id, data_dir, occupied=()):
     enabled = {aid.strip() for aid in os.environ.get("HYPERADE_ENABLE_ADAPTERS", "").split(",")}
     try:
         from hyperade_adapter_acp import ACP_PRESETS, AcpAdapter, load_custom_acp_presets
-    except ModuleNotFoundError as exc:
-        if exc.name != "hyperade_adapter_acp":
-            raise
+    except Exception:  # A broken ACP installation must not hide independent engines.
+        _LOG.warning("ACP presets unavailable")
         presets = {}
     else:
         try:
             custom = load_custom_acp_presets(os.environ.get("HYPERADE_ACP_CUSTOM"))
-        except ValueError:
+        except Exception:
             _LOG.warning("Ignoring invalid HYPERADE_ACP_CUSTOM")
             custom = []
         presets = ACP_PRESETS | {p["id"]: p for p in custom}

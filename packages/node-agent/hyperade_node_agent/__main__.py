@@ -14,14 +14,17 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18090)
     parser.add_argument("--node-id", default="local")
-    for option in ("--name", "--data-dir", "--drop-dir"):
+    for option in ("--name", "--data-dir"):
         parser.add_argument(option)
+    parser.add_argument("--drop-dir", help="Receive directory (default: DATA_DIR/drop)")
+    parser.add_argument("--artifact-root", action="append", type=os.path.abspath,
+                        help="Allowed artifact directory (repeatable; replaces DATA_DIR/artifacts)")
     parser.add_argument("--print-pair-code", action="store_true")
     parser.add_argument("--parent-stdin", action="store_true")
     parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
     args = parser.parse_args()
     app = NodeApp(args.node_id, args.name or args.node_id, data_dir=args.data_dir, drop_dir=args.drop_dir,
-                  ext_dirs=resolve_ext_dirs(args.ext_dir))
+                  allowed_roots=args.artifact_root, ext_dirs=resolve_ext_dirs(args.ext_dir))
     with NodeServer(app, args.host, args.port) as server:
         if args.print_pair_code:
             print(app.issue_pairing_code().code, flush=True)

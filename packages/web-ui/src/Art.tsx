@@ -27,4 +27,3 @@ function Picture({src,className,fallback}:{src:string;className:string;fallback:
  const [failed,fail]=useState(false)
  return failed?fallback:<img className={className} src={src} alt="" onError={()=>fail(true)}/>
 }
-

@@ -14,6 +14,7 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Event, Thread
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -23,7 +24,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "node-agent"))
 from hyperade_adapter_base import EventHub, utc_now
 from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.workspaces import path_workspace
-from hyperade_artifact_sandbox import HTML_CSP, SVG_CSP, response_headers
+from hyperade_artifact_sandbox import ArtifactMissing, HTML_CSP, SVG_CSP, response_headers
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
 from hyperade_hub_gateway.assets import CSP, THEME_LIMIT
@@ -213,21 +214,41 @@ class GatewayTests(unittest.TestCase):
     def test_local_acp_is_registered_without_permission_bypass_by_default(self):
         for env, bypass in (({}, False), ({"HYPERADE_AGY_SKIP_PERMISSIONS": "true"}, False),
                             ({"HYPERADE_AGY_SKIP_PERMISSIONS": "1"}, True)):
-            with self.subTest(env=env), patch.dict(os.environ, env), patch("hyperade_node_agent.NodeApp") as factory, \
+            with self.subTest(env=env), patch.dict(os.environ, env), tempfile.TemporaryDirectory() as folder, \
                     patch("hyperade_node_agent.discovery.optional_adapters", return_value=()):
                 if not env:
                     os.environ.pop("HYPERADE_AGY_SKIP_PERMISSIONS", None)
-                create_local_node(Path("fixtures"))
-                adapters = factory.call_args.kwargs["adapters"]
+                node = create_local_node(Path(folder))
                 try:
-                    self.assertEqual(set(adapters), {"codex", "claude-code", "agy-acp"})
-                    adapter = adapters["agy-acp"]
+                    self.assertEqual(list(node.adapters), ["codex", "agy-acp", "claude-code"])
+                    adapter = node.app._adapter("agy-acp")
                     self.assertEqual("--dangerously-skip-permissions" in adapter.client.argv, bypass)
                     self.assertEqual(adapter.capabilities["approvals"], not bypass)
                     self.assertIsNone(adapter.client.conn)
                 finally:
-                    for adapter in adapters.values():
-                        adapter.close()
+                    node.close()
+
+    def test_node_defaults_and_discovery_failures_are_symmetric_but_permissions_are_local(self):
+        env = {"HYPERADE_AGY_SKIP_PERMISSIONS": "1", "HYPERADE_ENABLE_ADAPTERS": "pi-rpc,dsh"}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, env), \
+                patch("hyperade_adapter_codex.CodexAdapter", side_effect=RuntimeError("broken default")), \
+                patch("hyperade_adapter_pi_rpc.PiRpcAdapter", side_effect=RuntimeError("broken optional")):
+            data = Path(folder).resolve()
+            embedded = create_local_node(data)
+            self.addCleanup(embedded.close)
+            standalone = NodeApp("desk", data_dir=data, adapters={})
+            self.addCleanup(standalone.close)
+            standalone.discover_adapters()
+            for app in (embedded.app, standalone):
+                self.assertEqual(app.drop_dir, data / "drop")
+                self.assertEqual(app.artifacts.allowed_roots, (data / "artifacts",))
+                ids = list(app.health()["adapters"])
+                self.assertEqual(ids[:2], ["agy-acp", "claude-code"])
+                self.assertNotIn("pi-rpc", ids)
+                self.assertIn("dsh", ids)
+            self.assertEqual(list(embedded.adapters), list(standalone.health()["adapters"]))
+            self.assertFalse(embedded.adapters["agy-acp"]["capabilities"]["approvals"])
+            self.assertTrue(standalone.health()["adapters"]["agy-acp"]["capabilities"]["approvals"])
 
     def test_local_discovers_installed_enabled_and_custom_adapters(self):
         env = {"HYPERADE_ENABLE_ADAPTERS": " dsh, qwen-code ", "HYPERADE_ACP_CUSTOM":
@@ -236,26 +257,24 @@ class GatewayTests(unittest.TestCase):
                 patch("hyperade_adapter_acp.adapter.find_cli", side_effect=lambda n, *a, **k:
                       sys.executable if n in ("gemini", "extra-cli") else None), \
                 patch("hyperade_adapter_pi_rpc.find_cli", return_value=None), \
-                patch("hyperade_adapter_dsh._discover", return_value=([], None)), \
-                patch("hyperade_node_agent.NodeApp") as factory:
-            create_local_node(Path(folder))
-            adapters = factory.call_args.kwargs["adapters"]
+                patch("hyperade_adapter_dsh._discover", return_value=([], None)):
+            node = create_local_node(Path(folder))
             try:
+                adapters = node.adapters
                 self.assertEqual(set(adapters), {"codex", "agy-acp", "claude-code", "dsh", "gemini-cli",
                                                  "extra", "qwen-code"})
-                self.assertTrue(adapters["extra"].health()["online"])
-                self.assertFalse(adapters["qwen-code"].health()["online"])
-                self.assertFalse(adapters["dsh"].health()["online"])
+                self.assertTrue(adapters["extra"]["online"])
+                self.assertFalse(adapters["qwen-code"]["online"])
+                self.assertFalse(adapters["dsh"]["online"])
             finally:
-                for adapter in adapters.values():
-                    adapter.close()
+                node.close()
 
     def test_nonce_proof_ticket_cookie_and_rejections(self):
         with self.hub() as (port, root, _):
             status, headers, raw = request(port, "GET", "/api/health", headers={HEADER_NONCE: "abc"}, auth=False)
             self.assertEqual(status, 200)
             self.assertEqual(headers[HEADER_PROOF], proof(TOKEN, "abc"))
-            self.assertEqual(json.loads(raw), {"ok": True, "service": "hyperade-hub", "version": "0.1.0",
+            self.assertEqual(json.loads(raw), {"ok": True, "service": "hyperade-hub", "version": "0.3.5",
                                                 "shell_protocol": 1, "demo_mode": True})
             for method, path in (("GET", "/"), ("GET", "/api/mesh/state"), ("POST", "/api/browser/ticket")):
                 self.assertEqual(request(port, method, path, auth=False)[0], 401)
@@ -632,8 +651,8 @@ class MockNode(BaseHTTPRequestHandler):
             data = b"id: 1\ndata: " + json.dumps(event).encode() + b"\n\n" if self.path.endswith("=0") or live else b""
             return self.send((200, {"Content-Type": "text/event-stream"}, data))
         srv.calls.append((self.path, self.client_address[1], self.headers[HEADER_SESSION_ID]))
-        if self.path == PREFIX + "/health":
-            return self.send(reply({"node_id": "desk", "public_key": srv.public_key, "adapters": {
+        if self.path == PREFIX + "/status":
+            return self.send(reply({"node_id": "desk", "public_key": srv.public_key, "drop_enabled": True, "adapters": {
                 "codex": {"online": True, "capabilities": {"steer": True}},
                 "extra_acp-2": {"online": True, "display_name": "Fixture ACP"}, "bad/id": {},
             }}))
@@ -656,8 +675,7 @@ class MockNode(BaseHTTPRequestHandler):
 class RemoteTests(unittest.TestCase):
     def test_unpair_real_node_drop_status_and_rotate_remote_key(self):
         loopback = ("127.0.0.0/8",)
-        local = Mock(node_id="local", adapters={}, name="Local")
-        local.events.side_effect = lambda since: iter(())
+        local = UnavailableNode()
         with (tempfile.TemporaryDirectory() as directory,
               patch("hyperade_hub_gateway.remote.TAILNET", loopback),
               patch("hyperade_hub_gateway.gateway.TAILNET", loopback)):
@@ -677,13 +695,31 @@ class RemoteTests(unittest.TestCase):
                     app = NodeApp("desk", data_dir=root / f"desk-{index}", drop_dir=root / "incoming",
                                   adapters={}, allowed_cidrs=loopback)
                     remote_server = NodeServer(app, port=0)
-                    with running(remote_server):
+                    with running(remote_server), patch.object(RemoteNode, "schedule_adapters"):
                         target = {"tailscale_ip": "127.0.0.1", "port": remote_server.server_port,
                                   "code": app.issue_pairing_code().code}
                         self.assertEqual(request(port, "POST", "/api/mesh/pair", target)[0], 201)
                         old = hub.remote["desk"]
                         pubkeys.append(old.peer["public_key"])
+                        pending = json.loads(request(port, "GET", "/api/mesh/state")[2])["nodes"][-1]
+                        self.assertEqual((pending["adapters"], pending["extensions"], pending["drop_enabled"]),
+                                         ([], {}, False))
                         prefix = "/api/nodes/desk/drop/"
+                        self.assertEqual(request(port, "GET", prefix + "recent")[0], 404)
+                        old.refresh_adapters()
+                        self.assertTrue(old.drop_enabled)
+                        self.assertEqual(request(port, "GET", prefix + "recent")[0], 200)
+                        artifacts = app.data_dir / "artifacts"
+                        artifacts.mkdir(exist_ok=True)
+                        for name, body in (("preview.html", b"<h1>report</h1>"), ("preview.png", PNG)):
+                            path = artifacts / name
+                            path.write_bytes(body)
+                            _, url, _ = app.artifacts.mint(path)
+                            self.assertEqual(request(port, "GET", url)[::2], (200, body))
+                        outside = app.data_dir / "outside.html"
+                        outside.write_bytes(b"not granted")
+                        with self.assertRaises(ArtifactMissing):
+                            app.artifacts.mint(outside)
                         code, _, raw = request(port, "POST", prefix + "init", {"name": "item.txt", "size": 3})
                         self.assertEqual(code, 201)
                         sid = json.loads(raw)["session_id"]
@@ -742,10 +778,20 @@ class RemoteTests(unittest.TestCase):
                 with patch.object(client, "request", return_value=reply(dict(snapshot, public_key="mismatch"))):
                     with self.assertRaises(ValueError):
                         client.refresh_adapters()
-                self.assertEqual(list(client.adapters), ["codex"])
-                with patch.object(client, "request", return_value=reply(snapshot)):
+                self.assertEqual(client.adapters, {})
+                self.assertFalse(client.drop_enabled)
+                with patch.object(client, "request", return_value=reply(dict(snapshot, drop_enabled=True))) as fetch:
                     client.refresh_adapters()
+                fetch.assert_called_once_with("GET", PREFIX + "/status", {}, None, metadata=False)
                 self.assertEqual(hub.state()["nodes"][-1]["adapters"], [{"id": "codex"}])
+                drop = "/api/nodes/desk/drop/recent"
+                self.assertTrue(hub.state()["nodes"][-1]["drop_enabled"])
+                self.assertIs(hub.route_node("GET", drop, "")[0], client)
+                for value in (False, "false", 1, None):
+                    with patch.object(client, "request", return_value=reply(dict(snapshot, drop_enabled=value))):
+                        client.refresh_adapters()
+                    self.assertIs(hub.state()["nodes"][-1]["drop_enabled"], False)
+                    self.assertIsNone(hub.route_node("GET", drop, "")[0])
                 path = "/api/nodes/desk/agents/extra_acp/threads/a%2Fb"
                 for denied in (path, path.replace("desk", "other"), path.replace("extra_acp", "claude-code"),
                                path.replace("extra_acp", "bad%2Fpath")):
@@ -764,11 +810,14 @@ class RemoteTests(unittest.TestCase):
                                      (list(ADAPTER_IDS), {"codex", "pi-rpc", "dsh", "custom_acp"}),
                                      (["custom_acp"], {"custom_acp"})):
             with self.subTest(configured=configured):
-                client = RemoteNode(dict(row, adapters=configured), "local", seed)
+                client = RemoteNode(dict(row, adapters=configured, drop_enabled=True), "local", seed)
                 self.addCleanup(client.close)
+                self.assertEqual(client.adapters, {})
+                self.assertFalse(client.drop_enabled)
                 with patch.object(client, "request", return_value=snapshot):
                     client.refresh_adapters()
                 self.assertEqual(set(client.adapters), expected)
+                self.assertFalse(client.drop_enabled)
 
     def test_slow_metadata_is_coalesced_and_does_not_hold_the_pump(self):
         seed, key = generate_keypair()
@@ -837,8 +886,13 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(request(port, "POST", "/api/mesh/pair", config)[0], 409)
                 registry = validate_nodes_registry(json.loads(hub.config.read_bytes()))
                 self.assertEqual(registry["nodes"][0]["public_key"], public)
+                self.assertFalse(registry["nodes"][0]["drop_enabled"])
                 event, = read_events(port, "/api/events?since=0", 1)
                 self.assertEqual((event["node_id"], event["payload"]["text"]), ("desk", "remote"))
+                deadline = monotonic() + 4
+                while not hub.remote["desk"].adapters and monotonic() < deadline:
+                    sleep(.01)
+                self.assertIn(PREFIX + "/status", [path for path, *_ in remote.calls])
                 route = "/api/nodes/desk/agents/codex/threads?limit=3"
                 self.assertEqual(request(port, "GET", route)[0], 200)
                 self.assertEqual(request(port, "GET", route)[0], 200)
@@ -849,6 +903,7 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(calls[0][2], remote.handshakes[0][0])
                 health = request(port, "GET", "/api/nodes/desk/agents/codex/health")
                 self.assertEqual(json.loads(health[2]), {"online": True, "capabilities": {"steer": True}})
+                self.assertNotIn(PREFIX + "/health", [path for path, *_ in remote.calls])
                 mesh = json.loads(request(port, "GET", "/api/mesh/state")[2])
                 advertised = next(node["adapters"] for node in mesh["nodes"] if node["id"] == "desk")
                 self.assertIn({"id": "extra_acp-2", "online": True, "display_name": "Fixture ACP"}, advertised)

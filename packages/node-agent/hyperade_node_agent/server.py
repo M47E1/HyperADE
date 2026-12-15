@@ -165,7 +165,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(body) != length:
             raise ValueError("Incomplete body")
         if public and not post:
-            return self._json(200, app.health())
+            return self._json(200, app.public_health())
         if public and parts == ["pair"]:
             payload = json_body(body)
             if payload.keys() != {"code", "peer"}:
@@ -184,6 +184,8 @@ class _Handler(BaseHTTPRequestHandler):
         diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
         # Only the existing adapter health diagnostic can use legacy signatures.
         peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
+        if not post and parts == ["status"] and not query:
+            return self._json(200, app.health())
         session_id = self.headers.get(HEADER_SESSION_ID)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
             return self._stream(number(query["since"], 20) if "since" in query else None, session_id)

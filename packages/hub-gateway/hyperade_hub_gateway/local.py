@@ -63,24 +63,10 @@ def create_local_node(data, *, adapters=None, ext_dirs=None):
         if exc.name != "hyperade_node_agent":
             raise
         return UnavailableNode()
+    # Embedded startup is synchronous; the standalone listener discovers in the background.
+    app = package.NodeApp(data_dir=data / "local-node", drop_dir=data / "drop",
+                          allowed_roots=(data / "artifacts",), adapters={} if adapters is None else adapters,
+                          ext_dirs=ext_dirs)
     if adapters is None:
-        from hyperade_node_agent.discovery import optional_adapters
-
-        adapters = {}
-        for aid, module, cls in (("codex", "codex", "CodexAdapter"),
-                                 ("claude-code", "claude_code", "ClaudeCodeAdapter"),
-                                 ("agy-acp", "agy_acp", "AgyAcpAdapter")):
-            name = "hyperade_adapter_" + module
-            try:
-                factory = getattr(import_module(name), cls)
-            except ModuleNotFoundError as exc:
-                if exc.name != name:
-                    raise
-            else:
-                options = {}
-                if aid == "agy-acp":
-                    options["skip_permissions"] = os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1"
-                adapters[aid] = factory(node_id="local", **options)
-        adapters.update(optional_adapters("local", data / "local-node", adapters))
-    return EmbeddedNode(package.NodeApp(data_dir=data / "local-node", drop_dir=data / "drop",
-                                        allowed_roots=(data / "artifacts",), adapters=adapters, ext_dirs=ext_dirs))
+        app.discover_adapters(skip_agy_permissions=os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1")
+    return EmbeddedNode(app)

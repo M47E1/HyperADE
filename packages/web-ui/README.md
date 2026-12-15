@@ -1,27 +1,31 @@
-# HyperADE Web UI · Wave 3C
+# HyperADE Web UI (v0.3.5)
 
-同一份 Preact 界面适配桌面和手机：宽屏是侧栏，小于 768 px 改用底部导航。四个页面通过 `import()` 按需加载；默认打开指挥台，其他页面在首次访问时才下载。入口只负责状态栏、导航、共享状态与页面装载。
+同一份 Preact 界面适配桌面和手机：宽屏（`> 890px`）采用顶栏三栏战情室拓扑与平铺工作区，`≤ 890px` 切换为底部导航（中央突出切角「总指挥」入口）。主要页面与扩展面板全部通过 `import()` 懒加载，默认首页为「多机拓扑图」（`#topology`，保留 `#mesh` 兼容别名），桌面/云状/手机首屏 gzip 体积均控制在 `< 60 KiB`。
 
 ## 开发与构建
 
-在协调端准备好 `package.json` 里的依赖后，从本目录跑 `npm run build`，先执行严格类型检查，再写入 `dist/`。`npm run dev` 可用于界面开发；联调时由 Hub 同源提供静态文件和 `/api/`，或者使用受控的同源开发代理。不要用跨域代理转发桌面凭据。首页清单供移动浏览器添加到主屏幕；不缓存私有会话，不提供离线代理操作。
+- 标准构建：`npm run build`（含可选的 28 张社区开源立绘 `public/theme/sprites/`，仅限非商业使用，见根目录 `THIRD_PARTY_NOTICES.md`）。
+- 商用零立绘构建：`npm run build:commercial`（剔除所有非商立绘，输出纯几何图标与 MIT 代码）。
+- 联调时由 Hub 同源提供静态文件与 `/api/`，或使用受控同源开发代理；不要用跨域代理转发桌面凭据。
 
-## 外观与文件
+## 外观、立绘与插件槽
 
-- `obsidian`、`slate`、`daylight` 都是 CSS 渐变；默认节点徽标和代理图标是内联几何 SVG。壁纸和节点图标可从主题页上传 PNG、JPEG 或 WebP。
-- 可选伙伴由网关静态提供 `/theme/sprites/<prefix>_<suffix>.webp`。`codex`、`agy-acp`、`claude-code` 分别映射为 `gpt`、`gemini`、`claude`；`idle` 使用 `smile`，`focus` 和 `happy` 保持不变。默认关闭，文件缺失时不显示，不打包任何伙伴图片。
-- Drop v2 逐个文件以 8 MiB 或更小的分块发送，单文件最高 100 GiB，进度以服务端确认字节数为准。目录递归读取后在目标端按文件名平铺。取消停止客户端，并尽力清理已知会话；完成回执丢失时，以接收端为准。
+- 内置三套斜切战情室预设：`dark`（暗夜紫粉）、`light`（奶油浅粉）、`geek`（冰蓝极客），均支持分主题上传本地壁纸（`wallpaper_dark`/`wallpaper_light`/`wallpaper_geek`）与节点自定义图标（PNG / JPEG / WebP / SVG）。
+- 标准构建默认展示社区开源立绘（可在主题页随时关闭）；商用构建或图片缺失时自动降级为内联几何徽标。
+- Extension API v1 支持 4 类插槽：`nav_tab`（含 `short_label` 与 `badge_endpoint` 未读角标）、`topology_header_widget`、`topology_node_card`（`before_agents` / `after_agents`）、`patch_bay_item`，并提供命名空间 PCB 连线注册与布局/徽标刷新通知；零插件时零额外运行时开销。
 
-## 网关联调
+## 网关联调（v0.3.5）
 
-`src/api.ts` 是 HTTP 映射，`src/types.ts` 是客户端 wire 类型。以下是前端使用的映射；Drop 分块、回执和工件能力路径参考共享协议：
+`src/api.ts` 维护全量 HTTP 映射，`src/types.ts` 维护客户端契约：
 
 | 功能 | 当前客户端映射 |
 | --- | --- |
-| Mesh | `GET /api/mesh/state` 支持代理 ID 或含状态和能力的对象；`GET /api/mesh/discover` 提供配对目标；`POST /api/mesh/pair` 接收 `{tailscale_ip, port, code}`，未发现端口时使用 `18090`。 |
-| Commander | `/api/nodes/{id}/agents/{adapter}` 下 `GET /health`、`/workspaces`、`/threads`、`/threads/{thread}`；`POST /turns`；在 `/threads/{thread}` 下 `POST /steer`、`/stop`、`/approve`。 |
-| Drop 最近文件 | `GET /api/nodes/{id}/drop/recent` → `{files, truncated?}`；时间使用 Unix 秒。 |
-| Theme | `POST /api/theme/upload` 直传图片原始字节；通过 `Content-Type`、`X-HyperADE-Filename`（URI 编码）、`X-HyperADE-Theme-Kind` 和可选 `X-HyperADE-Node-Id` 传元数据。以网关返回的 `{ok, url, theme}` 为准，不另发写请求。 |
-| LIVE DEMO | `POST /api/demo/toggle` 发送 `{enabled}`；随后重新读取 Mesh 状态。Hub 负责实际隔离，前端只重置界面、会话和事件连接。 |
+| Mesh 与扩展 | `GET /api/mesh/state`、`GET /api/mesh/discover`、`POST /api/mesh/pair`、`POST /api/mesh/unpair`；`GET /api/extensions`、`GET/POST /api/ext/{id}/*`、`/api/nodes/{node}/ext/{id}/*`。 |
+| Commander | `/api/nodes/{id}/agents/{adapter}` 下 `GET /health`、`/workspaces`、`/threads`、`/threads/{thread}`；`POST /turns`、`/steer`、`/stop`、`/approve`。 |
+| 只读 Git Diff | `GET /api/nodes/{id}/agents/{adapter}/git/summary?workspace_id=...`、`GET .../git/diff?workspace_id=...&scope=...`（懒加载 `GitDiffModal`）。 |
+| Drop v2 & 交接 | 分块流式上传（最高 100 GiB，8 MiB 分块）、`GET /api/nodes/{id}/drop/recent`、`POST /api/drop/handoff`（同机直转或跨机中继至 Commander 媒体附件，上限 25 MiB）。 |
+| 多渠道推送通知 | `GET/POST /api/notify/config`、`POST /api/notify/test`（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook；GET 自动脱敏；Demo 下禁写/禁测）。 |
+| 移动端扫码接入 | `GET /api/onboarding/qr`（懒加载 `QrModal`，用 `<img src="data:image/svg+xml;charset=utf-8,...">` 渲染，绝不包含回环票据）。 |
+| Theme & Demo | `GET/POST /api/theme`、`POST /api/theme/upload`；`POST /api/demo/toggle`。 |
 
-SSE 初连和故障恢复都从不带游标的 `/api/events` 开始，断线后先重新读取 Mesh 和当前会话。通过同源 `fetch` 读取事件流，识别 Hub 的注释心跳，不推进业务序号。桌面壳启动时由 Hub 换发浏览器会话 Cookie，页面和资源不接触长期 token。HTML 工件只在匹配节点的能力 URL 和 `sandbox="allow-scripts"`、`referrerpolicy="no-referrer"` 的 iframe 中加载；网关仍须原样发送工件读接口的 CSP 和其他安全响应头。
+SSE 初连和断线恢复从 `/api/events` 建立同源流并识别心跳注释；HTML/图片产物仅在严格 CSP 与 `sandbox="allow-scripts"` 的能力 URL 中预览。

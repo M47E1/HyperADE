@@ -3,7 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from './kit';
 import { Send, ShieldCheck } from './icons';
 import { ArrowUpRight, Cable, ChevronDown, Cpu, Monitor, Radio, Route, Smartphone, Terminal } from './IconsExtra';
 import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
-import { ExtensionHost, extensionSlots } from './extensions';
+import { ExtensionHost, extensionSlots, getExtLinks, subscribeExtLinks } from './extensions';
 import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { nodeIsOnline } from './state';
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
@@ -28,6 +28,8 @@ function Device({node, local, icon, widget, children}:{node:TopologyNode;local:b
 export function DesktopBoard({data,onPair,onQr,pairOpen}:TopologyProps & {pairOpen:boolean;onQr?:()=>void}) {
   const tone = useThemeTone();
   const [selected, select] = useState('');
+  const [extLinks, setExtLinks] = useState(getExtLinks);
+  useEffect(() => subscribeExtLinks(() => setExtLinks(getExtLinks())), []);
   const peer = data.remotes.find(n => n.id === selected) ?? data.remotes[0];
   const relayRef = useRef<HTMLElement>(null);
   const local = data.local;
@@ -41,6 +43,7 @@ export function DesktopBoard({data,onPair,onQr,pairOpen}:TopologyProps & {pairOp
     ...(peer ? peer.adapters.map(agent => ({
       from: 'ts', to: cardId(peer, agent), color: spriteFamily(agent.id)[1], live: data.running(peer, agent),
     })) : []),
+    ...(!data.demo ? extLinks : []),
   ];
   const busy = links.some(l => l.live);
   useEffect(() => {
@@ -124,7 +127,7 @@ export function DesktopBoard({data,onPair,onQr,pairOpen}:TopologyProps & {pairOp
    </div>
 
    <div className="ts-node orbit-zone" data-busy={busy} data-node="ts" title={data.tsLink}>
-    <OrbitRipple tone={tone}/>
+    {busy && <OrbitRipple tone={tone}/>}
     <div className="orb" aria-hidden="true">
      <div className="orb-axes"><i/><i/><i/><i/></div>
      <div className="tickring"/>
@@ -165,7 +168,20 @@ export function DesktopBoard({data,onPair,onQr,pairOpen}:TopologyProps & {pairOp
   </section>
 
 
-    {peer ? column(peer,false) : <section class="device-col peer"><Section n="01" name="REMOTE HARNESS" aside="远端引擎"/>
-      <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点<ArrowUpRight size={14}/></button></section>}
+    {peer ? column(peer,false) : <section class="device-col peer">
+      <header class="device">
+        <span class="device-icon"><Monitor size={24}/></span>
+        <div class="device-name"><small>NODE B / REMOTE PEER</small><h2>待配对远端</h2></div>
+        {!data.demo && extensionSlots(data.extensions, { kind: 'topology_header_widget', local: false }).length > 0
+          ? <ExtensionHost kind="topology_header_widget" local={false} extensions={data.extensions}/>
+          : <div class="device-telemetry"><span class="hw-tag"><i class="hw-dot idle"/>等待配对</span></div>}
+      </header>
+      <Section n="01" name="REMOTE HARNESS" aside="远端引擎"/>
+      <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点<ArrowUpRight size={14}/></button>
+      <Section n="02" name="REMOTE EXTENSIONS" aside="远端外设 / 频道"/>
+      {!data.demo && extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }).length > 0
+        ? <ExtensionHost kind="topology_node_card" local={false} position="after_agents" extensions={data.extensions}/>
+        : <ExtensionPlaceholder variant="bar" title="远端外设扩展槽" sub="REMOTE MONITOR SLOT"/>}
+    </section>}
   </Topology>;
 }

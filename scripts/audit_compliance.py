@@ -155,34 +155,56 @@ def check_bundle(findings):
     if not any(p.suffix == ".css" for p in paths) or not any(p.suffix in {".js", ".mjs"} for p in paths):
         raise ValueError("built index must reference both entry JS and CSS")
     manifest = json.loads((dist / ".vite/manifest.json").read_text(encoding="utf-8"))
-    route = "src/views/TopologyView.tsx"
-    if not (dist / manifest.get(route, {}).get("file", "")).match("TopologyView*.js"):
-        raise ValueError("missing or invalid TopologyView build assets")
-    default, visited = set(), set()
+    if not isinstance(manifest, dict) or not all(isinstance(c, dict) for c in manifest.values()):
+        raise ValueError("invalid Vite manifest")
 
-    def visit(key):
-        if key in visited:
-            return
-        visited.add(key)
-        chunk = manifest.get(key)
-        if not chunk:
-            raise ValueError(f"missing build chunk: {key}")
-        for ref in [chunk["file"], *chunk.get("css", [])]:
-            path = (dist / ref).resolve()
-            if not path.is_relative_to(dist.resolve()) or path.suffix not in {".js", ".css"}:
-                raise ValueError(f"invalid default route asset: {ref}")
-            default.add(path)
-        for dependency in chunk.get("imports", []):
-            visit(dependency)
+    def route_key(name):
+        # Shared Rollup chunks such as _meshGraph-<hash>.js have no stable source key.
+        keys = [key for key, chunk in manifest.items()
+                if chunk.get("name") == name or Path(key).stem == name]
+        if len(keys) != 1 or not Path(manifest[keys[0]].get("file", "")).match(name + "*.js"):
+            raise ValueError(f"missing or invalid {name} build assets")
+        return keys[0]
 
-    visit(route)
+    def assets_for(*roots):
+        # Follow static imports only. Dynamic entries are selected per layout below.
+        assets, visited, pending = set(), set(), list(roots)
+        while pending:
+            key = pending.pop()
+            if key in visited:
+                continue
+            visited.add(key)
+            chunk = manifest.get(key)
+            if not chunk or not chunk.get("file"):
+                raise ValueError(f"missing build chunk: {key}")
+            for ref in [chunk["file"], *chunk.get("css", [])]:
+                path = (dist / ref).resolve()
+                if not path.is_relative_to(dist.resolve()) or path.suffix not in {".js", ".mjs", ".css"}:
+                    raise ValueError(f"invalid route asset: {ref}")
+                assets.add(path)
+            pending.extend(chunk.get("imports", []))
+        return assets
+
+    entry = paths | assets_for("index.html")
+    default = entry | assets_for(route_key("TopologyView"))
+    graph = assets_for(route_key("meshGraph"))
+    layouts = (
+        ("Entry-only", entry),
+        ("Entry+Default-route (TopologyView)", default),
+        ("Mobile topology (Entry + TopologyView + MobileHome + meshGraph)",
+         default | graph | assets_for(route_key("MobileHome"))),
+        ("Desktop cloud (Entry + TopologyView + DesktopCloud + meshGraph)",
+         default | graph | assets_for(route_key("DesktopCloud"))),
+    )
     for disk in sorted(dist.rglob("*")):
         if disk.is_file() and disk.suffix in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
             check_text(disk.relative_to(ROOT), disk.read_text(encoding="utf-8-sig"), findings)
-    sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in paths | default}
-    for label, assets in (("Entry-only", paths), ("Entry+Default-route", paths | default)):
+    sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0))
+             for p in set().union(*(assets for _, assets in layouts))}
+    for label, assets in layouts:
         size = sum(sizes[p] for p in assets)
         print(f"{label} JS + CSS (gzip): {size:,} bytes; must be < 61,440.")
+        print("  " + ", ".join(f"{p.name}: {sizes[p]:,}" for p in sorted(assets)))
         if size >= 60 * 1024:
             findings.append(f"packages/web-ui/dist/index.html: {label} bundle exceeds gzip budget")
 

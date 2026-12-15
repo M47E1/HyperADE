@@ -1,3 +1,4 @@
+import gzip
 import json
 import os
 import tempfile
@@ -138,7 +139,12 @@ def register_node(ctx):
                                      {"local": "sample", "desk": "sample"})
                     for rows in extensions.values():
                         self.assertEqual(rows["sample-relay"], {"_error": "telemetry_failed"})
-                    raw_health = json.loads(request(node_server.server_port, "GET", PREFIX + "/health", auth=False)[2])
+                    public = json.loads(request(node_server.server_port, "GET", PREFIX + "/health", auth=False)[2])
+                    self.assertNotIn("extensions", public)
+                    self.assertNotIn("adapters", public)
+                    self.assertFalse(client.drop_enabled)
+                    self.assertFalse(next(row["drop_enabled"] for row in state["nodes"] if row["id"] == "desk"))
+                    raw_health = json.loads(client.request("GET", PREFIX + "/status", {}, None)[2])
                     self.assertEqual(raw_health["extensions"]["sample-relay"], {"_error": "telemetry_failed"})
                     value = []
                     for _ in range(550):
@@ -151,6 +157,28 @@ def register_node(ctx):
                     status, _, raw = request(port, "GET", "/api/mesh/state")
                     desk = next(row for row in json.loads(raw)["nodes"] if row["id"] == "desk")
                     self.assertEqual((status, desk["extensions"]), (200, client.extensions))
+
+    def test_extension_assets_negotiate_gzip_after_authentication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ext = fixture(root, "compress", ui={"entry": "ui/index.js", "slots": [{"kind": "nav_tab"}]})
+            (ext / "ui").mkdir()
+            files = {"index.js": b"void 0;\n" * 200, "style.css": b"p{}" * 400, "data.json": b"[0]" + b" " * 800}
+            for name, data in files.items():
+                (ext / "ui" / name).write_bytes(data)
+            hub = Gateway(data_dir=root / "hub", local_node=UnavailableNode(), ext_dirs=(ext,))
+            with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
+                for name, data in files.items():
+                    path = "/api/ext-assets/compress/ui/" + name
+                    accept = {"Accept-Encoding": "br, gzip;q=0.8"}
+                    self.assertEqual(request(server.server_port, "GET", path, auth=False, headers=accept)[0], 401)
+                    status, headers, body = request(server.server_port, "GET", path, headers=accept)
+                    self.assertEqual((status, headers["Vary"], headers["Content-Encoding"]), (200, "Accept-Encoding", "gzip"))
+                    self.assertLess(len(body), len(data))
+                    self.assertEqual(gzip.decompress(body), data)
+                    status, headers, body = request(server.server_port, "GET", path, headers={"Accept-Encoding": "*, gzip;q=0"})
+                    self.assertEqual((status, headers["Vary"], headers["Content-Encoding"], body),
+                                     (200, "Accept-Encoding", None, data))
 
     def test_asset_denials_and_failed_extension_isolation(self):
         ui = {"entry": "ui/index.js", "slots": [{"kind": "nav_tab"}]}

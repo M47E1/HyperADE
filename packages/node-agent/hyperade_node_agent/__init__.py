@@ -1,5 +1,7 @@
 """Embeddable HyperADE node and its HTTP transport."""
 
+__version__ = "0.3.5"
+
 from .app import NodeApp, NodeEventBus
 from .plugins import PluginRegistry
 from .server import NodeServer

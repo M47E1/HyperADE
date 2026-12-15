@@ -1,7 +1,7 @@
 <h1 align="center">HyperADE</h1>
 
 <p align="center">
-  <strong>轻量内核的多机 AI Agent 战情室 + 100 GiB 局域网分块互传。</strong><br/>无 Docker · 无 Electron · 零第三方 pip 依赖。用你手头已有的电脑，在一个界面里统一指挥多台机器上的编码代理。
+  <strong>一套控制台，统一调度本地 GPU 和 AI 代理。</strong><br/>桌面 GPU 工作站、便携端和手机端 PWA 都能操作：切换本地模型、调度代理、人工接管客服，并通过私有网络传输单个最高 100 GiB 的文件。
 </p>
 
 <p align="center">
@@ -9,7 +9,7 @@
   <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.60%20MiB-Windows%20Portable-334155" alt="2.60 MiB Windows Portable" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.95%20MiB-Windows%20Portable-334155" alt="2.95 MiB Windows Portable" /></a>
 </p>
 
 <p align="center">
@@ -18,8 +18,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.svg" />
-    <img src="docs/hero-light.svg" alt="HyperADE dual-node Tailscale mesh visual" width="100%" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png" />
+    <img src="docs/hero-light.png" alt="HyperADE v0.3.5 斜切战情室桌面与移动端界面" width="100%" />
   </picture>
 </p>
 
@@ -27,15 +27,23 @@
 
 ## 为什么做 HyperADE？
 
-在主力工作站、备用轻薄本和手机之间同时调度多个 AI 编码代理时，传统方案往往离不开笨重的 Docker 镜像、上百 MB 的 Electron 壳，或脆弱的终端转发。**HyperADE** 反其道而行之，把内核压到极致干净：
+在**完整生产部署**中，HyperADE 把本地 AI 任务和多台设备上的代理放进同一套控制台。换设备也能继续工作，不必把模型搬到云端。
 
-- **一套界面统管桌面与手机：** 跟进会话、按代理提供的选项处理审批，跨会话显示已知的待审批数量。手机回到前台或恢复联网时主动重连同步。
-- **新建项目、切换模型、随消息发附件：** 可在节点的工作区下建项目，并按需初始化 Git；在适配器支持时切换模型和思考力度，也可沿用默认设置。附件支持选择文件、拖放文件和粘贴图片，每轮最多 8 个，每个不超过 25 MiB。
-- **多客户端写入与进程回收：** 按会话加写租约并核验轮次序号，避免多个浏览器相互覆盖；代理子进程由 Windows Job Object 或 POSIX 进程组监管。支持中途引导的代理会注明是原生引导还是中止续发。
-- **纯 Python 3.10+ 标准库零依赖：** `hub-gateway` 与 `node-agent` 均不依赖任何第三方 pip 包（`dependencies = []`），无需容器、无需折腾虚拟环境。
-- **对称式多机 Tailscale 组网：** 自动发现同一 tailnet 内的设备，6 位一次性配对码 60 秒建链；控制面走纯标准库 **1-RTT Ed25519 + X25519** 前向保密握手，数据面高频请求全部切到 C 加速 **HMAC-SHA256** 验签。
-- **百 GiB 级 Drop v2 互传与沙箱预览：** 8 MiB 分块；会话仍有效时，可从接收端确认的字节位置续传。没收到完成回执就不显示成功；HTML 与图片工件统一经严格 CSP 与沙箱隔离预览。
-- **内置 LIVE DEMO 与自由换肤：** 无需登录任何代理 CLI，一行命令即可体验完整界面；支持暗夜/岩灰/日光预设、本地上传自定义壁纸与节点图标，也可按需开启社区开源立绘挂件。
+- **三端共用一个控制面：** 在桌面 GPU 工作站、便携端或手机端 PWA 上都能派发任务、查看进度。手机不仅能看状态，也能直接调度。
+- **本地 GPU 模型槽位热切换：** 支持在本地大语言模型、商业客服 RAG 和本地音视频生成之间切换。互斥锁和切换队列把请求排好序，避免多个任务同时争用同一块 GPU。
+- **实时代理拓扑与遥测：** 跨设备调度 Codex、Antigravity（`agy-acp`）、Claude Code 和 DSH。不到 10 MB 的静默后台哨兵支撑实时监控，包括硬件和音频遥测。
+- **在线客服实时接管：** 同一会话可在 AI 与人工处理模式间切换。两种模式共享持久化防重发写锁；收不到送达回执就保留未确认状态，绝不自动重发。
+- **跨设备简报与 100 GiB 局域网互传：** 简报跨设备同步并去重。Drop v2 单文件最高 **100 GiB**，默认按 8 MiB 分块；会话有效时从接收端确认的位置续传，HTML 与图片产物在沙箱中预览。
+- **轻量原生运行时：** Windows 原生 WebView2 桌面壳搭配手机端 PWA，控制面运行无需 Electron、Docker 或任何必装 pip 包。生产部署热态路径的延迟指标为 **P95 < 0.3 ms**，不是端到端耗时，也不属于下方的 v0.2 实测表。
+- **私有零信任组网：** 节点间通信只走 Tailscale 私有网络。Windows 设备身份使用 Windows CNG 提供的硬件支持 **RSA-3072** 密钥；节点间使用 **1-RTT Ed25519 + X25519** 握手和 **HMAC-SHA256** 请求验签。手机端通过 Cloudflare Access 的一次性验证码（OTP）登录，并校验 JWT。HyperADE 服务端口不对公网开放。
+
+### 本仓库的 MIT 开源核心包含什么？（v0.3.5）
+
+开源核心包含对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（4 类 UI 扩展槽 + 有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
+
+开源界面支持跟进会话、查看工作区只读 Git Diff、处理审批，以及在适配器支持时引导或停止任务。可以创建项目、发送聊天附件；模型和思考力度选项取决于适配器。每个会话的写租约防止写入冲突。LIVE DEMO 使用模拟节点，不需要登录代理。
+
+下方的架构图、v0.3.5 实测数据和快速上手步骤，均对应开源核心。
 
 ```mermaid
 flowchart LR
@@ -47,16 +55,16 @@ flowchart LR
     Remote --> RemoteAgents["远端 CLI 适配器"]
 ```
 
-## 极致轻量，v0.2 全项实测
+## 极致轻量，v0.3.5 全项实测
 
-| 维度 | HyperADE（v0.2 实测） | 重型方案参考 |
+| 维度 | HyperADE（v0.3.5 实测） | 重型方案参考 |
 | --- | --- | --- |
-| 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库实测通过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
-| Web UI 首屏体积（gzip） | 入口 JS **19.40 KiB** · 入口 JS + CSS **23.44 KiB** · 入口 + 默认指挥席共 **31.26 KiB**（预算 `< 60 KiB`） | Preact + Vite；4 个懒加载路由分块 |
-| Windows 桌面便携包 | 完整绿色包（桌面壳 + 后端全适配器 + 前端）共 **2.60 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
-| 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
-| 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |
-| Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 恒定缓冲 | Hub 对标准 8 MiB 块走内存快路径不落临时盘；双端原子落盘永不覆盖 |
+| 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
+| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.24 KiB** · 桌面板状 **55.62 KiB** · 手机拓扑 **56.99 KiB** · 桌面云状 **57.71 KiB**（全线 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需懒加载 |
+| Windows 桌面便携包 | 完整绿色包（桌面壳 + 全部 18 个后端模块 + 前端 + 授权声明）共 **2.95 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
+| 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（v0.2 基线，会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
+| 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（v0.2 基线，**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |
+| Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**（v0.2 基线）；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 恒定缓冲 | Hub 对标准 8 MiB 块走内存快路径不落临时盘；双端原子落盘永不覆盖 |
 
 *以上 Python 指标均在 **Python 3.10.11 零 pip 依赖环境（`python -S`）**下实测。Windows 便携包体积不含系统级 .NET 8 Desktop Runtime、WebView2 Evergreen Runtime 与 Python。桌面壳启动时先完成回环 Nonce/Proof 校验并换取一次性浏览器票据，并将自启 Hub 纳入 Windows Job Object 管理，退出或异常崩溃时由系统干净回收整棵子进程树。*
 
@@ -93,7 +101,7 @@ $ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_pack
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
-> 想要无边框原生 Windows 桌面客户端？运行 `scripts/package-win.ps1` 即可生成仅 **2.60 MiB** 的 `dist/HyperADE-win-x64/` 绿色便携目录，详见 [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md)。
+> 想要无边框原生 Windows 桌面客户端？运行 `scripts/package-win.ps1`（商用零立绘 MIT 版加 `-Commercial`）即可生成仅 **2.95 MiB** 的 `dist/HyperADE-win-x64/` 绿色便携目录，详见 [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md)。
 
 ## Tailscale 自动发现 + 6 位码一键配对
 
@@ -104,7 +112,7 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. 在 Hub 的**节点组网**页面选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。
+3. 在 Hub 的**多机拓扑图**中轴点击**Tailscale 发现与配对**，选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。
 4. 通过可信渠道核对双方 Ed25519 公钥。Hub（`identity/`）与 Node Agent（`node.key`，受 Windows DACL 或 POSIX `0600` 保护）都会默认持久化身份密钥，重启无需重新配对。
 5. 用**解除配对（Revoke & Unpair）**移除节点。成功后一定会删除本地配对；对端不可达时，不能确认远端也已撤销。
 
@@ -135,4 +143,4 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 ## 开源许可与可选立绘说明
 
 - **项目源码：** [MIT 许可证](LICENSE)。
-- **可选角色立绘包（`packages/web-ui/public/theme/sprites/`）：** 界面默认关闭，且**不适用 MIT 许可证**。立绘衍生自 [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets)（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)），原角色设计归 **ZipZipPipe（胖次狐）** 与 **上善无形** 所有——**仅限非商业使用并须保留署名**。如需按 MIT 进行商业分发，请先删除该目录再构建。完整逐角色出处与条款见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md)。
+- **可选角色立绘包（`packages/web-ui/public/theme/sprites/`）：** 标准非商业构建默认展示（可在外观页随时关闭），且**不适用 MIT 许可证**。立绘衍生自 [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets)（[CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)），原角色设计归 **ZipZipPipe（胖次狐）** 与 **上善无形** 所有——**仅限非商业使用并须保留署名**。如需按 MIT 进行商业分发，请使用 `npm run build:commercial` 或 `scripts/package-win.ps1 -Commercial` 自动剔除全部立绘并关闭内置立绘加载。完整逐角色出处与条款见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与 [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md)。

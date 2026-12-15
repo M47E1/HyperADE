@@ -61,7 +61,7 @@ def _drop_enabled(node):
     if isinstance(node, DemoNode):
         return True
     if isinstance(node, RemoteNode):
-        return bool(node.peer.get("drop_enabled", False))
+        return node.drop_enabled
     if isinstance(node, EmbeddedNode):
         return bool(node.app.drop_enabled)
     return bool(getattr(node, "drop_enabled", False))
@@ -363,7 +363,8 @@ class Gateway:
             peer = self.pair(ip, port, code, self._self(local["tailscale_ip"]))
             if peer["id"] in {self.local_id, *self.remote}:
                 return reply({"error": "node_id_already_registered"}, 409)
-            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=True)
+            # The schema's full allowlist permits discovery, not a capability claim.
+            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False)
             registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
             self._save_registry(registry)
             with self.lock:

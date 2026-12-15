@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import stat
@@ -291,6 +292,33 @@ class GitDiffTests(unittest.TestCase):
 
             with patch.object(Path, "lstat", flagged_lstat), self.assertRaisesRegex(ValueError, "Indirect"):
                 self.diff("target.txt")
+
+    def test_json_budget_truncates_large_lists_and_keeps_summary_counts(self):
+        self.init()
+        entries = [(f"{n}/" + "界" * 2000, None, "?", "?") for n in range(900)]
+        with patch("hyperade_git_diff.reader._status", return_value=("main", entries)), \
+                patch("hyperade_git_diff.reader._safe", return_value=False):
+            summary = self.summary()
+            diff = self.diff(include_untracked=True)
+        self.assertEqual(summary["counts"]["untracked"], len(entries))
+        for result in (summary, diff):
+            self.assertTrue(result["truncated"])
+            self.assertGreater(len(result["files"]), 0)
+            self.assertLess(len(result["files"]), 200)
+            self.assertEqual([r["path"] for r in result["files"]], [e[0] for e in entries[:len(result["files"])]])
+            self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 1 << 20)
+        self.assertTrue(diff["redacted"])
+
+    def test_json_budget_counts_escaped_patch_twice_without_splitting_unicode(self):
+        self.init()
+        self.write("controls.txt", ("界" + "\x01" * 6) * 28000)
+        result = self.diff("controls.txt")
+        row, = result["files"]
+        self.assertTrue(row["truncated"] and result["truncated"])
+        self.assertIn("界", row["diff"])
+        self.assertNotIn("�", row["diff"])
+        self.assertEqual(result["diff"], row["diff"])
+        self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), 1 << 20)
 
     def test_utf8_byte_cap_and_context(self):
         self.init()

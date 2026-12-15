@@ -69,6 +69,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, close
       {error && <Notice error>{error}</Notice>}
       {summary && summary.git_available === false && <Notice error>当前节点未检测到 Git 可执行文件，请检查安装或 PATH。</Notice>}
       {summary && summary.git_available !== false && !summary.is_git_repo && <Notice>当前工作区不是 Git 仓库。</Notice>}
+      {summary?.truncated && <Notice>仓库变更较多，文件列表已截断显示。</Notice>}
       {summary?.files && summary.files.length > 0 && <div class="row wrap">
         {summary.files.map(file => <button key={file.path} type="button"
           class={selectedPath === file.path ? 'primary' : undefined}

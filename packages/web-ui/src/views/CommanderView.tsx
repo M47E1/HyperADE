@@ -280,17 +280,19 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     : (selection.workspace || (workspaces.length === 1 ? workspaces[0].id : ''));
   useEffect(() => {
     const consume = () => {
-      const incoming = takeHandoffs(target.node);
+      const incoming = takeHandoffs(target.node, target.adapter);
       if (!incoming.length) return;
+      setShowChat(true);
       setMedia(old => {
         const base = old?.scope === scope ? old.rows : [];
         const merged = [...base, ...incoming.filter(item => !base.some(b => b.media_id === item.media_id))];
+        if (merged.length > MAX_MEDIA_COUNT) setMediaError(`每轮最多附带 ${MAX_MEDIA_COUNT} 个文件，超出部分未加入。`);
         return { scope, rows: merged.slice(0, MAX_MEDIA_COUNT) };
       });
     };
     consume();
     return subscribeHandoffs(consume);
-  }, [target.node, scope]);
+  }, [target.node, target.adapter, scope]);
 
   function expectedSeq() {
     const latest = getThreadState(getState(), key);

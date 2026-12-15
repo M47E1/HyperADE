@@ -274,7 +274,7 @@ test('desktop reserves two extension positions and mobile keeps Commander in slo
   const { navLayout } = await viewFunctions('App.tsx', ['navLayout']);
   const a = { key: 'ext/a/0' }, b = { key: 'ext/b/0' }, c = { key: 'ext/c/0' };
   for (const [slots, reserved] of [[[], [null, null]], [[a], [a, null]], [[a, b], [a, b]], [[a, b, c], [a, b, c]]]) {
-    assert.deepEqual(navLayout(slots, false), ['topology', 'commander', 'drop', ...reserved]);
+    assert.deepEqual(navLayout(slots, false), ['topology', 'commander', ...reserved, 'drop']);
     const mobile = navLayout(slots, true);
     assert.deepEqual(mobile, ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)]);
     assert.equal(mobile.length, Math.max(5, 3 + slots.length));
@@ -456,7 +456,7 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
   const manifest = JSON.parse(output.get('.vite/manifest.json'));
   const entry = [...output.get('index.html').matchAll(/(?:src|href)="\/([^"]+\.(?:js|css))"/g)].map(match => match[1]);
   assert.ok(entry.some(file => file.endsWith('.js')) && entry.some(file => file.endsWith('.css')));
-  const topology = 'src/views/TopologyView.tsx', mobileHome = 'src/MobileHome.tsx';
+  const topology = 'src/views/TopologyView.tsx', board = 'src/DesktopBoard.tsx', cloud = 'src/DesktopCloud.tsx', mobileHome = 'src/MobileHome.tsx';
   assert.match(manifest[topology]?.file, /^assets\/TopologyView[-.]/);
   assert.ok(manifest['src/rippleCore.js']?.isDynamicEntry);
   function landing(routes) {
@@ -472,11 +472,16 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
     routes.forEach(visit);
     return files;
   }
-  const desktop = landing([topology]);
+  const desktop = landing([topology, board]);
+  const desktopCloud = landing([topology, cloud]);
   const mobile = landing([topology, mobileHome]);
   assert.ok([...mobile].some(file => /^assets\/meshGraph[-.]/.test(file)), 'count the shared graph dependency');
-  for (const [name, files] of [['Desktop Entry+TopologyView', desktop], ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobile]]) {
-    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|DesktopCloud|ops|replyReader)-/);
+  for (const [name, files] of [
+    ['Desktop Entry+TopologyView+DesktopBoard', desktop],
+    ['Desktop Cloud Entry+TopologyView+DesktopCloud+meshGraph', desktopCloud],
+    ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobile],
+  ]) {
+    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader)-/);
     const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
     t.diagnostic(name + ' gzip (level 6): ' + bytes + ' bytes');
     assert.ok(bytes < 61_440, name + ': ' + bytes + ' >= 61440');

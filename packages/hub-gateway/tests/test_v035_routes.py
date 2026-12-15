@@ -69,6 +69,8 @@ class GatewayRoutes(unittest.TestCase):
             return asdict(response)
 
         app = SimpleNamespace(node_id=key, allowed_cidrs=("127.0.0.0/8",), close=Mock(), accept_handshake=handshake,
+                              health=lambda: dict(node_id=key, public_key=format_public_key(public),
+                                                  adapters={}, drop_enabled=key == "source"),
                               _sessions=sessions, mac_verifier=SessionMacVerifier(sessions), **handlers)
         server = self.stack.enter_context(running(NodeServer(app, port=0)))
         peer = dict(id=key, name=key.title(), public_key=format_public_key(public), adapters=[],
@@ -122,8 +124,7 @@ class GatewayRoutes(unittest.TestCase):
     def test_drop_enabled_source_by_node_type(self):
         hub, port = self.stub_hub()
         expected = reply({"media_id": "id", "name": "file.txt", "size": 0, "mime": "text/plain"}, 201)
-        remote = Mock(spec=RemoteNode, peer={}, request=Mock(return_value=expected))
-        remote.drop_enabled = True  # This must not override peer metadata.
+        remote = Mock(spec=RemoteNode, peer={"drop_enabled": True}, drop_enabled=False, request=Mock(return_value=expected))
         hub.remote["remote"] = remote
         embedded = EmbeddedNode(SimpleNamespace(node_id="local", name="Local", drop_enabled=False, close=Mock(),
                                                 request=Mock(return_value=expected)))
@@ -135,7 +136,7 @@ class GatewayRoutes(unittest.TestCase):
         self.assertEqual(same("local"), 403)  # UnavailableNode
         self.assertEqual(same("remote"), 403)
         remote.request.assert_not_called()
-        remote.peer["drop_enabled"] = True
+        remote.drop_enabled = True
         self.assertEqual(same("remote"), 201)
         hub.local = embedded
         embedded.drop_enabled = True  # Only app.drop_enabled counts.
@@ -151,8 +152,8 @@ class GatewayRoutes(unittest.TestCase):
 
     def test_relay_rejects_mismatched_filename_or_mime_before_upload(self):
         hub, port = self.stub_hub()
-        source = Mock(spec=RemoteNode, peer={"drop_enabled": True})
-        target = Mock(spec=RemoteNode, peer={"drop_enabled": False})
+        source = Mock(spec=RemoteNode, drop_enabled=True)
+        target = Mock(spec=RemoteNode, drop_enabled=False)
         hub.remote.update(source=source, target=target)
         expected = {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": "ok.txt",
                     "X-HyperADE-Media-Mime": "text/plain"}
@@ -204,6 +205,7 @@ class GatewayRoutes(unittest.TestCase):
             server = self.stack.enter_context(running(NodeServer(app, port=0)))
             peer = dict(tailscale_ip="127.0.0.1", port=server.server_port, code=app.issue_pairing_code().code)
             self.assertEqual(request(port, "POST", "/api/mesh/pair", peer)[0], 201)
+            hub.remote[name].refresh_adapters()
             self.assertEqual(request(server.server_port, "POST", PREFIX + "/drop/read", {"filename": "file.txt"},
                                      auth=False)[0], 401)
             self.assertEqual(request(server.server_port, "POST", PREFIX + "/media", b"data", {
@@ -238,6 +240,7 @@ class GatewayRoutes(unittest.TestCase):
         target = self.signed_node(hub, "target", save_media=save)
         for peer in (source, target):
             hub.remote[peer["id"]] = RemoteNode(peer, hub.local_id, hub.seed)
+            hub.remote[peer["id"]].refresh_adapters()
         source_port, target_port = source["port"], target["port"]
         self.assertEqual(request(source_port, "POST", PREFIX + "/drop/read", {"filename": name}, auth=False)[0], 401)
         self.assertEqual(request(target_port, "POST", PREFIX + "/media", data, headers, auth=False)[0], 401)
@@ -393,7 +396,7 @@ class GatewayRoutes(unittest.TestCase):
             return {"revoked": True}
 
         peer = self.signed_node(hub, "desk", events=SimpleNamespace(frames=frame_source),
-                                health=lambda: {"adapters": {}}, revoke_peer=revoke_peer)
+                                revoke_peer=revoke_peer)
         self.stack.callback(finish.set)
         self.stack.callback(disconnect.set)
         hub._connect(peer)
@@ -622,11 +625,22 @@ class RuntimeWiringTests(unittest.TestCase):
             (ps, re.findall(quoted, read(ps).split("$paths = @(", 1)[1].split(")", 1)[0]), all_dx),
             (sh, re.findall(r"\$packages/([a-z0-9/-]+)", "\n".join(line for line in read(sh).splitlines()
                                                                    if "PYTHONPATH=" in line)), all_dx),
-            *((path, re.findall(r"packages/([a-z0-9/-]+)", read(path).split("```", 2)[1].replace("\\", "/")), required)
+            *((path, re.findall(r"packages/([a-z0-9/-]+)", read(path).split("```", 2)[1].replace("\\", "/")),
+               required | {"adapters/acp", "adapters/agy-acp"})
               for path, required in (("packages/hub-gateway/README.md", all_dx), ("packages/node-agent/README.md", node_dx))),
         ):
             with self.subTest(path=path):
                 self.assertFalse(required - set(roots), f"Missing runtime roots: {required - set(roots)}")
+
+    def test_readme_runtime_directories_are_ignored_only_at_repo_root(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is not installed")
+        samples = [f"{name}/sample.txt" for name in ("data-demo", "data-local", "data-node", "received")]
+        checked = subprocess.run([git, "check-ignore", "--no-index", "--", *samples,
+                                  *("packages/" + path for path in samples)], cwd=ROOT,
+                                 capture_output=True, text=True, check=True)
+        self.assertEqual(checked.stdout.splitlines(), samples)
 
     def test_notification_config_in_custom_data_dir_is_ignored(self):
         git = shutil.which("git")

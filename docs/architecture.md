@@ -1,4 +1,4 @@
-# HyperADE v0.2 architecture and security model
+# HyperADE v0.3.5 architecture and security model
 
 HyperADE separates the browser-facing gateway from the process that runs an agent. The same node contract serves a local workstation or a remote peer. **The trust boundary is the operator and their machines, not an untrusted tenant.** Pairing grants access to agent sessions and actions; it does not sandbox agent execution or override the CLI's permission policy.
 
@@ -30,20 +30,37 @@ flowchart LR
 
 ## Roles and wire boundaries
 
-- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo` dispatches to the existing CLIs with no dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name.
+- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name.
 - [**`node-agent`**](../packages/node-agent/README.md) owns adapter calls, node-wide events, incoming Drop files, and artifact grants. Run it as an HTTP service (default `127.0.0.1:18090`) or embed `NodeApp` with no listener. Its CLI runs a node, not a browser-facing Hub.
 - [**`hub-gateway`**](../packages/hub-gateway/README.md) serves the UI and API on one origin (default `127.0.0.1:18089`). It can embed the local `NodeApp`, fall back to a lightweight host, and proxy authenticated requests to other machines' Node Agents. The roles are symmetric across machines: either can run its own Hub and serve its own Node Agent. There is no automatic Hub election, Hub-to-Hub replication, or reverse grant from a one-way pairing.
 - **Events:** The Node Agent streams `GET /node/v1/events?since=N`. The Hub collects local and remote events and gives them a single sequence for `GET /api/events?since=N`. Replay is bounded and in memory. On foreground or network recovery the UI reconnects immediately, refreshes the mesh and known active threads, and replays retained events when possible. An out-of-window cursor gets `409`; recovery then reconnects without that cursor. LIVE DEMO uses simulated nodes and resets the Hub event stream on mode switches.
 - **Write leases:** The Node Agent serializes writes to a thread, rejecting concurrent writes with `409 thread_busy` and outdated `expected_turn_seq` with `409 stale_turn_seq`. Starts return `turn_seq`; the UI rereads detail after steer/stop and on a conflict. This is per thread and process, not a distributed lock. An interrupted write is not silently replayed by the UI.
 - **Adapter transports:** A universal ACP stdio engine drives Antigravity, OpenCode, Gemini CLI, the experimental Kimi Code and Qwen Code presets, and custom `HYPERADE_ACP_CUSTOM` entries. Pi uses native RPC, while DSH uses its generic adapter. Codex, Claude Code, and Antigravity are live-tested; OpenCode, Gemini CLI, Pi RPC, and DSH are protocol-tested and contract-verified. See the [adapter guide](adapter-guide.md) for verification boundaries. ACP and Pi expose live approvals in thread detail so the UI can restore prompts after a disconnect.
 
-| Surface | v0.2 routes |
+| Surface | v0.3.5 routes |
 | --- | --- |
 | Hub bootstrap | `GET /api/health`, `POST /api/browser/ticket` |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
-| Node bootstrap | `GET /node/v1/health`, `POST /node/v1/pair`, `POST /node/v1/handshake` |
+| Hub preferences and demo | `GET/POST /api/theme`, `POST /api/theme/upload`, `GET /theme-custom/{name}`, `POST /api/demo/toggle` |
+| Notifications and phone onboarding | `GET/POST /api/notify/config`, `POST /api/notify/test`, `GET /api/onboarding/qr` (ticket-free IP URL) |
+| Node bootstrap | `GET /node/v1/health` (public within the IP allowlist), `POST /node/v1/pair` (code), `POST /node/v1/handshake` (signed hello) |
+| Node session | `GET /node/v1/status`, `GET /node/v1/events`, `POST /node/v1/mesh/revoke` (authenticated peer revokes itself) |
 | Agent dispatch | Hub `/api/nodes/{id}/agents/{adapter}/…` maps to Node `/node/v1/agents/{adapter}/…`; see the [Web UI route table](../packages/web-ui/README.md) for method and suffix details |
+| Workspace and Git | Under each agent: `GET/POST /workspaces`, `GET /git/summary` and `GET /git/diff` for a registered `workspace_id`. JSON results are bounded below 1 MiB before adding workspace fields; check `truncated` before treating a list or patch as complete. |
 | Drop and artifacts | Add to `/api/nodes/{id}` on the Hub or `/node/v1` on the Node Agent: `POST /drop/init`, `/drop/chunk`, `/drop/status`, `/drop/finish`, `/drop/cancel`; `GET /drop/recent` and `/artifacts/{kind}/{cap_id}` |
+| Handoff and media | `POST /api/drop/handoff` stages a named file locally via `POST /node/v1/drop/handoff` or relays it via `POST /node/v1/drop/read` and `POST /node/v1/media`. Browsers can upload to `POST /api/nodes/{id}/media`, not the raw Drop read endpoint. |
+| Opt-in extensions | `GET /api/extensions`, `GET /api/ext-assets/{ext}/ui/…`, `GET/POST /api/ext/{ext}/…` and `GET/POST /api/nodes/{id}/ext/{ext}/…` (Node `/node/v1/ext/{ext}/…`). The Hub checks browser access before serving assets, including gzip variants. |
+
+The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and `version` (0.3.5).
+The Hub requests **`GET /node/v1/status` with a session MAC** for the node identity, cached adapter details,
+extension telemetry and `drop_enabled`. It verifies the paired ID and public key before using the snapshot.
+Until then, `GET /api/mesh/state` advertises no remote engines and disables remote Drop; registry adapter
+IDs are policy, not evidence of installation. There is no fallback to public health for older agents.
+
+Both node modes use `<data-dir>/drop` for received files and `<data-dir>/artifacts` for preview grants
+(relative to the Hub data directory for an embedded node). The standalone CLI accepts explicit overrides.
+Both discover Codex, Antigravity ACP and Claude Code in that order, then optional engines independently.
+The Hub's explicit Antigravity permission bypass is local to the embedded adapter and is not propagated.
 
 ## Local anti-hijack: prove the listener before sending credentials
 
@@ -59,7 +76,7 @@ Adapters supervise their owned CLI processes using Windows Job Objects or POSIX 
 
 1. **Pair on a protected hop.** Tailscale discovery yields candidates, not trusted nodes. A one-time six-digit code expires after 60 seconds or five failed attempts. The peers exchange Ed25519 public descriptors; confirm keys out of band. On a non-loopback pairing request the Node Agent checks the advertised peer IP against the TCP source. Keep the identity key and peer registry private; an existing node ID on the Node Agent is not silently re-pinned.
 2. **Establish a session in 1 RTT.** The initiator and responder sign their hellos with pinned [Ed25519 (RFC 8032)](https://www.rfc-editor.org/rfc/rfc8032.html) identities. Fresh ephemeral [X25519 (RFC 7748)](https://www.rfc-editor.org/rfc/rfc7748.html) shares and transcript-bound HKDF-SHA256 derive a session ID and key. Separate initiator-to-responder and responder-to-initiator HMAC-SHA256 keys prevent a MAC for one direction from being used in the other. The responder confirms that the initiator has the session key when it sees the first valid MAC. Sessions default to 30 minutes and can expire or be evicted earlier if revoked or at capacity.
-3. **Bind the request.** The MAC covers session ID, method, exact raw path and query, timestamp, nonce, and the selected payload digest. Handshake and request verifiers check a default ±60-second wall-clock window and reject replayed nonces. Replay state is in memory and bounded; when the live nonce cache fills it rejects new nonces, rather than dropping still-live entries. Ordinary node requests also accept the paired Ed25519 signature path, but invalid session auth is never retried as Ed25519. Drop chunks require a session MAC.
+3. **Bind the request.** The MAC covers session ID, method, exact raw path and query, timestamp, nonce, and the selected payload digest. Handshake and request verifiers check a default ±60-second wall-clock window and reject replayed nonces. Replay state is in memory and bounded; when the live nonce cache fills it rejects new nonces, rather than dropping still-live entries. Only the read-only `GET /node/v1/agents/{adapter}/health` diagnostic also accepts a legacy paired Ed25519 signature. Invalid session auth is never retried as Ed25519. The full node status and Drop chunks always require a session MAC.
 4. **Revoke & Unpair.** The Hub removes the local paired peer and attempts authenticated remote revocation. An unreachable peer is removed locally only; treat `remote_revoked: false` as no confirmation. The adapter snapshot is taken via the existing authenticated pairing, and only valid adapter IDs on a paired target can be used in remote routes.
 
 This is request authentication, **not** encryption or HTTP response signing. Forward secrecy applies to session keys derived from ephemeral shares, not to payloads on an unprotected transport. Use a protected transport such as Tailscale. [Mesh Auth](../packages/mesh-auth/README.md) needs no external Python package; only Ed25519 selects optional `cryptography` when importable. The stdlib-only curve code is not constant-time and does not promise memory erasure.

@@ -1,17 +1,21 @@
-# HyperADE Node Agent (Wave 3A)
+# HyperADE Node Agent v0.3.5
 
-Python 3.10+, no install step. From the repository root, add these
-workspace roots to `PYTHONPATH` (use `:` rather than `;` on POSIX):
+Python 3.10+, no install step. From the repository root, use the shared
+launcher and test runner; neither needs a manual `PYTHONPATH`:
 
 ```powershell
-$env:PYTHONPATH = ('.\packages\node-agent', '.\packages\protocol', '.\packages\mesh-auth',
-  '.\packages\drop-v2', '.\packages\artifact-sandbox', '.\packages\loopback-auth', '.\packages\adapters\base',
-  '.\packages\git-diff', '.\packages\ops-dx',
-  '.\packages\adapters\codex', '.\packages\adapters\agy-acp',
-  '.\packages\adapters\claude-code') -join ';'
+python -B scripts/hyperade.py node --help
+python -B scripts/hyperade.py node --node-id desk --name Desk --data-dir ./data-node --print-pair-code
+python -B -X utf8 -S scripts/run_all_tests.py
+
+# Optional: only for direct module invocation instead of the shared launcher.
+$env:PYTHONPATH = (@(
+  "packages/node-agent", "packages/protocol", "packages/mesh-auth", "packages/loopback-auth",
+  "packages/drop-v2", "packages/artifact-sandbox", "packages/git-diff", "packages/ops-dx",
+  "packages/adapters/base", "packages/adapters/acp", "packages/adapters/agy-acp",
+  "packages/adapters/codex", "packages/adapters/claude-code", "packages/adapters/dsh", "packages/adapters/pi-rpc"
+) | ForEach-Object { Join-Path $PWD $_ }) -join [IO.Path]::PathSeparator
 python -B -m hyperade_node_agent --help
-python -B -m hyperade_node_agent --node-id desk --name Desk --print-pair-code
-python -B -m unittest discover -s packages/node-agent/tests -v
 ```
 
 The default listener is `127.0.0.1:18090`. For mesh use, give each node a
@@ -23,20 +27,22 @@ single-node use, construct `NodeApp()` and call it directly; no listener or
 remote handshake is needed. Call `close()` at shutdown. With `NodeServer`,
 call `shutdown()` from outside the serving thread and then `server_close()`.
 
-Use a private, trusted local state directory (`--data-dir`) per process/node,
-and a trusted receive directory (`--drop-dir`, defaults to Downloads and is
-created if missing when Drop is enabled).
+Use a private, trusted local state directory (`--data-dir`) per process/node.
+Incoming files go to `<data-dir>/drop` (created if missing when Drop is enabled).
+Override with `--drop-dir` only for a dedicated, trusted receive directory.
+The default preview root is `<data-dir>/artifacts`. One or more `--artifact-root`
+arguments replace that default. Do not grant an entire home directory.
 The default Ed25519 identity survives restarts in `node.key`, a 64-hex seed
 protected by a Windows DACL or POSIX mode 0600. An existing private POSIX binary
 seed is upgraded in place without changing the public key. Explicitly supplied seeds stay in memory and paired
 peer descriptors persist in an atomically replaced `peers.json`. Existing
 peer IDs cannot be re-pinned through the pairing endpoint. Well-known
-adapter constructors and executable discovery run off-thread; health
-reports the cached availability snapshot, not a live CLI probe. Pass
+adapter constructors and executable discovery run off-thread; authenticated
+status reports cached availability, not a live CLI probe. Pass
 `adapters={}` to opt out of discovery. `PluginRegistry.register("adapter:<id>",
 factory)` can override or extend discovery with an explicit factory that
 accepts `node_id=`. Arbitrary registered objects are available through
-`app.plugins.get(name)`; v0.1 does not execute custom request hooks.
+`app.plugins.get(name)`; this registry does not execute custom request hooks.
 
 ## Wire contract
 
@@ -45,7 +51,8 @@ channel. Request authentication is not encryption or response signing. Only
 pair trusted operators: paired peers can read threads and invoke adapter
 actions, and adapter execution policy is not replaced by the node.
 
-All endpoints are under `/node/v1`. Within the allowlist, health is public;
+All endpoints are under `/node/v1`. Within the allowlist, public `GET /health`
+returns only `ok`, `node_id`, `name`, `protocol_version` and `version`.
 POST `/pair` takes `{"code":"123456","peer":{"id":...,"name":...,
 "public_key":...,"tailscale_ip":...,"port":...}}`. Outside loopback, the
 descriptor address must match the socket peer. Wave 1 requires a Tailscale
@@ -59,14 +66,17 @@ read-only adapter health diagnostic; writes require a session MAC. A session
 request never falls back to Ed25519. A pre-dispatch transport rejection
 returns `401` with `X-HyperADE-Auth-Failed: 1`; adapter errors omit this header.
 `GET /agents/{adapter_id}/health` is authenticated and returns the
-adapter's health result; the public node health uses cached adapter summaries.
+adapter's health result. `GET /status` requires a session MAC and returns
+the node identity, cached `adapters`, `extensions` telemetry, `drop_enabled`
+and version fields. No legacy signature is accepted for this snapshot.
 Turn JSON uses the adapter-base `TurnRequest` fields; steer/stop accept
 `{"text":"..."}` (optional for stop), and approve accepts
 `{"request_id":"...","decision":...}` with `accept`, `decline`, `cancel`,
 or a JSON object for interactive answers. Thread detail projects assistant Markdown artifact links into
 `/api/nodes/{node_id}/artifacts/{kind}/{cap_id}`; the hub maps these to the
 authenticated `/node/v1/artifacts/{kind}/{cap_id}` read. Set
-`allowed_roots` in the embedding app to mint capabilities (none by default).
+`allowed_roots` in the embedding app to override the default preview root;
+passing an explicit empty tuple disables static roots.
 This is link projection, not redaction of arbitrary transcript text or
 workspace fields.
 

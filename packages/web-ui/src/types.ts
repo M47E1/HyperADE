@@ -29,6 +29,7 @@ export interface MeshNode extends Pick<MeshPeer, 'id' | 'name'> {
   rtt_ms?: number | null;
   adapters?: AdapterId[] | MeshAdapter[];
   drop_enabled?: boolean;
+  extensions?: Record<string, Record<string, unknown>>;
 }
 
 export interface MeshState {
@@ -165,6 +166,7 @@ export interface ExtensionSlot {
   kind: SlotKind;
   id?: string;
   label?: string;
+  short_label?: string;
   icon?: string;
   node_scope?: 'local' | 'remote' | 'all';
   position?: 'before_agents' | 'after_agents';
