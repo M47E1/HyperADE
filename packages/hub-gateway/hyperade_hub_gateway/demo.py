@@ -238,7 +238,14 @@ class DemoNode:
                     raise DropError(415, "Expected application/octet-stream")
                 if not isinstance(body, bytes) or len(body) > 25 << 20:
                     raise DropError(413, "Media exceeds size limit")
-                name, key = clean_drop_name(headers.get("X-HyperADE-Media-Name")), secrets.token_hex(16)
+                raw_name = headers.get("X-HyperADE-Media-Name")
+                if not isinstance(raw_name, str):
+                    raise DropError(400, "Missing media filename")
+                try:
+                    decoded_name = unquote(raw_name, errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise DropError(400, "Invalid media filename encoding") from exc
+                name, key = clean_drop_name(decoded_name), secrets.token_hex(16)
                 with self.lock:
                     if len(self.media) >= 64:
                         self.media.pop(next(iter(self.media)))

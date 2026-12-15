@@ -109,5 +109,12 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False):
             case "POST", ["media"]:
                 if headers.get("Content-Type", "").lower() != "application/octet-stream":
                     raise DropError(415, "Expected application/octet-stream")
-                return json_reply(201, app.save_media(headers.get("X-HyperADE-Media-Name"), body))
+                raw_name = headers.get("X-HyperADE-Media-Name")
+                if not isinstance(raw_name, str):
+                    raise DropError(400, "Missing media filename")
+                try:
+                    decoded_name = unquote(raw_name, errors="strict")
+                except UnicodeDecodeError as exc:
+                    raise DropError(400, "Invalid media filename encoding") from exc
+                return json_reply(201, app.save_media(decoded_name, body))
     raise AdapterError(404, "not_found", "Unknown route")

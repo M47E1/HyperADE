@@ -191,3 +191,20 @@ class AgentTurnRoutesTest(unittest.TestCase):
             self.skipTest(f"Hard links unavailable: {exc}")
         self.rejection(404, "media_not_found", "POST", route, {"prompt": "Look", "media_ids": [image["media_id"]]})
         self.assertFalse(self.claude_calls)
+
+    def test_media_decodes_utf8_and_percent_filename(self):
+        from urllib.parse import quote
+        from hyperade_drop import DropError
+        encoded = quote("项目 截图 100%.png", safe="")
+        status, uploaded = self.request("POST", "/media", PNG, {
+            "Content-Type": "application/octet-stream",
+            "X-HyperADE-Media-Name": encoded,
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(uploaded["name"], "项目 截图 100%.png")
+        with self.assertRaises(DropError) as bad:
+            self.app.request("POST", "/node/v1/media", {
+                "Content-Type": "application/octet-stream",
+                "X-HyperADE-Media-Name": "%FF.png",
+            }, PNG)
+        self.assertEqual(bad.exception.status, 400)
