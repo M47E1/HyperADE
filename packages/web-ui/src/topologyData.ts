@@ -30,16 +30,26 @@ export function useTopology() {
     const engine = owner?.adapters.find(a => a.id === adapter);
     if (running && owner && engine && canRun(owner, engine)) working.add(id);
   }
-  let showcased: string | undefined;
-  if (demo && !working.size && local) {
-    const codex = local.adapters.find(a => a.id === 'codex' && canRun(local, a));
-    if (codex) {
-      const id = cardId(local, codex);
-      if (!observed.has(id) && !getListRevision(state, { node: local.id, adapter: codex.id })) showcased = id;
+  const showcased = new Set<string>();
+  if (demo && !working.size) {
+    if (local) {
+      const codex = local.adapters.find(a => a.id === 'codex' && canRun(local, a)) ?? local.adapters.find(a => canRun(local, a));
+      if (codex) {
+        const id = cardId(local, codex);
+        if (!observed.has(id) && !getListRevision(state, { node: local.id, adapter: codex.id })) showcased.add(id);
+      }
+    }
+    const peer = remotes[0];
+    if (peer) {
+      const claude = peer.adapters.find(a => a.id === 'claude-code' && canRun(peer, a)) ?? peer.adapters.at(-1);
+      if (claude && canRun(peer, claude)) {
+        const id = cardId(peer, claude);
+        if (!observed.has(id) && !getListRevision(state, { node: peer.id, adapter: claude.id })) showcased.add(id);
+      }
     }
   }
-  const running = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && (working.has(cardId(n, a)) || showcased === cardId(n, a));
-  const simulated = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && showcased === cardId(n, a);
+  const running = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && (working.has(cardId(n, a)) || showcased.has(cardId(n, a)));
+  const simulated = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && showcased.has(cardId(n, a));
   const pairedOnline = remotes.filter(nodeIsOnline);
   const tsLink = demo ? 'SIM · 模拟路由' : pairedOnline.length ? ('对端在线 · RTT ' + nodeRtt(pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—')?.rtt_ms))
     : remotes.length ? '尚无已确认在线的对端' : '等待配对';

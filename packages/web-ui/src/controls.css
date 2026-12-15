@@ -60,7 +60,7 @@ dialog::backdrop{background:#110b1cc4}.dialog-heading{margin-bottom:12px}
 }
 body{isolation:isolate}
 body:before{z-index:-1}
-.app[data-wallpaper=false] .mast-photo{background-image:radial-gradient(ellipse at 67% 59%,color-mix(in srgb,var(--accent) 67%,var(--panel)),transparent 62%),radial-gradient(ellipse at 87% 15%,var(--second),transparent 62%),linear-gradient(122deg,var(--bg),var(--panel) 48%,color-mix(in srgb,var(--accent) 38%,var(--bg)))}
+.app[data-wallpaper=false] .mast-photo{background-image:radial-gradient(ellipse 68% 95% at 72% 48%,color-mix(in srgb,var(--accent) 52%,transparent),transparent 68%),radial-gradient(ellipse 46% 74% at 88% 22%,color-mix(in srgb,var(--second) 58%,transparent),transparent 66%),repeating-linear-gradient(90deg,transparent 0 38px,color-mix(in srgb,var(--ink) 5%,transparent) 38px 39px),linear-gradient(118deg,var(--bg) 0%,var(--panel) 48%,color-mix(in srgb,var(--accent) 30%,var(--bg)) 100%)}
 :root[data-theme=light]:has(.app[data-wallpaper=true]) body:before{display:block}
 @media(max-width:890px){
  .app.is-mobile{position:fixed;inset:0;height:100dvh;min-height:0}
@@ -91,14 +91,27 @@ body:before{z-index:-1}
 }
 
 /* Empty extension cartridges: the SVG keeps the diagonal strokes intact. */
-.extension-placeholder{position:relative;display:inline-flex;align-items:center;justify-content:center;color:var(--muted)}
+.extension-placeholder{position:relative;display:inline-flex;align-items:center;justify-content:center;color:var(--muted);transition:color .16s ease,background-color .16s ease}
 .extension-placeholder .slot-mark{display:grid;place-items:center;flex:none}
 .extension-placeholder .slot-dash{position:absolute;inset:0;width:100%;height:100%;color:color-mix(in srgb,var(--hair) 88%,var(--muted));pointer-events:none}
 .slot-mark>svg:not(.slot-dash){width:14px;height:14px}
 .extension-placeholder:is(:hover,:focus-visible){color:var(--accent-ink)}
 .extension-placeholder:is(:hover,:focus-visible) .slot-dash{color:var(--accent-ink)}
 .extension-placeholder:is(:hover,:focus-visible) polygon{fill:color-mix(in srgb,var(--accent) 12%,transparent)}
-.top nav .slot-nav{height:28px;min-width:64px;align-self:center;border-bottom:0;flex:none}
-.mobile-tabs .slot-mobile .slot-mark{position:relative;width:24px;height:20px}
-.app .relay .classic-tools .slot-patch{clip-path:none;background:transparent}
-.slot-patch .slot-caption{min-width:0}
+.top nav .slot-nav{height:26px;min-width:58px;align-self:center;border-bottom:0;flex:none;opacity:.82}
+.top nav .slot-nav:hover{opacity:1}
+.mobile-tabs .slot-mobile .slot-mark{position:relative;width:22px;height:20px}
+.app .relay .classic-tools .slot-patch{clip-path:none;background:transparent;justify-content:flex-start;padding:4px 7px;gap:7px}
+.slot-patch .slot-mark{width:17px;height:17px}
+.slot-patch .slot-caption{min-width:0;text-align:left}
+.slot-patch .slot-caption strong{display:block;font-size:12px;line-height:1.2}
+.slot-patch .slot-caption small{display:block;font:9.5px/1.25 var(--mono);color:var(--muted);margin-top:1px}
+.slot-card,.slot-bar{width:100%;justify-content:flex-start;gap:12px;padding:10px 14px;background:color-mix(in srgb,var(--panel) 48%,transparent);flex:none}
+.slot-card{min-height:clamp(58px,7vh,68px)}
+.slot-bar{min-height:clamp(42px,5.2vh,50px);padding-block:7px}
+.slot-card .slot-mark,.slot-bar .slot-mark{width:26px;height:26px}
+.slot-bar .slot-mark{width:22px;height:22px}
+.slot-card .slot-caption,.slot-bar .slot-caption{display:flex;flex-direction:column;gap:1px;min-width:0;text-align:left}
+.slot-card .slot-caption strong,.slot-bar .slot-caption strong{font:650 13px/1.25 var(--ui);color:var(--ink);opacity:.86}
+.slot-bar .slot-caption strong{font-size:12.5px}
+.slot-card .slot-caption small,.slot-bar .slot-caption small{font:9.5px/1.2 var(--mono);letter-spacing:.9px;color:var(--muted);opacity:.78}

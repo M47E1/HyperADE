@@ -82,10 +82,14 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
   const relayRef = useRef<HTMLElement>(null);
   const local = data.local;
   const pairDisabled = !data.ready || data.demo;
-  const visible = [local,peer].filter((node):node is TopologyNode => Boolean(node));
-  const links = visible.flatMap(node => node.adapters.map(agent => ({
-    from:cardId(node,agent),to:'ts',color:spriteFamily(agent.id)[1],live:data.running(node,agent),
-  })));
+  const links = [
+    ...(local ? local.adapters.map(agent => ({
+      from: cardId(local, agent), to: 'ts', color: spriteFamily(agent.id)[1], live: data.running(local, agent),
+    })) : []),
+    ...(peer ? peer.adapters.map(agent => ({
+      from: 'ts', to: cardId(peer, agent), color: spriteFamily(agent.id)[1], live: data.running(peer, agent),
+    })) : []),
+  ];
   const busy = links.some(l => l.live);
   useEffect(() => {
     const relay = relayRef.current;
@@ -97,8 +101,8 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
       const ring = relay.querySelector('.tickring')?.getBoundingClientRect();
       const stages = [...root.querySelectorAll('.unit.stage')].map(el => el.getBoundingClientRect());
       const center = stages.length ? stages.reduce((sum,r) => sum + r.top + r.height/2,0)/stages.length - bearing.top : 0;
-      const minimum = (phone ? phone.bottom - bearing.top : 80) + (ring?.height ?? 80)/2 + 31;
-      const cy = Math.max(minimum, bearing.height * .269, Math.min(center + 22, bearing.height * .44));
+      const minimum = (phone ? phone.bottom - bearing.top : 80) + (ring?.height ?? 80)/2 + 26;
+      const cy = Math.max(minimum, bearing.height * .269, Math.min(center, bearing.height * .40));
       const value = cy.toFixed(2) + 'px';
       if (relay.style.getPropertyValue('--cy') !== value) {
         relay.style.setProperty('--cy', value);
@@ -111,19 +115,37 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
     return () => ro.disconnect();
   }, [local, peer, busy, data.extensions]);
 
-  const column = (node:TopologyNode, isLocal:boolean) => <section class={'device-col '+(isLocal?'host':'peer')}>
-    <Device node={node} local={isLocal} icon={data.icons?.[node.id]}>
-      {!isLocal && data.remotes.length > 1 && <select class="peer-switch" aria-label="切换远端节点" value={node.id}
-        onChange={e => select(e.currentTarget.value)}>{data.remotes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>}
-    </Device>
-    <ExtensionHost kind="topology_header_widget" local={isLocal} nodeId={node.id} extensions={data.extensions}/>
-    <ExtensionHost kind="topology_node_card" local={isLocal} nodeId={node.id} position="before_agents" extensions={data.extensions}/>
-    <Section n="01" name={isLocal?'LOCAL HARNESS':'REMOTE HARNESS'} aside={isLocal?'本地引擎':'远端引擎'}/>
-    {node.adapters.map((agent,i) => <AgentCard key={cardId(node,agent)} node={node} agent={agent} demo={data.demo}
-      active={data.running(node,agent)} simulated={data.simulated(node,agent)} code={(isLocal?'A.':'B.')+String(i+1).padStart(2,'0')+' / '+agent.id.toUpperCase()}/>)}
-    {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
-    <ExtensionHost kind="topology_node_card" local={isLocal} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
-  </section>;
+  const column = (node:TopologyNode, isLocal:boolean) => {
+    const beforeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, position: 'before_agents' }) : [];
+    const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, position: 'after_agents' }) : [];
+    return <section class={'device-col '+(isLocal?'host':'peer')}>
+      <Device node={node} local={isLocal} icon={data.icons?.[node.id]}>
+        {!isLocal && data.remotes.length > 1 && <select class="peer-switch" aria-label="切换远端节点" value={node.id}
+          onChange={e => select(e.currentTarget.value)}>{data.remotes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>}
+      </Device>
+      <ExtensionHost kind="topology_header_widget" local={isLocal} nodeId={node.id} extensions={data.extensions}/>
+      {isLocal && <>
+        <Section n="01" name="EXTENSION SLOTS" aside="算力 / 扩展槽"/>
+        {beforeSlots.length
+          ? <ExtensionHost kind="topology_node_card" local nodeId={node.id} position="before_agents" extensions={data.extensions}/>
+          : <ExtensionPlaceholder variant="card" title="可扩展卡槽" sub="MODEL / COMPUTE EXTENSION SLOT"/>}
+      </>}
+      {!isLocal && beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={false} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
+      <Section n={isLocal ? '02' : '01'} name={isLocal?'LOCAL HARNESS':'REMOTE HARNESS'} aside={isLocal?'本地引擎':'远端引擎'}/>
+      {node.adapters.map((agent,i) => <AgentCard key={cardId(node,agent)} node={node} agent={agent} demo={data.demo}
+        active={data.running(node,agent)} simulated={data.simulated(node,agent)} code={(isLocal?'A.':'B.')+String(i+1).padStart(2,'0')+' / '+agent.id.toUpperCase()}/>)}
+      {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
+      <Section n={isLocal ? '03' : '02'} name={isLocal ? 'DEVICE EXTENSIONS' : 'REMOTE EXTENSIONS'} aside={isLocal ? '外设 / 遥测槽' : '扩展频道槽'}/>
+      {afterSlots.length
+        ? <ExtensionHost kind="topology_node_card" local={isLocal} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
+        : isLocal
+          ? <ExtensionPlaceholder variant="bar" title="外设 / 遥测扩展槽" sub="MONITOR / TELEMETRY SLOT"/>
+          : <>
+              <ExtensionPlaceholder variant="bar" title="远端外设扩展槽" sub="REMOTE MONITOR SLOT"/>
+              <ExtensionPlaceholder variant="bar" title="快捷频道扩展槽" sub="QUICK CHANNEL SLOT"/>
+            </>}
+    </section>;
+  };
   return <Topology links={links}>
     {local ? column(local,true) : <section class="device-col host"><p class="empty-note">等待本机节点接入</p></section>}
   <section ref={relayRef} className="relay lift-relay scheme-C" aria-label="PATCH BAY 中轴接驳">
@@ -139,8 +161,8 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
     <div className="leaf phone-hop" data-node="mobile-ingress">
      <span className="tile-glyph"><Smartphone size={22}/></span>
      <div className="leaf-text">
-      <strong>移动端入口</strong>
-      <span><i/>NODE MATRIX</span>
+      <strong>移动端</strong>
+      <span><i/>{data.meshOnline ? '就绪' : '待连'}</span>
      </div>
     </div>
     <div className="thin-stem" aria-hidden="true"/>

@@ -24,6 +24,10 @@
 @media (max-width:890px){.preset-card small{font-size:9px}
 }
 .theme-page h2{font-size:16px;font-weight:750}
+.theme-page button svg,.theme-page .file-button svg{width:15px;height:15px;max-width:none;flex:none}
+.theme-page .pill,.theme-page .file-button,.theme-page button{white-space:nowrap}
+.theme-page .pill{gap:6px;padding:5px 10px}
+.theme-page .pill[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 26%,var(--card));color:var(--ink)}
 .theme-page .extension-table{overflow:auto}
 .extension-table table{width:100%;border-collapse:collapse;text-align:left;background:var(--card)}
 .extension-table :is(th,td){padding:8px 12px;border-bottom:1px solid var(--hair)}
