@@ -1,20 +1,5 @@
 <p align="center">
-  <img src="docs/cover.jpg" alt="HyperADE — Multi-Machine AI Agent Control Room" width="100%" />
-</p>
-
-<h1 align="center">HyperADE</h1>
-
-<p align="center">
-  <strong>Ultra-lightweight multi-machine AI Agent control room + 100 GiB LAN file drop.</strong><br/>
-  No Docker. No Electron. Zero required pip packages. Run one cockpit across the machines you already own.
-</p>
-
-<p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/code-MIT-3b82f6?style=flat" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib-3776AB?style=flat" alt="Python 3.10+" />
-  <img src="https://img.shields.io/badge/Docker-not_required-16803c?style=flat" alt="Zero Docker" />
-  <img src="https://img.shields.io/badge/Electron-not_required-16803c?style=flat" alt="Zero Electron" />
-  <img src="https://img.shields.io/badge/Win_Portable-2.48_MiB-0f766e?style=flat" alt="2.48 MiB Windows Portable" />
+  <img src="docs/hero-banner.jpg" alt="HyperADE v0.1 — Lightweight multi-machine AI Agent control room with 100 GiB LAN file drop; a workstation and peer node linked by a Tailscale mesh." width="100%" />
 </p>
 
 <p align="center">

@@ -1,20 +1,9 @@
 <p align="center">
-  <img src="docs/cover.jpg" alt="HyperADE — 多机 AI Agent 战情室" width="100%" />
-</p>
-
-<h1 align="center">HyperADE</h1>
-
-<p align="center">
-  <strong>超轻内核的多机 AI Agent 战情室 + 100 GiB 局域网分块互传。</strong><br/>
-  无 Docker · 无 Electron · 零第三方 pip 依赖。用你手头已有的电脑，在一个界面里统一指挥多台机器上的编码代理。
+  <img src="docs/hero-banner.jpg" alt="HyperADE v0.1：轻量多机 AI Agent 控制台，支持 100 GiB 局域网文件互传。图中工作站和对等节点通过 Tailscale 组网。" width="100%" />
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/code-MIT-3b82f6?style=flat" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/Python-3.10%2B_%E6%A0%87%E5%87%86%E5%BA%93-3776AB?style=flat" alt="Python 3.10+" />
-  <img src="https://img.shields.io/badge/Docker-%E6%97%A0%E9%9C%80-16803c?style=flat" alt="无需 Docker" />
-  <img src="https://img.shields.io/badge/Electron-%E6%97%A0%E9%9C%80-16803c?style=flat" alt="无需 Electron" />
-  <img src="https://img.shields.io/badge/Win_%E4%BE%BF%E6%90%BA%E5%8C%85-2.48_MiB-0f766e?style=flat" alt="2.48 MiB Windows 便携包" />
+  轻量内核，在同一个界面指挥多台机器上的 AI 编码代理，支持 100 GiB 局域网文件互传。
 </p>
 
 <p align="center">
