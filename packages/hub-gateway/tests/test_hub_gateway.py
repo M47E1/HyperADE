@@ -449,7 +449,7 @@ class GatewayTests(unittest.TestCase):
         with self.hub() as (port, _, hub):
             route = "/api/theme/upload"
             self.assertEqual(json.loads(request(port, "GET", "/api/theme")[2]), dict(DEFAULT_THEME, files=[]))
-            self.assertEqual(request(port, "POST", "/api/theme", {"preset": "daylight", "sprite_enabled": True})[0], 200)
+            self.assertEqual(request(port, "POST", "/api/theme", {"preset": "light", "sprite_enabled": True})[0], 200)
             self.assertEqual(request(port, "POST", "/api/theme", {"sprite_enabled": 1})[0], 400)
             self.assertEqual(request(port, "POST", "/api/theme", {"wallpaper_url": "//other.test/x.png"})[0], 400)
             for name, mime, body in (
@@ -481,7 +481,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(request(port, "POST", route, b"--test--", {"Content-Type": "multipart/form-data; boundary=test"})[0], 415)
             saved = ThemeStore(hub.theme).preferences()
             self.assertEqual(saved["node_icons"], {"workstation-1": json.loads(result)["url"]})
-            self.assertEqual(saved["preset"], "daylight")
+            self.assertEqual(saved["preset"], "light")
             self.assertTrue(saved["sprite_enabled"])
             self.assertEqual(request(port, "GET", "/theme-custom/config.json")[0], 404)
             h = {"X-HyperADE-Filename": "theme.png", "Content-Type": "image/png"}

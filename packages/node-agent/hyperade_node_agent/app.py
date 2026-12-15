@@ -25,6 +25,7 @@ from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_fi
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 
+from .extensions import NodeExtensions
 from .plugins import PluginRegistry
 from .routes import dispatch, split_target
 from .storage import create_workspace, resolve_media
@@ -203,7 +204,7 @@ class NodeEventBus:
 class NodeApp:
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
                  allowed_roots=(), adapters=None, private_seed=None, public_key=None,
-                 allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None):
+                 allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
@@ -251,6 +252,7 @@ class NodeApp:
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
+        self.extensions = None
         if adapters is None:
             Thread(target=self._discover, daemon=True).start()
         else:
@@ -262,6 +264,8 @@ class NodeApp:
                 raise
         if self._drops is not None:
             Thread(target=self._reap, daemon=True).start()
+        if ext_dirs:
+            self.extensions = NodeExtensions(self, ext_dirs)
 
     def _discover(self):
         from importlib import import_module
@@ -364,9 +368,11 @@ class NodeApp:
         return {"revoked": True, "peer_id": peer_id, "revoked_sessions": count}
 
     def health(self):
+        extensions = self.extensions.snapshot() if self.extensions is not None else {}
         with self._lock:
             return {"ok": True, "node_id": self.node_id, "name": self.name, "icon": self.icon,
-                    "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy(self._health)}
+                    "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy(self._health),
+                    "extensions": extensions}
 
     def _adapter(self, aid):
         with self._lock:
@@ -584,6 +590,8 @@ class NodeApp:
             self._closed.set()
             adapters = tuple(self._adapters.values())
         self.events.close()
+        if self.extensions is not None:
+            self.extensions.close()
         if self._drops is not None:
             self._drops.reap(closing=True)
         for adapter in adapters:

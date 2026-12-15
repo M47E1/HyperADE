@@ -6,9 +6,11 @@ import os
 import re
 import tempfile
 from collections import deque
+from copy import deepcopy
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
+from urllib.parse import unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_loopback_auth import current
@@ -26,13 +28,16 @@ from hyperade_protocol import (
     decode_json,
     encode_json,
     validate_adapter_id,
+    validate_ext_id,
     validate_node_id,
     validate_nodes_registry,
 )
+from hyperade_protocol.extensions import extension_query, extension_subpath
 
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
+from .extensions import HubExtensions
 from .local import EmbeddedNode, create_local_node
 from .remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
 from .tailscale import TAILNET, discover_peers
@@ -41,7 +46,8 @@ from .theme import ThemeStore
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
     r"(?:health|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
-    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)))"
+    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
+    r"ext/[^/]+/[^?]+))"
 )
 
 
@@ -104,7 +110,7 @@ class EventLog:
 
 class Gateway:
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
-                 discover=discover_peers, pair=pair_remote_node):
+                 discover=discover_peers, pair=pair_remote_node, ext_dirs=None):
         data = Path(os.path.abspath(data_dir))
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.config, self.theme = Path(config) if config else data / "nodes.json", data / "theme-custom"
@@ -122,7 +128,9 @@ class Gateway:
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
+        self._closing = False
         self.demo_mode, self.discover, self.pair = demo, discover, pair
+        self._ext_dirs = tuple(ext_dirs or ())
         self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
         self.local_id = validate_node_id(getattr(local_node, "node_id", "local"))
         self.local_ip = "127.0.0.1"
@@ -131,10 +139,11 @@ class Gateway:
                           (("workstation-1", "Workstation"), ("laptop-2", "Laptop"))}
         if not demo:
             self._real()
+        self.extensions = HubExtensions(self, self._ext_dirs)
 
     def _real(self):
         if self.local is None:
-            self.local = create_local_node(self.data)
+            self.local = create_local_node(self.data, ext_dirs=self._ext_dirs)
         peers = self._peers()
         if not self.remote:
             try:
@@ -215,11 +224,15 @@ class Gateway:
         demo = self.demo_mode
         local_adapters = [] if demo else (list(self.local.adapters.values()) if isinstance(self.local, EmbeddedNode)
                                           else list(self.local.adapters))
-        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True}
+        local_extensions = {} if demo else getattr(self.local, "extensions", {})
+        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True,
+                   "extensions": {}}
                    for node in self.simulated.values()] if demo else
                  [{"id": self.local_id, "name": self.local.name, "adapters": local_adapters,
-                   "drop_enabled": getattr(self.local, "drop_enabled", True)},
-                  *(dict(row, adapters=list(remote[row["id"]].adapters.values())) for row in peers if row["id"] in remote)])
+                   "drop_enabled": getattr(self.local, "drop_enabled", True),
+                   "extensions": local_extensions if isinstance(local_extensions, dict) else {}},
+                  *(dict(row, adapters=list(remote[row["id"]].adapters.values()),
+                         extensions=deepcopy(remote[row["id"]].extensions)) for row in peers if row["id"] in remote)])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
                      "nodes": nodes, "demo_mode": demo}
@@ -315,6 +328,16 @@ class Gateway:
         if not match:
             return None, ""
         node_id, suffix = match.groups()
+        ext = suffix.startswith("/ext/")
+        if ext:
+            _, _, ext_id, tail = suffix.split("/", 3)
+            validate_ext_id(unquote(ext_id, errors="strict"))
+            for part in tail.split("/"):
+                decoded = unquote(part, errors="strict")
+                if "/" in decoded:
+                    raise ValueError("Encoded extension separator")
+                extension_subpath(decoded)
+            extension_query(query)
         if suffix.startswith("/agents/"):
             try:
                 validate_adapter_id(suffix.split("/", 3)[2])
@@ -326,7 +349,9 @@ class Gateway:
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
-        if ((workspace and method not in ("GET", "POST")) or (not workspace and (method == "POST") != post)):
+        if (method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post)):
+            return None, ""
+        if ext and self.demo_mode:
             return None, ""
         node = (self.simulated.get(node_id) if self.demo_mode else
                 self.local if node_id == self.local_id else self.remote.get(node_id))
@@ -336,9 +361,14 @@ class Gateway:
         return node, PREFIX + suffix + ("?" + query if query else "")
 
     def close(self):
-        self.closed.set()
+        with self.lock:
+            if self._closing:
+                return
+            self._closing = True
+            self.closed.set()
         with self.log.ready:
             self.log.ready.notify_all()
+        self.extensions.close()
         for client in tuple(self.remote.values()):
             client.close()
         if self.local is not None:

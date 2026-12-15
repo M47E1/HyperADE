@@ -24,9 +24,11 @@ from hyperade_loopback_auth import (
     proof,
 )
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
+from hyperade_protocol.extensions import extension_query
 
 from . import __version__
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
+from .extensions import node_extension_headers
 from .local import chunk_args, object_body
 from .remote import PREFIX, SSE, CursorReset, RemoteNode, reply
 
@@ -242,6 +244,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/mesh/state":
                 return self._send(reply(hub.state()))
+            if path == "/api/extensions":
+                return self._send(reply(hub.extensions.listing()))
+            if path.startswith("/api/ext-assets/"):
+                ext_id, sep, relative = path[len("/api/ext-assets/"):].partition("/")
+                return self._send(hub.extensions.asset(ext_id, relative)) if sep else self._deny(404, "not_found")
             if path == "/api/mesh/discover":
                 return self._send(reply(hub.discover_nodes()))
             if path == "/api/theme":
@@ -250,6 +257,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(serve_theme(hub.theme, path[len("/theme-custom/"):]))
             if not path.startswith("/api"):
                 return self._send(hub.assets.get(path, self.headers))
+        if path.startswith("/api/ext/"):
+            ext_id, sep, relative = path[len("/api/ext/"):].partition("/")
+            if not sep:
+                return self._deny(404, "not_found")
+            body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
+            return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
+                                                      self.headers, body))
         if method == "POST" and path == "/api/theme":
             return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
         if method == "POST" and path == "/api/theme/upload":
@@ -258,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(415, "unsupported_media")
             name = unquote(self._one("X-HyperADE-Filename", ""), errors="strict")
             upload = (name, mime, self._body(THEME_LIMIT), self._one("X-HyperADE-Theme-Kind"),
-                      self._one("X-HyperADE-Node-Id"))
+                      self._one("X-HyperADE-Node-Id"), self._one("X-HyperADE-Theme-Preset"))
             return self._send(reply(hub.theme_store.upload(*upload), 201))
         if method == "POST" and path == "/api/demo/toggle":
             args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
@@ -290,6 +304,10 @@ class Handler(BaseHTTPRequestHandler):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if path.startswith(PREFIX + "/ext/"):
+            headers = {key: self._one(key) for key in node_extension_headers(self.headers)}
+            body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
+            return node.request(method, target, headers, body)
         if path != PREFIX + "/drop/chunk":
             limit = DEFAULT_MAX_JSON_BYTES
             if path == PREFIX + "/media":

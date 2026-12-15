@@ -5,6 +5,10 @@ from .constants import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, HEADERS, HEARTBEAT_INTERVAL, MAX_CHUNK,
     MAX_FILE, ROUTE_PREFIXES,
 )
+from .extensions import (
+    EXT_ID_PATTERN, EXTENSION_TARGETS, MAX_EXT_TELEMETRY_BYTES, MAX_EXT_TELEMETRY_DEPTH, UI_SLOT_KINDS,
+    ExtensionTelemetryOversized, validate_ext_id, validate_ext_telemetry, validate_extension_manifest,
+)
 from .types import (
     AdapterCapabilities, AdapterId, AgentEvent, BuiltinAdapterId, CloudflareAccess, DropCancelRequest,
     DropCancelResponse, DropFinishRequest, DropInitRequest, DropInitResponse, DropReceipt,
@@ -18,6 +22,8 @@ from .validation import (
 )
 
 __all__ = [
+    "EXT_ID_PATTERN", "EXTENSION_TARGETS", "MAX_EXT_TELEMETRY_BYTES", "MAX_EXT_TELEMETRY_DEPTH", "UI_SLOT_KINDS",
+    "ExtensionTelemetryOversized", "validate_ext_id", "validate_ext_telemetry", "validate_extension_manifest",
     "ADAPTER_IDS", "CHUNK_SIZE", "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "DEFAULT_LISTEN",
     "DEFAULT_MAX_JSON_BYTES", "EVENT_TYPES", "HEADERS", "HEARTBEAT_INTERVAL", "MAX_CHUNK",
     "MAX_FILE", "ROUTE_PREFIXES", "AdapterCapabilities", "AdapterId", "AgentEvent",

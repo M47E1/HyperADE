@@ -182,7 +182,8 @@ class _Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 raise _TransportAuthError() from None
         diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
-        peer = self._authorize(body, legacy_diagnostics=diagnostics)
+        # Only the existing adapter health diagnostic can use legacy signatures.
+        peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
         session_id = self.headers.get(HEADER_SESSION_ID)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
             return self._stream(number(query["since"], 20) if "since" in query else None, session_id)

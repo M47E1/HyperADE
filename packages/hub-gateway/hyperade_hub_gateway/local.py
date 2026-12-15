@@ -31,6 +31,10 @@ class EmbeddedNode:
     def adapters(self):
         return self.app.health()["adapters"]
 
+    @property
+    def extensions(self):
+        return self.app.health().get("extensions", {})
+
     def events(self, since):
         try:
             for event in self.app.stream_events(since_seq=since):
@@ -52,7 +56,7 @@ class UnavailableNode:
         pass
 
 
-def create_local_node(data, *, adapters=None):
+def create_local_node(data, *, adapters=None, ext_dirs=None):
     try:
         package = import_module("hyperade_node_agent")
     except ModuleNotFoundError as exc:
@@ -79,4 +83,4 @@ def create_local_node(data, *, adapters=None):
                 adapters[aid] = factory(node_id="local", **options)
         adapters.update(optional_adapters("local", data / "local-node", adapters))
     return EmbeddedNode(package.NodeApp(data_dir=data / "local-node", drop_dir=data / "drop",
-                                        allowed_roots=(data / "artifacts",), adapters=adapters))
+                                        allowed_roots=(data / "artifacts",), adapters=adapters, ext_dirs=ext_dirs))

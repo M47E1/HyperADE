@@ -1,0 +1,69 @@
+"""Opt-in node routes and asynchronously refreshed extension telemetry."""
+
+import math
+from copy import deepcopy
+from threading import TIMEOUT_MAX, Lock, Thread
+
+from hyperade_artifact_sandbox._fs import checked_read, normalize_path
+from hyperade_drop import is_plain_local
+from hyperade_drop.fs import Directory
+from hyperade_protocol import ExtensionTelemetryOversized, validate_ext_telemetry
+from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRegistry, resolve_ext_dirs
+
+
+def _read(path, limit):
+    if not is_plain_local(path, file=True):
+        raise OSError("Unsafe extension file")
+    path = normalize_path(path)
+    return checked_read(path, limit, expected=checked_read(path, limit))
+
+
+class NodeExtensionContext(ExtensionContext):
+    def __init__(self, ext_id, ext_dir, data_dir, app, extensions):
+        super().__init__(ext_id, ext_dir, data_dir)
+        self.node_id = app.node_id
+        self._closed, self._extensions, self._collector = app._closed, extensions, None
+
+    def register_telemetry(self, collector, interval=5.0):
+        self._check_registration()
+        if (self._collector is not None or not callable(collector) or type(interval) not in (int, float)
+                or not 0 < interval <= TIMEOUT_MAX or not math.isfinite(interval)):
+            raise ValueError("Invalid telemetry registration")
+        self._collector = collector, interval
+
+    def _activate(self):
+        super()._activate()
+        if self._collector is not None:
+            Thread(target=self._collect, name=f"extension-{self.ext_id}", daemon=True).start()
+
+    def _collect(self):
+        collector, interval = self._collector
+        while not self._closed.is_set():
+            try:
+                value = validate_ext_telemetry(collector())
+            except ExtensionTelemetryOversized:
+                value = {"_error": "telemetry_oversized"}
+            except (Exception, SystemExit):
+                value = {"_error": "telemetry_failed"}
+            if self._closed.is_set():
+                return
+            self._extensions.store(self.ext_id, value)
+            if self._closed.wait(interval):
+                return
+
+
+class NodeExtensions(ExtensionRegistry):
+    def __init__(self, app, paths):
+        super().__init__()
+        self._latest, self._lock = {}, Lock()
+        self.load(paths, "node", app.data_dir, is_plain_local=is_plain_local, directory=Directory, read=_read,
+                  context=lambda *args: NodeExtensionContext(*args, app, self))
+
+    def store(self, ext_id, value):
+        with self._lock:
+            self._latest[ext_id] = value
+
+    def snapshot(self):
+        with self._lock:
+            values = self._latest.copy()
+        return deepcopy(values)

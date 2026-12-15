@@ -25,6 +25,8 @@ from hyperade_protocol import (
     encode_json,
     validate_adapter_id,
     validate_agent_event,
+    validate_ext_id,
+    validate_ext_telemetry,
     validate_node_id,
 )
 
@@ -96,6 +98,7 @@ class RemoteNode:
     def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         self.adapters = {aid: aid for aid in peer["adapters"]}
+        self.extensions = {}
         configured = set(self.adapters)
         self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
@@ -185,6 +188,23 @@ class RemoteNode:
         else:
             exchange = self._signed(method, target, headers, body, binding=binding)
         with exchange as response:
+            if target.startswith(PREFIX + "/ext/"):
+                # Paired nodes can return bytes, but cannot set hub cookies,
+                # redirect browsers, or execute content under the hub origin.
+                status = response.status
+                if not 200 <= status <= 599 or response.headers.get("Content-Encoding") not in (None, "identity"):
+                    raise ValueError("Invalid extension response")
+                headers = {"Content-Type": response.headers.get("Content-Type", "application/octet-stream"),
+                           "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                           "Content-Security-Policy": "sandbox; default-src 'none'"}
+                for key, val in response.getheaders():
+                    if (key.lower().startswith("x-") and not key.lower().startswith("x-hyperade-")
+                            and key.lower() not in {"x-content-type-options", "x-accel-redirect"}
+                            and re.fullmatch(r"[A-Za-z0-9-]+", key) and re.fullmatch(r"[\x20-\x7e\xa0-\xff]*", val)):
+                        headers[key] = val
+                if not re.fullmatch(r"[\x20-\x7e]+", headers["Content-Type"]):
+                    raise ValueError("Invalid extension response media type")
+                return status, headers, _bounded(response, JSON_LIMIT)
             if kind is not None and response.status == 200:
                 if not verify_proxy_headers(kind, response.getheaders()) or response.headers.get("Content-Encoding"):
                     raise ValueError("Unsafe artifact response")
@@ -228,6 +248,16 @@ class RemoteNode:
             if isinstance(row, dict) and (self.allowlist is None or aid in self.allowlist):
                 adapters[aid] = dict(row, id=aid)
         self.adapters = adapters
+        extensions = {}
+        received = value.get("extensions")
+        if isinstance(received, dict):
+            for ext_id, snapshot in received.items():
+                try:
+                    validate_ext_id(ext_id)
+                    extensions[ext_id] = validate_ext_telemetry(snapshot)
+                except (ValueError, TypeError):
+                    continue
+        self.extensions = extensions
 
     def schedule_adapters(self):
         if self.stopped.is_set() or time.monotonic() < self._next_refresh or not self._refresh_lock.acquire(False):

@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "hello-warroom",
+  "name": "Hello Warroom",
+  "version": "1.0.0",
+  "target": "both",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "hello", "label": "Hello Warroom"},
+      {"kind": "topology_node_card", "id": "status", "node_scope": "all"},
+      {"kind": "topology_header_widget", "id": "overview", "position": "after_agents"},
+      {"kind": "patch_bay_item", "id": "sample", "order": 10}
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import sys
 from threading import Thread
 
 from . import NodeApp, NodeServer
+from .extensions import resolve_ext_dirs
 
 
 def main():
@@ -17,8 +18,10 @@ def main():
         parser.add_argument(option)
     parser.add_argument("--print-pair-code", action="store_true")
     parser.add_argument("--parent-stdin", action="store_true")
+    parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
     args = parser.parse_args()
-    app = NodeApp(args.node_id, args.name or args.node_id, data_dir=args.data_dir, drop_dir=args.drop_dir)
+    app = NodeApp(args.node_id, args.name or args.node_id, data_dir=args.data_dir, drop_dir=args.drop_dir,
+                  ext_dirs=resolve_ext_dirs(args.ext_dir))
     with NodeServer(app, args.host, args.port) as server:
         if args.print_pair_code:
             print(app.issue_pairing_code().code, flush=True)

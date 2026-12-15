@@ -10,7 +10,7 @@ from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
 # The repository suite runner predates the node identity's loopback-auth dependency.
@@ -176,9 +176,32 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("POST", BASE + "/handshake", payload)[0], 401)
         return session
 
+    def test_sample_extension_requires_session_and_publishes_health(self):
+        sample = Path(__file__).resolve().parents[3] / "examples/sample-extension"
+        app = self.start_server(ext_dirs=(sample,))
+        path = BASE + "/ext/hello-warroom/info"
+        self.assertEqual(self.json("GET", path)[0], 401)
+        self.pair(app)
+        self.assertEqual(self.json("GET", path, headers=sign_request("client", self.seed, "GET", path))[0], 401)
+        session = self.handshake(app)
+        status, info = self.json("GET", path, session=session)
+        self.assertEqual((status, info["node_id"], info["extension"]), (200, "desk", "hello-warroom"))
+        for suffix in ("/../info", "/%2e%2e/info", "/%2finfo"):
+            self.assertEqual(self.request("GET", BASE + "/ext/hello-warroom" + suffix)[0], 400)
+        self.assertEqual(self.request("POST", path, headers={"Content-Length": str((1 << 20) + 1)})[0], 413)
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            status, health = self.json("GET", BASE + "/health")
+            if health["extensions"]:
+                break
+            sleep(.01)
+        self.assertEqual((status, health["extensions"]["hello-warroom"]["status"]), (200, "sample"))
+        self.assertTrue((app.data_dir / "ext" / "hello-warroom").is_dir())
+
     def test_loopback_lifecycle_and_replay(self):
         app = self.start_server()
         status, health = self.json("GET", BASE + "/health")
+        self.assertEqual(health["extensions"], {})
         first_socket = self.conn.sock
         self.assertEqual((status, health["node_id"], health["icon"]), (200, "desk", "chip"))
         self.assertEqual(health["adapters"]["codex"], {

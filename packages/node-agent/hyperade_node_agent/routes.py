@@ -1,13 +1,15 @@
 """Shared business routes; callers own transport authentication and body framing."""
 
 import re
-from urllib.parse import parse_qs, unquote
+from urllib.parse import unquote
 
 from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import ArtifactMissing
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
 from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
 from hyperade_protocol import decode_json, encode_json, validate_adapter_id, validate_node_id, validate_turn_seq
+from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, validate_ext_id
+from hyperade_protocol.extensions import extension_query, extension_subpath
 
 PREFIX = "/node/v1/"
 JSON_HEADERS = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -31,12 +33,13 @@ def split_target(target):
     for i, p in enumerate(parts):
         if ("/" in p and not (thread_route and i == 3)) or any(s in ("", ".", "..") for s in p.split("/")):
             raise ValueError("Invalid request target")
-    if len(parts) > 1 and parts[0] == "agents":
-        validate_adapter_id(parts[1])
-    parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4) if raw_query else {}
-    if any(len(values) != 1 for values in parsed.values()):
-        raise ValueError("Duplicate query parameter")
-    return parts, {key: values[0] for key, values in parsed.items()}
+    if len(parts) > 1:
+        if parts[0] == "agents":
+            validate_adapter_id(parts[1])
+        elif parts[0] == "ext":
+            validate_ext_id(parts[1])
+            extension_subpath("/".join(parts[2:]))
+    return parts, extension_query(raw_query)
 
 
 def json_body(body):
@@ -88,6 +91,12 @@ def _agent(app, method, parts, query, payload, cached_health):
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None):
+    if method in ("GET", "POST") and len(parts) >= 3 and parts[0] == "ext":
+        if body and len(body) > DEFAULT_MAX_JSON_BYTES:
+            raise DropError(413, "Body exceeds size limit")
+        if app.extensions is not None:
+            return app.extensions.dispatch(parts[1], method, "/".join(parts[2:]), query, headers, body)
+        return json_reply(404, {"error": "not_found"})
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
