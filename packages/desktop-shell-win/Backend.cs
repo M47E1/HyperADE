@@ -166,7 +166,8 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             }
             if (!IsHub(Path.Combine(packages, "hub-gateway"))) continue;
             string[] roots = ["protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base",
-                "adapters/codex", "adapters/agy-acp", "adapters/claude-code", "node-agent", "hub-gateway"];
+                "adapters/codex", "adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/pi-rpc",
+                "adapters/dsh", "node-agent", "hub-gateway"];
             string web = Path.Combine(packages, "web-ui", "dist");
             return (dir.FullName, string.Join(Path.PathSeparator, roots.Select(name => Path.Combine(packages, name))),
                 File.Exists(Path.Combine(web, "index.html")) ? web : null);

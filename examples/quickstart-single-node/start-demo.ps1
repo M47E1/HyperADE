@@ -11,7 +11,8 @@ $oldLocalAppData = $env:LOCALAPPDATA
 $python = $env:HYPERADE_PYTHON
 if (-not $python) { $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source }
 $paths = @('hub-gateway', 'node-agent', 'protocol', 'loopback-auth', 'mesh-auth',
-           'drop-v2', 'artifact-sandbox', 'adapters/base', 'adapters/codex', 'adapters/claude-code')
+           'drop-v2', 'artifact-sandbox', 'adapters/base', 'adapters/codex', 'adapters/claude-code',
+           'adapters/acp', 'adapters/pi-rpc', 'adapters/dsh')
 try {
     $env:PYTHONPATH = ($paths | ForEach-Object { Join-Path $packages $_ }) -join [IO.Path]::PathSeparator
     $env:LOCALAPPDATA = $state

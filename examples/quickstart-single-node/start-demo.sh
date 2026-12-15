@@ -17,7 +17,8 @@ done
 export XDG_STATE_HOME="$root/data/quickstart/$mode"
 PYTHONPATH="$packages/hub-gateway:$packages/node-agent:$packages/protocol:$packages/loopback-auth"
 PYTHONPATH="$PYTHONPATH:$packages/mesh-auth:$packages/drop-v2:$packages/artifact-sandbox"
-export PYTHONPATH="$PYTHONPATH:$packages/adapters/base:$packages/adapters/codex:$packages/adapters/claude-code"
+PYTHONPATH="$PYTHONPATH:$packages/adapters/base:$packages/adapters/codex:$packages/adapters/claude-code"
+export PYTHONPATH="$PYTHONPATH:$packages/adapters/acp:$packages/adapters/pi-rpc:$packages/adapters/dsh"
 
 if [ "$open" = yes ]; then
     exec "$python" -B -X utf8 -S -c "import sys, webbrowser; from hyperade_loopback_auth import browser_ticket; sys.exit(not webbrowser.open('http://127.0.0.1:18089/?ticket=' + browser_ticket()))"

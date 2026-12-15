@@ -7,7 +7,14 @@ _DEFAULTS = {
                     ["low", "medium", "high", "max"]),
     "agy-acp": ([("gemini-3.1-pro-preview", "Gemini 3.1 Pro"), ("gemini-3-flash-preview", "Gemini 3 Flash")],
                 ["low", "medium", "high"]),
+    "opencode": ([("default", "OpenCode default")], []),
+    "gemini-cli": ([("default", "Gemini CLI default")], []),
+    "kimi-code": ([("default", "Kimi Code default")], []),
+    "qwen-code": ([("default", "Qwen Code default")], []),
+    "pi-rpc": ([("default", "Pi configured model")], []),
+    "dsh": ([("default", "DSH profile model")], []),
 }
+_GENERIC = ([("default", "Configured model")], [])
 
 
 def model_row(model, label, efforts, default):
@@ -23,5 +30,5 @@ def model_catalog(models, default_model):
 
 
 def curated_models(adapter_id):
-    pairs, efforts = _DEFAULTS[adapter_id]
+    pairs, efforts = _DEFAULTS.get(adapter_id, _GENERIC)
     return model_catalog([model_row(key, label, efforts, "medium") for key, label in pairs], pairs[0][0])

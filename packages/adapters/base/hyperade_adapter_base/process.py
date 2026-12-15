@@ -10,12 +10,16 @@ from threading import Lock
 from .protocol import AdapterError
 
 
-def windows_command(argv, system):
+def windows_command(argv, system=None):
+    if system is None:
+        if os.name != "nt":
+            return argv
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     cli, *args = argv
     suffix = Path(cli).suffix.lower()
     if suffix not in (".cmd", ".bat", ".ps1"):
         return argv
-    if any(not re.fullmatch(r"[\w.:/@+\[\]-]+", arg, re.ASCII) for arg in args):
+    if any(not re.fullmatch(r"[\w.:/\\@+\[\]= -]+", arg, re.ASCII) or not arg.strip() for arg in args):
         raise AdapterError(400, "invalid_request", "Unsafe argument for a Windows launcher")
     if suffix == ".ps1":
         return [str(system / "WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile",
@@ -23,7 +27,8 @@ def windows_command(argv, system):
     if re.search(r'["%!^&|<>\x00-\x1f]', cli):
         raise AdapterError(400, "invalid_request", "Unsafe Windows batch launcher path")
     # cmd parses a raw command line, not Windows CRT argv quoting.
-    return f'{subprocess.list2cmdline([str(system / "cmd.exe")])} /d /v:off /s /c ""{cli}" {" ".join(args)}"'
+    quoted = " ".join(f'"{arg}"' if " " in arg else arg for arg in args)
+    return f'{subprocess.list2cmdline([str(system / "cmd.exe")])} /d /v:off /s /c ""{cli}" {quoted}"'
 
 
 def bounded_lines(pipe, limit):

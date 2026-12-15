@@ -18,9 +18,12 @@ where = [
     "packages/drop-v2",
     "packages/artifact-sandbox",
     "packages/adapters/base",
+    "packages/adapters/acp",
     "packages/adapters/agy-acp",
     "packages/adapters/claude-code",
     "packages/adapters/codex",
+    "packages/adapters/dsh",
+    "packages/adapters/pi-rpc",
     "packages/node-agent",
     "packages/hub-gateway",
 ]

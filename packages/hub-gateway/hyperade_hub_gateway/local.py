@@ -60,6 +60,8 @@ def create_local_node(data, *, adapters=None):
             raise
         return UnavailableNode()
     if adapters is None:
+        from hyperade_node_agent.discovery import optional_adapters
+
         adapters = {}
         for aid, module, cls in (("codex", "codex", "CodexAdapter"),
                                  ("claude-code", "claude_code", "ClaudeCodeAdapter"),
@@ -75,5 +77,6 @@ def create_local_node(data, *, adapters=None):
                 if aid == "agy-acp":
                     options["skip_permissions"] = os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1"
                 adapters[aid] = factory(node_id="local", **options)
+        adapters.update(optional_adapters("local", data / "local-node", adapters))
     return EmbeddedNode(package.NodeApp(data_dir=data / "local-node", drop_dir=data / "drop",
                                         allowed_roots=(data / "artifacts",), adapters=adapters))

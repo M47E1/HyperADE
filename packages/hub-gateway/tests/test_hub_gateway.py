@@ -213,7 +213,8 @@ class GatewayTests(unittest.TestCase):
     def test_local_acp_is_registered_without_permission_bypass_by_default(self):
         for env, bypass in (({}, False), ({"HYPERADE_AGY_SKIP_PERMISSIONS": "true"}, False),
                             ({"HYPERADE_AGY_SKIP_PERMISSIONS": "1"}, True)):
-            with self.subTest(env=env), patch.dict(os.environ, env), patch("hyperade_node_agent.NodeApp") as factory:
+            with self.subTest(env=env), patch.dict(os.environ, env), patch("hyperade_node_agent.NodeApp") as factory, \
+                    patch("hyperade_node_agent.discovery.optional_adapters", return_value=()):
                 if not env:
                     os.environ.pop("HYPERADE_AGY_SKIP_PERMISSIONS", None)
                 create_local_node(Path("fixtures"))
@@ -222,10 +223,32 @@ class GatewayTests(unittest.TestCase):
                     self.assertEqual(set(adapters), {"codex", "claude-code", "agy-acp"})
                     adapter = adapters["agy-acp"]
                     self.assertEqual("--dangerously-skip-permissions" in adapter.client.argv, bypass)
+                    self.assertEqual(adapter.capabilities["approvals"], not bypass)
                     self.assertIsNone(adapter.client.conn)
                 finally:
                     for adapter in adapters.values():
                         adapter.close()
+
+    def test_local_discovers_installed_enabled_and_custom_adapters(self):
+        env = {"HYPERADE_ENABLE_ADAPTERS": " dsh, qwen-code ", "HYPERADE_ACP_CUSTOM":
+               '[{"id":"extra","display_name":"Extra","command":"extra-cli","args":["--acp"]}]'}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, env), \
+                patch("hyperade_adapter_acp.adapter.find_cli", side_effect=lambda n, *a, **k:
+                      sys.executable if n in ("gemini", "extra-cli") else None), \
+                patch("hyperade_adapter_pi_rpc.find_cli", return_value=None), \
+                patch("hyperade_adapter_dsh._discover", return_value=([], None)), \
+                patch("hyperade_node_agent.NodeApp") as factory:
+            create_local_node(Path(folder))
+            adapters = factory.call_args.kwargs["adapters"]
+            try:
+                self.assertEqual(set(adapters), {"codex", "agy-acp", "claude-code", "dsh", "gemini-cli",
+                                                 "extra", "qwen-code"})
+                self.assertTrue(adapters["extra"].health()["online"])
+                self.assertFalse(adapters["qwen-code"].health()["online"])
+                self.assertFalse(adapters["dsh"].health()["online"])
+            finally:
+                for adapter in adapters.values():
+                    adapter.close()
 
     def test_nonce_proof_ticket_cookie_and_rejections(self):
         with self.hub() as (port, root, _):

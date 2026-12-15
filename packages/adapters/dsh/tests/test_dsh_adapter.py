@@ -1,0 +1,129 @@
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from adapter_fixtures import PipeProcess, until, write_json
+from hyperade_adapter_base import AdapterContractMixin, TurnRequest
+import hyperade_adapter_dsh as dsh
+
+
+class Peer:
+    def __init__(self):
+        self.calls, self.prompts, self.children = [], [], []
+        self.hold = self.plain = self.failure = False
+
+    def spawn(self, argv, **options):
+        self.calls.append(argv)
+        number = len(self.calls)
+        hold = self.hold
+
+        def drive(src, out, stop):
+            self.prompts.append(src.read())
+            if self.plain:
+                out.write(b"Plain final\n")
+                return
+            native = argv[argv.index("--session-id") + 1] if "--session-id" in argv else f"session-{number}"
+            write_json(out, type="session", sessionId=native)
+            write_json(out, type="text", text="First ")
+            if hold:
+                stop.wait(5)
+                return
+            write_json(out, tag="delta", delta="second")
+            write_json(out, type="final", text="First second", sessionId=native,
+                       reason={"kind": "error" if self.failure else "completed"})
+
+        self.children.append(PipeProcess(drive, **options))
+        return self.children[-1]
+
+
+class DshTests(AdapterContractMixin, unittest.TestCase):
+    def make_adapter(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.peer = Peer()
+        return self.adapter()
+
+    def adapter(self):
+        with patch.dict(os.environ, {"HYPERADE_DSH_PROFILE": "", "HYPERADE_DSH_PATCH": ""}):
+            return dsh.DshAdapter(cli_path=sys.executable, data_dir=self.root / "threads",
+                                  workspace_roots=[self.root], spawn=self.peer.spawn, timeout=2)
+
+    def test_output_resume_and_stdin_safety(self):
+        adapter = self._contract_adapter()
+        prompt = 'line one\n"; %PATH% & | > 🚦'
+        tid = adapter.start_turn(TurnRequest(prompt))["thread_id"]
+        until(lambda: not adapter.get_thread(tid)["running"])
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "First second")
+        self.assertEqual(self.peer.calls[0][1:], ["--profile", "headless", "--json"])
+        self.assertEqual(self.peer.prompts[0], prompt.encode())
+        adapter.close()
+        other = self.adapter()
+        self.addCleanup(other.close)
+        other.start_turn(TurnRequest("Continue", thread_id=tid))
+        until(lambda: not other.get_thread(tid)["running"])
+        self.assertEqual(self.peer.calls[1][1:], ["--profile", "headless", "--json", "--session-id", "session-1"])
+        self.assertEqual(self.peer.prompts[1], b"Continue")
+        self.peer.plain = True
+        plain = other.start_turn(TurnRequest("Plain"))["thread_id"]
+        until(lambda: not other.get_thread(plain)["running"])
+        self.assertEqual(other.get_thread(plain)["messages"][-1]["text"], "Plain final")
+
+    def test_restart_then_stop_cleans_both_children(self):
+        adapter = self._contract_adapter()
+        self.peer.hold = True
+        receipt = adapter.start_turn(TurnRequest("Initial"))
+        tid = receipt["thread_id"]
+        until(lambda: adapter.get_thread(tid)["messages"][-1]["role"] == "assistant")
+        second = adapter.steer_or_stop(tid, "steer", "Changed")
+        self.assertEqual(second["mode"], "restart")
+        self.assertNotEqual(second["turn_id"], receipt["turn_id"])
+        self.assertEqual(self.peer.calls[1][-2:], ["--session-id", "session-1"])
+        self.assertIsNotNone(self.peer.children[0].poll())
+        adapter.steer_or_stop(tid, "stop")
+        self.assertTrue(all(p.done.is_set() for p in self.peer.children))
+        self.assertFalse(adapter.get_thread(tid)["running"])
+
+    def test_discovery_path_then_windows_desktop(self):
+        adapter = self._contract_adapter()
+        self.assertTrue(adapter.health()["online"])
+        with patch.object(dsh, "find_cli", return_value=sys.executable) as find:
+            self.assertEqual(dsh._discover(None), ([sys.executable], None))
+            find.assert_called_once_with("dsh", None, windows_suffixes=(".exe", ".cmd", ".ps1"))
+        desktop = self.root / "Programs" / "DeepSeek Harness"
+        cmd = desktop / "resources/runtime/cli/bin/dsh.cmd"
+        cmd.parent.mkdir(parents=True)
+        cmd.touch()
+        with patch.object(dsh, "find_cli", return_value=None), patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
+                patch.object(dsh, "os", wraps=os) as os_mock:
+            os_mock.name, os_mock.environ = "nt", os.environ
+            self.assertEqual(dsh._discover(None), ([str(cmd)], None))
+            cmd.unlink()
+            (desktop / "DeepSeek Harness.exe").touch()
+            (desktop / "resources/app.asar").touch()
+            argv, env = dsh._discover(None)
+            self.assertEqual(argv[1], "--expose-internals")
+            self.assertTrue(argv[2].endswith("cli.js"))
+            self.assertEqual(env["ELECTRON_RUN_AS_NODE"], "1")
+
+    def test_patch_validation_and_failure_terminal(self):
+        adapter = self._contract_adapter()
+        adapter.patch = str(self.root)
+        self._contract_error((400,), adapter.start_turn, TurnRequest("Invalid patch"))
+        patchfile = self.root / "a patch.yml"
+        patchfile.touch()
+        adapter.patch = str(patchfile)
+        adapter.profile = "custom-headless"
+        self.peer.failure = True
+        adapter.start_turn(TurnRequest("Fail"))
+        events = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.failed")
+        self.assertEqual(events[0].payload["code"], "agent_error")
+        self.assertEqual(self.peer.calls[0][1:], ["--profile", "custom-headless", "--patch", str(patchfile), "--json"])
+
+    def test_production_line_budget(self):
+        self.assertLessEqual(sum(len(p.read_text(encoding="utf-8").splitlines())
+                                 for p in Path(dsh.__file__).parent.rglob("*.py")), 350)

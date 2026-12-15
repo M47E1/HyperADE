@@ -227,6 +227,7 @@ class NodeApp:
 
     def _discover(self):
         from importlib import import_module
+        from .discovery import optional_adapters
 
         defaults = {"codex": "CodexAdapter", "agy-acp": "AgyAcpAdapter", "claude-code": "ClaudeCodeAdapter"}
         factories = {aid: None for aid in defaults} | self.plugins.adapter_factories()
@@ -239,6 +240,12 @@ class NodeApp:
                 self._attach(aid, factory(node_id=self.node_id))
             except Exception:  # noqa: BLE001 - Optional adapters fail independently.
                 _LOG.warning("Adapter discovery failed for %s", aid)
+        if not self._closed.is_set():
+            for aid, adapter in optional_adapters(self.node_id, self.data_dir, factories):
+                try:
+                    self._attach(aid, adapter)
+                except Exception:
+                    _LOG.warning("Adapter discovery failed for %s", aid)
 
     def _attach(self, aid, adapter):
         try:

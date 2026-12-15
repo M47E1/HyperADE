@@ -10,6 +10,8 @@ from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import patch
 
+from hyperade_adapter_acp import AcpAdapter
+from hyperade_adapter_acp.transport import AcpClient
 from hyperade_adapter_agy_acp import AgyAcpAdapter
 from hyperade_adapter_agy_acp.transport import MAX_LINE
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
@@ -261,6 +263,15 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)
         opted_in.client.connection()
         self.assertEqual(self.fake.argv[0][-1], "--dangerously-skip-permissions")
+
+    def test_delegates_to_common_acp_and_keeps_native_history(self):
+        from hyperade_adapter_agy_acp.store import TranscriptStore
+
+        adapter = self.make_adapter()
+        self.assertIsInstance(adapter, AcpAdapter)
+        self.assertIsInstance(adapter.client, AcpClient)
+        self.assertIsInstance(adapter.store, TranscriptStore)
+        self.assertTrue(adapter.capabilities["approvals"])
 
     def test_soft_steer_waits_for_cancel_then_restarts_in_same_session(self):
         for cancel_error in (False, True):
