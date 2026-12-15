@@ -1,0 +1,73 @@
+# Adding a coding agent adapter
+
+Start with a headless, scripted test of the adapter, then integrate it into a Node Agent. Gemini CLI, OpenCode, and Cursor are examples of candidates; none is bundled. Before implementing one, confirm that its supported interface exposes the operations you need. Do not equate launching a fresh job with resuming an existing session.
+
+## 1. Implement `AgentAdapter`
+
+Keep the adapter in its own import package alongside the [existing adapters](../packages/adapters/). Depend on Python 3.10+ and [adapter base](../packages/adapters/base/README.md), not on the Hub, its HTTP server, or another adapter. The [protocol source](../packages/adapters/base/hyperade_adapter_base/protocol.py) defines the exact method signatures.
+
+| Interface | What to implement |
+| --- | --- |
+| `id`, `display_name`, `capabilities` | Use a stable ID and exactly the five boolean flags: `steer`, `approvals`, `media`, `models`, `workspaces`. Advertise only supported behavior. |
+| `health()`, `list_workspaces()` | `health()` returns boolean `online` and matching `adapter_id`; keep it cheap and side-effect free. Workspace entries expose `id` and `name`. |
+| `list_threads(*, cursor=None, limit=40)`, `get_thread(thread_id)` | List with `threads`, `next_cursor`, and boolean `has_more`; detail includes `id` and a `messages` list. Unknown thread IDs return `AdapterError` with status `404`. |
+| `start_turn(req)` | Call `normalize_turn_request(req)`; preserve prompt whitespace and reject invalid input (`400`). Return a submission receipt with `status` and `thread_id`. Completion or failure arrives via events, not the receipt. |
+| `steer_or_stop(thread_id, action, text="")`, `answer_approval(thread_id, request_id, decision)` | Reject unknown actions (`400`). For unsupported features return `400` or `501`; if approvals are supported, an unknown approval request returns `404`. Keep request IDs scoped to the originating turn and connection. |
+| `stream_events(*, since_seq=0)`, `close()` | Yield `AgentEvent` objects, not SSE text. On close, wake stream readers and release only the transport and processes this adapter owns. |
+
+Read the [Codex](../packages/adapters/codex/README.md) and [ACP](../packages/adapters/agy-acp/README.md) adapters for resident subprocess patterns, and [Claude Code](../packages/adapters/claude-code/README.md) for per-turn subprocesses. Preserve the agent's permission prompts and avoid implicit permission changes. In particular, do not copy the bundled ACP permission override as a default for a new integration.
+
+## 2. Queue work, publish events, deduplicate submissions
+
+Create `EventHub(node_id, adapter_id)` and `IdempotencyLedger()` **per adapter instance**. This fragment goes inside your adapter class; `_reserve_and_enqueue` is your own short, non-blocking queue operation, not a base-package method:
+
+```python
+from hyperade_adapter_base import EventHub, IdempotencyLedger, normalize_turn_request
+
+def start_turn(self, req):
+    req = normalize_turn_request(req)
+    if req.request_id is None:
+        return self._reserve_and_enqueue(req)
+    receipt = self._ledger.get_or_create(
+        req.request_id, lambda: self._reserve_and_enqueue(req)
+    )
+    return dict(receipt)
+
+def stream_events(self, *, since_seq=0):
+    return self._events.stream(since_seq=since_seq)
+```
+
+- In `__init__`, set `self._events = EventHub(node_id, self.id)` and `self._ledger = IdempotencyLedger()`. Reserve the thread ID and enqueue exactly one job in the ledger factory. It runs under the ledger lock: do not call RPCs, wait for a subprocess, or re-enter the ledger there. Return a stable receipt, and do not mutate ledger-cached values after storing them.
+- A caller retries a submission with the **same** `request_id`. Successful receipts are reused only until TTL or eviction and only within the process. The ledger does not cache raised exceptions or persist state; it cannot prove that a disconnected agent did not accept a write. Do not replay uncertain writes on reconnect. If the queue cannot accept the job, fail before publishing a receipt or a start event.
+- In the worker, publish `self._events.publish("turn.started", payload, thread_id=thread_id)`, followed by events like `turn.delta`. Publish `thread.updated` when an upstream session ID becomes available after the local receipt. Close each accepted turn with `turn.completed` or `turn.failed`, including a useful error without secrets. Attach a `thread_id` to every non-heartbeat event sent to the wire.
+- `EventHub` replays retained events **strictly after** the cursor, then waits for live events. Idle heartbeats are not retained and can consume sequence numbers. Sequence gaps are normal, and a stale adapter cursor gets only what remains in the buffer. `EventHub.close()` wakes its readers. The Node Agent and Hub handle HTTP/SSE encoding and use their own cursors.
+
+## 3. Run the shared contract with a fake transport
+
+In your adapter's test module, inherit `AdapterContractMixin` and `unittest.TestCase`. Implement `make_adapter()` to return a **fresh, isolated instance** backed by a fake CLI transport, ready to accept prompts and publish `turn.started`. The default `cleanup_adapter()` calls `close()`; override it if the fixture also owns pipes or files. The suite exercises metadata, health, turn receipt and deduplication, thread listing/detail, cursored stream replay, and the action/approval boundaries.
+
+Use the [Codex contract fixture](../packages/adapters/codex/tests/test_codex_adapter.py) or the [Claude Code fixture](../packages/adapters/claude-code/tests/test_claude_code_adapter.py) as a pattern. This example runs the existing Codex suite from the repository root in PowerShell, with no real CLI or login:
+
+```powershell
+$env:PYTHONPATH = 'packages/adapters/base', 'packages/adapters/codex' -join [IO.Path]::PathSeparator
+python -B -X utf8 -m unittest discover -s packages/adapters/codex/tests -v
+```
+
+Add focused cases for malformed or oversized native messages, cancellation, connection loss after a write, and shutdown with an active reader. For a resident CLI, test that reconnecting does not submit the last prompt again. For per-turn processes, test that a resumed turn uses the correct upstream session ID. Keep stdout/stderr reads bounded, use explicit timeouts and a bounded queue, and keep slow I/O off the request and event-publishing paths. Use argument vectors and stdin where the vendor supports them, not shell-interpolated prompts.
+
+## 4. Register with `PluginRegistry`
+
+The [Node Agent](../packages/node-agent/README.md) uses explicit registration, not filesystem scanning. In your embedding application, register the factory before creating the node:
+
+```python
+from hyperade_node_agent import NodeApp, PluginRegistry
+
+def make_node(adapter_id, factory, private_state_dir):
+    plugins = PluginRegistry()
+    plugins.register(f"adapter:{adapter_id}", factory)
+    return NodeApp(plugins=plugins, data_dir=private_state_dir, drop_enabled=False)
+```
+
+Pass a factory callable that accepts `node_id=` and returns an adapter whose `id` matches the suffix after `adapter:`. The discovery thread runs the factories, and health reflects attached adapters once they are ready. Registering the same name twice raises `ValueError`; a registered factory for a built-in ID overrides that default factory in discovery. If you pass `adapters={...}` instead, `NodeApp` uses the supplied instances and skips discovery. Call `close()` on the `NodeApp` when finished.
+
+**Registration is not stock UI support for a new ID.** The Node Agent slot is usable in a custom integration, but the [Hub route allowlist](../packages/hub-gateway/hyperade_hub_gateway/gateway.py), [shared adapter IDs](../packages/protocol/hyperade_protocol/constants.py), wire schemas, and Web UI mappings currently enumerate `codex`, `agy-acp`, and `claude-code`. The default Hub's local setup does not load arbitrary plugin factories. Adding a new ID end to end means deliberately updating those host surfaces and testing discovery, dispatch, event rendering, and capability gating together. v0.1 does not invoke custom request hooks.

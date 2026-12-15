@@ -5,11 +5,27 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hyperade"
 version = "0.1.0"
-description = "HyperADE wire protocol primitives"
+description = "HyperADE local gateway, node agent, adapters, and protocol primitives"
 requires-python = ">=3.10"
 license = "MIT"
 dependencies = []
 
 [tool.setuptools.packages.find]
-where = ["packages/protocol"]
-include = ["hyperade_protocol"]
+where = [
+    "packages/protocol",
+    "packages/loopback-auth",
+    "packages/mesh-auth",
+    "packages/drop-v2",
+    "packages/artifact-sandbox",
+    "packages/adapters/base",
+    "packages/adapters/agy-acp",
+    "packages/adapters/claude-code",
+    "packages/adapters/codex",
+    "packages/node-agent",
+    "packages/hub-gateway",
+]
+include = ["hyperade_*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+hyperade_hub_gateway = ["demo-web/*"]
