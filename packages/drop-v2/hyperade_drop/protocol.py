@@ -1,6 +1,7 @@
 """Wire validation for the streaming drop protocol."""
 
 import re
+import time
 
 CHUNK_SIZE = 8 << 20
 MAX_CHUNK = 16 << 20
@@ -158,22 +159,27 @@ class ChunkInput:
         self.reader = getattr(stream, "read1", stream.read)
         self.sock = sock
         self.remaining = size
-        self.timeout = timeout
+        self.deadline = time.monotonic() + timeout
 
     def read(self, limit=BUFFER_SIZE) -> bytes:
         count = min(limit, self.remaining, BUFFER_SIZE)
         if count <= 0:
             return b""
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise DropError(408, "Chunk deadline exceeded")
         old = self.sock.gettimeout() if self.sock is not None else None
         try:
             if self.sock is not None:
-                self.sock.settimeout(self.timeout)
+                self.sock.settimeout(min(remaining, 15))
             data = self.reader(count)
         except TimeoutError:
             raise DropError(408, "Chunk read timed out") from None
         finally:
             if self.sock is not None:
                 self.sock.settimeout(old)
+        if time.monotonic() >= self.deadline:
+            raise DropError(408, "Chunk deadline exceeded")
         if not isinstance(data, bytes) or not 0 < len(data) <= count:
             raise DropError(400, "Invalid or incomplete chunk body")
         self.remaining -= len(data)

@@ -1,11 +1,11 @@
 # HyperADE Node Agent (Wave 3A)
 
-Python 3.10+, no install step. From the repository root, add these nine
+Python 3.10+, no install step. From the repository root, add these
 workspace roots to `PYTHONPATH` (use `:` rather than `;` on POSIX):
 
 ```powershell
 $env:PYTHONPATH = ('.\packages\node-agent', '.\packages\protocol', '.\packages\mesh-auth',
-  '.\packages\drop-v2', '.\packages\artifact-sandbox', '.\packages\adapters\base',
+  '.\packages\drop-v2', '.\packages\artifact-sandbox', '.\packages\loopback-auth', '.\packages\adapters\base',
   '.\packages\adapters\codex', '.\packages\adapters\agy-acp',
   '.\packages\adapters\claude-code') -join ';'
 python -B -m hyperade_node_agent --help
@@ -25,11 +25,9 @@ call `shutdown()` from outside the serving thread and then `server_close()`.
 Use a private, trusted local state directory (`--data-dir`) per process/node,
 and a trusted receive directory (`--drop-dir`, defaults to Downloads and is
 created if missing when Drop is enabled).
-POSIX generates a mode-0600 `node.key`. Windows defaults to an in-memory
-identity rather than writing a plaintext seed under an unverified ACL; supply
-a securely managed `private_seed` to embedded `NodeApp` if the key must
-survive restart. Otherwise remote clients must confirm the new key after a
-restart. On either OS, explicitly supplied seeds stay in memory and paired
+The default Ed25519 identity survives restarts in `node.key`, a 64-hex seed
+protected by a Windows DACL or POSIX mode 0600. An existing private POSIX binary
+seed is upgraded in place without changing the public key. Explicitly supplied seeds stay in memory and paired
 peer descriptors persist in an atomically replaced `peers.json`. Existing
 peer IDs cannot be re-pinned through the pairing endpoint. Well-known
 adapter constructors and executable discovery run off-thread; health
@@ -55,25 +53,29 @@ address in the descriptor even when testing over loopback. POST
 of `ServerHello`. For bidirectional access, pair both nodes.
 
 Use `sign_session_request` with the exact method, raw path including query,
-and body bytes. Ordinary endpoints also accept paired Ed25519 request
-signatures; a request presenting session auth never falls back to Ed25519.
+and body bytes. Legacy Ed25519 request signatures are accepted only for the
+read-only adapter health diagnostic; writes require a session MAC. A session
+request never falls back to Ed25519. A pre-dispatch transport rejection
+returns `401` with `X-HyperADE-Auth-Failed: 1`; adapter errors omit this header.
 `GET /agents/{adapter_id}/health` is authenticated and returns the
 adapter's health result; the public node health uses cached adapter summaries.
 Turn JSON uses the adapter-base `TurnRequest` fields; steer/stop accept
 `{"text":"..."}` (optional for stop), and approve accepts
-`{"request_id":"...","decision":...}` with the adapter's native decision
-shape. Thread detail projects assistant Markdown artifact links into
+`{"request_id":"...","decision":...}` with `accept`, `decline`, `cancel`,
+or a JSON object for interactive answers. Thread detail projects assistant Markdown artifact links into
 `/api/nodes/{node_id}/artifacts/{kind}/{cap_id}`; the hub maps these to the
 authenticated `/node/v1/artifacts/{kind}/{cap_id}` read. Set
 `allowed_roots` in the embedding app to mint capabilities (none by default).
 This is link projection, not redaction of arbitrary transcript text or
 workspace fields.
 
-`GET /events?since=0` streams node-wide SSE IDs and JSON records, with idle
-heartbeat comments. In process, `stream_events` yields `AgentEvent` records
-or `None` on idle. The last 2,048 events are replayable until process exit;
-reset the cursor after a restart. POST `/media` accepts octet-stream bytes
-and `X-HyperADE-Media-Name` (25 MiB max), returning `media_id`, safe
+`GET /events?since=N` replays node-wide SSE IDs and JSON records. An evicted
+or future cursor returns `409 event_cursor_out_of_window`; omit `since` to
+resume from the live edge. Named heartbeat events use sequence zero without
+advancing the stream. In process, `stream_events` yields `AgentEvent` records
+or `None` on idle. Replay holds up to 2,048 events / 16 MiB; frames that would
+exceed 512 KiB are not published. POST `/media` accepts octet-stream bytes
+and `X-HyperADE-Media-Name` (25 MiB per file; 128 MiB / 64 files total), returning `media_id`, safe
 `name`, and `size`. Only local consumers resolve the receipt beneath
 `data_dir/media/`; the receipt is not itself an adapter attachment.
 
@@ -89,11 +91,6 @@ a session MAC. Choose one of the following:
 - **Content mode:** Include `?session_id=...&offset=...&length=...` matching
   the headers, and pass `content_sha256=<digest>` to the signer. The signed
   query binds the destination and byte range.
-- **Gateway compatibility:** Content-mode MACs are also accepted without a
-  query. In this form the MAC binds the bytes but not the drop session and
-  offset headers; use a protected gateway-to-node hop. Prefer one of the
-  bound forms above for new clients.
-
-All forms hash the stream as it is written to the partial file. A mismatch
+Both modes hash the stream as it is written to the partial file. A mismatch
 does not advance the confirmed offset. `GET /drop/recent` returns
 `{"files":[...],"truncated":false}`.

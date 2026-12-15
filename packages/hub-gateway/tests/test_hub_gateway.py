@@ -13,18 +13,21 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+# The repository suite runner tests the standalone hub; exercise the embedded node too.
+sys.path.append(str(Path(__file__).resolve().parents[2] / "node-agent"))
 
 from hyperade_adapter_base import EventHub, utc_now
 from hyperade_artifact_sandbox import HTML_CSP, SVG_CSP, response_headers
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
-from hyperade_hub_gateway.assets import THEME_LIMIT
-from hyperade_hub_gateway.gateway import Gateway
-from hyperade_hub_gateway.local import LocalNode, create_local_node
-from hyperade_hub_gateway.remote import PREFIX, RemoteNode, reply
+from hyperade_hub_gateway.assets import CSP, THEME_LIMIT
+from hyperade_hub_gateway.gateway import EventLog, Gateway
+from hyperade_hub_gateway.local import UnavailableNode, create_local_node
+from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_hub_gateway.tailscale import COMMAND, discover_peers
 from hyperade_hub_gateway.theme import DEFAULT_THEME, ThemeStore
@@ -129,14 +132,17 @@ class GatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             data = Path(folder)
             adapter = Mock(id="codex")
+            adapter.display_name = "Codex"
             adapter.health.return_value = {"online": True}
             adapter.capabilities = {"steer": True}
             adapter.list_workspaces.return_value = [{"id": "test", "name": "Test"}]
             adapter.start_turn.return_value = {"thread_id": "task", "status": "started"}
+            adapter.get_thread.side_effect = lambda tid: {"id": tid, "messages": []}
+            adapter.answer_approval.return_value = None
             log = EventHub("local", "codex")
             adapter.stream_events = log.stream
             adapter.close = log.close
-            hub = Gateway(data_dir=data, local_node=LocalNode(data, adapters={"codex": adapter}))
+            hub = Gateway(data_dir=data, local_node=create_local_node(data, adapters={"codex": adapter}))
             with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
                 port = server.server_port
                 self.assertFalse(hub.config.exists())
@@ -145,17 +151,24 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(state["peers"], [])
                 base = "/api/nodes/local"
                 self.assertEqual(json.loads(request(port, "GET", base + "/agents/codex/health")[2]),
-                                 {"online": True, "capabilities": {"steer": True}})
+                                 {"id": "codex", "display_name": "Codex", "online": True, "capabilities": {"steer": True}})
                 self.assertEqual(json.loads(request(port, "GET", base + "/agents/codex/workspaces")[2])[0]["id"], "test")
-                status, _, raw = request(port, "POST", base + "/media", PNG, {"Content-Type": "image/png"})
+                status, _, raw = request(port, "POST", base + "/media", PNG,
+                                         {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": "pic.png"})
                 self.assertEqual(status, 201)
-                media_id = json.loads(raw)["media_id"]
-                turn = {"prompt": "Use this image", "attachments": [{"media_id": media_id}]}
+                self.assertEqual(json.loads(raw)["size"], len(PNG))
+                turn = {"prompt": "fixture"}
                 self.assertEqual(request(port, "POST", base + "/agents/codex/turns", turn)[0], 200)
-                attachment, = adapter.start_turn.call_args.args[0].attachments
-                self.assertTrue(attachment["url"].startswith("data:image/png;base64,"))
+                thread = base + "/agents/codex/threads/task%2Fone"
+                self.assertEqual(json.loads(request(port, "GET", thread)[2])["id"], "task/one")
+                for decision in ("accept", "decline", "cancel", {"answers": {"one": "two"}}):
+                    req = {"request_id": "r1", "decision": decision}
+                    self.assertEqual(request(port, "POST", thread + "/approve", req)[0], 200)
+                    adapter.answer_approval.assert_called_with("task/one", "r1", decision)
+                self.assertEqual(request(port, "POST", thread + "/approve",
+                                         {"request_id": "r1", "decision": "bad"})[0], 400)
                 log.publish("turn.started", {}, thread_id="task")
-                event, = read_events(port, "/api/events", 1)
+                event, = read_events(port, "/api/events?since=0", 1)
                 self.assertEqual((event["node_id"], event["thread_id"]), ("local", "task"))
 
     def test_optional_node_app_sync_bridge_and_fallback(self):
@@ -165,29 +178,24 @@ class GatewayTests(unittest.TestCase):
             app.name = "Embedded"
             health = {"online": True, "capabilities": {"approvals": True}}
             app.health.return_value = {"adapters": {"codex": health}}
-            app.list_threads.return_value = {"threads": [], "has_more": False}
-            app.drop_recent.return_value = {"files": [], "truncated": False}
-            app.drop_finish.return_value = (201, {"ok": True})
+            app.request.return_value = reply({"ok": True}, 201)
             event = EventHub("local", "codex").publish("turn.started", {}, thread_id="task")
             app.stream_events.return_value = iter([None, event])
             factory = Mock(return_value=app)
-            with (patch("hyperade_hub_gateway.local.import_module", return_value=SimpleNamespace(NodeApp=factory)),
-                  patch("hyperade_hub_gateway.local._default_adapters", return_value={})):
-                node = create_local_node(root)
+            with patch("hyperade_hub_gateway.local.import_module", return_value=SimpleNamespace(NodeApp=factory)):
+                node = create_local_node(root, adapters={})
                 self.addCleanup(node.close)
-                self.assertEqual(json.loads(node.request("GET", PREFIX + "/agents/codex/health", {}, None)[2]), health)
-                node.request("GET", PREFIX + "/agents/codex/threads?cursor=abc&limit=2", {}, None)
-                app.list_threads.assert_called_once_with("codex", cursor="abc", limit=2)
-                self.assertEqual(node.request("POST", PREFIX + "/drop/finish", {},
-                                              encode_json({"session_id": "ab" * 16}))[0], 201)
-                app.drop_finish.assert_called_once_with("ab" * 16)
+                self.assertEqual(node.adapters, {"codex": health})
+                body = encode_json({"session_id": "ab" * 16})
+                self.assertEqual(node.request("POST", PREFIX + "/drop/finish", {}, body)[0], 201)
+                app.request.assert_called_once_with("POST", PREFIX + "/drop/finish", {}, body)
                 self.assertEqual(list(node.events(0)), [event.to_dict()])
                 self.assertEqual(factory.call_args.kwargs["drop_dir"], root / "drop")
             missing = ModuleNotFoundError(name="hyperade_node_agent")
-            with (patch("hyperade_hub_gateway.local.import_module", side_effect=missing),
-                  patch("hyperade_hub_gateway.local._default_adapters", return_value={})):
+            with patch("hyperade_hub_gateway.local.import_module", side_effect=missing):
                 fallback = create_local_node(root)
-                self.assertIsInstance(fallback, LocalNode)
+                self.assertIsInstance(fallback, UnavailableNode)
+                self.assertEqual(fallback.request("POST", PREFIX + "/drop/finish", {}, body)[0], 503)
                 fallback.close()
 
     def test_nonce_proof_ticket_cookie_and_rejections(self):
@@ -234,6 +242,8 @@ class GatewayTests(unittest.TestCase):
                 self.assertIsNone(request(port, "GET", path, headers={"Accept-Encoding": "gzip;q=0, *;q=1"})[1].get("Content-Encoding"))
                 self.assertEqual(request(port, "GET", "/threads/current")[2], b"<h1>home</h1>")
                 self.assertEqual(request(port, "GET", "/")[1]["Cache-Control"], "no-cache")
+                self.assertEqual(request(port, "HEAD", "/")[1]["Content-Security-Policy"], CSP)
+                self.assertEqual(request(port, "GET", "/assets%2F" + script.name)[0], 400)
                 self.assertEqual(request(port, "HEAD", path)[2], b"")
                 self.assertEqual(request(port, "GET", "/assets/missing.js")[0], 404)
                 self.assertEqual(request(port, "GET", "/api/missing")[0], 404)
@@ -254,7 +264,7 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(leak.read_bytes(), b"not public")
 
     def test_demo_turn_resume_approval_artifact_and_drop(self):
-        with self.hub() as (port, _, _):
+        with self.hub() as (port, _, hub):
             state = json.loads(request(port, "GET", "/api/mesh/state")[2])
             self.assertEqual([n["id"] for n in state["nodes"]], ["workstation-1", "laptop-2"])
             self.assertEqual(set(state["nodes"][1]["adapters"]), {"codex", "agy-acp", "claude-code"})
@@ -272,9 +282,15 @@ class GatewayTests(unittest.TestCase):
             actions = AGENT + "/threads/" + turn["thread_id"]
             self.assertEqual(request(port, "POST", actions + "/steer", {"text": "Use a checklist"})[0], 200)
             self.assertEqual(request(port, "POST", actions + "/approve",
-                                     {"request_id": approval["payload"]["request_id"], "decision": {"approved": True}})[0], 200)
+                                     {"request_id": approval["payload"]["request_id"], "decision": "accept"})[0], 200)
             more = read_events(port, f"/api/events?since={approval['seq']}", 2)
             self.assertEqual(more[1]["type"], "turn.completed")
+            demo_adapter = hub.simulated["workstation-1"].adapters["codex"]
+            for decision in ("decline", "cancel", {"approved": True}, {"answers": {}}):
+                with demo_adapter.lock:
+                    demo_adapter.active["release-notes"] = {"approval": "fixture"}
+                self.assertEqual(request(port, "POST", AGENT + "/threads/release-notes/approve",
+                                         {"request_id": "fixture", "decision": decision})[0], 200)
             second = json.loads(request(port, "POST", AGENT + "/turns", {"prompt": "approval"})[2])
             self.assertEqual(request(port, "POST", AGENT + "/threads/" + second["thread_id"] + "/stop", {})[0], 200)
             drop = DEMO + "/drop/"
@@ -286,16 +302,58 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(json.loads(request(port, "GET", drop + "recent")[2])["files"][0]["name"], "demo.txt")
 
     def test_mode_switch_disconnects_previous_history(self):
-        local = Mock(node_id="local", adapters={})
+        local = Mock(node_id="local", adapters={}, drop_enabled=True)
         local.name = "Local"
         local.events.side_effect = lambda since: iter(())
         with self.hub(local_node=local) as (port, _, _):
             request(port, "POST", AGENT + "/turns", {"prompt": "demo"})
-            event, = read_events(port, "/api/events", 1)
+            event, = read_events(port, "/api/events?since=0", 1)
             self.assertEqual(request(port, "POST", "/api/demo/toggle", {"enabled": False})[0], 200)
             self.assertEqual(request(port, "GET", f"/api/events?since={event['seq']}")[0], 409)
             self.assertEqual(request(port, "GET", AGENT + "/threads")[0], 404)
             self.assertEqual(json.loads(request(port, "GET", "/api/mesh/state")[2])["nodes"][0]["id"], "local")
+            with patch("hyperade_hub_gateway.gateway.HEARTBEAT_INTERVAL", 0.01):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/api/events", headers={HEADER_TOKEN: TOKEN, "Last-Event-ID": "9999"})
+                    with conn.getresponse() as res:
+                        self.assertEqual(res.status, 200)
+                        self.assertEqual(res.readline(), b"event: heartbeat\n")
+                        data = validate_agent_event(json.loads(res.readline()[6:]))
+                        self.assertEqual((data["seq"], data["node_id"], data["payload"]), (0, "hub", {}))
+                finally:
+                    conn.close()
+
+    def test_live_cursor_starts_after_existing_replay_and_offsets_slice(self):
+        log, stop = EventLog(), Event()
+
+        def publish(count):
+            for _ in range(count):
+                log.add({"type": "turn.started"})
+
+        publish(520)
+        live = log.read(None, stop)
+        publish(2)
+        self.assertTrue(next(live).startswith(b"id: 521\n"))
+        self.assertTrue(next(live).startswith(b"id: 522\n"))
+        replay = log.read(10, stop)
+        self.assertEqual([int(next(replay).splitlines()[0][4:]) for _ in range(65)], list(range(11, 76)))
+
+    def test_node_pump_uses_live_edge_if_zero_is_already_evicted(self):
+        with self.hub() as (_, _, hub):
+            hub.demo_mode = False
+            seen = []
+
+            def source(since):
+                seen.append(since)
+                if since is not None:
+                    raise CursorReset()
+                yield {"seq": 19, "type": "turn.started"}
+                hub.closed.set()
+
+            hub._pump("fixture", source)
+            self.assertEqual(seen, [0, None])
+            self.assertEqual(hub.log.seq, 1)
 
     def test_theme_formats_limit_traversal_and_mime(self):
         with self.hub() as (port, _, hub):
@@ -326,12 +384,11 @@ class GatewayTests(unittest.TestCase):
                 if mime.endswith("svg+xml"):
                     self.assertEqual(h["Content-Security-Policy"], SVG_CSP)
             self.assertEqual(len(json.loads(request(port, "GET", "/api/theme")[2])["files"]), 3)
-            form = (b'--test\r\nContent-Disposition: form-data; name="kind"\r\n\r\nnode_icon\r\n'
-                    b'--test\r\nContent-Disposition: form-data; name="node_id"\r\n\r\nworkstation-1\r\n'
-                    b'--test\r\nContent-Disposition: form-data; name="file"; filename="icon.png"\r\n'
-                    b'Content-Type: image/png\r\n\r\n' + PNG + b"\r\n--test--\r\n")
-            status, _, result = request(port, "POST", route, form, {"Content-Type": "multipart/form-data; boundary=test"})
+            status, _, result = request(port, "POST", route, PNG, {
+                "Content-Type": "image/png", "X-HyperADE-Filename": "icon.png",
+                "X-HyperADE-Theme-Kind": "node_icon", "X-HyperADE-Node-Id": "workstation-1"})
             self.assertEqual(status, 201, result)
+            self.assertEqual(request(port, "POST", route, b"--test--", {"Content-Type": "multipart/form-data; boundary=test"})[0], 415)
             saved = ThemeStore(hub.theme).preferences()
             self.assertEqual(saved["node_icons"], {"workstation-1": json.loads(result)["url"]})
             self.assertEqual(saved["preset"], "daylight")
@@ -340,11 +397,19 @@ class GatewayTests(unittest.TestCase):
             h = {"X-HyperADE-Filename": "theme.png", "Content-Type": "image/png"}
             self.assertEqual(request(port, "POST", route, headers=h | {"Content-Length": str(THEME_LIMIT + 1)})[0], 413)
             self.assertEqual(request(port, "POST", route, b"<html>", h)[0], 400)
-            self.assertEqual(request(port, "POST", route, PNG, h | {"Content-Type": "text/html"})[0], 400)
+            self.assertEqual(request(port, "POST", route, PNG, h | {"Content-Type": "text/html"})[0], 415)
             self.assertEqual(request(port, "POST", route, PNG, h | {"X-HyperADE-Filename": "../x.png"})[0], 400)
             self.assertEqual(request(port, "POST", route, PNG, h | {"X-HyperADE-Filename": "%2e%2e%2fx.png"})[0], 400)
             self.assertEqual(request(port, "POST", route, PNG, h | {"X-HyperADE-Theme-Kind": "node_icon"})[0], 400)
             self.assertEqual(request(port, "GET", "/theme-custom/%2e%2e/out.png")[0], 400)
+            self.assertEqual(request(port, "GET", "/theme-custom/a%2fb.png")[0], 400)
+            self.assertEqual(request(port, "GET", AGENT + "/threads/a%2f..%2fb")[0], 400)
+            self.assertEqual(request(port, "GET", DEMO + "/agents%2Fcodex/threads/x")[0], 400)
+            with patch.object(hub.theme_store, "_inventory", side_effect=AssertionError("Disk scan on cached GET")):
+                self.assertEqual(json.loads(request(port, "GET", "/api/theme")[2]), saved)
+            for cap, limit in (("THEME_FILES", 4), ("THEME_TOTAL", len(PNG))):
+                with patch("hyperade_hub_gateway.theme." + cap, limit):
+                    self.assertEqual(request(port, "POST", route, PNG, h)[0], 413)
 
 
 class DiscoveryAndAccessTests(unittest.TestCase):
@@ -379,10 +444,47 @@ class DiscoveryAndAccessTests(unittest.TestCase):
         self.assertFalse(AccessVerifier(fetcher=fetch).verify(tokens["valid"]))
         fetch.assert_called_once_with("https://example.test/cdn-cgi/access/certs")
 
+    def test_access_refresh_does_not_block_valid_cached_keys(self):
+        fixture = json.loads(Path(__file__).with_name("rs256_vectors.json").read_text(encoding="utf-8"))
+        entered, release, cached = Event(), Event(), Event()
+        now = [1700000060]
+
+        def refresh(_):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Refresh fixture not released")
+            return {"keys": [fixture["key"]]}
+
+        fetch = Mock(return_value={"keys": [fixture["key"]]})
+        verifier = AccessVerifier(enabled=True, issuer="https://example.test", aud="aud-1",
+                                  owner_email="owner@example.test", fetcher=fetch, clock=lambda: now[0])
+        token = fixture["tokens"]["valid"]
+        self.assertTrue(verifier.verify(token))
+        fetch.side_effect, now[0] = refresh, now[0] + 6
+        workers = [Thread(target=verifier._key, args=(kid,)) for kid in ("fresh", "other")]
+
+        def verify():
+            if verifier.verify(token):
+                cached.set()
+
+        worker = Thread(target=verify)
+        try:
+            workers[0].start()
+            self.assertTrue(entered.wait(2))
+            workers[1].start()
+            worker.start()
+            self.assertTrue(cached.wait(2))
+        finally:
+            release.set()
+            for thread in [*workers, worker]:
+                if thread.ident is not None:
+                    thread.join(5)
+        self.assertEqual(fetch.call_count, 2)
+
 
 class MockNodeServer(ThreadingHTTPServer):
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionResetError):
+        if not isinstance(sys.exc_info()[1], (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
             super().handle_error(request, client_address)
 
 
@@ -426,11 +528,18 @@ class MockNode(BaseHTTPRequestHandler):
         else:
             result = srv.mac.verify(self.headers, self.command, self.path, raw)
         if not result.ok:
-            return self.send(reply({"error": result.error}, 401))
-        if self.path.startswith(PREFIX + "/events?"):
+            status, headers, data = reply({"error": result.error}, 401)
+            return self.send((status, headers | {"X-HyperADE-Auth-Failed": "1"}, data))
+        if self.path.partition("?")[0] == PREFIX + "/events":
+            if srv.reset_events.is_set() and self.path.endswith("=1") and not srv.reset_seen.is_set():
+                srv.reset_seen.set()
+                return self.send(reply({"error": "event_cursor_out_of_window"}, 409))
             event = {"node_id": "desk", "seq": 1, "adapter_id": "codex", "thread_id": "task", "ts": utc_now(),
                          "type": "turn.delta", "payload": {"text": "remote"}}
-            data = b"id: 1\ndata: " + json.dumps(event).encode() + b"\n\n" if self.path.endswith("=0") else b""
+            live = "?" not in self.path and srv.reset_seen.is_set()
+            if srv.reset_seen.is_set():
+                event["payload"]["text"] = "restarted"
+            data = b"id: 1\ndata: " + json.dumps(event).encode() + b"\n\n" if self.path.endswith("=0") or live else b""
             return self.send((200, {"Content-Type": "text/event-stream"}, data))
         srv.calls.append((self.path, self.client_address[1], self.headers[HEADER_SESSION_ID]))
         if self.path == PREFIX + "/health":
@@ -439,6 +548,8 @@ class MockNode(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
             return
+        if self.path.endswith("/approve") and json.loads(raw)["request_id"] == "login":
+            return self.send(reply({"error": "auth_required", "message": "private detail"}, 401))
         if self.path.startswith(PREFIX + "/artifacts/html/"):
             h = response_headers("html", "text/html; charset=utf-8", "inline")
             if self.path.endswith("/unsafe"):
@@ -454,6 +565,7 @@ class RemoteTests(unittest.TestCase):
         seed, key = generate_keypair()
         remote = MockNodeServer(("127.0.0.1", 0), MockNode)
         remote.calls, remote.handshakes, remote.keys = [], [], {}
+        remote.reset_events, remote.reset_seen = Event(), Event()
         remote.store = SessionStore()
         remote.mac = SessionMacVerifier(remote.store)
         remote.acceptor = SessionAcceptor("desk", seed, remote.keys.get, remote.store)
@@ -464,7 +576,7 @@ class RemoteTests(unittest.TestCase):
         with (tempfile.TemporaryDirectory() as directory, running(remote),
               patch("hyperade_hub_gateway.remote.TAILNET", loopback), patch("hyperade_hub_gateway.gateway.TAILNET", loopback)):
             discover = Mock(return_value={"self": {"tailscale_ip": "100.64.0.1"}, "peers": []})
-            local = Mock(node_id="local", adapters={})
+            local = Mock(node_id="local", adapters={}, drop_enabled=True)
             local.name = "Local"
             local.events.side_effect = lambda since: iter(())
             hub = Gateway(data_dir=directory, local_node=local, discover=discover)
@@ -486,15 +598,38 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(json.loads(health[2]), {"online": True, "capabilities": {"steer": True}})
                 event, = read_events(port, "/api/events?since=0", 1)
                 self.assertEqual((event["node_id"], event["payload"]["text"]), ("desk", "remote"))
+                remote.reset_events.set()
+                recovered, = read_events(port, f"/api/events?since={event['seq']}", 1)
+                self.assertEqual(recovered["payload"]["text"], "restarted")
+                approve = "/api/nodes/desk/agents/codex/threads/task%2Fpart/approve"
+                status, _, raw = request(port, "POST", approve, {"request_id": "login", "decision": "accept"})
+                self.assertEqual((status, json.loads(raw)), (401, {"error": "auth_required"}))
+                self.assertEqual(sum(target.endswith("/approve") for target, _, _ in remote.calls), 1)
+                self.assertEqual(len(remote.handshakes), 1)
                 remote.store.revoke(remote.handshakes[0][0])
-                self.assertEqual(request(port, "GET", route)[0], 200)
+                self.assertEqual(request(port, "POST", approve, {"request_id": "ok", "decision": {"answers": {}}})[0], 200)
                 self.assertEqual(len(remote.handshakes), 2)
+                self.assertEqual(sum(target.endswith("/approve") for target, _, _ in remote.calls), 2)
                 h = {HEADER_SESSION: "ab" * 16, HEADER_OFFSET: "0", "Content-Type": "application/octet-stream"}
-                self.assertEqual(request(port, "POST", "/api/nodes/desk/drop/chunk", b"payload", h)[0], 200)
+                chunk, client = "/api/nodes/desk/drop/chunk", hub.remote["desk"]
+                forward = client.request
+
+                def in_memory(method, target, headers, body, **kwargs):
+                    self.assertFalse(body._rolled)
+                    return forward(method, target, headers, body, **kwargs)
+
+                with patch.object(client, "request", side_effect=in_memory):
+                    self.assertEqual(request(port, "POST", chunk, b"x" * (8 << 20), h)[0], 200)
+                for _ in range(4):
+                    self.assertTrue(server.drop_spools.acquire(blocking=False))
+                try:
+                    self.assertEqual(request(port, "POST", chunk, b"payload", h)[0], 429)
+                finally:
+                    for _ in range(4):
+                        server.drop_spools.release()
                 artifact = "/api/nodes/desk/artifacts/html/"
                 self.assertEqual(request(port, "GET", artifact + "safe")[1]["Content-Security-Policy"], HTML_CSP)
                 self.assertEqual(request(port, "GET", artifact + "unsafe")[0], 502)
-                client = hub.remote["desk"]
                 self.assertIsInstance(client, RemoteNode)
                 with self.assertRaises((http.client.RemoteDisconnected, OSError)):
                     client.request("POST", PREFIX + "/lost", {}, b"{}")

@@ -2,7 +2,6 @@
 
 import math
 import os
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock, Thread
@@ -11,6 +10,7 @@ from typing import ClassVar
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger
+from hyperade_adapter_base.discovery import find_cli
 
 from .store import TranscriptStore
 from .transport import UNCERTAIN, AcpClient
@@ -26,13 +26,14 @@ class AgyAcpAdapter:
     }
 
     def __init__(self, node_id="local", *, exe=None, app_data_dir=None, brain_dir=None,
-                 workspace_roots=None, spawn=None, timeout=15, prompt_timeout=300):
+                 workspace_roots=None, spawn=None, timeout=15, prompt_timeout=300, skip_permissions: bool = False):
         app_data = Path(app_data_dir or Path.home() / ".gemini" / "antigravity")
         roots = workspace_roots if workspace_roots is not None else (
             os.environ.get("AGY_WORKSPACE_ROOTS") or os.getcwd()).split(os.pathsep)
-        self.exe = os.fspath(exe) if exe is not None else shutil.which("agy")
+        self.exe = find_cli("agy", exe)
         self.store = TranscriptStore(brain_dir or app_data / "brain", filter(None, roots))
-        self.client = AcpClient(self.exe, app_data, self._update, spawn=spawn, timeout=timeout)
+        self.client = AcpClient(self.exe, app_data, self._update, spawn=spawn, timeout=timeout,
+                                skip_permissions=skip_permissions, on_lost=self._lost)
         self.timeout, self.prompt_timeout = timeout, prompt_timeout
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self.sessions, self.active = {}, {}
@@ -152,8 +153,10 @@ class AgyAcpAdapter:
                     raise AdapterError(502, "protocol_error", "Missing ACP session ID")
             if session is None:
                 session = {"messages": [], "workspace": workspace, "anchor": len(rows or [])}
-            session.update(conn=conn, stamp=time(), config=result)
             with self.lock:
+                if self.closed or not conn.alive:
+                    raise AdapterError(503, "disconnected", "ACP connection is closed")
+                session.update(conn=conn, stamp=time(), config=result)
                 self.sessions[tid] = session
         for category, value in (("model", req.model), ("thought_level", req.effort)):
             if value is None:
@@ -193,6 +196,12 @@ class AgyAcpAdapter:
             if kind == "agent_message_chunk" and isinstance(delta, str):
                 active[2].append(delta)
             self.events.publish("turn.delta", dict(update, delta=delta, turn_id=active[1]), thread_id=tid)
+
+    def _lost(self, conn):
+        with self.lock:
+            for session in self.sessions.values():
+                if session["conn"] is conn:
+                    session["conn"] = None
 
     def _finish(self, tid, conn, turn, future):
         try:

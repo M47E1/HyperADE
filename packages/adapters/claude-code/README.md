@@ -26,7 +26,7 @@ finally:
 - Pass `thread_id` to resume a session and `workspace_id` to choose a discovered working directory. A new turn initially returns a local ID; `thread.updated` carries the CLI session ID once known. Either ID works with `get_thread()` or `steer_or_stop(id, "stop")` while the session is retained. Retry the same turn with the same `request_id`.
 - The local projection reads `~/.claude/projects/<encoded>/*.jsonl` by default. Override it with `projects_dir`. It skips links and reparse points, caches results for two seconds, and limits discovery to 128 folders and 4,096 entries (256 per folder). It projects up to 96 files, reading at most 512 KiB per file across its head and tail. The projection does not modify logs; the CLI itself can persist sessions and use tools under its configured permissions.
 - Prompts are sent as UTF-8 on stdin, not on the command line. Windows `.cmd` and `.ps1` shims restrict option values to safe launcher characters; a native `.exe` is preferred. The adapter never changes permission mode unless configured with `permission_mode`. Interactive approvals, mid-turn steering, and attachments are unsupported.
-- `list_threads()` returns an integer `next_cursor` until the final page. `get_thread()` includes `messages` as `{"role": "user" | "assistant", "text": "..."}` and a `running` flag.
+- `list_threads()` returns an opaque decimal-string `next_cursor` until the final page. Pass it back unchanged; integer inputs remain accepted for older local callers. `get_thread()` includes `messages` as `{"role": "user" | "assistant", "text": "..."}` and a `running` flag.
 
 ## Host tests
 

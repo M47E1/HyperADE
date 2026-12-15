@@ -7,31 +7,19 @@ from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from threading import BoundedSemaphore
-from urllib.parse import parse_qs, unquote
 
-from hyperade_adapter_base import AdapterError
-from hyperade_artifact_sandbox import ArtifactMissing
-from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
-from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
+from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_drop import ChunkInput, DropError
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
-from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
+from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, HEARTBEAT_INTERVAL, encode_json
 
 from .app import MAX_MEDIA
+from .routes import chunk_args, dispatch, json_body, json_reply, number, split_target
 
-_PREFIX = "/node/v1/"
 
-def _query(raw):
-    if not raw:
-        return {}
-    parsed = parse_qs(raw, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4)
-    if any(len(values) != 1 for values in parsed.values()):
-        raise ValueError("Duplicate query parameter")
-    return {key: values[0] for key, values in parsed.items()}
-
-def _number(value, digits=10):
-    if not re.fullmatch(rf"[0-9]{{1,{digits}}}", value):
-        raise ValueError("Invalid decimal field")
-    return int(value)
+class _TransportAuthError(AdapterError):
+    def __init__(self):
+        super().__init__(401, "unauthorized", "Authentication failed")
 
 class _HeaderBudget:
     def __init__(self, stream):
@@ -90,7 +78,9 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _send(self, status, data, headers):
+    def _send(self, status, headers, data):
+        if self.close_connection:
+            headers = dict(headers, Connection="close")
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
@@ -99,27 +89,20 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _json(self, status, value):
-        headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
-        if self.close_connection:
-            headers["Connection"] = "close"
-        self._send(status, encode_json(value), headers)
+        self._send(*json_reply(status, value))
 
-    def _authorize(self, body=b"", *, content_fallback=None, **binding):
+    def _authorize(self, body=b"", *, legacy_diagnostics=False, **binding):
         app = self.server.app
-        if binding or HEADER_MAC in self.headers or HEADER_SESSION_ID in self.headers:
-            verify = app.mac_verifier.verify
-            result = verify(self.headers, self.command, self.path, body, **binding)
-            if content_fallback is not None and result.error == "invalid_mac":
-                result = verify(self.headers, self.command, self.path, body, content_sha256=content_fallback)
-        else:
+        if legacy_diagnostics and HEADER_MAC not in self.headers and HEADER_SESSION_ID not in self.headers:
             result = app.mesh_verifier.verify(self.headers, self.command, self.path, body)
+        else:
+            result = app.mac_verifier.verify(self.headers, self.command, self.path, body, **binding)
         if not result.ok:
-            raise AdapterError(401, "unauthorized", "Authentication failed")
+            raise _TransportAuthError()
 
     def _chunk(self, query):
         headers = self.headers
-        sid, offset, size = validate_chunk_headers(headers.get(HEADER_SESSION), headers.get(HEADER_OFFSET),
-                                                   headers.get("Content-Length"), headers.get("Content-Type"), None)
+        sid, offset, size = chunk_args(headers)
         digest = headers.get("X-HyperADE-Content-SHA256", "")
         if not re.fullmatch(r"[0-9a-f]{64}", digest):
             raise ValueError("Expected a lowercase SHA-256 chunk digest")
@@ -130,83 +113,52 @@ class _Handler(BaseHTTPRequestHandler):
             self._authorize(content_sha256=digest)
         else:
             metadata = encode_json(dict(fields, content_sha256=digest))
-            self._authorize(metadata_sha256=hashlib.sha256(metadata).hexdigest(), content_fallback=digest)
+            self._authorize(metadata_sha256=hashlib.sha256(metadata).hexdigest())
         return self.server.app.drop_chunk(sid, offset, size, _CheckedChunk(self.rfile, self.connection, size, digest))
 
     def _stream(self, since):
+        app = self.server.app
+        try:
+            frames = app.events.frames(since, HEARTBEAT_INTERVAL)
+        except AdapterError as exc:
+            self.close_connection = True
+            return self._json(exc.status, {"error": exc.code})
         self.send_response(200)
         for key, value in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"),
                            ("X-Accel-Buffering", "no"), ("Transfer-Encoding", "chunked")):
             self.send_header(key, value)
         self.end_headers()
         try:
-            for event in self.server.app.stream_events(since):
-                frame = (b": heartbeat\n\n" if event is None else
-                         f"id: {event.seq}\n".encode("ascii") + b"data: " + encode_json(event.to_dict()) + b"\n\n")
+            for frame in frames:
+                if frame is None:
+                    frame = b"event: heartbeat\ndata: " + encode_json(
+                        {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": app.node_id,
+                         "adapter_id": "codex", "payload": {}}) + b"\n\n"
                 self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, ValueError):
             self.close_connection = True
 
-    def _agent(self, parts, query, payload):
-        app = self.server.app
-        match self.command, parts:
-            case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
-                limit = _number(query.get("limit", "40"), 3)
-                if not 1 <= limit <= 200:
-                    raise ValueError("Invalid thread limit")
-                return app.list_threads(aid, cursor=query.get("cursor"), limit=limit)
-            case "GET", [aid, "workspaces"] if not query:
-                return app.list_workspaces(aid)
-            case "GET", [aid, "health"] if not query:
-                return app.agent_health(aid)
-            case "GET", [aid, "threads", tid] if not query:
-                return app.get_thread(aid, tid)
-            case "POST", [aid, "turns"] if not query:
-                return app.start_turn(aid, payload)
-            case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
-                text = payload.get("text", "")
-                if payload.keys() - {"text"} or not isinstance(text, str):
-                    raise ValueError("Expected optional text")
-                return app.steer_or_stop(aid, tid, action, text)
-            case "POST", [aid, "threads", tid, "approve"] if not query:
-                if payload.keys() != {"request_id", "decision"} or not isinstance(payload["request_id"], str):
-                    raise ValueError("Expected request_id and decision")
-                return app.answer_approval(aid, tid, payload["request_id"], payload["decision"])
-        raise AdapterError(404, "not_found", "Unknown route")
-
     def _route(self):
         app = self.server.app
-        path, _, raw_query = self.path.partition("?")
-        if not path.startswith(_PREFIX):
-            raise AdapterError(404, "not_found", "Unknown route")
-        parts = [unquote(p, errors="strict") for p in path[len(_PREFIX):].split("/")]
-        query = _query(raw_query)
+        parts, query = split_target(self.path)
         post = self.command == "POST"
-        length = _number(self.headers.get("Content-Length", "0"))
-        if (not post and length) or any(not p or any(ord(c) < 32 for c in p) for p in parts):
-            raise ValueError("Invalid request target or body")
+        length = number(self.headers.get("Content-Length", "0"))
+        if not post and length:
+            raise ValueError("Unexpected body")
         if post and parts == ["drop", "chunk"]:
             return self._json(*self._chunk(query))
         media = post and parts == ["media"] and not query
         public = not query and (parts == ["health"] if not post else parts in (["pair"], ["handshake"]))
         if length > (MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES):
             raise DropError(413, "Body exceeds size limit")
-        if media and self.headers.get("Content-Type", "").lower() != "application/octet-stream":
-            raise DropError(415, "Expected application/octet-stream")
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
             raise ValueError("Incomplete body")
-        if not public:
-            self._authorize(body)
-        if media:
-            return self._json(201, app.save_media(self.headers.get("X-HyperADE-Media-Name"), body))
-        payload = decode_json(body) if body else {}
-        if not isinstance(payload, dict):
-            raise AdapterError(400, "invalid_request", "Expected a JSON object")
         if public and not post:
             return self._json(200, app.health())
         if public and parts == ["pair"]:
+            payload = json_body(body)
             if payload.keys() != {"code", "peer"}:
                 raise ValueError("Expected pairing code and peer")
             peer, ip = payload["peer"], ip_address(self.client_address[0])
@@ -215,36 +167,24 @@ class _Handler(BaseHTTPRequestHandler):
             reply = app.redeem_pairing_code(payload["code"], peer)
             return self._json(200 if reply["paired"] else 403, reply)
         if public and parts == ["handshake"]:
+            payload = json_body(body)
             try:
                 return self._json(200, app.accept_handshake(payload))
             except (ValueError, TypeError):
-                raise AdapterError(401, "unauthorized", "Handshake rejected") from None
-        if len(parts) >= 3 and parts[0] == "agents":
-            value = self._agent(parts[1:], query, payload)
-            return self._json(200, {"ok": True} if value is None else value)
+                raise _TransportAuthError() from None
+        diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
+        self._authorize(body, legacy_diagnostics=diagnostics)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
-            return self._stream(_number(query.get("since", "0"), 20))
-        if not post and not query and len(parts) == 3 and parts[0] == "artifacts":
-            return self._send(200, *app.read_artifact(*parts[1:]))
-        match post, parts:
-            case False, ["drop", "recent"] if not query:
-                return self._json(200, app.drop_recent())
-            case True, ["drop", "init"] if not query:
-                return self._json(*app.drop_init(payload))
-            case True, ["drop", ("finish" | "cancel") as op] if not query:
-                call = app.drop_finish if op == "finish" else app.drop_cancel
-                return self._json(*call(validate_session_id(payload)))
-        raise AdapterError(404, "not_found", "Unknown route")
+            return self._stream(number(query["since"], 20) if "since" in query else None)
+        return self._send(*dispatch(app, self.command, parts, query, self.headers, body))
 
     def do_GET(self):
         try:
             self._route()
         except AdapterError as exc:
-            self._reject(exc.status, exc.code, exc.message)
+            self._reject(exc.status, exc.code, exc.message, transport_auth=isinstance(exc, _TransportAuthError))
         except DropError as exc:
             self._reject(exc.status, "request_rejected", exc.message)
-        except ArtifactMissing:
-            self._reject(404, "not_found", "Artifact unavailable")
         except ValueError:
             self._reject(400, "invalid_request", "Invalid request")
         except TimeoutError:
@@ -256,9 +196,15 @@ class _Handler(BaseHTTPRequestHandler):
 
     do_POST = do_GET
 
-    def _reject(self, status, code, message):
+    def _reject(self, status, code, message, *, transport_auth=False):
         self.close_connection = True
-        self._json(status, {"error": code, "message": message})
+        status, headers, body = json_reply(status, {"error": code, "message": message})
+        if transport_auth:
+            headers["X-HyperADE-Auth-Failed"] = "1"
+        try:
+            self._send(status, headers, body)
+        except OSError:
+            pass
 
 class NodeServer(ThreadingHTTPServer):
     def __init__(self, app, host="127.0.0.1", port=18090):

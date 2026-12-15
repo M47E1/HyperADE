@@ -1,17 +1,24 @@
 import hashlib
 import os
 import re
+import sys
 import tempfile
 import unittest
+from collections import deque
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
 from threading import Event, Thread
 from time import monotonic
+from unittest.mock import patch
+
+# The repository suite runner predates the node identity's loopback-auth dependency.
+sys.path.append(str(Path(__file__).resolve().parents[2] / "loopback-auth"))
 
 from hyperade_adapter_base import CAPABILITY_KEYS, AdapterError, EventHub, TurnRequest
 from hyperade_artifact_sandbox import HTML_CSP, verify_proxy_headers
-from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
+from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
+from hyperade_loopback_auth.fs import read_private
 from hyperade_mesh_auth import (
     ClientHandshake,
     ServerHello,
@@ -23,6 +30,7 @@ from hyperade_mesh_auth import (
     sign_session_request,
 )
 from hyperade_node_agent import NodeApp, NodeServer, PluginRegistry
+from hyperade_node_agent.app import MAX_EVENT_FRAME
 from hyperade_protocol import decode_json, encode_json
 
 BASE = "/node/v1"
@@ -163,13 +171,20 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("GET", agents + "/health", session=session),
                          (200, {"online": True, "adapter_id": "codex", "internal": "not public"}))
         self.assertEqual(self.json("GET", BASE + "/agents/missing/health", session=session)[0], 404)
-        legacy = sign_request("client", self.seed, "GET", workspaces)
-        self.assertEqual(self.json("GET", workspaces, headers=legacy)[0], 200)
+        diagnostics = agents + "/health"
+        legacy = sign_request("client", self.seed, "GET", diagnostics)
+        self.assertEqual(self.json("GET", diagnostics, headers=legacy)[0], 200)
+        self.assertEqual(self.json("GET", workspaces, headers=sign_request("client", self.seed, "GET", workspaces))[0], 401)
         signed = sign_session_request(session, "GET", workspaces)
         self.assertEqual(self.json("GET", workspaces, headers=signed), (200, self.adapter.list_workspaces()))
-        fresh_legacy = sign_request("client", self.seed, "GET", workspaces)
-        self.assertEqual(self.json("GET", workspaces, headers=signed | fresh_legacy)[0], 401)
-        self.assertEqual(self.json("GET", workspaces, headers=fresh_legacy)[0], 200)
+        fresh_legacy = sign_request("client", self.seed, "GET", diagnostics)
+        self.assertEqual(self.json("GET", diagnostics, headers=signed | fresh_legacy)[0], 401)
+        self.assertEqual(self.json("GET", diagnostics, headers=fresh_legacy)[0], 200)
+        write = agents + "/turns"
+        body = encode_json({"prompt": "legacy"})
+        status, headers, _ = self.request("POST", write, body, sign_request("client", self.seed, "POST", write, body))
+        self.assertEqual((status, dict(headers).get("X-HyperADE-Auth-Failed")), (401, "1"))
+        self.assertEqual(self.adapter.calls, [])
         self.assertEqual(self.json("POST", agents + "/turns", {"prompt": " hello ", "request_id": "r"},
                                    session=session), (200, {"status": "started", "thread_id": "thread/one"}))
         self.assertEqual(self.adapter.calls[-1], TurnRequest(prompt=" hello ", request_id="r"))
@@ -185,9 +200,18 @@ class NodeAgentTest(unittest.TestCase):
             ("steer", {"text": "note"}, ("thread/one", "steer", "note")),
             ("stop", None, ("thread/one", "stop", "")),
             ("approve", {"request_id": "approval", "decision": "accept"}, ("thread/one", "approval", "accept")),
+            ("approve", {"request_id": "approval", "decision": {"answers": {"a": "b"}}},
+             ("thread/one", "approval", {"answers": {"a": "b"}})),
         ):
             self.assertEqual(self.json("POST", thread + "/" + action, payload, session=session), (200, {"ok": True}))
             self.assertEqual(self.adapter.calls[-1], expected)
+        approval = thread + "/approve"
+        self.assertEqual(self.json("POST", approval, {"request_id": "approval", "decision": []}, session=session)[0], 400)
+        raw = encode_json({"request_id": "approval", "decision": "accept"})
+        with patch.object(self.adapter, "answer_approval", side_effect=AdapterError(401, "auth_required", "Adapter login")):
+            status, headers, _ = self.request("POST", approval, raw, sign_session_request(session, "POST", approval, raw))
+            self.assertEqual(status, 401)
+            self.assertNotIn("X-HyperADE-Auth-Failed", dict(headers))
         path = BASE + "/artifacts/html/" + cap
         status, headers, data = self.request("GET", path, headers=sign_session_request(session, "GET", path))
         self.assertEqual((status, data), (200, self.artifact.read_bytes()))
@@ -233,7 +257,7 @@ class NodeAgentTest(unittest.TestCase):
             fields = {"session_id": sid, "offset": offset, "length": len(expected)}
             if mode == "query":
                 path += f"?session_id={sid}&offset={offset}&length={len(expected)}"
-            if mode in ("query", "gateway"):
+            if mode in ("query", "unbound"):
                 binding = {"content_sha256": digest}
             else:
                 binding = {"metadata_sha256": hashlib.sha256(encode_json(dict(fields, content_sha256=digest))).hexdigest()}
@@ -251,8 +275,9 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(upload(len(first), middle, middle, mode="query", wrong_offset=True)[0], 400)
         self.assertEqual(upload(len(first), middle, middle, mode="query")[0], 200)
         offset = len(first) + len(middle)
-        self.assertEqual(upload(offset, b"nope", last, mode="gateway")[0], 400)
-        status, reply = upload(offset, last, last, mode="gateway", replay=True)
+        self.assertEqual(upload(offset, last, last, mode="unbound")[0], 401)
+        self.assertEqual(upload(offset, b"nope", last)[0], 400)
+        status, reply = upload(offset, last, last, replay=True)
         self.assertEqual((status, reply["received"]), (200, len(whole)))
         payload = {"session_id": sid}
         self.assertEqual(self.json("POST", base + "/finish", payload, session=session)[0], 201)
@@ -275,19 +300,85 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.request("POST", BASE + "/drop/chunk", headers={"Transfer-Encoding": "chunked"})[0], 400)
 
     def test_stable_paired_identity(self):
-        # Inject the stable seed on systems where this daemon never stores a plaintext private key.
-        config = {"private_seed": bytes(32)} if os.name == "nt" else {}
-        kwargs = dict(data_dir=self.root / "state", adapters={}, drop_enabled=False, **config)
+        kwargs = dict(data_dir=self.root / "state", adapters={}, drop_enabled=False)
         first = NodeApp("desk", "Desk", **kwargs)
         first.redeem_pairing_code(first.issue_pairing_code().code, self.peer)
         first.close()
         second = NodeApp("desk", "Desk", **kwargs)
         self.addCleanup(second.close)
         self.assertEqual(first.public_key, second.public_key)
+        self.assertRegex(read_private(first.data_dir / "node.key"), rb"^[0-9a-f]{64}$")
         if os.name != "nt":
             self.assertEqual((first.data_dir / "node.key").stat().st_mode & 0o777, 0o600)
         client = ClientHandshake("client", "desk", self.seed, parse_public_key(second.public_key), SessionStore())
         self.assertIsNotNone(client.finish(ServerHello(**second.accept_handshake(asdict(client.hello)))))
+
+    @unittest.skipIf(os.name == "nt", "The previous Windows node never wrote a binary key")
+    def test_upgrade_binary_seed_without_changing_identity(self):
+        state = self.root / "legacy"
+        state.mkdir(mode=0o700)
+        key = state / "node.key"
+        key.write_bytes(self.seed)
+        key.chmod(0o600)
+        app = NodeApp("desk", data_dir=state, adapters={}, drop_enabled=False)
+        self.addCleanup(app.close)
+        self.assertEqual(app.public_key, self.peer["public_key"])
+        self.assertEqual(read_private(key), self.seed.hex().encode("ascii"))
+
+    def test_sse_live_recovery_heartbeat_and_utf8_frame_cap(self):
+        app = self.start_server()
+        self.pair(app)
+        session = self.handshake(app)
+        self.assertEqual(self.json("GET", BASE + "/events?since=1", session=session),
+                         (409, {"error": "event_cursor_out_of_window"}))
+        app.events._events = deque(maxlen=2)
+
+        source = EventHub("desk", "codex")
+        for text in ("a", "b", "c", "é" * (MAX_EVENT_FRAME // 2), "after"):
+            event = source.publish("turn.delta", {"text": text}, thread_id="fixture")
+            app.events.publish("codex", event)
+        self.assertEqual(self.json("GET", BASE + "/events?since=0", session=session)[0], 409)
+        signed = BASE + "/events?since=3"
+        with patch("hyperade_node_agent.server.HEARTBEAT_INTERVAL", 0.01):
+            self.conn.request("GET", signed, headers=sign_session_request(session, "GET", signed))
+            with self.conn.getresponse() as res:
+                self.assertEqual(res.status, 200)
+                self.assertEqual(res.readline(), b"id: 4\n")
+                self.assertEqual(decode_json(res.readline()[6:])["payload"]["text"], "after")
+                self.assertEqual(res.readline(), b"\n")
+                self.assertEqual(res.readline(), b"event: heartbeat\n")
+                self.assertEqual(decode_json(res.readline()[6:])["seq"], 0)
+        self.conn.close()
+        signed = BASE + "/events"
+        with patch("hyperade_node_agent.server.HEARTBEAT_INTERVAL", 0.01):
+            self.conn.request("GET", signed, headers=sign_session_request(session, "GET", signed))
+            with self.conn.getresponse() as res:
+                self.assertEqual(res.status, 200)
+                self.assertEqual(res.readline(), b"event: heartbeat\n")
+
+    def test_media_quotas_include_existing_files_and_serialize_writes(self):
+        app = NodeApp("desk", data_dir=self.root / "state", adapters={}, drop_enabled=False)
+        self.addCleanup(app.close)
+        app.save_media("a.png", b"abcd")
+        with patch("hyperade_node_agent.app.MAX_MEDIA_TOTAL", 6):
+            with self.assertRaises(DropError):
+                app.save_media("b.png", b"efg")
+        outcomes = []
+
+        def save():
+            try:
+                app.save_media("b.png", b"z")
+                outcomes.append(201)
+            except DropError as exc:
+                outcomes.append(exc.status)
+
+        with patch("hyperade_node_agent.app.MAX_MEDIA_FILES", 2):
+            workers = [Thread(target=save) for _ in range(6)]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join()
+        self.assertEqual(sorted(outcomes), [201] + [413] * 5)
 
     def test_plugin_and_shared_event_cursor(self):
         plugins = PluginRegistry()

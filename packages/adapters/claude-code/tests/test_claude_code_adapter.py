@@ -1,5 +1,6 @@
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from queue import Queue
 import stat
@@ -189,6 +190,32 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertTrue(child.terminated and child.exited.is_set())
         self.assertFalse(child.killed)
 
+    def test_close_and_reads_do_not_wait_for_spawn_to_finish(self):
+        adapter, _, calls = self.make_fixture()
+        entered, release = Event(), Event()
+        original = adapter._spawn
+
+        def gated_spawn(*args, **kwargs):
+            entered.set()
+            if not release.wait(5):
+                raise OSError("Test spawn gate timed out")
+            return original(*args, **kwargs)
+
+        with patch.object(adapter, "_spawn", side_effect=gated_spawn), ThreadPoolExecutor(2) as pool:
+            started = pool.submit(adapter.start_turn, TurnRequest("pending spawn"))
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(pool.submit(adapter.list_threads).result(2)["threads"], [])
+                pool.submit(adapter.close).result(2)
+            finally:
+                release.set()
+            with self.assertRaises(AdapterError) as error:
+                started.result(5)
+            self.assertEqual(error.exception.status, 503)
+        child = calls[0][2]
+        self.assertTrue(child.exited.is_set())
+        self.assertTrue(all(pipe.closed for pipe in (child.stdin, child.stdout, child.stderr)))
+
     def test_disk_projection_pagination_resume_and_no_writes(self):
         adapter, root, calls = self.make_fixture()
         project, cwd = root / "projects" / "encoded", root / "the-workspace"
@@ -205,12 +232,16 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         os.utime(first, (1700000000, 1700000000))
         os.utime(second, (1700000010, 1700000010))
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in project.iterdir()}
-        page = adapter.list_threads(limit=1)
+        page = adapter.list_threads(cursor="0", limit=1)
         self.assertEqual([t["id"] for t in page["threads"]], ["second"])
-        self.assertEqual((page["next_cursor"], page["has_more"]), (1, True))
+        self.assertEqual((page["next_cursor"], page["has_more"]), ("1", True))
         last = adapter.list_threads(cursor=page["next_cursor"], limit=1)
         self.assertEqual([t["id"] for t in last["threads"]], ["first"])
         self.assertEqual((last["next_cursor"], last["has_more"]), (None, False))
+        self.assertEqual(last, adapter.list_threads(cursor=1, limit=1))
+        for cursor in ("-1", "+1", "1.0", " 1", "\u0661", "", True):
+            with self.subTest(cursor=cursor), self.assertRaises(AdapterError):
+                adapter.list_threads(cursor=cursor)
         workspaces = {w["path"]: w for w in adapter.list_workspaces()}
         self.assertEqual(set(workspaces), {str(cwd), str(root)})
         first_thread = adapter.get_thread("first")
@@ -333,7 +364,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         package = Path(__file__).resolve().parents[1] / "hyperade_adapter_claude_code"
         count = sum(len(p.read_bytes().splitlines()) for p in package.rglob("*.py"))
         self.assertGreater(count, 0)
-        self.assertLessEqual(count, 450)
+        self.assertLessEqual(count, 450, f"Claude Code production Python has {count} lines")
 
 
 if __name__ == "__main__":

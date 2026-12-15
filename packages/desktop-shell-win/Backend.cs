@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -13,40 +14,89 @@ internal sealed class Backend(int port, bool demo) : IDisposable
 {
     internal const string TokenHeader = "X-HyperADE-Token";
     internal Uri Origin { get; } = new($"http://127.0.0.1:{port}/");
-    private readonly HttpClient http = new(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false, UseCookies = false })
-        { Timeout = TimeSpan.FromMilliseconds(800), MaxResponseContentBufferSize = 4096 };
+    private readonly HttpClient http = LocalClient(new SocketsHttpHandler());
     private Process? child;
-    private string? verifiedToken;
-    internal string? Token => child?.HasExited == true ? null : verifiedToken;
+    private HubJob? job;
+    internal bool BrowserVerified { get; private set; }
+
+    private static HttpClient LocalClient(SocketsHttpHandler handler)
+    {
+        handler.UseProxy = handler.AllowAutoRedirect = handler.UseCookies = false;
+        return new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(800), MaxResponseContentBufferSize = 4096 };
+    }
 
     internal async Task StartAsync(CancellationToken ct)
     {
-        verifiedToken = await Healthy(ct);
+        bool ready = await Healthy(http, ct) is not null;
         ct.ThrowIfCancellationRequested();
-        if (verifiedToken is not null) return;
-        var (root, imports) = FindHub();
+        if (ready) return;
+        var (root, imports, webDist) = FindHub();
         var start = new ProcessStartInfo(FindPython())
         {
-            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true
+            WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false)
         };
-        foreach (string arg in new[] { "-B", "-X", "utf8", "-m", "hyperade_hub_gateway", "--listen", Origin.Authority, "--parent-stdin" })
+        // Stay inert until assigned to the job. If the shell dies before assignment,
+        // closing its end of the stdin pipe exits the bootstrap without starting a Hub.
+        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import runpy; runpy.run_module('hyperade_hub_gateway', run_name='__main__', alter_sys=True)";
+        foreach (string arg in new[] { "-B", "-X", "utf8", "-c", bootstrap, "--listen", Origin.Authority, "--parent-stdin" })
             start.ArgumentList.Add(arg);
+        if (webDist is not null)
+        {
+            start.ArgumentList.Add("--web-dist");
+            start.ArgumentList.Add(webDist);
+        }
         if (demo) start.ArgumentList.Add("--demo");
         start.Environment["PYTHONPATH"] = imports;
+        job = new HubJob();
         child = Process.Start(start) ?? throw new InvalidOperationException("Could not start Python.");
+        job.Add(child);
+        child.StandardInput.Write("go\n");
+        child.StandardInput.Flush();
 
         var timer = Stopwatch.StartNew();
         while (timer.Elapsed < TimeSpan.FromSeconds(12) && !child.HasExited)
         {
-            verifiedToken = await Healthy(ct);
+            ready = await Healthy(http, ct) is not null;
             ct.ThrowIfCancellationRequested();
-            if (Token is not null) return;
+            if (ready && !child.HasExited) return;
             await Task.Delay(150, ct);
         }
         throw new InvalidOperationException($"No verified HyperADE hub appeared at {Origin.Authority}. Check the hub and port.");
     }
 
-    private async Task<string?> Healthy(CancellationToken ct)
+    internal async Task<Uri> BrowserUriAsync(CancellationToken ct)
+    {
+        int opened = 0;
+        // One HTTP/1.1 transport for proof and ticket. A dropped connection must
+        // fail closed; an unverified replacement must never receive the token.
+        using var client = LocalClient(new SocketsHttpHandler
+        {
+            ConnectCallback = async (_, cancel) =>
+            {
+                if (Interlocked.Exchange(ref opened, 1) != 0)
+                    throw new IOException("The verified Hub connection closed.");
+                var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+                try
+                {
+                    await socket.ConnectAsync(IPAddress.Loopback, port, cancel);
+                    return new NetworkStream(socket, ownsSocket: true);
+                }
+                catch { socket.Dispose(); throw; }
+            }
+        });
+        string token = await Healthy(client, ct) ?? throw new InvalidOperationException("The Hub could not be verified for browser sign-in.");
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(Origin, "/api/browser/ticket"));
+        request.Headers.Add(TokenHeader, token);
+        using var response = await client.SendAsync(request, ct);
+        string ticket = await response.Content.ReadAsStringAsync(ct);
+        if (response.StatusCode != HttpStatusCode.OK || !IsHexCredential(ticket))
+            throw new InvalidOperationException("The Hub did not issue a valid browser ticket.");
+        BrowserVerified = true;
+        return new Uri(Origin, "/?ticket=" + ticket);
+    }
+
+    private async Task<string?> Healthy(HttpClient client, CancellationToken ct)
     {
         try
         {
@@ -55,7 +105,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             string nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
             using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(Origin, "/api/health"));
             request.Headers.Add("X-HyperADE-Nonce", nonce);
-            using var response = await http.SendAsync(request, ct);
+            using var response = await client.SendAsync(request, ct);
             if (response.StatusCode != HttpStatusCode.OK ||
                 !response.Headers.TryGetValues("X-HyperADE-Proof", out var values) ||
                 values.ToArray() is not [var proof] || proof.Length != 64 || !proof.All(Uri.IsHexDigit)) return null;
@@ -81,8 +131,10 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         Span<byte> bytes = stackalloc byte[65];
         if (file.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false) != 64) return null;
         string token = Encoding.ASCII.GetString(bytes[..64]);
-        return token.All(Uri.IsHexDigit) ? token : null;
+        return IsHexCredential(token) ? token : null;
     }
+
+    private static bool IsHexCredential(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
 
     private static string FindPython()
     {
@@ -98,34 +150,44 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         throw new FileNotFoundException("Python was not found. Set HYPERADE_PYTHON to the full path to python.exe.");
     }
 
-    private static (string Root, string Imports) FindHub()
+    private static (string Root, string Imports, string? WebDist) FindHub()
     {
         static bool IsHub(string dir) => Directory.Exists(Path.Combine(dir, "hyperade_hub_gateway"));
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
         {
             string packages = Path.Combine(dir.FullName, "packages");
             string hub = Path.Combine(dir.FullName, "hub");
-            string imports = IsHub(Path.Combine(packages, "hub-gateway")) ? packages : IsHub(hub) ? hub : "";
-            if (imports.Length == 0) continue;
-            string adapters = Path.Combine(imports, "adapters");
-            var paths = new[] { imports }.Concat(Directory.EnumerateDirectories(imports));
-            if (Directory.Exists(adapters)) paths = paths.Concat(Directory.EnumerateDirectories(adapters));
-            return (dir.FullName, string.Join(Path.PathSeparator, paths));
+            if (IsHub(hub))
+            {
+                string webDist = Path.Combine(dir.FullName, "web-dist");
+                if (!File.Exists(Path.Combine(webDist, "index.html")))
+                    throw new FileNotFoundException("The portable HyperADE web build is missing.");
+                return (dir.FullName, hub, webDist);
+            }
+            if (!IsHub(Path.Combine(packages, "hub-gateway"))) continue;
+            string[] roots = ["protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base",
+                "adapters/codex", "adapters/agy-acp", "adapters/claude-code", "node-agent", "hub-gateway"];
+            string web = Path.Combine(packages, "web-ui", "dist");
+            return (dir.FullName, string.Join(Path.PathSeparator, roots.Select(name => Path.Combine(packages, name))),
+                File.Exists(Path.Combine(web, "index.html")) ? web : null);
         }
         throw new DirectoryNotFoundException("No packages/hub-gateway or bundled hub directory was found above HyperADEShell.exe.");
     }
 
     public void Dispose()
     {
-        verifiedToken = null;
+        BrowserVerified = false;
         http.Dispose();
-        if (child is not { } owned) return;
-        using (owned)
+        try
         {
-            try { owned.StandardInput.Close(); }
-            catch (IOException) { }
-            try { if (!owned.WaitForExit(1800)) { owned.Kill(entireProcessTree: true); owned.WaitForExit(500); } }
-            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { }
+            if (child is not { } owned) return;
+            using (owned)
+            {
+                try { owned.StandardInput.Close(); }
+                catch (IOException) { }
+                owned.WaitForExit(1800);
+            }
         }
+        finally { job?.Dispose(); }
     }
 }

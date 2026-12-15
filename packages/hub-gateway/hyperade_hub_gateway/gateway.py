@@ -6,10 +6,11 @@ import os
 import re
 import tempfile
 from collections import deque
+from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_loopback_auth import current
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mesh_auth import (
@@ -48,23 +49,27 @@ class EventLog:
         self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
         self.bytes = 0
 
-    def add(self, event):
+    def add(self, event, *, floor=None):
+        data = encode_json({key: value for key, value in event.items() if key != "seq"})[1:]
         with self.ready:
-            seq = self.seq + 1
-            frame = b"id: %d\ndata: %s\n\n" % (seq, encode_json(dict(event, seq=seq)))
-            if len(frame) > 2 << 20:
+            if floor is not None and floor != self.floor:
                 return
-            while len(self.rows) == self.rows.maxlen or self.bytes + len(frame) > 16 << 20:
-                self.bytes -= len(self.rows.popleft()[1])
+            seq = self.seq + 1
+            prefix = b'id: %d\ndata: {"seq":%d,' % (seq, seq)
+            size = len(prefix) + len(data) + 2
+            if size > 2 << 20:
+                return
+            while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
+                self.bytes -= self.rows.popleft()[3]
             self.seq = seq
-            self.rows.append((seq, frame))
-            self.bytes += len(frame)
+            self.rows.append((seq, prefix, data, size))
+            self.bytes += size
             self.ready.notify_all()
 
     def read(self, since, stop):
         with self.ready:
             first = self.rows[0][0] - 1 if self.rows else self.floor
-            since = first if since is None else since
+            since = self.seq if since is None else since
             if not first <= since <= self.seq:
                 raise CursorReset()
             return self._stream(since, stop, self.floor)
@@ -83,14 +88,17 @@ class EventLog:
                 self.ready.wait_for(lambda cursor=since: cursor < self.seq or stop.is_set(), HEARTBEAT_INTERVAL)
                 if stop.is_set() or self.floor != floor or self.rows and since < self.rows[0][0] - 1:
                     return
-                rows = [(seq, frame) for seq, frame in self.rows if seq > since]
+                offset = len(self.rows) - (self.seq - since)
+                rows = tuple(islice(self.rows, offset, offset + 32))
             if not rows:
-                yield b": heartbeat\n\n"
-            for seq, frame in rows:
+                yield b"event: heartbeat\ndata: " + encode_json(
+                    {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": "hub",
+                     "adapter_id": "codex", "payload": {}}) + b"\n\n"
+            for seq, prefix, data, _ in rows:
                 if self.floor != floor:
                     return
                 since = seq
-                yield frame
+                yield prefix + data + b"\n\n"
 
 
 class Gateway:
@@ -147,9 +155,14 @@ class Gateway:
                     Thread(target=self._pump, args=(self.local_id, source), daemon=True).start()
 
     def _publish_demo(self, event):
+        self._publish(event, demo=True)
+
+    def _publish(self, event, *, demo):
         with self.lock:
-            if self.demo_mode and not self.closed.is_set():
-                self.log.add(event)
+            if self.demo_mode != demo or self.closed.is_set():
+                return
+            floor = self.log.floor
+        self.log.add(event, floor=floor)
 
     def _pump(self, node_id, source):
         since = 0
@@ -161,13 +174,14 @@ class Gateway:
                 for event in source(since):
                     if self.closed.is_set() or self.demo_mode:
                         break
-                    if event["seq"] > since:
+                    if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
                         since = event["seq"]
-                        with self.lock:
-                            if not self.demo_mode and event["type"] != "heartbeat":
-                                self.log.add(dict(event, node_id=node_id))
+                        self._publish(dict(event, node_id=node_id), demo=False)
             except CursorReset:
-                since = 0
+                if since is not None:
+                    # Replay from zero after a restart; an evicted zero needs the live edge instead.
+                    since = 0 if since > 0 else None
+                    continue
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
                 pass
             self.closed.wait(0.5)
@@ -189,7 +203,7 @@ class Gateway:
         nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True}
                   for node in self.simulated.values()] if self.demo_mode else
                  [{"id": self.local_id, "name": self.local.name, "adapters": list(self.local.adapters),
-                       "drop_enabled": True}, *peers])
+                       "drop_enabled": getattr(self.local, "drop_enabled", True)}, *peers])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         return {"self": self._self(self.local_ip), "peers": [] if self.demo_mode else [{k: n[k] for k in keys} for n in peers],
                     "nodes": nodes, "demo_mode": self.demo_mode}

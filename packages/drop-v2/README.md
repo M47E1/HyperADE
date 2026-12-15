@@ -28,7 +28,8 @@ reject duplicate wire headers before passing the raw session, offset,
 Content-Length, Content-Type and Transfer-Encoding values (use None for an
 absent header) to **protocol.validate_chunk_headers**. Wrap the request stream
 and socket in **ChunkInput(stream, socket, length)**; do not buffer a whole
-request body. Set the returned HTTP status and serialize the receipt as JSON.
+request body. The reader has a 90-second total deadline by default and a
+15-second maximum wait per read. Set the returned HTTP status and serialize the receipt as JSON.
 Use **DropError.status** and **DropError.message** for errors. Close the
 connection if a request body was rejected or a body read failed; unread
 bytes must not be parsed as another request on the same connection.

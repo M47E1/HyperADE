@@ -10,16 +10,20 @@ from time import monotonic
 from hyperade_adapter_base import AdapterError, strict_json_loads
 LINE_LIMIT = 4 << 20
 
+def offset(cursor, limit):
+    if isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal():
+        digits = cursor.lstrip("0")
+        cursor = int(digits or "0") if len(digits) <= 20 else 10**20
+    if (cursor is not None and (type(cursor) is not int or cursor < 0)) or type(limit) is not int or limit < 1:
+        raise AdapterError(400, "invalid_request", "Expected a nonnegative decimal cursor and positive limit")
+    return cursor or 0
 def frame(raw):
     try:
-        value = strict_json_loads(raw.decode("utf-8"), max_bytes=LINE_LIMIT)
-        return obj(value)
-    except (AdapterError, ValueError, RecursionError):
+        return obj(strict_json_loads(raw, max_bytes=LINE_LIMIT))
+    except ValueError:
         return {}
-
 def obj(value):
     return value if isinstance(value, dict) else {}
-
 def blocks(content):
     if isinstance(content, str):
         yield 0, content
@@ -27,23 +31,18 @@ def blocks(content):
         for index, item in enumerate(map(obj, content)):
             if item.get("type") == "text" and isinstance(item.get("text"), str):
                 yield index, item["text"]
-
 def stamp(seconds=None):
     return (datetime.now(timezone.utc) if seconds is None else
             datetime.fromtimestamp(seconds, timezone.utc)).isoformat(timespec="microseconds")
-
 def title(text):
     return " ".join(text.split())[:80] or "Claude Code session"
-
 def workspace(path):
     if not path:
         return None
     key = sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()[:16]
     return {"id": key, "name": Path(path).name or path, "path": path}
-
 def clean(info, kind):
     return kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-
 def entries(path, limit):
     try:
         if not all(clean(p.lstat(), stat.S_ISDIR) for p in (*reversed(path.parents), path)):
@@ -52,7 +51,6 @@ def entries(path, limit):
             yield from islice(found, limit)
     except OSError:
         return
-
 def session(path):
     if not all(clean(p.lstat(), stat.S_ISDIR) for p in reversed(path.parents)):
         return None

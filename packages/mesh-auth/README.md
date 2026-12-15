@@ -50,7 +50,10 @@ evict the oldest session at capacity. Rehandshake on expiry or eviction.
 
 ## Requests and streaming
 
-- Sign the exact raw path and query (no decoding or normalization). Provide
+- Sign the exact raw path and query (no decoding or normalization) with an
+  uppercase ASCII method (`[A-Z]+`). For Ed25519 recipient binding, send
+  `target_node_id=` when signing and configure `expected_node_id=` on
+  the receiver; that receiver rejects missing or mismatched target headers. Provide
   all header occurrences to the verifier so it can reject duplicates.
 - API mode MACs bind `sha256(body)`. For chunked transfers, both sides can pass
   `content_sha256=` using the lowercase digest computed during streaming. If

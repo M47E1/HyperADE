@@ -90,7 +90,17 @@ class ArtifactStore:
         self.ttl = ttl
         self.clock = clock
         self._cache: OrderedDict[str, _Capability] = OrderedDict()
+        self._by_context: dict[tuple[str, tuple[str, ...]], str] = {}
         self._lock = threading.Lock()
+
+    @staticmethod
+    def _context(path, extra_roots):
+        # Path equality on Windows folds case; authorization does not.
+        return str(path), tuple(map(str, extra_roots))
+
+    def _remove(self, cap_id):
+        cap = self._cache.pop(cap_id)
+        self._by_context.pop(self._context(cap.path, cap.extra_roots))
 
     def _authorize(self, path, kind, extra_roots):
         roots = self.allowed_roots + _roots(self.dynamic_roots()) + extra_roots
@@ -112,12 +122,21 @@ class ArtifactStore:
         except Exception:
             raise ArtifactMissing() from None
         with self._lock:
+            key, now = self._context(path, extra_roots), self.clock()
+            cap_id = self._by_context.get(key)
+            if cap_id is not None:
+                cap = self._cache[cap_id]
+                if cap.expires > now and cap.stamp == stamp:
+                    self._cache.move_to_end(cap_id)
+                    return kind, f"{self.url_prefix}{kind}/{cap_id}", cap_id
+                self._remove(cap_id)
             cap_id = self.node_id + "_" + secrets.token_hex(16)
             while cap_id in self._cache:
                 cap_id = self.node_id + "_" + secrets.token_hex(16)
-            self._cache[cap_id] = _Capability(path, kind, mime, stamp, self.clock() + self.ttl, extra_roots)
+            self._cache[cap_id] = _Capability(path, kind, mime, stamp, now + self.ttl, extra_roots)
+            self._by_context[key] = cap_id
             while len(self._cache) > self.capacity:
-                self._cache.popitem(last=False)
+                self._remove(next(iter(self._cache)))
         return kind, f"{self.url_prefix}{kind}/{cap_id}", cap_id
 
     def mint(self, path) -> tuple[str, str, str]:
@@ -134,7 +153,7 @@ class ArtifactStore:
                 if cap is None or cap.kind != kind:
                     raise ArtifactMissing()
                 if self.clock() >= cap.expires:
-                    del self._cache[cap_id]
+                    self._remove(cap_id)
                     raise ArtifactMissing()
             self._authorize(cap.path, cap.kind, cap.extra_roots)
             data = _checked_read(cap.path, MAX_BYTES[cap.kind], cap.stamp)

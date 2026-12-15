@@ -1,4 +1,4 @@
-"""Audit workspace hygiene and, optionally, the built web entry budget."""
+"""Audit workspace hygiene and, optionally, the built web landing budget."""
 
 import argparse
 import ast
@@ -133,8 +133,7 @@ class EntryAssets(HTMLParser):
 def check_bundle(findings):
     dist = ROOT / "packages/web-ui/dist"
     if not (dist / "index.html").is_file():
-        print("Bundle check skipped: packages/web-ui/dist/index.html not built.")
-        return
+        raise ValueError("packages/web-ui/dist/index.html not built")
     parser = EntryAssets()
     parser.feed((dist / "index.html").read_text(encoding="utf-8-sig"))
     parser.close()
@@ -147,12 +146,17 @@ def check_bundle(findings):
         if not path.is_relative_to(dist.resolve()) or path.suffix.lower() not in {".js", ".mjs", ".css"}:
             raise ValueError(f"invalid bundle entry: {ref!r}")
         paths.add(path)
-    if not paths:
-        raise ValueError("no entry JS/CSS references in built index")
-    size = sum(len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in paths)
-    print(f"Initial JS + CSS (gzip): {size:,} bytes; must be < 61,440.")
-    if size >= 60 * 1024:
-        findings.append("packages/web-ui/dist/index.html: initial bundle exceeds gzip budget")
+    if not any(p.suffix == ".css" for p in paths) or not any(p.suffix in {".js", ".mjs"} for p in paths):
+        raise ValueError("built index must reference both entry JS and CSS")
+    default = {p.resolve() for p in (dist / "assets").glob("CommanderView*.js")}
+    if not default or any(not p.is_relative_to(dist.resolve()) for p in default):
+        raise ValueError("missing or invalid CommanderView build assets")
+    sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in paths | default}
+    for label, assets in (("Entry-only", paths), ("Entry+Default-route", paths | default)):
+        size = sum(sizes[p] for p in assets)
+        print(f"{label} JS + CSS (gzip): {size:,} bytes; must be < 61,440.")
+        if size >= 60 * 1024:
+            findings.append(f"packages/web-ui/dist/index.html: {label} bundle exceeds gzip budget")
 
 
 def main():

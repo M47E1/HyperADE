@@ -1,0 +1,109 @@
+"""Shared business routes; callers own transport authentication and body framing."""
+
+import re
+from urllib.parse import parse_qs, unquote
+
+from hyperade_adapter_base import AdapterError
+from hyperade_artifact_sandbox import ArtifactMissing
+from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
+from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
+from hyperade_protocol import decode_json, encode_json
+
+PREFIX = "/node/v1/"
+JSON_HEADERS = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def number(value, digits=10):
+    if not re.fullmatch(rf"[0-9]{{1,{digits}}}", value):
+        raise ValueError("Invalid decimal field")
+    return int(value)
+
+
+def split_target(target):
+    path, _, raw_query = target.partition("?")
+    if not path.startswith(PREFIX):
+        raise AdapterError(404, "not_found", "Unknown route")
+    parts = [unquote(p, errors="strict") for p in path[len(PREFIX):].split("/")]
+    if any(not p or re.search(r"[%\\\x00-\x1f\x7f]", p) for p in parts):
+        raise ValueError("Invalid request target")
+    thread_route = (len(parts) in (4, 5) and parts[0] == "agents" and parts[2] == "threads"
+                    and (len(parts) == 4 or parts[4] in ("steer", "stop", "approve")))
+    for i, p in enumerate(parts):
+        if ("/" in p and not (thread_route and i == 3)) or any(s in ("", ".", "..") for s in p.split("/")):
+            raise ValueError("Invalid request target")
+    parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4) if raw_query else {}
+    if any(len(values) != 1 for values in parsed.values()):
+        raise ValueError("Duplicate query parameter")
+    return parts, {key: values[0] for key, values in parsed.items()}
+
+
+def json_body(body):
+    value = decode_json(body) if body else {}
+    if not isinstance(value, dict):
+        raise AdapterError(400, "invalid_request", "Expected a JSON object")
+    return value
+
+
+def json_reply(status, value):
+    return status, dict(JSON_HEADERS), encode_json(value)
+
+
+def chunk_args(headers):
+    return validate_chunk_headers(headers.get(HEADER_SESSION), headers.get(HEADER_OFFSET),
+                                  headers.get("Content-Length"), headers.get("Content-Type"), None)
+
+
+def _agent(app, method, parts, query, payload, cached_health):
+    match method, parts:
+        case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
+            limit = number(query.get("limit", "40"), 3)
+            if not 1 <= limit <= 200:
+                raise ValueError("Invalid thread limit")
+            return app.list_threads(aid, cursor=query.get("cursor"), limit=limit)
+        case "GET", [aid, "workspaces"] if not query:
+            return app.list_workspaces(aid)
+        case "GET", [aid, "health"] if not query:
+            return app.adapter_metadata(aid) if cached_health else app.agent_health(aid)
+        case "GET", [aid, "threads", tid] if not query:
+            return app.get_thread(aid, tid)
+        case "POST", [aid, "turns"] if not query:
+            return app.start_turn(aid, payload)
+        case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
+            text = payload.get("text", "")
+            if payload.keys() - {"text"} or not isinstance(text, str):
+                raise ValueError("Expected optional text")
+            return app.steer_or_stop(aid, tid, action, text)
+        case "POST", [aid, "threads", tid, "approve"] if not query:
+            decision = payload.get("decision")
+            if (payload.keys() != {"request_id", "decision"} or not isinstance(payload["request_id"], str)
+                    or not (isinstance(decision, dict) or decision in ("accept", "decline", "cancel"))):
+                raise ValueError("Expected request_id and a valid approval decision")
+            return app.answer_approval(aid, tid, payload["request_id"], decision)
+    raise AdapterError(404, "not_found", "Unknown route")
+
+
+def dispatch(app, method, parts, query, headers, body, *, cached_health=False):
+    if len(parts) >= 3 and parts[0] == "agents":
+        value = _agent(app, method, parts[1:], query, json_body(body), cached_health)
+        return json_reply(200, {"ok": True} if value is None else value)
+    if not query:
+        match method, parts:
+            case "GET", ["artifacts", kind, cap]:
+                try:
+                    data, out = app.read_artifact(kind, cap)
+                except ArtifactMissing:
+                    return json_reply(404, {"error": "not_found"})
+                return 200, out, data
+            case "GET", ["drop", "recent"]:
+                return json_reply(200, app.drop_recent())
+            case "POST", ["drop", "init"]:
+                return json_reply(*app.drop_init(json_body(body)))
+            case "POST", ["drop", "chunk"]:
+                return json_reply(*app.drop_chunk(*chunk_args(headers), body))
+            case "POST", ["drop", ("finish" | "cancel") as op]:
+                return json_reply(*getattr(app, "drop_" + op)(validate_session_id(json_body(body))))
+            case "POST", ["media"]:
+                if headers.get("Content-Type", "").lower() != "application/octet-stream":
+                    raise DropError(415, "Expected application/octet-stream")
+                return json_reply(201, app.save_media(headers.get("X-HyperADE-Media-Name"), body))
+    raise AdapterError(404, "not_found", "Unknown route")

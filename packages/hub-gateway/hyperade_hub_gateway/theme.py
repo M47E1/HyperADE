@@ -1,9 +1,10 @@
 """Validated, atomic preferences for the custom theme directory."""
 
 import os
+import re
 import secrets
-from email import policy
-from email.parser import BytesParser
+import stat
+from copy import deepcopy
 from pathlib import Path
 from threading import Lock
 
@@ -11,12 +12,13 @@ from hyperade_drop import DropError
 from hyperade_drop.fs import Directory
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_node_id
 
-from .assets import THEME_LIMIT, THEME_TYPES, safe_read, themes, upload_theme
+from .assets import THEME_LIMIT, THEME_TYPES, safe_read, upload_theme
 
 THEME_PREFIX = "/theme-custom/"
 DEFAULT_THEME = {"preset": "obsidian", "sprite_enabled": False, "sprite_model": "codex",
                  "sprite_mood": "idle", "wallpaper_url": None, "node_icons": {}}
 _CONFIG, _CONFIG_LIMIT = "config.json", 64 << 10
+THEME_TOTAL, THEME_FILES = 64 << 20, 64
 
 
 def _asset_url(value):
@@ -49,6 +51,9 @@ def _validate(patch):
 
 
 def _save(root, theme):
+    data = encode_json(theme)
+    if len(data) > _CONFIG_LIMIT:
+        raise ValueError("Theme preferences exceed size limit")
     with Directory(root) as directory:
         windows = os.name == "nt"
         base = directory.path if windows else Path()
@@ -58,7 +63,7 @@ def _save(root, theme):
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600, **opts)
         try:
             with os.fdopen(fd, "wb") as stream:
-                stream.write(encode_json(theme))
+                stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
             directory.same_location()
@@ -73,6 +78,7 @@ def _save(root, theme):
 class ThemeStore:
     def __init__(self, root):
         self.root, self.lock = root, Lock()
+        self._theme, self._files = None, []
 
     def _read(self):
         try:
@@ -82,17 +88,38 @@ class ThemeStore:
         _validate(saved)
         return dict(DEFAULT_THEME, node_icons={}) | saved
 
-    def _with_files(self, theme):
-        return dict(theme, files=themes(self.root))
+    def _inventory(self, incoming=None):
+        count, size, files = 0, incoming or 0, []
+        with Directory(self.root) as directory, os.scandir(directory.scan_path) as entries:
+            for entry in entries:
+                if entry.name == _CONFIG:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    continue
+                count, size = count + 1, size + info.st_size
+                if re.fullmatch(r"theme-[a-zA-Z0-9_-]+-[0-9a-f]{24}\.[a-z]+", entry.name):
+                    files.append(THEME_PREFIX + entry.name)
+                if incoming is not None and (count >= THEME_FILES or size > THEME_TOTAL):
+                    raise DropError(413, "Theme storage quota exceeded")
+        return sorted(files)
+
+    def _load(self):
+        if self._theme is None:
+            self._theme, self._files = self._read(), self._inventory()
+
+    def _snapshot(self):
+        return deepcopy(dict(self._theme, files=self._files))
 
     def preferences(self, patch=None):
         with self.lock:
-            theme = self._read()
+            self._load()
             if patch is not None:
                 _validate(patch)
-                theme |= patch
+                theme = self._theme | deepcopy(patch)
                 _save(self.root, theme)
-            return self._with_files(theme)
+                self._theme = theme
+            return self._snapshot()
 
     def upload(self, name, mime, data, kind, node):
         if kind not in (None, "wallpaper", "node_icon") or (node is not None and kind != "node_icon"):
@@ -102,36 +129,18 @@ class ThemeStore:
         if len(data) > THEME_LIMIT:
             raise DropError(413, "Theme image exceeds size limit")
         with self.lock:
-            theme = self._read()
+            self._load()
+            theme = self._theme
             if kind == "node_icon" and node not in theme["node_icons"] and len(theme["node_icons"]) >= 128:
                 raise ValueError("Too many node icons")
+            files = self._inventory(len(data))
             filename = upload_theme(self.root, name, mime, data)
             url = THEME_PREFIX + filename
+            self._files = sorted([*files, url])
             if kind is not None:
                 patch = ({"wallpaper_url": url} if kind == "wallpaper" else
                          {"node_icons": theme["node_icons"] | {node: url}})
-                theme |= patch
+                theme = theme | patch
                 _save(self.root, theme)
-            return {"ok": True, "url": url, "filename": filename, "theme": self._with_files(theme)}
-
-
-def multipart_theme(content_type, body):
-    """Accept the web client's flat FormData in addition to the raw upload."""
-    if not content_type.isascii() or "\n" in content_type or "\r" in content_type:
-        raise ValueError("Invalid multipart content type")
-    message = BytesParser(policy=policy.default).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
-    fields = {}
-    if not message.is_multipart() or message.defects:
-        raise ValueError("Invalid multipart upload")
-    for part in message.iter_parts():
-        key = part.get_param("name", header="Content-Disposition")
-        if (key not in ("file", "kind", "node_id") or key in fields or part.get_content_disposition() != "form-data"
-                or part.is_multipart() or part.defects or part.get("Content-Transfer-Encoding") is not None):
-            raise ValueError("Invalid multipart field")
-        fields[key] = part
-    if "file" not in fields:
-        raise ValueError("Missing theme image")
-    image = fields["file"]
-    kind, node = (fields[key].get_payload(decode=True).decode("utf-8") if key in fields else None
-                  for key in ("kind", "node_id"))
-    return image.get_filename() or "", image.get_content_type(), image.get_payload(decode=True), kind, node
+                self._theme = theme
+            return {"ok": True, "url": url, "filename": filename, "theme": self._snapshot()}

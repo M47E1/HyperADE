@@ -13,6 +13,7 @@ from .types import AgentEvent, NodesRegistry, TurnRequest
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _KEY = re.compile(r"^ed25519:[A-Za-z0-9+/=]{43,44}$")
 _IP = re.compile(r"[0-9A-Fa-f:.]+")
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
 _CIDR = re.compile(r"^(?:[0-9.]+/(?:[0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$")
 _UTC = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z$")
 
@@ -48,8 +49,17 @@ def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def _reject_constant(token: str) -> None:
-    raise ValueError(f"invalid JSON number: {token}")
+def _check_unicode(value: object) -> None:
+    if isinstance(value, str):
+        if _SURROGATE.search(value):
+            raise ValueError("JSON string contains an unpaired surrogate")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_unicode(key)
+            _check_unicode(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_unicode(item)
 
 
 def _finite_float(token: str) -> float:
@@ -66,12 +76,17 @@ def decode_json(data: str | bytes, *, max_bytes: int = DEFAULT_MAX_JSON_BYTES) -
     if len(data) > max_bytes or (isinstance(data, str) and len(data.encode("utf-8")) > max_bytes):
         raise ValueError("JSON exceeds byte limit")
     try:
-        return json.loads(
-            data.decode("utf-8") if isinstance(data, bytes) else data,
+        text = data.decode("utf-8") if isinstance(data, bytes) else data
+        value = json.loads(
+            text,
             object_pairs_hook=_unique_object,
-            parse_constant=_reject_constant,
+            parse_constant=_finite_float,
             parse_float=_finite_float,
         )
+        # Strict UTF-8 already excludes raw surrogates; only escapes can introduce them.
+        if "\\u" in text:
+            _check_unicode(value)
+        return value
     except RecursionError as exc:
         raise ValueError("JSON nesting is too deep") from exc
 

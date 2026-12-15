@@ -1,6 +1,7 @@
 """Signed ephemeral handshake and directional HMAC request authentication."""
 
 import hashlib
+import heapq
 import hmac
 import re
 import secrets
@@ -109,20 +110,29 @@ class SessionStore:
     def __init__(self, *, max_sessions=128, clock=time.monotonic):
         self._capacity, self._clock = _positive(max_sessions), clock
         self._entries = OrderedDict()
+        self._expiry = []
         self._lock = threading.Lock()
 
     def _put(self, session, started):
         with self._lock:
             now = self._clock()
-            for sid, (_, deadline) in tuple(self._entries.items()):
-                if deadline <= now:
-                    del self._entries[sid]
+            while self._expiry and self._expiry[0][0] <= now:
+                expires, key = heapq.heappop(self._expiry)
+                entry = self._entries.get(key)
+                if entry is not None and entry[1] == expires:
+                    del self._entries[key]
+            sid = session.session_id
             deadline = started + session.ttl_seconds
-            if deadline <= now or session.session_id in self._entries:
+            if deadline <= now or sid in self._entries:
                 raise ValueError("session expired or already exists")
-            self._entries[session.session_id] = session, deadline
-            if len(self._entries) > self._capacity:
+            if len(self._entries) == self._capacity:
                 self._entries.popitem(last=False)
+            self._entries[sid] = session, deadline
+            heapq.heappush(self._expiry, (deadline, sid))
+            if len(self._expiry) > 2 * self._capacity:
+                # Revocations and FIFO evictions can leave stale deadlines.
+                self._expiry = [(end, key) for key, (_, end) in self._entries.items()]
+                heapq.heapify(self._expiry)
 
     def _get(self, session_id):
         entry = self._entries.get(session_id)

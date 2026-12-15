@@ -21,7 +21,7 @@
 | Mesh | `GET /api/mesh/state` 支持代理 ID 或含状态和能力的对象；`GET /api/mesh/discover` 提供配对目标；`POST /api/mesh/pair` 接收 `{tailscale_ip, port, code}`，未发现端口时使用 `18090`。 |
 | Commander | `/api/nodes/{id}/agents/{adapter}` 下 `GET /health`、`/workspaces`、`/threads`、`/threads/{thread}`；`POST /turns`；在 `/threads/{thread}` 下 `POST /steer`、`/stop`、`/approve`。 |
 | Drop 最近文件 | `GET /api/nodes/{id}/drop/recent` → `{files, truncated?}`；时间使用 Unix 秒。 |
-| Theme | `POST /api/theme/upload` 直传图片原始字节；通过 `Content-Type`、`X-HyperADE-Filename`（URI 编码）、`X-HyperADE-Theme-Kind` 和可选 `X-HyperADE-Node-Id` 传元数据。返回 `theme` 时应用网关配置；仅返回 `url` 时更新当前界面，不再发一次写请求。独立主题配置的持久化仍取决于网关是否支持 `POST /api/theme`。 |
+| Theme | `POST /api/theme/upload` 直传图片原始字节；通过 `Content-Type`、`X-HyperADE-Filename`（URI 编码）、`X-HyperADE-Theme-Kind` 和可选 `X-HyperADE-Node-Id` 传元数据。以网关返回的 `{ok, url, theme}` 为准，不另发写请求。 |
 | LIVE DEMO | `POST /api/demo/toggle` 发送 `{enabled}`；随后重新读取 Mesh 状态。Hub 负责实际隔离，前端只重置界面、会话和事件连接。 |
 
-SSE 使用 Hub 的全局递增事件序号，以 `/api/events?since=<seq>` 重连。`fetch` 仅向同源 API 发请求，使用同源凭据；可由可信桌面壳提供 `window.hyperadeRequestHeaders(method, path)`。原生 `EventSource`、图片与 iframe 不附加这个钩子的请求头，需由 Hub 提供同源浏览器会话。HTML 工件只在匹配节点的能力 URL 和 `sandbox="allow-scripts"`、`referrerpolicy="no-referrer"` 的 iframe 中加载；网关仍须原样发送工件读接口的 CSP 和其他安全响应头。
+SSE 初连和故障恢复都从不带游标的 `/api/events` 开始，断线后先重新读取 Mesh 和当前会话。通过同源 `fetch` 读取事件流，识别 Hub 的注释心跳，不推进业务序号。桌面壳启动时由 Hub 换发浏览器会话 Cookie，页面和资源不接触长期 token。HTML 工件只在匹配节点的能力 URL 和 `sandbox="allow-scripts"`、`referrerpolicy="no-referrer"` 的 iframe 中加载；网关仍须原样发送工件读接口的 CSP 和其他安全响应头。

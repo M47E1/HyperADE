@@ -5,14 +5,14 @@ import time
 from collections import deque
 from copy import deepcopy
 from threading import RLock, Thread
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_adapter_base import AdapterError, normalize_turn_request, utc_now
 from hyperade_artifact_sandbox import response_headers
 from hyperade_drop.protocol import validate_init, validate_session_id
 from hyperade_protocol import ADAPTER_IDS, CHUNK_SIZE
 
-from .local import chunk_args, dispatch, object_body
+from .local import chunk_args, object_body
 from .remote import PREFIX, reply
 
 _HTML = b"<!doctype html><title>Demo report</title><h1>Release checklist</h1><p>Three simulated checks passed.</p>"
@@ -54,7 +54,12 @@ class DemoAdapter:
         with self.lock:
             if thread not in self.threads:
                 raise AdapterError(404, "not_found", "Unknown demo thread")
-            return deepcopy(self.threads[thread])
+            detail = deepcopy(self.threads[thread])
+            active = self.active.get(thread)
+            detail["running"] = active is not None
+            req_id = active["approval"] if active else None
+            detail["pending_approvals"] = [{"request_id": req_id, "reason": "Approve simulated action?"}] if req_id else []
+            return detail
 
     def _emit(self, thread, event_type, **payload):
         self.publish({"node_id": self.node, "adapter_id": self.id, "thread_id": thread, "type": event_type,
@@ -113,13 +118,48 @@ class DemoAdapter:
             return {"ok": True}
 
     def answer_approval(self, thread, request_id, decision):
+        if isinstance(decision, dict) and "approved" in decision:
+            if type(decision["approved"]) is not bool:
+                raise ValueError("Expected approved boolean")
+            decision = "accept" if decision["approved"] else "decline"
         with self.lock:
             if self.active.get(thread, {}).get("approval") != request_id:
                 raise AdapterError(404, "not_found", "Unknown approval")
-            if type(decision.get("approved")) is not bool:
-                raise ValueError("Expected approved boolean")
-            self._complete(thread, "Simulated action approved." if decision["approved"] else "Simulated action declined.")
+            if decision == "cancel":
+                self._complete(thread, "Simulated action cancelled.", "stopped")
+            elif isinstance(decision, dict):
+                self._complete(thread, "Simulated answers received.")
+            elif decision in ("accept", "decline"):
+                self._complete(thread, "Simulated action approved." if decision == "accept" else "Simulated action declined.")
+            else:
+                raise ValueError("Invalid approval decision")
             return {"ok": True}
+
+    def request(self, method, parts, query, body):
+        match method, parts:
+            case "GET", ["health"]:
+                return dict(self.health(), capabilities=self.capabilities)
+            case "GET", ["workspaces"]:
+                return self.list_workspaces()
+            case "GET", ["threads"]:
+                args = parse_qs(query, max_num_fields=4)
+                return self.list_threads(cursor=args.get("cursor", [None])[0],
+                                         limit=min(100, int(args.get("limit", ["40"])[0])))
+            case "GET", ["threads", thread]:
+                return self.get_thread(thread)
+            case "POST", ["turns"]:
+                return self.start_turn(normalize_turn_request(object_body(body)))
+            case "POST", ["threads", thread, ("steer" | "stop") as action]:
+                text = object_body(body or b"{}").get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("Expected steering text")
+                return self.steer_or_stop(thread, action, text)
+            case "POST", ["threads", thread, "approve"]:
+                req = object_body(body)
+                if req.keys() != {"request_id", "decision"} or not isinstance(req["request_id"], str):
+                    raise ValueError("Expected request_id and decision")
+                return self.answer_approval(thread, req["request_id"], req["decision"])
+        raise AdapterError(404, "not_found", "Unknown route")
 
 
 class DemoNode:
@@ -133,7 +173,7 @@ class DemoNode:
         parts = [unquote(p) for p in url.path[len(PREFIX) + 1:].split("/")]
         match method, parts:
             case _, ["agents", adapter, *rest] if adapter in self.adapters:
-                return reply(dispatch(self.adapters[adapter], method, rest, url.query, body))
+                return reply(self.adapters[adapter].request(method, rest, url.query, body))
             case "GET", ["artifacts", kind, cap]:
                 if kind == "html" and cap == self.node_id + "_" + "1" * 32:
                     return 200, response_headers(kind, "text/html; charset=utf-8", "inline"), _HTML

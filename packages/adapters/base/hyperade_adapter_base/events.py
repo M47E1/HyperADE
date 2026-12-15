@@ -2,14 +2,19 @@
 
 import json
 import math
+import re
 import threading
 import time
-from collections import OrderedDict, deque
+from bisect import bisect_right
+from collections import OrderedDict
 from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator
 
 from .protocol import EVENT_TYPES, AgentEvent
+
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_REPLAY_BATCH = 64
 
 
 def utc_now() -> str:
@@ -32,6 +37,19 @@ def _finite_float(token: str) -> float:
     return value
 
 
+def _check_unicode(value: Any) -> None:
+    if isinstance(value, str):
+        if _SURROGATE.search(value):
+            raise ValueError("JSON string contains an unpaired surrogate")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_unicode(key)
+            _check_unicode(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_unicode(item)
+
+
 def strict_json_loads(raw: str | bytes, *, max_bytes: int = 4 << 20) -> Any:
     """Read UTF-8 JSON with a byte budget, unique keys and finite numbers."""
     if type(max_bytes) is not int or max_bytes < 0:
@@ -41,10 +59,14 @@ def strict_json_loads(raw: str | bytes, *, max_bytes: int = 4 << 20) -> Any:
     if len(raw) > max_bytes or (isinstance(raw, str) and len(raw.encode("utf-8")) > max_bytes):
         raise ValueError("JSON exceeds byte limit")
     try:
-        return json.loads(
-            raw.decode("utf-8") if isinstance(raw, bytes) else raw,
+        text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+        value = json.loads(
+            text,
             object_pairs_hook=_unique_object, parse_constant=_finite_float, parse_float=_finite_float,
         )
+        if "\\u" in text:
+            _check_unicode(value)
+        return value
     except RecursionError as exc:
         raise ValueError("JSON nesting is too deep") from exc
 
@@ -66,10 +88,11 @@ class EventHub:
             raise ValueError("capacity must be a positive integer")
         self._node_id, self._adapter_id = node_id, adapter_id
         self._heartbeat_seconds = _heartbeat_interval(heartbeat_seconds)
-        self._events: deque[AgentEvent] = deque(maxlen=capacity)
+        self._events: list[AgentEvent] = []
+        self._capacity, self._published = capacity, 0
         self._condition = threading.Condition()
         self._seq = 0
-        self._closed = False
+        self._closed = threading.Event()
 
     def _new_event(self, event_type: str, payload: dict, thread_id: str | None) -> AgentEvent:
         self._seq += 1
@@ -82,10 +105,14 @@ class EventHub:
             raise TypeError("Event payload must be a dict")
         payload = deepcopy(payload)
         with self._condition:
-            if self._closed:
+            if self._closed.is_set():
                 raise RuntimeError("Event hub is closed")
             event = self._new_event(event_type, payload, thread_id)
-            self._events.append(event)
+            if self._published < self._capacity:
+                self._events.append(event)
+            else:
+                self._events[self._published % self._capacity] = event
+            self._published += 1
             self._condition.notify_all()
         return deepcopy(event)
 
@@ -99,18 +126,21 @@ class EventHub:
         wait_limit = 0.1 if stop_event is not None else threading.TIMEOUT_MAX
 
         def stopped() -> bool:
-            return self._closed or (stop_event is not None and stop_event.is_set())
+            return self._closed.is_set() or (stop_event is not None and stop_event.is_set())
 
         while True:
             deadline = time.monotonic() + interval
             with self._condition:
                 while not stopped():
-                    if self._events and self._events[-1].seq > since_seq:
-                        pending = []
-                        for event in reversed(self._events):
-                            if event.seq <= since_seq:
-                                break
-                            pending.append(event)
+                    end = self._published
+                    if end and self._events[(end - 1) % self._capacity].seq > since_seq:
+                        first = end - len(self._events)
+                        first += bisect_right(
+                            range(first, end), since_seq,
+                            key=lambda i: self._events[i % self._capacity].seq,
+                        )
+                        pending = [self._events[i % self._capacity]
+                                   for i in range(first, min(end, first + _REPLAY_BATCH))]
                         break
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 and self._seq >= since_seq:
@@ -120,10 +150,9 @@ class EventHub:
                     self._condition.wait(min(remaining if remaining > 0 else interval, wait_limit))
                 else:
                     return
-            for event in reversed(pending):
-                with self._condition:
-                    if stopped():
-                        return
+            for event in pending:
+                if stopped():
+                    return
                 since_seq = event.seq
                 yield deepcopy(event)
 
@@ -133,7 +162,7 @@ class EventHub:
 
     def close(self) -> None:
         with self._condition:
-            self._closed = True
+            self._closed.set()
             self._condition.notify_all()
 
 

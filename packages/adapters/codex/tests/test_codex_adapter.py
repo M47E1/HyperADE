@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -56,6 +57,7 @@ class FakeCodex:
         self.workspace = workspace
         self.hold = self.drop = self.reject_flags = False
         self.approvals = ()
+        self.delta, self.completion_details, self.reply_override = "Hi", {}, None
         for tid in ("saved-1", "saved-2"):
             self.threads[tid] = self.thread(tid)
 
@@ -110,11 +112,14 @@ class FakeCodex:
                     if self.drop:
                         self.drop = False
                         return  # Accepted frame with lost receipt.
+                    if self.reply_override is not None:
+                        send(id=request, result=self.reply_override)
+                        continue
                     tid = p["threadId"]
                     turn = {"id": f"turn-{request}", "status": "inProgress"}
                     send(method="turn/started", params={"threadId": tid, "turn": turn})
                     send(method="item/agentMessage/delta",
-                         params={"threadId": tid, "turnId": turn["id"], "delta": "Hi"})
+                         params={"threadId": tid, "turnId": turn["id"], "delta": self.delta})
                     for i, (approval, wire_id) in enumerate(zip(self.approvals, (17, "18", 19))):
                         send(id=wire_id, method=approval, params={
                             "threadId": tid, "turnId": turn["id"], "itemId": str(i),
@@ -122,7 +127,7 @@ class FakeCodex:
                         })
                     if not self.hold:
                         send(method="turn/completed", params={
-                            "threadId": tid, "turn": dict(turn, status="completed"),
+                            "threadId": tid, "turn": dict(turn, status="completed"), **self.completion_details,
                         })
                     result = {"turn": turn}
                 elif method == "turn/steer":
@@ -220,6 +225,101 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         adapter.list_threads()
         self.assertEqual(len(self.fake.argv), 2)
         self.assertEqual(sum(m.get("method") == "turn/start" for m in self.fake.received), 1)
+
+    def test_malformed_turn_receipt_fails_cleanly_and_is_not_replayed(self):
+        adapter = self.make_adapter()
+        for i, result in enumerate(({}, {"turn": []}, {"turn": {"id": []}},
+                                    {"turn": {"id": "turn-1", "status": {}}})):
+            with self.subTest(result=result):
+                self.fake.reply_override = result
+                req = TurnRequest("only once", request_id=f"malformed-{i}")
+                for _ in range(2):
+                    with self.assertRaises(AdapterError) as error:
+                        adapter.start_turn(req)
+                    self.assertEqual((error.exception.status, error.exception.code), (502, "protocol_error"))
+        self.assertEqual(sum(m.get("method") == "turn/start" for m in self.fake.received), 4)
+        self.assertEqual(adapter.events.latest_seq(), 0)
+
+    def test_short_turn_write_is_cached_as_failure_and_workers_close_pipes(self):
+        adapter = self.make_adapter()
+        conn = adapter._connection()
+        pipe = conn.proc.stdin
+        original = pipe.write
+
+        def short_write(wire):
+            return 0 if b'"turn/start"' in wire else original(wire)
+
+        req = TurnRequest("only once", request_id="short-write")
+        with patch.object(pipe, "write", side_effect=short_write) as write:
+            for _ in range(2):
+                with self.assertRaises(AdapterError) as error:
+                    adapter.start_turn(req)
+                self.assertEqual(error.exception.code, "disconnected")
+            self.assertEqual(sum(b'"turn/start"' in args.args[0] for args in write.call_args_list), 1)
+        for worker in conn.workers:
+            worker.join(timeout=2)
+        self.assertTrue(all(p.closed for p in (pipe, conn.proc.stdout, conn.proc.stderr)))
+
+    def test_close_racing_valid_receipt_keeps_receipt_without_replaying(self):
+        adapter = self.make_adapter()
+        conn, ready, release = adapter._connection(), Event(), Event()
+        original = conn.call
+        req = TurnRequest("only once", request_id="close-race")
+
+        def gated_call(method, params):
+            reply = original(method, params)
+            if method == "turn/start":
+                ready.set()
+                if not release.wait(5):
+                    self.fail("Timed out waiting for adapter close")
+            return reply
+
+        with patch.object(conn, "call", side_effect=gated_call), ThreadPoolExecutor(1) as pool:
+            task = pool.submit(adapter.start_turn, req)
+            try:
+                self.assertTrue(ready.wait(5))
+                adapter.close()
+            finally:
+                release.set()
+            self.assertEqual(adapter.start_turn(req), task.result(timeout=5))
+        self.assertEqual(sum(m.get("method") == "turn/start" for m in self.fake.received), 1)
+
+    def test_sse_budget_preserves_unicode_delta_and_summarizes_large_completion(self):
+        adapter = self.make_adapter()
+        self.fake.delta = "\U0001f680\x00\n\"\\ " * 24_000
+        self.fake.completion_details = {"opaque": "x" * ((4 << 20) - 4096)}
+        receipt = adapter.start_turn(TurnRequest("large reply"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        deltas = [e for e in events if e.type == "turn.delta"]
+        self.assertGreater(len(deltas), 1)
+        self.assertEqual("".join(e.payload["delta"] for e in deltas), self.fake.delta)
+        completed, = [e for e in events if e.type == "turn.completed"]
+        self.assertEqual(completed.payload["turn_id"], receipt["turn_id"])
+        self.assertTrue(completed.payload["truncated"])
+        self.assertNotIn("opaque", completed.payload)
+        for event in events:
+            data = json.dumps(event.to_dict(), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            frame = b"id: %d\ndata: %s\n\n" % (event.seq, data)
+            self.assertLessEqual(len(frame), (32 if event.type == "turn.delta" else 256) << 10)
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher discovery")
+    def test_windows_discovery_uses_only_fully_qualified_path_entries(self):
+        self.make_adapter()
+        trusted = self.home / "trusted"
+        trusted.mkdir()
+        for directory in (self.home, trusted):
+            (directory / "codex.exe").touch()
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.home)
+            with patch.dict(os.environ, {"PATH": f".;trusted;{self.home}", "PATHEXT": ".EXE"}):
+                self.assertIsNone(CodexAdapter().exe)
+                self.assertIsNone(CodexAdapter(exe="codex.exe").exe)
+                self.assertEqual(Path(CodexAdapter(exe=self.home / "codex.exe").exe), self.home / "codex.exe")
+                with patch.dict(os.environ, {"PATH": f".;trusted;{trusted}"}):
+                    self.assertEqual(Path(CodexAdapter().exe), trusted / "codex.exe")
+        finally:
+            os.chdir(cwd)
 
     def test_stale_approval_cannot_answer_reused_wire_id(self):
         adapter = self.make_adapter()

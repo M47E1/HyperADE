@@ -1,7 +1,7 @@
 import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ChipIcon, PaletteIcon, RadarIcon, SparkIcon, TerminalIcon, UploadIcon } from './icons';
 import { changeDemo, connectEvents, refreshMesh, refreshTheme, syncTab, tabs, useStore } from './state';
 import { Notice, themeAsset } from './ui';
@@ -9,6 +9,8 @@ import type { SpriteModel, SpriteMood } from './types';
 
 const spritePrefix: Record<SpriteModel, string> = { codex: 'gpt', 'agy-acp': 'gemini', 'claude-code': 'claude' };
 const spriteSuffix: Record<SpriteMood, string> = { idle: 'smile', focus: 'focus', happy: 'happy' };
+const webview = (window as Window & { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
+const windowActions = [['minimize', '最小化', '−'], ['maximize', '最大化或还原', '□'], ['close', '关闭', '×']] as const;
 
 const routes = {
   commander: { label: '指挥台', icon: TerminalIcon, view: lazy(() => import('./views/CommanderView')) },
@@ -36,7 +38,8 @@ export default function App() {
   const tab = useStore(state => state.tab);
   const theme = useStore(state => state.theme);
   const ready = useStore(state => Boolean(state.mesh));
-  const nodes = useStore(state => state.nodes.filter(node => node.online === true).length);
+  const nodes = useStore(state => state.nodes);
+  const online = useMemo(() => nodes.filter(node => node.online === true).length, [nodes]);
   const connection = useStore(state => state.connection);
   const demo = useStore(state => state.demo);
   const switching = useStore(state => state.switching);
@@ -70,15 +73,16 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.preset = preset;
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', preset === 'daylight' ? '#edf3f6' : '#111621');
+    webview?.postMessage(preset === 'daylight' ? 'theme:light' : 'theme:dark');
   }, [preset]);
 
   return <div class="shell" style={wallpaper ? { '--wallpaper': `url(${wallpaper})` } : undefined}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>跳到正文</a>
-    <header class="topbar">
+    <header class={webview ? 'topbar desktop-topbar' : 'topbar'}>
       <a class="brand" href="#commander"><span class="brand-icon"><ChipIcon/></span><span>HyperADE</span></a>
       <div class="top-status">
         <span class="badge"><i class={ready && connection === 'live' ? 'dot online' : 'dot'}/>{!ready && meshError ? '网关不可达' : connection === 'live' && !switching ? '已连接' : connection === 'offline' ? '重连中' : '连接中'}</span>
-        <span class="online-count">{nodes} 在线</span>
+        <span class="online-count">{online} 在线</span>
       </div>
       <div class="top-actions">
         <button type="button" class="demo-toggle" aria-pressed={demo} disabled={!ready || switching || writes > 0} onClick={() => void changeDemo()}>
@@ -86,6 +90,13 @@ export default function App() {
         </button>
         <button type="button" class="icon-button" title="切换亮暗模式" aria-label="浅色模式" aria-pressed={preset === 'daylight'} onClick={() => setLight(preset !== 'daylight')}><PaletteIcon/></button>
       </div>
+      {webview && <div class="window-controls" role="group" aria-label="窗口控制">
+        <span class="window-grip" title="拖动窗口" aria-hidden="true" onPointerDown={event => {
+          if (event.button === 0) { event.preventDefault(); webview.postMessage('drag'); }
+        }}>⠿</span>
+        {windowActions.map(([action, label, icon]) => <button key={action} type="button" title={label} aria-label={label}
+          onClick={() => webview.postMessage(action)}>{icon}</button>)}
+      </div>}
     </header>
     <nav class="navigation" aria-label="主导航">
       <span class="eyebrow nav-label">CONTROL ROOM</span>

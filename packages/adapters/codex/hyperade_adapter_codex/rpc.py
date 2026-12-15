@@ -5,7 +5,7 @@ import re
 import subprocess
 from concurrent.futures import Future, TimeoutError
 from itertools import count
-from queue import Queue
+from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
@@ -28,10 +28,21 @@ class RpcConnection:
         self.ids, self.pending, self.writes = count(1), {}, set()
         self.stderr_tail = b""
         self.ready = False
-        self.workers = [Thread(target=fn, daemon=True)
-                        for fn in (self._drain, self._write, self._read)]
+        self.workers = [Thread(target=self._worker, args=(fn, pipe), daemon=True) for fn, pipe in (
+            (self._drain, self.proc.stderr), (self._write, self.proc.stdin), (self._read, self.proc.stdout),
+        )]
         for worker in self.workers:
             worker.start()
+
+    @staticmethod
+    def _worker(fn, pipe):
+        try:
+            fn()
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
     @property
     def alive(self):
@@ -63,7 +74,7 @@ class RpcConnection:
     def _submit(self, message, request_id=None):
         try:
             wire = json.dumps(message, allow_nan=False).encode() + b"\n"
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise AdapterError(400, "invalid_request", "Invalid RPC payload") from exc
         if len(wire) > MAX_LINE:
             raise AdapterError(400, "invalid_request", "RPC payload is too large")
@@ -137,7 +148,8 @@ class RpcConnection:
         try:
             while (item := self.outbox.get()) is not None and not self.dead.is_set():
                 wire, future = item
-                self.proc.stdin.write(wire)
+                if self.proc.stdin.write(wire) != len(wire):
+                    raise OSError("Short Codex write")
                 self.proc.stdin.flush()
                 with self.lock:
                     if future in self.writes:
@@ -162,6 +174,11 @@ class RpcConnection:
                 future.set_exception(AdapterError(503, code, "Codex connection lost"))
             self.pending.clear()
             self.writes.clear()
+            try:
+                while True:
+                    self.outbox.get_nowait()
+            except Empty:
+                pass
             self.outbox.put(None)
         if self.proc.poll() is None:
             try:
@@ -177,8 +194,6 @@ class RpcConnection:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=1)
-        for worker, pipe in zip(self.workers, (self.proc.stderr, self.proc.stdin, self.proc.stdout)):
+        for worker in self.workers:
             if worker is not current_thread():
                 worker.join(timeout=1)
-                if not worker.is_alive():
-                    pipe.close()

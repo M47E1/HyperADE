@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { useState } from 'preact/hooks';
+import { useCallback, useState } from 'preact/hooks';
 import type { Artifact } from '../types';
 import { Modal } from '../ui';
 
@@ -45,7 +45,6 @@ function formatInline(text: string, node: string, preview: (url: string, label: 
   return out;
 }
 
-export type Preview = { url: string; title: string };
 export function Markdown({ text, node, preview }: { text: string; node: string; preview: (url: string, label: string) => void }) {
   const blocks: ComponentChildren[] = [];
   let lines: string[] = [];
@@ -71,14 +70,16 @@ export function Markdown({ text, node, preview }: { text: string; node: string; 
 
 export function Artifacts({ artifacts, node, preview }: { artifacts: Artifact[]; node: string; preview: (url: string, label: string) => void }) {
   const allowed = artifacts.filter(item => typeof item.url === 'string' && artifactKind(item.url, node));
-  return allowed.length ? <div class="row wrap artifact-list">
+  return allowed.length ? <div class="row wrap">
     {allowed.map(item => <ArtifactItem key={item.url} url={item.url} label={item.name || '生成的工件'} node={node} preview={preview}/>)}
   </div> : null;
 }
 
 export function useArtifactPreview(node: string) {
-  const [item, setItem] = useState<Preview>();
-  const open = (url: string, title: string) => { if (artifactKind(url, node) === 'html') setItem({ url, title }); };
+  const [item, setItem] = useState<{ url: string; title: string }>();
+  const open = useCallback((url: string, title: string) => {
+    if (artifactKind(url, node) === 'html') setItem({ url, title });
+  }, [node]);
   const modal = item && artifactKind(item.url, node) === 'html' ? <Modal title={item.title} close={() => setItem(undefined)}>
     <iframe class="artifact-frame" title={item.title} src={item.url} sandbox="allow-scripts" referrerPolicy="no-referrer"/>
   </Modal> : null;

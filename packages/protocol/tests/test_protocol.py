@@ -148,6 +148,15 @@ class SchemaTests(unittest.TestCase):
 
 
 class CodecTests(unittest.TestCase):
+    def test_unicode_scalar_values_in_nested_strings_and_keys(self):
+        emoji = "\U0001f600"
+        value = {emoji: [{"smile": emoji}]}
+        for wire in (p.encode_json(value), br'{"\ud83d\ude00":[{"smile":"\ud83d\ude00"}]}'):
+            self.assertEqual(p.decode_json(wire), value)
+        for wire in (br'{"\ud800":1}', br'{"items":[{"text":"\udfff"}]}', r'["\ud800a"]'):
+            with self.subTest(wire=wire), self.assertRaises(ValueError):
+                p.decode_json(wire)
+
     def test_round_trip_and_byte_budget(self):
         value = {"word": "\u00e9", "nested": [1, 1.25, False, None]}
         encoded = p.encode_json(value)

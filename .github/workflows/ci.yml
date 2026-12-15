@@ -23,9 +23,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -B -X utf8 scripts/run_all_tests.py
-      - if: ${{ !cancelled() }}
-        run: python -B -X utf8 scripts/audit_compliance.py
+      - name: Python suites and compliance smoke
+        run: python -B -X utf8 scripts/run_all_tests.py
 
   web-ui:
     runs-on: ubuntu-latest
@@ -37,7 +36,10 @@ jobs:
       # The baseline has no lockfile yet.
       - run: npm install && npm run build
         working-directory: packages/web-ui
-      - run: python3 scripts/audit_compliance.py --check-bundle
+      - run: node --test tests/events.test.mjs
+        working-directory: packages/web-ui
+      - name: Audit entry and default route bundle budgets
+        run: python3 -B -S -X utf8 scripts/audit_compliance.py --check-bundle
 
   desktop-shell-win:
     runs-on: windows-latest

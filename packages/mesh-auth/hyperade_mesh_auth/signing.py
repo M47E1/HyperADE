@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from . import ed25519
 
 HEADER_NODE_ID = "X-HyperADE-Node-Id"
+HEADER_TARGET_NODE = "X-HyperADE-Target-Node"
 HEADER_TIMESTAMP = "X-HyperADE-Timestamp"
 HEADER_NONCE = "X-HyperADE-Mesh-Nonce"
 HEADER_SIGNATURE = "X-HyperADE-Signature"
 _NODE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-_METHOD = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+_METHOD = re.compile(r"[A-Z]+")
 _TIMESTAMP = re.compile(r"[0-9]{1,16}")
 _NONCE = re.compile(r"[0-9a-fA-F]{32}")
 _SIGNATURE = re.compile(r"ed25519:([0-9a-fA-F]{128})")
@@ -36,10 +37,10 @@ def _node(value):
     return value
 
 
-def _header_fields(headers, names):
+def _header_fields(headers, names, *, optional=()):
     if not callable(getattr(headers, "items", None)):
         raise ValueError("expected request headers")
-    fields = {name.lower(): None for name in names}
+    fields = {name.lower(): None for name in (*names, *optional)}
     for name, value in headers.items():
         if not isinstance(name, str):
             raise ValueError("invalid header name")
@@ -48,9 +49,9 @@ def _header_fields(headers, names):
             if fields[name] is not None or not isinstance(value, str):
                 raise ValueError("invalid or duplicate authentication header")
             fields[name] = value
-    if any(value is None for value in fields.values()):
+    if any(fields[name.lower()] is None for name in names):
         raise ValueError("missing authentication header")
-    return tuple(fields[name.lower()] for name in names)
+    return tuple(fields.values())
 
 
 def _target(method, path):
@@ -59,7 +60,7 @@ def _target(method, path):
     if (not isinstance(path, str) or not path.startswith("/")
             or any(ord(c) <= 32 or ord(c) == 127 for c in path)):
         raise ValueError("invalid origin-form request target")
-    return method.upper(), path
+    return method, path
 
 
 def _stamp_nonce(timestamp, nonce):
@@ -113,43 +114,55 @@ def _body_hash(body):
     return hashlib.sha256(body).hexdigest()
 
 
-def _canonical(method, path, timestamp, nonce, body):
+def _canonical(method, path, timestamp, nonce, body, target_node_id=None):
     method, path = _target(method, path)
-    return f"hyperade-mesh-v1\n{method}\n{path}\n{timestamp}\n{nonce}\n{_body_hash(body)}".encode("utf-8")
+    domain = "hyperade-mesh-v1" if target_node_id is None else f"hyperade-mesh-v2\n{_node(target_node_id)}"
+    return f"{domain}\n{method}\n{path}\n{timestamp}\n{nonce}\n{_body_hash(body)}".encode("utf-8")
 
 
-def sign_request(node_id, private_seed, method, path, body=b"", *, timestamp=None, nonce=None) -> dict[str, str]:
+def sign_request(node_id, private_seed, method, path, body=b"", *, timestamp=None, nonce=None,
+                 target_node_id=None) -> dict[str, str]:
     node_id = _node(node_id)
     stamp, nonce = _stamp_nonce(timestamp, nonce)
-    signature = ed25519.sign(private_seed, _canonical(method, path, stamp, nonce, body))
-    return {HEADER_NODE_ID: node_id, HEADER_TIMESTAMP: stamp, HEADER_NONCE: nonce,
-            HEADER_SIGNATURE: "ed25519:" + signature.hex()}
+    signature = ed25519.sign(private_seed, _canonical(method, path, stamp, nonce, body, target_node_id))
+    headers = {HEADER_NODE_ID: node_id, HEADER_TIMESTAMP: stamp, HEADER_NONCE: nonce,
+               HEADER_SIGNATURE: "ed25519:" + signature.hex()}
+    if target_node_id is not None:
+        headers[HEADER_TARGET_NODE] = target_node_id
+    return headers
 
 
 class MeshVerifier:
-    def __init__(self, key_lookup, *, skew_seconds=60, max_nonces=4096, clock=time.time):
+    def __init__(self, key_lookup, *, skew_seconds=60, max_nonces=4096, clock=time.time,
+                 expected_node_id=None):
         _limits(skew_seconds, max_nonces)
         self._lookup, self._skew, self._clock = key_lookup, skew_seconds, clock
+        self._expected = None if expected_node_id is None else _node(expected_node_id)
         self._replay = _ReplayCache(max_nonces)
 
     def verify(self, headers, method, path, body=b"") -> VerifyResult:
         try:
-            node, stamp, nonce, signature = _header_fields(
-                headers, (HEADER_NODE_ID, HEADER_TIMESTAMP, HEADER_NONCE, HEADER_SIGNATURE))
+            node, stamp, nonce, signature, target = _header_fields(
+                headers, (HEADER_NODE_ID, HEADER_TIMESTAMP, HEADER_NONCE, HEADER_SIGNATURE),
+                optional=(HEADER_TARGET_NODE,))
             _node(node)
+            if target is not None:
+                _node(target)
             _stamp_nonce(stamp, nonce)
             match = _SIGNATURE.fullmatch(signature)
             if match is None:
                 raise ValueError("invalid signature header")
         except ValueError:
             return VerifyResult(False, error="invalid_headers")
+        if self._expected is not None and target != self._expected:
+            return VerifyResult(False, error="wrong_target_node")
         if not _fresh(stamp, self._clock(), self._skew):
             return VerifyResult(False, error="timestamp_out_of_window")
         public = self._lookup(node)
         if public is None:
             return VerifyResult(False, error="unknown_node")
         try:
-            message = _canonical(method, path, stamp, nonce, body)
+            message = _canonical(method, path, stamp, nonce, body, target)
         except ValueError:
             return VerifyResult(False, error="invalid_request")
         if not ed25519.verify(public, message, bytes.fromhex(match[1])):

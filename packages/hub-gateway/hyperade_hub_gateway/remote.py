@@ -31,6 +31,7 @@ PREFIX = "/node/v1"
 JSON = "application/json"
 SSE = "text/event-stream"
 JSON_LIMIT = 4 << 20
+_PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported")
 
 
 def reply(data, status=200):
@@ -110,10 +111,10 @@ class RemoteNode:
             auth = (sign_session_request(session, method, target, **binding) if binding else
                     sign_session_request(session, method, target, body or b""))
             with self._exchange(method, target, body, headers | auth, pool=pool) as response:
-                if response.status != 401 or attempt:
+                if attempt or response.status != 401 or response.headers.get("X-HyperADE-Auth-Failed") != "1":
                     yield response
                     return
-                _bounded(response, 4096)  # 401 is reserved for pre-dispatch auth rejection.
+                _bounded(response, 4096)
             session = self._session(session.session_id)
 
     def request(self, method, target, headers, body, *, binding=None):
@@ -128,9 +129,17 @@ class RemoteNode:
                 safe = response_headers(kind, response.headers["Content-Type"], response.headers["Content-Disposition"])
                 return 200, safe, _bounded(response, MAX_BYTES[kind])
             if not 200 <= response.status < 300:
-                _bounded(response, JSON_LIMIT)
+                raw = _bounded(response, JSON_LIMIT)
                 status = response.status if 400 <= response.status <= 599 else 502
-                return reply({"error": "node_request_failed"}, status)
+                error = "node_request_failed"
+                if _media(response) == JSON:
+                    try:
+                        value = decode_json(raw, max_bytes=JSON_LIMIT)
+                        if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
+                            error = value["error"]
+                    except ValueError:
+                        pass
+                return reply({"error": error}, status)
             if _media(response) != JSON:
                 raise ValueError("Expected node JSON")
             value = decode_json(_bounded(response, JSON_LIMIT), max_bytes=JSON_LIMIT)
@@ -141,7 +150,7 @@ class RemoteNode:
             return reply(value, response.status)
 
     def events(self, since):
-        target = f"{PREFIX}/events?since={since}"
+        target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")
         with self._signed("GET", target, {"Accept": SSE}, None, pool=False) as response:
             if response.status == 409:
                 raise CursorReset()

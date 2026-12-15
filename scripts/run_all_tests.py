@@ -1,14 +1,16 @@
-"""Run each HyperADE unittest suite in its own stdlib-only process."""
+"""Run the HyperADE compliance smoke and unittest suites in stdlib-only processes."""
 
 import os
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 import unittest
 
-PACKAGES = Path(__file__).resolve().parents[1] / "packages"
-NODE_CORE = ("protocol", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGES = ROOT / "packages"
+NODE_CORE = ("protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
 SUITES = {
     "protocol": (), "loopback-auth": (), "mesh-auth": (), "drop-v2": (),
     "artifact-sandbox": (), "adapters/base": (),
@@ -16,7 +18,7 @@ SUITES = {
     "adapters/claude-code": ("adapters/base",),
     "adapters/codex": ("adapters/base",),
     "node-agent": NODE_CORE,
-    "hub-gateway": (*NODE_CORE, "loopback-auth"),
+    "hub-gateway": (*NODE_CORE, "node-agent"),
 }
 
 
@@ -28,8 +30,32 @@ class Result(unittest.TextTestResult):
         self.passed += 1
 
 
+class EmbeddedHubSmoke(unittest.TestCase):
+    def test_real_node_app_handles_local_drop_listing(self):
+        import json
+
+        from hyperade_hub_gateway.gateway import Gateway
+        from hyperade_hub_gateway.local import EmbeddedNode
+        from hyperade_node_agent import NodeApp
+
+        # Use isolated state and no server or adapter CLI processes.
+        with TemporaryDirectory() as folder:
+            hub = Gateway(data_dir=folder)
+            try:
+                self.assertIsInstance(hub.local, EmbeddedNode)
+                self.assertIsInstance(hub.local.app, NodeApp)
+                node, path = hub.route_node("GET", f"/api/nodes/{hub.local_id}/drop/recent", "")
+                self.assertIs(node, hub.local)
+                status, _, body = node.request("GET", path, {}, None)
+                self.assertEqual((status, json.loads(body)), (200, {"files": [], "truncated": False}))
+            finally:
+                hub.close()
+
+
 def run_suite(name):
     suite = unittest.defaultTestLoader.discover(str(PACKAGES / name / "tests"))
+    if name == "hub-gateway":
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(EmbeddedHubSmoke))
     result = unittest.TextTestRunner(verbosity=1, resultclass=Result).run(suite)
     print(f"{name}: {result.passed}/{result.testsRun} passed, "
           f"{len(result.skipped)} skipped, {len(result.expectedFailures)} expected failures", flush=True)
@@ -40,7 +66,7 @@ def main():
     discovered = {
         folder.parent.relative_to(PACKAGES).as_posix()
         for pattern in ("*/tests", "adapters/*/tests")
-        for folder in PACKAGES.glob(pattern) if folder.is_dir()
+        for folder in PACKAGES.glob(pattern) if folder.is_dir() and any(folder.glob("test_*.py"))
     }
     # Never silently omit new suites or guess their import roots.
     if discovered != SUITES.keys():
@@ -51,17 +77,21 @@ def main():
         return 1
     failed = []
     start = perf_counter()
+    base_env = os.environ.copy()
+    base_env.pop("PYTHONHOME", None)
+    base_env.pop("PYTHONPATH", None)
+    base_env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1")
+    command = [sys.executable, "-B", "-X", "utf8", "-S"]
+    print("\n== compliance smoke ==", flush=True)
+    compliance = subprocess.run([*command, str(ROOT / "scripts/audit_compliance.py")], cwd=ROOT, env=base_env)
     for name, deps in SUITES.items():
-        env = os.environ.copy()
-        env.pop("PYTHONHOME", None)
+        env = base_env.copy()
         env["PYTHONPATH"] = os.pathsep.join(str(PACKAGES / p) for p in (name, *deps))
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["PYTHONNOUSERSITE"] = "1"
         before = perf_counter()
         print(f"\n== {name} ==", flush=True)
         # -S keeps preinstalled site-packages out of the test process.
         result = subprocess.run(
-            [sys.executable, "-B", "-X", "utf8", "-S", __file__, "--suite", name],
+            [*command, __file__, "--suite", name],
             cwd=PACKAGES / name, env=env,
         )
         status = "FAILED" if result.returncode else "OK"
@@ -71,7 +101,9 @@ def main():
     print(f"\n{len(SUITES) - len(failed)}/{len(SUITES)} suites passed in {perf_counter() - start:.2f}s")
     if failed:
         print("Failed suites: " + ", ".join(failed), file=sys.stderr)
-    return int(bool(failed))
+    if compliance.returncode:
+        print("Failed: compliance smoke", file=sys.stderr)
+    return int(bool(failed) or compliance.returncode != 0)
 
 
 if __name__ == "__main__":

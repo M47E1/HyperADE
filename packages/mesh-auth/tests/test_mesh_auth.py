@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hyperade_mesh_auth import (  # noqa: E402
-    HEADER_MAC, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TIMESTAMP,
+    HEADER_MAC, HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TARGET_NODE, HEADER_TIMESTAMP,
     ClientHandshake, MeshVerifier, PairingCodeManager, SessionAcceptor, SessionMacVerifier, SessionStore,
     backend_name, format_public_key, generate_keypair, hkdf_sha256, is_allowed_ip,
     parse_public_key, public_key_from_seed, sign, sign_request, sign_session_request, verify,
@@ -158,9 +158,9 @@ class MeshVerifierTests(unittest.TestCase):
         self.clock = Clock()
         self.verifier = MeshVerifier({NODE_A: PUBLIC_A}.get, clock=self.clock, max_nonces=2)
 
-    def headers(self, timestamp=None, nonce=None):
-        return sign_request(NODE_A, SEED_A, "post", "/api/test?x=1", b"body",
-                            timestamp=self.clock() if timestamp is None else timestamp, nonce=nonce)
+    def headers(self, timestamp=None, nonce=None, **kwargs):
+        return sign_request(NODE_A, SEED_A, "POST", "/api/test?x=1", b"body",
+                            timestamp=self.clock() if timestamp is None else timestamp, nonce=nonce, **kwargs)
 
     def check(self, headers, body=b"body"):
         return self.verifier.verify(headers, "POST", "/api/test?x=1", body)
@@ -187,6 +187,37 @@ class MeshVerifierTests(unittest.TestCase):
         self.assertEqual(self.check({**headers, HEADER_TIMESTAMP: "1000\n"}).error, "invalid_headers")
         self.assertEqual(self.check({**headers, HEADER_NONCE: "z" * 32}).error, "invalid_headers")
         self.assertEqual(self.check({**headers, HEADER_NODE_ID: "unknown"}).error, "unknown_node")
+
+    def test_strict_http_methods(self):
+        headers = self.headers()
+        for method in ("post", "PoST", "POST1", "POST-", "POST ", "G\u00c9T", ""):
+            with self.subTest(method=method):
+                with self.assertRaises(ValueError):
+                    sign_request(NODE_A, SEED_A, method, "/")
+                self.assertEqual(self.verifier.verify(headers, method, "/api/test?x=1", b"body").error,
+                                 "invalid_request")
+        self.assertTrue(self.check(headers).ok)
+
+    def test_request_target_is_required_and_signed_for_configured_verifiers(self):
+        def verifier(node):
+            return MeshVerifier({NODE_A: PUBLIC_A}.get, clock=self.clock, expected_node_id=node)
+
+        def check(receiver, headers):
+            return receiver.verify(headers, "POST", "/api/test?x=1", b"body")
+
+        second = "node-c"
+        bound = self.headers(target_node_id=NODE_B)
+        first, other = verifier(NODE_B), verifier(second)
+        self.assertEqual(bound[HEADER_TARGET_NODE], NODE_B)
+        self.assertEqual(check(first, self.headers()).error, "wrong_target_node")
+        self.assertEqual(check(other, bound).error, "wrong_target_node")
+        self.assertEqual(check(other, {**bound, HEADER_TARGET_NODE: second}).error, "invalid_signature")
+        self.assertEqual(check(first, {**bound, HEADER_TARGET_NODE.lower(): NODE_B}).error, "invalid_headers")
+        self.assertEqual(self.check({k: v for k, v in bound.items() if k != HEADER_TARGET_NODE}).error,
+                         "invalid_signature")
+        self.assertTrue(self.check(bound).ok)
+        self.assertTrue(check(first, bound).ok)
+        self.assertEqual(check(first, bound).error, "replay")
 
     def test_bounded_cache_evicts_only_expired_nonces(self):
         first, second, third = (self.headers() for _ in range(3))
@@ -280,6 +311,26 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.mac.verify(headers, "POST", "/api/test", b"body").error, "replay")
         self.monotonic.value = 1800
         self.assertEqual(self.mac.verify(headers, "POST", "/api/test", b"body").error, "unknown_or_expired_session")
+
+    def test_session_mac_requires_strict_http_method(self):
+        session, _ = self.connect()
+        headers = sign_session_request(session, "POST", "/", timestamp=self.wall())
+        for method in ("post", "PoST", "POST1", "POST-"):
+            with self.assertRaises(ValueError):
+                sign_session_request(session, method, "/", timestamp=self.wall())
+            self.assertEqual(self.mac.verify(headers, method, "/").error, "invalid_request")
+        self.assertTrue(self.mac.verify(headers, "POST", "/").ok)
+
+    def test_expired_non_head_session_is_reused_before_fifo_eviction(self):
+        _, first = self.connect()
+        _, second = self.connect()
+        self.assertTrue(self.b_store.revoke(second.session_id))
+        self.b_store._put(replace(second, ttl_seconds=1), self.monotonic())
+        self.monotonic.value = 2
+        _, third = self.connect()
+        self.assertIs(self.b_store.get(first.session_id), first)
+        self.assertIsNone(self.b_store.get(second.session_id))
+        self.assertIs(self.b_store.get(third.session_id), third)
 
     def test_handshake_signatures_freshness_low_order_and_single_use(self):
         client = self.client()

@@ -148,6 +148,20 @@ class EventHubTests(unittest.TestCase):
                 self.addCleanup(stream.close)
                 self.assertEqual([next(stream).seq for _ in expected], expected)
 
+    def test_replay_batches_across_wrap_and_heartbeat_gap(self):
+        hub = self.make_hub(capacity=180)
+        for _ in range(100):
+            hub.publish("turn.delta", {})
+        heartbeat = next(hub.stream(100, heartbeat_seconds=0.001))
+        self.assertEqual(heartbeat.seq, 101)
+        for _ in range(130):
+            hub.publish("turn.delta", {})
+        stream = hub.stream(40, heartbeat_seconds=0.001)
+        self.addCleanup(stream.close)
+        expected = [*range(51, 101), *range(102, 232)]
+        self.assertEqual([next(stream).seq for _ in expected], expected)
+        self.assertEqual(next(stream).type, "heartbeat")
+
     def test_subscribers_receive_live_event_and_close_wakes_both(self):
         hub = self.make_hub(heartbeat_seconds=60)
         ready = self.watch_waits(hub)
@@ -278,6 +292,16 @@ class LedgerTests(unittest.TestCase):
 
 
 class JsonAndRequestTests(unittest.TestCase):
+    def test_unicode_scalar_values_in_nested_strings_and_keys(self):
+        emoji = "\U0001f680"
+        value = {"items": [{emoji: emoji}]}
+        literal = '{"items":[{"%s":"%s"}]}' % (emoji, emoji)
+        for raw in (literal, br'{"items":[{"\ud83d\ude80":"\ud83d\ude80"}]}'):
+            self.assertEqual(strict_json_loads(raw), value)
+        for raw in (br'{"items":[{"\ud800":"bad key"}]}', r'{"items":[["\udfff"]]}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                strict_json_loads(raw)
+
     def test_json_in_utf8_byte_budget(self):
         raw = '"é"'
         for value in (raw, raw.encode("utf-8")):

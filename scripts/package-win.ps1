@@ -49,6 +49,9 @@ foreach ($file in 'HyperADEShell.exe', 'HyperADEShell.dll', 'HyperADEShell.deps.
 if (-not (Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'WebView2Loader.dll')) {
     throw 'Missing WebView2Loader.dll.'
 }
+foreach ($doc in Get-ChildItem -LiteralPath $stage -File -Filter 'Microsoft.Web.WebView2.*.xml') {
+    Remove-Item -LiteralPath $doc.FullName
+}
 
 $packages = Join-Path $root 'packages'
 $imports = @(Get-ChildItem -LiteralPath $packages -Directory) +
@@ -60,11 +63,10 @@ foreach ($package in $imports) {
         Copy-CleanTree $module.FullName (Join-Path $stage ('hub/' + $module.Name))
     }
 }
-$hubWeb = Join-Path $stage 'hub/hyperade_hub_gateway/demo-web'
-if (-not (Test-Path -LiteralPath (Join-Path $hubWeb 'index.html') -PathType Leaf)) { throw 'Missing bundled hub.' }
+if (-not (Test-Path -LiteralPath (Join-Path $stage 'hub/hyperade_hub_gateway/__main__.py') -PathType Leaf)) {
+    throw 'Missing bundled hub.'
+}
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')
-# Wave 3 shell cannot pass --web-dist. Use the gateway's built-in asset path too.
-Copy-CleanTree (Join-Path $stage 'web-dist') $hubWeb
 
 @'
 [CmdletBinding()]

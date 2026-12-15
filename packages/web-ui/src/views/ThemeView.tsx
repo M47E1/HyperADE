@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import { errorText, readTheme, uploadTheme, writeTheme } from '../api';
+import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../icons';
 import { adapters, agentLabel, beginWrite, getState, setTheme, useStore } from '../state';
 import type { Preset, SpriteModel, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
@@ -38,19 +38,15 @@ export default function ThemeView() {
   }
 
   function save(patch: Partial<ThemeConfig>) {
-    void change(async () => ({ ...patch, ...await writeTheme(patch) }), '主题已保存。');
+    void change(() => writeTheme(patch), '主题已保存。');
   }
 
   function upload(kind: ThemeUploadKind, file: File, nodeId?: string) {
     void change(async () => {
       if (kind === 'node_icon' && !nodeId) throw new Error('请先选择节点。');
       const value = await uploadTheme(kind, file, nodeId);
-      if (!value || value.ok === false) throw new Error('网关未确认图片上传成功。');
-      if (value.theme) return value.theme;
-      if (value.url === undefined && value.ok === true) return readTheme();
-      const url = themeAsset(value.url);
-      if (!url) throw new Error('网关未返回可显示的主题图片地址。');
-      return nodeId ? { node_icons: { ...getState().theme.node_icons, [nodeId]: url } } : { wallpaper_url: url };
+      if (value.ok !== true || !value.theme || !themeAsset(value.url)) throw new Error('网关未确认图片上传成功。');
+      return value.theme;
     }, '自定义图片已上传。');
   }
 

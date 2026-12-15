@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'preact/compat';
-import { errorText, readMesh, readTheme, toggleDemo, watchEvents } from './api';
+import { errorText, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
 import type {
   AdapterId, AgentEvent, AgentTarget, Approval, Artifact, MeshAdapter, MeshNode, MeshState, Tab, ThemeConfig,
   ThreadDetail, TurnReceipt,
@@ -12,7 +12,7 @@ export const defaultTheme: ThemeConfig = { preset: 'obsidian', sprite_enabled: f
 
 export interface LiveThread {
   detail?: ThreadDetail;
-  seq: number;
+  version: number;
   revision: number;
   running?: boolean;
   turn?: string;
@@ -26,7 +26,7 @@ export interface LiveThread {
   artifacts: Artifact[];
 }
 
-const blankThread: LiveThread = { seq: -1, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
+const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
 const blankSelection: Selection = { node: '', adapter: '', workspace: '', thread: '' };
 type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
@@ -47,6 +47,8 @@ interface State {
   selection: Selection;
   dropNode: string;
   threads: ReadonlyMap<string, LiveThread>;
+  threadLists: ReadonlyMap<string, number>;
+  recovery: number;
 }
 
 function locationTab(): Tab {
@@ -56,7 +58,7 @@ function locationTab(): Tab {
 let current: State = {
   tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
   epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
-  selection: blankSelection, dropNode: '', threads: new Map(),
+  selection: blankSelection, dropNode: '', threads: new Map(), threadLists: new Map(), recovery: 0,
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
@@ -71,6 +73,8 @@ function update(patch: Partial<State>) {
 }
 
 export const threadKey = (target: AgentTarget, id: string) => JSON.stringify([target.node, target.adapter, id]);
+const agentKey = (target: AgentTarget) => threadKey(target, '');
+export const getListRevision = (state: State, target: AgentTarget) => state.threadLists.get(agentKey(target)) ?? 0;
 export const getThreadState = (state: State, key: string) => state.threads.get(key) ?? blankThread;
 export const selectCommander = (selection: Selection) => update({ selection });
 export const selectDrop = (dropNode: string) => update({ dropNode });
@@ -101,7 +105,7 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean) {
     ?? nodes.find(row => row.online !== false && row.drop_enabled)?.id ?? nodes.find(row => row.drop_enabled)?.id ?? '';
   update({ mesh, nodes, demo, meshError: '', dropNode,
     selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },
-    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), theme: defaultTheme, themeError: '', connection: 'connecting' } : {}),
+    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), theme: defaultTheme, themeError: '', connection: 'connecting' } : {}),
   });
 }
 
@@ -145,31 +149,70 @@ export async function changeDemo() {
   if (!current.mesh || current.switching || current.writes) return;
   const enabled = !current.demo;
   ++meshRead;
+  clearDeltas();
   update({ switching: true, modeError: '', connection: 'connecting' });
   try {
     const result = await toggleDemo(enabled);
-    const accepted = result?.demo ?? result?.demo_mode ?? result?.enabled ?? enabled;
-    applyMesh(await readMesh(), accepted);
+    applyMesh(await readMesh(), result.enabled);
     if (current.demo !== enabled) throw new Error('网关未切换到请求的模式。');
   } catch (error) {
     try { applyMesh(await readMesh()); }
-    catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), theme: defaultTheme, selection: blankSelection, dropNode: '' }); }
+    catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), theme: defaultTheme, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
-  } finally { update({ switching: false }); }
+  } finally {
+    try { await recoverThreads(AbortSignal.timeout(10_000)); }
+    finally { update({ switching: false }); }
+  }
 }
 
-function putThread(key: string, thread: LiveThread) {
+function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarget) {
   const threads = new Map(current.threads);
-  threads.delete(key);
-  threads.set(key, thread);
+  for (const [key, thread] of rows) {
+    threads.delete(key);
+    threads.set(key, thread);
+  }
   if (threads.size > 160) {
     const { node, adapter, thread: id } = current.selection;
     const selected = adapter ? threadKey({ node, adapter }, id) : '';
     for (const older of threads.keys()) {
-      if (older !== selected) { threads.delete(older); break; }
+      if (older !== selected) threads.delete(older);
+      if (threads.size <= 160) break;
     }
   }
-  update({ threads });
+  if (!listTarget) { update({ threads }); return; }
+  const threadLists = new Map(current.threadLists);
+  threadLists.set(agentKey(listTarget), getListRevision(current, listTarget) + 1);
+  update({ threads, threadLists });
+}
+
+const putThread = (key: string, thread: LiveThread, listTarget?: AgentTarget) => putThreads([[key, thread]], listTarget);
+let version = 0; // Local ordering survives a reset of the Hub's event sequence.
+let snapshotFloor = 0;
+const pending = new Map<string, Map<string, string>>();
+let frame: number | undefined;
+
+function clearDeltas() {
+  if (frame !== undefined) cancelAnimationFrame(frame);
+  frame = undefined;
+  pending.clear();
+}
+
+function flushDeltas() {
+  if (!pending.size) return;
+  const rows: [string, LiveThread][] = [];
+  for (const [key, chunks] of pending) {
+    const old = getThreadState(current, key);
+    const messages = old.messages.map(row => {
+      const text = chunks.get(row.id);
+      if (!text) return row;
+      chunks.delete(row.id);
+      return { id: row.id, text: row.text + text };
+    });
+    for (const [id, text] of chunks) messages.push({ id, text });
+    rows.push([key, { ...old, messages, version: ++version, running: true }]);
+  }
+  clearDeltas();
+  putThreads(rows);
 }
 
 const isText = (value: unknown): value is string => typeof value === 'string';
@@ -185,6 +228,18 @@ function applyEvent(event: AgentEvent) {
   const id = event.thread_id;
   const key = threadKey(target, id);
   const p = event.payload;
+  if (event.type === 'turn.delta') {
+    const text = p.delta ?? p.text;
+    if ((p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') || !isText(text) || !text) return;
+    const item = isText(p.itemId) ? p.itemId : 'stream';
+    let chunks = pending.get(key);
+    if (!chunks) pending.set(key, chunks = new Map());
+    chunks.set(item, (chunks.get(item) ?? '') + text);
+    frame ??= requestAnimationFrame(flushDeltas);
+    return;
+  }
+  // Deliver buffered text before lifecycle, approval and artifact state changes.
+  flushDeltas();
   let previous = getThreadState(current, key);
   const alias = p.initial_thread_id;
   if (event.type === 'thread.updated' && isText(alias) && alias !== id) {
@@ -200,27 +255,18 @@ function applyEvent(event: AgentEvent) {
     }
   }
   const turn = isText(p.turn_id) ? p.turn_id : undefined;
-  const next: LiveThread = { ...previous, seq: event.seq };
+  const next: LiveThread = { ...previous, version: ++version };
+  let refreshList = false;
   switch (event.type) {
     case 'thread.updated':
       if (typeof p.running === 'boolean') next.running = p.running;
       next.revision++;
+      refreshList = true;
       break;
     case 'turn.started': {
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
       Object.assign(next, { turn, running: true, error: '', prompt: received ? previous.prompt : undefined,
-        messages: [], approvals: [], dismissed: [] });
-      break;
-    }
-    case 'turn.delta': {
-      if (p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') break;
-      const delta = p.delta ?? p.text;
-      if (!isText(delta) || !delta) break;
-      const item = isText(p.itemId) ? p.itemId : 'stream';
-      const old = next.messages.find(message => message.id === item);
-      const row = { id: item, text: (old?.text ?? '') + delta };
-      next.messages = old ? next.messages.map(message => message === old ? row : message) : [...next.messages, row];
-      next.running = true;
+        messages: [], approvals: [] });
       break;
     }
     case 'turn.approval_required':
@@ -243,50 +289,82 @@ function applyEvent(event: AgentEvent) {
       next.error = event.type === 'turn.failed' ? statusError(p) : '';
       if (isText(p.text) && p.text && next.messages.length <= 1) next.messages = [{ id: next.messages[0]?.id ?? 'stream', text: p.text }];
       next.revision++;
+      refreshList = true;
       break;
   }
-  putThread(key, next);
+  putThread(key, next, refreshList ? target : undefined);
 }
 
-let cursorEpoch = -1;
-let lastSeq = 0;
-export function connectEvents(epoch: number) {
-  if (cursorEpoch !== epoch) { lastSeq = 0; cursorEpoch = epoch; }
-  return watchEvents(event => {
-    if (current.epoch === epoch && !current.switching) {
-      lastSeq = event.seq;
-      if (event.type !== 'heartbeat') applyEvent(event);
+async function recoverThreads(signal: AbortSignal) {
+  if (signal.aborted) return;
+  const epoch = current.epoch;
+  const { node, adapter, thread } = current.selection;
+  const reset = snapshotFloor = ++version;
+  const threads = new Map<string, LiveThread>();
+  for (const [key, row] of current.threads) {
+    threads.set(key, { ...row, version: reset, messages: [], approvals: [], artifacts: [], running: undefined, error: '' });
+  }
+  update({ threads, recovery: current.recovery + 1 });
+  if (!adapter || !thread) return;
+  const target = { node, adapter };
+  const key = threadKey(target, thread);
+  try {
+    const detail = await readThread(target, thread, signal);
+    if (!signal.aborted) saveDetail(key, detail, reset, epoch);
+  } catch {
+    if (epoch === current.epoch && !signal.aborted) {
+      const old = getThreadState(current, key);
+      putThread(key, { ...old, revision: old.revision + 1 });
     }
-  }, live => {
-    if (current.epoch === epoch && !current.switching) update({ connection: live ? 'live' : 'offline' });
-  }, lastSeq);
+  }
 }
 
-export function saveDetail(key: string, detail: ThreadDetail, since: number, epoch: number) {
-  if (epoch !== current.epoch) return;
+export function connectEvents(epoch: number) {
+  const active = () => current.epoch === epoch && !current.switching;
+  const close = watchEvents(event => {
+    if (active()) applyEvent(event);
+  }, live => {
+    if (!active()) return;
+    if (!live) flushDeltas();
+    update({ connection: live ? 'live' : 'offline' });
+  }, async signal => {
+    if (!active()) return;
+    await refreshMesh(signal);
+    if (active()) await recoverThreads(signal);
+  });
+  return () => { close(); clearDeltas(); };
+}
+
+export function saveDetail(key: string, detail: ThreadDetail, readAt: number, epoch: number) {
+  if (epoch !== current.epoch || readAt < snapshotFloor) return;
+  flushDeltas();
   const old = getThreadState(current, key);
-  const fresh = old.seq === since;
+  const fresh = old.version <= readAt;
   const pending = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
   const approvals = fresh ? pending : old.approvals;
   putThread(key, { ...old, detail, running: fresh ? detail.running ?? old.running : old.running, approvals });
 }
 
+export function eventVersion() { flushDeltas(); return version; }
+
 export function saveReceipt(target: AgentTarget, receipt: TurnReceipt, prompt: string, request: string, startedAfter: number) {
+  flushDeltas();
   const id = getThreadState(current, threadKey(target, receipt.thread_id)).redirect ?? receipt.thread_id;
   const key = threadKey(target, id);
   const old = getThreadState(current, key);
-  const newer = old.seq > startedAfter;
+  const newer = old.version > startedAfter;
+  const running = !/^(completed|failed|cancelled|canceled|interrupted)$/i.test(receipt.status);
   putThread(key, { ...old, prompt, request, turn: receipt.turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1,
-    running: newer ? old.running ?? true : !/^(completed|failed|cancelled|canceled|interrupted)$/i.test(receipt.status),
+    running: (newer ? old.running : undefined) ?? running,
     ...(newer ? {} : { messages: [], error: '' }),
-  });
+  }, target);
   return id;
 }
 
 export function dismissApproval(key: string, request: string, epoch: number) {
   if (epoch !== current.epoch) return;
   const old = getThreadState(current, key);
-  putThread(key, { ...old, approvals: old.approvals.filter(row => row.request_id !== request), dismissed: [...old.dismissed, request] });
+  putThread(key, { ...old, approvals: old.approvals.filter(row => row.request_id !== request), dismissed: [...old.dismissed.slice(-127), request] });
 }
 
 export function syncTab() { update({ tab: locationTab() }); }

@@ -11,9 +11,9 @@ from pathlib import Path
 from xml.etree import ElementTree
 
 from hyperade_artifact_sandbox import SVG_CSP
-from hyperade_artifact_sandbox._fs import checked_read, normalize_path
+from hyperade_artifact_sandbox._fs import _open_checked, _stamp, normalize_path, valid_path
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
-from hyperade_drop.fs import Directory, Part
+from hyperade_drop.fs import Part
 
 THEME_LIMIT = 6 << 20
 THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
@@ -21,11 +21,26 @@ THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 HASHED = re.compile(r"[-.](?:[a-f0-9]{8,64}|(?=[a-zA-Z0-9_-]*[A-Z0-9])[a-zA-Z0-9_-]{8,16})\.[a-zA-Z0-9.]+$")
 TEXT_TYPES = {".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
               ".json": "application/json", ".svg": "image/svg+xml", ".txt": "text/plain"}
+CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+       "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
 def safe_read(path, limit):
-    path = normalize_path(path)
-    return checked_read(path, limit, checked_read(path, limit))
+    if not valid_path(path) or not path.name:
+        raise OSError("Unsafe asset path")
+    path = normalize_path(path.parent, directory=True) / path.name
+    with _open_checked(path) as (fd, current):
+        before = os.fstat(fd)
+        stamp = _stamp(before)
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit
+                or stamp != _stamp(current())):
+            raise OSError("Unsafe asset file")
+        with open(fd, "rb", closefd=False) as stream:
+            data = stream.read(before.st_size + 1)
+        after = os.fstat(fd)
+        if len(data) != before.st_size or after.st_nlink != 1 or stamp != _stamp(after) or stamp != _stamp(current()):
+            raise OSError("Asset changed during read")
+        return data
 
 
 def plain_directory(path):
@@ -81,6 +96,8 @@ class AssetCache:
             return 404, {}, b""
         data, zipped, mime, tag, policy = entry
         out = {"Content-Type": mime, "ETag": tag, "Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
+        if mime == "text/html":
+            out["Content-Security-Policy"] = CSP
         if zipped is not None:
             out["Vary"] = "Accept-Encoding"
             if _gzip_ok(headers.get("Accept-Encoding", "")):
@@ -133,9 +150,3 @@ def serve_theme(root, name):
         except (OSError, ValueError):
             pass
     return 404, {}, b""
-
-
-def themes(root):
-    with Directory(root) as directory:
-        return sorted("/theme-custom/" + name for name in os.listdir(directory.scan_path)
-                      if re.fullmatch(r"theme-[a-zA-Z0-9_-]+-[0-9a-f]{24}\.[a-z]+", name))

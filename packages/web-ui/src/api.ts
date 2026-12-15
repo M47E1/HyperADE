@@ -4,12 +4,6 @@ import type {
   ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace,
 } from './types';
 
-declare global {
-  interface Window {
-    hyperadeRequestHeaders?: (method: string, path: string) => HeadersInit | Promise<HeadersInit>;
-  }
-}
-
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : '请求失败，请重试。';
 }
@@ -24,11 +18,9 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (url.origin !== location.origin || !url.pathname.startsWith('/api/') || url.hash) {
     throw new Error('只允许访问同源 API。');
   }
-  const route = url.pathname + url.search;
-  const headers = new Headers(await window.hyperadeRequestHeaders?.(init.method ?? 'GET', route));
-  new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+  const headers = new Headers(init.headers);
   headers.set('Accept', 'application/json');
-  const response = await fetch(route, {
+  const response = await fetch(url.pathname + url.search, {
     ...init, headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
   });
   if (!response.ok) {
@@ -52,12 +44,9 @@ const dropPath = (node: string) => `/api/nodes/${segment(node)}/drop`;
 export const readMesh = (signal?: AbortSignal) => apiFetch<MeshState>('/api/mesh/state', { signal });
 export const discoverMesh = (signal?: AbortSignal) => apiFetch<Discovery>('/api/mesh/discover', { signal });
 export const pairPeer = (payload: PairRequest) => post<PairResponse>('/api/mesh/pair', payload);
-export async function readTheme(signal?: AbortSignal): Promise<Partial<ThemeConfig>> {
-  const result = await apiFetch<ThemeConfig | { files: string[] }>('/api/theme', { signal });
-  return result && 'preset' in result ? result : {};
-}
+export const readTheme = (signal?: AbortSignal) => apiFetch<ThemeConfig>('/api/theme', { signal });
 export const writeTheme = (theme: Partial<ThemeConfig>) => post<ThemeConfig>('/api/theme', theme);
-export const toggleDemo = (enabled: boolean) => post<{ demo?: boolean; demo_mode?: boolean; enabled?: boolean }>('/api/demo/toggle', { enabled });
+export const toggleDemo = (enabled: boolean) => post<{ enabled: boolean }>('/api/demo/toggle', { enabled });
 export const readAgent = (target: AgentTarget, signal?: AbortSignal) => apiFetch<AgentHealth>(`${agentPath(target)}/health`, { signal });
 export async function readWorkspaces(target: AgentTarget, signal?: AbortSignal) {
   const result = await apiFetch<Workspace[] | { workspaces: Workspace[] }>(`${agentPath(target)}/workspaces`, { signal });
@@ -76,53 +65,93 @@ export const readRecent = (node: string, signal?: AbortSignal) => apiFetch<DropR
 const eventTypes = ['heartbeat', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
   'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];
 
-/** EventSource uses the same-origin browser session; fetch-only shell headers stay out of URLs. */
-export function watchEvents(receive: (event: AgentEvent) => void, connected: (live: boolean) => void, since = 0) {
-  let source: EventSource | undefined;
+/** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */
+async function streamEvents(
+  signal: AbortSignal, seq: number, receive: (event: AgentEvent) => void, opened: () => void, keepAlive: () => void,
+) {
+  const response = await fetch(seq > 0 ? `/api/events?since=${seq}` : '/api/events', {
+    signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store', headers: { Accept: 'text/event-stream' },
+  });
+  if (response.status !== 200 || !response.body || response.headers.get('Content-Type')?.split(';')[0] !== 'text/event-stream') {
+    throw new Error('无法连接事件流。');
+  }
+  opened();
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let pending = '';
+  let data = '';
+  let type = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || signal.aborted) return;
+      pending += value;
+      let offset = 0;
+      for (let end; (end = pending.indexOf('\n', offset)) !== -1; offset = end + 1) {
+        const line = pending.slice(offset, pending[end - 1] === '\r' ? end - 1 : end);
+        if (line.startsWith(':')) keepAlive();
+        else if (line.startsWith('data:')) data += line.slice(line[5] === ' ' ? 6 : 5) + '\n';
+        else if (line.startsWith('event:')) type = line.slice(6).trim();
+        else if (!line) {
+          let event: AgentEvent | undefined;
+          if (type !== 'heartbeat' && data) {
+            try { event = JSON.parse(data) as AgentEvent; } catch { /* Ignore malformed frames. */ }
+          }
+          if (type === 'heartbeat' || event?.type === 'heartbeat') keepAlive();
+          else if (event && eventTypes.includes(event.type) && Number.isSafeInteger(event.seq) &&
+              event.seq > seq && event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)) {
+            keepAlive();
+            seq = event.seq;
+            receive(event);
+          }
+          data = type = '';
+        }
+        if (data.length > 4 * 2 ** 20) throw new Error('事件超出大小上限。');
+      }
+      pending = pending.slice(offset);
+      if (pending.length > 4 * 2 ** 20) throw new Error('事件超出大小上限。');
+    }
+  } finally { reader.releaseLock(); }
+}
+
+export function watchEvents(
+  receive: (event: AgentEvent) => void, connected: (live: boolean) => void,
+  recover: (signal: AbortSignal) => Promise<void>, since = 0,
+) {
+  let active: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
-  let idle: ReturnType<typeof setTimeout> | undefined;
-  let seq = since;
   let delay = 500;
   let closed = false;
 
-  function open() {
-    const current = new EventSource(`/api/events?since=${seq}`);
-    source = current;
-    const retryConnection = () => {
-      if (closed || source !== current) return;
-      current.close();
-      source = undefined;
+  async function open(reconnecting: boolean) {
+    const attempt = active = new AbortController();
+    let idle: ReturnType<typeof setTimeout> | undefined;
+    const watchdog = () => {
       clearTimeout(idle);
-      connected(false);
-      retry = setTimeout(open, delay);
-      delay = Math.min(delay * 2, 15_000);
+      idle = setTimeout(() => attempt.abort(), 45_000);
     };
-    const keepAlive = () => {
+    watchdog();
+    try {
+      if (reconnecting) await recover(attempt.signal);
+      attempt.signal.throwIfAborted();
+      await streamEvents(attempt.signal, reconnecting ? 0 : since, receive, () => {
+        watchdog();
+        connected(true);
+      }, () => { delay = 500; watchdog(); });
+    } catch {
+      // In particular, 409 means replay is unavailable. The next request has no cursor.
+    } finally {
       clearTimeout(idle);
-      idle = setTimeout(retryConnection, 45_000);
-    };
-    const message = (raw: MessageEvent<string>) => {
-      if (closed || source !== current) return;
-      let event: AgentEvent;
-      try { event = JSON.parse(raw.data) as AgentEvent; } catch { return; }
-      if (!event || !eventTypes.includes(event.type) || !Number.isSafeInteger(event.seq) ||
-          event.seq < 0 || !event.payload || typeof event.payload !== 'object' || Array.isArray(event.payload)) return;
-      keepAlive();
-      delay = 500;
-      if (event.seq <= seq) return;
-      seq = event.seq;
-      receive(event);
-    };
-    current.onopen = () => {
-      if (!closed && source === current) { keepAlive(); connected(true); }
-    };
-    current.onerror = retryConnection;
-    current.onmessage = message;
-    for (const type of eventTypes) current.addEventListener(type, message);
+      attempt.abort();
+      if (!closed) {
+        connected(false);
+        retry = setTimeout(() => void open(true), delay);
+        delay = Math.min(delay * 2, 15_000);
+      }
+    }
   }
 
-  open();
-  return () => { closed = true; clearTimeout(retry); clearTimeout(idle); source?.close(); };
+  void open(false);
+  return () => { closed = true; clearTimeout(retry); active?.abort(); };
 }
 
 export const CHUNK_SIZE = 8 * 2 ** 20;

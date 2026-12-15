@@ -7,7 +7,7 @@ import secrets
 import stat
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .fs import Directory, Part, sweep_part
@@ -27,7 +27,7 @@ class _Session:
     touched: float
     received: int = 0
     busy: bool = False
-    cancel_pending: bool = False
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 class DropSessionStore:
@@ -56,7 +56,7 @@ class DropSessionStore:
 
     def _lookup(self, session_id):
         session = self._sessions.get(session_id)
-        if session is None or session.cancel_pending:
+        if session is None or session.cancel_event.is_set():
             raise DropError(404, "Unknown session")
         if not session.busy and self.clock() - session.touched >= self.idle_seconds:
             self._discard(session_id)
@@ -112,9 +112,8 @@ class DropSessionStore:
         try:
             left = size
             while left:
-                with self._lock:
-                    if session.cancel_pending:
-                        raise DropError(409, "Session canceled")
+                if session.cancel_event.is_set():
+                    raise DropError(409, "Session canceled")
                 count = min(left, BUFFER_SIZE)
                 try:
                     data = source.read(count)
@@ -132,7 +131,7 @@ class DropSessionStore:
             completed = True
         finally:
             with self._lock:
-                if session.cancel_pending:
+                if session.cancel_event.is_set():
                     self._discard(session_id)
                 else:
                     if completed:
@@ -145,7 +144,7 @@ class DropSessionStore:
                     session.touched = self.clock()
                     session.busy = False
 
-        if session.cancel_pending:
+        if session.cancel_event.is_set():
             raise DropError(409, "Session canceled")
         return 200, dict(ok=True, session_id=session_id, received=offset + size, size=session.size)
 
@@ -176,7 +175,7 @@ class DropSessionStore:
             session = self._sessions.get(session_id)
             if session is not None:
                 if session.busy:
-                    session.cancel_pending = True
+                    session.cancel_event.set()
                 elif not self._discard(session_id):
                     raise DropError(500, "Could not remove partial file")
         return 200, {"ok": True}
@@ -186,7 +185,7 @@ class DropSessionStore:
         for session_id, session in tuple(self._sessions.items()):
             if self._closing or (not session.busy and now - session.touched >= self.idle_seconds):
                 if session.busy:
-                    session.cancel_pending = True
+                    session.cancel_event.set()
                 else:
                     self._discard(session_id)
 
@@ -196,18 +195,26 @@ class DropSessionStore:
             self._reap_sessions()
             if not self.scan_orphans:
                 return
-            live = {session.part.name for session in self._sessions.values()}
-            cutoff = time.time() - self.idle_seconds
-            try:
-                with Directory(self.directory) as directory, os.scandir(directory.scan_path) as entries:
-                    for entry in entries:
-                        if entry.name not in live and _PART_NAME.fullmatch(entry.name):
-                            try:
+            live = {session.part.name.lower() for session in self._sessions.values()}
+        cutoff = time.time() - self.idle_seconds
+        try:
+            with Directory(self.directory) as directory, os.scandir(directory.scan_path) as entries:
+                for entry in entries:
+                    name = entry.name.lower()
+                    if name not in live and _PART_NAME.fullmatch(entry.name):
+                        try:
+                            # Exclude same-store creations after the snapshot; sweep_part
+                            # independently checks age, file identity and handle exclusivity.
+                            if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                                continue
+                            with self._lock:
+                                if any(s.part.name.lower() == name for s in self._sessions.values()):
+                                    continue
                                 sweep_part(directory, entry.name, cutoff)
-                            except OSError:
-                                pass
-            except OSError:
-                pass
+                        except OSError:
+                            pass
+        except OSError:
+            pass
 
 
 def recent_files(root, *, limit=25, scan_limit=20000, budget_seconds=0.2) -> tuple[list[dict], bool]:

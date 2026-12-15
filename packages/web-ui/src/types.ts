@@ -112,4 +112,4 @@ export interface ThemeConfig {
   node_icons?: Record<string, string>;
 }
 export type ThemeUploadKind = 'wallpaper' | 'node_icon';
-export interface ThemeUploadResponse { ok?: boolean; url?: string; theme?: ThemeConfig }
+export interface ThemeUploadResponse { ok: true; url: string; theme: ThemeConfig }

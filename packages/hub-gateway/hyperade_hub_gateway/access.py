@@ -5,7 +5,7 @@ import hashlib
 import hmac
 import re
 import time
-from threading import Lock
+from threading import Event, Lock
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -52,6 +52,7 @@ class AccessVerifier:
         self.enabled, self.issuer, self.aud, self.email = enabled, issuer, aud, owner_email
         self.fetch, self.clock, self.ttl = fetcher or _fetch, clock, max(1, min(3600, cache_ttl))
         self.keys, self.expiry, self.refresh, self.lock = {}, 0, float("-inf"), Lock()
+        self.inflight = None
         if enabled:
             url = urlsplit(issuer)
             if (url.scheme != "https" or not url.hostname or url.username is not None
@@ -61,28 +62,45 @@ class AccessVerifier:
     def _key(self, kid):
         with self.lock:
             now = self.clock()
-            if now >= self.expiry:
-                self.keys = {}
-            if kid not in self.keys and now >= self.refresh:
-                self.refresh = now + 5  # A burst of unknown kids cannot force repeated fetches.
-                keys = {}
-                records = self.fetch(self.issuer.rstrip("/") + "/cdn-cgi/access/certs")["keys"]
-                if not isinstance(records, list) or len(records) > 32:
-                    raise ValueError("Invalid JWKS")
-                for row in records:
-                    if (row.get("kty") != "RSA" or row.get("alg", "RS256") != "RS256"
-                            or row.get("use", "sig") != "sig"):
-                        continue
-                    name, n, e = row["kid"], row["n"], row["e"]
-                    if not isinstance(name, str) or not 1 <= len(name) <= 128 or name in keys:
-                        raise ValueError("Invalid or duplicate key ID")
-                    if not isinstance(n, str) or len(n) > 1366 or not isinstance(e, str) or len(e) > 6:
-                        continue
-                    n, e = (int.from_bytes(_b64(part), "big") for part in (n, e))
-                    if 2048 <= n.bit_length() <= 8192 and n % 2 and 3 <= e <= 0xffffffff and e % 2:
-                        keys[name] = n, e
-                self.keys, self.expiry = keys, now + self.ttl
-            return self.keys.get(kid)
+            if now < self.expiry and kid in self.keys:
+                return self.keys[kid]
+            flight = self.inflight
+            leader = flight is None and now >= self.refresh
+            if leader:
+                self.inflight = flight = Event()
+                self.refresh = now + 5  # Throttle unknown kids even after a failed fetch.
+        if leader:
+            try:
+                keys = self._fetch_keys()
+                with self.lock:
+                    self.keys, self.expiry = keys, self.clock() + self.ttl
+            finally:
+                with self.lock:
+                    self.inflight = None
+                    flight.set()
+        elif flight is not None:
+            flight.wait(3)
+        with self.lock:
+            return self.keys.get(kid) if self.clock() < self.expiry else None
+
+    def _fetch_keys(self):
+        keys = {}
+        records = self.fetch(self.issuer.rstrip("/") + "/cdn-cgi/access/certs")["keys"]
+        if not isinstance(records, list) or len(records) > 32:
+            raise ValueError("Invalid JWKS")
+        for row in records:
+            if (row.get("kty") != "RSA" or row.get("alg", "RS256") != "RS256"
+                    or row.get("use", "sig") != "sig"):
+                continue
+            name, n, e = row["kid"], row["n"], row["e"]
+            if not isinstance(name, str) or not 1 <= len(name) <= 128 or name in keys:
+                raise ValueError("Invalid or duplicate key ID")
+            if not isinstance(n, str) or len(n) > 1366 or not isinstance(e, str) or len(e) > 6:
+                continue
+            n, e = (int.from_bytes(_b64(part), "big") for part in (n, e))
+            if 2048 <= n.bit_length() <= 8192 and n % 2 and 3 <= e <= 0xffffffff and e % 2:
+                keys[name] = n, e
+        return keys
 
     def verify(self, token):
         if not self.enabled or not isinstance(token, str) or not 0 < len(token) <= 16384:

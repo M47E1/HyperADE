@@ -1,7 +1,7 @@
 """Codex app-server projection of the shared adapter contract."""
 
+import json
 import os
-import shutil
 import stat
 import subprocess
 from collections import OrderedDict
@@ -20,6 +20,7 @@ from hyperade_adapter_base import (
     IdempotencyLedger,
     strict_json_loads,
 )
+from hyperade_adapter_base.discovery import find_cli
 
 from .rpc import MAX_LINE, RpcConnection
 
@@ -28,6 +29,59 @@ APPROVALS = {
     "item/tool/requestUserInput",
 }
 UNCERTAIN = {"disconnected", "timed_out", "protocol_error"}
+MAX_DELTA_EVENT, MAX_STRUCTURED_EVENT = 32 << 10, 256 << 10
+_SSE_OVERHEAD = 4096  # Envelope, bounded thread ID and SSE framing.
+_SUMMARY_FIELDS = ("threadId", "turnId", "turn_id", "itemId", "request_id", "method", "status", "code")
+
+
+def _json_size(value):
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _wire_text(value):
+    return isinstance(value, str) and 0 < len(value) <= 1024 and value.strip() and _json_size(value) <= 1024
+
+
+def _receipt_field(reply, key, field, default=None):
+    record = reply.get(key) if isinstance(reply, dict) else None
+    value = record.get(field, default) if isinstance(record, dict) else None
+    if not _wire_text(value):
+        raise AdapterError(502, "protocol_error", f"Invalid Codex {key}.{field} receipt")
+    return value
+
+
+def _summary_fields(payload):
+    return {key: payload[key] for key in _SUMMARY_FIELDS if _wire_text(payload.get(key))}
+
+
+def _bounded_payload(payload):
+    if _json_size(payload) <= MAX_STRUCTURED_EVENT - _SSE_OVERHEAD:
+        return payload
+    return dict(_summary_fields(payload), truncated=True)
+
+
+def _delta_payloads(params):
+    text = params.get("delta")
+    if not isinstance(text, str):
+        raise ValueError("Invalid Codex delta")
+    payload = dict(params, turn_id=params.get("turnId"))
+    limit = MAX_DELTA_EVENT - _SSE_OVERHEAD
+    if len(text) <= limit and _json_size(payload) <= limit:
+        yield payload
+        return
+    small = _summary_fields(payload)
+    budget = limit - _json_size(dict(small, delta=""))
+    start, width = 0, budget
+    while start < len(text):
+        piece = text[start:start + width]
+        size = _json_size(piece)
+        if size > budget:
+            width = max(1, len(piece) * budget // size)
+            continue
+        yield dict(small, delta=piece)
+        start += len(piece)
+    if not text:
+        yield dict(small, delta="")
 
 
 class CodexAdapter:
@@ -38,7 +92,7 @@ class CodexAdapter:
     }
 
     def __init__(self, node_id="local", *, exe=None, codex_home=None, spawn=None, timeout=15):
-        self.exe = os.fspath(exe) if exe is not None else shutil.which("codex")
+        self.exe = find_cli("codex", exe)
         self.home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         self.spawn, self.timeout = spawn or subprocess.Popen, timeout
         if codex_home is not None:
@@ -85,7 +139,7 @@ class CodexAdapter:
                                             else path for path, value in items.items())
                             elif isinstance(items, list):
                                 rows.extend(items)
-        except (OSError, ValueError, AdapterError, RecursionError):
+        except (OSError, ValueError):
             pass
         conn = self.conn
         if not self.closed and conn and conn.ready and conn.alive:
@@ -201,28 +255,38 @@ class CodexAdapter:
                         break
                 else:
                     raise AdapterError(400, "invalid_request", "Unknown workspace")
+            dispatched = False
             try:
                 if req.thread_id:
                     thread = conn.call("thread/resume", dict(params, threadId=req.thread_id, excludeTurns=True))
                 else:
                     thread = conn.call("thread/start", params)
-                tid = thread["thread"]["id"]
+                tid = _receipt_field(thread, "thread", "id")
                 params = dict(params, threadId=tid, input=inputs)
                 for key in ("model", "effort"):
                     if (value := getattr(req, key)) is not None:
                         params[key] = value
-                turn = conn.call("turn/start", params)["turn"]
+                # Reserve the request ID before handing the write to the transport.
+                # Any unexpected failure must leave a non-replayable record behind.
+                if req.request_id:
+                    self.ledger.put(req.request_id, AdapterError(
+                        503, "disconnected", "Codex turn receipt is uncertain"))
+                dispatched = True
+                reply = conn.call("turn/start", params)
+                turn = _receipt_field(reply, "turn", "id")
+                status = _receipt_field(reply, "turn", "status", "inProgress")
             except AdapterError as exc:
-                if req.request_id and exc.code in UNCERTAIN:
+                if req.request_id and (dispatched or exc.code in UNCERTAIN):
                     self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
                 raise
-            with self.state_lock:
-                self._started(conn, tid, turn["id"])
-                if not conn.alive and self.active.get(tid) == (conn, turn["id"]):
-                    self._ended(conn, tid, turn["id"], "failed", {"code": "disconnected"})
-            result = {"thread_id": tid, "turn_id": turn["id"], "status": turn.get("status", "inProgress")}
+            result = {"thread_id": tid, "turn_id": turn, "status": status}
             if req.request_id:
                 self.ledger.put(req.request_id, result)
+            with self.state_lock:
+                if not self.closed:
+                    self._started(conn, tid, turn)
+                    if not conn.alive and self.active.get(tid) == (conn, turn):
+                        self._ended(conn, tid, turn, "failed", {"code": "disconnected"})
             return dict(result)
 
     def steer_or_stop(self, thread_id, action, text=""):
@@ -290,21 +354,30 @@ class CodexAdapter:
             if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
                 del self.approvals[req]
         kind = "turn.completed" if status == "completed" else "turn.failed"
-        self.events.publish(kind, dict(payload, turn_id=turn, status=status), thread_id=tid)
+        self.events.publish(kind, _bounded_payload(dict(payload, turn_id=turn, status=status)), thread_id=tid)
         self._updated(tid)
 
     def _message(self, conn, msg):
         method, p = msg["method"], msg.get("params") or {}
         tid = p.get("threadId") or (p.get("thread") or {}).get("id")
-        if "id" in msg and (method not in APPROVALS or not isinstance(tid, str)):
+        if "id" in msg and (method not in APPROVALS or not _wire_text(tid)):
             conn.send({"id": msg["id"], "error": {"code": -32601, "message": "Method not supported"}})
+            return
+        if tid is not None and not _wire_text(tid):
+            raise ValueError("Invalid Codex thread ID")
+        if "id" not in msg and method == "item/agentMessage/delta" and tid:
+            for payload in _delta_payloads(p):
+                with self.state_lock:
+                    if self.closed or not conn.alive:
+                        return
+                    self.events.publish("turn.delta", payload, thread_id=tid)
             return
         with self.state_lock:
             if self.closed or not conn.alive:
                 return
             if "id" in msg:
                 key = uuid4().hex
-                payload = dict(p, request_id=key, method=method)
+                payload = _bounded_payload(dict(p, request_id=key, method=method))
                 self.approvals[key] = (conn, tid, msg["id"], payload)
                 self.events.publish("turn.approval_required", payload, thread_id=tid)
                 self._updated(tid)
@@ -314,24 +387,25 @@ class CodexAdapter:
                         del self.approvals[key]
                         self._updated(tid)
             elif method == "turn/started" and tid:
-                self._started(conn, tid, p["turn"]["id"])
+                self._started(conn, tid, _receipt_field(p, "turn", "id"))
             elif method == "turn/completed" and tid:
-                turn = p["turn"]
+                turn = _receipt_field(p, "turn", "id")
+                status = _receipt_field(p, "turn", "status")
                 if tid not in self.active:
-                    self._started(conn, tid, turn["id"])
-                self._ended(conn, tid, turn["id"], turn["status"], p)
+                    self._started(conn, tid, turn)
+                self._ended(conn, tid, turn, status, p)
             elif method == "error" and not p.get("willRetry"):
-                if tid and p.get("turnId"):
+                if tid and _wire_text(p.get("turnId")):
                     self._ended(conn, tid, p["turnId"], "failed", p)
                 else:
-                    self.events.publish("turn.failed", p, thread_id=tid)
-            elif method == "item/agentMessage/delta" and tid:
-                self.events.publish("turn.delta", dict(p, turn_id=p.get("turnId")), thread_id=tid)
+                    self.events.publish("turn.failed", _bounded_payload(p), thread_id=tid)
             elif method.startswith("thread/") and tid:
                 self._updated(tid)
 
     def _lost(self, conn, code):
         with self.state_lock:
+            if self.closed:
+                return
             self._invalidate()
             for tid, (owner, turn) in list(self.active.items()):
                 if owner is conn:
@@ -345,9 +419,12 @@ class CodexAdapter:
 
     def close(self):
         with self.connect_lock:
-            if self.closed:
-                return
-            self.closed = True
+            with self.state_lock:
+                if self.closed:
+                    return
+                self.closed = True
+                self.active.clear()
+                self.approvals.clear()
             if self.conn:
                 self.conn.close()
                 self.conn = None

@@ -1,8 +1,9 @@
+import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { answerApproval, controlTurn, errorText, readAgent, readThread, readThreads, readWorkspaces, startTurn } from '../api';
 import { AgentIcon, SendIcon, StopIcon } from '../icons';
-import { agentLabel, beginWrite, dismissApproval, getState, getThreadState, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
-import type { LiveThread, Selection } from '../state';
+import { agentLabel, beginWrite, dismissApproval, eventVersion, getListRevision, getState, getThreadState, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MeshAdapter, Message, ThreadsPage, Workspace } from '../types';
 import { Notice, PageHeading } from '../ui';
 import { Artifacts, Markdown, useArtifactPreview } from './Markdown';
@@ -10,14 +11,15 @@ import { Artifacts, Markdown, useArtifactPreview } from './Markdown';
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 
-function visibleMessages(live: LiveThread): Message[] {
-  const rows = [...(live.detail?.messages ?? [])];
+function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: { id: string; text: string }[]) {
+  if (!prompt && !messages.length) return history ?? [];
+  const rows = [...(history ?? [])];
   let lastUser = rows.length - 1;
   while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
-  const needsPrompt = Boolean(live.prompt && live.prompt !== rows[lastUser]?.text);
-  if (needsPrompt && live.prompt) rows.push({ role: 'user', text: live.prompt });
+  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
+  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
   let from = needsPrompt ? rows.length : lastUser + 1;
-  for (const message of live.messages) {
+  for (const message of messages) {
     const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === message.id ||
       (row.text && (row.text.startsWith(message.text) || message.text.startsWith(row.text)))));
     if (index < 0) { rows.push({ ...message, role: 'assistant' }); from = rows.length; }
@@ -28,6 +30,13 @@ function visibleMessages(live: LiveThread): Message[] {
   }
   return rows;
 }
+
+const MessageRow = memo(({ role, text, target, preview }: Pick<Message, 'role' | 'text'> & {
+  target: AgentTarget; preview: (url: string, label: string) => void;
+}) => <article class={`message ${role === 'user' ? 'user-message' : ''}`}>
+  <span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : agentLabel[target.adapter]}</span>
+  {role === 'assistant' ? <Markdown text={text} node={target.node} preview={preview}/> : <div class="prose-line">{text}</div>}
+</article>);
 
 function ApprovalCard({ approval, busy, answer }: { approval: Approval; busy: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
@@ -68,7 +77,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
 }) {
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
-  const connection = useStore(state => state.connection);
+  const recovery = useStore(state => state.recovery);
+  const listRevision = useStore(state => getListRevision(state, target));
   const [page, setPage] = useState<ThreadsPage>();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [health, setHealth] = useState<AgentHealth>();
@@ -76,7 +86,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [workspaceError, setWorkspaceError] = useState('');
   const [detailError, setDetailError] = useState('');
   const [actionError, setActionError] = useState('');
-  const [refresh, setRefresh] = useState(0);
+  const [listRefresh, setListRefresh] = useState(0);
+  const [detailRefresh, setDetailRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
   const [more, setMore] = useState(false);
   const [draft, setDraft] = useState('');
@@ -87,7 +98,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const feed = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
-  const rows = useMemo(() => visibleMessages(live), [live]);
+  const history = live.detail?.messages;
+  const rows = useMemo(() => visibleMessages(history, live.prompt, live.messages), [history, live.prompt, live.messages]);
+  const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
+    [live.detail?.artifacts, live.artifacts]);
   const thread = selection.thread;
 
   useEffect(() => {
@@ -97,8 +111,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     void readWorkspaces(target, signal).then(value => { if (!signal.aborted) setWorkspaces(value); })
       .catch(error => { if (!signal.aborted) setWorkspaceError(errorText(error)); });
     void readAgent(target, signal).then(value => { if (!signal.aborted) setHealth(value); }).catch(() => {});
-    return () => { abort.abort(); moreRead.current?.abort(); };
-  }, [refresh, connection === 'live']);
+    return () => abort.abort();
+  }, [recovery]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -107,7 +121,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     void readThreads(target, signal).then(value => { if (!signal.aborted) setPage(value); })
       .catch(error => { if (!signal.aborted) setListError(errorText(error)); });
     return () => { abort.abort(); moreRead.current?.abort(); };
-  }, [refresh, connection === 'live', live.revision]);
+  }, [listRefresh, recovery, listRevision]);
 
   useEffect(() => {
     pinned.current = true;
@@ -121,14 +135,14 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     if (!thread) { setLoading(false); return; }
     const abort = new AbortController();
     const signal = abort.signal;
-    const since = getThreadState(getState(), key).seq;
+    const readAt = eventVersion();
     setLoading(true);
     void readThread(target, thread, signal).then(detail => {
-      if (!signal.aborted) saveDetail(key, detail, since, epoch);
+      if (!signal.aborted) saveDetail(key, detail, readAt, epoch);
     }).catch(error => { if (!signal.aborted) setDetailError(errorText(error)); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [key, live.revision, refresh, connection === 'live']);
+  }, [key, live.revision, detailRefresh]);
 
   useEffect(() => { if (pinned.current && feed.current) feed.current.scrollTop = feed.current.scrollHeight; }, [rows, live.approvals]);
 
@@ -155,8 +169,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     finally { end?.(); lock.current = false; setBusy(''); }
   }
 
-  const listed = page?.threads.filter(row => !selection.workspace || row.workspace_id === selection.workspace);
-  const listedThread = page?.threads.find(row => row.id === thread);
+  const listed = useMemo(() => page?.threads.filter(row => !selection.workspace || row.workspace_id === selection.workspace), [page, selection.workspace]);
+  const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
   const running = Boolean(thread && (live.running ?? listedThread?.running));
   const steer = running && (health?.capabilities?.steer ?? agent?.capabilities?.steer ?? target.adapter === 'codex');
   const unavailable = offline || (agent?.online ?? health?.online) === false;
@@ -174,13 +188,12 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
         const context = JSON.stringify([selection, prompt]);
         if (retryId.current?.context !== context) retryId.current = { context, id: newId() };
         const request = retryId.current.id;
-        let since = -1;
-        for (const row of getState().threads.values()) since = Math.max(since, row.seq);
+        const readAt = eventVersion();
         const receipt = await startTurn(target, { prompt, thread_id: thread || undefined,
           workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined, request_id: request });
         if (!receipt?.thread_id) throw new Error('未收到有效的发送回执，重试将沿用同一请求编号。');
         if (getState().epoch !== epoch) return;
-        const id = saveReceipt(target, receipt, prompt, request, since);
+        const id = saveReceipt(target, receipt, prompt, request, readAt);
         if (sameSelection(getState().selection, selection)) choose(id);
       }
       if (sameSelection(getState().selection, selection)) { retryId.current = undefined; setDraft(''); }
@@ -201,7 +214,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           <summary>会话</summary>
           <div class="row spread history-tools">
             <button type="button" disabled={Boolean(busy)} onClick={() => choose('')} class={!thread ? 'selected' : ''}>新会话</button>
-            <button type="button" onClick={() => setRefresh(value => value + 1)}>刷新</button>
+            <button type="button" onClick={() => setListRefresh(value => value + 1)}>刷新列表</button>
           </div>
           {listError ? <Notice error>{listError}</Notice> : !page ? <p class="muted">正在读取会话…</p> : null}
           <div class="thread-list">
@@ -222,14 +235,13 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
-          {detailError && <Notice error>{detailError}</Notice>}
+          {detailError && <div class="row wrap"><Notice error>{detailError}</Notice>
+            <button type="button" onClick={() => setDetailRefresh(value => value + 1)}>重试读取消息</button>
+          </div>}
           {loading && !live.detail && <Notice>正在读取消息…</Notice>}
           {!rows.length && !loading && !detailError && <div class="empty">{thread ? '还没有消息。' : '输入第一条指令，开启会话。'}</div>}
-          {rows.map((row, index) => <article class={`message ${row.role === 'user' ? 'user-message' : ''}`} key={index}>
-            <span class="message-author">{row.role === 'user' ? '你' : row.role === 'system' ? '系统' : agentLabel[target.adapter]}</span>
-            {row.role === 'assistant' ? <Markdown text={row.text} node={target.node} preview={artifact.open}/> : <div class="prose-line">{row.text}</div>}
-          </article>)}
-          <Artifacts artifacts={[...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()]} node={target.node} preview={artifact.open}/>
+          {rows.map((row, index) => <MessageRow key={index} role={row.role} text={row.text} target={target} preview={artifact.open}/>)}
+          <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} answer={decision => void act('approval', async () => {
             await answerApproval(target, thread, approval.request_id, decision);
             dismissApproval(key, approval.request_id, epoch);
@@ -260,6 +272,7 @@ export default function CommanderView() {
   const epoch = useStore(state => state.epoch);
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
+  const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
   return <section class="page stack">
     <PageHeading index="01 · COMMANDER" title="指挥台">在同一个会话面板里切换节点与代理，查看实时回复和审批。</PageHeading>
@@ -280,7 +293,7 @@ export default function CommanderView() {
         {node.adapters.map(({ id, online }) => <button key={id} type="button" class="pill" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentLabel[id]}{online === false ? ' · 离线' : ''}</button>)}
       </div>}
     </div>
-    {node && adapter ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={{ node: node.id, adapter }} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>
+    {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>
       : <div class="empty panel">请先在 <a href="#mesh">节点组网</a> 中配对至少一个启用代理的节点。</div>}
   </section>;
 }

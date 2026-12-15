@@ -8,8 +8,10 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from threading import Event, Thread
 from time import monotonic, sleep
+from unittest.mock import patch
 
 from hyperade_adapter_agy_acp import AgyAcpAdapter
+from hyperade_adapter_agy_acp.transport import MAX_LINE
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
 
 
@@ -172,6 +174,19 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertEqual([r["text"] for r in adapter.get_thread("tail")["messages"]], ["fresh", "Answer"])
         self.assertEqual(self.fake.argv, [])
 
+    def test_complete_oversized_line_is_skipped_after_partial_append(self):
+        adapter = self.make_adapter()
+        first = b'{"type":"USER_INPUT","text":"First"}\n'
+        path = self._write("oversized", first + b"x" * (MAX_LINE + 65_536))
+        self.assertEqual([row["text"] for row in adapter.get_thread("oversized")["messages"]], ["First"])
+        self.assertEqual(adapter.store.cache["oversized"][0], len(first))
+        with path.open("ab") as out:
+            out.write(b'\n{"type":"PLANNER_RESPONSE","text":"After"}\n')
+        for _ in range(2):
+            self.assertEqual([row["text"] for row in adapter.get_thread("oversized")["messages"]],
+                             ["First", "After"])
+            self.assertEqual(adapter.store.cache["oversized"][0], path.stat().st_size)
+
     def test_rejects_path_traversal_and_hard_link_even_after_caching(self):
         adapter = self.make_adapter()
         td = adapter.get_thread("saved-1")
@@ -208,8 +223,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertFalse(adapter.health()["connected"])
         self.fake.hold = self.fake.ask_client = True
         tid = adapter.start_turn(TurnRequest("Hello", thread_id="saved-1"))["thread_id"]
-        self.assertEqual(self.fake.argv[0][1:], ["acp", "--app-data-dir", str(self.root),
-                                                 "--dangerously-skip-permissions"])
+        self.assertEqual(self.fake.argv[0][1:], ["acp", "--app-data-dir", str(self.root)])
         self.assertEqual(self.fake.received[0]["params"], {
             "protocolVersion": 1, "clientCapabilities": {},
             "clientInfo": {"name": "hyperade", "version": "0.1.0"},
@@ -231,6 +245,34 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                          ["agent_thought_chunk", "tool_call", "tool_call_update", "agent_message_chunk"])
         self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "Reply")
 
+    def test_permission_bypass_requires_explicit_opt_in(self):
+        adapter = self.make_adapter()
+        opted_in = AgyAcpAdapter(exe=sys.executable, app_data_dir=self.root, spawn=self.fake.spawn,
+                                 skip_permissions=True)
+        self.addCleanup(opted_in.close)
+        self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)
+        opted_in.client.connection()
+        self.assertEqual(self.fake.argv[0][-1], "--dangerously-skip-permissions")
+
+    @unittest.skipUnless(os.name == "nt", "Windows launcher discovery")
+    def test_windows_discovery_ignores_cwd_and_relative_paths(self):
+        self.make_adapter()
+        relative, trusted = self.root / "relative", self.root / "trusted"
+        relative.mkdir()
+        trusted.mkdir()
+        for directory in (self.root, relative, trusted):
+            (directory / "agy.exe").touch()
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            with patch.dict(os.environ, {"PATH": r".;relative", "PATHEXT": ".EXE"}):
+                self.assertIsNone(AgyAcpAdapter().exe)
+                self.assertIsNone(AgyAcpAdapter(exe="relative/agy.exe").exe)
+                with patch.dict(os.environ, {"PATH": f".;relative;{trusted}"}):
+                    self.assertEqual(Path(AgyAcpAdapter().exe), trusted / "agy.exe")
+        finally:
+            os.chdir(cwd)
+
     def test_strict_json_rejects_duplicate_keys(self):
         adapter = self.make_adapter()
         self.fake.malformed = True
@@ -242,10 +284,16 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
 
     def test_disconnect_never_replays_prompt(self):
         adapter = self.make_adapter()
+        old = adapter.client.connection()
         self.fake.drop = True
         req = TurnRequest("Only once", request_id="retry-key")
         accepted = adapter.start_turn(req)
         self._until(lambda: any(e.type == "turn.failed" for e in self._events(adapter)))
+        self._until(lambda: adapter.sessions[accepted["thread_id"]]["conn"] is None)
+        for worker in old.workers:
+            worker.join(timeout=2)
+        self.assertTrue(all(pipe.closed for pipe in (old.proc.stdin, old.proc.stdout, old.proc.stderr)))
+        self.assertTrue(old.outbox.empty())
         self.assertEqual(adapter.start_turn(req), accepted)
         self.assertEqual(len(self.fake.argv), 1)
         adapter.start_turn(TurnRequest("Separate request", thread_id=accepted["thread_id"]))
@@ -261,6 +309,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         with self.assertRaises(AdapterError) as error:
             adapter.start_turn(TurnRequest("hello"))
         self.assertEqual(error.exception.code, "auth_required")
+        self.assertEqual(error.exception.status, 503)
         self.fake.auth = False
         adapter.start_turn(TurnRequest("hello", model="chosen"))
         self._until(lambda: any(e.type == "turn.completed" for e in self._events(adapter)))

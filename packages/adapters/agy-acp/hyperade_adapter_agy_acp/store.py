@@ -8,7 +8,7 @@ from hashlib import blake2b
 from pathlib import Path
 from threading import Lock
 
-from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base import strict_json_loads
 
 from .transport import MAX_LINE
 
@@ -37,7 +37,7 @@ def _message(line):
             raw = "\n".join(part["text"] for part in raw if isinstance(part, dict)
                             and isinstance(part.get("text"), str))
         return {"role": role, "text": raw.strip()} if role and isinstance(raw, str) and raw.strip() else None
-    except (AdapterError, ValueError, TypeError, AttributeError, RecursionError):
+    except (ValueError, TypeError, AttributeError):
         return None
 
 
@@ -99,7 +99,20 @@ class TranscriptStore:
             offset, digest, cached = 0, blake2b(), ()
         rows = list(cached)
         while line := source.readline(MAX_LINE + 1):
-            if not line.endswith(b"\n") or len(line) > MAX_LINE:
+            if len(line) > MAX_LINE:
+                # Commit the discarded bytes to the prefix hash only at a newline.
+                skipped, candidate = 0, digest.copy()
+                while line:
+                    skipped += len(line)
+                    candidate.update(line)
+                    if line.endswith(b"\n"):
+                        offset, digest = offset + skipped, candidate
+                        break
+                    line = source.readline(65536)
+                if not line:
+                    break
+                continue
+            if not line.endswith(b"\n"):
                 break
             offset += len(line)
             digest.update(line)

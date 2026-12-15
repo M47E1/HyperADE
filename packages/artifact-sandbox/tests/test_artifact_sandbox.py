@@ -254,6 +254,22 @@ class ArtifactTests(unittest.TestCase):
         self.assertNotIn("/srv/", result)
         self.assertIn("[safe](https://example.org/output.txt)", result)
 
+    def test_repeated_links_share_capability_without_evicting_the_projection(self):
+        store = ArtifactStore([self.root], capacity=2)
+        first, repeated = self.write("first.png"), self.write("repeated.png")
+        text = f"![first](<{first.as_uri()}>)\n![again](<{repeated.as_uri()}>)"
+        projected = store.project_thread({"messages": [
+            {"role": "assistant", "text": text}, {"role": "assistant", "text": text.splitlines()[1]},
+        ]})
+        lines = projected["messages"][0]["text"].splitlines()
+        self.assertEqual(lines[1], projected["messages"][1]["text"])
+        for line in lines:
+            kind, token = line.removesuffix(">)").rsplit("/", 2)[-2:]
+            self.assertEqual(store.read(kind, token)[0], b"evidence")
+        self.assertIn(store.mint(repeated)[1], lines[1])
+        context = store.rewrite_markdown(text.splitlines()[1], extra_roots=[self.root])
+        self.assertNotEqual(context, lines[1])
+
     def test_lru_ttl_custom_prefix_and_wrong_token(self):
         now = [0]
         store = ArtifactStore([self.root], node_id="laptop-2", url_prefix="/api/artifacts/",
@@ -267,6 +283,7 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaises(ArtifactMissing):
                 store.read(kind, token)
         now[0] = 4
+        self.assertEqual(store.mint(self.root / "c.png"), c)
         self.assertEqual(store.read(c[0], c[2])[0], b"evidence")
         now[0] = 5
         with self.assertRaises(ArtifactMissing):

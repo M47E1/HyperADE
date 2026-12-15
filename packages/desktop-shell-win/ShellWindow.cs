@@ -75,17 +75,14 @@ internal sealed class ShellWindow : Window
         Loaded -= Start;
         try
         {
-            await backend.StartAsync(stopping.Token);
+            var backendReady = backend.StartAsync(stopping.Token);
+            var browserReady = InitializeBrowserAsync();
+            await Task.WhenAll(backendReady, browserReady);
             if (stopping.IsCancellationRequested) return;
-            var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.DataDirectory, "WebView2"),
-                new CoreWebView2EnvironmentOptions("--no-proxy-server"));
+            var browserUri = await backend.BrowserUriAsync(stopping.Token);
             if (stopping.IsCancellationRequested) return;
-            content.Children.Add(web);
-            await web.EnsureCoreWebView2Async(environment);
-            if (stopping.IsCancellationRequested) return;
-            Configure(web.CoreWebView2, environment);
             content.Children.RemoveAt(0);
-            web.CoreWebView2.Navigate(backend.Origin.AbsoluteUri);
+            web.CoreWebView2.Navigate(browserUri.AbsoluteUri);
         }
         catch (Exception ex)
         {
@@ -94,6 +91,16 @@ internal sealed class ShellWindow : Window
             MessageBox.Show(this, ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Error);
             Application.Current.Shutdown(1);
         }
+    }
+
+    private async Task InitializeBrowserAsync()
+    {
+        var environment = await CoreWebView2Environment.CreateAsync(null, Path.Combine(Program.DataDirectory, "WebView2"),
+            new CoreWebView2EnvironmentOptions("--no-proxy-server"));
+        if (stopping.IsCancellationRequested) return;
+        content.Children.Add(web);
+        await web.EnsureCoreWebView2Async(environment);
+        if (!stopping.IsCancellationRequested) Configure(web.CoreWebView2, environment);
     }
 
     private bool Trusted(string? uri) => uri?.StartsWith(backend.Origin.AbsoluteUri, StringComparison.Ordinal) == true;
@@ -106,13 +113,8 @@ internal sealed class ShellWindow : Window
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
         core.WebResourceRequested += (_, e) =>
         {
-            if (Trusted(e.Request.Uri) && backend.Token is { } token)
-                e.Request.Headers.SetHeader(Backend.TokenHeader, token);
-            else
-            {
-                if (e.Request.Headers.Contains(Backend.TokenHeader)) e.Request.Headers.RemoveHeader(Backend.TokenHeader);
+            if (!Trusted(e.Request.Uri))
                 e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
-            }
         };
         core.NavigationStarting += (_, e) =>
         {
@@ -129,7 +131,7 @@ internal sealed class ShellWindow : Window
         };
         core.WebMessageReceived += (_, e) =>
         {
-            if (!Trusted(e.Source) || !Trusted(core.Source) || backend.Token is null) return;
+            if (!backend.BrowserVerified || !Trusted(e.Source) || !Trusted(core.Source)) return;
             string message;
             try { message = e.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }

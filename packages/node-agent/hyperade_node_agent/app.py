@@ -2,11 +2,12 @@
 
 import logging
 import os
+import re
 import stat
 import tempfile
 from collections import deque
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict
 from ipaddress import ip_network
 from pathlib import Path
 from secrets import token_bytes
@@ -15,15 +16,20 @@ from time import monotonic
 
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
-from hyperade_adapter_base import AdapterError, normalize_turn_request
+from hyperade_adapter_base import AdapterError, AgentEvent, normalize_turn_request
 from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
 from hyperade_drop.protocol import clean_drop_name, plain_segment
+from hyperade_loopback_auth.fs import read_private, write_private
 
 from .plugins import PluginRegistry
+from .routes import dispatch, split_target
 
 MAX_MEDIA = 25 << 20
+MAX_MEDIA_TOTAL, MAX_MEDIA_FILES = 128 << 20, 64
+MAX_EVENT_FRAME = 512 << 10
 _LOG = logging.getLogger(__name__)
+_KEY_LOCK = Lock()
 
 def _default_data(node_id):
     setting, suffix = (("LOCALAPPDATA", "AppData/Local") if os.name == "nt" else ("XDG_STATE_HOME", ".local/state"))
@@ -41,19 +47,35 @@ def _read_state(path, limit):
     with path.open("rb") as stream:
         return stream.read(limit + 1)
 
-def _write_state(path, data, *, create=False):
+def _write_state(path, data):
     fd, staged = tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if create:
-            os.link(staged, path)
-        else:
-            os.replace(staged, path)
+        os.replace(staged, path)
     finally:
         Path(staged).unlink(missing_ok=True)
+
+def _node_seed(path, expected):
+    with _KEY_LOCK:
+        try:
+            raw = read_private(path)
+        except FileNotFoundError:
+            seed = token_bytes(32)
+        except ValueError:
+            # Preserve the existing POSIX identity when upgrading a private binary seed.
+            if os.name == "nt" or len(seed := _read_state(path, 32)) != 32:
+                raise
+        else:
+            if not re.fullmatch(rb"[0-9a-fA-F]{64}", raw):
+                raise ValueError("Invalid node identity file")
+            return bytes.fromhex(raw.decode("ascii"))
+        if expected is not None and expected != mesh.public_key_from_seed(seed, backend="pure-python"):
+            raise ValueError("Node public key does not match the seed")
+        write_private(path, seed.hex().encode("ascii"))
+        return seed
 
 class NodeEventBus:
     """Merge adapter events into a process-local, bounded replay window."""
@@ -62,23 +84,49 @@ class NodeEventBus:
         self.node_id = node_id
         self._condition = Condition()
         self._events = deque(maxlen=2048)
+        self._bytes = 0
         self._closed = False
         self._seq = 0
 
     def publish(self, adapter_id, event):
         if event.type == "heartbeat":
             return
+        value = event.to_dict()
+        value.pop("seq")
+        try:
+            data = wire.encode_json(dict(value, node_id=self.node_id, adapter_id=adapter_id))[1:]
+        except (ValueError, TypeError):
+            _LOG.warning("Ignoring an unserializable event for %s", adapter_id)
+            return
+        if len(data) >= MAX_EVENT_FRAME:
+            return
         with self._condition:
-            if not self._closed:
-                self._events.append(replace(event, seq=self._seq + 1, node_id=self.node_id,
-                                            adapter_id=adapter_id, payload=deepcopy(event.payload)))
-                self._seq += 1
-                self._condition.notify_all()
+            seq = self._seq + 1
+            prefix = b'id: %d\ndata: {"seq":%d,' % (seq, seq)
+            size = len(prefix) + len(data) + 2
+            if self._closed or size > MAX_EVENT_FRAME:
+                return
+            while len(self._events) == self._events.maxlen or self._bytes + size > 16 << 20:
+                self._bytes -= self._events.popleft()[2]
+            self._events.append((prefix, data, size))
+            self._seq, self._bytes = seq, self._bytes + size
+            self._condition.notify_all()
 
     def stream(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
-        if type(since_seq) is not int or since_seq < 0 or not 0 < heartbeat_seconds <= TIMEOUT_MAX:
-            raise ValueError("Invalid event cursor or heartbeat interval")
+        return (AgentEvent(**wire.decode_json(frame.partition(b"\ndata: ")[2])) if frame else None
+                for frame in self.frames(since_seq, heartbeat_seconds, stop_event))
 
+    def frames(self, since_seq, heartbeat_seconds, stop_event=None):
+        if not 0 < heartbeat_seconds <= TIMEOUT_MAX:
+            raise ValueError("Invalid heartbeat interval")
+        with self._condition:
+            if since_seq is None:
+                since_seq = self._seq
+            if type(since_seq) is not int or not self._seq - len(self._events) <= since_seq <= self._seq:
+                raise AdapterError(409, "event_cursor_out_of_window", "Event cursor is outside the replay window")
+        return self._stream(since_seq, heartbeat_seconds, stop_event)
+
+    def _stream(self, since_seq, heartbeat_seconds, stop_event):
         def stopped():
             return self._closed or (stop_event is not None and stop_event.is_set())
 
@@ -90,13 +138,15 @@ class NodeEventBus:
                     if remaining <= 0:
                         break
                     self._condition.wait(remaining if stop_event is None else min(0.1, remaining))
-                if stopped():
-                    return
                 unseen = self._seq - since_seq
-                event = self._events[max(0, len(self._events) - unseen)] if unseen > 0 else None
-            if event is not None:
-                since_seq = event.seq
-            yield deepcopy(event)
+                if stopped() or unseen > len(self._events):
+                    return
+                event = self._events[-unseen] if unseen else None
+            if event is None:
+                yield None
+            else:
+                since_seq += 1
+                yield event[0] + event[1] + b"\n\n"
 
     def close(self):
         with self._condition:
@@ -117,21 +167,14 @@ class NodeApp:
             if not is_plain_local(directory) or not _private(directory):
                 raise PermissionError("Node state directory must be private and local")
 
-        key_path = self.data_dir / "node.key"
-        new_key = False
-        if private_seed is None:
-            try:
-                private_seed = token_bytes(32) if os.name == "nt" else _read_state(key_path, 32)
-            except FileNotFoundError:
-                private_seed, new_key = token_bytes(32), True
-        derived = mesh.public_key_from_seed(private_seed, backend="pure-python")
         expected = mesh.parse_public_key(public_key) if isinstance(public_key, str) else public_key
+        if private_seed is None:
+            private_seed = _node_seed(self.data_dir / "node.key", expected)
+        derived = mesh.public_key_from_seed(private_seed, backend="pure-python")
         if expected is not None and expected != derived:
             raise ValueError("Node public key does not match the seed")
         self.public_key = mesh.format_public_key(derived)
         self._pairing = mesh.PairingCodeManager(node_id, name, self.public_key)
-        if new_key:
-            _write_state(key_path, private_seed, create=True)
         self._peer_path = self.data_dir / "peers.json"
         try:
             self._peers = wire.decode_json(_read_state(self._peer_path, wire.DEFAULT_MAX_JSON_BYTES))
@@ -139,6 +182,7 @@ class NodeApp:
             self._peers = {}
         self._keys = {wire.validate_node_id(k): mesh.parse_public_key(v["public_key"]) for k, v in self._peers.items()}
         self._peer_lock = Lock()
+        self._media_lock = Lock()
         sessions = mesh.SessionStore()
         self._acceptor = mesh.SessionAcceptor(node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
@@ -250,9 +294,17 @@ class NodeApp:
     def agent_health(self, adapter_id):
         return self._adapter(adapter_id).health()
 
+    def adapter_metadata(self, adapter_id):
+        with self._lock:
+            if adapter_id not in self._health:
+                raise AdapterError(404, "not_found", "Unknown adapter")
+            return deepcopy(self._health[adapter_id])
+
     def list_workspaces(self, adapter_id):
         return self._adapter(adapter_id).list_workspaces()
     def list_threads(self, adapter_id, *, cursor=None, limit=40):
+        if adapter_id == "claude-code" and isinstance(cursor, str):
+            cursor = int(cursor)
         return self._adapter(adapter_id).list_threads(cursor=cursor, limit=limit)
     def get_thread(self, adapter_id, thread_id):
         return self.artifacts.project_thread(self._adapter(adapter_id).get_thread(thread_id))
@@ -267,13 +319,49 @@ class NodeApp:
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
+    def request(self, method, target, headers, body):
+        """Dispatch a trusted in-process request without HTTP transport authentication."""
+        return dispatch(self, method, *split_target(target), headers, body, cached_health=True)
+
+    def _check_media_quota(self, incoming):
+        if not is_plain_local(self._media):
+            raise PermissionError("Unsafe media vault")
+        count, size = 0, incoming
+
+        def scan(entries, *, uploads=False):
+            nonlocal count, size
+            for entry in entries:
+                info = os.lstat(entry.path)
+                if getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise PermissionError("Unsafe media entry")
+                if stat.S_ISDIR(info.st_mode) and uploads:
+                    with os.scandir(entry.path) as children:
+                        scan(children)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    count, size = count + 1, size + info.st_size
+                    if count >= MAX_MEDIA_FILES or size > MAX_MEDIA_TOTAL:
+                        raise DropError(413, "Media vault quota exceeded")
+                else:
+                    raise PermissionError("Unsafe media entry")
+
+        with os.scandir(self._media) as entries:
+            scan(entries, uploads=True)
+
     def save_media(self, filename, raw_bytes):
         if not isinstance(raw_bytes, bytes) or len(raw_bytes) > MAX_MEDIA:
             raise DropError(413, "Media exceeds size limit")
         name = clean_drop_name(filename)
-        directory = Path(tempfile.mkdtemp(prefix="upload-", dir=self._media))
-        with (directory / name).open("xb") as stream:
-            stream.write(raw_bytes)
+        with self._media_lock:
+            self._check_media_quota(len(raw_bytes))
+            directory = Path(tempfile.mkdtemp(prefix="upload-", dir=self._media))
+            path = directory / name
+            try:
+                with path.open("xb") as stream:
+                    stream.write(raw_bytes)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                directory.rmdir()
+                raise
         return {"media_id": directory.name, "name": name, "size": len(raw_bytes)}
 
     def read_artifact(self, kind, cap_id):

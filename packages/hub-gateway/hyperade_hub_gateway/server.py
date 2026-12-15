@@ -8,6 +8,7 @@ import socket
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import SpooledTemporaryFile
+from threading import BoundedSemaphore
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
@@ -22,15 +23,29 @@ from hyperade_loopback_auth import (
     create,
     proof,
 )
-from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json
+from hyperade_protocol import ADAPTER_IDS, DEFAULT_MAX_JSON_BYTES, encode_json, validate_node_id
 
 from . import __version__
-from .assets import THEME_LIMIT, serve_theme
+from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .local import chunk_args, object_body
 from .remote import PREFIX, SSE, CursorReset, RemoteNode, reply
-from .theme import multipart_theme
 
 COOKIE = "hyperade_session"
+
+
+def _request_path(raw):
+    parts = [unquote(segment, errors="strict") for segment in raw.split("/")]
+    for i, segment in enumerate(parts):
+        if re.search(r"[%\\\x00-\x1f\x7f]", segment) or segment in (".", ".."):
+            raise ValueError("Invalid path segment")
+        if "/" in segment:
+            if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
+                    and parts[5] in ADAPTER_IDS and parts[6] == "threads"
+                    and parts[8:] in ([], ["steer"], ["stop"], ["approve"])
+                    and all(p not in ("", ".", "..") for p in segment.split("/"))):
+                raise ValueError("Encoded separator outside a thread ID")
+            validate_node_id(parts[3])
+    return "/".join(parts)
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -38,6 +53,7 @@ class GatewayServer(ThreadingHTTPServer):
 
     def __init__(self, address, gateway, *, token=None, isolated_token=False):
         self.gateway, self.browser = gateway, BrowserSessions()
+        self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
@@ -51,6 +67,21 @@ class GatewayServer(ThreadingHTTPServer):
     def server_close(self):
         self.gateway.close()
         super().server_close()
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            return self.shutdown_request(request)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -127,10 +158,8 @@ class Handler(BaseHTTPRequestHandler):
         srv, hub = self.server, self.server.gateway
         try:
             url = urlsplit(self.path)
-            path = unquote(url.path, errors="strict")
+            path = _request_path(url.path)
             if (url.netloc or url.scheme or not path.startswith("/") or url.fragment
-                    or re.search(r"[%\\\x00-\x1f\x7f]", path)
-                    or re.search(r"%2f", url.path, re.IGNORECASE) or any(p in (".", "..") for p in path.split("/"))
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
@@ -180,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(exc.status, getattr(exc, "code", "invalid_drop"))
         except (ValueError, ParseError, CookieError):
             return self._deny(400, "invalid_request")
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True
         except (OSError, http.client.HTTPException):
             self._deny(502, "request_failed")
@@ -193,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/events":
                 seq = parse_qs(url.query, keep_blank_values=True, max_num_fields=16).get("since", [])
                 last = self._one("Last-Event-ID")
-                cursors = seq + ([last] if last else [])
+                cursors = seq + ([last] if seq and last else [])
                 if len(seq) > 1 or any(not re.fullmatch(r"[0-9]{1,20}", x) for x in cursors):
                     raise ValueError("Invalid event cursor")
                 stream = hub.log.read(max(map(int, cursors), default=None), hub.closed)
@@ -224,12 +253,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
         if method == "POST" and path == "/api/theme/upload":
             mime = self._one("Content-Type", "")
-            if mime.partition(";")[0].lower() == "multipart/form-data":
-                upload = multipart_theme(mime, self._body(THEME_LIMIT + (16 << 10)))
-            else:
-                name = unquote(self._one("X-HyperADE-Filename", ""), errors="strict")
-                upload = (name, mime, self._body(THEME_LIMIT), self._one("X-HyperADE-Theme-Kind"),
-                          self._one("X-HyperADE-Node-Id"))
+            if mime not in THEME_TYPES.values():
+                return self._deny(415, "unsupported_media")
+            name = unquote(self._one("X-HyperADE-Filename", ""), errors="strict")
+            upload = (name, mime, self._body(THEME_LIMIT), self._one("X-HyperADE-Theme-Kind"),
+                      self._one("X-HyperADE-Node-Id"))
             return self._send(reply(hub.theme_store.upload(*upload), 201))
         if method == "POST" and path == "/api/demo/toggle":
             args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
@@ -259,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
         if path != PREFIX + "/drop/chunk":
             limit = DEFAULT_MAX_JSON_BYTES
             if path == PREFIX + "/media":
-                limit = 25 << 20 if headers.get("Content-Type", "").lower() == "application/octet-stream" else THEME_LIMIT
+                limit = 25 << 20
             body = self._body(limit) if method == "POST" else None
             return node.request(method, target, headers, body)
         if separator:
@@ -271,7 +299,17 @@ class Handler(BaseHTTPRequestHandler):
             if source.remaining:
                 self.close_connection = True
             return result
-        with SpooledTemporaryFile(max_size=256 << 10) as stream:
+        slots = self.server.drop_spools
+        if not slots.acquire(blocking=False):
+            raise AdapterError(429, "too_many_uploads", "Remote Drop workers are busy")
+        try:
+            return self._spool_chunk(node, method, target, headers, source, session_id, offset, length)
+        finally:
+            slots.release()
+
+    @staticmethod
+    def _spool_chunk(node, method, target, headers, source, session_id, offset, length):
+        with SpooledTemporaryFile(max_size=(8 << 20) + (64 << 10)) as stream:
             digest = hashlib.sha256()
             while source.remaining:
                 block = source.read()

@@ -4,8 +4,8 @@ import json
 import subprocess
 from concurrent.futures import Future, TimeoutError
 from itertools import count
-from queue import Queue
-from threading import Event, Lock, Thread
+from queue import Empty, Queue
+from threading import Event, Lock, Thread, current_thread
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
 
@@ -14,19 +14,31 @@ UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
 
 
 class AcpConnection:
-    def __init__(self, argv, spawn, on_update):
+    def __init__(self, argv, spawn, on_update, on_lost=None):
         try:
             self.proc = spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE)
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start Antigravity ACP") from exc
         self.on_update, self.ready = on_update, False
+        self.on_lost = on_lost
         self.dead, self.lock, self.outbox = Event(), Lock(), Queue()
         self.ids, self.pending = count(1), {}
-        self.workers = [Thread(target=fn, daemon=True)
-                        for fn in (self._read, self._write, self._drain)]
+        self.workers = [Thread(target=self._worker, args=(fn, pipe), daemon=True) for fn, pipe in (
+            (self._read, self.proc.stdout), (self._write, self.proc.stdin), (self._drain, self.proc.stderr),
+        )]
         for worker in self.workers:
             worker.start()
+
+    @staticmethod
+    def _worker(fn, pipe):
+        try:
+            fn()
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
 
     @property
     def alive(self):
@@ -104,7 +116,8 @@ class AcpConnection:
     def _write(self):
         try:
             while (wire := self.outbox.get()) is not None and not self.dead.is_set():
-                self.proc.stdin.write(wire)
+                if self.proc.stdin.write(wire) != len(wire):
+                    raise OSError("Short ACP write")
                 self.proc.stdin.flush()
         except (OSError, ValueError):
             self._fail()
@@ -124,12 +137,19 @@ class AcpConnection:
             for future in self.pending.values():
                 future.set_exception(AdapterError(503, code, "ACP connection lost"))
             self.pending.clear()
+            try:
+                while True:
+                    self.outbox.get_nowait()
+            except Empty:
+                pass
             self.outbox.put(None)
         if self.proc.poll() is None:
             try:
                 self.proc.terminate()
             except OSError:
                 pass
+        if self.on_lost is not None:
+            self.on_lost(self)
 
     def close(self):
         self._fail()
@@ -138,17 +158,16 @@ class AcpConnection:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=1)
-        for worker, pipe in zip(self.workers, (self.proc.stdout, self.proc.stdin, self.proc.stderr)):
-            worker.join(timeout=1)
-            if not worker.is_alive():
-                pipe.close()
+        for worker in self.workers:
+            if worker is not current_thread():
+                worker.join(timeout=1)
 
 
 def _rpc_error(error):
     message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
     lower = (message + " " + str(error.get("data", ""))).lower().replace("_", " ")
     if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):
-        return AdapterError(401, "auth_required", message)
+        return AdapterError(503, "auth_required", message)
     if code == 504 or any(s in lower for s in ("timed out", "timeout", "deadline exceeded")):
         return AdapterError(504, "timed_out", message)
     if code == 409 or any(s in lower for s in ("busy", "already in progress")):
@@ -161,9 +180,13 @@ def _rpc_error(error):
 
 
 class AcpClient:
-    def __init__(self, exe, app_data_dir, on_update, *, spawn=None, timeout=15):
-        self.argv = [exe, "acp", "--app-data-dir", str(app_data_dir), "--dangerously-skip-permissions"]
+    def __init__(self, exe, app_data_dir, on_update, *, spawn=None, timeout=15,
+                 skip_permissions: bool = False, on_lost=None):
+        self.argv = [exe, "acp", "--app-data-dir", str(app_data_dir)]
+        if skip_permissions is True:
+            self.argv.append("--dangerously-skip-permissions")
         self.spawn, self.on_update, self.timeout = spawn or subprocess.Popen, on_update, timeout
+        self.on_lost = on_lost
         self.conn, self.closed, self.lock = None, False, Lock()
 
     def connection(self):
@@ -175,7 +198,7 @@ class AcpClient:
                     return self.conn
                 self.conn.close()
                 self.conn = None
-            conn = AcpConnection(self.argv, self.spawn, self.on_update)
+            conn = AcpConnection(self.argv, self.spawn, self.on_update, self.on_lost)
             try:
                 result = conn.call("initialize", {
                     "protocolVersion": 1, "clientCapabilities": {},

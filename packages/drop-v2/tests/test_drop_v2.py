@@ -104,15 +104,17 @@ class DropTests(unittest.TestCase):
         self.assertEqual(self.store.cancel(idle), (200, {"ok": True}))
         self.assertEqual(list(self.root.iterdir()), [])
         active = self.start()
+        session = self.store._sessions[active]
         entered, release = threading.Event(), threading.Event()
-        outcome = []
+        outcome, reads = [], []
 
         class Gated:
             def read(self, size):
+                reads.append(size)
                 entered.set()
                 if not release.wait(5):
                     raise TimeoutError()
-                return b"test"
+                return b"t"  # Leave bytes outstanding so cancellation must stop the next read.
 
         def upload():
             try:
@@ -124,13 +126,33 @@ class DropTests(unittest.TestCase):
         worker.start()
         try:
             self.assertTrue(entered.wait(5))
+            self.assertFalse(session.cancel_event.is_set())
             self.error_status(409, self.store.chunk, active, 0, 4, io.BytesIO(b"test"))
             self.assertEqual(self.store.cancel(active)[0], 200)
+            self.assertTrue(session.cancel_event.is_set())
         finally:
             release.set()
             worker.join(5)
         self.assertEqual(outcome, [409])
+        self.assertEqual(reads, [4])
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_chunk_does_not_reacquire_store_lock_for_each_read(self):
+        sid = self.start(size=BUFFER_SIZE * 4)
+        original_lock = self.store._lock
+        acquisitions = []
+
+        class TracedLock:
+            def __enter__(self):
+                acquisitions.append(1)
+                return original_lock.__enter__()
+
+            def __exit__(self, *exc):
+                return original_lock.__exit__(*exc)
+
+        with patch.object(self.store, "_lock", TracedLock()):
+            self.store.chunk(sid, 0, BUFFER_SIZE * 4, io.BytesIO(b"t" * (BUFFER_SIZE * 4)))
+        self.assertEqual(len(acquisitions), 2)
 
     def test_expiry_and_orphan_sweep(self):
         session_id = self.start()
@@ -154,6 +176,36 @@ class DropTests(unittest.TestCase):
         self.store.chunk(active, 0, 4, io.BytesIO(b"test"))
         self.store.finish(active)
         self.assertEqual((self.root / "file.txt").read_bytes(), b"test")
+
+    def test_orphan_scanning_does_not_hold_store_lock(self):
+        entered, release, initialized = (threading.Event() for _ in range(3))
+        original = os.scandir
+        ids = []
+
+        def slow_scan(path):
+            entered.set()
+            if not release.wait(5):
+                raise OSError("Timed out waiting for scan gate")
+            return original(path)
+
+        def init():
+            ids.append(self.start())
+            initialized.set()
+
+        sweep = threading.Thread(target=self.store.reap, daemon=True)
+        upload = threading.Thread(target=init, daemon=True)
+        with patch("hyperade_drop.store.os.scandir", side_effect=slow_scan):
+            sweep.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                upload.start()
+                self.assertTrue(initialized.wait(2))
+            finally:
+                release.set()
+                sweep.join(5)
+                if upload.ident is not None:
+                    upload.join(5)
+        self.store.chunk(ids[0], 0, 4, io.BytesIO(b"file"))
 
     def test_names_and_limits(self):
         for ext in (".lnk", ".url", ".scf", ".pif"):
@@ -193,6 +245,31 @@ class DropTests(unittest.TestCase):
                 raise TimeoutError()
 
         self.error_status(408, ChunkInput(TimedOut(), None, 2).read)
+
+    def test_chunk_total_deadline_includes_successful_short_reads(self):
+        clock = Clock()
+        timeouts, reads = [], []
+
+        class Socket:
+            def gettimeout(self):
+                return 60
+
+            def settimeout(self, seconds):
+                timeouts.append(seconds)
+
+        class Trickle:
+            def read(self, size):
+                reads.append(size)
+                clock.now += 9
+                return b"x"
+
+        with patch("hyperade_drop.protocol.time.monotonic", clock):
+            source = ChunkInput(Trickle(), Socket(), 3, timeout=20)
+            self.assertEqual((source.read(), source.read()), (b"x", b"x"))
+            self.error_status(408, source.read)  # Last successful socket read still arrives too late.
+            self.error_status(408, source.read)  # Already expired: no more socket reads.
+        self.assertEqual(reads, [3, 2, 1])
+        self.assertEqual(timeouts, [15, 60, 11, 60, 2, 60])
 
     def test_session_limit_and_close(self):
         small = DropSessionStore(self.root, max_sessions=1)
