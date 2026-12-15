@@ -20,7 +20,7 @@ PRIVATE = re.compile(
     r"|\b[a-z]:[/\\]+users[/\\]+[^/\\\s]+|(?<![a-z0-9.-])/(?:users|home)/[^/\s]+"
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
-SECRET = re.compile(r"nodes\.json|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)
+SECRET = re.compile(r"(?:nodes|notify)\.json|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
 ASSET = re.compile(r"anon-.*\.webp|gemini\.svg", re.I)
 ACCENT = re.compile(

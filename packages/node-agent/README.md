@@ -6,6 +6,7 @@ workspace roots to `PYTHONPATH` (use `:` rather than `;` on POSIX):
 ```powershell
 $env:PYTHONPATH = ('.\packages\node-agent', '.\packages\protocol', '.\packages\mesh-auth',
   '.\packages\drop-v2', '.\packages\artifact-sandbox', '.\packages\loopback-auth', '.\packages\adapters\base',
+  '.\packages\git-diff', '.\packages\ops-dx',
   '.\packages\adapters\codex', '.\packages\adapters\agy-acp',
   '.\packages\adapters\claude-code') -join ';'
 python -B -m hyperade_node_agent --help

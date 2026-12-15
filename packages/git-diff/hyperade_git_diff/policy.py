@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-_PRIVATE = frozenset((".git", ".ssh", ".gnupg", "node_modules", ".scratch", "receipts", ".env", "nodes.json"))
+_PRIVATE = frozenset((".git", ".ssh", ".gnupg", "node_modules", ".scratch", "receipts", ".env", "nodes.json", "notify.json"))
 _SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
@@ -16,7 +16,7 @@ def is_sensitive_path(rel_path) -> bool:
     for name in os.fspath(rel_path).replace("\\", "/").casefold().split("/"):
         name = name.rstrip(" .")
         if (name in _PRIVATE or ".sqlite" in name or name.endswith(_SECRETS)
-                or name.startswith((".env.", "id_rsa", "id_ed25519"))):
+                or name.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))):
             return True
     return False
 

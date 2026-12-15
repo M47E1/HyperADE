@@ -8,10 +8,11 @@ import tempfile
 from collections import deque
 from contextlib import closing, nullcontext
 from copy import deepcopy
+from datetime import datetime, timezone
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_loopback_auth import current
@@ -22,6 +23,7 @@ from hyperade_mesh_auth import (
     is_allowed_ip,
     public_key_from_seed,
 )
+from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import (
     ADAPTER_IDS,
     DEFAULT_ALLOWED_CIDRS,
@@ -34,22 +36,35 @@ from hyperade_protocol import (
     validate_nodes_registry,
 )
 from hyperade_protocol.extensions import extension_query, extension_subpath
+from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
 
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
 from .extensions import HubExtensions
 from .local import EmbeddedNode, UnavailableNode, create_local_node
-from .remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
+from .notify import NotifyStore
+from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
+                     valid_media_mime)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
-    r"(?:health|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
+    r"(?:health|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
     r"ext/[^/]+/[^?]+))"
 )
+
+
+def _drop_enabled(node):
+    if isinstance(node, DemoNode):
+        return True
+    if isinstance(node, RemoteNode):
+        return bool(node.peer.get("drop_enabled", False))
+    if isinstance(node, EmbeddedNode):
+        return bool(node.app.drop_enabled)
+    return bool(getattr(node, "drop_enabled", False))
 
 
 class EventLog:
@@ -111,7 +126,8 @@ class EventLog:
 
 class Gateway:
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
-                 discover=discover_peers, pair=pair_remote_node, ext_dirs=None):
+                 discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None):
+        self._started_at = datetime.now(timezone.utc)
         data = Path(os.path.abspath(data_dir))
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.config, self.theme = Path(config) if config else data / "nodes.json", data / "theme-custom"
@@ -138,6 +154,7 @@ class Gateway:
         self.seed, self.public = generate_keypair()
         self.simulated = {node: DemoNode(node, name, self._publish_demo) for node, name in
                           (("workstation-1", "Workstation"), ("laptop-2", "Laptop"))}
+        self.notify_store = NotifyStore(data, transport=notify_transport)
         if not demo:
             self._real()
         self.extensions = HubExtensions(self, self._ext_dirs)
@@ -168,11 +185,22 @@ class Gateway:
     def _publish_demo(self, event):
         self._publish(event, demo=True)
 
+    def _live_event(self, event):
+        ts = event.get("ts")
+        if not isinstance(ts, str) or not ts.endswith("Z"):
+            return False
+        try:
+            return datetime.fromisoformat(ts[:-1] + "+00:00") >= self._started_at
+        except (ValueError, TypeError):
+            return False
+
     def _publish(self, event, *, demo):
         with self.lock:
             if self.demo_mode != demo or self.closed.is_set():
                 return
             floor = self.log.floor
+            if not demo and self._live_event(event):
+                self.notify_store.dispatch_event(event)
         self.log.add(event, floor=floor)
 
     def _pump(self, node_id, source, client=None):
@@ -208,8 +236,17 @@ class Gateway:
                 pass
             stop.wait(0.5)
 
+    def _remote_connection_changed(self, client, connected):
+        node_id = client.peer["id"]
+        with self.lock:
+            if self.demo_mode or self.closed.is_set() or client.stopped.is_set() or self.remote.get(node_id) is not client:
+                return
+            self.notify_store.dispatch_event({"type": "node.online" if connected else "node.offline",
+                                              "ts": utc_now(), "node_id": node_id, "adapter_id": "system",
+                                              "payload": {"node_name": client.peer["name"]}})
+
     def _connect(self, row):
-        client = RemoteNode(row, self.local_id, self.seed)
+        client = RemoteNode(row, self.local_id, self.seed, on_connection_change=self._remote_connection_changed)
         self.remote[row["id"]] = client
         client.pump = Thread(target=self._pump, args=(row["id"], client.events, client), daemon=True)
         client.pump.start()
@@ -228,14 +265,15 @@ class Gateway:
         local_adapters = [] if demo else (list(self.local.adapters.values()) if isinstance(self.local, EmbeddedNode)
                                           else list(self.local.adapters))
         local_extensions = {} if demo else getattr(self.local, "extensions", {})
-        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True,
+        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": _drop_enabled(node),
                    "extensions": {}, "online": True}
                    for node in self.simulated.values()] if demo else
                  [{"id": self.local_id, "name": self.local.name, "adapters": local_adapters,
-                   "drop_enabled": getattr(self.local, "drop_enabled", True),
+                   "drop_enabled": _drop_enabled(self.local),
                    "online": not isinstance(self.local, UnavailableNode),
                    "extensions": local_extensions if isinstance(local_extensions, dict) else {}},
                   *(dict(row, adapters=list(remote[row["id"]].adapters.values()),
+                         drop_enabled=_drop_enabled(remote[row["id"]]),
                          online=remote[row["id"]].connected,
                          extensions=deepcopy(remote[row["id"]].extensions)) for row in peers if row["id"] in remote)])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
@@ -249,6 +287,55 @@ class Gateway:
         if result["self"]:
             self.local_ip = result["self"]["tailscale_ip"]
         return result
+
+    def onboarding_qr(self, host=None):
+        demo = self.demo_mode
+        port, bound = getattr(self, "port", 18089), getattr(self, "bound_host", "127.0.0.1")
+        explicit = host is not None
+        try:
+            listener = ipaddress.ip_address(bound.strip("[]"))
+        except ValueError:
+            listener = None
+        localhost = bound.lower().rstrip(".") == "localhost"
+        loopback = localhost or (listener is not None and listener.is_loopback)
+        concrete = listener is not None and not (listener.is_loopback or listener.is_unspecified)
+        warnings = []
+        if demo:
+            warnings.append("Demo mode: this QR does not connect to a live node.")
+        if not explicit:
+            if demo:
+                host = "127.0.0.1"
+            else:
+                fallback = "127.0.0.1" if localhost else bound
+                if loopback or not bound or listener is not None and listener.is_unspecified:
+                    discovered = self.local_ip
+                    if not is_allowed_ip(discovered, TAILNET):
+                        found = self.discover_nodes().get("self") or {}
+                        discovered = found.get("tailscale_ip")
+                    if is_allowed_ip(discovered, TAILNET):
+                        host = discovered
+                if host is None:
+                    try:
+                        build_mobile_connect_url(fallback, port, ticket=None, scheme="http")
+                    except ValueError:
+                        warnings.append("Listener host is outside private/Tailscale HTTP QR bounds; using loopback.")
+                        host = "127.0.0.1"
+                    else:
+                        host = fallback
+        rendered = mobile_connect_qr(host, port, ticket=None, scheme="http")
+        address = ipaddress.ip_address(host.strip("[]"))
+        if address.is_loopback:
+            warnings.append("Loopback target only works on the hub machine, not a separate phone.")
+        elif loopback:
+            warnings.append("Loopback listener cannot accept connections from a separate phone.")
+        if explicit and concrete and listener != address:
+            warnings.append(f"The hub is bound specifically to {bound} and will not listen on {host}.")
+        if not any(address in network for network in self.networks):
+            warnings.append("allowed_cidrs does not cover the QR target address; check the phone's source IP is allowed.")
+        if self.ingress == "cloudflare-access":
+            warnings.append("Cloudflare Access ingress still requires authorization; the direct HTTP QR does not include it.")
+        return dict(url=rendered["url"], svg=rendered["svg"], host=host, port=port, ingress=self.ingress,
+                    bound_host=bound, demo_mode=demo, warnings=warnings)
 
     def pair_node(self, request):
         with self.pair_lock:
@@ -332,6 +419,72 @@ class Gateway:
         if self.demo_mode:
             raise AdapterError(409, "extensions_disabled_in_demo", "Extensions are disabled in demo mode")
 
+    def _node(self, node_id, demo):
+        if demo:
+            return self.simulated.get(node_id)
+        return self.local if node_id == self.local_id else self.remote.get(node_id)
+
+    @staticmethod
+    def _handoff_request(node, suffix, headers, body, expected):
+        try:
+            status, response_headers, raw = node.request("POST", PREFIX + suffix, headers, body)
+        except (OSError, http.client.HTTPException):
+            raise AdapterError(502, "node_transport_failed", "Drop handoff request failed") from None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff response") from None
+        if status != expected:
+            if type(status) is int and 400 <= status <= 599:
+                code = "not_found" if status == 404 else "node_request_failed"
+                raise AdapterError(status, code, "Drop handoff request rejected")
+            raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff response")
+        return response_headers, raw
+
+    def drop_handoff(self, request):
+        if not isinstance(request, dict) or request.keys() != {"source_node_id", "target_node_id", "filename"}:
+            raise ValueError("Expected source_node_id, target_node_id and filename")
+        source_id, target_id, filename = request["source_node_id"], request["target_node_id"], request["filename"]
+        plan = plan_cross_node_handoff(source_id, target_id, filename, 0)
+        with self.lock:
+            source, target = self._node(source_id, self.demo_mode), self._node(target_id, self.demo_mode)
+        if source is None or target is None:
+            raise AdapterError(404, "not_found", "Node not found")
+        if not _drop_enabled(source):
+            raise AdapterError(403, "forbidden", "Source node has Drop disabled")
+        headers, body = {"Content-Type": JSON}, encode_json({"filename": filename})
+        if not plan["requires_relay"]:
+            response, raw = self._handoff_request(source, "/drop/handoff", headers, body, 201)
+            mime, size = None, None
+        else:
+            media_headers, raw = self._handoff_request(source, "/drop/read", headers, body, 200)
+            try:
+                name = drop_media_name(media_headers["X-HyperADE-Media-Name"])
+                mime = media_headers["X-HyperADE-Media-Mime"]
+                if (not isinstance(raw, bytes) or media_headers.get("Content-Type") != "application/octet-stream"
+                        or name != filename or not valid_media_mime(mime)):
+                    raise ValueError
+                size = len(raw)
+                plan_cross_node_handoff(source_id, target_id, name, size)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff source media") from None
+            upload = {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": quote(name, safe=""),
+                      "Content-Length": str(size)}
+            response, raw = self._handoff_request(target, "/media", upload, raw, 201)
+        try:
+            if response.get("Content-Type") != JSON:
+                raise ValueError
+            saved = decode_json(raw)
+            key, saved_size = saved["media_id"], saved["size"]
+            mime = saved["mime"] if size is None else mime
+            if (saved["name"] != filename or not isinstance(key, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", key)
+                    or type(saved_size) is not int or not 0 <= saved_size <= MEDIA_LIMIT
+                    or size is not None and size != saved_size or not valid_media_mime(mime)):
+                raise ValueError
+        except (ValueError, TypeError, KeyError, AttributeError):
+            raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff media result") from None
+        return reply(dict(mode=plan["mode"], source_node_id=source_id, target_node_id=target_id,
+                          media_id=key, name=filename, size=saved_size, mime=mime), 201)
+
     def route_node(self, method, path, query):
         match = _ROUTE.fullmatch(path)
         if not match:
@@ -364,9 +517,8 @@ class Gateway:
         demo = self.demo_mode
         if ext and demo:
             self.require_live_extensions()
-        node = (self.simulated.get(node_id) if demo else
-                self.local if node_id == self.local_id else self.remote.get(node_id))
-        if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not node.peer["drop_enabled"]
+        node = self._node(node_id, demo)
+        if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not _drop_enabled(node)
                 or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.adapters):
             return None, ""
         return node, PREFIX + suffix + ("?" + query if query else "")
@@ -379,6 +531,7 @@ class Gateway:
             self.closed.set()
         with self.log.ready:
             self.log.ready.notify_all()
+        self.notify_store.close()
         self.extensions.close()
         for client in tuple(self.remote.values()):
             client.close()

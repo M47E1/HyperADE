@@ -8,6 +8,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict
 from threading import Event, Lock, Thread, Timer
+from urllib.parse import quote, unquote
 
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
 from hyperade_artifact_sandbox.policy import MAX_BYTES
@@ -19,6 +20,7 @@ from hyperade_mesh_auth import (
     parse_public_key,
     sign_session_request,
 )
+from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import (
     ADAPTER_IDS,
     decode_json,
@@ -36,9 +38,10 @@ PREFIX = "/node/v1"
 JSON = "application/json"
 SSE = "text/event-stream"
 JSON_LIMIT = 4 << 20
+MEDIA_LIMIT = 25 << 20
 LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
-                  "thread_busy", "stale_turn_seq")
+                  "thread_busy", "stale_turn_seq", "git_read_failed")
 
 
 def reply(data, status=200):
@@ -57,6 +60,20 @@ def _bounded(response, limit):
 
 def _media(response):
     return response.headers.get_content_type() if response.headers.get("Content-Type") else ""
+
+
+def valid_media_mime(mime):
+    token = r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,63}"
+    return isinstance(mime, str) and re.fullmatch(f"{token}/{token}", mime) is not None
+
+
+def drop_media_name(encoded):
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= 3072 or not encoded.isascii():
+        raise ValueError("Invalid Drop response filename")
+    name = unquote(encoded, errors="strict")
+    if quote(name, safe="") != encoded:
+        raise ValueError("Invalid Drop response filename encoding")
+    return name
 
 
 class _Connection(http.client.HTTPConnection):
@@ -95,11 +112,12 @@ class _Connection(http.client.HTTPConnection):
 
 
 class RemoteNode:
-    def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4):
+    def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4, on_connection_change=None):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         self.adapters = {aid: aid for aid in peer["adapters"]}
         self.extensions = {}
         self.connected = False
+        self._on_connection_change = on_connection_change
         configured = set(self.adapters)
         self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
@@ -189,6 +207,24 @@ class RemoteNode:
         else:
             exchange = self._signed(method, target, headers, body, binding=binding)
         with exchange as response:
+            if method == "POST" and target == PREFIX + "/drop/read" and response.status == 200:
+                incoming = response.headers
+                names = incoming.get_all("X-HyperADE-Media-Name", [])
+                mimes = incoming.get_all("X-HyperADE-Media-Mime", [])
+                lengths = incoming.get_all("Content-Length", [])
+                transfer = incoming.get_all("Transfer-Encoding", [])
+                if (_media(response) != "application/octet-stream" or len(incoming.get_all("Content-Type")) != 1
+                        or incoming.get_all("Content-Encoding", []) not in ([], ["identity"])
+                        or transfer not in ([], ["chunked"]) or len(lengths) > 1
+                        or lengths and (transfer or not re.fullmatch(r"[0-9]{1,10}", lengths[0]))
+                        or len(names) != 1 or len(mimes) != 1 or not valid_media_mime(mimes[0])):
+                    raise ValueError("Invalid Drop response headers")
+                name = drop_media_name(names[0])
+                plan_cross_node_handoff(self.peer["id"], self.node_id, name, 0)
+                safe = {"Content-Type": "application/octet-stream", "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff", "X-HyperADE-Media-Name": names[0],
+                        "X-HyperADE-Media-Mime": mimes[0]}
+                return 200, safe, _bounded(response, MEDIA_LIMIT)
             if target.startswith(PREFIX + "/ext/"):
                 # Paired nodes can return bytes, but cannot set hub cookies,
                 # redirect browsers, or execute content under the hub origin.
@@ -275,6 +311,17 @@ class RemoteNode:
 
         Thread(target=refresh, daemon=True).start()
 
+    def _set_connected(self, connected):
+        with self._pool_lock:
+            if self.stopped.is_set():
+                return False
+            changed = self.connected != connected
+            self.connected = connected
+        # The gateway takes its own lock; never call it under the pool lock.
+        if changed and self._on_connection_change is not None:
+            self._on_connection_change(self, connected)
+        return True
+
     def events(self, since):
         target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")
         try:
@@ -283,10 +330,8 @@ class RemoteNode:
                     raise CursorReset()
                 if response.status != 200 or _media(response) != SSE:
                     raise ValueError("Expected node SSE")
-                with self._pool_lock:
-                    if self.stopped.is_set():
-                        return
-                    self.connected = True
+                if not self._set_connected(True):
+                    return
                 self.schedule_adapters()
                 fields, size = [], 0
                 while not self.stopped.is_set():
@@ -303,8 +348,7 @@ class RemoteNode:
                     elif line.startswith(b"data:"):
                         fields.append(line[5:].strip())
         finally:
-            with self._pool_lock:
-                self.connected = False
+            self._set_connected(False)
 
     def revoke(self):
         succeeded = Event()

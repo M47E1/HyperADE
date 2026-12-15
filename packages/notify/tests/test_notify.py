@@ -194,6 +194,30 @@ class ChannelTests(unittest.TestCase):
 
 
 class DispatcherTests(unittest.TestCase):
+    def test_close_can_cancel_pending_messages_and_remaining_channels(self):
+        entered, release = threading.Event(), threading.Event()
+        sent = []
+        configs = [dict(type="webhook", url=f"https://example.invalid/{path}") for path in ("first", "second")]
+
+        def send(request, *, timeout):
+            sent.append(request.url)
+            entered.set()
+            release.wait(5)
+
+        with NotifyDispatcher(configs, transport=send) as worker:
+            try:
+                self.assertTrue(worker.enqueue(event(seq=1)))
+                self.assertTrue(entered.wait(2))
+                for seq in (2, 3):
+                    self.assertTrue(worker.enqueue(event(seq=seq)))
+                self.assertFalse(worker.close(timeout=0, drop_pending=True))
+                stats = worker.stats()
+                self.assertEqual((stats["queued"], stats["dropped"], stats["active"]), (0, 2, True))
+            finally:
+                release.set()
+            self.assertTrue(worker.close())
+            self.assertEqual(sent, [configs[0]["url"]])
+
     def test_replay_ttl_and_per_channel_failure_and_interval(self):
         time_value = [1.0]
         calls = []

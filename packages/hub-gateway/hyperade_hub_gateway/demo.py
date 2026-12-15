@@ -6,21 +6,27 @@ from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from threading import RLock, Thread
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from hyperade_adapter_base import AdapterError, normalize_turn_request, utc_now
 from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import response_headers
 from hyperade_drop.protocol import DropError, clean_drop_name, validate_init, validate_session_id
+from hyperade_git_diff.policy import relative_path
+from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import CHUNK_SIZE
+from hyperade_protocol.extensions import extension_query
 
 from .local import chunk_args, object_body
-from .remote import PREFIX, reply
+from .remote import MEDIA_LIMIT, PREFIX, reply
 
 _HTML = b"<!doctype html><title>Demo report</title><h1>Release checklist</h1><p>Three simulated checks passed.</p>"
 _SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 90">'
         b'<rect width="240" height="90" fill="seagreen"/><text x="30" y="50" fill="white">Demo preview</text></svg>')
+_GIT_CHANGES = (("app.py", "M", " ", "-status = 'draft'\n+status = 'ready'\n"),
+                ("docs/status.txt", " ", "M", "-Pending\n+Ready for review\n"),
+                ("notes.txt", "?", "?", "+Demo release checklist\n"))
 
 
 class DemoAdapter:
@@ -171,12 +177,55 @@ class DemoAdapter:
                 raise ValueError("Invalid approval decision")
             return {"ok": True}
 
+    def _git(self, operation, query):
+        args = extension_query(query)
+        workspace_id = args.get("workspace_id")
+        allowed = {"workspace_id"} if operation == "summary" else {"workspace_id", "scope", "path", "include_untracked"}
+        if not workspace_id or args.keys() - allowed:
+            raise AdapterError(400, "invalid_request", "Invalid Git query")
+        scope, untracked = args.get("scope", "all"), args.get("include_untracked", "0")
+        if scope not in ("all", "staged", "unstaged") or untracked not in ("0", "1"):
+            raise AdapterError(400, "invalid_request", "Invalid Git diff options")
+        with self.lock:
+            row = self.workspaces.get(workspace_id)
+        if row is None:
+            raise AdapterError(404, "not_found", "Workspace not found")
+        repo = workspace_id == "sample-project"
+        changes = _GIT_CHANGES if repo else ()
+        base = dict(git_available=True, is_git_repo=repo, workspace_id=workspace_id, truncated=False)
+        if operation == "summary":
+            counts = dict.fromkeys(("staged", "unstaged", "untracked"), int(repo)) | {"conflicted": 0}
+            return dict(base, workspace_name=row["name"], branch="main" if repo else None,
+                        head="0123456789abcdef" * 2 + "01234567" if repo else None,
+                        unborn=False, dirty=repo, counts=counts,
+                        files=[dict(path=path, orig_path=None, index_status=x, worktree_status=y, redacted=False)
+                               for path, x, y, _ in changes])
+        selected = relative_path(args["path"]) if args.get("path") else None
+        files = []
+        for path, x, y, patch in changes:
+            if selected is not None and selected != path:
+                continue
+            is_untracked = x == "?"
+            if is_untracked:
+                if selected is None and untracked != "1":
+                    continue
+            elif (scope == "staged" and x == " ") or (scope == "unstaged" and y == " "):
+                continue
+            before, hunk = ("/dev/null", "-0,0") if is_untracked else (f"a/{path}", "-1")
+            diff = f"diff --git a/{path} b/{path}\n--- {before}\n+++ b/{path}\n@@ {hunk} +1 @@\n{patch}"
+            files.append(dict(path=path, orig_path=None, diff=diff, additions=1, deletions=int(not is_untracked),
+                              binary=False, truncated=False, redacted=False, untracked=is_untracked))
+        return dict(base, scope=scope, files=files, diff="".join(row["diff"] for row in files),
+                    additions=len(files), deletions=sum(row["deletions"] for row in files), binary=False, redacted=False)
+
     def request(self, method, parts, query, body, media=None):
         match method, parts:
             case "GET", ["health"]:
                 return dict(self.health(), capabilities=self.capabilities)
             case "GET", ["workspaces"]:
                 return self.list_workspaces()
+            case "GET", ["git", ("summary" | "diff") as operation]:
+                return self._git(operation, query)
             case "POST", ["workspaces"] if not query:
                 return self.create_workspace(object_body(body))
             case "GET", ["models"] if not query:
@@ -221,6 +270,14 @@ class DemoNode:
             except KeyError as exc:
                 raise AdapterError(404, "media_not_found", "Uploaded media not found") from exc
 
+    def _save_media(self, name, size):
+        key = secrets.token_hex(16)
+        with self.lock:
+            if len(self.media) >= 64:
+                self.media.pop(next(iter(self.media)))
+            self.media[key] = name, size
+        return {"media_id": key, "name": name, "size": size, "demo": True}
+
     def request(self, method, target, headers, body):
         url = urlsplit(target)
         parts = [unquote(p) for p in url.path[len(PREFIX) + 1:].split("/")]
@@ -236,7 +293,7 @@ class DemoNode:
             case "POST", ["media"] if not url.query:
                 if headers.get("Content-Type", "").lower() != "application/octet-stream":
                     raise DropError(415, "Expected application/octet-stream")
-                if not isinstance(body, bytes) or len(body) > 25 << 20:
+                if not isinstance(body, bytes) or len(body) > MEDIA_LIMIT:
                     raise DropError(413, "Media exceeds size limit")
                 raw_name = headers.get("X-HyperADE-Media-Name")
                 if not isinstance(raw_name, str):
@@ -245,13 +302,8 @@ class DemoNode:
                     decoded_name = unquote(raw_name, errors="strict")
                 except UnicodeDecodeError as exc:
                     raise DropError(400, "Invalid media filename encoding") from exc
-                name, key = clean_drop_name(decoded_name), secrets.token_hex(16)
-                with self.lock:
-                    if len(self.media) >= 64:
-                        self.media.pop(next(iter(self.media)))
-                    self.media[key] = name, len(body)
-                return reply({"media_id": key, "name": name, "size": len(body), "demo": True}, 201)
-            case _, ["drop", action] if action != "status" or not url.query:
+                return reply(self._save_media(clean_drop_name(decoded_name), len(body)), 201)
+            case _, ["drop", action] if action not in ("status", "read", "handoff") or not url.query:
                 return self._drop(method, action, headers, body)
         return reply({"error": "not_found"}, 404)
 
@@ -261,6 +313,21 @@ class DemoNode:
             self.uploads = {k: v for k, v in self.uploads.items() if now - v[3] < 120}
             if method == "GET" and action == "recent":
                 return reply({"files": list(self.recent), "truncated": False})
+            if method == "POST" and action in ("read", "handoff"):
+                payload = object_body(body)
+                if payload.keys() != {"filename"}:
+                    raise DropError(400, "Expected filename")
+                name = plan_cross_node_handoff(self.node_id, self.node_id, payload["filename"], 0)["filename"]
+                item = next((row for row in self.recent if row["name"] == name), None)
+                if item is None:
+                    return reply({"error": "not_found"}, 404)
+                if item["size"] > MEDIA_LIMIT:
+                    raise DropError(413, "Drop file exceeds media size limit")
+                mime = "application/octet-stream"
+                if action == "handoff":
+                    return reply(dict(self._save_media(name, item["size"]), mime=mime, source_drop_name=name), 201)
+                return 200, {"Content-Type": mime, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                             "X-HyperADE-Media-Name": quote(name, safe=""), "X-HyperADE-Media-Mime": mime}, bytes(item["size"])
             if method == "POST" and action == "init":
                 if len(self.uploads) >= 32:
                     return reply({"error": "too_many_uploads"}, 429)

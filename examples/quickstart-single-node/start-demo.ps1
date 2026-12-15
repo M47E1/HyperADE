@@ -11,6 +11,7 @@ $oldLocalAppData = $env:LOCALAPPDATA
 $python = $env:HYPERADE_PYTHON
 if (-not $python) { $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source }
 $paths = @('hub-gateway', 'node-agent', 'protocol', 'loopback-auth', 'mesh-auth',
+           'notify', 'git-diff', 'qr-svg', 'ops-dx',
            'drop-v2', 'artifact-sandbox', 'adapters/base', 'adapters/codex', 'adapters/claude-code',
            'adapters/acp', 'adapters/pi-rpc', 'adapters/dsh')
 try {

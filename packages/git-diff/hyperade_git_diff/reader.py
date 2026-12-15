@@ -36,14 +36,15 @@ class _Git:
         self.deadline = time.monotonic() + timeout
         executable = shutil.which("git.exe" if os.name == "nt" else "git")
         self.available = bool(executable)
+        resolved = root.resolve()
         self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         self.env.update(GIT_TERMINAL_PROMPT="0", LC_ALL="C", GIT_OPTIONAL_LOCKS="0",
                         GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                        GIT_NO_LAZY_FETCH="1", GIT_CEILING_DIRECTORIES=str(root.parent))
+                        GIT_NO_LAZY_FETCH="1", GIT_CEILING_DIRECTORIES=str(resolved.parent))
         self.command = []
         if executable:
             exe = Path(executable).resolve()
-            if exe.is_relative_to(root):
+            if exe.is_relative_to(resolved):
                 raise GitReadError("Git executable cannot come from the workspace")
             self.command = [str(exe), "--no-pager", "--literal-pathspecs", "--no-replace-objects",
                             "-c", "core.quotepath=false", "-c", "diff.mnemonicPrefix=false",
@@ -102,7 +103,10 @@ class _Git:
         if code or inside.strip() != b"true":
             return False
         _, raw, _ = self.run("rev-parse", "--show-toplevel")
-        if Path(os.fsdecode(raw.rstrip(b"\r\n"))) != self.root:
+        try:
+            if not os.path.samefile(Path(os.fsdecode(raw.rstrip(b"\r\n"))), self.root):
+                return False
+        except OSError:
             return False
         # Clean/process filters can run from status as well as diff. Disable every
         # configured driver before issuing either command.

@@ -30,7 +30,8 @@ from . import __version__
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .extensions import node_extension_headers
 from .local import chunk_args, object_body
-from .remote import PREFIX, SSE, CursorReset, RemoteNode, reply
+from .notify import NOTIFY_LIMIT
+from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 
@@ -60,7 +61,7 @@ class GatewayServer(ThreadingHTTPServer):
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
-        gateway.port = self.server_port
+        gateway.port, gateway.bound_host = self.server_port, address[0]
         try:
             self.token = token if token is not None else create(isolated=isolated_token)
         except BaseException:
@@ -257,6 +258,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(reply(hub.discover_nodes()))
             if path == "/api/theme":
                 return self._send(reply(hub.theme_store.preferences()))
+            if path == "/api/notify/config" and not url.query:
+                return self._send(reply(hub.notify_store.public_config()))
+            if path == "/api/onboarding/qr":
+                args = extension_query(url.query)
+                if args.keys() - {"host"}:
+                    raise ValueError("Expected optional host")
+                return self._send(reply(hub.onboarding_qr(args.get("host"))))
             if path.startswith("/theme-custom/"):
                 return self._send(serve_theme(hub.theme, path[len("/theme-custom/"):]))
             if not path.startswith("/api"):
@@ -271,6 +279,31 @@ class Handler(BaseHTTPRequestHandler):
                                                       self.headers, body))
         if method == "POST" and path == "/api/theme":
             return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
+        if method == "POST" and path in ("/api/notify/config", "/api/notify/test"):
+            if hub.demo_mode:
+                return self._deny(409, "notify_disabled_in_demo")
+            if url.query:
+                raise ValueError("Unexpected notification query")
+            raw = self._body(NOTIFY_LIMIT)
+            if hub.demo_mode:
+                return self._deny(409, "notify_disabled_in_demo")
+            if path.endswith("/config"):
+                return self._send(reply(hub.notify_store.update(object_body(raw))))
+            args = object_body(raw or b"{}")
+            if args.keys() - {"channel_id"} or "channel_id" in args and not isinstance(args["channel_id"], str):
+                raise ValueError("Expected optional channel_id")
+            return self._send(reply(hub.notify_store.test_send(args.get("channel_id"))))
+        if method == "POST" and path == "/api/drop/handoff":
+            if url.query:
+                raise ValueError("Unexpected Drop handoff query")
+            args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            slots = self.server.drop_spools
+            if not slots.acquire(blocking=False):
+                raise AdapterError(429, "too_many_uploads", "Drop handoff workers are busy")
+            try:
+                return self._send(hub.drop_handoff(args))
+            finally:
+                slots.release()
         if method == "POST" and path == "/api/theme/upload":
             mime = self._one("Content-Type", "")
             if mime not in THEME_TYPES.values():
@@ -317,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
         if path != PREFIX + "/drop/chunk":
             limit = DEFAULT_MAX_JSON_BYTES
             if path == PREFIX + "/media":
-                limit = 25 << 20
+                limit = MEDIA_LIMIT
             body = self._body(limit) if method == "POST" else None
             return node.request(method, target, headers, body)
         if separator:

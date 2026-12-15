@@ -17,6 +17,7 @@ obj/
 
 # Runtime & secrets (never commit)
 nodes.json
+notify.json
 *.token
 *.key
 *.pem

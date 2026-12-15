@@ -6,6 +6,7 @@ Python 3.10+，只用标准库和工作区包，不需要安装依赖。下面�
 $env:PYTHONPATH = (@(
     "packages/hub-gateway", "packages/node-agent", "packages/protocol", "packages/mesh-auth",
     "packages/loopback-auth", "packages/artifact-sandbox", "packages/drop-v2",
+    "packages/notify", "packages/git-diff", "packages/qr-svg", "packages/ops-dx",
     "packages/adapters/base", "packages/adapters/codex", "packages/adapters/claude-code"
 ) | ForEach-Object { Join-Path $PWD $_ }) -join [IO.Path]::PathSeparator
 

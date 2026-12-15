@@ -1,0 +1,227 @@
+"""Private notification preferences and bounded event delivery."""
+
+import os
+import re
+import secrets
+from copy import deepcopy
+from pathlib import Path
+from threading import Lock
+from unicodedata import category
+
+from hyperade_adapter_base import AdapterError
+from hyperade_drop.fs import Directory
+from hyperade_loopback_auth.fs import write_private
+from hyperade_notify import NotifyDispatcher, NotifyMessage
+from hyperade_notify.channels import NotifyDeliveryError, default_transport, format_request, redacted_config
+from hyperade_protocol import decode_json, encode_json
+
+from .assets import safe_read
+
+NOTIFY_LIMIT = 64 << 10
+_FILENAME = "notify.json"
+_DEFAULT = dict(enabled=False, events=["turn.approval_required", "turn.completed", "turn.failed"],
+                min_interval=2.0, dedup_ttl=30.0, channels=[])
+_EVENTS = frozenset((*_DEFAULT["events"], "node.online", "node.offline"))
+_CHANNEL_KEYS = frozenset("type channel url webhook_url api_base server_url allow_http secret format bot_token "
+                          "chat_id device_key group level topic token priority tags headers".split())
+_SAMPLE = NotifyMessage("turn.completed", "HyperADE notification test", "This is a test notification.")
+
+
+def _channel(entry, *, stored=False):
+    if not isinstance(entry, dict):
+        raise ValueError("Expected a notification channel object")
+    if stored or "config" in entry:
+        if (stored and entry.keys() != {"id", "label", "config"}
+                or not stored and entry.keys() - {"label", "config"}):
+            raise ValueError("Invalid notification channel fields")
+        cfg = entry["config"]
+    else:
+        if "id" in entry:
+            raise ValueError("Channel IDs are assigned by the hub")
+        cfg = {key: value for key, value in entry.items() if key != "label"}
+    label = entry.get("label", "")
+    if (not isinstance(label, str) or len(label) > 40 or any(category(c) in ("Cc", "Cs") for c in label)
+            or not isinstance(cfg, dict)):
+        raise ValueError("Invalid notification channel label or configuration")
+    format_request(cfg, _SAMPLE)
+    key = entry["id"] if stored else "ch-" + secrets.token_hex(6)
+    if not isinstance(key, str) or not re.fullmatch(r"ch-[0-9a-f]{12}", key):
+        raise ValueError("Invalid notification channel ID")
+    return dict(id=key, label=label, config=deepcopy(cfg))
+
+
+def _settings(patch):
+    if "enabled" in patch and type(patch["enabled"]) is not bool:
+        raise ValueError("Expected enabled boolean")
+    if "events" in patch:
+        events = patch["events"]
+        if (not isinstance(events, list) or len(events) > len(_EVENTS)
+                or any(not isinstance(event, str) or event not in _EVENTS for event in events)
+                or len(set(events)) != len(events)):
+            raise ValueError("Invalid notification events")
+    for key in ("min_interval", "dedup_ttl"):
+        if key in patch:
+            value = patch[key]
+            if type(value) not in (int, float) or not 0 <= value <= 3600:
+                raise ValueError("Invalid notification timing")
+            patch[key] = float(value)
+    return patch
+
+
+def _channels(rows, *, stored=False):
+    if not isinstance(rows, list) or len(rows) > 16:
+        raise ValueError("Expected at most 16 notification channels")
+    return [_channel(row, stored=stored) for row in rows]
+
+
+def _save(root, config):
+    data = encode_json(config)
+    if len(data) > NOTIFY_LIMIT:
+        raise ValueError("Notification preferences exceed size limit")
+    with Directory(root) as directory:
+        windows = os.name == "nt"
+        base = directory.path if windows else Path()
+        opts = {} if windows else {"dir_fd": directory.scan_path}
+        replace_opts = {} if windows else {"src_dir_fd": directory.scan_path, "dst_dir_fd": directory.scan_path}
+        temp = base / (".notify-" + secrets.token_hex(12) + ".token")
+        if windows:
+            # Windows ignores POSIX permission bits; reuse the private ACL writer.
+            write_private(temp, data)
+        else:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, **opts)
+        try:
+            if not windows:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            directory.same_location()
+            os.replace(temp, base / _FILENAME, **replace_opts)
+        finally:
+            try:
+                os.unlink(temp, **opts)
+            except FileNotFoundError:
+                pass
+
+
+class NotifyStore:
+    def __init__(self, root, *, transport=None):
+        self.root = Path(root).absolute()
+        self._transport = default_transport if transport is None else transport
+        self._lock, self._closed = Lock(), False
+        try:
+            path = self.root / _FILENAME
+            path.lstat()
+            saved = decode_json(safe_read(path, NOTIFY_LIMIT), max_bytes=NOTIFY_LIMIT)
+        except FileNotFoundError:
+            saved = {}
+        if not isinstance(saved, dict) or saved.keys() - _DEFAULT.keys():
+            raise ValueError("Invalid notification preferences")
+        cfg = deepcopy(_DEFAULT) | _settings(saved)
+        cfg["channels"] = _channels(cfg["channels"], stored=True)
+        if len({row["id"] for row in cfg["channels"]}) != len(cfg["channels"]):
+            raise ValueError("Duplicate notification channel IDs")
+        self._state = cfg, self._dispatcher(cfg)
+
+    def _send(self, request, *, timeout):
+        try:
+            self._transport(request, timeout=timeout)
+        except NotifyDeliveryError:
+            raise
+        except Exception:
+            raise NotifyDeliveryError("Notification delivery failed") from None
+
+    def _dispatcher(self, cfg):
+        if cfg["enabled"] and cfg["channels"]:
+            return NotifyDispatcher([row["config"] for row in cfg["channels"]], transport=self._send,
+                                    min_interval=cfg["min_interval"], dedup_ttl=cfg["dedup_ttl"])
+        return None
+
+    @staticmethod
+    def _public(cfg, dispatcher):
+        channels = [dict(id=row["id"], label=row["label"], config={
+            key: value for key, value in redacted_config([row["config"]])[0].items() if key in _CHANNEL_KEYS
+        }) for row in cfg["channels"]]
+        return dict(cfg, events=list(cfg["events"]), channels=channels, stats=dispatcher.stats() if dispatcher else {})
+
+    def public_config(self):
+        return self._public(*self._state)
+
+    def update(self, patch):
+        if not isinstance(patch, dict) or patch.keys() - (_DEFAULT.keys() | {"add_channel", "remove_channel_id"}):
+            raise ValueError("Unknown notification preferences")
+        edit = patch.keys() & {"add_channel", "remove_channel_id"}
+        if "channels" in patch and edit:
+            raise ValueError("Cannot combine channel replacement with channel edits")
+        with self._lock:
+            if self._closed:
+                raise AdapterError(503, "closing", "Notification store is closing")
+            cfg, old = self._state
+            updated = cfg | _settings({key: deepcopy(value) for key, value in patch.items() if key in _DEFAULT})
+            if "channels" in patch:
+                updated["channels"] = _channels(patch["channels"])
+            if "remove_channel_id" in edit:
+                key = patch["remove_channel_id"]
+                if not isinstance(key, str) or not key:
+                    raise ValueError("Expected notification channel ID")
+                updated["channels"] = [row for row in cfg["channels"] if row["id"] != key]
+                if len(updated["channels"]) == len(cfg["channels"]):
+                    raise AdapterError(404, "not_found", "Notification channel not found")
+            if "add_channel" in edit:
+                if len(updated["channels"]) >= 16:
+                    raise ValueError("Too many notification channels")
+                updated["channels"] = [*updated["channels"], _channel(patch["add_channel"])]
+            if len({row["id"] for row in updated["channels"]}) != len(updated["channels"]):
+                raise ValueError("Duplicate notification channel IDs")
+            if updated == cfg:
+                return self._public(cfg, old)
+            active = self._dispatcher(updated)
+            try:
+                self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                _save(self.root, updated)
+            except BaseException:
+                if active is not None:
+                    active.close(drop_pending=True)
+                raise
+            if old is not None:
+                # Retire the old generation before exposing the new configuration.
+                # Even a prior settings-only rotation must not leave a draining worker behind.
+                old.close(timeout=0, drop_pending=True)
+            self._state = updated, active
+        if old is not None:
+            old.close(drop_pending=True)
+        return self._public(updated, active)
+
+    def test_send(self, channel_id=None):
+        cfg, _ = self._state
+        channels = cfg["channels"]
+        if channel_id is not None:
+            if not isinstance(channel_id, str) or not channel_id:
+                raise ValueError("Expected notification channel ID")
+            channels = [row for row in channels if row["id"] == channel_id]
+            if not channels:
+                raise AdapterError(404, "not_found", "Notification channel not found")
+        if not channels:
+            raise AdapterError(400, "invalid_request", "No notification channels configured")
+        sent = 0
+        for row in channels:
+            try:
+                self._send(format_request(row["config"], _SAMPLE), timeout=5.0)
+            except (NotifyDeliveryError, ValueError):
+                continue
+            sent += 1
+        failed = len(channels) - sent
+        return {"ok": sent > 0 and failed == 0, "sent": sent, "failed": failed}
+
+    def dispatch_event(self, event):
+        cfg, active = self._state
+        if active is not None and cfg["enabled"] and event.get("type") in cfg["events"]:
+            active.enqueue(event)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            cfg, old = self._state
+            self._state = cfg, None
+        if old is not None:
+            old.close(drop_pending=True)

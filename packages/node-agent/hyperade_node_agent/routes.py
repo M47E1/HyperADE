@@ -67,6 +67,13 @@ def _agent(app, method, parts, query, payload, cached_health):
             return app.list_threads(aid, cursor=query.get("cursor"), limit=limit)
         case "GET", [aid, "workspaces"] if not query:
             return app.list_workspaces(aid)
+        case "GET", [aid, "git", "summary"] if query.keys() <= {"workspace_id"}:
+            return app.git_summary(aid, query.get("workspace_id"))
+        case "GET", [aid, "git", "diff"] if query.keys() <= {"workspace_id", "scope", "path", "include_untracked"}:
+            return app.git_diff(aid, query.get("workspace_id"), query.get("path"),
+                                query.get("scope", "all"), query.get("include_untracked", "0"))
+        case "GET", [_, "git", "summary" | "diff"]:
+            raise AdapterError(400, "invalid_request", "Unexpected Git query parameter")
         case "GET", [aid, "models"] if not query:
             return app.list_models(aid)
         case "GET", [aid, "health"] if not query:
@@ -112,6 +119,13 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                 return 200, out, data
             case "GET", ["drop", "recent"]:
                 return json_reply(200, app.drop_recent())
+            case "POST", ["drop", ("handoff" | "read") as action]:
+                payload = json_body(body)
+                if payload.keys() != {"filename"}:
+                    raise DropError(400, "Expected filename")
+                if action == "read":
+                    return app.drop_handoff(payload["filename"], read=True)
+                return json_reply(201, app.drop_handoff(payload["filename"]))
             case "POST", ["drop", "init"]:
                 return json_reply(*app.drop_init(json_body(body)))
             case "POST", ["drop", "chunk"]:

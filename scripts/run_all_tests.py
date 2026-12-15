@@ -11,6 +11,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "packages"
 NODE_CORE = ("protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
+NODE_DX = ("git-diff", "ops-dx")
+HUB_DX = (*NODE_DX, "notify", "qr-svg")
 ADAPTERS = ("adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/codex",
             "adapters/dsh", "adapters/pi-rpc")
 ADAPTER_FIXTURES = ("adapters/base/tests",)
@@ -23,12 +25,12 @@ SUITES = {
     "adapters/codex": ("adapters/base",),
     "adapters/dsh": ("adapters/base", "drop-v2", "protocol", *ADAPTER_FIXTURES),
     "adapters/pi-rpc": ("adapters/base", "drop-v2", "protocol", *ADAPTER_FIXTURES),
-    "node-agent": (*NODE_CORE, *ADAPTERS, *(p + "/tests" for p in ADAPTERS)),
-    "hub-gateway": (*NODE_CORE, "node-agent", *ADAPTERS),
+    "node-agent": (*NODE_CORE, *NODE_DX, *ADAPTERS, *(p + "/tests" for p in ADAPTERS)),
+    "hub-gateway": (*NODE_CORE, *HUB_DX, "node-agent", *ADAPTERS),
     "notify": (),
     "git-diff": (),
     "qr-svg": (),
-    "ops-dx": (*NODE_CORE, "qr-svg", "node-agent", "hub-gateway", *ADAPTERS),
+    "ops-dx": (*NODE_CORE, *HUB_DX, "node-agent", "hub-gateway", *ADAPTERS),
 }
 
 

@@ -15,7 +15,9 @@ from pathlib import Path
 from secrets import token_bytes
 from threading import TIMEOUT_MAX, Condition, Event, Lock, Thread
 from time import monotonic
+from urllib.parse import quote
 
+import hyperade_git_diff as git_diff
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
@@ -24,6 +26,7 @@ from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
+from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
 
 from .extensions import NodeExtensions
 from .plugins import PluginRegistry
@@ -394,6 +397,40 @@ class NodeApp:
     def list_workspaces(self, adapter_id):
         return self._adapter(adapter_id).list_workspaces()
 
+    def _git_workspace(self, adapter_id, workspace_id):
+        if not workspace_id:
+            raise AdapterError(400, "invalid_request", "Expected workspace_id")
+        for row in self.list_workspaces(adapter_id):
+            if row.get("id") == workspace_id and isinstance(row.get("path"), str) and row["path"]:
+                path = Path(row["path"])
+                if is_plain_local(path):
+                    return row, path
+                break
+        raise AdapterError(404, "not_found", "Workspace not found")
+
+    def git_summary(self, adapter_id, workspace_id):
+        row, path = self._git_workspace(adapter_id, workspace_id)
+        try:
+            result = git_diff.workspace_summary(path)
+        except git_diff.GitReadError:
+            raise AdapterError(500, "git_read_failed", "Git read failed") from None
+        except ValueError:
+            raise AdapterError(404, "not_found", "Workspace not found") from None
+        return dict(result, workspace_id=workspace_id, workspace_name=row["name"])
+
+    def git_diff(self, adapter_id, workspace_id, rel_path, scope, include_untracked):
+        if scope not in ("all", "staged", "unstaged") or include_untracked not in ("0", "1"):
+            raise AdapterError(400, "invalid_request", "Invalid Git diff options")
+        _, path = self._git_workspace(adapter_id, workspace_id)
+        try:
+            result = git_diff.workspace_diff(path, rel_path=rel_path or None, scope=scope,
+                                             include_untracked=include_untracked == "1", max_bytes=262144)
+        except git_diff.GitReadError:
+            raise AdapterError(500, "git_read_failed", "Git read failed") from None
+        except ValueError:
+            raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
+        return dict(result, workspace_id=workspace_id)
+
     def create_workspace(self, adapter_id, payload):
         name, parent_id, git_init = workspace_request(payload)
         adapter = self._adapter(adapter_id)
@@ -582,6 +619,24 @@ class NodeApp:
     def drop_recent(self):
         files, truncated = recent_files(self._drop_store().directory)
         return {"files": files, "truncated": truncated}
+
+    def drop_handoff(self, filename, *, read=False):
+        directory = self._drop_store().directory
+        try:
+            if not read:
+                return stage_drop_to_media(directory, filename, self, max_bytes=MAX_MEDIA)
+            name, raw, mime = read_drop_file(directory, filename, max_bytes=MAX_MEDIA)
+        except FileNotFoundError:
+            raise AdapterError(404, "not_found", "Drop file not found") from None
+        except ValueError as exc:
+            if "max_bytes" in str(exc):
+                raise DropError(413, "Drop file exceeds media size limit") from None
+            raise DropError(400, "Invalid drop filename") from None
+        except PermissionError:
+            raise DropError(403, "Unsafe drop file") from None
+        return 200, {"Content-Type": "application/octet-stream", "Cache-Control": "no-store",
+                     "X-Content-Type-Options": "nosniff", "X-HyperADE-Media-Name": quote(name, safe=""),
+                     "X-HyperADE-Media-Mime": mime}, raw
 
     def close(self):
         with self._lock:

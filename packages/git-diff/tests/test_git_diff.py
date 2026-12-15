@@ -175,6 +175,24 @@ class GitDiffTests(unittest.TestCase):
             self.assertEqual((direct["diff"], direct["additions"], direct["deletions"]), ("", 0, 0))
         self.assertTrue({f["path"]: f for f in self.summary()["files"]}["after.txt"]["redacted"])
 
+    def test_notification_credentials_do_not_consume_patch_budget(self):
+        self.init()
+        credential = "a-runtime/notify.json"
+        temporary = "a-runtime/.token-private-temp"
+        ordinary = "z-normal.txt"
+        self.write(credential, ("secret-in-notification-setting-" + "s" * 1024 + "\n") * 58)
+        self.write(temporary, "secret-in-private-temp\n")
+        self.write(ordinary, ("normal-change-" + "n" * 1024 + "\n") * 226 + "normal patch ends here\n")
+        self.git("add", "--", credential, temporary, ordinary)
+        result = self.diff(max_bytes=256 << 10)
+        files = {row["path"]: row for row in result["files"]}
+        for name in (credential, temporary):
+            self.assertEqual((files[name]["redacted"], files[name]["diff"], files[name]["additions"]), (True, "", 0))
+        self.assertEqual(result["diff"], files[ordinary]["diff"])
+        self.assertGreater(len(result["diff"].encode()), 225 << 10)
+        self.assertTrue(result["diff"].endswith("+normal patch ends here\n"))
+        self.assertFalse(result["truncated"])
+
     def test_path_traversal_and_unsafe_names(self):
         self.init()
         for rel in ("", ".", "..", "../file", "nested\\..\\file", "/file", "C:relative", "C:/absolute",
@@ -317,7 +335,7 @@ class GitDiffTests(unittest.TestCase):
 class SensitivePathsTests(unittest.TestCase):
     def test_sensitive_components(self):
         for name in (".git/config", "nested/.SSH/config", ".gnupg/data", ".env", ".env.local",
-                     "config/nodes.json", "state_5.sqlite-wal", "nested/data.SQLITE3",
+                     "config/nodes.json", "config/NOTIFY.json", "nested/.TOKEN-001", "state_5.sqlite-wal", "nested/data.SQLITE3",
                      "x.key", "x.pem", "x.token", "x.pfx", "x.db", "x.db-wal", "x.db-shm", "x.lock",
                      "nested\\id_rsa.pub", "id_ed25519_backup", "node_modules/docs", ".scratch/results",
                      "nested/receipts/data"):

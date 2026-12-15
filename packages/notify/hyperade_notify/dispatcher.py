@@ -30,7 +30,7 @@ class NotifyDispatcher:
         self._queue = deque()
         self._seen = OrderedDict()
         self._last = [None] * len(self._channels)
-        self._active = self._closed = False
+        self._active = self._closed = self._cancel_pending = False
         self._stats = dict(enqueued=0, ignored=0, dropped=0, deduplicated=0,
                            rate_limited=0, sent=0, failed=0)
         self._worker = threading.Thread(target=self._run, name="hyperade-notify", daemon=True)
@@ -74,6 +74,9 @@ class NotifyDispatcher:
                     self._inc("rate_limited")
                     continue
                 request = format_request(config, message)
+                with self._cv:
+                    if self._cancel_pending:
+                        return
                 self._last[index] = now
                 self._transport(request, timeout=self._timeout)
             except Exception:
@@ -107,10 +110,14 @@ class NotifyDispatcher:
         with self._cv:
             return self._cv.wait_for(lambda: not self._queue and not self._active, timeout=timeout)
 
-    def close(self, timeout=2.0) -> bool:
-        """Stop accepting work, drain what is queued, and wait at most timeout seconds."""
+    def close(self, timeout=2.0, *, drop_pending=False) -> bool:
+        """Stop accepting work and wait up to timeout; drain by default, or cancel pending sends."""
         with self._cv:
             self._closed = True
+            if drop_pending:
+                self._cancel_pending = True
+                self._stats["dropped"] += len(self._queue)
+                self._queue.clear()
             self._cv.notify_all()
         if threading.current_thread() is self._worker:
             return False
