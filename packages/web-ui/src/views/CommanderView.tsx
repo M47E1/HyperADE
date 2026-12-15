@@ -1,15 +1,29 @@
 import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { answerApproval, controlTurn, errorText, readAgent, readThread, readThreads, readWorkspaces, startTurn } from '../api';
+import { answerApproval, controlTurn, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThread, readThreads, readWorkspaces, startTurn, uploadMedia } from '../api';
 import { AgentIcon, SendIcon, StopIcon } from '../icons';
 import { agentLabel, beginWrite, dismissApproval, eventVersion, getListRevision, getState, getThreadState, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
 import type { Selection } from '../state';
-import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MeshAdapter, Message, ThreadsPage, Workspace } from '../types';
+import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice, PageHeading } from '../ui';
 import { Artifacts, Markdown, useArtifactPreview } from './Markdown';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
+const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
+type ModelChoice = { model: string; effort: string };
+const modelFallback = new Map<string, ModelChoice>();
+
+function readChoice(key: string): ModelChoice {
+  try {
+    const stored = JSON.parse(localStorage.getItem(key) ?? 'null');
+    if (typeof stored?.model === 'string' && typeof stored.effort === 'string') return stored;
+  } catch { /* Storage can be unavailable. */ }
+  return modelFallback.get(key) ?? { model: '', effort: '' };
+}
+
+const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
+  : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
 function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: { id: string; text: string }[]) {
   if (!prompt && !messages.length) return history ?? [];
@@ -82,6 +96,11 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [page, setPage] = useState<ThreadsPage>();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
   const [health, setHealth] = useState<AgentHealth>();
+  const [catalog, setCatalog] = useState<ModelCatalog>();
+  const [choice, setChoice] = useState(() => readChoice(modelKey(target)));
+  const [modelError, setModelError] = useState('');
+  const [modelRefresh, setModelRefresh] = useState(0);
+  const [projectError, setProjectError] = useState('');
   const [listError, setListError] = useState('');
   const [workspaceError, setWorkspaceError] = useState('');
   const [detailError, setDetailError] = useState('');
@@ -92,9 +111,17 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [more, setMore] = useState(false);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState('');
+  const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
+  const [mediaError, setMediaError] = useState('');
+  const [uploadScope, setUploadScope] = useState('');
   const lock = useRef(false);
   const moreRead = useRef<AbortController>();
+  const workspaceRead = useRef<AbortController>();
+  const batch = useRef<{ scope: string; abort: AbortController }>();
   const retryId = useRef<{ context: string; id: string }>();
+  const projectDialog = useRef<HTMLDialogElement>(null);
+  const projectForm = useRef<HTMLFormElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
   const feed = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
@@ -103,16 +130,43 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
     [live.detail?.artifacts, live.artifacts]);
   const thread = selection.thread;
+  const scope = JSON.stringify([thread, selection.workspace]);
+  const attachments = media?.scope === scope ? media.rows : [];
+  const uploading = uploadScope === scope;
+  const capabilities = { ...agent?.capabilities, ...health?.capabilities };
+  const supportsModels = capabilities.models === true;
+  const model = supportsModels && catalog?.models.some(row => row.id === choice.model) ? choice.model : '';
+  const efforts = supportsModels ? catalog?.models.find(row => row.id === (model || catalog.default_model))?.efforts ?? [] : [];
+  const effort = efforts.includes(choice.effort) ? choice.effort : '';
+  const isCurrent = () => {
+    const state = getState();
+    return state.tab === 'commander' && state.epoch === epoch && sameSelection(state.selection, selection);
+  };
+
+  function refreshWorkspaces() {
+    workspaceRead.current?.abort();
+    const { signal } = workspaceRead.current = new AbortController();
+    setWorkspaceError('');
+    void readWorkspaces(target, signal).then(value => { if (!signal.aborted) setWorkspaces(value); })
+      .catch(error => { if (!signal.aborted) setWorkspaceError(errorText(error)); });
+  }
 
   useEffect(() => {
     const abort = new AbortController();
     const signal = abort.signal;
-    setWorkspaceError('');
-    void readWorkspaces(target, signal).then(value => { if (!signal.aborted) setWorkspaces(value); })
-      .catch(error => { if (!signal.aborted) setWorkspaceError(errorText(error)); });
+    refreshWorkspaces();
     void readAgent(target, signal).then(value => { if (!signal.aborted) setHealth(value); }).catch(() => {});
-    return () => abort.abort();
+    return () => { abort.abort(); workspaceRead.current?.abort(); };
   }, [recovery]);
+
+  useEffect(() => {
+    if (!supportsModels) return;
+    const abort = new AbortController();
+    setModelError('');
+    void readModels(target, abort.signal).then(value => { if (!abort.signal.aborted) setCatalog(value); })
+      .catch(error => { if (!abort.signal.aborted) setModelError(errorText(error)); });
+    return () => abort.abort();
+  }, [supportsModels, recovery, modelRefresh]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -127,8 +181,13 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     pinned.current = true;
     setActionError('');
     setDraft('');
+    setMedia(undefined);
+    setMediaError('');
     retryId.current = undefined;
-  }, [thread, selection.workspace]);
+    return () => {
+      if (batch.current?.scope === scope) batch.current.abort.abort();
+    };
+  }, [scope]);
 
   useEffect(() => {
     setDetailError('');
@@ -158,57 +217,131 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     finally { setMore(false); }
   }
 
-  async function act(kind: string, operation: () => Promise<void>) {
+  async function act(kind: string, operation: () => Promise<void>, reportError = setActionError) {
     if (lock.current) return;
     lock.current = true;
     setBusy(kind);
     setActionError('');
     let end: (() => void) | undefined;
     try { end = beginWrite(epoch); await operation(); }
-    catch (error) { if (sameSelection(getState().selection, selection)) setActionError(errorText(error)); }
+    catch (error) { if (isCurrent()) reportError(errorText(error)); }
     finally { end?.(); lock.current = false; setBusy(''); }
   }
 
   const listed = useMemo(() => page?.threads.filter(row => !selection.workspace || row.workspace_id === selection.workspace), [page, selection.workspace]);
   const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
   const running = Boolean(thread && (live.running ?? listedThread?.running));
-  const steer = running && (health?.capabilities?.steer ?? agent?.capabilities?.steer ?? target.adapter === 'codex');
+  const steer = running && capabilities.steer === true;
+  const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
   const unavailable = offline || (agent?.online ?? health?.online) === false;
   const blocked = Boolean(busy) || unavailable;
   const choose = (next: string) => { if (next !== thread) selectCommander({ ...selection, thread: next }); };
+  const canAttach = capabilities.media === true && !running && !blocked && !uploading;
+  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer : !uploading && (!thread || Boolean(live.detail)));
+
+  function setModelChoice(next: ModelChoice) {
+    setChoice(next);
+    const storageKey = modelKey(target);
+    modelFallback.set(storageKey, next);
+    try { localStorage.setItem(storageKey, JSON.stringify(next)); }
+    catch { /* Keep the in-memory choice. */ }
+  }
+
+  function openProject() {
+    setProjectError('');
+    projectForm.current?.reset();
+    projectDialog.current?.showModal();
+  }
+
+  function newProject(form: HTMLFormElement) {
+    if (blocked || lock.current || !isCurrent()) return;
+    const values = new FormData(form);
+    const name = String(values.get('name') ?? '');
+    if (!name.trim()) { setProjectError('请输入项目名称。'); return; }
+    const parent_id = String(values.get('parent') ?? '') || undefined;
+    setProjectError('');
+    void act('project', async () => {
+      const workspace = await createWorkspace(target, { name, parent_id, git_init: values.has('gitInit') });
+      if (!workspace?.id) throw new Error('未收到有效的项目回执。');
+      if (!isCurrent()) return;
+      setWorkspaces(rows => [...rows.filter(row => row.id !== workspace.id), workspace]);
+      refreshWorkspaces();
+      projectDialog.current?.close();
+      selectCommander({ ...selection, workspace: workspace.id, thread: '' });
+    }, setProjectError);
+  }
+
+  async function addFiles(files: File[]) {
+    if (!files.length || !canAttach || lock.current || batch.current?.scope === scope || !isCurrent()) return;
+    if (attachments.length + files.length > MAX_MEDIA_COUNT) { setMediaError('每轮最多添加 8 个附件。'); return; }
+    if (files.some(file => file.size > MAX_MEDIA_SIZE)) { setMediaError('单个附件不能超过 25 MiB。'); return; }
+    const abort = new AbortController();
+    batch.current?.abort.abort();
+    const upload = batch.current = { scope, abort };
+    setUploadScope(scope);
+    setMediaError('');
+    let end: (() => void) | undefined;
+    let name = '';
+    try {
+      end = beginWrite(epoch);
+      for (const file of files) {
+        if (!isCurrent() || abort.signal.aborted) break;
+        name = file.name;
+        const result = await uploadMedia(target.node, file, abort.signal);
+        if (!isCurrent() || abort.signal.aborted) break;
+        setMedia(old => ({ scope, rows: [...(old?.scope === scope ? old.rows : []), { ...result, name: file.name }] }));
+      }
+    } catch (error) {
+      if (!abort.signal.aborted && isCurrent()) setMediaError(name ? `${name}：${errorText(error)}` : errorText(error));
+    } finally {
+      end?.();
+      if (batch.current === upload) { batch.current = undefined; setUploadScope(''); }
+    }
+  }
 
   function send() {
-    if (blocked || !draft.trim() || (running && !steer) || (thread && !live.detail && !running)) return;
+    if (!canSend || !isCurrent() || (!running && batch.current?.scope === scope)) return;
     const prompt = draft;
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
       if (running) {
         await controlTurn(target, thread, 'steer', prompt);
       } else {
-        const context = JSON.stringify([selection, prompt]);
+        const media_ids = attachments.map(row => row.media_id);
+        const body = { prompt, thread_id: thread || undefined,
+          workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined,
+          model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
+        const context = JSON.stringify(body);
         if (retryId.current?.context !== context) retryId.current = { context, id: newId() };
         const request = retryId.current.id;
         const readAt = eventVersion();
-        const receipt = await startTurn(target, { prompt, thread_id: thread || undefined,
-          workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined, request_id: request });
+        const receipt = await startTurn(target, { ...body, request_id: request });
         if (!receipt?.thread_id) throw new Error('未收到有效的发送回执，重试将沿用同一请求编号。');
         if (getState().epoch !== epoch) return;
         const id = saveReceipt(target, receipt, prompt, request, readAt);
-        if (sameSelection(getState().selection, selection)) choose(id);
+        if (target.adapter === 'agy-acp') setModelRefresh(value => value + 1);
+        if (isCurrent()) {
+          setMedia(undefined);
+          setMediaError('');
+          choose(id);
+        }
       }
-      if (sameSelection(getState().selection, selection)) { retryId.current = undefined; setDraft(''); }
+      if (isCurrent()) { retryId.current = undefined; setDraft(''); }
     });
   }
 
   return <>
     <div class="commander-layout">
       <aside class="panel history stack">
-        <label class="field"><span>工作区</span>
-          <select value={selection.workspace} disabled={Boolean(busy)} onChange={event => selectCommander({ ...selection, workspace: event.currentTarget.value, thread: '' })}>
-            <option value="">全部 / 默认工作区</option>
-            {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-          </select>
-        </label>
+        <div class="field"><label for="commander-workspace">工作区</label>
+          <div class="row workspace-tools">
+            <select id="commander-workspace" value={selection.workspace} disabled={Boolean(busy)} onChange={event => selectCommander({ ...selection, workspace: event.currentTarget.value, thread: '' })}>
+              <option value="">全部 / 默认工作区</option>
+              {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
+            </select>
+            {capabilities.workspaces && <button type="button" disabled={blocked} onClick={openProject}>+ 新建项目</button>}
+          </div>
+        </div>
         {workspaceError && <Notice error>{workspaceError}</Notice>}
         <details open class="thread-group">
           <summary>会话</summary>
@@ -248,20 +381,97 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           })}/>)}
           {live.error && <Notice error>{live.error}</Notice>}
         </div>
-        <form class="composer stack" onSubmit={event => { event.preventDefault(); send(); }}>
+        <form class="composer stack" onSubmit={event => { event.preventDefault(); send(); }}
+          onDragOver={event => {
+            if (!event.dataTransfer?.types.includes('Files')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = canAttach ? 'copy' : 'none';
+          }}
+          onDrop={event => {
+            const files = Array.from(event.dataTransfer?.files ?? []);
+            if (!files.length) return;
+            event.preventDefault();
+            void addFiles(files);
+          }}>
           {actionError && <Notice error>{actionError}</Notice>}
+          {mediaError && <Notice error>{mediaError}</Notice>}
           <textarea rows={3} value={draft} aria-label="输入指令" placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : '输入指令…'}
+            aria-describedby={restart ? 'steer-restart-hint' : undefined}
             disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
+            onPaste={event => {
+              if (!canAttach || !event.clipboardData) return;
+              const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+              if (!images.length) return;
+              if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+              void addFiles(images);
+            }}
             onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
-          <div class="row spread wrap"><small class="muted">Ctrl / ⌘ + Enter 发送</small>
+          {!!attachments.length && <div class="row wrap" role="group" aria-label="已选附件">
+            {attachments.map(row => <button key={row.media_id} type="button" class="pill attachment-pill"
+              disabled={Boolean(busy)} title={row.name} aria-label={`移除附件 ${row.name}（${attachmentSize(row.size)}）`}
+              onClick={() => setMedia(old => old?.scope === scope ? { scope, rows: old.rows.filter(item => item.media_id !== row.media_id) } : old)}>
+              <span>{row.name}</span><small>{attachmentSize(row.size)}</small><span aria-hidden="true">×</span>
+            </button>)}
+          </div>}
+          {modelError && supportsModels && <small class="muted" role="status">未能读取模型列表：{modelError}</small>}
+          <div class="row spread wrap">
+            <div class="row wrap composer-tools">
+              {capabilities.media && <>
+                <input ref={fileInput} type="file" multiple hidden onChange={event => {
+                  const files = Array.from(event.currentTarget.files ?? []);
+                  event.currentTarget.value = '';
+                  void addFiles(files);
+                }}/>
+                <button type="button" disabled={!canAttach} onClick={() => fileInput.current?.click()}
+                  title="也可拖放文件或粘贴图片">{uploading ? '上传中…' : '附件'}</button>
+              </>}
+              {supportsModels && catalog && <>
+                <select aria-label="模型" value={model} disabled={blocked || running} onChange={event => {
+                  const next = event.currentTarget.value;
+                  const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
+                  setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
+                }}>
+                  <option value="">默认模型</option>
+                  {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+                </select>
+                <select aria-label="思考力度" value={effort} disabled={blocked || running || !efforts.length}
+                  onChange={event => setModelChoice({ model, effort: event.currentTarget.value })}>
+                  <option value="">默认力度</option>
+                  {efforts.map(level => <option key={level} value={level}>{level}</option>)}
+                </select>
+              </>}
+            </div>
             <div class="row wrap">
               {running && <button type="button" disabled={blocked} onClick={() => void act('stop', () => controlTurn(target, thread, 'stop'))}><StopIcon/>停止</button>}
-              <button type="submit" class="primary" disabled={blocked || !draft.trim() || (running && !steer) || Boolean(thread && !live.detail && !running)}><SendIcon/>{busy === 'send' || busy === 'steer' ? '发送中…' : running ? '中途引导' : '发送'}</button>
+              <button type="submit" class="primary" disabled={!canSend}><SendIcon/>{busy === 'send' || busy === 'steer' ? '发送中…' : running ? '中途引导' : '发送'}</button>
             </div>
           </div>
+          {restart ? <small id="steer-restart-hint">将中止本轮并携上下文续发</small> : <small>Ctrl / ⌘ + Enter 发送</small>}
         </form>
       </section>
     </div>
+    <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
+      onCancel={event => { if (lock.current) event.preventDefault(); }}>
+      <form ref={projectForm} class="stack" onSubmit={event => {
+        event.preventDefault();
+        newProject(event.currentTarget);
+      }}>
+        <h2 id="new-project-title">新建项目</h2>
+        <label class="field"><span>项目名称</span><input name="name" autoFocus required disabled={Boolean(busy)}/></label>
+        <label class="field"><span>父工作区（可选）</span>
+          <select name="parent" disabled={Boolean(busy)}>
+            <option value="">由节点选择默认父工作区</option>
+            {workspaces.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select>
+        </label>
+        <label class="row toggle-label"><input type="checkbox" name="gitInit" disabled={Boolean(busy)}/>初始化 Git 仓库</label>
+        {projectError && <Notice error>{projectError}</Notice>}
+        <div class="row wrap">
+          <button type="button" disabled={Boolean(busy)} onClick={() => projectDialog.current?.close()}>取消</button>
+          <button type="submit" class="primary" disabled={blocked}>{busy === 'project' ? '创建中…' : '创建项目'}</button>
+        </div>
+      </form>
+    </dialog>
     {artifact.modal}
   </>;
 }

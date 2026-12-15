@@ -164,6 +164,10 @@ button[aria-pressed="true"].pill, .selected { background: var(--accent-soft); co
 .group-label { flex-basis: 2.65rem; font-size: .83rem; }
 
 .commander-layout { display: grid; grid-template-columns: minmax(0, .58fr) minmax(0, 1.72fr); align-items: start; gap: .85rem; }
+.workspace-tools { flex-wrap: wrap; }
+.workspace-tools > select { flex: 1 1 6rem; width: auto; max-width: 100%; }
+.workspace-tools > button { flex: none; white-space: nowrap; padding-inline: .55rem; }
+.field > label { color: var(--muted); }
 .history-tools { margin-block: .6rem; }
 .thread-group { min-width: 0; }
 summary { color: var(--muted); cursor: pointer; }
@@ -184,6 +188,11 @@ code, pre, .pair-code { font-family: ui-monospace, "Cascadia Mono", Consolas, mo
 :not(pre) > code { background: var(--bg); border-radius: 4px; padding: .1rem .22rem; }
 pre { font-size: .84rem; margin: 0; background: var(--bg); border: 1px solid var(--border); padding: .65rem; border-radius: 8px; overflow: auto; white-space: pre; }
 .composer { padding: clamp(.6rem, 2vw, 1rem); background: var(--surface-1); border-top: 1px solid var(--border); }
+.composer-tools { min-width: 0; }
+.composer-tools > select { width: auto; max-width: min(100%, 11rem); }
+.attachment-pill { max-width: 100%; font-size: .82rem; }
+.attachment-pill span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-pill small { white-space: nowrap; }
 .approval { padding: .85rem; border-radius: 10px; background: var(--warn-soft); overflow-wrap: anywhere; }
 .artifact-image { display: inline-block; width: auto; max-height: 220px; object-fit: contain; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-1); vertical-align: middle; }
 .artifact-link { font-size: .78rem; max-width: 100%; white-space: normal; }
@@ -217,6 +226,7 @@ progress::-moz-progress-bar { background: var(--accent); border-radius: 999px; }
 
 dialog { width: min(calc(100% - 1.5rem), 770px); max-height: calc(100dvh - 1.5rem); overflow: auto; padding: .9rem; color: var(--text); background: var(--surface-1); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
 dialog::backdrop { background: #080d18b8; }
+.project-dialog { max-width: 27rem; padding: 1.1rem; }
 .dialog-heading { margin-bottom: .8rem; }
 .artifact-frame { display: block; width: 100%; height: min(65vh, 560px); border: 1px solid var(--border); border-radius: 8px; background: #fff; }
 

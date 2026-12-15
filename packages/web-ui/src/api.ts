@@ -1,7 +1,7 @@
 import type {
   AgentEvent, AgentEventType, AgentHealth, AgentTarget, ApprovalDecision, Discovery, DropChunk,
-  DropReceipt, DropRecent, DropSession, MeshState, PairRequest, PairResponse, ThemeConfig,
-  ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace,
+  DropReceipt, DropRecent, DropSession, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig,
+  ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace, WorkspaceRequest,
 } from './types';
 
 export function errorText(error: unknown) {
@@ -52,6 +52,10 @@ export async function readWorkspaces(target: AgentTarget, signal?: AbortSignal) 
   const result = await apiFetch<Workspace[] | { workspaces: Workspace[] }>(`${agentPath(target)}/workspaces`, { signal });
   return Array.isArray(result) ? result : result.workspaces;
 }
+export const createWorkspace = (target: AgentTarget, body: WorkspaceRequest) =>
+  post<Workspace>(`${agentPath(target)}/workspaces`, body);
+export const readModels = (target: AgentTarget, signal?: AbortSignal) =>
+  apiFetch<ModelCatalog>(`${agentPath(target)}/models`, { signal });
 export const readThreads = (target: AgentTarget, signal?: AbortSignal, cursor?: string | number) =>
   apiFetch<ThreadsPage>(`${agentPath(target)}/threads${cursor == null ? '' : `?cursor=${encodeURIComponent(cursor)}`}`, { signal });
 export const readThread = (target: AgentTarget, id: string, signal?: AbortSignal) => apiFetch<ThreadDetail>(threadPath(target, id), { signal });
@@ -61,6 +65,39 @@ export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | '
 export const answerApproval = (target: AgentTarget, id: string, request_id: string, decision: ApprovalDecision) =>
   post<void>(`${threadPath(target, id)}/approve`, { request_id, decision });
 export const readRecent = (node: string, signal?: AbortSignal) => apiFetch<DropRecent>(`${dropPath(node)}/recent`, { signal });
+
+export const MAX_MEDIA_SIZE = 25 * 2 ** 20;
+export const MAX_MEDIA_COUNT = 8;
+const MEDIA_NAME_LIMIT = 1500;
+
+function mediaNameHeader(name: string) {
+  const encoded = encodeURIComponent(name);
+  if (encoded.length <= MEDIA_NAME_LIMIT) return encoded;
+  const dot = name.lastIndexOf('.');
+  const suffix = dot > 0 ? encodeURIComponent(name.slice(dot)) : '';
+  if (suffix.length >= MEDIA_NAME_LIMIT) throw new Error('附件扩展名过长。');
+  let prefix = '';
+  // Iterate Unicode code points: never split a surrogate pair or an encoded byte.
+  for (const char of dot > 0 ? name.slice(0, dot) : name) {
+    const part = encodeURIComponent(char);
+    if (prefix.length + part.length + suffix.length > MEDIA_NAME_LIMIT) break;
+    prefix += part;
+  }
+  return (prefix || '_') + suffix;
+}
+
+export async function uploadMedia(node: string, file: File, signal: AbortSignal) {
+  if (file.size > MAX_MEDIA_SIZE) throw new Error('单个附件不能超过 25 MiB。');
+  const result = await apiFetch<MediaReceipt>(`/api/nodes/${segment(node)}/media`, {
+    method: 'POST', body: file, signal,
+    headers: { 'Content-Type': 'application/octet-stream', 'X-HyperADE-Media-Name': mediaNameHeader(file.name) },
+  });
+  if (!result || typeof result.media_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(result.media_id) ||
+      result.size !== file.size || typeof result.name !== 'string') {
+    throw new Error('未收到有效的附件回执。');
+  }
+  return result;
+}
 
 const eventTypes = ['heartbeat', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
   'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];

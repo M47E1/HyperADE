@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300">
+  <defs>
+    <radialGradient id="halo">
+      <stop stop-color="#91e6cd" stop-opacity=".22"/>
+      <stop offset="0.54" stop-color="#91e6cd" stop-opacity=".095"/>
+      <stop offset="1" stop-color="#91e6cd" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="link" x1="0" y1="0" x2="1" y2="0" gradientUnits="objectBoundingBox">
+      <stop stop-color="#475569" stop-opacity="0.68"/>
+      <stop offset="0.5" stop-color="#38bdf8" stop-opacity="0.85"/>
+      <stop offset="1" stop-color="#91e6cd" stop-opacity="0.7"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#101e29"/>
+      <stop offset="1" stop-color="#122631"/>
+    </linearGradient>
+    <g id="links" fill="none">
+      <path d="M318 132 C414 132 436 76 529 113 M318 168 C414 168 436 224 529 187" stroke="url(#link)" stroke-width="1.45"/>
+      <path d="M318 150 C412 150 454 150 519 150" stroke="#38bdf8" stroke-opacity="0.44" stroke-dasharray="2 6" stroke-linecap="round"/>
+      <circle cx="386" cy="120" r="10" stroke="#38bdf8" stroke-opacity="0.34"/>
+      <circle cx="386" cy="120" r="3.5" fill="#38bdf8"/>
+      <circle cx="449" cy="150" r="2.5" fill="#38bdf8" opacity="0.8"/>
+      <circle cx="468" cy="197" r="3.5" fill="#91e6cd"/>
+    </g>
+  </defs>
+
+  <ellipse cx="600" cy="150" rx="323" ry="149" fill="url(#halo)"/>
+  <path d="M126 150H318 M882 150H1074" fill="none" stroke="#334155" stroke-dasharray="2 8" stroke-linecap="round"/>
+  <use href="#links"/>
+  <use href="#links" transform="translate(1200 0) scale(-1 1)"/>
+
+  <g fill="none" stroke="#334155" stroke-width="1.2" stroke-linecap="round">
+    <path d="M177 113V97 Q177 89 185 89 H208 M302 89H325 Q333 89 333 97 V113 M333 187V203 Q333 211 325 211 H302 M208 211H185 Q177 211 177 203 V187"/>
+    <path d="M892 86V73 Q892 65 900 65 H917 M969 65H986 Q994 65 994 73 V86 M994 214V227 Q994 235 986 235 H969 M917 235H900 Q892 235 892 227 V214"/>
+  </g>
+
+  <g stroke="#475569" stroke-width="1.35">
+    <rect x="192" y="101" width="126" height="98" rx="13" fill="url(#panel)"/>
+    <rect x="209" y="115" width="49" height="34" rx="7" fill="#122631"/>
+    <rect x="222" y="123" width="23" height="18" rx="4" fill="#193b42" stroke="#38bdf8"/>
+    <path d="M215 127H222 M215 136H222 M245 127H252 M245 136H252 M229 118V123 M239 118V123 M229 141V146 M239 141V146" fill="none" stroke="#38bdf8" stroke-linecap="round" opacity="0.75"/>
+    <rect x="209" y="159" width="92" height="8" rx="4" fill="#1a3440" stroke="#334155"/>
+    <rect x="209" y="174" width="92" height="8" rx="4" fill="#1a3440" stroke="#334155"/>
+    <path d="M221 163H259 M221 178H273" fill="none" stroke="#475569" stroke-linecap="round" opacity="0.72"/>
+    <circle cx="289" cy="127" r="8" fill="none" stroke="#38bdf8" stroke-opacity="0.35"/>
+    <circle cx="289" cy="127" r="3.5" fill="#91e6cd" stroke="none"/>
+    <path d="M237 199V209 H272 V199 M225 213H284" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <g fill="none">
+    <circle cx="600" cy="150" r="106" stroke="#334155" stroke-width="1.1" stroke-dasharray="2 6" stroke-linecap="round"/>
+    <circle cx="600" cy="150" r="91" stroke="#334155" stroke-width="1.2"/>
+    <path d="M544 78A91 91 0 0 1 580 61 M656 222A91 91 0 0 1 620 239" stroke="#38bdf8" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="600" cy="150" r="77" stroke="#475569" stroke-width="1.1" stroke-opacity="0.68" stroke-dasharray="5 8"/>
+    <circle cx="600" cy="150" r="56" fill="url(#panel)" stroke="#91e6cd" stroke-width="1.4" stroke-opacity="0.76"/>
+    <path d="M600 35V48 M600 252V265 M485 150H498 M702 150H715" stroke="#38bdf8" stroke-width="1.4" stroke-linecap="round" opacity="0.72"/>
+    <circle cx="529" cy="113" r="3" fill="#38bdf8"/>
+    <circle cx="671" cy="187" r="3" fill="#38bdf8"/>
+  </g>
+  <g fill="#91e6cd">
+    <circle cx="580" cy="130" r="5.4"/><circle cx="600" cy="130" r="5.4"/><circle cx="620" cy="130" r="5.4"/>
+    <circle cx="580" cy="150" r="5.4" opacity="0.74"/><circle cx="600" cy="150" r="5.4"/><circle cx="620" cy="150" r="5.4" opacity="0.74"/>
+    <circle cx="580" cy="170" r="5.4" opacity="0.48"/><circle cx="600" cy="170" r="5.4" opacity="0.74"/><circle cx="620" cy="170" r="5.4" opacity="0.48"/>
+  </g>
+
+  <g stroke="#475569" stroke-width="1.35">
+    <rect x="905" y="78" width="76" height="144" rx="16" fill="url(#panel)"/>
+    <rect x="913" y="87" width="60" height="126" rx="11" fill="#122631" stroke="#334155"/>
+    <path d="M935 97H951 M936 203H950" fill="none" stroke-linecap="round"/>
+    <circle cx="943" cy="142" r="21" fill="#101e29" stroke="#334155"/>
+    <path d="M928 156A21 21 0 1 1 962 151" fill="none" stroke="#38bdf8" stroke-width="2.3" stroke-linecap="round" stroke-dasharray="14 4"/>
+    <circle cx="943" cy="142" r="4" fill="#91e6cd" stroke="none"/>
+    <rect x="882" y="176" width="122" height="20" rx="10" fill="#101e29" stroke="#334155"/>
+    <g stroke="none">
+      <rect x="891" y="183" width="13" height="6" rx="3" fill="#91e6cd"/>
+      <rect x="909" y="183" width="13" height="6" rx="3" fill="#91e6cd"/>
+      <rect x="927" y="183" width="13" height="6" rx="3" fill="#38bdf8"/>
+      <rect x="945" y="183" width="13" height="6" rx="3" fill="#38bdf8"/>
+      <rect x="963" y="183" width="13" height="6" rx="3" fill="#38bdf8" opacity="0.52"/>
+      <rect x="981" y="183" width="13" height="6" rx="3" fill="#334155"/>
+    </g>
+  </g>
+</svg>

@@ -39,10 +39,16 @@ export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: str
 export interface PairRequest { code: string; tailscale_ip: string; port: number }
 export interface PairResponse { paired: boolean; peer?: MeshPeer; error?: string }
 export interface Workspace { id: string; name: string }
+export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
-export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities }
+export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart' }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId }
+export interface ModelCatalog {
+  models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];
+  default_model: string;
+}
+export interface MediaReceipt { media_id: string; name: string; size: number }
 
 export interface Thread {
   id: string;
@@ -80,7 +86,10 @@ export interface ThreadDetail extends Thread {
   pending_approvals?: Approval[];
   artifacts?: Artifact[];
 }
-export interface TurnRequest { prompt: string; thread_id?: string; workspace_id?: string; request_id: string }
+export interface TurnRequest {
+  prompt: string; thread_id?: string; workspace_id?: string; request_id: string;
+  model?: string; effort?: string; media_ids?: string[];
+}
 export interface TurnReceipt { thread_id: string; turn_id?: string; status: string }
 export type AgentEventType = 'heartbeat' | 'thread.updated' | 'turn.started' | 'turn.delta' |
   'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';

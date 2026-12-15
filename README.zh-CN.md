@@ -1,13 +1,26 @@
+<h1 align="center">HyperADE</h1>
+
 <p align="center">
-  <img src="docs/hero-banner.jpg" alt="HyperADE v0.1：轻量多机 AI Agent 控制台，支持 100 GiB 局域网文件互传。图中工作站和对等节点通过 Tailscale 组网。" width="100%" />
+  <strong>轻量内核的多机 AI Agent 战情室 + 100 GiB 局域网分块互传。</strong><br/>无 Docker · 无 Electron · 零第三方 pip 依赖。用你手头已有的电脑，在一个界面里统一指挥多台机器上的编码代理。
 </p>
 
 <p align="center">
-  轻量内核，在同一个界面指挥多台机器上的 AI 编码代理，支持 100 GiB 局域网文件互传。
+  <a href="LICENSE"><img src="https://img.shields.io/badge/MIT-License-0f766e" alt="MIT License" /></a>
+  <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
+  <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.48%20MiB-Windows%20Portable-334155" alt="2.48 MiB Windows Portable" /></a>
 </p>
 
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/architecture.md">架构与安全模型</a> · <a href="docs/adapter-guide.md">编写适配器</a> · <a href="THIRD_PARTY_NOTICES.md">第三方声明与立绘署名</a>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.svg" />
+    <img src="docs/hero-light.svg" alt="HyperADE dual-node Tailscale mesh visual" width="100%" />
+  </picture>
 </p>
 
 ---
@@ -16,7 +29,9 @@
 
 在主力工作站、备用轻薄本和手机之间同时调度多个 AI 编码代理时，传统方案往往离不开笨重的 Docker 镜像、上百 MB 的 Electron 壳，或脆弱的终端转发。**HyperADE** 反其道而行之，把内核压到极致干净：
 
-- **一套界面统管桌面与手机：** 在同一套响应式 Preact Web UI 里跟进会话、发消息、纠偏/中断、处理审批与安全预览工件，原生接入 **Codex**、**Claude Code** 与 **Agy ACP**。
+- **一套界面统管桌面与手机：** 跟进 **Codex**、**Claude Code** 和 **Agy ACP** 的会话，发送指令、停止运行、处理代理支持的审批，并在沙箱里预览工件。
+- **新建项目、切换模型、随消息发附件：** 可在节点的工作区下建项目，并按需初始化 Git；在适配器支持时切换模型和思考力度，也可沿用默认设置。附件支持选择文件、拖放文件和粘贴图片，每轮最多 8 个，每个不超过 25 MiB。
+- **全适配器中途引导：** Codex 和演示模式原生接收补充指令；Claude Code 和 Agy ACP 会中止当前轮次、带上下文继续，发送前界面会提示。
 - **纯 Python 3.10+ 标准库零依赖：** `hub-gateway` 与 `node-agent` 均不依赖任何第三方 pip 包（`dependencies = []`），无需容器、无需折腾虚拟环境。
 - **对称式多机 Tailscale 组网：** 自动发现同一 tailnet 内的设备，6 位一次性配对码 60 秒建链；控制面走纯标准库 **1-RTT Ed25519 + X25519** 前向保密握手，数据面高频请求全部切到 C 加速 **HMAC-SHA256** 验签。
 - **百 GiB 级 Drop v2 互传与沙箱预览：** 8 MiB 分块、64 KiB 恒定流式缓冲、原子落盘永不覆盖；HTML 与图片工件统一经严格 CSP 与 `sandbox="allow-scripts"` 隔离预览。
@@ -37,7 +52,7 @@ flowchart LR
 | 维度 | HyperADE（v0.1 实测） | 重型方案参考 |
 | --- | --- | --- |
 | 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库实测通过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
-| Web UI 首屏体积（gzip） | 入口 `index.js` **16.6 KiB** · 入口 `JS + CSS` **20.5 KiB** · 入口 + 默认指挥席页面共 **26.0 KiB**（预算 `< 60 KiB`） | Preact + Vite 构建 **~206 ms**；4 个懒加载路由分块各 **1.8–5.4 KiB** |
+| Web UI 首屏体积（gzip，本次指挥席更新） | 入口 JS **17.07 KiB** · 入口 JS + CSS **21.06 KiB** · 入口 + 默认指挥席共 **28.70 KiB**（预算 `< 60 KiB`） | Preact + Vite；4 个懒加载路由分块 |
 | Windows 桌面便携包 | 完整绿色包（桌面壳 + 后端 + 前端）共 **2.48 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
 | 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
 | 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |
@@ -54,19 +69,21 @@ $env:PYTHONPATH = @(
   'packages/hub-gateway', 'packages/node-agent', 'packages/protocol',
   'packages/loopback-auth', 'packages/mesh-auth', 'packages/drop-v2',
   'packages/artifact-sandbox', 'packages/adapters/base',
-  'packages/adapters/codex', 'packages/adapters/claude-code'
+  'packages/adapters/codex', 'packages/adapters/claude-code', 'packages/adapters/agy-acp'
 ) -join [IO.Path]::PathSeparator
 ```
 
-### 方式一：LIVE DEMO（不用 Node.js、代理 CLI、账号或第二台机器）
+### 方式一：LIVE DEMO（不用代理 CLI、账号或第二台机器）
+
+演示需要已构建的前端；如果没有构建产物，先按方式二的命令构建。运行演示本身不需要 Node.js。
 
 ```powershell
-python -B -m hyperade_hub_gateway --demo --data-dir ./data-demo
+python -B -m hyperade_hub_gateway --demo --data-dir ./data-demo --web-dist packages/web-ui/dist
 ```
 
 ### 方式二：真实单节点模式（单 Hub 进程内嵌本机节点，无需配对）
 
-先构建一次前端（Node.js 仅用于构建），确保 `PATH` 上有已登录的 `codex` 或 `claude` CLI，再启动 Hub（不要与演示模式共用默认令牌同时启动）：
+先构建一次前端（Node.js 仅用于构建），确保要用的 CLI（`codex`、`claude` 或 `agy`）已登录并在 `PATH` 上，再启动 Hub（不要与演示模式共用默认令牌同时启动）：
 
 ```powershell
 Push-Location packages/web-ui
@@ -115,13 +132,14 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 
 三大适配器遵循同一套统一契约，并共享同一套 `AdapterContractMixin` 契约测试。行数仅统计生产 `.py` 源码（不含测试与文档）：
 
-| 适配器 | 原生 CLI 通道 | 实现行数 |
-| --- | --- | ---: |
-| [`codex`](packages/adapters/codex/README.md) | 常驻 `codex app-server --listen stdio://` | 631 行 |
-| [`agy-acp`](packages/adapters/agy-acp/README.md) | 常驻 `agy acp`（按需启用，Hub 默认本机配置不自动开启） | 594 行 |
-| [`claude-code`](packages/adapters/claude-code/README.md) | 按轮调用 `claude -p --output-format stream-json`，续聊自动附带 `--resume` | 450 行 |
+| 适配器 | 会话与原生通道 | 中途引导 | 实现行数 |
+| --- | --- | --- | ---: |
+| [`codex`](packages/adapters/codex/README.md) | 通过常驻 `codex app-server --listen stdio://` 访问其提供的 CLI 与 Desktop 会话 | 原生 | 693 行 |
+| [`agy-acp`](packages/adapters/agy-acp/README.md) | 读取本机 Antigravity GUI 历史，通过常驻 `agy acp` 执行 CLI 轮次；适配器可用时默认注册，并保留 CLI 的权限检查 | 重启续发 | 722 行 |
+| [`claude-code`](packages/adapters/claude-code/README.md) | 按轮调用 `claude -p --output-format stream-json`，续聊附带 `--resume` | 重启续发 | 447 行 |
+| 演示模式 | 内存模拟，不调用 CLI、不创建真实目录或 Git 仓库 | 原生 | — |
 
-v0.1 定位为**个人/受信操作者的多机控制台**，不面向公网直开或多租户托管。各代理沿用自身权限策略，启用 `agy-acp` 前请先阅读其说明文档。如需扩展新代理，可通过 `PluginRegistry` 显式注册进程内适配器（见 [`docs/adapter-guide.md`](docs/adapter-guide.md)）；Gemini CLI、OpenCode 与 Cursor 列在后续路线图中。
+v0.1 定位为**个人/受信操作者的多机控制台**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。Agy ACP 只在会话声明了对应选项时才应用指定的模型和思考力度。自定义进程内适配器可通过 `PluginRegistry` 注册（见 [`docs/adapter-guide.md`](docs/adapter-guide.md)）；Gemini CLI、OpenCode 与 Cursor 列在后续路线图中。
 
 ## 开源许可与可选立绘说明
 
