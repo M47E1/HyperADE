@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# Node / Web
+node_modules/
+dist/
+.vite/
+
+# .NET
+bin/
+obj/
+*.user
+
+# Runtime & secrets (never commit)
+nodes.json
+*.token
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+state_5.sqlite*
+data/
+.hyperade-drop-*.part
