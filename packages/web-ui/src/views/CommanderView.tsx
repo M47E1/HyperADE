@@ -1,6 +1,7 @@
-import { memo } from 'preact/compat';
+import { lazy, memo, Suspense } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
+import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { AgentIcon, SendIcon, StopIcon } from '../openIcons';
 import { Art } from '../Art';
 import { SegmentedSwitch } from '../SegmentedSwitch';
@@ -19,6 +20,7 @@ import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { ReplyReader } from '../ReplyReader';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+const GitDiffModal = lazy(() => import('./GitDiffModal'));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -118,6 +120,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
+  const [diffOpen, setDiffOpen] = useState(false);
   const lock = useRef(false);
   const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
@@ -272,6 +275,22 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const choose = (next: string) => { setShowChat(true); if (next !== thread) selectCommander({ ...selection, thread: next }); };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const activeWorkspaceId = thread
+    ? (live.detail?.workspace_id || '')
+    : (selection.workspace || (workspaces.length === 1 ? workspaces[0].id : ''));
+  useEffect(() => {
+    const consume = () => {
+      const incoming = takeHandoffs(target.node);
+      if (!incoming.length) return;
+      setMedia(old => {
+        const base = old?.scope === scope ? old.rows : [];
+        const merged = [...base, ...incoming.filter(item => !base.some(b => b.media_id === item.media_id))];
+        return { scope, rows: merged.slice(0, MAX_MEDIA_COUNT) };
+      });
+    };
+    consume();
+    return subscribeHandoffs(consume);
+  }, [target.node, scope]);
 
   function expectedSeq() {
     const latest = getThreadState(getState(), key);
@@ -388,6 +407,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
               {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
             </select>
             {capabilities.workspaces && <button type="button" disabled={blocked} onClick={openProject}>+ 新建项目</button>}
+            {activeWorkspaceId && <button type="button" onClick={() => setDiffOpen(true)}>Git 变更</button>}
           </div>
         </div>
         {workspaceError && <Notice error>{workspaceError}</Notice>}
@@ -540,6 +560,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
         </div>
       </form>
     </dialog>
+    {diffOpen && activeWorkspaceId && <Suspense fallback={null}>
+      <GitDiffModal target={target} workspaceId={activeWorkspaceId}
+        workspaceName={workspaces.find(w => w.id === activeWorkspaceId)?.name} close={() => setDiffOpen(false)}/>
+    </Suspense>}
     {artifact.modal}
   </>;
 }

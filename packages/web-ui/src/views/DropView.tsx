@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { errorText, filesFromDrop, readRecent } from '../api';
+import { errorText, filesFromDrop, handoffDrop, MAX_MEDIA_SIZE, readRecent } from '../api';
+import { queueHandoff } from '../handoff';
 import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';import { CheckIcon, CloseIcon, UploadIcon } from '../openIcons';
 import { NodeIcon } from '../ui';
-import { getState, nodeAvailability, selectDrop, useStore } from '../state';
+import { getState, nodeAvailability, selectCommander, selectDrop, useStore } from '../state';
 import type { DropRecent } from '../types';
 import { Notice } from '../ui';
 import { useMedia } from '../kit';
@@ -97,6 +98,8 @@ export default function DropView() {
   const [refresh, setRefresh] = useState(0);
   const [recordMode, setRecordMode] = useState<RecordMode>('sent');
   const [query, setQuery] = useState('');
+  const [handoffTarget, setHandoffTarget] = useState('');
+  const [handoffBusy, setHandoffBusy] = useState('');
   const [rates, setRates] = useState<number[]>([]);
   const sending = jobs.find(row => row.stage === 'sending');
   const speed = sending?.speed ?? 0;
@@ -104,9 +107,25 @@ export default function DropView() {
   useEffect(() => { setRates(rows => [...rows.slice(-23), speed]); }, [sending?.id, sending?.sent, speed]);
 
   const delivered = jobs.flatMap(row => row.receipt ? [{ id: `receipt/${row.id}`, name: row.receipt.name,
-    size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName }] : []);
-  const directory = (recent?.files ?? []).map(file => ({ ...file, id: `file/${selected}/${file.name}`, time: file.mtime, node: node?.name }));
-  const receipts = dropRecordRows(recordMode, delivered, directory, query);
+    size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName, nodeId: row.node }] : []);
+  const directory = (recent?.files ?? []).map(file => ({ ...file, id: `file/${selected}/${file.name}`, time: file.mtime, node: node?.name, nodeId: selected }));
+  const receipts = dropRecordRows(recordMode, delivered, directory, query) as (typeof delivered[number])[];
+  const agentNodes = nodes.filter(row => row.adapters.length > 0 && row.online !== false);
+  const chosenTarget = agentNodes.find(row => row.id === handoffTarget) ?? agentNodes.find(row => row.id === selected) ?? agentNodes[0];
+
+  async function sendToCommander(row: typeof delivered[number]) {
+    const srcId = row.nodeId || selected;
+    if (!srcId || !chosenTarget || handoffBusy) return;
+    setHandoffBusy(row.id); setError('');
+    try {
+      const saved = await handoffDrop({ source_node_id: srcId, target_node_id: chosenTarget.id, filename: row.name });
+      queueHandoff({ targetNode: saved.target_node_id, media_id: saved.media_id, name: saved.name, size: saved.size, mime: saved.mime, mode: saved.mode });
+      const firstAdapter = chosenTarget.adapters.find(a => a.online !== false) ?? chosenTarget.adapters[0];
+      if (firstAdapter) selectCommander({ node: chosenTarget.id, adapter: firstAdapter.id, workspace: '', thread: '' });
+      location.hash = '#commander';
+    } catch (err) { setError(errorText(err)); }
+    finally { setHandoffBusy(''); }
+  }
 
   useEffect(() => {
     setRecent(undefined);
@@ -222,11 +241,17 @@ export default function DropView() {
         </div>
         <small>{recordMode === 'sent' ? '仅显示本页发起并收到成功回执的投递。' : `${node?.name ?? '未选择节点'} · 目录中的文件不代表本机接收记录。`}</small>
         <input type="search" value={query} onInput={event => setQuery(event.currentTarget.value)} aria-label="搜索文件名" placeholder="搜索文件名…"/>
+        {recordMode === 'directory' && agentNodes.length > 1 && <label class="row"><span>交接目标代理节点</span>
+          <select value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
+            {agentNodes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
+          </select></label>}
         {recordMode === 'directory' && selected && (recentError ? <Notice error>{recentError}</Notice> : !recent && <Notice>正在读取目标接收目录…</Notice>)}
         {!receipts.length && (recordMode === 'sent' || !selected || recent) && <p class="empty">没有匹配的记录。</p>}
         <div class="log-scroll">{receipts.map(row => <div class="log-row recent-row" key={row.id}>
           <span class="badge">{recordMode === 'sent' ? '已送达' : '文件'}</span>
           <div><strong class="file-name">{row.name}</strong><small>{row.node} · {formatSize(row.size)} · {new Date(row.time * 1000).toLocaleString()}</small></div>
+          {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={Boolean(handoffBusy)}
+            onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? '交接中…' : '送进总指挥'}</button>}
         </div>)}
         </div>
         {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}

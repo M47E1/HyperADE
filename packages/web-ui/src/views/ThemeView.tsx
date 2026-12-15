@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'preact/compat';
 import { useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
@@ -7,8 +8,11 @@ import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types'
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
 import { RefreshButton } from '../RefreshButton';
-import { RefreshCw } from '../IconsExtra';
+import { RefreshCw, Smartphone } from '../IconsExtra';
+import { NotifyPanel } from './NotifyPanel';
 import './theme.css';
+
+const QrModal = lazy(() => import('./QrModal'));
 
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
@@ -26,6 +30,7 @@ export default function ThemeView() {
   const [selected, setSelected] = useState('');
   const [wall, setWall] = useState<Preset | 'global'>('global');
   const [busy, setBusy] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
@@ -56,7 +61,10 @@ export default function ThemeView() {
   }
 
   return <section class="theme-page stack">
-    <PageHeading index="THEME / VISUAL SYSTEM" title="主题外观">切换作战室配色，或上传自己的壁纸和节点图标。</PageHeading>
+    <div class="row spread wrap">
+      <PageHeading index="THEME / VISUAL SYSTEM" title="主题外观与系统配置">切换作战室配色、壁纸、多渠道通知、扫码接入与扩展插件。</PageHeading>
+      <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>手机扫码接入</button>
+    </div>
     {readError && <Notice error>{readError}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
@@ -139,6 +147,7 @@ export default function ThemeView() {
         </div>
       </section>
     </div>
+    <NotifyPanel demo={demo} ready={ready}/>
     <section class="panel stack">
       <header class="row spread wrap"><h2>扩展 API v1</h2>{!demo && <RefreshButton disabled={extensionsLoading || !ready}
         onClick={() => void refreshExtensions()}><RefreshCw size={13}/>{extensionsLoading ? '读取中…' : '重新读取'}</RefreshButton>}</header>
@@ -153,5 +162,6 @@ export default function ThemeView() {
           </tr>)}</tbody></table></div> : !extensionsLoading && !extensionsError && <p class="muted">未加载外部扩展 — 零额外开销</p>}
       </>}
     </section>
+    {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
   </section>;
 }

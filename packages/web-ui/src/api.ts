@@ -1,7 +1,8 @@
 import { isAdapterId } from './types';
 import type {
-  AgentEvent, AgentEventType, AgentHealth, AgentTarget, ApprovalDecision, Discovery, DropChunk,
-  DropReceipt, DropRecent, DropSession, DropStatus, ExtensionEntry, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig, UnpairResponse,
+  AgentEvent, AgentEventType, AgentHealth, AgentTarget, ApprovalDecision, Discovery, DropChunk, DropHandoffResponse,
+  DropReceipt, DropRecent, DropSession, DropStatus, ExtensionEntry, GitDiffResponse, GitSummary, MediaReceipt, MeshState,
+  ModelCatalog, NotifyConfig, NotifyTestResponse, OnboardingQrResponse, PairRequest, PairResponse, ThemeConfig, UnpairResponse,
   ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace, WorkspaceRequest,
 } from './types';
 
@@ -116,6 +117,27 @@ export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | '
 export const answerApproval = (target: AgentTarget, id: string, request_id: string, decision: ApprovalDecision) =>
   post<void>(`${threadPath(target, id)}/approve`, { request_id, decision });
 export const readRecent = (node: string, signal?: AbortSignal) => apiFetch<DropRecent>(`${dropPath(node)}/recent`, { signal });
+export const handoffDrop = (payload: { source_node_id: string; target_node_id: string; filename: string }) =>
+  post<DropHandoffResponse>('/api/drop/handoff', payload);
+export const readGitSummary = (target: AgentTarget, workspaceId: string, signal?: AbortSignal) =>
+  apiFetch<GitSummary>(`${agentPath(target)}/git/summary?${new URLSearchParams({ workspace_id: workspaceId })}`, { signal });
+export const readGitDiff = (
+  target: AgentTarget,
+  opts: { workspace_id: string; scope?: 'all' | 'staged' | 'unstaged'; path?: string; include_untracked?: boolean },
+  signal?: AbortSignal,
+) => {
+  const params = new URLSearchParams({ workspace_id: opts.workspace_id });
+  if (opts.scope) params.set('scope', opts.scope);
+  if (opts.path) params.set('path', opts.path);
+  if (opts.include_untracked) params.set('include_untracked', '1');
+  return apiFetch<GitDiffResponse>(`${agentPath(target)}/git/diff?${params}`, { signal });
+};
+export const readNotifyConfig = (signal?: AbortSignal) => apiFetch<NotifyConfig>('/api/notify/config', { signal });
+export const writeNotifyConfig = (patch: Record<string, unknown>) => post<NotifyConfig>('/api/notify/config', patch);
+export const testNotify = (channelId?: string) =>
+  post<NotifyTestResponse>('/api/notify/test', channelId ? { channel_id: channelId } : {});
+export const readOnboardingQr = (host?: string, signal?: AbortSignal) =>
+  apiFetch<OnboardingQrResponse>(`/api/onboarding/qr${host?.trim() ? `?${new URLSearchParams({ host: host.trim() })}` : ''}`, { signal });
 
 export const MAX_MEDIA_SIZE = 25 * 2 ** 20;
 export const MAX_MEDIA_COUNT = 8;

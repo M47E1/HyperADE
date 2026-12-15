@@ -13,6 +13,7 @@ import { Modal, NodeIcon, Notice } from '../ui';
 
 const DesktopCloud = lazy(() => import('../DesktopCloud').then(m => ({ default: m.DesktopCloud })));
 const MobileHome = lazy(() => import('../MobileHome').then(m => ({ default: m.MobileHome })));
+const QrModal = lazy(() => import('./QrModal'));
 
 function LiveClock() {
   const [time, setTime] = useState(() => new Date());
@@ -109,6 +110,7 @@ export default function TopologyView() {
   const [revoking, setRevoking] = useState(false);
   const [revokeError, setRevokeError] = useState('');
   const [notice, setNotice] = useState('');
+  const [qrOpen, setQrOpen] = useState(false);
   async function unpair() {
     if (revoking || !revoke || getState().demo || getState().mesh?.self?.id === revoke.id ||
         !getState().mesh?.peers?.some(peer => peer.id === revoke.id)) return;
@@ -155,7 +157,7 @@ export default function TopologyView() {
     {notice && <Notice>{notice}</Notice>}
     <Suspense fallback={<Notice>正在加载拓扑…</Notice>}>
       {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
-        {view === 'cloud' ? <DesktopCloud {...props}/> : <DesktopBoard {...props} pairOpen={discovering}/>}
+        {view === 'cloud' ? <DesktopCloud {...props}/> : <DesktopBoard {...props} onQr={() => setQrOpen(true)} pairOpen={discovering}/>}
         <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label="拓扑视图切换">
           <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>板状</button>
           <button type="button" aria-pressed={view === 'cloud'} onPointerEnter={() => void import('../DesktopCloud').catch(() => {})}
@@ -191,5 +193,6 @@ export default function TopologyView() {
           <button type="button" disabled={revoking} class="primary" onClick={() => void unpair()}>{revoking ? '正在解除…' : '确认解除配对'}</button></div>
       </div>
     </Modal>}
+    {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
   </section>;
 }

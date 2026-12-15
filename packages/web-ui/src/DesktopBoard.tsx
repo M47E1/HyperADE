@@ -25,7 +25,7 @@ function Device({node, local, icon, widget, children}:{node:TopologyNode;local:b
     {widget ?? <HardwareTag node={node}/>}
   </header>;
 }
-export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:boolean}) {
+export function DesktopBoard({data,onPair,onQr,pairOpen}:TopologyProps & {pairOpen:boolean;onQr?:()=>void}) {
   const tone = useThemeTone();
   const [selected, select] = useState('');
   const peer = data.remotes.find(n => n.id === selected) ?? data.remotes[0];
@@ -113,13 +113,13 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
    </div>
 
    <div className="lift">
-    <div className="leaf phone-hop" data-node="mobile-ingress">
+    <button type="button" className="leaf phone-hop" data-node="mobile-ingress" title="点击生成移动端扫码接入二维码" onClick={onQr}>
      <span className="tile-glyph"><Smartphone size={22}/></span>
      <div className="leaf-text">
       <strong>移动端</strong>
       <span><i/>{data.meshOnline ? '就绪' : '待连'}</span>
      </div>
-    </div>
+    </button>
     <div className="thin-stem" aria-hidden="true"/>
    </div>
 

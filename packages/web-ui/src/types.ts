@@ -180,3 +180,83 @@ export interface ExtensionEntry {
   error?: string;
   ui?: { entry: string; style?: string; slots: ExtensionSlot[] };
 }
+
+export interface GitFileStatus {
+  path: string;
+  orig_path: string | null;
+  index_status: string;
+  worktree_status: string;
+  redacted: boolean;
+}
+export interface GitSummary {
+  git_available: boolean;
+  is_git_repo: boolean;
+  workspace_id: string;
+  workspace_name?: string;
+  branch: string | null;
+  head: string | null;
+  unborn?: boolean;
+  dirty?: boolean;
+  truncated?: boolean;
+  counts?: { staged: number; unstaged: number; untracked: number; conflicted: number };
+  files?: GitFileStatus[];
+}
+export interface GitDiffFile {
+  path: string;
+  orig_path: string | null;
+  diff: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  truncated: boolean;
+  redacted: boolean;
+  untracked?: boolean;
+}
+export interface GitDiffResponse {
+  git_available: boolean;
+  is_git_repo: boolean;
+  workspace_id: string;
+  scope: 'all' | 'staged' | 'unstaged';
+  files: GitDiffFile[];
+  diff: string;
+  additions: number;
+  deletions: number;
+  binary?: boolean;
+  truncated?: boolean;
+  redacted?: boolean;
+}
+export interface DropHandoffResponse {
+  mode: string;
+  source_node_id: string;
+  target_node_id: string;
+  media_id: string;
+  name: string;
+  size: number;
+  mime: string;
+}
+export type NotifyEventType = 'turn.approval_required' | 'turn.completed' | 'turn.failed' | 'node.online' | 'node.offline';
+export type NotifyChannelType = 'feishu' | 'dingtalk' | 'wecom' | 'telegram' | 'bark' | 'ntfy' | 'webhook';
+export interface NotifyChannelEntry {
+  id: string;
+  label: string;
+  config: Record<string, unknown>;
+}
+export interface NotifyConfig {
+  enabled: boolean;
+  events: NotifyEventType[];
+  min_interval: number;
+  dedup_ttl: number;
+  channels: NotifyChannelEntry[];
+  stats?: Record<string, unknown>;
+}
+export interface NotifyTestResponse { ok: boolean; sent: number; failed: number }
+export interface OnboardingQrResponse {
+  url: string;
+  svg: string;
+  host: string;
+  port: number;
+  ingress: string;
+  bound_host: string;
+  demo_mode: boolean;
+  warnings: string[];
+}
