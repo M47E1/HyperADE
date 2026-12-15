@@ -91,7 +91,13 @@ export default function TopologyView() {
   const ready = useStore(state => Boolean(state.mesh));
   const mobile = useMedia('(max-width:890px)');
   const data = useTopology();
-  const [view, setView] = useState<'board' | 'cloud'>('board');
+  const [view, setViewState] = useState<'board' | 'cloud'>(() => {
+    try { return localStorage.getItem('hyperade-topo-view') === 'cloud' ? 'cloud' : 'board'; } catch { return 'board'; }
+  });
+  const setView = (next: 'board' | 'cloud') => {
+    setViewState(next);
+    try { localStorage.setItem('hyperade-topo-view', next); } catch { /* Storage can be unavailable. */ }
+  };
   const [discovery, setDiscovery] = useState<Discovery>();
   const [discovering, setDiscovering] = useState(false);
   const [scan, setScan] = useState(0);

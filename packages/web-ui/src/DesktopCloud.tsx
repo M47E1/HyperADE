@@ -60,10 +60,10 @@ export const DesktopCloud = memo(function DesktopCloud({data,onPair}:TopologyPro
     <g className="mesh-nodes">
      {nodes.map(n=>{
       const live=isLive(n.id),sel=activeFocus===n.id,dim=activeFocus&&!linked.has(n.id)
-      const r=n.host?6.6:n.agent?5.4:live?4.8:4.0
+      const r=n.host?6.6:n.agent?5.4:n.slot?3.8:live?4.8:4.0
       const above=n.y<88
       const ly=above?n.y-13:n.y+19
-      return <g key={n.id} data-cloud-node={n.id} className={'mesh-node cloud-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')+(n.agent?' is-agent':'')}
+      return <g key={n.id} data-cloud-node={n.id} className={'mesh-node cloud-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')+(n.agent?' is-agent':'')+(n.slot?' is-slot':'')}
        role="button" tabIndex={0} aria-label={n.label+' · '+n.sub}
        opacity={dim?.26:1} onPointerEnter={()=>setHover(n.id)} onPointerLeave={()=>setHover(null)} onClick={()=>clickNode(n)}
        onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();clickNode(n)}}}>
@@ -85,6 +85,7 @@ export const DesktopCloud = memo(function DesktopCloud({data,onPair}:TopologyPro
     <div><strong>{selectedNode.label}</strong><span>{selectedNode.sub}</span></div>
     <div className="cloud-pop-act">
      {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>总指挥</button></>}
+     {selectedNode.slot && <a className="chip" href="#theme">配置扩展</a>}
      {selectedNode.id==='ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
      <button type="button" aria-label="关闭节点详情" onClick={()=>setSelected(null)}><X size={13}/></button>
     </div>
@@ -92,7 +93,11 @@ export const DesktopCloud = memo(function DesktopCloud({data,onPair}:TopologyPro
   </div>
 
   <footer className="cloud-dock" aria-label="PATCH BAY 快捷操作">
-    <div className="cloud-models"><div className="cloud-slot"><div className="cloud-slot-info"><strong>PATCH BAY</strong><small>{data.online}/{data.nodes.length} 节点在线</small></div></div></div>
+    <div className="cloud-models">
+      <a className="cloud-slot is-slot" href="#theme"><div className="cloud-slot-info"><strong>+ 算力槽位 01</strong><small>MODEL / COMPUTE SLOT</small></div></a>
+      <a className="cloud-slot is-slot" href="#theme"><div className="cloud-slot-info"><strong>+ 算力槽位 02</strong><small>MODEL / COMPUTE SLOT</small></div></a>
+      <a className="cloud-slot is-slot" href="#theme"><div className="cloud-slot-info"><strong>+ 算力槽位 03</strong><small>MODEL / COMPUTE SLOT</small></div></a>
+    </div>
     <div className="cloud-dock-right">
       <button type="button" className="chip" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>发现与配对</button>
       <a className="chip" href="#commander"><Terminal size={12}/>总指挥</a>

@@ -11,68 +11,18 @@ import { AgentCard } from './UnitCards';
 import { spriteFamily } from './types';
 import { themeAsset } from './ui';
 
-type HostHw = Partial<Record<'vram_pct'|'ram_pct'|'gpu_temp_c'|'gpu_power_w'|'cpu_freq_ghz'|'cpu_temp_c'|'cpu_power_w'|'gpu_util_pct'|'vram_used_mb'|'vram_total_mb'|'ram_used_mb'|'ram_total_mb'|'cpu_util_pct', number | null>>;
 function HardwareTag({node}:{node:TopologyNode}) {
   return <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot'+(nodeIsOnline(node)?'':' idle')}/>{availability(node)}</span></div>;
 }
-function fmtGb(usedMb:number|null,totalMb:number|null){
- if(usedMb==null||totalMb==null||totalMb<=0)return '—'
- return `${(usedMb/1024).toFixed(1)}/${(totalMb/1024).toFixed(0)}G`
-}
 
-function HostTelemetry({hw,node}:{hw?:HostHw|null;node:TopologyNode}){
- const [open,setOpen]=useState(false)
- const hasVram=hw?.vram_pct!=null&&Number.isFinite(hw.vram_pct)
- const hasRam=hw?.ram_pct!=null&&Number.isFinite(hw.ram_pct)
- if(!hw || !Object.values(hw).some(v=>typeof v==='number'&&Number.isFinite(v)))return <HardwareTag node={node}/>
- const vramPct=hasVram?Math.round(hw!.vram_pct!):null
- const ramPct=hasRam?Math.round(hw!.ram_pct!):null
- const hasGpuSub=hw?.gpu_temp_c!=null||hw?.gpu_power_w!=null
- const hasCpuSub=hw?.cpu_freq_ghz!=null||hw?.cpu_temp_c!=null||hw?.cpu_power_w!=null
- return <div className="device-telemetry" data-open={open} onMouseLeave={()=>setOpen(false)}>
-  <button type="button" className="hw-trigger" aria-expanded={open} title="悬停或点击查看 GPU / CPU 负载与热力学详情" onClick={()=>setOpen(v=>!v)}>
-   {vramPct!=null&&<span className="hw-tag">VRAM<span className="vram-cells">{Array.from({length:6},(_,k)=><i key={k} className={k<Math.round(vramPct/16.7)?(vramPct>=85?'hot':'on'):''}/>)}</span><b>{vramPct}%</b></span>}
-   {!hasVram&&!hasRam&&<span className="hw-tag">GPU / CPU</span>}
-   {ramPct!=null&&<span className="hw-tag">RAM<span className="vram-cells">{Array.from({length:6},(_,k)=><i key={k} className={k<Math.round(ramPct/16.7)?'ram':''}/>)}</span><b>{ramPct}%</b></span>}
-  </button>
-  <div className="hw-popover" role="region" aria-label=" 硬件遥测详情">
-   <div className="hw-pop-head">
-    <span>THERMAL // POWER</span>
-    {hw?.gpu_power_w!=null&&<b>GPU {Math.round(hw.gpu_power_w)} W</b>}
-   </div>
-   <div className="hw-pop-grid">
-    <div className="hw-pop-block">
-     <small>GPU · <em>{hw?.gpu_util_pct!=null?Math.round(hw.gpu_util_pct)+'%':'—'}</em></small>
-     <div className="hw-pop-row"><span>VRAM</span>{fmtGb(hw?.vram_used_mb??null,hw?.vram_total_mb??null)}</div>
-     <div className="hw-pop-bar">{Array.from({length:10},(_,k)=><i key={k} className={vramPct!=null&&k<Math.round(vramPct/10)?'gpu':''}/>)}</div>
-     {hasGpuSub&&<div className="hw-pop-sub"><span>{hw?.gpu_temp_c!=null?`${Math.round(hw.gpu_temp_c)}°C`:'温度 —'}</span>{hw?.gpu_power_w!=null?`${hw.gpu_power_w.toFixed(0)} W`:''}</div>}
-    </div>
-    <div className="hw-pop-block">
-     <small>CPU · HOST<em>{hw?.cpu_util_pct!=null?Math.round(hw.cpu_util_pct)+'%':'—'}</em></small>
-     <div className="hw-pop-row"><span>RAM</span>{fmtGb(hw?.ram_used_mb??null,hw?.ram_total_mb??null)}</div>
-     <div className="hw-pop-bar">{Array.from({length:10},(_,k)=><i key={k} className={ramPct!=null&&k<Math.round(ramPct/10)?'cpu':''}/>)}</div>
-     {hasCpuSub&&<div className="hw-pop-sub">
-      <span>{hw?.cpu_temp_c!=null?`${Math.round(hw.cpu_temp_c)}°C`:hw?.cpu_freq_ghz!=null?`${hw.cpu_freq_ghz.toFixed(1)} GHz`:''}</span>
-      {hw?.cpu_power_w!=null?`${hw.cpu_power_w.toFixed(0)} W`:''}
-     </div>}
-    </div>
-   </div>
-  </div>
- </div>
-}
-
-
-function Device({node, local, icon, children}:{node:TopologyNode;local:boolean;icon?:string;children?:ReactNode}) {
+function Device({node, local, icon, widget, children}:{node:TopologyNode;local:boolean;icon?:string;widget?:ReactNode;children?:ReactNode}) {
   const Glyph = local ? Cpu : Monitor;
   const src = themeAsset(icon ?? node.icon);
   const [failed,setFailed] = useState('');
-  const reported = (node as TopologyNode & { telemetry?: HostHw }).telemetry;
-  const hw = reported && typeof reported === 'object'
-    ? Object.fromEntries(Object.entries(reported).filter(([,v]) => typeof v === 'number' && Number.isFinite(v))) as HostHw : undefined;
   return <header class="device">
     <span class="device-icon">{src && failed !== src ? <img src={src} alt="" onError={() => setFailed(src)}/> : <Glyph size={24}/>}</span>
     <div class="device-name"><small>{local ? 'NODE A / LOCAL HOST' : 'NODE B / REMOTE PEER'}</small><h2>{node.name}</h2>{children}</div>
-    {local ? <HostTelemetry node={node} hw={hw}/> : <HardwareTag node={node}/>}
+    {widget ?? <HardwareTag node={node}/>}
   </header>;
 }
 export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:boolean}) {
@@ -82,9 +32,11 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
   const relayRef = useRef<HTMLElement>(null);
   const local = data.local;
   const pairDisabled = !data.ready || data.demo;
+  const demoBridge = data.demo && !data.observedCount;
   const links = [
     ...(local ? local.adapters.map(agent => ({
-      from: cardId(local, agent), to: 'ts', color: spriteFamily(agent.id)[1], live: data.running(local, agent),
+      from: cardId(local, agent), to: 'ts', color: spriteFamily(agent.id)[1],
+      live: data.running(local, agent) || (demoBridge && agent.id === 'codex' && local.online !== false && agent.online !== false),
     })) : []),
     ...(peer ? peer.adapters.map(agent => ({
       from: 'ts', to: cardId(peer, agent), color: spriteFamily(agent.id)[1], live: data.running(peer, agent),
@@ -116,25 +68,28 @@ export function DesktopBoard({data,onPair,pairOpen}:TopologyProps & {pairOpen:bo
   }, [local, peer, busy, data.extensions]);
 
   const column = (node:TopologyNode, isLocal:boolean) => {
+    const headerSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_header_widget', local: isLocal }) : [];
     const beforeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, position: 'before_agents' }) : [];
     const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, position: 'after_agents' }) : [];
+    const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local={isLocal} nodeId={node.id} extensions={data.extensions}/> : undefined;
     return <section class={'device-col '+(isLocal?'host':'peer')}>
-      <Device node={node} local={isLocal} icon={data.icons?.[node.id]}>
+      <Device node={node} local={isLocal} icon={data.icons?.[node.id]} widget={widget}>
         {!isLocal && data.remotes.length > 1 && <select class="peer-switch" aria-label="切换远端节点" value={node.id}
           onChange={e => select(e.currentTarget.value)}>{data.remotes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}</select>}
       </Device>
-      <ExtensionHost kind="topology_header_widget" local={isLocal} nodeId={node.id} extensions={data.extensions}/>
       {isLocal && <>
         <Section n="01" name="EXTENSION SLOTS" aside="算力 / 扩展槽"/>
         {beforeSlots.length
           ? <ExtensionHost kind="topology_node_card" local nodeId={node.id} position="before_agents" extensions={data.extensions}/>
-          : <ExtensionPlaceholder variant="card" title="可扩展卡槽" sub="MODEL / COMPUTE EXTENSION SLOT"/>}
+          : ['01','02','03'].map(n => <ExtensionPlaceholder key={n} variant="card" title={'算力槽位 ' + n} sub={'MODEL / COMPUTE SLOT ' + n}/>)}
       </>}
       {!isLocal && beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={false} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
       <Section n={isLocal ? '02' : '01'} name={isLocal?'LOCAL HARNESS':'REMOTE HARNESS'} aside={isLocal?'本地引擎':'远端引擎'}/>
       {node.adapters.map((agent,i) => <AgentCard key={cardId(node,agent)} node={node} agent={agent} demo={data.demo}
         active={data.running(node,agent)} simulated={data.simulated(node,agent)} code={(isLocal?'A.':'B.')+String(i+1).padStart(2,'0')+' / '+agent.id.toUpperCase()}/>)}
       {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
+      {!isLocal && !beforeSlots.length && node.adapters.length < 4 &&
+        <ExtensionPlaceholder variant="card" title="远端引擎扩展槽" sub="REMOTE AGENT SLOT"/>}
       <Section n={isLocal ? '03' : '02'} name={isLocal ? 'DEVICE EXTENSIONS' : 'REMOTE EXTENSIONS'} aside={isLocal ? '外设 / 遥测槽' : '扩展频道槽'}/>
       {afterSlots.length
         ? <ExtensionHost kind="topology_node_card" local={isLocal} nodeId={node.id} position="after_agents" extensions={data.extensions}/>

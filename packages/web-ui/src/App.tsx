@@ -2,13 +2,13 @@ import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
-import { errorText, writeTheme } from './api';
+import { errorText, requestExtension, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { Emblem } from './hud';
 import { useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
-import { Check, CmdIcon, Send, TopoIcon } from './icons';
+import { Activity, ChatIcon, Check, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { PaletteIcon } from './openIcons';
 import { changeDemo, connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   syncTab, useStore, waitingElsewhere } from './state';
@@ -38,6 +38,35 @@ export function shellMode(tab: Tab) {
   if (tab === 'topology') return ' is-topology';
   if (tab === 'commander') return ' is-commander is-ops';
   return tab === 'drop' ? ' is-ops' : '';
+}
+
+function navSlotIcon(icon?: string) {
+  if (icon === 'chat' || icon === 'desk' || icon === 'bot') return <ChatIcon/>;
+  if (icon === 'feed' || icon === 'news' || icon === 'brief') return <FeedIcon/>;
+  if (icon === 'ops' || icon === 'telemetry') return <Activity/>;
+  return <Emblem/>;
+}
+
+function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: string }) {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      if (getState().demo) return;
+      void requestExtension<{ count?: number; unread?: number } | number>(extId, endpoint)
+        .then(res => {
+          if (!alive) return;
+          const n = typeof res === 'number' ? res
+            : res && typeof res === 'object' && !(res instanceof ArrayBuffer) ? (res.unread ?? res.count ?? 0) : 0;
+          setCount(Number.isFinite(n) && n > 0 ? Math.floor(n) : 0);
+        }).catch(() => {});
+    };
+    poll();
+    const id = setInterval(poll, 25_000);
+    window.addEventListener('focus', poll);
+    return () => { alive = false; clearInterval(id); window.removeEventListener('focus', poll); };
+  }, [extId, endpoint]);
+  return count > 0 ? <b class="nav-count" aria-label={count + ' 条未读'}>{count}</b> : null;
 }
 
 export function navLayout(slots: readonly NavSlot[], compact: boolean) {
@@ -155,7 +184,10 @@ export default function App() {
         if (typeof item !== 'string') {
           const { key, ext, slot } = item;
           return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
-            onClick={() => { location.hash = '#' + key; }}><span class="nav-ico"><Emblem/></span><span>{slot.label || ext.name}</span></button>;
+            onClick={() => { location.hash = '#' + key; }}>
+            <span class="nav-ico">{navSlotIcon(slot.icon)}</span><span>{slot.label || ext.name}</span>
+            {slot.badge_endpoint && <ExtensionTabBadge extId={ext.id} endpoint={slot.badge_endpoint}/>}
+          </button>;
         }
         const id = item;
         const { label, short, icon: Icon } = routes[id];

@@ -8,7 +8,7 @@ import { openCommander, type TopologyProps } from './topologyData';
 import { ProbeButton } from './UnitCards';
 
 const ambientDots:[number,number][]=([
- [22,42],[96,12],[184,12],[270,14],[342,64],[20,118],[336,162],[140,180],[262,178],[28,162]
+ [18,40],[94,10],[184,10],[272,12],[344,58],[18,108],[342,140],[140,164],[248,162],[24,148]
 ])
 
 
@@ -25,7 +25,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
    <div className="mesh-rings"><small>{data.online}/{data.nodes.length} ONLINE</small></div>
   </div>
   <div className="mesh-canvas" onClick={e=>{if((e.target as Element).closest('[data-mesh-node],.mesh-float-pill')===null)setFocus(null)}}>
-   <svg viewBox="0 0 360 192" role="img" aria-label="多节点点阵拓扑">
+   <svg viewBox="0 0 360 172" role="img" aria-label="多节点点阵拓扑">
     <g className="mesh-ambient">
      {ambientDots.map(([x,y],i)=>{
       const t=nodes[i%nodes.length]
@@ -52,9 +52,9 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
     <g className="mesh-nodes">
      {nodes.map(n=>{
       const live=isLiveNode(n.id),sel=focus===n.id,dim=focus&&!linked.has(n.id)
-      const r=n.host?3.9:live?3.1:2.5
+      const r=n.host?3.9:live?3.1:n.slot?2.3:2.5
       const ly=n.y<28?n.y-7:n.y+11
-      return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')}
+      return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')+(n.slot?' is-slot':'')}
        opacity={dim?.28:1} role="button" tabIndex={0} aria-label={n.label} onClick={()=>setFocus(sel?null:n.id)}
        onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setFocus(sel?null:n.id)}}}>
        {(live||sel||n.host)&&<circle className="mesh-halo" cx={n.x} cy={n.y} r={n.host?7.4:sel?6.8:5.8} stroke={n.color}/>}
@@ -73,6 +73,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
     <div className="mesh-insp-act">
      {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>总指挥</button>
        <ProbeButton target={focusedNode.agent}/></>}
+     {focusedNode.slot&&<a className="chip" href="#theme">配置扩展</a>}
      {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
      {focusedNode.cardId&&onJumpCard&&
       <button type="button" aria-label="定位卡片" onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>卡片</button>}

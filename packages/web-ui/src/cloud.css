@@ -15,6 +15,8 @@
 .cloud-dock{flex:none;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 12px;border:0;background:var(--panel);min-height:54px;border-radius:0;clip-path:var(--chamfer-12)}
 .cloud-models{display:flex;align-items:center;gap:8px;flex:1;min-width:0;overflow:hidden}
 .cloud-slot{display:flex;align-items:center;gap:8px;padding:6px 11px;border:0;background:var(--card);min-width:0;flex:1;border-radius:0;clip-path:var(--chamfer-8)}
+.cloud-slot.is-slot{background:color-mix(in srgb,var(--card) 56%,transparent);color:var(--muted);outline:1px dashed color-mix(in srgb,var(--hair) 80%,transparent);outline-offset:-1px}
+.cloud-slot.is-slot:hover{color:var(--accent-ink);outline-color:var(--accent-ink)}
 .cloud-slot.is-on{background:linear-gradient(110deg,color-mix(in srgb,var(--accent) 22%,var(--card)),var(--card))}
 .cloud-slot-info{min-width:0;flex:1}
 .cloud-slot-info strong{display:block;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

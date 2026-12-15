@@ -1,8 +1,10 @@
 
-.file-button{background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-6);padding:6px 10px}
-.file-button{display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;min-height:32px}
+.file-button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px;cursor:pointer;min-height:32px;background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-6);padding:6px 12px}
 .file-disabled{opacity:.54;cursor:not-allowed}
 .file-button:hover{background:color-mix(in srgb,var(--card),var(--accent) 17%)}
+.file-button.primary{background:var(--accent)}
+.file-button input{opacity:0;position:absolute;inset:0;width:100%;cursor:inherit}
+.file-button:focus-within{outline:2px solid var(--accent-ink);outline-offset:-3px}
 .primary{background:var(--accent);color:#251529;border-color:transparent;font-weight:750}
 .primary:hover:not(:disabled){background:color-mix(in srgb,var(--accent),white 17%)}
 .stack{display:flex;flex-direction:column;gap:10px;min-width:0}
@@ -12,16 +14,12 @@
 .panel,.notice,.empty{background:var(--panel);clip-path:var(--chamfer-12);padding:14px;min-width:0}
 .notice,.empty{padding:9px 12px;color:var(--muted);overflow-wrap:anywhere}
 .notice{background:var(--card)} .notice.danger{color:var(--bad)}
-.badge{font:700 10px/1.3 var(--mono);letter-spacing:.065em} .badge{display:inline-flex;align-items:center;gap:5px;background:var(--card);padding:4px 7px;clip-path:var(--chamfer-4);color:var(--muted)}
+.badge{display:inline-flex;align-items:center;gap:5px;font:700 10px/1.3 var(--mono);letter-spacing:.065em;background:var(--card);padding:4px 7px;clip-path:var(--chamfer-4);color:var(--muted)}
 .badge.good{color:var(--mint-ink)} .badge.warning{color:var(--warn)} .badge.danger{color:var(--bad)}
 .dot{display:inline-block;flex:none;width:6px;height:6px;background:var(--subtle);border-radius:50%}
 .dot.online{background:var(--mint-ink);box-shadow:0 0 8px color-mix(in srgb,var(--mint-ink),transparent 40%)}
 .node-icon{display:grid;place-items:center;width:38px;height:38px;flex:none;background:var(--accent);color:#24172b;clip-path:var(--chamfer-8)}
 .node-icon svg{width:23px;height:23px}.node-image{object-fit:cover;width:100%;height:100%}
-.file-button{position:relative;background:var(--card);clip-path:var(--chamfer-6);padding:6px 12px}
-.file-button.primary{background:var(--accent)}
-.file-button input{opacity:0;position:absolute;inset:0;width:100%;cursor:inherit}
-.file-button:focus-within{outline:2px solid var(--accent-ink);outline-offset:-3px}
 dialog{max-width:min(95vw,580px);width:100%;max-height:90dvh;padding:18px;color:var(--ink);background:var(--bg);border:1px solid var(--hair);border-radius:0;clip-path:var(--chamfer-12);overflow:auto}
 dialog::backdrop{background:#110b1cc4}.dialog-heading{margin-bottom:12px}
 .skip-link{position:fixed;top:5px;left:5px;z-index:9;transform:translateY(-200%);background:var(--bg);padding:8px}.skip-link:focus{transform:none}.approval-jump{justify-self:start;color:var(--warn)}
@@ -36,7 +34,6 @@ dialog::backdrop{background:#110b1cc4}.dialog-heading{margin-bottom:12px}
 :where(button) svg,.file-button svg,.appearance-button svg{max-width:1.35em}
 .icon-button{width:29px}
 .dialog-heading h2,.page-heading h1{font-size:20px;font-weight:800}
-.sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .appearance-button,.demo-toggle,.peer-pair{display:inline-flex;align-items:center;justify-content:center;gap:5px;clip-path:var(--chamfer-6);background:var(--card);color:var(--muted);padding:3px 7px;min-height:23px}
 .appearance-button[aria-current],.demo-toggle[aria-pressed=true]{color:var(--accent-ink)}
 .appearance-button svg{width:15px;height:15px;max-width:none;flex:none}
@@ -106,12 +103,18 @@ body:before{z-index:-1}
 .slot-patch .slot-caption{min-width:0;text-align:left}
 .slot-patch .slot-caption strong{display:block;font-size:12px;line-height:1.2}
 .slot-patch .slot-caption small{display:block;font:9.5px/1.25 var(--mono);color:var(--muted);margin-top:1px}
-.slot-card,.slot-bar{width:100%;justify-content:flex-start;gap:12px;padding:10px 14px;background:color-mix(in srgb,var(--panel) 48%,transparent);flex:none}
-.slot-card{min-height:clamp(58px,7vh,68px)}
-.slot-bar{min-height:clamp(42px,5.2vh,50px);padding-block:7px}
-.slot-card .slot-mark,.slot-bar .slot-mark{width:26px;height:26px}
-.slot-bar .slot-mark{width:22px;height:22px}
+.slot-card,.slot-bar{width:100%;justify-content:flex-start;gap:11px;padding:8px 13px;background:color-mix(in srgb,var(--panel) 48%,transparent)}
+.slot-card{flex:1 1 auto;min-height:clamp(50px,6.2vh,64px);max-height:74px}
+.slot-bar{flex:.78 1 auto;min-height:clamp(42px,5vh,52px);max-height:58px;padding-block:6px}
+.slot-card .slot-mark,.slot-bar .slot-mark{width:24px;height:24px}
+.slot-bar .slot-mark{width:20px;height:20px}
 .slot-card .slot-caption,.slot-bar .slot-caption{display:flex;flex-direction:column;gap:1px;min-width:0;text-align:left}
-.slot-card .slot-caption strong,.slot-bar .slot-caption strong{font:650 13px/1.25 var(--ui);color:var(--ink);opacity:.86}
-.slot-bar .slot-caption strong{font-size:12.5px}
-.slot-card .slot-caption small,.slot-bar .slot-caption small{font:9.5px/1.2 var(--mono);letter-spacing:.9px;color:var(--muted);opacity:.78}
+.slot-card .slot-caption strong,.slot-bar .slot-caption strong{font:650 12.5px/1.2 var(--ui);color:var(--ink);opacity:.86}
+.slot-bar .slot-caption strong{font-size:12px}
+.slot-card .slot-caption small,.slot-bar .slot-caption small{font:9px/1.2 var(--mono);letter-spacing:.9px;color:var(--muted);opacity:.78}
+.mobile-slot-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
+.slot-mini{width:100%;min-height:38px;padding:6px 8px;gap:5px;background:color-mix(in srgb,var(--panel) 54%,transparent);font:650 11px/1.2 var(--ui);color:var(--muted)}
+.slot-mini .slot-mark{width:14px;height:14px}
+.mobile-patch-grid .slot-patch{background:color-mix(in srgb,var(--card) 58%,transparent);min-height:46px;padding:7px 9px}
+.extension-slot:is([data-slot=topology_node_card],[data-slot=topology_header_widget],[data-slot=patch_bay_item]){display:contents}
+.extension-slot[data-slot=nav_tab]{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}

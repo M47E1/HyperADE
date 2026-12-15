@@ -32,13 +32,6 @@ export function useTopology() {
   }
   const showcased = new Set<string>();
   if (demo && !working.size) {
-    if (local) {
-      const codex = local.adapters.find(a => a.id === 'codex' && canRun(local, a)) ?? local.adapters.find(a => canRun(local, a));
-      if (codex) {
-        const id = cardId(local, codex);
-        if (!observed.has(id) && !getListRevision(state, { node: local.id, adapter: codex.id })) showcased.add(id);
-      }
-    }
     const peer = remotes[0];
     if (peer) {
       const claude = peer.adapters.find(a => a.id === 'claude-code' && canRun(peer, a)) ?? peer.adapters.at(-1);

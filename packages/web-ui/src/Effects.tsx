@@ -255,28 +255,6 @@ export const OrbitRipple=memo(function OrbitRipple({tone}:{tone:ThemeTone}){
  return <canvas className="activity-field" aria-hidden="true" ref={ref}/>
 })
 
-export const Ticker=memo(function Ticker({n}:{n:number|null}){
- const ref=useRef<HTMLSpanElement>(null),last=useRef(0),reduce=useReducedMotion()
- useEffect(()=>{
-  if(!ref.current)return
-  if(n===null){ref.current.textContent='—';last.current=0;return}
-  const format=(v:number)=>{last.current=v;if(ref.current)ref.current.textContent=Math.round(v).toLocaleString('en-US')}
-  if(reduce){format(n);return}
-  const from=last.current,delta=n-from
-  if(Math.abs(delta)<1){format(n);return}
-  let raf=0
-  const start=performance.now(),dur=360
-  const step=(now:number)=>{
-   const t=Math.min(1,(now-start)/dur),eased=1-(1-t)*(1-t)*(1-t)
-   format(from+delta*eased)
-   if(t<1)raf=requestAnimationFrame(step)
-  }
-  raf=requestAnimationFrame(step)
-  return()=>cancelAnimationFrame(raf)
- },[n,reduce])
- return <span ref={ref} aria-label={n===null?'待核实':String(n)}>—</span>
-})
-
 export const Card=memo(function Card({id,family,title,code,sub,active,status,phase,children,extra,meta,onOpen}:{id:string;family:string;title:string;code:string;sub:string;active:boolean;status:string;phase?:string;children?:ReactNode;extra?:ReactNode;meta?:ReactNode;onOpen?:()=>void}){
  const reduce=useReducedMotion(),isMobile=useMedia('(max-width: 890px)'),tone=useThemeTone()
  const rect=useRef<DOMRect|null>(null),raf=useRef(0),pos=useRef<{x:number;y:number;w:number;h:number}|null>(null)
