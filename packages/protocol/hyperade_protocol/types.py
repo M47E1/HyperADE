@@ -2,7 +2,8 @@
 
 from typing import Literal, TypedDict
 
-AdapterId = Literal["codex", "agy-acp", "claude-code"]
+AdapterId = str
+BuiltinAdapterId = Literal["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"]
 IngressMode = Literal["tailscale-direct", "cloudflare-access"]
 ThreadEventType = Literal[
     "thread.updated",
@@ -63,6 +64,7 @@ class _TurnOptions(_OptionalThread, total=False):
     effort: str
     request_id: str
     media_ids: list[str]
+    expected_turn_seq: int
 
 
 class TurnRequest(_TurnOptions):

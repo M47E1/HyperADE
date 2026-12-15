@@ -101,14 +101,15 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
     def make_adapter(self):
         return self.make_fixture()[0]
 
-    def make_fixture(self, *, permission_mode=None, **script):
+    def make_fixture(self, *, permission_mode=None, remap_session=False, **script):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         calls = []
 
         def spawn(argv, **kwargs):
-            sid = argv[argv.index("--resume") + 1] if "--resume" in argv else str(uuid4())
+            flag = "--resume" if "--resume" in argv else "--session-id"
+            sid = str(uuid4()) if remap_session and flag == "--session-id" else argv[argv.index(flag) + 1]
             process = MockProcess(sid, **script)
             calls.append((argv, kwargs, process))
             return process
@@ -142,6 +143,16 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
                 return found
         self.fail(f"Missing {event_type}")
 
+    def test_new_session_keeps_receipt_id_even_after_init(self):
+        adapter, _, calls = self.make_fixture()
+        thread = adapter.start_turn(TurnRequest(prompt="Contract thread"))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        argv = calls[0][0]
+        self.assertEqual(argv[argv.index("--session-id") + 1], thread)
+        self.assertTrue(all(event.thread_id == thread for event in events))
+        self.assertIn(thread, [row["id"] for row in adapter.list_threads()["threads"]])
+        self.assertEqual(adapter.get_thread(thread)["id"], thread)
+
     def test_resume_args_and_exact_stdin(self):
         adapter, root, calls = self.make_fixture(permission_mode="plan", noise=b"x" * (96 << 10))
         prompt = 'line 1 & echo "quotes" | <a> %NAME% ! \u96ea\n' + "x" * 40000 + "\r\nlast line"
@@ -163,7 +174,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["Hello ", "world"])
 
     def test_stop_using_initial_id_and_escalation(self):
-        adapter, _, calls = self.make_fixture(hold=True, stubborn=True)
+        adapter, _, calls = self.make_fixture(remap_session=True, hold=True, stubborn=True)
         initial = adapter.start_turn(TurnRequest(prompt="hold"))["thread_id"]
         events = self.events_through(adapter, "turn.delta")
         canonical = events[-1].thread_id
@@ -183,7 +194,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertFalse(adapter.get_thread(initial)["running"])
 
     def test_soft_steer_resumes_same_session_with_model_and_effort(self):
-        adapter, _, calls = self.make_fixture(hold=True)
+        adapter, _, calls = self.make_fixture(remap_session=True, hold=True)
         self.assertEqual(adapter.health()["steer_mode"], "restart")
         self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high", "max"])
         self.assertEqual(calls, [])
@@ -326,7 +337,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
             return [b"{oops\n", b"\xff\n", b"[]\n", b'{' + b'x' * ((4 << 20) + 10) + b"\n",
                     {"type": "stream_event", "event": []}, assistant(sid, "final", "Fallback"), result(sid)]
 
-        adapter, _, _ = self.make_fixture(frames=frames)
+        adapter, _, _ = self.make_fixture(remap_session=True, frames=frames)
         initial = adapter.start_turn(TurnRequest(prompt="go"))["thread_id"]
         events = self.events_through(adapter, "turn.completed")
         self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["Fallback"])

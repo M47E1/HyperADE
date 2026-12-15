@@ -10,7 +10,8 @@ from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, Tur
 from hyperade_adapter_base.discovery import find_cli
 from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models
-from hyperade_adapter_base.process import bounded_lines, terminate_process, windows_command as _windows_command
+from hyperade_adapter_base.process import (bounded_lines, close_process_tree, start_process_group,
+                                            terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import LINE_LIMIT, Projection, blocks, frame, obj, offset, stamp, title, workspace
 
@@ -79,6 +80,10 @@ class ClaudeCodeAdapter:
             page = [self._view(row) for row in rows[start:start + limit]]
         end = start + len(page)
         return {"threads": page, "next_cursor": str(end) if end < len(rows) else None, "has_more": end < len(rows)}
+    def thread_key(self, thread_id):
+        with self._lock:
+            sid = self._aliases.get(thread_id, thread_id)
+            return next((alias for alias, target in self._aliases.items() if target == sid), sid)
     def get_thread(self, thread_id):
         disk = self._disk.read()
         with self._lock:
@@ -132,7 +137,7 @@ class ClaudeCodeAdapter:
                    "running": True, "updated_at": stamp(), "messages": previous.get("messages", [])[-127:] +
                    [{"role": "user", "text": req.prompt}]}
         try:
-            child = self._spawn(argv, cwd=cwd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+            child = start_process_group(self._spawn, argv, cwd=cwd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         except (OSError, ValueError) as exc:
             raise AdapterError(503, "unavailable", "Could not start Claude Code CLI") from exc
         with self._lock:
@@ -149,7 +154,7 @@ class ClaudeCodeAdapter:
                 return dict(reply)
         child.stdin.close()
         try:
-            self._terminate(child)
+            terminate_process(child, 2)
         finally:
             for pipe in (child.stdout, child.stderr):
                 pipe.close()
@@ -247,9 +252,12 @@ class ClaudeCodeAdapter:
         except (OSError, ValueError):
             error = "Claude Code stream interrupted"
             if not run.cancelled:
-                self._terminate(child)
+                terminate_process(child, 2)
         finally:
-            self._finish(run, error)
+            try:
+                close_process_tree(child, 2)
+            finally:
+                self._finish(run, error)
     def _finish(self, run, error, *, cancelled=False):
         with self._lock:
             key = run.thread["id"]
@@ -271,18 +279,10 @@ class ClaudeCodeAdapter:
                 self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
             run.done.set()
             run.ready.set()
-    def _terminate(self, child):
-        if self._wrapper and self._spawn is sp.Popen and child.poll() is None:
-            try:
-                sp.run([str(self._system / "taskkill.exe"), "/pid", str(child.pid), "/t", "/f"],
-                       stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
-            except (OSError, sp.TimeoutExpired):
-                pass
-        return terminate_process(child, 2)
     def _cancel(self, run, *, restart=False):
         stopped = False
         try:
-            stopped = self._terminate(run.process)
+            stopped = terminate_process(run.process, 2)
         finally:
             error = (None if restart and stopped else
                      "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn")

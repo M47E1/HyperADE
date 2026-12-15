@@ -97,6 +97,15 @@ class DropSessionStore:
         return 201, dict(session_id=session_id, node_id=self.node_id, name=name,
                          size=size, chunk_size=CHUNK_SIZE)
 
+    def status(self, session_id):
+        session_id = checked_session(session_id)
+        with self._lock:
+            session = self._lookup(session_id)
+            if not session.busy:
+                session.touched = self.clock()
+            return 200, dict(ok=True, session_id=session_id, node_id=self.node_id, name=session.name,
+                             size=session.size, received=session.received, chunk_size=CHUNK_SIZE, busy=session.busy)
+
     def chunk(self, session_id, offset, size, source):
         session_id = checked_session(session_id)
         chunk_bounds(offset, size)

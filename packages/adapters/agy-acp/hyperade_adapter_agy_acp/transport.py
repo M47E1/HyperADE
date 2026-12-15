@@ -8,6 +8,7 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base.process import start_process_group, terminate_process
 
 MAX_LINE = 4 << 20
 UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
@@ -16,7 +17,7 @@ UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
 class AcpConnection:
     def __init__(self, argv, spawn, on_update, on_lost=None):
         try:
-            self.proc = spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self.proc = start_process_group(spawn, argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE)
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start Antigravity ACP") from exc
@@ -143,21 +144,15 @@ class AcpConnection:
             except Empty:
                 pass
             self.outbox.put(None)
-        if self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
+        try:
+            terminate_process(self.proc, 1)
+        except OSError:
+            pass
         if self.on_lost is not None:
             self.on_lost(self)
 
     def close(self):
         self._fail()
-        try:
-            self.proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(timeout=1)
         for worker in self.workers:
             if worker is not current_thread():
                 worker.join(timeout=1)

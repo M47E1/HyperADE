@@ -25,6 +25,7 @@ from hyperade_protocol import (
     HEARTBEAT_INTERVAL,
     decode_json,
     encode_json,
+    validate_adapter_id,
     validate_node_id,
     validate_nodes_registry,
 )
@@ -38,9 +39,9 @@ from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 
 _ROUTE = re.compile(
-    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/(?:codex|agy-acp|claude-code)/"
+    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
     r"(?:health|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
-    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent)))"
+    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)))"
 )
 
 
@@ -164,19 +165,23 @@ class Gateway:
             floor = self.log.floor
         self.log.add(event, floor=floor)
 
-    def _pump(self, node_id, source):
+    def _pump(self, node_id, source, client=None):
+        stop = self.closed if client is None else client.stopped
         since = 0
-        while not self.closed.is_set():
+        while not self.closed.is_set() and not stop.is_set():
             if self.demo_mode:
-                self.closed.wait(0.5)
+                stop.wait(0.5)
                 continue
             try:
                 for event in source(since):
-                    if self.closed.is_set() or self.demo_mode:
+                    if self.closed.is_set() or stop.is_set() or self.demo_mode:
                         break
                     if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
                         since = event["seq"]
-                        self._publish(dict(event, node_id=node_id), demo=False)
+                        with self.lock:
+                            if client is not None and self.remote.get(node_id) is not client:
+                                break
+                            self._publish(dict(event, node_id=node_id), demo=False)
             except CursorReset:
                 if since is not None:
                     # Replay from zero after a restart; an evicted zero needs the live edge instead.
@@ -184,12 +189,13 @@ class Gateway:
                     continue
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
                 pass
-            self.closed.wait(0.5)
+            stop.wait(0.5)
 
     def _connect(self, row):
         client = RemoteNode(row, self.local_id, self.seed)
         self.remote[row["id"]] = client
-        Thread(target=self._pump, args=(row["id"], client.events), daemon=True).start()
+        client.pump = Thread(target=self._pump, args=(row["id"], client.events, client), daemon=True)
+        client.pump.start()
 
     def _self(self, address="127.0.0.1"):
         return {"id": self.local_id, "name": "Local node", "port": getattr(self, "port", 18089), "tailscale_ip": address,
@@ -244,21 +250,47 @@ class Gateway:
                 return reply({"error": "node_id_already_registered"}, 409)
             row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=True)
             registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
-            self.config.parent.mkdir(parents=True, exist_ok=True)
-            tmp = None
-            try:
-                with tempfile.NamedTemporaryFile(dir=self.config.parent, delete=False) as stream:
-                    tmp = Path(stream.name)
-                    stream.write(encode_json(registry))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(tmp, self.config)
-            finally:
-                if tmp is not None:
-                    tmp.unlink(missing_ok=True)
-            self.registry = registry
-            self._connect(row)
+            self._save_registry(registry)
+            with self.lock:
+                self.registry = registry
+                self._connect(row)
             return reply({"paired": True, "peer": peer}, 201)
+
+    def _save_registry(self, registry):
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.config.parent, delete=False) as stream:
+                tmp = Path(stream.name)
+                stream.write(encode_json(registry))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.config)
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+    def unpair_node(self, node_id: str):
+        with self.pair_lock:
+            if self.demo_mode:
+                return reply({"error": "pairing_disabled_in_demo"}, 409)
+            node_id = validate_node_id(node_id)
+            if node_id == self.local_id:
+                return reply({"error": "cannot_unpair_local"}, 400)
+            client = self.remote.get(node_id)
+            if client is None:
+                return reply({"error": "not_found"}, 404)
+            registry = dict(self.registry, nodes=[row for row in self.registry["nodes"] if row["id"] != node_id])
+            self._save_registry(registry)
+            with self.lock:
+                self.registry = registry
+                del self.remote[node_id]
+            try:
+                revoked = client.revoke()
+            finally:
+                client.close()
+                client.pump.join(timeout=2.25)
+            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
 
     def toggle_demo(self, enabled):
         with self.pair_lock, self.lock:
@@ -273,8 +305,15 @@ class Gateway:
         if not match:
             return None, ""
         node_id, suffix = match.groups()
+        if suffix.startswith("/agents/"):
+            try:
+                validate_adapter_id(suffix.split("/", 3)[2])
+            except ValueError:
+                return None, ""
+        if suffix == "/drop/status" and query:
+            return None, ""
         workspace = suffix.startswith("/agents/") and suffix.count("/") == 3 and suffix.endswith("/workspaces")
-        post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel") or (
+        post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         if ((workspace and method not in ("GET", "POST")) or (not workspace and (method == "POST") != post)):

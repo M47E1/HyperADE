@@ -30,7 +30,7 @@ from hyperade_hub_gateway.assets import CSP, THEME_LIMIT
 from hyperade_hub_gateway.gateway import EventLog, Gateway
 from hyperade_hub_gateway.local import UnavailableNode, create_local_node
 from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, reply
-from hyperade_hub_gateway.server import GatewayServer
+from hyperade_hub_gateway.server import GatewayServer, _request_path
 from hyperade_hub_gateway.tailscale import COMMAND, discover_peers
 from hyperade_hub_gateway.theme import DEFAULT_THEME, ThemeStore
 from hyperade_loopback_auth import (
@@ -52,6 +52,7 @@ from hyperade_mesh_auth import (
     generate_keypair,
     parse_public_key,
 )
+from hyperade_node_agent import NodeApp, NodeServer
 from hyperade_protocol import encode_json, validate_agent_event, validate_nodes_registry
 
 TOKEN = "01" * 32
@@ -326,9 +327,13 @@ class GatewayTests(unittest.TestCase):
             drop = DEMO + "/drop/"
             init = json.loads(request(port, "POST", drop + "init", {"name": "demo.txt", "size": 4})[2])
             sid = init["session_id"]
+            payload = {"session_id": sid}
+            self.assertEqual(json.loads(request(port, "POST", drop + "status", payload)[2])["received"], 0)
             h = {"Content-Type": "application/octet-stream", HEADER_SESSION: sid, HEADER_OFFSET: "0"}
             self.assertEqual(json.loads(request(port, "POST", drop + "chunk", b"test", h)[2])["received"], 4)
+            self.assertEqual(json.loads(request(port, "POST", drop + "status", payload)[2])["received"], 4)
             self.assertEqual(request(port, "POST", drop + "finish", {"session_id": sid})[0], 201)
+            self.assertEqual(request(port, "POST", drop + "status", payload)[0], 404)
             self.assertEqual(json.loads(request(port, "GET", drop + "recent")[2])["files"][0]["name"], "demo.txt")
 
     def test_demo_workspace_model_and_media_round_trip(self):
@@ -623,6 +628,76 @@ class MockNode(BaseHTTPRequestHandler):
 
 
 class RemoteTests(unittest.TestCase):
+    def test_unpair_real_node_drop_status_and_rotate_remote_key(self):
+        loopback = ("127.0.0.0/8",)
+        local = Mock(node_id="local", adapters={}, name="Local")
+        local.events.side_effect = lambda since: iter(())
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("hyperade_hub_gateway.remote.TAILNET", loopback),
+              patch("hyperade_hub_gateway.gateway.TAILNET", loopback)):
+            root = Path(directory).resolve()
+            hub = Gateway(data_dir=root / "hub", local_node=local,
+                          discover=lambda _: {"self": {"tailscale_ip": "100.64.0.1"}, "peers": []})
+            with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
+                port = server.server_port
+                unpair = "/api/mesh/unpair"
+                self.assertEqual(request(port, "POST", unpair, {"node_id": "local"})[0], 400)
+                self.assertEqual(request(port, "POST", unpair, {"node_id": "unknown"})[0], 404)
+                hub.toggle_demo(True)
+                self.assertEqual(request(port, "POST", unpair, {"node_id": "workstation-1"})[0], 409)
+                hub.toggle_demo(False)
+                pubkeys = []
+                for index in range(2):
+                    app = NodeApp("desk", data_dir=root / f"desk-{index}", drop_dir=root / "incoming",
+                                  adapters={}, allowed_cidrs=loopback)
+                    remote_server = NodeServer(app, port=0)
+                    with running(remote_server):
+                        target = {"tailscale_ip": "127.0.0.1", "port": remote_server.server_port,
+                                  "code": app.issue_pairing_code().code}
+                        self.assertEqual(request(port, "POST", "/api/mesh/pair", target)[0], 201)
+                        old = hub.remote["desk"]
+                        pubkeys.append(old.peer["public_key"])
+                        prefix = "/api/nodes/desk/drop/"
+                        code, _, raw = request(port, "POST", prefix + "init", {"name": "item.txt", "size": 3})
+                        self.assertEqual(code, 201)
+                        sid = json.loads(raw)["session_id"]
+                        headers = {HEADER_SESSION: sid, HEADER_OFFSET: "0", "Content-Type": "application/octet-stream"}
+                        self.assertEqual(request(port, "POST", prefix + "chunk", b"ab", headers)[0], 200)
+                        code, _, raw = request(port, "POST", prefix + "status", {"session_id": sid})
+                        self.assertEqual((code, json.loads(raw)["received"]), (200, 2))
+                        self.assertEqual(request(port, "POST", prefix + "status?other=1", {"session_id": sid})[0], 404)
+                        self.assertEqual(request(port, "POST", prefix + "status", {"session_id": "ff" * 16})[0], 404)
+                        if index == 0:
+                            code, _, raw = request(port, "POST", unpair, {"node_id": "desk"})
+                            self.assertEqual((code, json.loads(raw)), (200, {
+                                "node_id": "desk", "unpaired": True, "remote_revoked": True}))
+                            self.assertFalse(old.pump.is_alive())
+                            self.assertEqual(json.loads((app.data_dir / "peers.json").read_bytes()), {})
+                    self.assertEqual("desk" in hub.remote, index == 1)
+                self.assertNotEqual(*pubkeys)
+                code, _, raw = request(port, "POST", unpair, {"node_id": "desk"})
+                self.assertEqual((code, json.loads(raw)), (200, {
+                    "node_id": "desk", "unpaired": True, "remote_revoked": False}))
+                self.assertFalse(old.pump.is_alive())
+                self.assertEqual(json.loads(hub.config.read_bytes())["nodes"], [])
+                self.assertEqual(request(port, "GET", "/api/nodes/desk/agents/codex/health")[0], 404)
+
+    def test_custom_adapter_route_preserves_encoded_thread_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Gateway(data_dir=directory, demo=True)
+            self.addCleanup(hub.close)
+            route = DEMO + "/agents/custom_acp-2/threads/a%2Fb"
+            self.assertTrue(_request_path(route).endswith("/threads/a/b"))
+            node, target = hub.route_node("GET", route, "")
+            self.assertIs(node, hub.simulated["workstation-1"])
+            self.assertEqual(target, PREFIX + "/agents/custom_acp-2/threads/a%2Fb")
+            for bad in ("bad%2Facp", "bad.acp", "Custom"):
+                with self.assertRaises(ValueError):
+                    _request_path(route.replace("custom_acp-2", bad))
+            with self.assertRaises(ValueError):
+                _request_path(route.replace("a%2Fb", "a%2F..%2Fb"))
+
+
     def test_pair_hot_load_one_handshake_verified_forward_and_no_unknown_replay(self):
         seed, key = generate_keypair()
         remote = MockNodeServer(("127.0.0.1", 0), MockNode)

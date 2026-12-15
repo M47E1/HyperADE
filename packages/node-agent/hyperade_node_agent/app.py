@@ -6,6 +6,8 @@ import re
 import stat
 import tempfile
 from collections import deque
+from collections.abc import Mapping
+from concurrent.futures import Future
 from copy import deepcopy
 from dataclasses import asdict, replace
 from ipaddress import ip_network
@@ -16,7 +18,7 @@ from time import monotonic
 
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
-from hyperade_adapter_base import AdapterError, AgentEvent, normalize_turn_request
+from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
@@ -118,7 +120,7 @@ class NodeEventBus:
         return (AgentEvent(**wire.decode_json(frame.partition(b"\ndata: ")[2])) if frame else None
                 for frame in self.frames(since_seq, heartbeat_seconds, stop_event))
 
-    def frames(self, since_seq, heartbeat_seconds, stop_event=None):
+    def frames(self, since_seq, heartbeat_seconds, stop_event=None, *, stop_when=None):
         if not 0 < heartbeat_seconds <= TIMEOUT_MAX:
             raise ValueError("Invalid heartbeat interval")
         with self._condition:
@@ -126,11 +128,12 @@ class NodeEventBus:
                 since_seq = self._seq
             if type(since_seq) is not int or not self._seq - len(self._events) <= since_seq <= self._seq:
                 raise AdapterError(409, "event_cursor_out_of_window", "Event cursor is outside the replay window")
-        return self._stream(since_seq, heartbeat_seconds, stop_event)
+        return self._stream(since_seq, heartbeat_seconds, stop_event, stop_when)
 
-    def _stream(self, since_seq, heartbeat_seconds, stop_event):
+    def _stream(self, since_seq, heartbeat_seconds, stop_event, stop_when):
         def stopped():
-            return self._closed or (stop_event is not None and stop_event.is_set())
+            return (self._closed or (stop_event is not None and stop_event.is_set())
+                    or (stop_when is not None and stop_when()))
 
         while True:
             deadline = monotonic() + heartbeat_seconds
@@ -149,6 +152,10 @@ class NodeEventBus:
             else:
                 since_seq += 1
                 yield event[0] + event[1] + b"\n\n"
+
+    def wake(self):
+        with self._condition:
+            self._condition.notify_all()
 
     def close(self):
         with self._condition:
@@ -191,7 +198,7 @@ class NodeApp:
             self._workspaces = wire.decode_json(_read_state(self._workspace_path, wire.DEFAULT_MAX_JSON_BYTES))
         except FileNotFoundError:
             self._workspaces = {}
-        sessions = mesh.SessionStore()
+        self._sessions = sessions = mesh.SessionStore()
         self._acceptor = mesh.SessionAcceptor(node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
         self.artifacts, self.events = ArtifactStore(allowed_roots, node_id=node_id), NodeEventBus(node_id)
@@ -204,6 +211,8 @@ class NodeApp:
         self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
+        self._turn_lock, self._turns, self._busy = Lock(), {}, set()
+        self._receipts, self._pending = {}, {}
         if adapters is None:
             Thread(target=self._discover, daemon=True).start()
         else:
@@ -233,7 +242,7 @@ class NodeApp:
 
     def _attach(self, aid, adapter):
         try:
-            if aid != adapter.id:
+            if wire.validate_adapter_id(aid) != adapter.id:
                 raise ValueError("Adapter ID does not match registry key")
             health = adapter.health()
             metadata = {"id": aid, "display_name": adapter.display_name,
@@ -289,8 +298,25 @@ class NodeApp:
             return result
 
     def accept_handshake(self, payload):
-        reply, _ = self._acceptor.accept(mesh.ClientHello(**payload))
-        return asdict(reply)
+        with self._peer_lock:
+            reply, _ = self._acceptor.accept(mesh.ClientHello(**payload))
+            return asdict(reply)
+
+    def revoke_peer(self, peer_id: str, *, session_id=None) -> dict:
+        peer_id = wire.validate_node_id(peer_id)
+        with self._peer_lock:
+            if session_id is not None:
+                session = self._sessions.get(session_id)
+                if session is None or session.peer_id != peer_id:
+                    raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
+            if peer_id in self._peers:
+                updated = {key: peer for key, peer in self._peers.items() if key != peer_id}
+                _write_state(self._peer_path, wire.encode_json(updated))
+                self._peers = updated
+                self._keys.pop(peer_id, None)
+            count = self._sessions.revoke_peer(peer_id)
+        self.events.wake()
+        return {"revoked": True, "peer_id": peer_id, "revoked_sessions": count}
 
     def health(self):
         with self._lock:
@@ -351,20 +377,88 @@ class NodeApp:
             cursor = int(cursor)
         return self._adapter(adapter_id).list_threads(cursor=cursor, limit=limit)
     def get_thread(self, adapter_id, thread_id):
-        return self.artifacts.project_thread(self._adapter(adapter_id).get_thread(thread_id))
+        adapter = self._adapter(adapter_id)
+        # Capture the sequence before the read; a concurrent write must not bless older content.
+        with self._turn_lock:
+            seq = self._turns.get(self._turn_key(adapter, thread_id), 0)
+        detail = self.artifacts.project_thread(adapter.get_thread(thread_id))
+        return dict(detail, turn_seq=seq)
+
+    @staticmethod
+    def _turn_key(adapter, tid):
+        if tid is not None:
+            resolve = getattr(adapter, "thread_key", None)
+            return adapter.id, resolve(tid) if resolve else tid
+
+    def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False):
+        replay = (adapter.id, request_id) if request_id is not None else None
+        with self._turn_lock:
+            ledger = self._receipts.get(adapter.id)
+            if replay is not None and ledger is not None and (cached := ledger.get(request_id)) is not None:
+                return dict(cached)
+            key = self._turn_key(adapter, tid)
+            pending = self._pending.get(replay)
+            if pending is None:
+                if key in self._busy:
+                    raise AdapterError(409, "thread_busy", "Another thread write is in progress")
+                if expected is not None and expected != self._turns.get(key, 0):
+                    raise AdapterError(409, "stale_turn_seq", "Thread sequence has changed")
+                if key is not None:
+                    self._busy.add(key)
+                if replay is not None:
+                    self._pending[replay] = Future()
+        if pending is not None:
+            return dict(pending.result())
+        try:
+            result = write()
+            with self._turn_lock:
+                target = result.get("thread_id", tid) if isinstance(result, dict) else tid
+                canonical = self._turn_key(adapter, target) or key
+                seq = max(self._turns.get(key, 0), self._turns.get(canonical, 0)) + 1
+                if canonical is not None:
+                    self._turns[canonical] = seq
+                if start:
+                    result = dict(result, turn_seq=seq)
+                    if replay is not None:
+                        if ledger is None:
+                            ledger = self._receipts.setdefault(adapter.id, IdempotencyLedger())
+                        ledger.put(request_id, result)
+                        self._pending.pop(replay).set_result(result)
+                self._busy.discard(key)
+                return result
+        except BaseException as exc:
+            with self._turn_lock:
+                self._busy.discard(key)
+                if replay is not None:
+                    self._pending.pop(replay).set_exception(exc)
+            raise
 
     def start_turn(self, adapter_id, payload):
         adapter = self._adapter(adapter_id)
+        expected = None
+        if isinstance(payload, Mapping) and "expected_turn_seq" in payload:
+            payload = dict(payload)
+            expected = wire.validate_turn_seq(payload.pop("expected_turn_seq"))
         req = normalize_turn_request(payload)
         if req.attachments:
             raise AdapterError(400, "invalid_request", "Use media_ids instead of client attachments")
-        if req.media_ids:
+
+        def write():
+            if not req.media_ids:
+                return adapter.start_turn(req)
             with self._media_lock:
                 attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
-            req = replace(req, attachments=attachments)
-        return adapter.start_turn(req)
-    def steer_or_stop(self, adapter_id, thread_id, action, text=""):
-        return self._adapter(adapter_id).steer_or_stop(thread_id, action, text)
+            return adapter.start_turn(replace(req, attachments=attachments))
+
+        return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
+
+    def steer_or_stop(self, adapter_id, thread_id, action, text="", *, expected_turn_seq=None):
+        adapter = self._adapter(adapter_id)
+        if expected_turn_seq is not None:
+            expected_turn_seq = wire.validate_turn_seq(expected_turn_seq)
+        return self._write_turn(adapter, thread_id, expected_turn_seq,
+                                lambda: adapter.steer_or_stop(thread_id, action, text))
+
     def answer_approval(self, adapter_id, thread_id, request_id, decision):
         return self._adapter(adapter_id).answer_approval(thread_id, request_id, decision)
 
@@ -428,6 +522,8 @@ class NodeApp:
         return self._drop_store().init(payload)
     def drop_chunk(self, session_id, offset, size, source):
         return self._drop_store().chunk(session_id, offset, size, source)
+    def drop_status(self, session_id):
+        return self._drop_store().status(session_id)
     def drop_finish(self, session_id):
         return self._drop_store().finish(session_id)
     def drop_cancel(self, session_id):

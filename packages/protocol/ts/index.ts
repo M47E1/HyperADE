@@ -21,7 +21,7 @@ export const ROUTE_PREFIXES = {
   "mesh": "/api/mesh"
 } as const;
 
-export const ADAPTER_IDS = ["codex","agy-acp","claude-code"] as const;
+export const ADAPTER_IDS = ["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"] as const;
 export const EVENT_TYPES = [
   "thread.updated",
   "turn.started",
@@ -42,7 +42,8 @@ export const MAX_FILE = 107_374_182_400;
 export const HEARTBEAT_INTERVAL = 15;
 export const DEFAULT_MAX_JSON_BYTES = 1_048_576;
 
-export type AdapterId = typeof ADAPTER_IDS[number];
+export type BuiltinAdapterId = typeof ADAPTER_IDS[number];
+export type AdapterId = string;
 export type EventType = typeof EVENT_TYPES[number];
 export type IngressMode = "tailscale-direct" | "cloudflare-access";
 
@@ -80,6 +81,7 @@ export type TurnRequest = {
   effort?: string;
   request_id?: string;
   media_ids?: string[];
+  expected_turn_seq?: number;
 };
 export type AdapterCapabilities = { supports_approvals: boolean; supports_artifacts: boolean };
 

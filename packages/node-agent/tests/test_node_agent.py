@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
@@ -186,13 +187,14 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual((status, dict(headers).get("X-HyperADE-Auth-Failed")), (401, "1"))
         self.assertEqual(self.adapter.calls, [])
         self.assertEqual(self.json("POST", agents + "/turns", {"prompt": " hello ", "request_id": "r"},
-                                   session=session), (200, {"status": "started", "thread_id": "thread/one"}))
+                                   session=session), (200, {"status": "started", "thread_id": "thread/one", "turn_seq": 1}))
         self.assertEqual(self.adapter.calls[-1], TurnRequest(prompt=" hello ", request_id="r"))
         status, page = self.json("GET", agents + "/threads?cursor=a%2Bb&limit=4", session=session)
         self.assertEqual((status, page["threads"], self.adapter.calls[-1]), (200, [{"id": "thread/one"}], ("a+b", 4)))
         thread = agents + "/threads/thread%2Fone"
         status, detail = self.json("GET", thread, session=session)
         self.assertEqual(status, 200)
+        self.assertEqual(detail["turn_seq"], 1)
         text = detail["messages"][0]["text"]
         self.assertNotIn(self.artifact.as_uri(), text)
         cap = re.fullmatch(r"\[Report\]\(/api/nodes/desk/artifacts/html/(desk_[0-9a-f]{32})\)", text)[1]
@@ -238,6 +240,77 @@ class NodeAgentTest(unittest.TestCase):
             app.close()
             self.assertEqual(response.read(), b"")
 
+    def test_thread_write_lease_sequence_and_replays(self):
+        app = self.start_server()
+        self.pair(app)
+        session = self.handshake(app)
+        base = BASE + "/agents/codex"
+        thread = base + "/threads/shared"
+        write = {"prompt": "hello", "thread_id": "shared", "request_id": "original", "expected_turn_seq": 0}
+        status, first = self.json("POST", base + "/turns", write, session=session)
+        self.assertEqual((status, first["turn_seq"]), (200, 1))
+
+        def assert_conflict(result, code):
+            status, body = result
+            self.assertEqual(status, 409)
+            self.assertEqual(body["error"], code)
+            self.assertIsInstance(body["message"], str)
+            self.assertTrue(body["message"].strip())
+
+        changed = dict(write, request_id="new")
+        assert_conflict(self.json("POST", base + "/turns", changed, session=session), "stale_turn_seq")
+        for invalid in (-1, True, None, 1.0):
+            self.assertEqual(self.json("POST", thread + "/stop", {"expected_turn_seq": invalid}, session=session)[0], 400)
+        entered, release = Event(), Event()
+        original = self.adapter.steer_or_stop
+
+        def gated(*args):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("Test steer gate timed out")
+            return original(*args)
+
+        with patch.object(self.adapter, "steer_or_stop", side_effect=gated), ThreadPoolExecutor(1) as pool:
+            current = pool.submit(app.steer_or_stop, "codex", "shared", "steer", "next", expected_turn_seq=1)
+            try:
+                self.assertTrue(entered.wait(3))
+                assert_conflict(self.json("POST", base + "/turns", dict(changed, expected_turn_seq=1),
+                                          session=session), "thread_busy")
+                assert_conflict(self.json("POST", thread + "/stop", {}, session=session), "thread_busy")
+                self.assertEqual(self.json("POST", base + "/turns", write, session=session), (200, first))
+                other = dict(changed, thread_id="other")
+                self.assertEqual(self.json("POST", base + "/turns", other, session=session)[1]["turn_seq"], 1)
+            finally:
+                release.set()
+            self.assertEqual(current.result(5), {"ok": True})
+        self.assertEqual(self.json("GET", thread, session=session)[1]["turn_seq"], 2)
+        assert_conflict(self.json("POST", thread + "/stop", {"expected_turn_seq": 1}, session=session),
+                        "stale_turn_seq")
+        self.assertEqual(self.json("POST", thread + "/stop", {"expected_turn_seq": 2}, session=session)[0], 200)
+        self.assertEqual(self.json("GET", thread, session=session)[1]["turn_seq"], 3)
+
+    def test_revoke_evicts_all_peer_sessions_and_allows_new_key(self):
+        app = self.start_server()
+        self.pair(app)
+        one, two = self.handshake(app), self.handshake(app)
+        revoke = BASE + "/mesh/revoke"
+        self.assertEqual(self.json("POST", revoke, {"peer_id": "other"}, session=one)[0], 403)
+        self.assertEqual(self.json("POST", revoke, {"peer_id": "client"})[0], 401)
+        code, result = self.json("POST", revoke, {"peer_id": "client"}, session=one)
+        self.assertEqual((code, result), (200, {"revoked": True, "peer_id": "client", "revoked_sessions": 2}))
+        self.assertEqual(decode_json((app.data_dir / "peers.json").read_bytes()), {})
+        for old in (one, two):
+            self.assertEqual(self.json("GET", BASE + "/agents/codex/health", session=old)[0], 401)
+        rejected = ClientHandshake("client", "desk", self.seed, parse_public_key(app.public_key), SessionStore())
+        self.assertEqual(self.json("POST", BASE + "/handshake", asdict(rejected.hello))[0], 401)
+        self.seed, key = generate_keypair(backend="pure-python")
+        self.peer["public_key"] = format_public_key(key)
+        self.pair(app)
+        current = self.handshake(app)
+        self.assertEqual(self.json("GET", BASE + "/agents/codex/health", session=current)[0], 200)
+        self.assertEqual(app.request("POST", revoke, {}, encode_json({"peer_id": "client"}))[0], 200)
+        self.assertEqual(self.json("GET", BASE + "/agents/codex/health", session=current)[0], 401)
+
     def test_streamed_drop_hash_and_offset_binding(self):
         self.assertFalse(self.drop.exists())
         app = self.start_server()
@@ -275,12 +348,15 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(upload(len(first), middle, middle, mode="query", wrong_offset=True)[0], 400)
         self.assertEqual(upload(len(first), middle, middle, mode="query")[0], 200)
         offset = len(first) + len(middle)
+        status, progress = self.json("POST", base + "/status", {"session_id": sid}, session=session)
+        self.assertEqual((status, progress["received"], progress["busy"]), (200, offset, False))
         self.assertEqual(upload(offset, last, last, mode="unbound")[0], 401)
         self.assertEqual(upload(offset, b"nope", last)[0], 400)
         status, reply = upload(offset, last, last, replay=True)
         self.assertEqual((status, reply["received"]), (200, len(whole)))
         payload = {"session_id": sid}
         self.assertEqual(self.json("POST", base + "/finish", payload, session=session)[0], 201)
+        self.assertEqual(self.json("POST", base + "/status", payload, session=session)[0], 404)
         self.assertEqual((self.drop / "sample.txt").read_bytes(), whole)
         self.assertEqual(self.json("GET", base + "/recent", session=session)[1]["files"][0]["name"], "sample.txt")
         _, pending = self.json("POST", base + "/init", {"name": "other.txt", "size": 2}, session=session)

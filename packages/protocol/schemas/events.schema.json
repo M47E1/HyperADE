@@ -12,7 +12,7 @@
       "format": "date-time"
     },
     "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
-    "adapter_id": {"type": "string", "enum": ["codex", "agy-acp", "claude-code"]},
+    "adapter_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
     "type": {
       "type": "string",
       "enum": [

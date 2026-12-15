@@ -23,7 +23,7 @@ from hyperade_loopback_auth import (
     create,
     proof,
 )
-from hyperade_protocol import ADAPTER_IDS, DEFAULT_MAX_JSON_BYTES, encode_json, validate_node_id
+from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 
 from . import __version__
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
@@ -40,11 +40,12 @@ def _request_path(raw):
             raise ValueError("Invalid path segment")
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
-                    and parts[5] in ADAPTER_IDS and parts[6] == "threads"
+                    and parts[6] == "threads"
                     and parts[8:] in ([], ["steer"], ["stop"], ["approve"])
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])
+            validate_adapter_id(parts[5])
     return "/".join(parts)
 
 
@@ -267,6 +268,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"enabled": args["enabled"]}))
         if method == "POST" and path == "/api/mesh/pair":
             return self._send(hub.pair_node(object_body(self._body(DEFAULT_MAX_JSON_BYTES))))
+        if method == "POST" and path == "/api/mesh/unpair" and not url.query:
+            args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            if args.keys() != {"node_id"}:
+                raise ValueError("Expected node_id")
+            return self._send(hub.unpair_node(args["node_id"]))
         node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")

@@ -56,6 +56,47 @@ class DropTests(unittest.TestCase):
         self.assertEqual((status, receipt["ok"], receipt["size"]), (201, True, len(data)))
         return receipt["name"]
 
+    def test_status_reports_committed_offset_and_refreshes_idle_clock(self):
+        sid = self.start()
+        expected = dict(ok=True, session_id=sid, node_id="node-a", name="file.txt", size=4,
+                        received=0, chunk_size=CHUNK_SIZE, busy=False)
+        self.assertEqual(self.store.status(sid), (200, expected))
+        self.store.chunk(sid, 0, 2, io.BytesIO(b"ab"))
+        self.clock.now = 4
+        self.assertEqual(self.store.status(sid), (200, dict(expected, received=2)))
+        self.clock.now = 8
+        self.assertEqual(self.store.status(sid), (200, dict(expected, received=2)))
+        self.clock.now = 13
+        self.error_status(404, self.store.status, sid)
+        canceled = self.start()
+        self.store.cancel(canceled)
+        self.error_status(404, self.store.status, canceled)
+        self.error_status(404, self.store.status, "a0" * 16)
+
+    def test_busy_status_exposes_only_committed_bytes(self):
+        sid = self.start()
+        entered, release = threading.Event(), threading.Event()
+
+        class Source(io.BytesIO):
+            def read(self, length):
+                entered.set()
+                if not release.wait(4):
+                    raise TimeoutError()
+                return super().read(length)
+
+        worker = threading.Thread(target=self.store.chunk, args=(sid, 0, 2, Source(b"ab")))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(3))
+            self.clock.now = 6
+            status, result = self.store.status(sid)
+            self.assertEqual((status, result["busy"], result["received"]), (200, True, 0))
+        finally:
+            release.set()
+            worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.store.status(sid)[1]["received"], 2)
+
     def test_streams_multiple_chunks_and_checks_bytes(self):
         first = bytes(range(256)) * (CHUNK_SIZE // 256)
         second = b"last\r\n\x1a\x00"

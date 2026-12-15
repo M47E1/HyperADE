@@ -7,7 +7,7 @@ import re
 from datetime import date
 from typing import cast
 
-from .constants import ADAPTER_IDS, DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
+from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
 from .types import AgentEvent, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -111,6 +111,9 @@ def validate_node_id(value: object) -> str:
     return _text(value, "node ID", _NODE_ID)
 
 
+def validate_adapter_id(value: object) -> str:
+    return _text(value, "adapter ID", _NODE_ID)
+
 def validate_nodes_registry(value: object) -> NodesRegistry:
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:
@@ -148,8 +151,10 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
         if type(node["port"]) is not int or not 1024 <= node["port"] <= 65535:
             raise ValueError("port must be an integer in [1024, 65535]")
         _text(node["public_key"], "public_key", _KEY)
-        if not isinstance(node["adapters"], list) or any(a not in ADAPTER_IDS for a in node["adapters"]):
+        if not isinstance(node["adapters"], list):
             raise ValueError("invalid adapters array")
+        for adapter in node["adapters"]:
+            validate_adapter_id(adapter)
         if type(node["drop_enabled"]) is not bool:
             raise ValueError("drop_enabled must be boolean")
     return cast(NodesRegistry, registry)
@@ -162,8 +167,9 @@ def validate_agent_event(value: object) -> AgentEvent:
     if type(event["seq"]) is not int or event["seq"] < 0:
         raise ValueError("seq must be a non-negative integer")
     validate_node_id(event["node_id"])
-    if event["adapter_id"] not in ADAPTER_IDS or event["type"] not in EVENT_TYPES:
-        raise ValueError("unknown event type or adapter ID")
+    validate_adapter_id(event["adapter_id"])
+    if event["type"] not in EVENT_TYPES:
+        raise ValueError("unknown event type")
     if "thread_id" in event or event["type"] != "heartbeat":
         _text(event.get("thread_id"), "thread_id")
     if not isinstance(event["payload"], dict):
@@ -171,10 +177,17 @@ def validate_agent_event(value: object) -> AgentEvent:
     return cast(AgentEvent, event)
 
 
+def validate_turn_seq(value: object) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError("expected_turn_seq must be a non-negative integer")
+    return value
+
 def validate_turn_request(value: object) -> TurnRequest:
-    turn = _record(value, "turn request", "prompt", "thread_id workspace_id model effort request_id media_ids")
+    turn = _record(value, "turn request", "prompt", "thread_id workspace_id model effort request_id media_ids expected_turn_seq")
     for key, val in turn.items():
-        if key == "media_ids":
+        if key == "expected_turn_seq":
+            validate_turn_seq(val)
+        elif key == "media_ids":
             if not isinstance(val, list) or len(val) > 8:
                 raise ValueError("expected up to eight media IDs")
             for item in val:

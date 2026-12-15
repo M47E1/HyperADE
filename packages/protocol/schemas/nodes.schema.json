@@ -45,7 +45,7 @@
         "tailscale_ip": {"type": "string", "pattern": "^[0-9A-Fa-f:.]+$", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},
         "port": {"type": "integer", "minimum": 1024, "maximum": 65535},
         "public_key": {"type": "string", "pattern": "^ed25519:[A-Za-z0-9+/=]{43,44}$"},
-        "adapters": {"type": "array", "items": {"type": "string", "enum": ["codex", "agy-acp", "claude-code"]}},
+        "adapters": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"}},
         "drop_enabled": {"type": "boolean"}
       }
     }

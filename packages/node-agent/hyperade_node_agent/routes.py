@@ -7,7 +7,7 @@ from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import ArtifactMissing
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
 from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
-from hyperade_protocol import decode_json, encode_json
+from hyperade_protocol import decode_json, encode_json, validate_adapter_id, validate_node_id, validate_turn_seq
 
 PREFIX = "/node/v1/"
 JSON_HEADERS = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -31,6 +31,8 @@ def split_target(target):
     for i, p in enumerate(parts):
         if ("/" in p and not (thread_route and i == 3)) or any(s in ("", ".", "..") for s in p.split("/")):
             raise ValueError("Invalid request target")
+    if len(parts) > 1 and parts[0] == "agents":
+        validate_adapter_id(parts[1])
     parsed = parse_qs(raw_query, keep_blank_values=True, strict_parsing=True, errors="strict", max_num_fields=4) if raw_query else {}
     if any(len(values) != 1 for values in parsed.values()):
         raise ValueError("Duplicate query parameter")
@@ -72,9 +74,10 @@ def _agent(app, method, parts, query, payload, cached_health):
             return app.start_turn(aid, payload)
         case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
             text = payload.get("text", "")
-            if payload.keys() - {"text"} or not isinstance(text, str):
+            if payload.keys() - {"text", "expected_turn_seq"} or not isinstance(text, str):
                 raise ValueError("Expected optional text")
-            return app.steer_or_stop(aid, tid, action, text)
+            expected = validate_turn_seq(payload["expected_turn_seq"]) if "expected_turn_seq" in payload else None
+            return app.steer_or_stop(aid, tid, action, text, expected_turn_seq=expected)
         case "POST", [aid, "threads", tid, "approve"] if not query:
             decision = payload.get("decision")
             if (payload.keys() != {"request_id", "decision"} or not isinstance(payload["request_id"], str)
@@ -84,7 +87,7 @@ def _agent(app, method, parts, query, payload, cached_health):
     raise AdapterError(404, "not_found", "Unknown route")
 
 
-def dispatch(app, method, parts, query, headers, body, *, cached_health=False):
+def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None):
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
@@ -104,7 +107,15 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False):
                 return json_reply(*app.drop_init(json_body(body)))
             case "POST", ["drop", "chunk"]:
                 return json_reply(*app.drop_chunk(*chunk_args(headers), body))
-            case "POST", ["drop", ("finish" | "cancel") as op]:
+            case "POST", ["mesh", "revoke"]:
+                payload = json_body(body)
+                if payload.keys() != {"peer_id"}:
+                    raise ValueError("Expected peer_id")
+                peer = validate_node_id(payload["peer_id"])
+                if remote_peer is not None and (peer != remote_peer or remote_session is None):
+                    raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
+                return json_reply(200, app.revoke_peer(peer, session_id=remote_session))
+            case "POST", ["drop", ("finish" | "cancel" | "status") as op]:
                 return json_reply(*getattr(app, "drop_" + op)(validate_session_id(json_body(body))))
             case "POST", ["media"]:
                 if headers.get("Content-Type", "").lower() != "application/octet-stream":

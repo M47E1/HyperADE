@@ -1,8 +1,11 @@
 """Shared subprocess framing and safe Windows launcher arguments."""
 
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+from threading import Lock
 
 from .protocol import AdapterError
 
@@ -32,7 +35,74 @@ def bounded_lines(pipe, limit):
                 pass
 
 
+def spawn_kwargs():
+    # CREATE_SUSPENDED: do not execute launcher code until it is in the job.
+    return {"creationflags": 0x00000004} if os.name == "nt" else {"start_new_session": True}
+
+
+def start_process_group(spawn, argv, **kwargs):
+    child = spawn(argv, **kwargs, **spawn_kwargs())
+    try:
+        attach_process_tree(child, suspended=os.name == "nt")
+    except OSError:
+        try:
+            terminate_process(child, 1)
+        finally:
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+        raise
+    return child
+
+
+def attach_process_tree(child, *, suspended=True):
+    if not issubclass(type(child), subprocess.Popen) or type(getattr(child, "pid", None)) is not int:
+        return
+    if os.name == "nt":
+        if getattr(child, "_handle", None) is None:
+            return
+        from ._winjob import assign
+        child._hyperade_tree = assign(child, suspended)
+    elif os.getpgid(child.pid) == child.pid:
+        child._hyperade_tree = child.pid
+    child._hyperade_tree_lock = Lock()
+
+
+def close_process_tree(child, grace):
+    if issubclass(type(child), subprocess.Popen) and getattr(child, "_hyperade_tree_lock", None) is not None:
+        terminate_process(child, grace)
+
+
 def terminate_process(child, grace):
+    lock = getattr(child, "_hyperade_tree_lock", None)
+    if lock is None or not issubclass(type(child), subprocess.Popen):
+        return _terminate_child(child, grace)
+    with lock:
+        tree = getattr(child, "_hyperade_tree", None)
+        if tree is None:
+            return _terminate_child(child, grace)
+        child._hyperade_tree = None
+        try:
+            if os.name == "nt":
+                from ._winjob import terminate
+                terminate(tree)
+            else:
+                try:
+                    os.killpg(tree, signal.SIGTERM)
+                    child.wait(timeout=grace)
+                except (ProcessLookupError, subprocess.TimeoutExpired):
+                    pass
+                try:
+                    os.killpg(tree, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            child.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
+
+
+def _terminate_child(child, grace):
     try:
         child.terminate()
         try:

@@ -21,7 +21,7 @@ ROUTE_PREFIXES = {
     "mesh": "/api/mesh"
 }
 
-ADAPTER_IDS = ("codex", "agy-acp", "claude-code")
+ADAPTER_IDS = ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh")
 EVENT_TYPES = (
     "thread.updated",
     "turn.started",

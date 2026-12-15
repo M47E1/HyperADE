@@ -152,6 +152,15 @@ class SessionStore:
         with self._lock:
             return self._entries.pop(session_id, None) is not None
 
+    def revoke_peer(self, peer_id: str) -> int:
+        with self._lock:
+            now = self._clock()
+            keys = [sid for sid, (session, deadline) in self._entries.items()
+                    if session.peer_id == peer_id and deadline > now]
+            for sid in keys:
+                del self._entries[sid]
+            return len(keys)
+
 
 class ClientHandshake:
     """Build one signed offer, then consume its private ephemeral on finish."""

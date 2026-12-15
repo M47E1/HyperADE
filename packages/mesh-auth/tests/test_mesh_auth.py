@@ -312,6 +312,19 @@ class SessionTests(unittest.TestCase):
         self.monotonic.value = 1800
         self.assertEqual(self.mac.verify(headers, "POST", "/api/test", b"body").error, "unknown_or_expired_session")
 
+    def test_revoke_peer_removes_only_its_sessions(self):
+        sender, victim = self.connect()
+        _, separate = self.connect()
+        self.b_store.revoke(separate.session_id)
+        separate = replace(separate, peer_id="other")
+        self.b_store._put(separate, self.monotonic())
+        self.assertEqual(self.b_store.revoke_peer(NODE_A), 1)
+        self.assertEqual(self.b_store.revoke_peer(NODE_A), 0)
+        self.assertIsNone(self.b_store.get(victim.session_id))
+        self.assertIs(self.b_store.get(separate.session_id), separate)
+        headers = sign_session_request(sender, "GET", "/", timestamp=self.wall())
+        self.assertEqual(self.mac.verify(headers, "GET", "/").error, "unknown_or_expired_session")
+
     def test_session_mac_requires_strict_http_method(self):
         session, _ = self.connect()
         headers = sign_session_request(session, "POST", "/", timestamp=self.wall())

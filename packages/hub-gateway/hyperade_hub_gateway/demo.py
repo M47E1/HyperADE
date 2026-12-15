@@ -13,7 +13,7 @@ from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import response_headers
 from hyperade_drop.protocol import DropError, clean_drop_name, validate_init, validate_session_id
-from hyperade_protocol import ADAPTER_IDS, CHUNK_SIZE
+from hyperade_protocol import CHUNK_SIZE
 
 from .local import chunk_args, object_body
 from .remote import PREFIX, reply
@@ -210,7 +210,7 @@ class DemoAdapter:
 class DemoNode:
     def __init__(self, node_id, name, publish):
         self.node_id, self.name = node_id, name
-        self.adapters = {key: DemoAdapter(node_id, key, publish) for key in ADAPTER_IDS}
+        self.adapters = {key: DemoAdapter(node_id, key, publish) for key in ("codex", "agy-acp", "claude-code")}
         self.uploads, self.recent, self.lock = {}, deque(maxlen=25), RLock()
         self.media = {}
 
@@ -251,7 +251,7 @@ class DemoNode:
                         self.media.pop(next(iter(self.media)))
                     self.media[key] = name, len(body)
                 return reply({"media_id": key, "name": name, "size": len(body), "demo": True}, 201)
-            case _, ["drop", action]:
+            case _, ["drop", action] if action != "status" or not url.query:
                 return self._drop(method, action, headers, body)
         return reply({"error": "not_found"}, 404)
 
@@ -279,12 +279,18 @@ class DemoNode:
                 received += length
                 self.uploads[sid] = name, size, received, now
                 return reply({"ok": True, "session_id": sid, "received": received, "size": size})
-            if method == "POST" and action in ("cancel", "finish"):
+            if method == "POST" and action in ("cancel", "finish", "status"):
                 sid = validate_session_id(object_body(body))
                 if action == "cancel":
                     self.uploads.pop(sid, None)
                     return reply({"ok": True})
                 name, size, received, _ = self.uploads.get(sid, ("", 0, -1, 0))
+                if action == "status":
+                    if received < 0:
+                        return reply({"error": "not_found"}, 404)
+                    self.uploads[sid] = name, size, received, now
+                    return reply(dict(ok=True, session_id=sid, node_id=self.node_id, name=name,
+                                      size=size, received=received, chunk_size=CHUNK_SIZE, busy=False))
                 if received != size:
                     return reply({"error": "incomplete"}, 409)
                 del self.uploads[sid]

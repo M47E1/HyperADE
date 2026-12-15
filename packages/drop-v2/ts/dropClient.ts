@@ -80,60 +80,163 @@ export type UploadOptions = {
   signal?: AbortSignal;
   onProgress?: (received: number, total: number) => void;
   fetcher?: typeof fetch;
+  maxRetries?: number;
+  resumeSessionId?: string;
 };
+
+class DropRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, action: string) {
+    super("Drop " + action + " failed (HTTP " + status + ")");
+    this.status = status;
+  }
+}
+
+class DropNetworkError extends Error {}
+
+const transient = (error: unknown) => error instanceof DropNetworkError ||
+  (error instanceof DropRequestError && ([408, 409, 425, 429].includes(error.status) || error.status >= 500));
 
 export async function uploadFileInChunks(file: File, options: UploadOptions): Promise<DropReceipt> {
   if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_FILE) {
     throw new RangeError("Drop size is outside the supported range");
   }
-  const { signal, onProgress } = options;
+  const { signal, onProgress, maxRetries = 3, resumeSessionId } = options;
+  if (!Number.isSafeInteger(maxRetries) || maxRetries < 0 ||
+      (resumeSessionId !== undefined && !SESSION.test(resumeSessionId))) {
+    throw new RangeError("Invalid drop retry options");
+  }
   const request = options.fetcher ?? fetch;
   const base = options.baseUrl.replace(/\/+$/, "");
-  let session: string | undefined;
+  let session = resumeSessionId;
+  let ownsSession = false, retries = 0;
+  async function retry(error: unknown) {
+    if (signal?.aborted || !transient(error) || retries >= maxRetries) throw error;
+    await new Promise(resolve => setTimeout(resolve, Math.min(100 * 2 ** retries++, 500)));
+    signal?.throwIfAborted();
+  }
   async function send(action: string, body: BodyInit, headers: Record<string, string>,
                       requestSignal?: AbortSignal): Promise<unknown> {
-    const response = await request(base + "/" + action, {
-      method: "POST", headers, body, signal: requestSignal, redirect: "error", cache: "no-store",
-    });
-    if (!response.ok) throw new Error("Drop " + action + " failed (HTTP " + response.status + ")");
-    return response.json() as Promise<unknown>;
+    try {
+      const response = await request(base + "/" + action, {
+        method: "POST", headers, body, signal: requestSignal, redirect: "error", cache: "no-store",
+      });
+      if (!response.ok) throw new DropRequestError(response.status, action);
+      return await response.json() as unknown;
+    } catch (error) {
+      if (error instanceof TypeError) throw new DropNetworkError("Drop " + action + " network error", { cause: error });
+      throw error;
+    }
   }
 
   const json = { "Content-Type": "application/json" };
-  try {
-    const init = await send("init", JSON.stringify({ name: file.name, size: file.size }), json, signal);
-    if (record(init) && typeof init.session_id === "string" && SESSION.test(init.session_id)) {
-      session = init.session_id;
-    }
-    if (!session || !record(init) || !safeName(init.name) ||
-        typeof init.node_id !== "string" || !NODE.test(init.node_id) || init.size !== file.size ||
-        typeof init.chunk_size !== "number" || !Number.isSafeInteger(init.chunk_size) ||
-        init.chunk_size <= 0 || init.chunk_size > MAX_CHUNK) {
+  const sessionBody = () => JSON.stringify({ session_id: session });
+
+  function info(value: unknown) {
+    if (!session || !record(value) || value.session_id !== session || !safeName(value.name) ||
+        typeof value.node_id !== "string" || !NODE.test(value.node_id) || value.size !== file.size ||
+        typeof value.chunk_size !== "number" || !Number.isSafeInteger(value.chunk_size) ||
+        value.chunk_size <= 0 || value.chunk_size > MAX_CHUNK) {
       throw new Error("Invalid drop session response");
     }
-    const chunkSize = init.chunk_size;
-    onProgress?.(0, file.size);
-    for (let offset = 0; offset < file.size;) {
-      const next = Math.min(offset + chunkSize, file.size);
-      const result = await send("chunk", file.slice(offset, next), {
-        "Content-Type": "application/octet-stream",
-        [HEADER_SESSION]: session,
-        [HEADER_OFFSET]: String(offset),
-      }, signal);
-      if (!record(result) || result.ok !== true || result.session_id !== session ||
-          result.received !== next || result.size !== file.size) {
-        throw new Error("Invalid drop chunk response");
+    return { node: value.node_id, name: value.name, chunk: value.chunk_size };
+  }
+
+  async function status() {
+    for (;;) {
+      try {
+        const value = await send("status", sessionBody(), json, signal);
+        const meta = info(value);
+        if (!record(value) || value.ok !== true || typeof value.busy !== "boolean" ||
+            typeof value.received !== "number" || !Number.isSafeInteger(value.received) ||
+            value.received < 0 || value.received > file.size) {
+          throw new Error("Invalid drop status response");
+        }
+        if (value.busy) throw new DropRequestError(409, "status");
+        return { ...meta, offset: value.received };
+      } catch (error) {
+        await retry(error);
       }
-      offset = next;
+    }
+  }
+
+  try {
+    let meta: ReturnType<typeof info>, offset = 0;
+    if (session) {
+      const resumed = await status();
+      if (resumed.name !== file.name) throw new Error("Drop session belongs to another filename");
+      meta = resumed;
+      offset = resumed.offset;
+      ownsSession = true;
+    } else {
+      const init = await send("init", JSON.stringify({ name: file.name, size: file.size }), json, signal);
+      if (record(init) && typeof init.session_id === "string" && SESSION.test(init.session_id)) {
+        session = init.session_id;
+        ownsSession = true;
+      }
+      meta = info(init);
+    }
+    onProgress?.(offset, file.size);
+
+    async function recover(error: unknown) {
+      await retry(error);
+      const current = await status();
+      if (current.node !== meta.node || current.name !== meta.name || current.chunk !== meta.chunk ||
+          current.offset < offset) {
+        throw new Error("Drop session changed during upload");
+      }
+      if (current.offset > offset) retries = 0;
+      offset = current.offset;
+    }
+
+    while (offset < file.size) {
+      const next = Math.min(offset + meta.chunk, file.size);
+      try {
+        const result = await send("chunk", file.slice(offset, next), {
+          "Content-Type": "application/octet-stream",
+          [HEADER_SESSION]: session!,
+          [HEADER_OFFSET]: String(offset),
+        }, signal);
+        if (!record(result) || result.ok !== true || result.session_id !== session ||
+            result.received !== next || result.size !== file.size) {
+          throw new Error("Invalid drop chunk response");
+        }
+        offset = next;
+        retries = 0;
+      } catch (error) {
+        await recover(error);
+      }
       onProgress?.(offset, file.size);
     }
-    const receipt = await send("finish", JSON.stringify({ session_id: session }), json, signal);
-    if (!validDropReceipt(receipt) || receipt.size !== file.size || receipt.node_id !== init.node_id) {
-      throw new Error("Invalid drop receipt");
+
+    for (;;) {
+      try {
+        const receipt = await send("finish", sessionBody(), json, signal);
+        if (!validDropReceipt(receipt) || receipt.size !== file.size || receipt.node_id !== meta.node) {
+          throw new Error("Invalid drop receipt");
+        }
+        return receipt;
+      } catch (error) {
+        try {
+          await recover(error);
+        } catch (recovery) {
+          // A lost finish reply may mean the commit succeeded; status cannot prove it.
+          if (transient(error) && recovery instanceof DropRequestError && recovery.status === 404) throw error;
+          throw recovery;
+        }
+      }
     }
-    return receipt;
   } catch (error) {
-    if (session) {
+    if (!signal?.aborted && transient(error)) {
+      if (session) {
+        const interrupted = new Error("Drop interrupted; the session may be resumed", { cause: error });
+        Object.defineProperty(interrupted, "resumeSessionId", { value: session });
+        throw interrupted;
+      }
+      throw error;
+    }
+    if (session && (ownsSession || signal?.aborted)) {
       // Abort only the upload; send cleanup on a separate, bounded request.
       const cleanup = new AbortController();
       const timer = setTimeout(() => cleanup.abort(), 5_000);

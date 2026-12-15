@@ -3,10 +3,11 @@
 import http.client
 import ipaddress
 import re
+import socket
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
 from hyperade_artifact_sandbox.policy import MAX_BYTES
@@ -21,6 +22,7 @@ from hyperade_mesh_auth import (
 from hyperade_protocol import (
     decode_json,
     encode_json,
+    validate_adapter_id,
     validate_agent_event,
     validate_node_id,
 )
@@ -31,7 +33,8 @@ PREFIX = "/node/v1"
 JSON = "application/json"
 SSE = "text/event-stream"
 JSON_LIMIT = 4 << 20
-_PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported")
+_PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
+                  "thread_busy", "stale_turn_seq")
 
 
 def reply(data, status=200):
@@ -52,42 +55,77 @@ def _media(response):
     return response.headers.get_content_type() if response.headers.get("Content-Type") else ""
 
 
+class _Connection(http.client.HTTPConnection):
+    """Keep a socket reference so close can wake an active response reader."""
+    def __init__(self, peer, timeout, stopped):
+        super().__init__(peer["tailscale_ip"], peer["port"], timeout=min(timeout, 2))
+        self.stopped, self.read_timeout, self.active_socket = stopped, timeout, None
+        self._socket_lock = Lock()
+
+    def connect(self):
+        if self.stopped.is_set():
+            raise ConnectionError("Remote client is closed")
+        super().connect()
+        with self._socket_lock:
+            if self.stopped.is_set():
+                self.close()
+                raise ConnectionError("Remote client is closed")
+            self.active_socket = self.sock
+            self.sock.settimeout(self.read_timeout)
+
+    def interrupt(self):
+        with self._socket_lock:
+            sock, self.active_socket = self.active_socket, None
+            if sock is None:
+                return
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 class RemoteNode:
     def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
-        self._idle, self._closed, self.timeout, self.max_idle = [], False, timeout, max_idle
+        self._idle, self._active, self.stopped = [], set(), Event()
+        self.timeout, self.max_idle = timeout, max_idle
 
     @contextmanager
     def _exchange(self, method, target, body=None, headers=None, *, pool=True):
-        if self._closed:
-            raise ConnectionError("Remote client is closed")
         conn = None
-        if pool:
-            with self._pool_lock:
-                while self._idle:
-                    stamp, candidate = self._idle.pop()
-                    if time.monotonic() - stamp <= 15:
-                        conn = candidate
-                        break
-                    candidate.close()
-        if conn is None:
-            conn = http.client.HTTPConnection(self.peer["tailscale_ip"], self.peer["port"], timeout=self.timeout)
-        if body is not None and not isinstance(body, bytes):
-            body.seek(0)
+        with self._pool_lock:
+            if self.stopped.is_set():
+                raise ConnectionError("Remote client is closed")
+            while pool and self._idle:
+                stamp, candidate = self._idle.pop()
+                if time.monotonic() - stamp <= 15:
+                    conn = candidate
+                    break
+                candidate.close()
+            if conn is None:
+                conn = _Connection(self.peer, self.timeout, self.stopped)
+            self._active.add(conn)
+        reused = False
         try:
+            if body is not None and not isinstance(body, bytes):
+                body.seek(0)
             conn.request(method, target, body, headers or {})
             with conn.getresponse() as response:
                 yield response
-                if pool and response.isclosed() and conn.sock is not None:
-                    with self._pool_lock:
-                        if not self._closed and len(self._idle) < self.max_idle:
-                            self._idle.append((time.monotonic(), conn))
-                            conn = None
+                reused = pool and response.isclosed() and conn.sock is not None
         finally:
-            if conn is not None:
-                conn.close()
+            with self._pool_lock:
+                self._active.discard(conn)
+                if reused and not self.stopped.is_set() and len(self._idle) < self.max_idle:
+                    self._idle.append((time.monotonic(), conn))
+                else:
+                    conn.close()
 
     def _session(self, rejected=None):
         with self._session_lock:
@@ -118,8 +156,9 @@ class RemoteNode:
             session = self._session(session.session_id)
 
     def request(self, method, target, headers, body, *, binding=None):
-        health = re.fullmatch(PREFIX + r"/agents/([a-z0-9-]+)/health", target.partition("?")[0]) if method == "GET" else None
+        health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
         if health:
+            validate_adapter_id(health[1])
             target = PREFIX + "/health"  # Wave 3A exposes all adapter health in one node-wide snapshot.
         kind = target.split("?")[0].split("/")[4] if target.startswith(PREFIX + "/artifacts/") else None
         with self._signed(method, target, headers, body, binding=binding) as response:
@@ -157,7 +196,7 @@ class RemoteNode:
             if response.status != 200 or _media(response) != SSE:
                 raise ValueError("Expected node SSE")
             fields, size = [], 0
-            while not self._closed:
+            while not self.stopped.is_set():
                 line = response.readline((1 << 20) + 1)
                 if not line:
                     return
@@ -171,9 +210,30 @@ class RemoteNode:
                 elif line.startswith(b"data:"):
                     fields.append(line[5:].strip())
 
+    def revoke(self):
+        succeeded = Event()
+
+        def notify():
+            try:
+                with self._signed("POST", PREFIX + "/mesh/revoke", {"Content-Type": JSON},
+                                  encode_json({"peer_id": self.node_id}), pool=False) as response:
+                    if response.status == 200 and _media(response) == JSON:
+                        value = decode_json(_bounded(response, 4096))
+                        if isinstance(value, dict) and value.get("revoked") is True:
+                            succeeded.set()
+            except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
+                pass
+
+        worker = Thread(target=notify, daemon=True)
+        worker.start()
+        worker.join(timeout=2.5)
+        return succeeded.is_set()
+
     def close(self):
         with self._pool_lock:
-            self._closed = True
+            self.stopped.set()
+            for conn in self._active:
+                conn.interrupt()
             for _, conn in self._idle:
                 conn.close()
             self._idle.clear()

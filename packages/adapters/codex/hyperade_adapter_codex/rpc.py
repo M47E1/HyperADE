@@ -9,6 +9,7 @@ from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base.process import start_process_group, terminate_process
 
 MAX_LINE = 4 << 20
 FLAGS = ("--enable", "default_mode_request_user_input",
@@ -18,7 +19,7 @@ FLAGS = ("--enable", "default_mode_request_user_input",
 class RpcConnection:
     def __init__(self, argv, spawn, on_message, on_lost, timeout):
         try:
-            self.proc = spawn(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self.proc = start_process_group(spawn, argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE)
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start Codex") from exc
@@ -185,20 +186,14 @@ class RpcConnection:
             except Empty:
                 pass
             self.outbox.put(None)
-        if self.proc.poll() is None:
-            try:
-                self.proc.terminate()
-            except OSError:
-                pass
+        try:
+            terminate_process(self.proc, 1)
+        except OSError:
+            pass
         self.on_lost(self, code)
 
     def close(self):
         self._fail()
-        try:
-            self.proc.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait(timeout=1)
         for worker in self.workers:
             if worker is not current_thread():
                 worker.join(timeout=1)

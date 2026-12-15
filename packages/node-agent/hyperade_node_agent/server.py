@@ -99,6 +99,7 @@ class _Handler(BaseHTTPRequestHandler):
             result = app.mac_verifier.verify(self.headers, self.command, self.path, body, **binding)
         if not result.ok:
             raise _TransportAuthError()
+        return result.node_id
 
     def _chunk(self, query):
         headers = self.headers
@@ -116,10 +117,14 @@ class _Handler(BaseHTTPRequestHandler):
             self._authorize(metadata_sha256=hashlib.sha256(metadata).hexdigest())
         return self.server.app.drop_chunk(sid, offset, size, _CheckedChunk(self.rfile, self.connection, size, digest))
 
-    def _stream(self, since):
+    def _stream(self, since, session_id):
         app = self.server.app
+
+        def revoked():
+            return app._sessions.get(session_id) is None
+
         try:
-            frames = app.events.frames(since, HEARTBEAT_INTERVAL)
+            frames = app.events.frames(since, HEARTBEAT_INTERVAL, stop_when=revoked)
         except AdapterError as exc:
             self.close_connection = True
             return self._json(exc.status, {"error": exc.code})
@@ -130,11 +135,15 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             for frame in frames:
+                if revoked():
+                    break
                 if frame is None:
                     frame = b"event: heartbeat\ndata: " + encode_json(
                         {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": app.node_id,
                          "adapter_id": "codex", "payload": {}}) + b"\n\n"
                 self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
+            if revoked():
+                self.close_connection = True
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, ValueError):
             self.close_connection = True
@@ -173,10 +182,12 @@ class _Handler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 raise _TransportAuthError() from None
         diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
-        self._authorize(body, legacy_diagnostics=diagnostics)
+        peer = self._authorize(body, legacy_diagnostics=diagnostics)
+        session_id = self.headers.get(HEADER_SESSION_ID)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
-            return self._stream(number(query["since"], 20) if "since" in query else None)
-        return self._send(*dispatch(app, self.command, parts, query, self.headers, body))
+            return self._stream(number(query["since"], 20) if "since" in query else None, session_id)
+        return self._send(*dispatch(app, self.command, parts, query, self.headers, body,
+                                    remote_peer=peer, remote_session=session_id))
 
     def do_GET(self):
         try:

@@ -68,10 +68,13 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(hub["properties"]["listen"]["default"], p.DEFAULT_LISTEN)
         self.assertEqual(tuple(hub["properties"]["allowed_cidrs"]["default"]), p.DEFAULT_ALLOWED_CIDRS)
         self.assertEqual(node["properties"]["icon"]["default"], p.DEFAULT_ICON)
-        self.assertEqual(tuple(node["properties"]["adapters"]["items"]["enum"]), p.ADAPTER_IDS)
-        self.assertEqual(get_args(p.AdapterId), p.ADAPTER_IDS)
+        self.assertEqual(p.ADAPTER_IDS, ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli",
+                                         "kimi-code", "qwen-code", "pi-rpc", "dsh"))
+        self.assertEqual(get_args(p.BuiltinAdapterId), p.ADAPTER_IDS)
+        self.assertIs(p.AdapterId, str)
         self.assertEqual(tuple(events["properties"]["type"]["enum"]), p.EVENT_TYPES)
-        self.assertEqual(tuple(events["properties"]["adapter_id"]["enum"]), p.ADAPTER_IDS)
+        for shape in (node["properties"]["adapters"]["items"], events["properties"]["adapter_id"]):
+            self.assertEqual(shape, {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"})
         self.assertEqual(events["else"]["required"], ["thread_id"])
 
     def test_drop_and_mesh_contract(self):
@@ -222,7 +225,7 @@ class ValidationTests(unittest.TestCase):
         for changes in (
             {"id": "Uppercase"}, {"port": 1023}, {"port": 65536}, {"port": 18089.0},
             {"public_key": "ed25519:short"}, {"drop_enabled": 1}, {"tailscale_ip": "999.1.1.1"},
-            {"tailscale_ip": "fe80::1%eth0"}, {"adapters": ["other"]}, {"adapters": "codex"},
+            {"tailscale_ip": "fe80::1%eth0"}, {"adapters": ["../other"]}, {"adapters": "codex"},
             {"name": ""}, {"icon": None},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -242,7 +245,7 @@ class ValidationTests(unittest.TestCase):
             {"seq": -1}, {"seq": True}, {"seq": 1.0}, {"ts": 1.5},
             {"ts": "2027-02-29T12:00:00Z"}, {"ts": "2028-02-29T12:00:00+00:00"},
             {"ts": "2028-02-29T12:00:60Z"}, {"node_id": "invalid.node"},
-            {"adapter_id": "unknown"}, {"type": "unknown"}, {"payload": []},
+            {"adapter_id": "Unknown"}, {"type": "unknown"}, {"payload": []},
             {"thread_id": None}, {"type": "heartbeat", "thread_id": None}, {"extra": 1},
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
@@ -252,13 +255,25 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             p.validate_agent_event(value)
 
+    def test_adapter_id_validation(self):
+        for aid in (*p.ADAPTER_IDS, "acp_custom-2", "x", "a" * 32):
+            with self.subTest(adapter=aid):
+                self.assertEqual(p.validate_adapter_id(aid), aid)
+                self.assertEqual(p.validate_agent_event(dict(event(), adapter_id=aid))["adapter_id"], aid)
+                data = registry()
+                data["nodes"][0]["adapters"] = [aid]
+                self.assertEqual(p.validate_nodes_registry(data), data)
+        for aid in ("../codex", "CodeX", "a/b", "a%2fb", "a\\b", "a.b", "_a", "", "a\n", "a" * 33, True):
+            with self.subTest(adapter=aid), self.assertRaises(ValueError):
+                p.validate_adapter_id(aid)
+
     def test_turn_request_and_protocol_error(self):
-        for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1"},
+        for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1", "expected_turn_seq": 0},
                       {"prompt": "See files", "workspace_id": "ws", "model": "sonnet",
                        "effort": "medium", "request_id": "req", "media_ids": ["upload-test", "abcd"]}):
             self.assertEqual(p.validate_turn_request(value), value)
         for value in ({}, {"prompt": False}, {"prompt": " \t"}, {"prompt": "x", "thread_id": ""},
-                      {"prompt": "x", "extra": 1}, {"prompt": "x", "model": " "},
+                      {"prompt": "x", "extra": 1}, {"prompt": "x", "expected_turn_seq": True}, {"prompt": "x", "model": " "},
                       *({"prompt": "x", "media_ids": value} for value in
                         (["../bad"], ["a/b"], ["a\\b"], ["%2f"], ["a\n"], ["abcd"] * 9, "abcd", [5]))):
             with self.subTest(value=value), self.assertRaises(ValueError):
