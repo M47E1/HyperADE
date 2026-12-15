@@ -260,3 +260,7 @@ dialog::backdrop { background: #080d18b8; }
   .demo-toggle { white-space: nowrap; }
   .preset-grid { grid-template-columns: minmax(0, 1fr); }
 }
+.approval-count { padding: .1rem .35rem; }
+.approval-jump { align-self: start; background: var(--surface-2); }
+.quick-prompts { gap: .3rem; }
+.quick-prompts .pill { min-height: 28px; padding: .15rem .55rem; font-size: .78rem; }

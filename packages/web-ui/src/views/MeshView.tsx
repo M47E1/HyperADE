@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'preact/hooks';
-import { discoverMesh, errorText, pairPeer } from '../api';
+import { discoverMesh, errorText, pairPeer, unpairPeer } from '../api';
 import { AgentIcon, RadarIcon } from '../icons';
-import { agentLabel, beginWrite, refreshMesh, useStore } from '../state';
+import { beginWrite, getState, refreshMesh, useStore } from '../state';
+import { agentDisplay } from '../types';
 import type { DiscoveredPeer, Discovery } from '../types';
 import { Modal, NodeIcon, Notice, PageHeading } from '../ui';
 
@@ -54,6 +55,9 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
 export default function MeshView() {
   const nodes = useStore(state => state.nodes);
   const self = useStore(state => state.mesh?.self?.id);
+  const peers = useStore(state => state.mesh?.peers);
+  const demo = useStore(state => state.demo);
+  const epoch = useStore(state => state.epoch);
   const ready = useStore(state => Boolean(state.mesh));
   const icons = useStore(state => state.theme.node_icons);
   const [discovery, setDiscovery] = useState<Discovery>();
@@ -62,6 +66,27 @@ export default function MeshView() {
   const [error, setError] = useState('');
   const [paired, setPaired] = useState('');
   const [target, setTarget] = useState<PairTarget>();
+  const [revoke, setRevoke] = useState<{ id: string; name: string }>();
+  const [revoking, setRevoking] = useState(false);
+  const [revokeError, setRevokeError] = useState('');
+  const [notice, setNotice] = useState('');
+  async function unpair() {
+    if (revoking || !revoke || getState().demo || getState().mesh?.self?.id === revoke.id ||
+        !getState().mesh?.peers?.some(peer => peer.id === revoke.id)) return;
+    setRevoking(true); setRevokeError(''); setNotice('');
+    let end: (() => void) | undefined;
+    try {
+      end = beginWrite(epoch);
+      const result = await unpairPeer(revoke.id);
+      if (result?.unpaired !== true || result.node_id !== revoke.id || typeof result.remote_revoked !== 'boolean') throw new Error('未收到有效的解除配对回执。');
+      setNotice(result.remote_revoked ? `已解除与 ${revoke.name} 的配对，并确认远端撤销。`
+        : `已在本地移除 ${revoke.name}；远端离线或未确认撤销。`);
+      setRevoke(undefined); setPaired('');
+      await refreshMesh();
+      setScan(value => value + 1);
+    } catch (error) { setRevokeError(errorText(error)); }
+    finally { end?.(); setRevoking(false); }
+  }
   useEffect(() => {
     if (!ready) return;
     const abort = new AbortController();
@@ -77,6 +102,7 @@ export default function MeshView() {
 
   return <section class="page stack">
     <PageHeading index="03 · MESH" title="节点组网">查看已配对节点、连接状态和代理，也可以发现同一 Tailscale 网络中的新节点。</PageHeading>
+    {notice && <Notice>{notice}</Notice>}
     <div class="row spread"><h2>已配对节点</h2><span class="badge">{nodes.length} 个节点</span></div>
     <div class="node-grid">
       {nodes.map(node => <article class="panel node-card stack" key={node.id}>
@@ -86,8 +112,10 @@ export default function MeshView() {
         <div><h3>{node.name}</h3><small class="muted">{node.tailscale_ip ?? node.id}{node.id === self ? ' · 本机' : ''}</small></div>
         <div class="row wrap"><span class="badge">RTT {Number.isFinite(node.rtt_ms) && node.rtt_ms != null ? `${node.rtt_ms} ms` : '—'}</span>
           {node.drop_enabled && <span class="badge">Drop v2</span>}</div>
-        <div class="row wrap">{node.adapters.length ? node.adapters.map(({ id, online }) =>
-          <span class="badge" key={id}><AgentIcon id={id}/>{agentLabel[id]}{online === false ? ' · 离线' : ''}</span>) : <small class="muted">未报告启用的代理</small>}</div>
+        <div class="row wrap">{node.adapters.length ? node.adapters.map(({ id, online, display_name }) =>
+          <span class="badge" key={id}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</span>) : <small class="muted">未报告启用的代理</small>}</div>
+        {!demo && node.id !== self && peers?.some(peer => peer.id === node.id) &&
+          <button type="button" onClick={() => { setRevokeError(''); setRevoke(node); }}>解除配对</button>}
       </article>)}
       {!nodes.length && <div class="empty panel">暂时没有节点。</div>}
     </div>
@@ -103,5 +131,13 @@ export default function MeshView() {
       </div>)}
     </section>
     {target && <PairDialog key={target.key} peer={target} close={() => setTarget(undefined)} success={() => { setPaired(target.key); setTarget(undefined); }}/>}
+    {revoke && <Modal title="解除配对" close={() => setRevoke(undefined)} busy={revoking}>
+      <div class="stack">
+        <p>解除与 <strong>{revoke.name}</strong> 的配对？对端不可达时仅移除本地记录，无法确认远端撤销。</p>
+        {revokeError && <Notice error>{revokeError}</Notice>}
+        <div class="row wrap"><button type="button" disabled={revoking} onClick={() => setRevoke(undefined)}>返回</button>
+          <button type="button" disabled={revoking} class="primary" onClick={() => void unpair()}>{revoking ? '正在解除…' : '确认解除配对'}</button></div>
+      </div>
+    </Modal>}
   </section>;
 }

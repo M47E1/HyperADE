@@ -1,8 +1,9 @@
 import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { answerApproval, controlTurn, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThread, readThreads, readWorkspaces, startTurn, uploadMedia } from '../api';
+import { answerApproval, controlTurn, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
 import { AgentIcon, SendIcon, StopIcon } from '../icons';
-import { agentLabel, beginWrite, dismissApproval, eventVersion, getListRevision, getState, getThreadState, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import { beginWrite, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import { agentDisplay } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice, PageHeading } from '../ui';
@@ -13,6 +14,7 @@ const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.ada
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
 const modelFallback = new Map<string, ModelChoice>();
+const quickPrompts = ['继续', '总结改动', '跑测试', '查原因'];
 
 function readChoice(key: string): ModelChoice {
   try {
@@ -45,14 +47,14 @@ function visibleMessages(history: Message[] | undefined, prompt: string | undefi
   return rows;
 }
 
-const MessageRow = memo(({ role, text, target, preview }: Pick<Message, 'role' | 'text'> & {
-  target: AgentTarget; preview: (url: string, label: string) => void;
+const MessageRow = memo(({ role, text, target, label, preview }: Pick<Message, 'role' | 'text'> & {
+  target: AgentTarget; label: string; preview: (url: string, label: string) => void;
 }) => <article class={`message ${role === 'user' ? 'user-message' : ''}`}>
-  <span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : agentLabel[target.adapter]}</span>
+  <span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : label}</span>
   {role === 'assistant' ? <Markdown text={text} node={target.node} preview={preview}/> : <div class="prose-line">{text}</div>}
 </article>);
 
-function ApprovalCard({ approval, busy, answer }: { approval: Approval; busy: boolean; answer: (decision: ApprovalDecision) => void }) {
+export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
   const command = Array.isArray(approval.command) ? approval.command.join(' ') : approval.command;
   const title = input ? '代理询问' : approval.method === 'item/commandExecution/requestApproval' ? '执行命令'
@@ -64,6 +66,7 @@ function ApprovalCard({ approval, busy, answer }: { approval: Approval; busy: bo
     answer(Object.fromEntries(approval.questions.map(q => [q.id, { answers: [String(values.get(q.id) ?? '')] }])));
   }}>
     <div class="row wrap"><span class="badge warning">等待你的决定</span><strong>{title}</strong></div>
+    {typeof approval.summary === 'string' && <p>{approval.summary}</p>}
     {approval.reason && <p>{approval.reason}</p>}
     {approval.message && <p>{approval.message}</p>}
     {command && <pre><code>{command}</code></pre>}
@@ -80,8 +83,13 @@ function ApprovalCard({ approval, busy, answer }: { approval: Approval; busy: bo
       </label>)}
       <button type="submit" class="primary" disabled={busy || !approval.questions?.length}>提交回答</button>
     </> : <div class="row wrap">
-      <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>仅批准本次</button>
-      <button type="button" disabled={busy} onClick={() => answer('decline')}>拒绝</button>
+      {Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
+        typeof option?.optionId === 'string' && option.optionId && <button type="button" key={option.optionId}
+          class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
+          onClick={() => answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
+        <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>{confirm ? '是' : '仅批准本次'}</button>
+        <button type="button" disabled={busy} onClick={() => answer('decline')}>{confirm ? '否' : '拒绝'}</button>
+      </>}
     </div>}
   </form>;
 }
@@ -118,7 +126,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
   const batch = useRef<{ scope: string; abort: AbortController }>();
-  const retryId = useRef<{ context: string; id: string }>();
+  const retryId = useRef<{ context: string; id: string; seq?: number }>();
   const projectDialog = useRef<HTMLDialogElement>(null);
   const projectForm = useRef<HTMLFormElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -135,6 +143,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const uploading = uploadScope === scope;
   const capabilities = { ...agent?.capabilities, ...health?.capabilities };
   const supportsModels = capabilities.models === true;
+  const label = agentDisplay(target.adapter, agent?.display_name);
   const model = supportsModels && catalog?.models.some(row => row.id === choice.model) ? choice.model : '';
   const efforts = supportsModels ? catalog?.models.find(row => row.id === (model || catalog.default_model))?.efforts ?? [] : [];
   const effort = efforts.includes(choice.effort) ? choice.effort : '';
@@ -194,11 +203,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     if (!thread) { setLoading(false); return; }
     const abort = new AbortController();
     const signal = abort.signal;
-    const readAt = eventVersion();
     setLoading(true);
-    void readThread(target, thread, signal).then(detail => {
-      if (!signal.aborted) saveDetail(key, detail, readAt, epoch);
-    }).catch(error => { if (!signal.aborted) setDetailError(errorText(error)); })
+    void refreshThread(target, thread, epoch, signal).catch(error => { if (!signal.aborted) setDetailError(errorText(error)); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => abort.abort();
   }, [key, live.revision, detailRefresh]);
@@ -224,7 +230,16 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     setActionError('');
     let end: (() => void) | undefined;
     try { end = beginWrite(epoch); await operation(); }
-    catch (error) { if (isCurrent()) reportError(errorText(error)); }
+    catch (error) {
+      if (isCurrent()) {
+        const conflict = (kind === 'send' || kind === 'steer' || kind === 'stop') && turnConflict(error);
+        reportError(conflict || errorText(error));
+        if (conflict) {
+          if (kind === 'send') retryId.current = undefined;
+          await syncAfterControl();
+        }
+      }
+    }
     finally { end?.(); lock.current = false; setBusy(''); }
   }
 
@@ -238,6 +253,17 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const choose = (next: string) => { if (next !== thread) selectCommander({ ...selection, thread: next }); };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const canSend = !blocked && Boolean(draft.trim()) && (running ? steer : !uploading && (!thread || Boolean(live.detail)));
+
+  function expectedSeq() {
+    const latest = getThreadState(getState(), key);
+    return latest.detail?.turn_seq ?? latest.turnSeq;
+  }
+
+  async function syncAfterControl() {
+    if (!thread) return;
+    try { await refreshThread(target, thread, epoch, AbortSignal.timeout(10_000)); }
+    catch (error) { if (isCurrent()) setDetailError(`未能同步最新会话：${errorText(error)}`); }
+  }
 
   function setModelChoice(next: ModelChoice) {
     setChoice(next);
@@ -305,21 +331,22 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
       if (running) {
-        await controlTurn(target, thread, 'steer', prompt);
+        await controlTurn(target, thread, 'steer', prompt, expectedSeq());
+        await syncAfterControl();
       } else {
         const media_ids = attachments.map(row => row.media_id);
         const body = { prompt, thread_id: thread || undefined,
           workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
-        if (retryId.current?.context !== context) retryId.current = { context, id: newId() };
-        const request = retryId.current.id;
+        if (retryId.current?.context !== context) retryId.current = { context, id: newId(), seq: thread ? expectedSeq() : undefined };
+        const { id: request, seq } = retryId.current;
         const readAt = eventVersion();
-        const receipt = await startTurn(target, { ...body, request_id: request });
+        const receipt = await startTurn(target, { ...body, request_id: request, expected_turn_seq: seq });
         if (!receipt?.thread_id) throw new Error('未收到有效的发送回执，重试将沿用同一请求编号。');
         if (getState().epoch !== epoch) return;
         const id = saveReceipt(target, receipt, prompt, request, readAt);
-        if (target.adapter === 'agy-acp') setModelRefresh(value => value + 1);
+        if (supportsModels && modelRefresh === 0) setModelRefresh(1);
         if (isCurrent()) {
           setMedia(undefined);
           setMediaError('');
@@ -373,9 +400,9 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           </div>}
           {loading && !live.detail && <Notice>正在读取消息…</Notice>}
           {!rows.length && !loading && !detailError && <div class="empty">{thread ? '还没有消息。' : '输入第一条指令，开启会话。'}</div>}
-          {rows.map((row, index) => <MessageRow key={index} role={row.role} text={row.text} target={target} preview={artifact.open}/>)}
+          {rows.map((row, index) => <MessageRow key={index} role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
-          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} answer={decision => void act('approval', async () => {
+          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
             await answerApproval(target, thread, approval.request_id, decision);
             dismissApproval(key, approval.request_id, epoch);
           })}/>)}
@@ -395,6 +422,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           }}>
           {actionError && <Notice error>{actionError}</Notice>}
           {mediaError && <Notice error>{mediaError}</Notice>}
+          <div class="row wrap quick-prompts" role="group" aria-label="快捷短语">
+            {quickPrompts.map(prompt => <button key={prompt} type="button" class="pill" disabled={blocked || (running && !steer)}
+              onClick={() => setDraft(value => value.trim() ? `${value}${/\s$/.test(value) ? '' : '\n'}${prompt}` : prompt)}>{prompt}</button>)}
+          </div>
           <textarea rows={3} value={draft} aria-label="输入指令" placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : '输入指令…'}
             aria-describedby={restart ? 'steer-restart-hint' : undefined}
             disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
@@ -442,7 +473,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
               </>}
             </div>
             <div class="row wrap">
-              {running && <button type="button" disabled={blocked} onClick={() => void act('stop', () => controlTurn(target, thread, 'stop'))}><StopIcon/>停止</button>}
+              {running && <button type="button" disabled={blocked} onClick={() => void act('stop', async () => {
+                await controlTurn(target, thread, 'stop', undefined, expectedSeq());
+                await syncAfterControl();
+              })}><StopIcon/>停止</button>}
               <button type="submit" class="primary" disabled={!canSend}><SendIcon/>{busy === 'send' || busy === 'steer' ? '发送中…' : running ? '中途引导' : '发送'}</button>
             </div>
           </div>
@@ -500,7 +534,7 @@ export default function CommanderView() {
         {!node && <span class="muted">还没有可用的代理节点。</span>}
       </div>
       {node && <div class="row wrap" role="group" aria-label="代理"><span class="muted group-label">代理</span>
-        {node.adapters.map(({ id, online }) => <button key={id} type="button" class="pill" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentLabel[id]}{online === false ? ' · 离线' : ''}</button>)}
+        {node.adapters.map(({ id, online, display_name }) => <button key={id} type="button" class="pill" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</button>)}
       </div>}
     </div>
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>

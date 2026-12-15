@@ -20,5 +20,13 @@ export const CheckIcon = () => <Icon><path d="m4 12 5 5L20 6"/></Icon>;
 export const CloseIcon = () => <Icon><path d="m6 6 12 12M18 6 6 18"/></Icon>;
 export const SparkIcon = () => <Icon><path d="M12 2c.8 6 4 9.2 10 10-6 .8-9.2 4-10 10C11.2 16 8 12.8 2 12c6-.8 9.2-4 10-10Z"/></Icon>;
 
-export const AgentIcon = ({ id }: { id: AdapterId }) =>
-  id === 'codex' ? <CodexIcon/> : id === 'agy-acp' ? <AgyIcon/> : <ClaudeIcon/>;
+const marks = new Map([
+  ['opencode', 'M19 8V4H5v16h14v-8h-7'], ['gemini-cli', 'm12 2 3 7 7 3-7 3-3 7-3-7-7-3 7-3z'],
+  ['kimi-code', 'M5 4v16M19 4 5 14m6-4 8 10'], ['qwen-code', 'M20 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0Zm-6 3 7 7'],
+  ['pi-rpc', 'M3 8h18M8 8v11m8-11v8q0 3 4 3'], ['dsh', 'M4 5h7a7 7 0 0 1 0 14H4z'],
+]);
+export const AgentIcon = ({ id }: { id: AdapterId }) => {
+  const mark = marks.get(id);
+  return id === 'codex' ? <CodexIcon/> : id === 'agy-acp' ? <AgyIcon/> : id === 'claude-code' ? <ClaudeIcon/>
+    : mark ? <Icon><path d={mark}/></Icon> : <TerminalIcon/>;
+};

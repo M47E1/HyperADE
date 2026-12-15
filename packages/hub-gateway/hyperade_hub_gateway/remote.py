@@ -20,6 +20,7 @@ from hyperade_mesh_auth import (
     sign_session_request,
 )
 from hyperade_protocol import (
+    ADAPTER_IDS,
     decode_json,
     encode_json,
     validate_adapter_id,
@@ -91,6 +92,7 @@ class _Connection(http.client.HTTPConnection):
 class RemoteNode:
     def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
+        self.adapters = {aid: aid for aid in peer["adapters"]}
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
         self._idle, self._active, self.stopped = [], set(), Event()
@@ -187,6 +189,24 @@ class RemoteNode:
                 if value is None:
                     return reply({"error": "not_found"}, 404)
             return reply(value, response.status)
+
+    def refresh_adapters(self):
+        status, _, raw = self.request("GET", PREFIX + "/health", {}, None)
+        if status != 200:
+            raise ValueError("Node health unavailable")
+        value = decode_json(raw, max_bytes=JSON_LIMIT)
+        if (not isinstance(value, dict) or value.get("node_id") != self.peer["id"] or
+                value.get("public_key") != self.peer["public_key"] or not isinstance(value.get("adapters"), dict)):
+            raise ValueError("Invalid peer adapter snapshot")
+        adapters = {}
+        for aid, row in value["adapters"].items():
+            try:
+                validate_adapter_id(aid)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and (aid not in ADAPTER_IDS or aid in self.peer["adapters"]):
+                adapters[aid] = dict(row, id=aid)
+        self.adapters = adapters
 
     def events(self, since):
         target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")

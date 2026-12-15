@@ -1,5 +1,11 @@
 export type Tab = 'commander' | 'drop' | 'mesh' | 'theme';
-export type AdapterId = 'codex' | 'agy-acp' | 'claude-code';
+export type AdapterId = string;
+export const isAdapterId = (id: unknown): id is AdapterId => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(id);
+const labels = new Map([
+  ['codex', 'Codex'], ['agy-acp', 'Antigravity'], ['claude-code', 'Claude Code'], ['opencode', 'OpenCode'],
+  ['gemini-cli', 'Gemini CLI'], ['kimi-code', 'Kimi Code'], ['qwen-code', 'Qwen Code'], ['pi-rpc', 'Pi RPC'], ['dsh', 'DeepSeek Harness'],
+]);
+export const agentDisplay = (id: AdapterId, displayName?: string) => labels.get(id) ?? (displayName || id);
 
 export interface MeshPeer {
   id: string;
@@ -38,12 +44,13 @@ export type DiscoveredPeer = MeshPeer | TailnetPeer;
 export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null }
 export interface PairRequest { code: string; tailscale_ip: string; port: number }
 export interface PairResponse { paired: boolean; peer?: MeshPeer; error?: string }
+export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
 export interface Workspace { id: string; name: string }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
 export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart' }
-export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId }
+export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
   models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];
   default_model: string;
@@ -78,19 +85,23 @@ export interface Approval {
   cwd?: string;
   grantRoot?: string;
   message?: string;
+  summary?: string;
+  options?: { optionId: string; name?: string; kind?: string }[];
   questions?: ApprovalQuestion[];
 }
-export type ApprovalDecision = 'accept' | 'decline' | 'cancel' | Record<string, { answers: string[] }>;
+export type ApprovalDecision = 'accept' | 'decline' | 'cancel' | { optionId: string } | Record<string, { answers: string[] }>;
 export interface ThreadDetail extends Thread {
   messages: Message[];
   pending_approvals?: Approval[];
   artifacts?: Artifact[];
+  turn_seq?: number;
 }
 export interface TurnRequest {
   prompt: string; thread_id?: string; workspace_id?: string; request_id: string;
   model?: string; effort?: string; media_ids?: string[];
+  expected_turn_seq?: number;
 }
-export interface TurnReceipt { thread_id: string; turn_id?: string; status: string }
+export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
 export type AgentEventType = 'heartbeat' | 'thread.updated' | 'turn.started' | 'turn.delta' |
   'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';
 export interface AgentEvent {
@@ -107,10 +118,12 @@ export interface DropFile { name: string; size: number; mtime: number }
 export interface DropRecent { files: DropFile[]; truncated?: boolean }
 export interface DropSession { session_id: string; node_id: string; name: string; size: number; chunk_size: number }
 export interface DropChunk { ok: boolean; session_id: string; received: number; size: number }
+export interface DropStatus extends DropSession { ok: boolean; received: number; busy: boolean }
 export interface DropReceipt { ok: boolean; node_id: string; name: string; size: number; saved_at: number }
 
 export type Preset = 'obsidian' | 'slate' | 'daylight';
-export type SpriteModel = AdapterId;
+export const spriteModels = ['codex', 'agy-acp', 'claude-code'] as const;
+export type SpriteModel = typeof spriteModels[number];
 export type SpriteMood = 'idle' | 'focus' | 'happy';
 export interface ThemeConfig {
   preset: Preset;

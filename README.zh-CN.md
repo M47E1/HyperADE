@@ -29,12 +29,12 @@
 
 在主力工作站、备用轻薄本和手机之间同时调度多个 AI 编码代理时，传统方案往往离不开笨重的 Docker 镜像、上百 MB 的 Electron 壳，或脆弱的终端转发。**HyperADE** 反其道而行之，把内核压到极致干净：
 
-- **一套界面统管桌面与手机：** 跟进 **Codex**、**Claude Code** 和 **Agy ACP** 的会话，发送指令、停止运行、处理代理支持的审批，并在沙箱里预览工件。
+- **一套界面统管桌面与手机：** 跟进会话、按代理提供的选项处理审批，跨会话显示已知的待审批数量。手机回到前台或恢复联网时主动重连同步。
 - **新建项目、切换模型、随消息发附件：** 可在节点的工作区下建项目，并按需初始化 Git；在适配器支持时切换模型和思考力度，也可沿用默认设置。附件支持选择文件、拖放文件和粘贴图片，每轮最多 8 个，每个不超过 25 MiB。
-- **全适配器中途引导：** Codex 和演示模式原生接收补充指令；Claude Code 和 Agy ACP 会中止当前轮次、带上下文继续，发送前界面会提示。
+- **多客户端写入与进程回收：** 按会话加写租约并核验轮次序号，避免多个浏览器相互覆盖；代理子进程由 Windows Job Object 或 POSIX 进程组监管。支持中途引导的代理会注明是原生引导还是中止续发。
 - **纯 Python 3.10+ 标准库零依赖：** `hub-gateway` 与 `node-agent` 均不依赖任何第三方 pip 包（`dependencies = []`），无需容器、无需折腾虚拟环境。
 - **对称式多机 Tailscale 组网：** 自动发现同一 tailnet 内的设备，6 位一次性配对码 60 秒建链；控制面走纯标准库 **1-RTT Ed25519 + X25519** 前向保密握手，数据面高频请求全部切到 C 加速 **HMAC-SHA256** 验签。
-- **百 GiB 级 Drop v2 互传与沙箱预览：** 8 MiB 分块、64 KiB 恒定流式缓冲、原子落盘永不覆盖；HTML 与图片工件统一经严格 CSP 与 `sandbox="allow-scripts"` 隔离预览。
+- **百 GiB 级 Drop v2 互传与沙箱预览：** 8 MiB 分块；会话仍有效时，可从接收端确认的字节位置续传。没收到完成回执就不显示成功；HTML 与图片工件统一经严格 CSP 与沙箱隔离预览。
 - **内置 LIVE DEMO 与自由换肤：** 无需登录任何代理 CLI，一行命令即可体验完整界面；支持暗夜/岩灰/日光预设、本地上传自定义壁纸与节点图标，也可按需开启社区开源立绘挂件。
 
 ```mermaid
@@ -62,23 +62,14 @@ flowchart LR
 
 ## 30 秒快速上手
 
-在仓库根目录打开 PowerShell，确保 `PATH` 上有 Python 3.10+（无需 `pip install`）。下面用到的每个终端先设置一次导入路径：
-
-```powershell
-$env:PYTHONPATH = @(
-  'packages/hub-gateway', 'packages/node-agent', 'packages/protocol',
-  'packages/loopback-auth', 'packages/mesh-auth', 'packages/drop-v2',
-  'packages/artifact-sandbox', 'packages/adapters/base',
-  'packages/adapters/codex', 'packages/adapters/claude-code', 'packages/adapters/agy-acp'
-) -join [IO.Path]::PathSeparator
-```
+在仓库根目录运行 `python3 scripts/hyperade.py hub|node|demo`，只需 Python 3.10+。Linux、macOS 和 Windows 都不用手动设置 `PYTHONPATH` 或安装 pip 包；如果 Windows 上的命令是 `python`，用下面的写法即可。
 
 ### 方式一：LIVE DEMO（不用代理 CLI、账号或第二台机器）
 
 演示需要已构建的前端；如果没有构建产物，先按方式二的命令构建。运行演示本身不需要 Node.js。
 
 ```powershell
-python -B -m hyperade_hub_gateway --demo --data-dir ./data-demo --web-dist packages/web-ui/dist
+python -B scripts/hyperade.py demo --data-dir ./data-demo --web-dist packages/web-ui/dist
 ```
 
 ### 方式二：真实单节点模式（单 Hub 进程内嵌本机节点，无需配对）
@@ -90,15 +81,15 @@ Push-Location packages/web-ui
 npm install
 npm run build
 Pop-Location
-python -B -m hyperade_hub_gateway --data-dir ./data-local --web-dist packages/web-ui/dist
+python -B scripts/hyperade.py hub --data-dir ./data-local --web-dist packages/web-ui/dist
 ```
 
 ### 在浏览器中安全打开（一次性票据免泄令牌）
 
-Hub 在 `127.0.0.1:18089` 就绪后，另开一个终端设置相同的 `PYTHONPATH` 执行以下命令。工具会先验证 Hub 的 Nonce/Proof 身份，再换取 30 秒有效的一次性浏览器票据：
+Hub 在默认回环地址就绪后，另开一个终端，在仓库根目录执行以下命令。工具会先验证 Hub 的 Nonce/Proof，再换取 30 秒有效的一次性浏览器票据：
 
 ```powershell
-$ticket = python -B -c 'from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
+$ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_package_paths(); from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
@@ -107,14 +98,15 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 ## Tailscale 自动发现 + 6 位码一键配对
 
 1. 让两台电脑登录同一个 Tailscale tailnet，仅允许**受信任的操作者与设备**访问节点的 TCP `18090` 端口。[发现模块](packages/hub-gateway/hyperade_hub_gateway/tailscale.py)直接读取 `tailscale status --json`，不扫端口。
-2. 在远端电脑设置同样的 `PYTHONPATH`，绑定 Tailscale IPv4 启动 `node-agent` 并打印 6 位配对码：
+2. 在远端电脑绑定 Tailscale IPv4 启动节点，并打印 6 位配对码：
 
    ```powershell
-   python -B -m hyperade_node_agent --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
+   python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
 3. 在 Hub 的**节点组网**页面选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。
 4. 通过可信渠道核对双方 Ed25519 公钥。Hub（`identity/`）与 Node Agent（`node.key`，受 Windows DACL 或 POSIX `0600` 保护）都会默认持久化身份密钥，重启无需重新配对。
+5. 用**解除配对（Revoke & Unpair）**移除节点。成功后一定会删除本地配对；对端不可达时，不能确认远端也已撤销。
 
 ## 5 个可单独搬走的零依赖基础包
 
@@ -128,18 +120,17 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 | [`artifact-sandbox`](packages/artifact-sandbox/README.md) | 限时能力链接、严格 HTML/图片沙箱 CSP 策略、敏感文件黑名单 |
 | [`desktop-shell-win`](packages/desktop-shell-win/README.md) | Windows x64 WPF + WebView2 轻量原生壳，带 Job Object 进程树回收与系统托盘 |
 
-## 内置三大适配器与 v0.1 边界
+## v0.2 适配器与验证范围
 
-三大适配器遵循同一套统一契约，并共享同一套 `AdapterContractMixin` 契约测试。行数仅统计生产 `.py` 源码（不含测试与文档）：
+| 适配器 | 验证层级 |
+| --- | --- |
+| Codex、Claude Code、Antigravity（`agy-acp`） | 已做真实 CLI 联调 |
+| 通用 ACP 引擎预设：OpenCode、Gemini CLI | 已做协议和契约验证，待真实 CLI 联调 |
+| 原生 Pi RPC（`pi-rpc`）、通用 DeepSeek Harness（`dsh`） | 已做协议和契约验证，待真实 CLI 联调 |
+| 通用 ACP 引擎预设：Kimi Code、Qwen Code | 实验性，待真实 CLI 联调 |
+| 自定义 ACP（`HYPERADE_ACP_CUSTOM`） | 自备兼容 ACP 的 CLI，使用前验证所需能力 |
 
-| 适配器 | 会话与原生通道 | 中途引导 | 实现行数 |
-| --- | --- | --- | ---: |
-| [`codex`](packages/adapters/codex/README.md) | 通过常驻 `codex app-server --listen stdio://` 访问其提供的 CLI 与 Desktop 会话 | 原生 | 693 行 |
-| [`agy-acp`](packages/adapters/agy-acp/README.md) | 读取本机 Antigravity GUI 历史，通过常驻 `agy acp` 执行 CLI 轮次；适配器可用时默认注册，并保留 CLI 的权限检查 | 重启续发 | 722 行 |
-| [`claude-code`](packages/adapters/claude-code/README.md) | 按轮调用 `claude -p --output-format stream-json`，续聊附带 `--resume` | 重启续发 | 447 行 |
-| 演示模式 | 内存模拟，不调用 CLI、不创建真实目录或 Git 仓库 | 原生 | — |
-
-v0.1 定位为**个人/受信操作者的多机控制台**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。Agy ACP 只在会话声明了对应选项时才应用指定的模型和思考力度。自定义进程内适配器可通过 `PluginRegistry` 注册（见 [`docs/adapter-guide.md`](docs/adapter-guide.md)）；Gemini CLI、OpenCode 与 Cursor 列在后续路线图中。
+[适配器指南](docs/adapter-guide.md)介绍预设和自定义配置。HyperADE 面向**个人或受信任的单一操作者**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。演示模式只是模拟，不代表适配器联调结果。
 
 ## 开源许可与可选立绘说明
 

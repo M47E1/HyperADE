@@ -9,6 +9,7 @@ from collections import deque
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
+from time import monotonic
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_loopback_auth import current
@@ -33,7 +34,7 @@ from hyperade_protocol import (
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
-from .local import create_local_node
+from .local import EmbeddedNode, create_local_node
 from .remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
@@ -168,11 +169,23 @@ class Gateway:
     def _pump(self, node_id, source, client=None):
         stop = self.closed if client is None else client.stopped
         since = 0
+        next_health = 0
+
+        def sample_health():
+            nonlocal next_health
+            if client is not None and monotonic() >= next_health:
+                next_health = monotonic() + 15
+                try:
+                    client.refresh_adapters()
+                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                    pass  # Metadata must not block older peers from streaming.
+
         while not self.closed.is_set() and not stop.is_set():
             if self.demo_mode:
                 stop.wait(0.5)
                 continue
             try:
+                sample_health()
                 for event in source(since):
                     if self.closed.is_set() or stop.is_set() or self.demo_mode:
                         break
@@ -182,6 +195,8 @@ class Gateway:
                             if client is not None and self.remote.get(node_id) is not client:
                                 break
                             self._publish(dict(event, node_id=node_id), demo=False)
+                    else:
+                        sample_health()
             except CursorReset:
                 if since is not None:
                     # Replay from zero after a restart; an evicted zero needs the live edge instead.
@@ -206,13 +221,18 @@ class Gateway:
 
     def state(self):
         peers = self._peers()
+        remote = self.remote.copy()
+        demo = self.demo_mode
+        local_adapters = [] if demo else (list(self.local.adapters.values()) if isinstance(self.local, EmbeddedNode)
+                                          else list(self.local.adapters))
         nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True}
-                  for node in self.simulated.values()] if self.demo_mode else
-                 [{"id": self.local_id, "name": self.local.name, "adapters": list(self.local.adapters),
-                       "drop_enabled": getattr(self.local, "drop_enabled", True)}, *peers])
+                   for node in self.simulated.values()] if demo else
+                 [{"id": self.local_id, "name": self.local.name, "adapters": local_adapters,
+                   "drop_enabled": getattr(self.local, "drop_enabled", True)},
+                  *(dict(row, adapters=list(remote[row["id"]].adapters.values())) for row in peers if row["id"] in remote)])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
-        return {"self": self._self(self.local_ip), "peers": [] if self.demo_mode else [{k: n[k] for k in keys} for n in peers],
-                    "nodes": nodes, "demo_mode": self.demo_mode}
+        return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
+                     "nodes": nodes, "demo_mode": demo}
 
     def discover_nodes(self):
         if self.demo_mode:
@@ -321,7 +341,7 @@ class Gateway:
         node = (self.simulated.get(node_id) if self.demo_mode else
                 self.local if node_id == self.local_id else self.remote.get(node_id))
         if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not node.peer["drop_enabled"]
-                or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.peer["adapters"]):
+                or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.adapters):
             return None, ""
         return node, PREFIX + suffix + ("?" + query if query else "")
 

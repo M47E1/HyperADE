@@ -29,12 +29,12 @@
 
 Running coding agents across a workstation, a spare laptop, and your phone usually drags in Docker stacks, Electron shells, or fragile terminal forwarding. **HyperADE** keeps every machine symmetric and featherweight:
 
-- **One unified cockpit for desktop & mobile:** Monitor **Codex**, **Claude Code**, and **Agy ACP** sessions, stop runs, handle supported approvals, and preview sandboxed artifacts.
+- **One cockpit for desktop and mobile:** Follow sessions, stop or steer supported runs, and answer approvals with the choices offered by the agent. Pending approvals are visible across known live threads; returning to the page or regaining connectivity triggers a resync.
 - **Projects, models, and chat attachments:** Create a project under a node workspace with optional Git initialization. Choose a model and reasoning effort where the adapter supports them, or keep its defaults. Attach files or images by picking, dropping, or pasting an image (up to eight files per turn, 25 MiB each).
-- **Mid-turn steering across all bundled adapters:** Codex and the live demo steer natively. Claude Code and Agy ACP stop the current turn and resume with context; the composer shows a hint before you steer.
+- **Safe writes and process cleanup:** A per-thread write lease and sequence check protect against conflicting browser writes. Agents use OS process-tree supervision (Windows Job Objects or POSIX process groups); supported steering is either native or stop-and-resume, as indicated in the composer.
 - **Zero-dependency Python 3.10+ core:** Both `hub-gateway` and `node-agent` run on pure Python standard library (`dependencies = []`) — no containers, no virtualenvs, no heavy frameworks.
 - **Symmetric multi-machine Tailscale mesh:** Auto-discover tailnet peers, pair in 60 seconds with a 6-digit one-time code, complete a **1-RTT Ed25519 + X25519** forward-secret handshake, then authenticate every request with C-accelerated **HMAC-SHA256**.
-- **100 GiB LAN Drop v2 & sandboxed previews:** Stream multi-gigabyte files in 8 MiB chunks with constant 64 KiB I/O buffers and atomic no-overwrite publication; preview HTML/image artifacts inside strict CSP + `sandbox="allow-scripts"` isolation.
+- **100 GiB LAN Drop v2 & sandboxed previews:** Upload in 8 MiB chunks and resume interrupted transfers from the receiver's confirmed offset while the session remains active. An unconfirmed finish is not shown as success. Preview HTML and images under strict CSP and sandboxing.
 - **Built-in LIVE DEMO & custom theming:** Explore the full UI in seconds with zero CLI logins required; switch between flat dark/light presets, upload local wallpapers and node icons, or toggle an optional community companion sprite pack.
 
 ```mermaid
@@ -62,23 +62,14 @@ flowchart LR
 
 ## 30-second Quickstart
 
-Run from the repository root in PowerShell with Python 3.10+ on `PATH` (no `pip install` needed). Set `PYTHONPATH` in each terminal you use:
-
-```powershell
-$env:PYTHONPATH = @(
-  'packages/hub-gateway', 'packages/node-agent', 'packages/protocol',
-  'packages/loopback-auth', 'packages/mesh-auth', 'packages/drop-v2',
-  'packages/artifact-sandbox', 'packages/adapters/base',
-  'packages/adapters/codex', 'packages/adapters/claude-code', 'packages/adapters/agy-acp'
-) -join [IO.Path]::PathSeparator
-```
+From the repository root, run `python3 scripts/hyperade.py hub|node|demo` with Python 3.10+. No `PYTHONPATH` or pip setup is needed on Linux, macOS, or Windows. On Windows use `python` if that is the command on your `PATH`.
 
 ### Option 1: LIVE DEMO (no CLI, account, or second machine required)
 
 Point the demo at an existing Web UI build; if you do not have one yet, run the build steps in Option 2 first. Node.js is not required to run a built demo.
 
 ```powershell
-python -B -m hyperade_hub_gateway --demo --data-dir ./data-demo --web-dist packages/web-ui/dist
+python -B scripts/hyperade.py demo --data-dir ./data-demo --web-dist packages/web-ui/dist
 ```
 
 ### Option 2: Real single-node mode (one Hub process, embedded local node)
@@ -90,15 +81,15 @@ Push-Location packages/web-ui
 npm install
 npm run build
 Pop-Location
-python -B -m hyperade_hub_gateway --data-dir ./data-local --web-dist packages/web-ui/dist
+python -B scripts/hyperade.py hub --data-dir ./data-local --web-dist packages/web-ui/dist
 ```
 
 ### Open in your browser (authenticated via one-use ticket)
 
-With the Hub running on `127.0.0.1:18089`, run in a second terminal with the same `PYTHONPATH`. The helper verifies the Hub's Nonce/Proof first, then requests a 30-second single-use ticket:
+With the Hub running on the default loopback address, run this from the repository root in a second terminal. The helper verifies the Hub's Nonce/Proof before requesting a 30-second single-use ticket.
 
 ```powershell
-$ticket = python -B -c 'from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
+$ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_package_paths(); from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
@@ -107,14 +98,15 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 ## Tailscale auto-discovery + 6-digit pairing
 
 1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
-2. On the remote machine, set `PYTHONPATH` as above and start `node-agent` bound to its Tailscale IPv4 address:
+2. On the remote machine, start the Node Agent bound to its Tailscale IPv4 address:
 
    ```powershell
-   python -B -m hyperade_node_agent --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
+   python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
 3. In the Hub's **Mesh** view (`节点组网`), pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`).
 4. Confirm the peer's Ed25519 public key out of band. Both Hub (`identity/`) and Node Agent (`node.key`, protected by Windows DACL or POSIX `0600`) persist their identities across restarts automatically.
+5. To end a pairing, use **Revoke & Unpair** (`解除配对`). The Hub always removes its local pairing on success; if the peer is unreachable, remote revocation is not confirmed.
 
 ## Standalone zero-dependency packages
 
@@ -128,18 +120,17 @@ Every core building block lives in its own package and can be vendored or copied
 | [`artifact-sandbox`](packages/artifact-sandbox/README.md) | Scoped expiring capability links, strict HTML/image sandbox CSP headers, sensitive-file denylist |
 | [`desktop-shell-win`](packages/desktop-shell-win/README.md) | Framework-dependent Windows x64 WPF + WebView2 host with Job Object child reaping and system tray support |
 
-## Bundled adapters & v0.1 scope
+## Bundled adapters & v0.2 verification
 
-All three adapters implement one shared contract and pass the same `AdapterContractMixin` test suite. Line counts reflect production `.py` files only (excluding tests and docs):
+| Adapters | Verification tier |
+| --- | --- |
+| Codex, Claude Code, Antigravity (`agy-acp`) | Live-tested |
+| Universal ACP presets: OpenCode, Gemini CLI | Protocol-tested and contract-verified; live CLI validation pending |
+| Native Pi RPC (`pi-rpc`), generic DeepSeek Harness (`dsh`) | Protocol-tested and contract-verified; live CLI validation pending |
+| Universal ACP presets: Kimi Code, Qwen Code | Experimental; live CLI validation pending |
+| Custom ACP (`HYPERADE_ACP_CUSTOM`) | Bring your own ACP CLI; verify its capabilities before use |
 
-| Adapter | Sessions and native transport | Steer | Implementation |
-| --- | --- | --- | ---: |
-| [`codex`](packages/adapters/codex/README.md) | CLI and Desktop sessions exposed by the resident `codex app-server --listen stdio://` | Native | 693 lines |
-| [`agy-acp`](packages/adapters/agy-acp/README.md) | Local Antigravity GUI history and CLI turns via resident `agy acp`; registered by default when the adapter is available, with normal CLI permission checks | Restart | 722 lines |
-| [`claude-code`](packages/adapters/claude-code/README.md) | Per-turn `claude -p --output-format stream-json` with `--resume` | Restart | 447 lines |
-| Live demo | In-memory simulation; no CLI, real project folders, or Git initialization | Native | — |
-
-v0.1 targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents retain their own native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running in that application. Agy ACP only applies explicit model and reasoning settings when the session advertises those options. Custom in-process adapters can be registered via `PluginRegistry` (see [`docs/adapter-guide.md`](docs/adapter-guide.md)); Gemini CLI, OpenCode, and Cursor are planned future integrations.
+The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP configuration and capability gating. HyperADE targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents keep their native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running there. The live demo is simulated, not adapter validation.
 
 ## License & artwork notice
 

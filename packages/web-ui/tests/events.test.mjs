@@ -1,18 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import ts from 'typescript';
-
-// Load the browser modules as ES modules without a dev server or emitted files.
-async function moduleUrl(name, imports = {}) {
-  const source = await readFile(new URL(`../src/${name}.ts`, import.meta.url), 'utf8');
-  let { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
-  for (const [from, to] of Object.entries(imports)) outputText = outputText.replace(`from '${from}'`, `from ${JSON.stringify(to)}`);
-  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`;
-}
-
-const apiUrl = await moduleUrl('api');
+import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
 const { watchEvents } = await import(apiUrl);
 const settle = async () => { await setImmediate(); await setImmediate(); };
 const event = (seq, type, payload = {}) => ({ seq, type, payload, node_id: 'local', adapter_id: 'codex', thread_id: 'thread' });
@@ -29,7 +18,7 @@ function stream(signal) {
   };
 }
 
-test('SSE heartbeat formats extend idle time without moving the cursor; timeout drops the cursor', async t => {
+test('SSE heartbeat formats extend idle time without moving the replay cursor', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const urls = [], live = [], events = [], recovery = [];
   let link;
@@ -57,7 +46,40 @@ test('SSE heartbeat formats extend idle time without moving the cursor; timeout 
   t.mock.timers.tick(500);
   await settle();
   assert.deepEqual(recovery, ['snapshot']);
-  assert.deepEqual(urls, ['/api/events', '/api/events']);
+  assert.deepEqual(urls, ['/api/events', '/api/events?since=1']);
+});
+
+test('visibility and online wake immediately, preserve replay, and remove listeners on close', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
+  const win = new EventTarget();
+  Object.assign(globalThis, { document: doc, window: win });
+  t.after(() => { delete globalThis.document; delete globalThis.window; });
+  const calls = [], signals = [];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    calls.push(url); signals.push(signal);
+    return (link = stream(signal)).response;
+  });
+  const close = watchEvents(() => {}, () => {}, async () => { calls.push('snapshot'); });
+  t.after(close);
+  await settle();
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.deepEqual(calls, ['/api/events']);
+  await link.send(frame(7, 'turn.delta', { delta: 'a' }));
+  doc.visibilityState = 'visible';
+  doc.dispatchEvent(new Event('visibilitychange'));
+  win.dispatchEvent(new Event('online'));
+  await settle();
+  assert.equal(signals[0].aborted, true);
+  assert.deepEqual(calls.slice(1), ['snapshot', '/api/events?since=7']);
+  win.dispatchEvent(new Event('online'));
+  await settle();
+  assert.deepEqual(calls.slice(3), ['snapshot', '/api/events?since=7']);
+  close();
+  win.dispatchEvent(new Event('online'));
+  doc.dispatchEvent(new Event('visibilitychange'));
+  assert.equal(calls.length, 5);
 });
 
 test('a rejected positive cursor performs recovery before opening a cursor-free connection', async t => {
@@ -87,20 +109,22 @@ test('tokens share one frame update, flush before approvals, and reconnect refre
   t.after(() => {
     for (const name of ['location', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
   });
-  const state = await import(await moduleUrl('state', { './api': apiUrl, 'preact/compat': import.meta.resolve('preact/compat') }));
+  const state = await import(await moduleUrl('state.ts', { './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat') }));
   const target = { node: 'local', adapter: 'codex' };
   const key = state.threadKey(target, 'thread');
   const calls = [];
   let demo = false;
+  let otherApprovals = [];
   let link;
   t.mock.method(globalThis, 'fetch', async (url, { signal, body } = {}) => {
     calls.push(url);
-    if (url === '/api/events') return (link = stream(signal)).response;
+    if (url.startsWith('/api/events')) return (link = stream(signal)).response;
     if (url === '/api/demo/toggle') {
       demo = JSON.parse(body).enabled;
       return Response.json({ enabled: demo });
     }
     if (url === '/api/mesh/state') return Response.json({ nodes: [{ id: demo ? 'simulated' : 'local', adapters: ['codex'] }], demo_mode: demo });
+    if (url.endsWith('/threads/other')) return Response.json({ id: 'other', title: 'Other', messages: [], running: true, pending_approvals: otherApprovals, turn_seq: 2 });
     return Response.json({ id: 'thread', title: 'Snapshot', messages: [], running: false });
   });
   await state.refreshMesh();
@@ -128,15 +152,34 @@ test('tokens share one frame update, flush before approvals, and reconnect refre
   await settle();
   t.mock.timers.tick(500);
   await settle();
-  assert.deepEqual(calls.slice(-3), ['/api/mesh/state', '/api/nodes/local/agents/codex/threads/thread', '/api/events']);
+  assert.deepEqual(calls.slice(-3), ['/api/mesh/state', '/api/nodes/local/agents/codex/threads/thread', '/api/events?since=4']);
   assert.equal(current().detail.title, 'Snapshot');
   assert.deepEqual(current().approvals, []);
   state.saveDetail(key, { title: 'Old snapshot' }, oldRead, state.getState().epoch);
   assert.equal(current().detail.title, 'Snapshot');
-  await link.send(frame(1, 'turn.delta', { delta: 'fresh' }));
+  await link.send(frame(5, 'turn.delta', { delta: 'fresh' }));
   await settle();
   frames.values().next().value();
   assert.equal(current().messages[0].text, 'fresh');
+
+  const other = state.threadKey(target, 'other');
+  const repeat = { request_id: 'approval-2', summary: 'Confirm?' };
+  otherApprovals = [repeat];
+  state.saveDetail(other, { id: 'other', title: 'Other', messages: [], pending_approvals: [repeat], turn_seq: 0 }, state.eventVersion(), state.getState().epoch);
+  assert.equal(state.getState().pendingApprovals, 1);
+  assert.equal(state.waitingElsewhere(state.getState()), other);
+  const slowRead = state.eventVersion();
+  state.saveReceipt(target, { thread_id: 'other', status: 'running', turn_seq: 1 }, 'New', 'request', slowRead);
+  state.saveDetail(other, { id: 'other', title: 'Older', messages: [], turn_seq: 0 }, slowRead, state.getState().epoch);
+  assert.equal(state.getThreadState(state.getState(), other).detail.turn_seq, 1);
+
+  await link.end();
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.ok(calls.includes('/api/nodes/local/agents/codex/threads/other'));
+  assert.equal(state.getThreadState(state.getState(), other).detail.turn_seq, 2);
+  assert.equal(state.getState().pendingApprovals, 1);
 
   await state.changeDemo();
   close();

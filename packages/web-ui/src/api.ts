@@ -1,11 +1,22 @@
+import { isAdapterId } from './types';
 import type {
   AgentEvent, AgentEventType, AgentHealth, AgentTarget, ApprovalDecision, Discovery, DropChunk,
-  DropReceipt, DropRecent, DropSession, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig,
+  DropReceipt, DropRecent, DropSession, DropStatus, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig, UnpairResponse,
   ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace, WorkspaceRequest,
 } from './types';
 
 export function errorText(error: unknown) {
   return error instanceof Error ? error.message : '请求失败，请重试。';
+}
+
+class ApiError extends Error {
+  constructor(readonly status: number, message: string, readonly code?: unknown) { super(message); }
+}
+
+export function turnConflict(error: unknown) {
+  if (!(error instanceof ApiError) || error.status !== 409) return '';
+  return error.code === 'thread_busy' ? '另一客户端正在操作此会话，请稍后再试。'
+    : error.code === 'stale_turn_seq' ? '会话已被另一客户端更新，请确认最新内容后重试。' : '';
 }
 
 function segment(value: string) {
@@ -26,7 +37,7 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { message?: unknown; error?: unknown } | null;
     const message = body?.message ?? body?.error;
-    throw new Error(typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`);
+    throw new ApiError(response.status, typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`, body?.error);
   }
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
@@ -37,13 +48,17 @@ function post<T>(route: string, payload: object, signal?: AbortSignal) {
   });
 }
 
-const agentPath = ({ node, adapter }: AgentTarget) => `/api/nodes/${segment(node)}/agents/${segment(adapter)}`;
+const agentPath = ({ node, adapter }: AgentTarget) => {
+  if (!isAdapterId(adapter)) throw new Error('无效的代理 ID。');
+  return `/api/nodes/${segment(node)}/agents/${adapter}`;
+};
 const threadPath = (target: AgentTarget, id: string) => `${agentPath(target)}/threads/${segment(id)}`;
 const dropPath = (node: string) => `/api/nodes/${segment(node)}/drop`;
 
 export const readMesh = (signal?: AbortSignal) => apiFetch<MeshState>('/api/mesh/state', { signal });
 export const discoverMesh = (signal?: AbortSignal) => apiFetch<Discovery>('/api/mesh/discover', { signal });
 export const pairPeer = (payload: PairRequest) => post<PairResponse>('/api/mesh/pair', payload);
+export const unpairPeer = (node_id: string) => post<UnpairResponse>('/api/mesh/unpair', { node_id });
 export const readTheme = (signal?: AbortSignal) => apiFetch<ThemeConfig>('/api/theme', { signal });
 export const writeTheme = (theme: Partial<ThemeConfig>) => post<ThemeConfig>('/api/theme', theme);
 export const toggleDemo = (enabled: boolean) => post<{ enabled: boolean }>('/api/demo/toggle', { enabled });
@@ -60,8 +75,8 @@ export const readThreads = (target: AgentTarget, signal?: AbortSignal, cursor?: 
   apiFetch<ThreadsPage>(`${agentPath(target)}/threads${cursor == null ? '' : `?cursor=${encodeURIComponent(cursor)}`}`, { signal });
 export const readThread = (target: AgentTarget, id: string, signal?: AbortSignal) => apiFetch<ThreadDetail>(threadPath(target, id), { signal });
 export const startTurn = (target: AgentTarget, body: TurnRequest) => post<TurnReceipt>(`${agentPath(target)}/turns`, body);
-export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | 'stop', text?: string) =>
-  post<void>(`${threadPath(target, id)}/${action}`, text === undefined ? {} : { text });
+export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | 'stop', text?: string, expected_turn_seq?: number) =>
+  post<void>(`${threadPath(target, id)}/${action}`, { text, expected_turn_seq });
 export const answerApproval = (target: AgentTarget, id: string, request_id: string, decision: ApprovalDecision) =>
   post<void>(`${threadPath(target, id)}/approve`, { request_id, decision });
 export const readRecent = (node: string, signal?: AbortSignal) => apiFetch<DropRecent>(`${dropPath(node)}/recent`, { signal });
@@ -104,13 +119,14 @@ const eventTypes = ['heartbeat', 'thread.updated', 'turn.started', 'turn.delta',
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */
 async function streamEvents(
-  signal: AbortSignal, seq: number, receive: (event: AgentEvent) => void, opened: () => void, keepAlive: () => void,
+  signal: AbortSignal, cursor: number | undefined, receive: (event: AgentEvent) => void, opened: () => void, keepAlive: (heartbeat?: boolean) => void,
 ) {
-  const response = await fetch(seq > 0 ? `/api/events?since=${seq}` : '/api/events', {
+  let seq = cursor ?? 0;
+  const response = await fetch(cursor !== undefined ? `/api/events?since=${cursor}` : '/api/events', {
     signal, credentials: 'same-origin', redirect: 'error', cache: 'no-store', headers: { Accept: 'text/event-stream' },
   });
   if (response.status !== 200 || !response.body || response.headers.get('Content-Type')?.split(';')[0] !== 'text/event-stream') {
-    throw new Error('无法连接事件流。');
+    throw new ApiError(response.status, '无法连接事件流。');
   }
   opened();
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -125,7 +141,7 @@ async function streamEvents(
       let offset = 0;
       for (let end; (end = pending.indexOf('\n', offset)) !== -1; offset = end + 1) {
         const line = pending.slice(offset, pending[end - 1] === '\r' ? end - 1 : end);
-        if (line.startsWith(':')) keepAlive();
+        if (line.startsWith(':')) keepAlive(true);
         else if (line.startsWith('data:')) data += line.slice(line[5] === ' ' ? 6 : 5) + '\n';
         else if (line.startsWith('event:')) type = line.slice(6).trim();
         else if (!line) {
@@ -133,7 +149,7 @@ async function streamEvents(
           if (type !== 'heartbeat' && data) {
             try { event = JSON.parse(data) as AgentEvent; } catch { /* Ignore malformed frames. */ }
           }
-          if (type === 'heartbeat' || event?.type === 'heartbeat') keepAlive();
+          if (type === 'heartbeat' || event?.type === 'heartbeat') keepAlive(true);
           else if (event && eventTypes.includes(event.type) && Number.isSafeInteger(event.seq) &&
               event.seq > seq && event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload)) {
             keepAlive();
@@ -151,13 +167,15 @@ async function streamEvents(
 }
 
 export function watchEvents(
-  receive: (event: AgentEvent) => void, connected: (live: boolean) => void,
+  receive: (event: AgentEvent, replay: boolean) => void, connected: (live: boolean) => void,
   recover: (signal: AbortSignal) => Promise<void>, since = 0,
 ) {
   let active: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = 500;
   let closed = false;
+  let cursor = since > 0 ? since : undefined;
+  let wakeQueued = false;
 
   async function open(reconnecting: boolean) {
     const attempt = active = new AbortController();
@@ -170,16 +188,20 @@ export function watchEvents(
     try {
       if (reconnecting) await recover(attempt.signal);
       attempt.signal.throwIfAborted();
-      await streamEvents(attempt.signal, reconnecting ? 0 : since, receive, () => {
+      let replay = reconnecting && cursor !== undefined;
+      await streamEvents(attempt.signal, cursor, event => {
+        cursor = event.seq;
+        receive(event, replay);
+      }, () => {
         watchdog();
         connected(true);
-      }, () => { delay = 500; watchdog(); });
-    } catch {
-      // In particular, 409 means replay is unavailable. The next request has no cursor.
+      }, heartbeat => { if (heartbeat) replay = false; delay = 500; watchdog(); });
+    } catch (error) {
+      if (active === attempt && error instanceof ApiError && error.status === 409) cursor = undefined;
     } finally {
       clearTimeout(idle);
       attempt.abort();
-      if (!closed) {
+      if (!closed && active === attempt) {
         connected(false);
         retry = setTimeout(() => void open(true), delay);
         delay = Math.min(delay * 2, 15_000);
@@ -187,43 +209,116 @@ export function watchEvents(
     }
   }
 
+  function wake() {
+    if (closed || wakeQueued) return;
+    wakeQueued = true;
+    queueMicrotask(() => {
+      wakeQueued = false;
+      if (closed) return;
+      clearTimeout(retry);
+      active?.abort();
+      connected(false);
+      delay = 500;
+      cursor ??= 0;
+      void open(true);
+    });
+  }
+  const visible = () => { if (document.visibilityState === 'visible') wake(); };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', visible);
+  if (typeof window !== 'undefined') window.addEventListener('online', wake);
   void open(false);
-  return () => { closed = true; clearTimeout(retry); active?.abort(); };
+  return () => {
+    closed = true; clearTimeout(retry); active?.abort();
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', visible);
+    if (typeof window !== 'undefined') window.removeEventListener('online', wake);
+  };
 }
 
 export const CHUNK_SIZE = 8 * 2 ** 20;
 export const MAX_FILE = 100 * 2 ** 30;
+export const DROP_CANCEL = Symbol();
+const validSession = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9]{32}$/.test(id);
+const transientDrop = (error: unknown) => error instanceof TypeError || error instanceof SyntaxError ||
+  (error instanceof ApiError && (error.status >= 500 || [408, 409, 425, 429].includes(error.status)));
+
+export class DropInterrupted extends Error {
+  constructor(readonly resumeSessionId: string) { super('连接中断，可从接收端确认的位置继续传输。'); }
+}
+
+export const cancelDrop = (node: string, session_id: string) =>
+  post(`${dropPath(node)}/cancel`, { session_id }, AbortSignal.timeout(5_000));
 
 export async function uploadInChunks(
   node: string, file: File, signal: AbortSignal, onProgress: (received: number, total: number) => void,
+  resumeSessionId?: string,
 ): Promise<DropReceipt> {
   if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_FILE) {
     throw new Error('单文件须大于 0 字节，且不超过 100 GiB。');
   }
   const path = dropPath(node);
-  let session_id: string | undefined;
-  try {
-    const init = await post<DropSession>(`${path}/init`, { name: file.name, size: file.size }, signal);
-    if (/^[a-f0-9]{32}$/.test(init?.session_id)) session_id = init.session_id;
-    if (!session_id || init.node_id !== node || init.size !== file.size || typeof init.name !== 'string' ||
-        !Number.isSafeInteger(init.chunk_size) || init.chunk_size <= 0 || init.chunk_size > CHUNK_SIZE * 2) {
+  if (resumeSessionId !== undefined && !validSession(resumeSessionId)) throw new Error('无效的传输会话。');
+  let session_id = resumeSessionId;
+  let finishing = false, retries = 0, offset = 0;
+  function sessionInfo(value: DropSession) {
+    if (!session_id || value?.session_id !== session_id || value.node_id !== node || value.size !== file.size ||
+        typeof value.name !== 'string' || !Number.isSafeInteger(value.chunk_size) || value.chunk_size <= 0 || value.chunk_size > CHUNK_SIZE * 2) {
       throw new Error('接收端返回了无效的会话。');
     }
-    const chunkSize = Math.min(CHUNK_SIZE, init.chunk_size);
-    onProgress(0, file.size);
-    for (let offset = 0; offset < file.size;) {
+    return Math.min(CHUNK_SIZE, value.chunk_size);
+  }
+  async function retry(error: unknown) {
+    signal.throwIfAborted();
+    if (!transientDrop(error) || retries === 3) throw error;
+    await new Promise<void>((resolve, reject) => {
+      const abort = () => { clearTimeout(timer); reject(signal.reason); };
+      const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, 100 * 2 ** retries++);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+  }
+  async function status() {
+    for (;;) {
+      try {
+        const result = await post<DropStatus>(`${path}/status`, { session_id }, signal);
+        const chunkSize = sessionInfo(result);
+        if (result.ok !== true || typeof result.busy !== 'boolean' || !Number.isSafeInteger(result.received) ||
+            result.received < offset || result.received > file.size) throw new Error('接收端返回了无效的续传位置。');
+        if (result.busy) throw new ApiError(409, '接收端正在写入分块。');
+        if (result.received > offset) retries = 0;
+        offset = result.received;
+        return chunkSize;
+      } catch (error) { await retry(error); }
+    }
+  }
+  try {
+    let chunkSize: number;
+    if (session_id) chunkSize = await status();
+    else {
+      const init = await post<DropSession>(`${path}/init`, { name: file.name, size: file.size }, signal);
+      if (validSession(init?.session_id)) session_id = init.session_id;
+      chunkSize = sessionInfo(init);
+    }
+    onProgress(offset, file.size);
+    while (offset < file.size) {
       signal.throwIfAborted();
       const next = Math.min(offset + chunkSize, file.size);
-      const result: DropChunk = await apiFetch<DropChunk>(`${path}/chunk`, {
-        method: 'POST', body: file.slice(offset, next), signal,
-        headers: { 'Content-Type': 'application/octet-stream', 'X-HyperADE-Drop-Session': session_id, 'X-HyperADE-Drop-Offset': String(offset) },
-      });
-      if (result?.ok !== true || result.session_id !== session_id || result.received !== next || result.size !== file.size) {
-        throw new Error('接收端未确认预期分块。');
+      try {
+        const result = await apiFetch<DropChunk>(`${path}/chunk`, {
+          method: 'POST', body: file.slice(offset, next), signal,
+          headers: { 'Content-Type': 'application/octet-stream', 'X-HyperADE-Drop-Session': session_id!, 'X-HyperADE-Drop-Offset': String(offset) },
+        });
+        if (result?.ok !== true || result.session_id !== session_id || result.received !== next || result.size !== file.size) {
+          throw new SyntaxError('接收端未确认预期分块。');
+        }
+        offset = next;
+        retries = 0;
+      } catch (error) {
+        await retry(error);
+        chunkSize = await status();
       }
-      offset = next;
       onProgress(offset, file.size);
     }
+    signal.throwIfAborted();
+    finishing = true;
     const result = await post<DropReceipt>(`${path}/finish`, { session_id }, signal);
     if (result?.ok !== true || result.node_id !== node || result.size !== file.size ||
         typeof result.name !== 'string' || !Number.isFinite(result.saved_at) || result.saved_at <= 0) {
@@ -231,7 +326,10 @@ export async function uploadInChunks(
     }
     return result;
   } catch (error) {
-    if (session_id) await post(`${path}/cancel`, { session_id }, AbortSignal.timeout(5_000)).catch(() => {});
+    const terminal = error instanceof ApiError && error.status >= 400 && error.status < 500 && !transientDrop(error);
+    if (session_id && (signal.reason === DROP_CANCEL || terminal)) await cancelDrop(node, session_id).catch(() => {});
+    if (finishing && !terminal) throw new Error('未确认传输是否完成，请查看接收端记录。', { cause: error });
+    if (!signal.aborted && session_id && transientDrop(error)) throw new DropInterrupted(session_id);
     throw error;
   }
 }

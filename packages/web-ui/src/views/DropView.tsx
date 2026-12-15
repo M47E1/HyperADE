@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
-import { errorText, filesFromDrop, readRecent, uploadInChunks } from '../api';
+import { cancelDrop, DROP_CANCEL, DropInterrupted, errorText, filesFromDrop, readRecent, uploadInChunks } from '../api';
 import { CheckIcon, CloseIcon, UploadIcon } from '../icons';
 import { beginWrite, getState, selectDrop, subscribeState, useStore } from '../state';
 import type { DropRecent, DropReceipt } from '../types';
@@ -18,8 +18,10 @@ interface Job {
   stage: Stage;
   message?: string;
   receipt?: DropReceipt;
+  resumeSessionId?: string;
+  file?: File;
 }
-type UploadTask = { id: number; node: string; file: File; abort: AbortController; release: () => void };
+type UploadTask = { id: number; node: string; file: File; resumeSessionId?: string; abort: AbortController; release: () => void };
 const stageLabel: Record<Stage, string> = { queued: '排队', sending: '传输中', stopping: '取消中', done: '已送达', cancelled: '已请求取消', failed: '未完成' };
 const queueListeners = new Set<() => void>();
 const waiting: UploadTask[] = [];
@@ -47,16 +49,19 @@ async function drain() {
   if (!task) return;
   active = task;
   const start = performance.now();
+  let initial: number | undefined;
   patch(task.id, { stage: 'sending' });
   try {
     const receipt = await uploadInChunks(task.node, task.file, task.abort.signal, sent => {
-      patch(task.id, { sent, speed: sent / 2 ** 20 / Math.max((performance.now() - start) / 1000, 0.05) });
-    });
-    patch(task.id, { stage: 'done', receipt });
+      initial ??= sent;
+      patch(task.id, { sent, speed: (sent - initial) / 2 ** 20 / Math.max((performance.now() - start) / 1000, 0.05) });
+    }, task.resumeSessionId);
+    patch(task.id, { stage: 'done', receipt, file: undefined, resumeSessionId: undefined });
   } catch (error) {
     patch(task.id, task.abort.signal.aborted
-      ? { stage: 'cancelled', message: '已停止本地上传；如已发出完成请求，请以接收端记录为准。' }
-      : { stage: 'failed', message: errorText(error) });
+      ? { stage: 'cancelled', file: undefined, resumeSessionId: undefined, message: '已停止本地上传；如已发出完成请求，请以接收端记录为准。' }
+      : { stage: 'failed', message: errorText(error), ...(error instanceof DropInterrupted
+        ? { resumeSessionId: error.resumeSessionId, file: task.file } : { resumeSessionId: undefined, file: undefined }) });
   } finally {
     active = undefined;
     task.release();
@@ -77,15 +82,34 @@ function enqueue(node: string, nodeName: string, files: File[], epoch: number) {
   void drain();
 }
 
-function cancel(id: number) {
+function resume(row: Job, epoch: number) {
+  if (!row.file || !row.resumeSessionId || queue.find(job => job.id === row.id)?.stage !== 'failed') return;
+  const release = beginWrite(epoch);
+  waiting.push({ id: row.id, node: row.node, file: row.file, resumeSessionId: row.resumeSessionId, abort: new AbortController(), release });
+  patch(row.id, { stage: 'queued', message: undefined, speed: 0 });
+  void drain();
+}
+
+async function cancel(row: Job, epoch: number) {
+  const { id } = row;
   const index = waiting.findIndex(task => task.id === id);
   if (index >= 0) {
     const [task] = waiting.splice(index, 1);
     task.release();
-    patch(id, { stage: 'cancelled', message: '尚未开始传输。' });
+    if (!row.resumeSessionId) patch(id, { stage: 'cancelled', message: '尚未开始传输。' });
   } else if (active?.id === id) {
     patch(id, { stage: 'stopping' });
-    active.abort.abort();
+    active.abort.abort(DROP_CANCEL);
+    return;
+  }
+  if (row.resumeSessionId) {
+    const release = beginWrite(epoch);
+    patch(id, { stage: 'stopping' });
+    try {
+      await cancelDrop(row.node, row.resumeSessionId);
+      patch(id, { stage: 'cancelled', message: '接收端已确认取消。', file: undefined, resumeSessionId: undefined });
+    } catch (error) { patch(id, { stage: 'failed', message: `未确认取消：${errorText(error)}` }); }
+    finally { release(); }
   }
 }
 
@@ -163,8 +187,8 @@ export default function DropView() {
     </section>
     <div class="split-grid">
       <section class="panel stack">
-        <div class="row spread wrap"><h2>传输队列</h2>{jobs.some(row => ['done', 'failed', 'cancelled'].includes(row.stage)) &&
-          <button type="button" onClick={() => publish(queue.filter(row => ['queued', 'sending', 'stopping'].includes(row.stage)))}>清除已结束记录</button>}</div>
+        <div class="row spread wrap"><h2>传输队列</h2>{jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage)) &&
+          <button type="button" onClick={() => publish(queue.filter(row => row.resumeSessionId || ['queued', 'sending', 'stopping'].includes(row.stage)))}>清除已结束记录</button>}</div>
         {!jobs.length && <p class="empty">还没有传输任务。</p>}
         {jobs.map(row => <article class="queue-row stack" key={row.id}>
           <div class="row spread"><strong class="file-name">{row.receipt?.name || row.name}</strong>
@@ -173,7 +197,14 @@ export default function DropView() {
             {row.stage === 'sending' && <small>{row.speed.toFixed(2)} MiB/s</small>}</div>
           <progress aria-label={`${row.name} 的传输进度`} max={Math.max(1, row.size)} value={row.sent}/>
           {row.message && <small class="muted">{row.message}</small>}
-          {(row.stage === 'sending' || row.stage === 'queued') && <button type="button" onClick={() => cancel(row.id)}><CloseIcon/>取消传输</button>}
+          <div class="row wrap">
+            {row.stage === 'failed' && row.resumeSessionId && <button type="button" class="primary"
+              disabled={!nodes.some(node => node.id === row.node && node.online !== false && node.drop_enabled)} onClick={() => {
+                try { resume(row, epoch); } catch (error) { setError(errorText(error)); }
+              }}>继续传输</button>}
+            {(row.stage === 'sending' || row.stage === 'queued' || (row.stage === 'failed' && row.resumeSessionId)) &&
+              <button type="button" onClick={() => void cancel(row, epoch).catch(error => setError(errorText(error)))}><CloseIcon/>取消传输</button>}
+          </div>
         </article>)}
       </section>
       <section class="panel stack">

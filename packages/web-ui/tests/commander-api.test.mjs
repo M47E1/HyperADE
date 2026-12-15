@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import ts from 'typescript';
+import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
 
-const source = await readFile(new URL('../src/api.ts', import.meta.url), 'utf8');
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-});
-const { readModels, createWorkspace, startTurn, uploadMedia, MAX_MEDIA_SIZE } =
-  await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+const { answerApproval, controlTurn, readModels, createWorkspace, startTurn, turnConflict, unpairPeer, uploadMedia, MAX_MEDIA_SIZE } = await import(apiUrl);
+const { isAdapterId, agentDisplay } = await import(typesUrl);
+const { ApprovalCard } = await import(await moduleUrl('views/CommanderView.tsx', {
+  'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
+}, source => ts.createSourceFile('CommanderView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  .statements.find(row => ts.isFunctionDeclaration(row) && row.name?.text === 'ApprovalCard').getText()));
 
 function mockApi(t, reply) {
   const requests = [];
@@ -20,7 +20,8 @@ function mockApi(t, reply) {
   });
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     requests.push({ url, ...init });
-    return Response.json(reply(url, init));
+    const value = reply(url, init);
+    return value instanceof Response ? value : Response.json(value);
   });
   return requests;
 }
@@ -47,6 +48,54 @@ test('attachment upload uses raw bytes and a single Unicode-safe encoding, prese
   assert.ok(long.name.startsWith(name.slice(0, -4)));
   await assert.rejects(uploadMedia('local', { size: MAX_MEDIA_SIZE + 1 }, signal), /25 MiB/);
   assert.equal(requests.length, 2);
+});
+
+test('adapter IDs validate at the boundary, with built-in labels and custom fallback', () => {
+  for (const id of ['codex', 'agy-acp', 'claude-code', 'opencode', 'gemini-cli', 'kimi-code', 'qwen-code', 'pi-rpc', 'dsh']) {
+    assert.equal(isAdapterId(id), true);
+    assert.notEqual(agentDisplay(id, 'ignored'), 'ignored');
+  }
+  for (const id of ['', 'X', 'bad/id', 'bad%2fid', '..', 'codex\n', 'a'.repeat(33), '_x', null]) assert.equal(isAdapterId(id), false);
+  assert.equal(isAdapterId('x'.repeat(32)), true);
+  assert.equal(agentDisplay('extra_acp-2', 'Fixture ACP'), 'Fixture ACP');
+  assert.equal(agentDisplay('extra_acp-2'), 'extra_acp-2');
+  assert.equal(agentDisplay('constructor'), 'constructor');
+  assert.throws(() => readModels({ node: 'local', adapter: '../bad' }), /代理 ID/);
+});
+
+test('ACP buttons render the summary and post exact option IDs; Pi and Codex retain their controls', async t => {
+  const requests = mockApi(t, () => ({ ok: true }));
+  const target = { node: 'desk', adapter: 'extra_acp-2' };
+  const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value?.props ? [value, ...nodes(value.props.children)] : [];
+  const buttons = card => nodes(card).filter(node => node.type === 'button');
+  const approval = { request_id: 'p', summary: 'Review /tmp/fixture', options: [
+    { optionId: 'approve/a', name: 'Once', kind: 'allow_once' }, { optionId: 'reject/b', name: 'Never', kind: 'reject_always' },
+  ] };
+  const answer = decision => answerApproval(target, 'task/a', approval.request_id, decision);
+  const card = ApprovalCard({ approval, busy: false, answer });
+  assert.ok(nodes(card).some(node => node.type === 'p' && node.props.children === approval.summary));
+  assert.deepEqual(buttons(card).map(node => node.props.children), ['Once', 'Never']);
+  await buttons(card)[1].props.onClick();
+  assert.equal(requests[0].url, '/api/nodes/desk/agents/extra_acp-2/threads/task%2Fa/approve');
+  assert.deepEqual(JSON.parse(requests[0].body), { request_id: 'p', decision: { optionId: 'reject/b' } });
+  assert.deepEqual(buttons(ApprovalCard({ approval: { request_id: 'pi' }, confirm: true, answer })).map(n => n.props.children), ['是', '否']);
+  const codex = ApprovalCard({ approval: { request_id: 'q', questions: [{ id: 'q', question: 'Prompt?' }] }, answer });
+  assert.equal(buttons(codex)[0].props.type, 'submit');
+});
+
+test('write lease preserves sequence zero and distinguishes conflict errors; unpair uses a JSON body', async t => {
+  const requests = mockApi(t, (url, init) => url.endsWith('/steer') && init.body.includes('conflict')
+    ? Response.json({ error: 'stale_turn_seq' }, { status: 409 }) : { unpaired: true, node_id: 'desk', remote_revoked: false });
+  const target = { node: 'desk', adapter: 'pi-rpc' };
+  const turn = { thread_id: 'task', prompt: 'Go', request_id: 'a', expected_turn_seq: 0 };
+  await startTurn(target, turn);
+  await controlTurn(target, 'task', 'stop', undefined, 1);
+  await controlTurn(target, 'task', 'steer', 'Continue', 2);
+  await assert.rejects(controlTurn(target, 'task', 'steer', 'conflict', 2), error => /另一客户端更新/.test(turnConflict(error)));
+  assert.deepEqual(await unpairPeer('desk'), { unpaired: true, node_id: 'desk', remote_revoked: false });
+  assert.equal(requests.at(-1).url, '/api/mesh/unpair');
+  assert.deepEqual(requests.map(row => JSON.parse(row.body)), [turn, { expected_turn_seq: 1 },
+    { text: 'Continue', expected_turn_seq: 2 }, { text: 'conflict', expected_turn_seq: 2 }, { node_id: 'desk' }]);
 });
 
 test('Commander API sends the exact workspace, model and attached-turn contracts', async t => {

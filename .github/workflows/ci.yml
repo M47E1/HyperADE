@@ -36,8 +36,7 @@ jobs:
       # The baseline has no lockfile yet.
       - run: npm install && npm run build
         working-directory: packages/web-ui
-      - run: node --test tests/events.test.mjs tests/commander-api.test.mjs
-        working-directory: packages/web-ui
+      - run: node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs
       - name: Audit entry and default route bundle budgets
         run: python3 -B -S -X utf8 scripts/audit_compliance.py --check-bundle
 

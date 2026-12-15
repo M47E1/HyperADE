@@ -95,7 +95,9 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         tid = adapter.start_turn(TurnRequest("Fixture"))["thread_id"]
         event, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.approval_required")
         self.assertEqual(event.payload["summary"], "Proceed?")
+        self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [event.payload])
         adapter.answer_approval(tid, event.payload["request_id"], {"approved": True})
+        self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
         until(lambda: sum(c["type"] == "extension_ui_response" for c in self.peer.calls) == 2)
         self.assertIn({"type": "extension_ui_response", "id": "approve", "confirmed": True}, self.peer.calls)
         self.assertIn({"type": "extension_ui_response", "id": "select", "cancelled": True}, self.peer.calls)

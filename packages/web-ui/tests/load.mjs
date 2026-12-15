@@ -1,0 +1,16 @@
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+
+export async function moduleUrl(name, imports = {}, project = source => source) {
+  const source = await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8');
+  let { outputText } = ts.transpileModule(project(source), { fileName: name, compilerOptions: {
+    target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, jsx: ts.JsxEmit.ReactJSX, jsxImportSource: 'preact',
+  } });
+  for (const [from, to] of Object.entries(imports)) {
+    outputText = outputText.replace(`from '${from}'`, `from ${JSON.stringify(to)}`).replace(`from "${from}"`, `from ${JSON.stringify(to)}`);
+  }
+  return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`;
+}
+
+export const typesUrl = await moduleUrl('types.ts');
+export const apiUrl = await moduleUrl('api.ts', { './types': typesUrl });

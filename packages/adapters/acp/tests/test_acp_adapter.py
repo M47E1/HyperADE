@@ -106,6 +106,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                 self.assertEqual(evt.payload["tool_call"]["toolCallId"], "tool")
                 self.assertEqual(evt.payload["summary"], "Confirm fixture")
                 self.assertTrue(evt.payload["options"])
+                self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [evt.payload])
                 self._contract_error((404,), adapter.answer_approval, "another", rid, "accept")
                 if action == "stop":
                     adapter.steer_or_stop(tid, "stop")
@@ -117,6 +118,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                 answer = next(m for m in self.peer.inbox if m.get("id") == "permission")
                 outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}
                 self.assertEqual(answer["result"]["outcome"], outcome)
+                self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
                 self._contract_error((404,), adapter.answer_approval, tid, rid, "accept")
                 adapter.close()
 

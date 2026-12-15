@@ -633,7 +633,10 @@ class MockNode(BaseHTTPRequestHandler):
             return self.send((200, {"Content-Type": "text/event-stream"}, data))
         srv.calls.append((self.path, self.client_address[1], self.headers[HEADER_SESSION_ID]))
         if self.path == PREFIX + "/health":
-            return self.send(reply({"adapters": {"codex": {"online": True, "capabilities": {"steer": True}}}}))
+            return self.send(reply({"node_id": "desk", "public_key": srv.public_key, "adapters": {
+                "codex": {"online": True, "capabilities": {"steer": True}},
+                "extra_acp-2": {"online": True, "display_name": "Fixture ACP"}, "bad/id": {},
+            }}))
         if self.path.endswith("/lost"):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
@@ -721,6 +724,35 @@ class RemoteTests(unittest.TestCase):
                 _request_path(route.replace("a%2Fb", "a%2F..%2Fb"))
 
 
+    def test_remote_adapter_snapshot_only_extends_valid_ids_for_the_paired_target(self):
+        seed, key = generate_keypair()
+        row = {"id": "desk", "name": "Desk", "tailscale_ip": "100.64.0.2", "port": 18090,
+               "public_key": format_public_key(key), "adapters": ["codex"], "drop_enabled": False}
+        client = RemoteNode(row, "local", seed)
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Gateway(data_dir=directory, demo=True)
+            try:
+                hub.demo_mode = False
+                hub.local = Mock(adapters={})
+                hub.local.name = "Local"
+                hub.registry["nodes"] = [row]
+                hub.remote["desk"] = client
+                adapters = {"codex": {}, "claude-code": {}, "extra_acp": {"display_name": "Extra"}, "bad/path": {}}
+                snapshot = {"node_id": "desk", "public_key": row["public_key"], "adapters": adapters}
+                with patch.object(client, "request", return_value=reply(dict(snapshot, public_key="mismatch"))):
+                    with self.assertRaises(ValueError):
+                        client.refresh_adapters()
+                self.assertEqual(list(client.adapters), ["codex"])
+                with patch.object(client, "request", return_value=reply(snapshot)):
+                    client.refresh_adapters()
+                self.assertEqual(hub.state()["nodes"][-1]["adapters"], [{"id": "codex"}, {"id": "extra_acp", "display_name": "Extra"}])
+                path = "/api/nodes/desk/agents/extra_acp/threads/a%2Fb"
+                self.assertEqual(hub.route_node("GET", path, ""), (client, PREFIX + "/agents/extra_acp/threads/a%2Fb"))
+                for denied in (path.replace("desk", "other"), path.replace("extra_acp", "claude-code"), path.replace("extra_acp", "bad%2Fpath")):
+                    self.assertIsNone(hub.route_node("GET", denied, "")[0])
+            finally:
+                hub.close()
+
     def test_pair_hot_load_one_handshake_verified_forward_and_no_unknown_replay(self):
         seed, key = generate_keypair()
         remote = MockNodeServer(("127.0.0.1", 0), MockNode)
@@ -730,6 +762,7 @@ class RemoteTests(unittest.TestCase):
         remote.mac = SessionMacVerifier(remote.store)
         remote.acceptor = SessionAcceptor("desk", seed, remote.keys.get, remote.store)
         public = format_public_key(key)
+        remote.public_key = public
         remote.pairing = PairingCodeManager("desk", "Remote workstation", public)
         code = remote.pairing.issue().code
         loopback = ("127.0.0.0/8",)
@@ -748,16 +781,26 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(request(port, "POST", "/api/mesh/pair", config)[0], 409)
                 registry = validate_nodes_registry(json.loads(hub.config.read_bytes()))
                 self.assertEqual(registry["nodes"][0]["public_key"], public)
+                event, = read_events(port, "/api/events?since=0", 1)
+                self.assertEqual((event["node_id"], event["payload"]["text"]), ("desk", "remote"))
                 route = "/api/nodes/desk/agents/codex/threads?limit=3"
                 self.assertEqual(request(port, "GET", route)[0], 200)
                 self.assertEqual(request(port, "GET", route)[0], 200)
                 self.assertEqual(len(remote.handshakes), 1)
-                self.assertEqual(remote.calls[0], remote.calls[1])
-                self.assertEqual(remote.calls[0][1], remote.handshakes[0][1])
+                calls = [call for call in remote.calls if call[0].endswith("/threads?limit=3")]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0], calls[1])
+                self.assertEqual(calls[0][2], remote.handshakes[0][0])
                 health = request(port, "GET", "/api/nodes/desk/agents/codex/health")
                 self.assertEqual(json.loads(health[2]), {"online": True, "capabilities": {"steer": True}})
-                event, = read_events(port, "/api/events?since=0", 1)
-                self.assertEqual((event["node_id"], event["payload"]["text"]), ("desk", "remote"))
+                mesh = json.loads(request(port, "GET", "/api/mesh/state")[2])
+                advertised = next(node["adapters"] for node in mesh["nodes"] if node["id"] == "desk")
+                self.assertIn({"id": "extra_acp-2", "online": True, "display_name": "Fixture ACP"}, advertised)
+                self.assertNotIn("bad/id", {row["id"] for row in advertised})
+                self.assertEqual(request(port, "GET", "/api/nodes/desk/agents/extra_acp-2/threads/task%2Fpart")[0], 200)
+                self.assertEqual(request(port, "GET", "/api/nodes/desk/agents/not_advertised/threads")[0], 404)
+                self.assertEqual(request(port, "GET", "/api/nodes/not-paired/agents/extra_acp-2/threads")[0], 404)
+                self.assertEqual(request(port, "GET", "/api/nodes/desk/agents/bad%2Facp/threads")[0], 400)
                 remote.reset_events.set()
                 recovered, = read_events(port, f"/api/events?since={event['seq']}", 1)
                 self.assertEqual(recovered["payload"]["text"], "restarted")

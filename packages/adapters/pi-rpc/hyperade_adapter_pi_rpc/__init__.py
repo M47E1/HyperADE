@@ -207,8 +207,15 @@ class PiRpcAdapter(LocalAdapter):
     def _reply(self, rpc, rid, **fields):
         rpc.send("extension_ui_response", id=rid, **fields)
 
+    def get_thread(self, tid):
+        with self.lock:
+            result = super().get_thread(tid)
+            run = self.active.get(tid)
+            result["pending_approvals"] = [dict(payload) for _, payload in run["approvals"].values()] if run else []
+            return result
+
     def _cancel(self, run):
-        for peer in run["approvals"].values():
+        for peer, _ in run["approvals"].values():
             try:
                 self._reply(run["rpc"], peer, confirmed=False)
             except AdapterError:
@@ -222,13 +229,14 @@ class PiRpcAdapter(LocalAdapter):
             if kind == "extension_ui_request" and isinstance(peer := msg.get("id"), str):
                 method = msg.get("method")
                 if method == "confirm" and current and not run["stopping"] and not self.closed:
-                    if peer not in run["approvals"].values():
+                    if not any(existing == peer for existing, _ in run["approvals"].values()):
                         rid = uuid4().hex
-                        run["approvals"][rid] = peer
-                        self.events.publish("turn.approval_required", {
+                        payload = {
                             "turn_id": run["id"], "request_id": rid,
                             "summary": msg.get("message") or msg.get("title") or "Pi confirmation",
-                        }, thread_id=tid)
+                        }
+                        run["approvals"][rid] = peer, payload
+                        self.events.publish("turn.approval_required", payload, thread_id=tid)
                 elif method in ("confirm", "select", "input", "editor"):
                     self._reply(rpc, peer, cancelled=True)
             elif current and kind == "message_update":
@@ -291,7 +299,7 @@ class PiRpcAdapter(LocalAdapter):
             action, _ = approval_choice(decision)
             if action == "select":
                 raise AdapterError(400, "invalid_request", "Expected a yes/no decision")
-            self._reply(run["rpc"], run["approvals"][request_id], confirmed=action == "accept")
+            self._reply(run["rpc"], run["approvals"][request_id][0], confirmed=action == "accept")
             del run["approvals"][request_id]
         return {"ok": True}
 

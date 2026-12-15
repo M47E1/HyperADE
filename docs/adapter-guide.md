@@ -1,6 +1,14 @@
 # Adding a coding agent adapter
 
-Start with a headless, scripted test of the adapter, then integrate it into a Node Agent. Gemini CLI, OpenCode, and Cursor are examples of candidates; none is bundled. Before implementing one, confirm that its supported interface exposes the operations you need. Do not equate launching a fresh job with resuming an existing session.
+Start with a scripted protocol test, then integrate with a Node Agent. Launch a checkout via `python3 scripts/hyperade.py node` or `hub` without configuring the Python import path. Do not equate launching a fresh job with resuming an existing session.
+
+## Use the bundled transports first
+
+- **Live-tested:** Codex, Claude Code, and Antigravity (`agy-acp`).
+- **Protocol-tested and contract-verified:** OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), native Pi RPC (`pi-rpc`), and the generic DeepSeek Harness (`dsh`). These are not live CLI verification claims.
+- **Experimental ACP presets:** Kimi Code (`kimi acp`) and Qwen Code (`qwen --acp`).
+
+The [universal ACP engine](../packages/adapters/acp/README.md) also accepts the `HYPERADE_ACP_CUSTOM` environment variable as a JSON array, for example `[{"id":"extra-acp","display_name":"Extra ACP","command":"extra","args":["--acp"]}]`. Set it on the machine running the CLI, on an operator-controlled node. Use a distinct ID matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Installed presets can be discovered automatically; `HYPERADE_ENABLE_ADAPTERS` lets the operator select IDs explicitly. The Hub gets custom IDs from the paired node's health snapshot over the protected hop and checks the pinned identity, rather than accepting IDs from browser input. No additional adapter dependency is needed in the Hub.
 
 ## 1. Implement `AgentAdapter`
 
@@ -10,7 +18,7 @@ Keep the adapter in its own import package alongside the [existing adapters](../
 | --- | --- |
 | `id`, `display_name`, `capabilities` | Use a stable ID and exactly the five boolean flags: `steer`, `approvals`, `media`, `models`, `workspaces`. Advertise only supported behavior. |
 | `health()`, `list_workspaces()` | `health()` returns boolean `online` and matching `adapter_id`; keep it cheap and side-effect free. Workspace entries expose `id` and `name`. |
-| `list_threads(*, cursor=None, limit=40)`, `get_thread(thread_id)` | List with `threads`, `next_cursor`, and boolean `has_more`; detail includes `id` and a `messages` list. Unknown thread IDs return `AdapterError` with status `404`. |
+| `list_threads(*, cursor=None, limit=40)`, `get_thread(thread_id)` | List with `threads`, `next_cursor`, and boolean `has_more`; detail includes `id`, `messages`, and, for approval-capable adapters, current `pending_approvals` with the same payload as `turn.approval_required`. Unknown thread IDs return `404`. |
 | `start_turn(req)` | Call `normalize_turn_request(req)`; preserve prompt whitespace and reject invalid input (`400`). Return a submission receipt with `status` and `thread_id`. Completion or failure arrives via events, not the receipt. |
 | `steer_or_stop(thread_id, action, text="")`, `answer_approval(thread_id, request_id, decision)` | Reject unknown actions (`400`). For unsupported features return `400` or `501`; if approvals are supported, an unknown approval request returns `404`. Keep request IDs scoped to the originating turn and connection. |
 | `stream_events(*, since_seq=0)`, `close()` | Yield `AgentEvent` objects, not SSE text. On close, wake stream readers and release only the transport and processes this adapter owns. |
@@ -53,7 +61,7 @@ $env:PYTHONPATH = 'packages/adapters/base', 'packages/adapters/codex' -join [IO.
 python -B -X utf8 -m unittest discover -s packages/adapters/codex/tests -v
 ```
 
-Add focused cases for malformed or oversized native messages, cancellation, connection loss after a write, and shutdown with an active reader. For a resident CLI, test that reconnecting does not submit the last prompt again. For per-turn processes, test that a resumed turn uses the correct upstream session ID. Keep stdout/stderr reads bounded, use explicit timeouts and a bounded queue, and keep slow I/O off the request and event-publishing paths. Use argument vectors and stdin where the vendor supports them, not shell-interpolated prompts.
+Add focused cases for malformed or oversized native messages, cancellation, connection loss after a write, and shutdown with an active reader. For a resident CLI, test that reconnecting does not submit the last prompt again. For per-turn processes, test that resuming uses the correct upstream session ID. Use the shared process supervisor for owned CLI processes: Windows Job Objects and POSIX process groups keep teardown scoped to the owned tree. Use argument vectors and stdin rather than shell-interpolated prompts.
 
 ## 4. Register with `PluginRegistry`
 
@@ -70,4 +78,4 @@ def make_node(adapter_id, factory, private_state_dir):
 
 Pass a factory callable that accepts `node_id=` and returns an adapter whose `id` matches the suffix after `adapter:`. The discovery thread runs the factories, and health reflects attached adapters once they are ready. Registering the same name twice raises `ValueError`; a registered factory for a built-in ID overrides that default factory in discovery. If you pass `adapters={...}` instead, `NodeApp` uses the supplied instances and skips discovery. Call `close()` on the `NodeApp` when finished.
 
-**Registration is not stock UI support for a new ID.** The Node Agent slot is usable in a custom integration, but the [Hub route allowlist](../packages/hub-gateway/hyperade_hub_gateway/gateway.py), [shared adapter IDs](../packages/protocol/hyperade_protocol/constants.py), wire schemas, and Web UI mappings currently enumerate `codex`, `agy-acp`, and `claude-code`. The default Hub's local setup does not load arbitrary plugin factories. Adding a new ID end to end means deliberately updating those host surfaces and testing discovery, dispatch, event rendering, and capability gating together. v0.1 does not invoke custom request hooks.
+The stock Hub does not load arbitrary plugin factories, but can route a valid custom ID advertised by a paired Node Agent. The Web UI uses the reported display name or the ID if no built-in label exists. The shared wire routes and capability flags still apply; registration does not create custom request hooks.

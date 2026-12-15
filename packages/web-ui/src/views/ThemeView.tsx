@@ -1,8 +1,9 @@
 import { useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../icons';
-import { adapters, agentLabel, beginWrite, getState, setTheme, useStore } from '../state';
-import type { Preset, SpriteModel, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
+import { beginWrite, getState, setTheme, useStore } from '../state';
+import { agentDisplay, spriteModels } from '../types';
+import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 
 const choices: { id: Preset; label: string; note: string }[] = [
@@ -74,8 +75,8 @@ export default function ThemeView() {
         <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled}
           onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>显示伙伴</label>
         <div class="row wrap" role="group" aria-label="角色">
-          {adapters.map(id => <button type="button" key={id} class="pill" aria-pressed={theme.sprite_model === id}
-            disabled={disabled} onClick={() => save({ sprite_model: id as SpriteModel })}><AgentIcon id={id}/>{agentLabel[id]}</button>)}
+          {spriteModels.map(id => <button type="button" key={id} class="pill" aria-pressed={theme.sprite_model === id}
+            disabled={disabled} onClick={() => save({ sprite_model: id })}><AgentIcon id={id}/>{agentDisplay(id)}</button>)}
         </div>
         <label class="field"><span>状态</span><select disabled={disabled} value={theme.sprite_mood}
           onChange={event => save({ sprite_mood: event.currentTarget.value as SpriteMood })}>

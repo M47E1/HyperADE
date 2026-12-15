@@ -133,7 +133,10 @@ class AcpAdapter:
                 stamp = max(stamp, session["stamp"])
             record = self.local_store.record(tid) if self.local_store and not session else None
             workspace = session["workspace"] if session else record["workspace"] if record else None
-            return thread_summary(tid, rows, stamp, workspace, bool(active and active.conn.alive))
+            result = thread_summary(tid, rows, stamp, workspace, bool(active and active.conn.alive))
+            result["pending_approvals"] = [deepcopy(payload) for thread, _, _, payload in self.permissions.values()
+                                           if thread == tid and result["running"]]
+            return result
 
     def list_threads(self, *, cursor=None, limit=40):
         stamps = self.store.timestamps()
@@ -341,11 +344,12 @@ class AcpAdapter:
             if any(p[:3] == (tid, conn, peer_id) for p in self.permissions.values()):
                 return True
             rid = uuid4().hex
-            self.permissions[rid] = (tid, conn, peer_id, options)
-            self.events.publish("turn.approval_required", {
+            payload = {
                 "turn_id": run.id, "request_id": rid, "summary": tool.get("title") or "ACP tool permission",
                 "tool_call": tool, "options": options,
-            }, thread_id=tid)
+            }
+            self.permissions[rid] = (tid, conn, peer_id, payload)
+            self.events.publish("turn.approval_required", payload, thread_id=tid)
         return True
 
     def _cancel_permissions(self, tid, *, send=True):
@@ -365,7 +369,8 @@ class AcpAdapter:
             pending = self.permissions.get(request_id)
             if not pending or pending[0] != thread_id:
                 raise AdapterError(404, "not_found", "Unknown ACP approval")
-            _, conn, peer, options = pending
+            _, conn, peer, payload = pending
+            options = payload["options"]
             action, choice = approval_choice(decision)
             if action == "select" and not any(o["optionId"] == choice for o in options):
                 raise AdapterError(400, "invalid_request", "Unknown ACP permission option")

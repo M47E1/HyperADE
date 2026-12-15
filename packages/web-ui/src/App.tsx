@@ -3,7 +3,7 @@ import type { ComponentChildren } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ChipIcon, PaletteIcon, RadarIcon, SparkIcon, TerminalIcon, UploadIcon } from './icons';
-import { changeDemo, connectEvents, refreshMesh, refreshTheme, syncTab, tabs, useStore } from './state';
+import { changeDemo, connectEvents, getState, jumpToApproval, refreshMesh, refreshTheme, syncTab, tabs, useStore, waitingElsewhere } from './state';
 import { Notice, themeAsset } from './ui';
 import type { SpriteModel, SpriteMood } from './types';
 
@@ -47,6 +47,8 @@ export default function App() {
   const writes = useStore(state => state.writes);
   const meshError = useStore(state => state.meshError);
   const modeError = useStore(state => state.modeError);
+  const pending = useStore(state => state.pendingApprovals);
+  const waiting = useStore(waitingElsewhere);
   const [light, setLight] = useState<boolean | undefined>();
   const preset = light === undefined ? theme.preset : light ? 'daylight' : theme.preset === 'slate' ? 'slate' : 'obsidian';
   const wallpaper = themeAsset(theme.wallpaper_url);
@@ -59,8 +61,15 @@ export default function App() {
     const refresh = () => void refreshMesh(abort.signal);
     refresh();
     const timer = setInterval(refresh, 20_000);
+    const wake = () => { if (!getState().mesh) refresh(); };
+    const visible = () => { if (document.visibilityState === 'visible') wake(); };
     addEventListener('hashchange', syncTab);
-    return () => { abort.abort(); clearInterval(timer); removeEventListener('hashchange', syncTab); };
+    window.addEventListener('online', wake);
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      abort.abort(); clearInterval(timer); removeEventListener('hashchange', syncTab);
+      window.removeEventListener('online', wake); document.removeEventListener('visibilitychange', visible);
+    };
   }, []);
   useEffect(() => {
     if (!ready || switching) return;
@@ -70,6 +79,7 @@ export default function App() {
     return () => { abort.abort(); close(); };
   }, [ready, switching, epoch]);
   useEffect(() => { setLight(undefined); }, [theme.preset, epoch]);
+  useEffect(() => { document.title = pending ? `(${pending} 待审批) HyperADE` : 'HyperADE'; }, [pending]);
   useEffect(() => {
     document.documentElement.dataset.preset = preset;
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', preset === 'daylight' ? '#edf3f6' : '#111621');
@@ -102,12 +112,14 @@ export default function App() {
       <span class="eyebrow nav-label">CONTROL ROOM</span>
       {tabs.map(tabId => {
         const { label, icon: TabIcon } = routes[tabId];
-        return <a key={tabId} href={`#${tabId}`} aria-current={tabId === tab ? 'page' : undefined}><TabIcon/><span>{label}</span></a>;
+        return <a key={tabId} href={`#${tabId}`} aria-current={tabId === tab ? 'page' : undefined}><TabIcon/><span>{label}</span>
+          {tabId === 'commander' && pending > 0 && <small class="badge approval-count" aria-label={`${pending} 项待审批`}>{pending}</small>}</a>;
       })}
       <span class="nav-foot">HYPERADE / CONSOLE</span>
     </nav>
     <main id="main" tabIndex={-1} class="main-area">
       {demo && !switching && <div class="demo-banner"><SparkIcon/>当前为 LIVE DEMO 模式</div>}
+      {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>另有会话待审批 · 前往查看</button>}
       {modeError && <Notice error>{modeError}</Notice>}
       {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>重新连接</button></div>}
       {switching ? <Notice>正在切换模式…</Notice> : <ViewBoundary key={`${tab}:${epoch}`}>
