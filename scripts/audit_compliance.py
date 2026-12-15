@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKIP = {".git", "node_modules", "dist", "bin", "obj", "__pycache__", ".venv"}
 PRIVATE = re.compile(
     r"signal" r"[-_ ]?link|nappa" r"[-_ ]?bags|(?<!\d)40" r"90(?!\d)|tab" r"let|strata" r"[-_ ]?qwen"
-    r"|\b[a-z]:[/\\]+users[/\\]+[^/\\\s]+|/(?:users|home)/[^/\s]+"
+    r"|\b[a-z]:[/\\]+users[/\\]+[^/\\\s]+|(?<![a-z0-9.-])/(?:users|home)/[^/\s]+"
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(r"nodes\.json|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)

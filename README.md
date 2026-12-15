@@ -1,43 +1,64 @@
-# HyperADE
+<p align="center">
+  <img src="docs/cover.jpg" alt="HyperADE — Multi-Machine AI Agent Control Room" width="100%" />
+</p>
 
-**One cockpit for your coding agents, on the machines you already own.**
+<h1 align="center">HyperADE</h1>
 
-[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB)
-![Zero Docker](https://img.shields.io/badge/Docker-not_required-16803c)
-![Zero Electron](https://img.shields.io/badge/Electron-not_required-16803c)
+<p align="center">
+  <strong>Ultra-lightweight multi-machine AI Agent control room + 100 GiB LAN file drop.</strong><br/>
+  No Docker. No Electron. Zero required pip packages. Run one cockpit across the machines you already own.
+</p>
 
-[简体中文](README.zh-CN.md) · [Architecture](docs/architecture.md) · [Build an adapter](docs/adapter-guide.md)
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/code-MIT-3b82f6?style=flat" alt="MIT License" /></a>
+  <img src="https://img.shields.io/badge/Python-3.10%2B_stdlib-3776AB?style=flat" alt="Python 3.10+" />
+  <img src="https://img.shields.io/badge/Docker-not_required-16803c?style=flat" alt="Zero Docker" />
+  <img src="https://img.shields.io/badge/Electron-not_required-16803c?style=flat" alt="Zero Electron" />
+  <img src="https://img.shields.io/badge/Win_Portable-2.48_MiB-0f766e?style=flat" alt="2.48 MiB Windows Portable" />
+</p>
 
-Follow a coding session, respond to supported approvals, preview artifacts, and drop files onto another machine from the same desktop or mobile web UI. The Python 3.10+ backend is standard-library only (`dependencies = []`): no Docker, no Electron, no heavy backend framework. Real turns use the agent CLIs you install and sign in to separately.
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/adapter-guide.md">Build an Adapter</a> · <a href="THIRD_PARTY_NOTICES.md">Notices &amp; Credits</a>
+</p>
+
+---
+
+## Why HyperADE?
+
+Running coding agents across a workstation, a spare laptop, and your phone usually drags in Docker stacks, Electron shells, or fragile terminal forwarding. **HyperADE** keeps every machine symmetric and featherweight:
+
+- **One unified cockpit for desktop & mobile:** Monitor sessions, send turns, steer or stop runs, handle approvals, and preview sandboxed artifacts across **Codex**, **Claude Code**, and **Agy ACP** from one responsive Preact UI.
+- **Zero-dependency Python 3.10+ core:** Both `hub-gateway` and `node-agent` run on pure Python standard library (`dependencies = []`) — no containers, no virtualenvs, no heavy frameworks.
+- **Symmetric multi-machine Tailscale mesh:** Auto-discover tailnet peers, pair in 60 seconds with a 6-digit one-time code, complete a **1-RTT Ed25519 + X25519** forward-secret handshake, then authenticate every request with C-accelerated **HMAC-SHA256**.
+- **100 GiB LAN Drop v2 & sandboxed previews:** Stream multi-gigabyte files in 8 MiB chunks with constant 64 KiB I/O buffers and atomic no-overwrite publication; preview HTML/image artifacts inside strict CSP + `sandbox="allow-scripts"` isolation.
+- **Built-in LIVE DEMO & custom theming:** Explore the full UI in seconds with zero CLI logins required; switch between flat dark/light presets, upload local wallpapers and node icons, or toggle an optional community companion sprite pack.
 
 ```mermaid
 flowchart LR
     Browser["Desktop browser / mobile PWA"] --> Hub["hub-gateway: UI + API + SSE"]
-    Shell["Windows WebView2 shell"] -->|"Loopback proof"| Hub
-    Hub -->|"In-process by default with node-agent on the import path"| Local["Local node"]
-    Hub -->|"Paired mesh over Tailscale"| Remote["Remote node-agent"]
-    Local --> Agents["Local CLI adapters"]
+    Shell["Windows WebView2 shell"] -->|"Loopback Nonce/Proof + Job Object"| Hub
+    Hub -->|"In-process embedded NodeApp"| Local["Local node"]
+    Hub -->|"1-RTT Ed25519/X25519 + HMAC-SHA256 over Tailscale"| Remote["Remote node-agent"]
+    Local --> Agents["Codex · Claude Code · Agy ACP"]
     Remote --> RemoteAgents["Remote CLI adapters"]
 ```
 
 ## Small by design, measured at v0.1
 
-| Measure | HyperADE | Electron / Docker-heavy reference |
+| Measure | HyperADE (v0.1 measured) | Heavyweight reference |
 | --- | --- | --- |
-| Backend runtime | **0 required pip packages** on Python 3.10+; no container image | A [Docker-based deployment](https://docs.docker.com/learn/content/what-is-a-container/) requires a container runtime and images; size depends on the stack |
-| Initial Web UI, gzip | **15.5 KiB** entry JS (the `index` chunk); **19.3 KiB** entry JS + CSS, about one-third of the **60 KB** budget | No comparable UI bundle measured |
-| UI build | Preact + Vite, **~194 ms** Vite build; **4** lazy route chunks, **1.9–5.5 KiB** each gzipped | No comparable build measured |
-| Windows desktop | **148.5 KiB** `HyperADEShell.exe`; **2.10 MiB** full .NET 8 WebView2 shell release directory | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) reference, not a matched build |
-| Mesh handshake | **13.56 ms** for one stdlib Ed25519 + X25519 1-RTT forward-secret exchange; default session lifetime **30 min** | No cross-stack measurement |
-| Mesh request authentication | **15.5 µs/op** for C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 request-auth operations/s**, **328×** faster than the per-request Ed25519 baseline) | Comparison is to the Ed25519 microbenchmark, not HTTP throughput |
-| Drop v2 | **2,409 MiB/s** in a local **64 MiB** streaming benchmark; up to **100 GiB** per file, **8 MiB** default chunks, **64 KiB** streaming buffer | Local streaming result, not a LAN or container throughput claim |
+| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
+| Web UI bundle (gzip) | **16.6 KiB** entry JS · **20.5 KiB** entry JS + CSS · **26.0 KiB** entry + default `Commander` route (budget `< 60 KiB`) | Preact + Vite **~206 ms** build; 4 lazy route chunks (**1.8–5.4 KiB** each) |
+| Windows desktop package | **2.48 MiB** complete portable bundle (WPF/WebView2 shell + Hub + Web UI); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
+| Mesh control-plane handshake | **13.56 ms** stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
+| Mesh data-plane auth | **15.5 µs/op** C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |
+| Drop v2 streaming | **2,409 MiB/s** local 64 MiB streaming benchmark; up to **100 GiB/file**, **8 MiB** chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
 
-Python benchmarks used **Python 3.10.11 with zero pip dependencies**. Shell sizes exclude the separately installed .NET Desktop and WebView2 runtimes, Python and the Hub. The shell checks loopback Nonce/Proof before using a backend and manages the process it starts through an unnamed stdin pipe. One responsive Web UI serves desktop and mobile, with a home-screen manifest (no offline agent operations) and no left accent borders. The first route loads on demand, so the entry-bundle figures do not include its lazy chunk.
+*Measured on Python 3.10.11 with zero third-party pip packages (`python -S`). Windows portable size excludes system-installed .NET 8 Desktop Runtime, WebView2 Evergreen Runtime, and Python. The shell verifies loopback Nonce/Proof before exchanging a one-use browser ticket and supervises its spawned Hub inside a Windows Job Object for clean child-tree exit.*
 
 ## 30-second Quickstart
 
-Run from the repository root in PowerShell with Python 3.10+ on `PATH`. No `pip install` is needed. Run this import-path setup in each terminal you use below:
+Run from the repository root in PowerShell with Python 3.10+ on `PATH` (no `pip install` needed). Set `PYTHONPATH` in each terminal you use:
 
 ```powershell
 $env:PYTHONPATH = @(
@@ -48,13 +69,15 @@ $env:PYTHONPATH = @(
 ) -join [IO.Path]::PathSeparator
 ```
 
-**LIVE DEMO — no Node.js, CLI, account, or network peer required.** Start the bundled demo page and two simulated nodes. Try a turn or a demo Drop; uploads are not saved to a receive directory.
+### Option 1: LIVE DEMO (no Node.js, CLI, account, or second machine required)
 
 ```powershell
 python -B -m hyperade_hub_gateway --demo --data-dir ./data-demo
 ```
 
-**Real single-node mode — one Hub process, no pairing.** For the full browser UI, build it once (Node.js and npm are build-time tools). Make an authenticated Codex or Claude Code CLI available on `PATH`, then run this **instead of** the demo:
+### Option 2: Real single-node mode (one Hub process, embedded local node)
+
+Build the Web UI once (Node.js is build-time only), ensure an authenticated `codex` or `claude` CLI is on `PATH`, then start the Hub (do not run simultaneously with the demo on the default token):
 
 ```powershell
 Push-Location packages/web-ui
@@ -64,49 +87,54 @@ Pop-Location
 python -B -m hyperade_hub_gateway --data-dir ./data-local --web-dist packages/web-ui/dist
 ```
 
-**Open either mode.** With the Hub running on `127.0.0.1:18089`, run in a second terminal with the same import-path setup. The helper verifies the Hub before requesting a one-use browser ticket; the ticket expires in 30 seconds.
+### Open in your browser (authenticated via one-use ticket)
+
+With the Hub running on `127.0.0.1:18089`, run in a second terminal with the same `PYTHONPATH`. The helper verifies the Hub's Nonce/Proof first, then requests a 30-second single-use ticket:
 
 ```powershell
 $ticket = python -B -c 'from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
-Use one default-token Hub per user profile; the demo and real commands share the local token location even with different data directories. Without `--web-dist`, the bundled page is a demo launcher, not the real Commander UI. See [Hub Gateway](packages/hub-gateway/README.md) for server flags, [Web UI](packages/web-ui/README.md) for frontend development, and [Windows shell](packages/desktop-shell-win/README.md) for native desktop setup.
+> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` to assemble the **2.48 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
 
 ## Tailscale auto-discovery + 6-digit pairing
 
-1. Sign the Hub machine and the new node in to the same tailnet. Keep the Hub in real mode with the full Web UI. Allow **only trusted operators and devices** to reach the node on TCP `18090`. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads [`tailscale status --json`](https://tailscale.com/docs/reference/tailscale-cli#status); it lists tailnet devices, not a scan for running HyperADE agents.
-2. On the other machine, run the import-path setup from the repository root, then start the node on its Tailscale IPv4 address. Use a unique node ID and private state and receive directories:
+1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
+2. On the remote machine, set `PYTHONPATH` as above and start `node-agent` bound to its Tailscale IPv4 address:
 
    ```powershell
    python -B -m hyperade_node_agent --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. In the Hub's **Mesh** view (`节点组网`), select the discovered device, choose **输入配对码**, and enter the exact code (including any leading zero) within **60 seconds**. It is single-use and stops working after five failures. Discovery does not provide a port; this UI flow uses `18090`. Check that the node shows up under paired nodes.
-4. Confirm the peer identity and public key through a trusted channel. The six-digit code is not a substitute for transport protection. Preserve the Hub registry and its `identity/` directory. The remote Windows CLI node uses an in-memory key by default, so restarting it changes its identity; for a stable identity, see the [Node Agent embedding options](packages/node-agent/README.md).
+3. In the Hub's **Mesh** view (`节点组网`), pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`).
+4. Confirm the peer's Ed25519 public key out of band. Both Hub (`identity/`) and Node Agent (`node.key`, protected by Windows DACL or POSIX `0600`) persist their identities across restarts automatically.
 
-## Standalone copy-paste packages
+## Standalone zero-dependency packages
 
-Copy the Python import directories or put the package roots on `PYTHONPATH`. Each link explains the integration boundary and any additional runtime requirements.
+Every core building block lives in its own package and can be vendored or copied directly into other Python 3.10+ / .NET 8 projects:
 
-| Package | Take it for |
+| Package | What you can reuse directly |
 | --- | --- |
-| [`loopback-auth`](packages/loopback-auth/README.md) | Private local tokens, Nonce/Proof, and one-use browser tickets |
-| [`mesh-auth`](packages/mesh-auth/README.md) | RFC 8032 Ed25519 identity, RFC 7748 X25519 key exchange, and directional HMAC-SHA256; Ed25519 alone can use optional `cryptography` |
-| [`drop-v2`](packages/drop-v2/README.md) | Chunked uploads, atomic publication without overwrite, Windows NTFS junction and 8.3 alias checks |
-| [`artifact-sandbox`](packages/artifact-sandbox/README.md) | Scoped artifact links, sandbox response policy, and sensitive-path checks |
-| [`desktop-shell-win`](packages/desktop-shell-win/README.md) | Framework-dependent Windows x64 WPF/WebView2 host; copy its full release directory, not just the executable |
+| [`loopback-auth`](packages/loopback-auth/README.md) | Private loopback tokens (Windows DACL / POSIX `0600`), Nonce/Proof anti-hijack handshake, one-use browser tickets |
+| [`mesh-auth`](packages/mesh-auth/README.md) | Pure-stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT session establishment and directional HMAC-SHA256 verification |
+| [`drop-v2`](packages/drop-v2/README.md) | 100 GiB chunked transfer engine, atomic no-overwrite publication, Windows NTFS junction & 8.3 short-path hardening |
+| [`artifact-sandbox`](packages/artifact-sandbox/README.md) | Scoped expiring capability links, strict HTML/image sandbox CSP headers, sensitive-file denylist |
+| [`desktop-shell-win`](packages/desktop-shell-win/README.md) | Framework-dependent Windows x64 WPF + WebView2 host with Job Object child reaping and system tray support |
 
-## v0.1 scope & plugin roadmap
+## Bundled adapters & v0.1 scope
 
-The three bundled adapters share the same six-test `AdapterContractMixin` suite. Line counts cover Python implementation files only, not tests or docs.
+All three adapters implement one shared contract and pass the same `AdapterContractMixin` test suite. Line counts reflect production `.py` files only (excluding tests and docs):
 
-| Adapter | Native transport | Lines |
+| Adapter | Native CLI transport | Implementation |
 | --- | --- | ---: |
-| [`codex`](packages/adapters/codex/README.md) | Resident `codex app-server --listen stdio://` | 539 |
-| [`agy-acp`](packages/adapters/agy-acp/README.md) | Resident `agy acp`; not enabled by the Hub's default local setup | 549 |
-| [`claude-code`](packages/adapters/claude-code/README.md) | Per-turn `claude -p --output-format stream-json`; adds `--resume` for an existing session | 450 |
+| [`codex`](packages/adapters/codex/README.md) | Resident `codex app-server --listen stdio://` | 631 lines |
+| [`agy-acp`](packages/adapters/agy-acp/README.md) | Resident `agy acp` (opt-in; not enabled by default in Hub local mode) | 594 lines |
+| [`claude-code`](packages/adapters/claude-code/README.md) | Per-turn `claude -p --output-format stream-json` with `--resume` | 450 lines |
 
-v0.1 is for trusted operators, not public or multi-tenant hosting. Agents keep their own capabilities and permission rules; read the ACP adapter's permission warning before enabling it. Today you can explicitly register an in-process adapter on a Node Agent. Gemini CLI, OpenCode, and Cursor are candidates, not bundled integrations. General plugin discovery, new adapter IDs in the stock Hub/UI, and third-party request hooks are not shipped. See the [adapter guide](docs/adapter-guide.md) for what can be integrated now and what needs host changes.
+v0.1 targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents retain their own native tool permissions; read the adapter README before enabling `agy-acp`. Custom in-process adapters can be registered explicitly via `PluginRegistry` (see [`docs/adapter-guide.md`](docs/adapter-guide.md)); Gemini CLI, OpenCode, and Cursor are planned future integrations.
 
-[MIT license](LICENSE) · [Third-party notices and sprite release blocker](THIRD_PARTY_NOTICES.md)
+## License & artwork notice
+
+- **Source code:** [MIT License](LICENSE).
+- **Optional companion sprites (`packages/web-ui/public/theme/sprites/`):** Off by default and **excluded from MIT**. Derived from [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)) and original character art by **ZipZipPipe（胖次狐）** / **上善无形** — **non-commercial use only**. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md) for full attribution and commercial-build exclusion instructions.
