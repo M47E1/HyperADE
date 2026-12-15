@@ -10,5 +10,16 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     manifest: true,
+    rollupOptions: {
+      output: {
+        // Keep lazy Cloud/Mobile dependencies out of the TopologyView façade.
+        // The default route remains addressable by its source path in the manifest.
+        onlyExplicitManualChunks: true,
+        manualChunks(id) {
+          if (/[/\\]src[/\\](?:Effects\.tsx|UnitCards\.tsx|topologyData\.ts)$/.test(id))
+            return 'topology-shared';
+        },
+      },
+    },
   },
 });

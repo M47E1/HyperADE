@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
-import { ChipIcon, CloseIcon } from './icons';
+import { useEffect, useId, useRef, useState } from 'preact/hooks';
+import { ChipIcon, CloseIcon } from './openIcons';
 
 export function PageHeading({ index, title, children }: { index: string; title: string; children?: ComponentChildren }) {
   return <header class="page-heading"><span class="eyebrow">HYPERADE / {index}</span><h1>{title}</h1><p>{children}</p></header>;
@@ -13,6 +13,7 @@ export function Notice({ children, error = false }: { children: ComponentChildre
 export function Modal({ title, close, busy = false, children }: {
   title: string; close: () => void; busy?: boolean; children: ComponentChildren;
 }) {
+  const headingId = useId();
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
@@ -23,9 +24,9 @@ export function Modal({ title, close, busy = false, children }: {
       if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
     };
   }, []);
-  return <dialog ref={ref} aria-labelledby="dialog-title" onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
+  return <dialog ref={ref} aria-labelledby={headingId} onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <header class="row spread dialog-heading">
-      <h2 id="dialog-title">{title}</h2>
+      <h2 id={headingId}>{title}</h2>
       <button type="button" class="icon-button" aria-label="关闭" disabled={busy} onClick={close}><CloseIcon/></button>
     </header>
     {children}

@@ -1,131 +1,22 @@
 import { useSyncExternalStore } from 'preact/compat';
-import { useEffect, useState } from 'preact/hooks';
-import { cancelDrop, DROP_CANCEL, DropInterrupted, errorText, filesFromDrop, readRecent, uploadInChunks } from '../api';
-import { CheckIcon, CloseIcon, UploadIcon } from '../icons';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { errorText, filesFromDrop, readRecent } from '../api';
+import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';import { CheckIcon, CloseIcon, UploadIcon } from '../openIcons';
 import { NodeIcon } from '../ui';
-import { beginWrite, getState, selectDrop, subscribeState, useStore } from '../state';
-import type { DropRecent, DropReceipt } from '../types';
-import { Notice, PageHeading } from '../ui';
-
-type Stage = 'queued' | 'sending' | 'stopping' | 'done' | 'cancelled' | 'failed';
-interface Job {
-  id: number;
-  node: string;
-  nodeName: string;
-  name: string;
-  size: number;
-  sent: number;
-  speed: number;
-  stage: Stage;
-  message?: string;
-  receipt?: DropReceipt;
-  resumeSessionId?: string;
-  file?: File;
-}
-type UploadTask = { id: number; node: string; file: File; resumeSessionId?: string; abort: AbortController; release: () => void };
-const stageLabel: Record<Stage, string> = { queued: '排队', sending: '传输中', stopping: '取消中', done: '已送达', cancelled: '已请求取消', failed: '未完成' };
-const queueListeners = new Set<() => void>();
-const waiting: UploadTask[] = [];
-let queue: Job[] = [];
-let active: UploadTask | undefined;
-let id = 0;
-let queueEpoch = getState().epoch;
-
-function publish(rows: Job[]) { queue = rows; queueListeners.forEach(listener => listener()); }
-function patch(id: number, value: Partial<Job>) { publish(queue.map(row => row.id === id ? { ...row, ...value } : row)); }
-function subscribe(listener: () => void) { queueListeners.add(listener); return () => { queueListeners.delete(listener); }; }
-
-subscribeState(() => {
-  if (queueEpoch === getState().epoch) return;
-  queueEpoch = getState().epoch;
-  active?.abort.abort();
-  const removed = waiting.splice(0);
-  publish([]);
-  for (const task of removed) task.release();
-});
-
-async function drain() {
-  if (active) return;
-  const task = waiting.shift();
-  if (!task) return;
-  active = task;
-  const start = performance.now();
-  let initial: number | undefined;
-  patch(task.id, { stage: 'sending' });
-  try {
-    const receipt = await uploadInChunks(task.node, task.file, task.abort.signal, sent => {
-      initial ??= sent;
-      patch(task.id, { sent, speed: (sent - initial) / 2 ** 20 / Math.max((performance.now() - start) / 1000, 0.05) });
-    }, task.resumeSessionId);
-    patch(task.id, { stage: 'done', receipt, file: undefined, resumeSessionId: undefined });
-  } catch (error) {
-    patch(task.id, task.abort.signal.aborted
-      ? { stage: 'cancelled', file: undefined, resumeSessionId: undefined, message: '已停止本地上传；如已发出完成请求，请以接收端记录为准。' }
-      : { stage: 'failed', message: errorText(error), ...(error instanceof DropInterrupted
-        ? { resumeSessionId: error.resumeSessionId, file: task.file } : { resumeSessionId: undefined, file: undefined }) });
-  } finally {
-    active = undefined;
-    task.release();
-    void drain();
-  }
-}
-
-function enqueue(node: string, nodeName: string, files: File[], epoch: number) {
-  if (!files.length) return;
-  const rows: Job[] = [];
-  for (const file of files) {
-    const release = beginWrite(epoch);
-    const next = ++id;
-    rows.push({ id: next, node, nodeName, name: file.name, size: file.size, sent: 0, speed: 0, stage: 'queued' });
-    waiting.push({ id: next, node, file, abort: new AbortController(), release });
-  }
-  publish([...queue, ...rows]);
-  void drain();
-}
-
-function resume(row: Job, epoch: number) {
-  if (!row.file || !row.resumeSessionId || queue.find(job => job.id === row.id)?.stage !== 'failed') return;
-  const release = beginWrite(epoch);
-  waiting.push({ id: row.id, node: row.node, file: row.file, resumeSessionId: row.resumeSessionId, abort: new AbortController(), release });
-  patch(row.id, { stage: 'queued', message: undefined, speed: 0 });
-  void drain();
-}
-
-async function cancel(row: Job, epoch: number) {
-  const { id } = row;
-  const index = waiting.findIndex(task => task.id === id);
-  if (index >= 0) {
-    const [task] = waiting.splice(index, 1);
-    task.release();
-    if (!row.resumeSessionId) patch(id, { stage: 'cancelled', message: '尚未开始传输。' });
-  } else if (active?.id === id) {
-    patch(id, { stage: 'stopping' });
-    active.abort.abort(DROP_CANCEL);
-    return;
-  }
-  if (row.resumeSessionId) {
-    const release = beginWrite(epoch);
-    patch(id, { stage: 'stopping' });
-    try {
-      await cancelDrop(row.node, row.resumeSessionId);
-      patch(id, { stage: 'cancelled', message: '接收端已确认取消。', file: undefined, resumeSessionId: undefined });
-    } catch (error) { patch(id, { stage: 'failed', message: `未确认取消：${errorText(error)}` }); }
-    finally { release(); }
-  }
-}
+import { getState, nodeAvailability, selectDrop, useStore } from '../state';
+import type { DropRecent } from '../types';
+import { Notice } from '../ui';
+import { useMedia } from '../kit';
+import { Activity, Send } from '../icons';
+import { ArrowLeftRight, ArrowUp, FolderOpen, RefreshCw, Files } from '../IconsExtra';
+import { RefreshButton } from '../RefreshButton';
+import { nodeRtt } from '../hud';
+import '../ops.css';
+import '../replyReader.css';
 
 function formatSize(bytes: number) {
   return bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(2)} GiB` : bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(2)} MiB`
     : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
-}
-
-function RateSpark({ values }: { values: number[] }) {
-  const max = Math.max(1, ...values);
-  const points = values.map((value, index) => `${index * 112 / Math.max(1, values.length - 1)},${30 - value * 28 / max}`);
-  return <svg class="rate-spark" viewBox="0 0 112 32" aria-hidden="true">
-    <path d="M0 12h112M0 22h112M0 31h112" class="spark-grid"/>
-    <polyline points={points.length > 1 ? points.join(' ') : '0,30 112,30'}/>
-  </svg>;
 }
 
 export function airlockLabel(name?: string) {
@@ -141,24 +32,38 @@ export function airlockLabel(name?: string) {
   return (compact || chars.slice(0, 13).join('')) + '…';
 }
 
-function AirlockLabel({ name, x }: { name?: string; x: number }) {
-  const label = airlockLabel(name);
-  const wide = Array.from(label).reduce((width, glyph) => width + (/^[\x00-\x7f]$/.test(glyph) ? 5.5 : 9), 0) > 94;
-  return <g class="al-node-label">
-    <path d={`M${x - 53} 49h100l6 6v20h-100l-6-6z`}/>
-    <text x={x} y="65" text-anchor="middle" textLength={wide ? 94 : undefined} lengthAdjust={wide ? 'spacingAndGlyphs' : undefined}>{label}</text>
-  </g>;
+function AirlockArt({source,target}:{source?:string;target?:string}){
+ return <svg className="airlock-svg" width={310} height={172} viewBox="0 0 310 172" fill="none" aria-hidden="true">
+  <path d="M28 24H268L284 40V148H44L28 132Z" stroke="var(--hair)" strokeWidth="1" opacity=".55"/>
+  <path d="M22 38V20H40M290 134V152H272" stroke="var(--accent)" strokeWidth="1.6" opacity=".85"/>
+  <path d="M56 154H254M76 150V158M116 151V157M155 148V160M194 151V157M234 150V158" stroke="var(--cad)" strokeWidth="1.1" opacity=".5"/>
+  <g className="al-ring">
+   <circle cx="155" cy="86" r="54" stroke="var(--cad)" strokeWidth="1.1" strokeDasharray="18 8 4 8" opacity=".65"/>
+   <circle cx="155" cy="86" r="42" stroke="var(--accent)" strokeWidth="1.4" strokeDasharray="48 18 10 18" opacity=".8"/>
+  </g>
+  <path d="M125 56H179L189 66V116H135L125 106Z" fill="color-mix(in srgb,var(--accent) 13%,var(--panel))" stroke="var(--accent)" strokeWidth="1.4"/>
+  <path d="M135 64H174L181 71V108H142L135 101Z" stroke="var(--second)" strokeWidth="1" opacity=".65"/>
+  <g className="al-pulse">
+   <path d="M155 62L169 76H160V98H150V76H141Z" fill="var(--accent)"/>
+   <path d="M143 105H167" stroke="var(--in)" strokeWidth="2.2"/>
+  </g>
+  <path d="M46 86H106M204 86H264" stroke="var(--in)" strokeWidth="1.2" strokeDasharray="3 4" opacity=".72"/>
+  <polygon points="106,82 110,86 106,90 102,86" fill="var(--accent)"/>
+  <polygon points="204,82 208,86 204,90 200,86" fill="var(--in)"/>
+  <text x="45" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15">{airlockLabel(source)}</text>
+  <text x="265" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
+ </svg>
 }
 
-function AirlockArt({ source, target }: { source?: string; target?: string }) {
-  return <svg class="airlock-svg" viewBox="0 0 320 128" aria-hidden="true" fill="none">
-    <path d="M8 32h65l25 26h124l25-26h65M8 90h65l25-26h124l25 26h65" class="al-rail"/>
-    <path d="M10 10h300v100H10zM17 17h286v86H17z" stroke="currentColor" opacity=".24" stroke-dasharray="4 5"/>
-    <circle cx="160" cy="61" r="38" class="al-ring" stroke-dasharray="2 5" stroke="currentColor"/>
-    <path d="m160 34 27 27-27 27-27-27zM144 61h32m-10-10 10 10-10 10" stroke="currentColor" stroke-width="2"/>
-    <AirlockLabel x={70} name={source}/>
-    <AirlockLabel x={250} name={target}/>
-  </svg>;
+function RateSpark({values}:{values:number[]}){
+ const max=Math.max(1,...values)
+ const step=120/Math.max(1,values.length-1)
+ const pts=values.map((v,i)=>`${(i*step).toFixed(1)},${(38-(v/max)*32).toFixed(1)}`).join(' ')
+ const area=`0,40 ${pts} 120,40`
+ return <svg className="mini-rate" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true">
+  <polygon points={area} fill="color-mix(in srgb,var(--mint-ink) 16%,transparent)"/>
+  <polyline points={pts} fill="none" stroke="var(--mint-ink)" strokeWidth="1.7" strokeLinejoin="round"/>
+ </svg>
 }
 
 type RecordMode = 'sent' | 'directory';
@@ -170,17 +75,20 @@ export function dropRecordRows(mode: RecordMode, sent: FileRecord[], directory: 
 }
 
 export default function DropView() {
+  const mobile = useMedia('(max-width:890px)');
   const nodes = useStore(state => state.nodes);
   const selected = useStore(state => state.dropNode);
   const epoch = useStore(state => state.epoch);
   const self = useStore(state => state.mesh?.self?.id);
   const icons = useStore(state => state.theme.node_icons);
   const demo = useStore(state => state.demo);
-  const jobs = useSyncExternalStore(subscribe, () => queue);
+  const jobs = useSyncExternalStore(subscribe, getQueue);
   const source = (demo ? nodes[0] : nodes.find(row => row.id === self)) ?? nodes[0];
   const node = nodes.find(row => row.id === selected && row.drop_enabled);
   const canSend = Boolean(node && node.online !== false);
   const lastDone = jobs.reduce((max, row) => row.node === selected && row.receipt ? Math.max(max, row.id) : max, 0);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const folderInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState('');
   const [drag, setDrag] = useState(false);
   const [loadedRecent, setRecent] = useState<{ node: string; data: DropRecent }>();
@@ -222,29 +130,46 @@ export default function DropView() {
     try { add(Array.from(files ?? [])); } catch (error) { setError(errorText(error)); }
   }
 
-  return <section class="page freight stack">
-    <PageHeading index="DROP V2 / TACTICAL AIRLOCK" title="文件投递">连续分块 · 可恢复传输 · 接收回执</PageHeading>
+  const route = demo ? 'SIM LINK' : source?.id === node?.id && node ? '本机'
+    : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : '等待选定目标';
+  const historySize = recent?.files.reduce((sum,file) => sum + file.size,0);
+  return <section class={mobile ? 'freight mobile-drop-deck' : 'freight'} aria-label="文件传输口">
+    {mobile && <header class="war-banner"><Send className="war-banner-art" size={32}/><div class="war-banner-copy"><small>DROP V2 / AIRLOCK</small><h2>文件传输口</h2></div></header>}
     <section class="readiness">
-      <div class="airlock-link panel">
-        <div><NodeIcon src={source && (icons?.[source.id] ?? source.icon)}/><small>源节点</small><strong>{source?.name ?? '—'}</strong></div>
-        <span class="airlock-route"><i/>{demo ? 'SIM LINK' : source?.id === node?.id && node ? '本机' : 'TAILSCALE'}<i/></span>
-        <div><NodeIcon src={node && (icons?.[node.id] ?? node.icon)}/><small>目标节点</small><strong>{node?.name ?? '—'}</strong></div>
+      <div class="read-link">
+        <div class="read-device"><NodeIcon src={source && (icons?.[source.id] ?? source.icon)}/>
+          <div><b>{source?.name ?? '—'}</b><small>源节点</small></div></div>
+        <div class="read-route"><b>{source?.id === node?.id && node ? 'LOCAL' : 'Tailscale'}</b>
+          <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div><small>{route}</small></div>
+        <div class="read-device sink"><NodeIcon src={node && (icons?.[node.id] ?? node.icon)}/>
+          <div><b>{node?.name ?? '—'}</b><small>目标节点</small></div></div>
       </div>
-      <div class="airlock-meters">
-        <div><small>本次直投</small><b>{formatSize(jobs.reduce((sum, job) => sum + job.sent, 0))}</b></div>
-        <div><small>接收目录</small><b title="由节点配置">由目标节点配置</b></div>
-        <div><small>当前速率</small><b>{speed.toFixed(2)} MiB/s</b><RateSpark values={rates}/></div>
+      <div class="read-meters">
+        <div class="read-metric out"><small><ArrowUp size={13}/> 本次直投</small><strong>{formatSize(jobs.reduce((sum,job) => sum + job.sent,0))}</strong></div>
+        <div class="read-metric in"><small><FolderOpen size={13}/> 接收目录</small><strong>{historySize === undefined ? '—' : formatSize(historySize)}</strong></div>
+        <div class="read-metric instant"><div><small><Activity size={13}/> 当前速率</small><strong>{speed.toFixed(2)} <em>MiB/s</em></strong></div>
+          <RateSpark values={rates.length ? rates : [0,0]}/></div>
       </div>
     </section>
     <div class="freight-work">
-    <section class="panel shipment stack">
-      <div class="freight-title row spread wrap"><h2>直投气闸</h2><span class="eyebrow">OUTBOX // 01</span></div>
+    <section class="shipment" aria-label="发送文件">
+      <div class="freight-title"><h2>发送文件</h2><small>OUTBOX</small><i/>
+        <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={12}/>选文件夹</button>
+      </div>
+      <div class="send-deck">
       <div class="freight-target-bar row wrap" role="group" aria-label="接收节点">
         {nodes.filter(row => row.drop_enabled).map(row => <button key={row.id} type="button" aria-pressed={row.id === selected}
           onClick={() => { selectDrop(row.id); setError(''); }}>{row.name}{row.online === false ? '（离线）' : ''}</button>)}
         {!node && <small>暂无启用接收的节点</small>}
       </div>
-      <div class="drop-pad" data-drag={drag} onDragOver={event => {
+      <input ref={fileInput} type="file" multiple hidden disabled={!canSend} onChange={event => {
+        pickFiles(event.currentTarget.files); event.currentTarget.value = '';
+      }}/>
+      <input ref={folderInput} type="file" {...{ webkitdirectory: '' }} multiple hidden disabled={!canSend} onChange={event => {
+        pickFiles(event.currentTarget.files); event.currentTarget.value = '';
+      }}/>
+      <button class={mobile ? 'drop-zone' : 'drop-pad'} type="button" disabled={!canSend}
+        onClick={() => fileInput.current?.click()} data-drag={drag} onDragOver={event => {
         event.preventDefault();
         if (event.dataTransfer) event.dataTransfer.dropEffect = canSend ? 'copy' : 'none';
         if (canSend) setDrag(true);
@@ -256,33 +181,20 @@ export default function DropView() {
         void filesFromDrop(event.dataTransfer).then(files => { if (!files.length) throw new Error('未找到可投递的文件。'); add(files); })
           .catch(error => setError(errorText(error)));
       }}>
-        <AirlockArt source={source?.name} target={node?.name}/>
+        {!mobile && <><svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/></svg><AirlockArt source={source?.name} target={node?.name}/></>}
         <strong>将文件或文件夹拖到这里</strong>
-        <span class="muted">单文件安全上限 100 GiB · 8 MiB 分块</span>
+        <span class="drop-cap-pill"><b>流式传输</b> 单文件安全上限 100 GiB · 8 MiB 分块</span>
         <small class="muted">文件夹会递归读取；文件按名称平铺保存。</small>
-        <div class="row wrap">
-        <label class={`file-button ${canSend ? 'primary' : 'file-disabled'}`}>
-          <UploadIcon/>选择文件
-          <input type="file" multiple disabled={!canSend} onChange={event => {
-            const input = event.currentTarget;
-            pickFiles(input.files);
-            input.value = '';
-          }}/>
-        </label>
-        <label class={`file-button ${canSend ? '' : 'file-disabled'}`}>选择文件夹
-          <input type="file" {...{ webkitdirectory: '' }} multiple disabled={!canSend} onChange={event => {
-            pickFiles(event.currentTarget.files); event.currentTarget.value = '';
-          }}/>
-        </label>
-        </div>
-      </div>
+        <b><UploadIcon/>选择文件</b>
+      </button>
       {error && <Notice error>{error}</Notice>}
-      <section class="stack transfer-queue">
-        <div class="row spread wrap"><h2>传输队列</h2>{jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage)) &&
-          <button type="button" onClick={() => publish(queue.filter(row => row.resumeSessionId || ['queued', 'sending', 'stopping'].includes(row.stage)))}>清除已结束记录</button>}</div>
+      <section class="job-bin stack" data-empty={!jobs.length}>
+        <div class="jobs-head"><Activity size={14}/><strong>当前传输队列</strong><b>{jobs.length}</b>{jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage)) &&
+          <button type="button" onClick={clearFinished}>清除已结束记录</button>}</div>
         {!jobs.length && <p class="empty">还没有传输任务。</p>}
-        {jobs.map(row => <article class="queue-row stack" key={row.id}>
-          <div class="row spread"><strong class="file-name">{row.receipt?.name || row.name}</strong>
+        {!!jobs.length && <div class="job-stack stack" role="region" aria-label="传输任务" tabIndex={0}>
+        {jobs.map(row => <article class="transit-job stack" key={row.id}>
+          <div class="row spread"><Files size={15}/><strong class="file-name">{row.receipt?.name || row.name}</strong>
             <span class={`badge ${row.stage === 'failed' ? 'danger' : row.stage === 'done' ? 'good' : ''}`}>{row.stage === 'done' && <CheckIcon/>}{stageLabel[row.stage]}</span></div>
           <div class="row spread wrap"><small>{row.nodeName} · {formatSize(row.sent)} / {formatSize(row.size)}</small>
             {row.stage === 'sending' && <small>{row.speed.toFixed(2)} MiB/s</small>}</div>
@@ -297,25 +209,28 @@ export default function DropView() {
               <button type="button" onClick={() => void cancel(row, epoch).catch(error => setError(errorText(error)))}><CloseIcon/>取消传输</button>}
           </div>
         </article>)}
-      </section>
+        </div>}
+      </section></div>
     </section>
-      <section class="panel flight-log stack">
-        <div class="freight-title row spread wrap"><h2>投递记录</h2><span class="eyebrow">FLIGHT LOG</span></div>
-        <div class="row wrap" role="group" aria-label="记录来源">
+      <section class="flight-log">
+        <div class="freight-title"><h2>投递记录</h2><small>FLIGHT LOG</small><i/></div>
+        <div class="log-box">
+        <div class="log-tabs" role="group" aria-label="记录来源">
           {([['sent', '本次投递记录'], ['directory', '目标接收目录']] as const).map(([id, name]) =>
             <button type="button" key={id} aria-pressed={recordMode === id} onClick={() => setRecordMode(id)}>{name}</button>)}
-          {recordMode === 'directory' && <button type="button" disabled={!selected} onClick={() => setRefresh(value => value + 1)}>刷新目录</button>}
+          {recordMode === 'directory' && <RefreshButton disabled={!selected} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={12}/>刷新目录</RefreshButton>}
         </div>
         <small>{recordMode === 'sent' ? '仅显示本页发起并收到成功回执的投递。' : `${node?.name ?? '未选择节点'} · 目录中的文件不代表本机接收记录。`}</small>
         <input type="search" value={query} onInput={event => setQuery(event.currentTarget.value)} aria-label="搜索文件名" placeholder="搜索文件名…"/>
         {recordMode === 'directory' && selected && (recentError ? <Notice error>{recentError}</Notice> : !recent && <Notice>正在读取目标接收目录…</Notice>)}
         {!receipts.length && (recordMode === 'sent' || !selected || recent) && <p class="empty">没有匹配的记录。</p>}
-        {receipts.map(row => <div class="recent-row" key={row.id}>
+        <div class="log-scroll">{receipts.map(row => <div class="log-row recent-row" key={row.id}>
           <span class="badge">{recordMode === 'sent' ? '已送达' : '文件'}</span>
           <div><strong class="file-name">{row.name}</strong><small>{row.node} · {formatSize(row.size)} · {new Date(row.time * 1000).toLocaleString()}</small></div>
         </div>)}
+        </div>
         {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
-      </section>
+      </div></section>
     </div>
   </section>;
 }

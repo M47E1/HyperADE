@@ -1,0 +1,50 @@
+
+import { getState, getListRevision, nodeAvailability, nodeIsOnline, observedRunning, selectCommander, threadKey, useStore } from './state';
+import { nodeRtt } from './hud';
+import type { AgentTarget, MeshAdapter } from './types';
+
+export type TopologyNode = ReturnType<typeof getState>['nodes'][number];
+export const cardId = (node: TopologyNode, agent: MeshAdapter) => threadKey({ node: node.id, adapter: agent.id }, '');
+export function openCommander(target: AgentTarget) {
+  const s = getState().selection;
+  if (s.node !== target.node || s.adapter !== target.adapter)
+    selectCommander({ ...target, workspace: '', thread: '' });
+  location.hash = '#commander';
+}
+const canRun = (node: TopologyNode, agent: MeshAdapter) => node.online !== false && agent.online !== false;
+export function useTopology() {
+  const state = useStore(s => s);
+  const { nodes, demo } = state;
+  const local = (demo ? undefined : nodes.find(n => n.id === state.mesh?.self?.id)) ?? nodes[0];
+  const remotes = nodes.filter(n => n !== local);
+  const online = nodes.filter(nodeIsOnline).length;
+  const working = new Set<string>();
+  const observed = new Set<string>();
+  for (const key of new Set([...state.threads.keys(), ...state.runningLists.keys()])) {
+    const running = observedRunning(state, key);
+    if (running === undefined) continue;
+    const [node, adapter] = JSON.parse(key) as [string, string];
+    const id = threadKey({ node, adapter }, '');
+    observed.add(id);
+    const owner = nodes.find(n => n.id === node);
+    const engine = owner?.adapters.find(a => a.id === adapter);
+    if (running && owner && engine && canRun(owner, engine)) working.add(id);
+  }
+  let showcased: string | undefined;
+  if (demo && !working.size && local) {
+    const codex = local.adapters.find(a => a.id === 'codex' && canRun(local, a));
+    if (codex) {
+      const id = cardId(local, codex);
+      if (!observed.has(id) && !getListRevision(state, { node: local.id, adapter: codex.id })) showcased = id;
+    }
+  }
+  const running = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && (working.has(cardId(n, a)) || showcased === cardId(n, a));
+  const simulated = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && showcased === cardId(n, a);
+  const pairedOnline = remotes.filter(nodeIsOnline);
+  const tsLink = demo ? 'SIM · 模拟路由' : pairedOnline.length ? ('对端在线 · RTT ' + nodeRtt(pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—')?.rtt_ms))
+    : remotes.length ? '尚无已确认在线的对端' : '等待配对';
+  return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), extensions: state.extensions,
+    icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated, meshOnline: demo ? online > 1 : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };
+}
+export type TopologyProps = { data: ReturnType<typeof useTopology>; onPair: () => void };
+export const availability = (node: TopologyNode) => nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms);

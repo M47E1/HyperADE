@@ -1,0 +1,61 @@
+
+import { useLayoutEffect, useRef, useState } from './kit';
+import { readAgent, errorText } from './api';
+import { Card } from './Effects';
+import { ArrowUpRight, ScanLine } from './IconsExtra';
+import { cardId, openCommander } from './topologyData';
+import type { TopologyNode } from './topologyData';
+import { agentDisplay } from './types';
+import type { AgentTarget, MeshAdapter } from './types';
+
+export function ProbeButton({ target }: { target: AgentTarget }) {
+  // Each node/adapter pair owns its result and request lifetime, including in popovers.
+  return <AgentProbe key={JSON.stringify([target.node, target.adapter])} target={target}/>;
+}
+
+function AgentProbe({ target }: { target: AgentTarget }) {
+  const active = useRef<AbortController>();
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState('');
+  useLayoutEffect(() => () => {
+    const task = active.current;
+    active.current = undefined;
+    task?.abort();
+  }, []);
+  async function probe() {
+    if (active.current) return;
+    const task = active.current = new AbortController();
+    setBusy(true); setResult('');
+    try {
+      const health = await readAgent(target, task.signal);
+      if (active.current === task && !task.signal.aborted)
+        setResult(health.online === true ? '代理在线' : health.online === false ? '代理离线' : '状态未报告');
+    } catch (error) {
+      if (active.current === task && !task.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
+        setResult(errorText(error));
+    } finally {
+      if (active.current === task) {
+        active.current = undefined;
+        setBusy(false);
+      }
+    }
+  }
+  return <><button type="button" class="chip" onClick={() => void probe()} disabled={busy}><ScanLine size={12}/>{busy ? '检测中…' : '实测'}</button>
+    {result && <small role="status">{result}</small>}</>;
+}
+export function AgentCard({ node, agent, active, simulated, demo, code }: {
+  node: TopologyNode; agent: MeshAdapter; active: boolean; simulated: boolean; demo: boolean; code: string;
+}) {
+  const target = { node: node.id, adapter: agent.id };
+  const offline = node.online === false || agent.online === false;
+  const running = active && !offline;
+  const state = offline ? '离线' : running ? (simulated ? '演示运行' : '已观测运行')
+    : demo || (node.online === true && agent.online === true) ? '待命' : '状态未知';
+  const features = [agent.capabilities?.models && '模型', agent.capabilities?.approvals && '审批', agent.capabilities?.media && '附件'].filter(Boolean);
+  return <Card id={cardId(node, agent)} family={agent.id} title={agentDisplay(agent.id, agent.display_name)} code={code}
+    sub={features.join(' · ') || node.name} active={running} status={state} onOpen={() => openCommander(target)}>
+    {running && <div class="agent-brief"><i/><span>{simulated ? 'SIM // 演示运行' : 'ACTIVE // 已观测运行'}</span></div>}
+    <div class="chips"><ProbeButton target={target}/>
+      <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>直达总指挥</button></div>
+  </Card>;
+}

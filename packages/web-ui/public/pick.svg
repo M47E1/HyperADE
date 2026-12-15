@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="4 2.75 56 56" fill="none">
+  <defs>
+    <linearGradient id="hade-l" x1="28" y1="7" x2="6" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#36aff4"/>
+      <stop offset="1" stop-color="#7757f5"/>
+    </linearGradient>
+    <linearGradient id="hade-r" x1="36" y1="7" x2="58" y2="54" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#11bfb8"/>
+      <stop offset="1" stop-color="#00977a"/>
+    </linearGradient>
+    <linearGradient id="hade-b" x1="15.5" y1="54.5" x2="48.5" y2="43.5" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e73d86"/>
+      <stop offset="1" stop-color="#f58bb4"/>
+    </linearGradient>
+  </defs>
+  <path d="M29.5 7L6 53L19.5 43.5L29 24.5Z" fill="url(#hade-l)"/>
+  <path d="M34.5 7L58 53L44.5 43.5L35 24.5Z" fill="url(#hade-r)"/>
+  <path d="M32 43.5L48.5 54.5H15.5Z" fill="url(#hade-b)"/>
+</svg>

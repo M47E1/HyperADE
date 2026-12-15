@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import test from 'node:test';
 import ts from 'typescript';
 import postcss from 'postcss';
@@ -14,9 +16,9 @@ const loadState = name => moduleUrl('state.ts', {
 }, source => source + '\n// ' + name).then(url => import(url));
 const runEffect = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {
-  let resolve;
-  const promise = new Promise(done => { resolve = done; });
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
 };
 const liveNodes = [
   { id: 'local', name: 'Workstation', online: true, drop_enabled: true, adapters: ['codex'] },
@@ -203,36 +205,243 @@ test('Drop separates receipts from the target directory even for the same file, 
   assert.match(airlockLabel('SeveralUnspacedCharacters'), /…$/);
 });
 
-test('topology beams stop at column and orb edges; overlapping mobile geometry draws no lines', async () => {
-  const { corridorBeams } = await viewFunctions('views/TopologyView.tsx', ['corridorBeams']);
-  const rect = (left, right, top) => ({ left, right, top, height: 140 });
-  const result = corridorBeams(rect(100, 1200, 50), rect(100, 430, 50), rect(540, 740, 80), rect(850, 1200, 50));
-  for (const [side, endpoints] of [[result.left, [330, 440]], [result.right, [750, 640]]]) {
-    const xs = [...side.matchAll(/[MLH]([\d.]+)/g)].map(m => +m[1]);
-    assert.equal(xs[0], endpoints[0]);
-    assert.equal(xs.at(-1), endpoints[1]);
-    assert.ok(xs.every(x => x >= Math.min(...endpoints) && x <= Math.max(...endpoints)));
+test('ported PCB paths land on card and orb edges with 45-degree miters', async () => {
+  const { beamGeo } = await viewFunctions('Effects.tsx', ['beamGeo']);
+  const box = (left, top, width, height) => ({ left, right: left + width, top, bottom: top + height, height });
+  const deck = box(100, 50, 1100, 550);
+  const left = box(100, 70, 310, 100);
+  const orb = box(540, 230, 130, 130);
+  const right = box(830, 100, 340, 110);
+  const leftPath = beamGeo({ from: 'agent-a', to: 'ts' }, left, orb, deck, false);
+  const rightPath = beamGeo({ from: 'ts', to: 'agent-b' }, orb, right, deck, false);
+  assert.deepEqual([leftPath.x, leftPath.tx, rightPath.x, rightPath.tx], [310, 440, 570, 730]);
+  const returning = beamGeo({ from: 'agent-b', to: 'ts' }, right, orb, deck, false);
+  assert.deepEqual([returning.x, returning.tx], [730, 570]);
+  for (const beam of [leftPath, rightPath, returning]) {
+    assert.ok(beam.d.startsWith('M ' + beam.x + ' ' + beam.y));
+    assert.ok(beam.d.endsWith('H ' + beam.tx));
+    let x = beam.x, y = beam.y, miters = 0;
+    for (const [, command, a, b] of beam.d.matchAll(/([HLV]) (-?[\d.]+)(?: (-?[\d.]+))?/g)) {
+      if (command === 'H') x = Number(a);
+      if (command === 'V') y = Number(a);
+      if (command === 'L') {
+        assert.ok(Math.abs(Math.abs(Number(a) - x) - Math.abs(Number(b) - y)) < .11, beam.d);
+        x = Number(a); y = Number(b); miters++;
+      }
+      assert.ok(x >= Math.min(beam.x, beam.tx) && x <= Math.max(beam.x, beam.tx), beam.d);
+    }
+    assert.ok(miters > 0);
   }
-  const mobile = rect(0, 390, 50);
-  assert.deepEqual(corridorBeams(mobile, mobile, rect(14, 132, 500), mobile), { left: '', right: '' });
+  // The mobile route mounts its separate constellation, never the PCB renderer.
+  const topology = await readFile(new URL('../src/views/TopologyView.tsx', import.meta.url), 'utf8');
+  assert.match(topology, /mobile \? <MobileHome [^>]+\/> : <div class="view-deck"/);
 });
 
-test('visual guardrails clip unit art at the bottom, bound the desktop editor and retain the narrow desktop shell header', async () => {
-  const css = postcss.parse(await readFile(new URL('../src/styles.css', import.meta.url), 'utf8'));
-  const styles = selector => {
+test('ported CSS keeps sprite breakouts, bounded editor, center navigation and no accent borders', async () => {
+  const load = name => readFile(new URL('../src/' + name, import.meta.url), 'utf8');
+  const [style, ops, reader, topology] = await Promise.all(['style.css', 'ops.css', 'replyReader.css', 'views/TopologyView.tsx'].map(load));
+  const css = postcss.parse(style + '\n' + ops + '\n' + reader);
+  const styles = (selector, atRule) => {
     const found = {};
     css.walkRules(rule => {
-      if (rule.selectors.includes(selector)) rule.walkDecls(({ prop, value }) => { found[prop] = value; });
+      if (rule.selectors.includes(selector) && (!atRule || rule.parent.params === atRule))
+        rule.walkDecls(({ prop, value }) => { found[prop] = value; });
     });
     return found;
   };
-  const art = styles('.unit .character');
-  assert.deepEqual([art.bottom, art.top, art.width, art['max-width'], art.height, art.overflow],
-    ['0', 'auto', '112px', '28%', 'calc(100% + 12px)', 'hidden']);
-  assert.equal(styles('.unit .character img')['object-position'], 'center bottom');
-  assert.equal(styles('.beams')['z-index'], '0');
-  assert.equal(styles('.commander .composer textarea')['max-height'], 'clamp(72px,22vh,180px)');
-  assert.equal(styles('.compose-actions').flex, 'none');
-  assert.equal(styles('.statusline').display, 'none');
+  assert.equal(styles('.strip .character').width, '22%');
+  assert.equal(styles('.strip .character')['object-position'], 'center bottom');
+  assert.equal(styles('.stage .character').width, '32%');
+  assert.equal(styles('.stage .character').bottom, '0');
+  assert.equal(styles('.stage .character').top, '-18px');
+  assert.equal(styles('.beams')['pointer-events'], 'none');
+  assert.equal(styles('.cmd-dock .cmd-input-wrap textarea')['max-height'], 'clamp(72px,22vh,180px)');
+  assert.equal(styles('.cmd-dock .compose-actions').flex, 'none');
   assert.equal(styles('.desktop-shell:has(.war-deck[data-chat=true]) .top')['min-height'], '34px');
+  assert.match(styles('.mobile-tabs')['grid-template-columns'], /var\(--tab-count,3\)/);
+  assert.equal(styles('.mobile-tabs button.is-center-cmd .nav-ico')['border-radius'], '50%');
+  assert.doesNotMatch(style + ops + reader, /\bborder-(?:left|inline-start)\b/i);
+  assert.doesNotMatch(topology, /\b(?:ops|replyReader)\.css\b/);
+});
+
+const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
+
+test('probe state is scoped to node and adapter, aborts on unmount and ignores late results', async t => {
+  const calls = [];
+  let fiber;
+  globalThis.__reviewProbe = {
+    useState(initial) {
+      const frame = fiber, i = frame.cursor++;
+      frame.values[i] ??= initial;
+      return [frame.values[i], value => { frame.values[i] = value; }];
+    },
+    useRef() {
+      const i = fiber.cursor++;
+      return fiber.values[i] ??= { current: undefined };
+    },
+    useLayoutEffect(effect) { fiber.effect ??= effect; },
+    readAgent(target, signal) {
+      const call = { ...deferred(), target, signal };
+      calls.push(call);
+      return call.promise;
+    },
+    errorText: error => String(error),
+    ScanLine: () => null,
+  };
+  t.after(() => { delete globalThis.__reviewProbe; });
+  // Keep the actual keyed component and callbacks; the harness supplies only hooks and the API.
+  const { ProbeButton } = await import(await moduleUrl('UnitCards.tsx', { 'preact/jsx-runtime': jsx }, source => {
+    const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    return 'const {useState,useRef,useLayoutEffect,readAgent,errorText,ScanLine}=globalThis.__reviewProbe;\n'
+      + tree.statements.filter(node => ['ProbeButton', 'AgentProbe'].includes(node.name?.text)).map(node => node.getText(tree)).join('\n');
+  }));
+  function render(target) {
+    const keyed = ProbeButton({ target });
+    if (fiber?.key !== keyed.key) {
+      fiber?.cleanup?.();
+      fiber = { key: keyed.key, values: [] };
+    }
+    fiber.cursor = 0;
+    const [button, status] = keyed.type(keyed.props).props.children;
+    fiber.cleanup ??= fiber.effect?.();
+    return { busy: button.props.disabled, status: status?.props?.children, click: button.props.onClick };
+  }
+  const a = { node: 'local', adapter: 'codex' };
+  const b = { node: 'local', adapter: 'agy-acp' };
+  const c = { node: 'peer', adapter: 'agy-acp' };
+  render(a).click();
+  assert.equal(render(a).busy, true);
+  const switched = render(b);
+  assert.equal(calls[0].signal.aborted, true);
+  assert.equal(switched.busy, false);
+  switched.click();
+  calls[0].resolve({ online: false }); // Transport may complete despite abort.
+  await runEffect();
+  assert.equal(render(b).busy, true);
+  assert.equal(render(b).status, undefined);
+  calls[1].resolve({ online: true });
+  await runEffect();
+  assert.equal(render(b).status, '代理在线');
+  assert.equal(render(c).status, undefined);
+  render(c).click();
+  calls[2].reject(new DOMException('cancelled', 'AbortError'));
+  await runEffect();
+  assert.equal(render(c).busy, false);
+  assert.equal(render(c).status, undefined);
+  render(c).click();
+  fiber.cleanup();
+  assert.equal(calls[3].signal.aborted, true);
+});
+
+test('explicit node or adapter offline vetoes stale running observations, including graph edges', async t => {
+  setLocation(t);
+  const stateUrl = await moduleUrl('state.ts', {
+    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+  }, source => source + '\n// review: offline topology');
+  const state = await import(stateUrl);
+  const fixtureStateUrl = dataModule('export * from ' + JSON.stringify(stateUrl) +
+    '; import { getState } from ' + JSON.stringify(stateUrl) + '; export const useStore = select => select(getState());');
+  const hudUrl = dataModule('export const nodeRtt = ms => ms == null ? "—" : ms + " ms";');
+  const topologyUrl = await moduleUrl('topologyData.ts', { './state': fixtureStateUrl, './hud': hudUrl });
+  const { useTopology } = await import(topologyUrl);
+  const { meshGraph } = await import(await moduleUrl('meshGraph.ts', {
+    './state': fixtureStateUrl, './types': typesUrl, './topologyData': topologyUrl,
+  }));
+  let offline = false;
+  const fixture = [
+    { id: 'local', name: 'Workstation', online: true, adapters: [{ id: 'codex', online: true }, { id: 'agy-acp', online: true }] },
+    { id: 'peer', name: 'Laptop', online: true, adapters: [{ id: 'codex', online: true }, { id: 'claude-code', online: true }] },
+  ];
+  t.mock.method(globalThis, 'fetch', async () => mesh(offline ? [
+    { ...fixture[0], online: false },
+    { ...fixture[1], adapters: [{ id: 'codex', online: false }, fixture[1].adapters[1]] },
+  ] : fixture));
+  await state.refreshMesh();
+  const keys = ['local', 'peer'].map(node => ({ node, adapter: 'codex' }));
+  for (const target of keys) state.observeThreadList(target, [{ id: 'thread', title: 'fixture', running: true }],
+    state.eventVersion(), state.getState().epoch);
+  assert.equal(useTopology().observedCount, 2);
+  offline = true;
+  await state.refreshMesh();
+  for (const target of keys) assert.equal(state.observedRunning(state.getState(), state.threadKey(target, 'thread')), true);
+  const data = useTopology();
+  assert.equal(data.observedCount, 0);
+  for (const node of data.nodes) assert.equal(data.running(node, node.adapters[0]), false);
+  for (const mobile of [false, true]) {
+    const graph = meshGraph(data, mobile);
+    assert.equal(graph.edges.filter(edge => edge.live).length, 0);
+    if (mobile) assert.deepEqual(graph.nodes.filter(n => n.agent).map(n => n.label), ['Codex', 'Agy', 'Codex', 'Claude']);
+    else assert.ok(graph.nodes.filter(n => n.host).every(n => n.y >= 155 && n.y <= 185));
+  }
+});
+
+test('only operational routes lock the shell; Commander and its mobile alerts stack in bounded flex columns', async () => {
+  const { shellMode } = await viewFunctions('App.tsx', ['shellMode']);
+  assert.equal(shellMode('theme'), '');
+  assert.equal(shellMode('ext/example/0'), '');
+  assert.equal(shellMode('topology'), ' is-topology');
+  assert.equal(shellMode('commander'), ' is-commander is-ops');
+  assert.equal(shellMode('drop'), ' is-ops');
+  const load = f => readFile(new URL('../src/' + f, import.meta.url), 'utf8');
+  const [app, style, ops, controls, drop] = await Promise.all(['App.tsx', 'style.css', 'ops.css', 'controls.css', 'views/DropView.tsx'].map(load));
+  assert.match(app, /class=\{'app' \+ shellMode\(tab\)/);
+  const css = postcss.parse([style, ops, controls].join('\n'));
+  const property = (selector, prop) => {
+    let value;
+    css.walkRules(rule => {
+      if (rule.selectors.includes(selector)) rule.walkDecls(prop, decl => { value = decl.value; });
+    });
+    return value;
+  };
+  assert.doesNotMatch(style, /main>:not\(\.commander\)/);
+  for (const [prop, value] of Object.entries({ flex: '1', 'min-height': '0', display: 'flex', 'flex-direction': 'column' })) {
+    assert.equal(property('.commander-page', prop), value);
+  }
+  assert.equal(property('.app.is-mobile.is-commander main', 'display'), 'flex');
+  assert.equal(property('.app.is-mobile.is-commander main', 'flex-direction'), 'column');
+  assert.equal(property('.is-topology main', 'overflow-y'), 'auto');
+  assert.equal(property('.cmd-chat-title', 'text-overflow'), 'ellipsis');
+  assert.equal(property('.cmd-dock .compose-actions button', 'white-space'), 'nowrap');
+  assert.equal(property('.job-stack', 'overflow'), 'auto');
+  assert.match(drop, /class="job-stack stack"[\s\S]*?\{jobs\.map/);
+  assert.match(drop, /class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none"/);
+});
+
+test('desktop and mobile landing module graphs stay under the gzip budget without loading portrait ripples', async t => {
+  const { build } = await import('vite');
+  const result = await build({
+    root: fileURLToPath(new URL('..', import.meta.url)),
+    configLoader: 'runner',
+    logLevel: 'silent',
+    build: { write: false },
+  });
+  const output = new Map(result.output.map(asset => [asset.fileName, asset.type === 'chunk' ? asset.code : asset.source]));
+  const manifest = JSON.parse(output.get('.vite/manifest.json'));
+  const entry = [...output.get('index.html').matchAll(/(?:src|href)="\/([^"]+\.(?:js|css))"/g)].map(match => match[1]);
+  assert.ok(entry.some(file => file.endsWith('.js')) && entry.some(file => file.endsWith('.css')));
+  const topology = 'src/views/TopologyView.tsx', mobileHome = 'src/MobileHome.tsx';
+  assert.match(manifest[topology]?.file, /^assets\/TopologyView[-.]/);
+  assert.ok(manifest['src/rippleCore.js']?.isDynamicEntry);
+  function landing(routes) {
+    const files = new Set(entry), visited = new Set();
+    function visit(key) {
+      if (visited.has(key)) return;
+      visited.add(key);
+      const chunk = manifest[key];
+      assert.ok(chunk, key);
+      for (const file of [chunk.file, ...(chunk.css ?? [])]) files.add(file);
+      for (const key of chunk.imports ?? []) visit(key);
+    }
+    routes.forEach(visit);
+    return files;
+  }
+  const desktop = landing([topology]);
+  const mobile = landing([topology, mobileHome]);
+  assert.ok([...mobile].some(file => /^assets\/meshGraph[-.]/.test(file)), 'count the shared graph dependency');
+  for (const [name, files] of [['Desktop Entry+TopologyView', desktop], ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobile]]) {
+    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|DesktopCloud|ops|replyReader)-/);
+    const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
+    t.diagnostic(name + ' gzip (level 6): ' + bytes + ' bytes');
+    assert.ok(bytes < 61_440, name + ': ' + bytes + ' >= 61440');
+  }
 });

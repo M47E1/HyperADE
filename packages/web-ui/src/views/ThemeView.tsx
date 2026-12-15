@@ -1,11 +1,14 @@
 import { useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
-import { AgentIcon, CheckIcon, UploadIcon } from '../icons';
+import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
 import { getState, mutateTheme, refreshExtensions, useStore } from '../state';
 import { commercial, presets, spriteFamily, spriteModels } from '../types';
 import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
+import { RefreshButton } from '../RefreshButton';
+import { RefreshCw } from '../IconsExtra';
+import './theme.css';
 
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
@@ -52,7 +55,7 @@ export default function ThemeView() {
     }, '自定义图片已上传。');
   }
 
-  return <section class="page stack">
+  return <section class="theme-page stack">
     <PageHeading index="THEME / VISUAL SYSTEM" title="主题外观">切换作战室配色，或上传自己的壁纸和节点图标。</PageHeading>
     {readError && <Notice error>{readError}</Notice>}
     {error && <Notice error>{error}</Notice>}
@@ -110,7 +113,7 @@ export default function ThemeView() {
           <button type="button" disabled={disabled || !wallpaper} onClick={() =>
             save(wall === 'global' ? { wallpaper_url: null } : { wallpapers: { [wall]: null } })}>清除壁纸</button>
         </div>
-        <small>清除专属壁纸后使用全局壁纸；两者都未设置时显示光学网格。</small>
+        <small>清除专属壁纸后使用全局壁纸；两者都未设置时显示主题渐变。</small>
         <label class="field"><span>图标所属节点</span><select value={node?.id ?? ''} disabled={disabled || !node} onChange={event => setSelected(event.currentTarget.value)}>
           {!node && <option value="">暂无节点</option>}
           {nodes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -123,19 +126,31 @@ export default function ThemeView() {
               const file = input.files?.[0]; if (file && node) upload('node_icon', file, node.id); input.value = '';
             }}/>
           </label>
+          <button type="button" disabled={disabled || !node || !theme.node_icons?.[node.id]} onClick={() => {
+            if (!node) return;
+            void change(async () => {
+              const icons = { ...getState().theme.node_icons };
+              delete icons[node.id];
+              const next = await writeTheme({ node_icons: icons });
+              if (next.node_icons?.[node.id]) throw new Error('该图标由网关自动发现，不能从外观页清除。');
+              return next;
+            }, '已清除自定义节点图标。');
+          }}>清除节点图标</button>
         </div>
       </section>
     </div>
     <section class="panel stack">
-      <header class="row spread wrap"><h2>扩展状态</h2>{!demo && <button type="button" disabled={extensionsLoading || !ready}
-        onClick={() => void refreshExtensions()}>{extensionsLoading ? '读取中…' : '重新读取'}</button>}</header>
+      <header class="row spread wrap"><h2>扩展 API v1</h2>{!demo && <RefreshButton disabled={extensionsLoading || !ready}
+        onClick={() => void refreshExtensions()}><RefreshCw size={13}/>{extensionsLoading ? '读取中…' : '重新读取'}</RefreshButton>}</header>
       {demo ? <Notice>LIVE DEMO 不加载真实扩展。</Notice> : <>
         {extensionsError && <Notice error>{extensionsError}</Notice>}
-        {extensions.length ? <ul class="extension-status stack">{extensions.map((ext, index) => <li class="row spread wrap" key={`${ext.id}/${index}`}>
-          <div><strong>{ext.name}</strong><br/><small>{ext.id} · {ext.version || '—'} · {ext.target} · {ext.ui?.slots?.length ?? 0} 个界面插槽</small></div>
-          <div class="row wrap"><span class={`badge ${ext.status === 'error' ? 'danger' : 'good'}`}>{ext.status === 'error' ? '加载失败' : '已启用'}</span>
-            {ext.status === 'error' && ext.error && <code>{ext.error}</code>}</div>
-        </li>)}</ul> : !extensionsLoading && !extensionsError && <p class="muted">未加载外部扩展 — 零额外开销</p>}
+        {extensions.length ? <div class="extension-table"><table><thead><tr><th>扩展</th><th>目标 / 插槽</th><th>状态</th></tr></thead>
+          <tbody>{extensions.map((ext,index) => <tr key={ext.id + '/' + index}>
+            <td><strong>{ext.name}</strong><br/><small>{ext.id} · {ext.version || '—'}</small></td>
+            <td>{ext.target} · {ext.ui?.slots?.length ?? 0}</td>
+            <td><span class={'badge ' + (ext.status === 'error' ? 'danger' : 'good')}>{ext.status === 'error' ? '加载失败' : '已启用'}</span>
+              {ext.status === 'error' && ext.error && <code>{ext.error}</code>}</td>
+          </tr>)}</tbody></table></div> : !extensionsLoading && !extensionsError && <p class="muted">未加载外部扩展 — 零额外开销</p>}
       </>}
     </section>
   </section>;

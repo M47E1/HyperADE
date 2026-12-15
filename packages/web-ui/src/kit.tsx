@@ -1,0 +1,64 @@
+import {Component,options,type ComponentType,type JSX} from 'preact'
+import {useEffect,useState} from 'preact/hooks'
+export {Component}
+export type {ComponentChildren as ReactNode,JSX} from 'preact'
+export {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks'
+
+// Match React DOM semantics for boolean data-*/aria-* and camelCase SVG presentation attrs (zero compat bundle cost).
+const SVG_ATTR=/^(?:stroke|fill|text|font|letter)[A-Z]/
+const prevVnode=options.vnode
+options.vnode=v=>{
+ if(typeof v.type==='string'&&v.props){
+  const p=v.props as Record<string,unknown>
+  for(const k of Object.keys(p)){
+   const val=p[k]
+   if(typeof val==='boolean'&&(k.startsWith('data-')||k.startsWith('aria-')))p[k]=String(val)
+   else if(SVG_ATTR.test(k)){
+    p[k.replace(/[A-Z]/g,m=>'-'+m.toLowerCase())]=val
+    delete p[k]
+   }
+  }
+ }
+ prevVnode?.(v)
+}
+
+export type CSSProperties=JSX.CSSProperties
+export type MouseEvent<T extends EventTarget=HTMLElement>=JSX.TargetedMouseEvent<T>
+export type PointerEvent<T extends EventTarget=HTMLElement>=JSX.TargetedPointerEvent<T>
+export type FormEvent<T extends EventTarget=HTMLFormElement>=JSX.TargetedSubmitEvent<T>
+export type SVGProps<T extends EventTarget=SVGSVGElement>=JSX.SVGAttributes<T>
+
+export function memo<P>(Comp:ComponentType<P>):ComponentType<P>{return Comp}
+
+export function useMedia(query:string){
+ const mq=window.matchMedia(query)
+ const [on,set]=useState(()=>mq.matches)
+ useEffect(()=>{
+  const cb=()=>set(mq.matches)
+  set(mq.matches)
+  mq.addEventListener('change',cb)
+  return()=>mq.removeEventListener('change',cb)
+ },[query])
+ return on
+}
+
+export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>):ComponentType<P>{
+ let loaded:ComponentType<P>|null=null
+ let pending:Promise<ComponentType<P>>|null=null
+ return function Lazy(props:P){
+  const [Comp,setComp]=useState<ComponentType<P>|null>(()=>loaded)
+  const [failed,setFailed]=useState(false)
+  const [attempt,retry]=useState(0)
+  useEffect(()=>{
+   if(loaded){if(Comp!==loaded)setComp(()=>loaded);return}
+   let alive=true
+   setFailed(false)
+   if(!pending)pending=loader().then(c=>{loaded=c;return c},err=>{pending=null;throw err})
+   void pending.then(c=>{if(alive){setFailed(false);setComp(()=>c)}},()=>{if(alive)setFailed(true)})
+   return()=>{alive=false}
+  },[attempt])
+  if(Comp)return <Comp {...props}/>
+  if(failed)return <div className="empty-note" role="alert">模块加载失败 <button type="button" onClick={()=>retry(n=>n+1)}>重试</button></div>
+  return null
+ }
+}

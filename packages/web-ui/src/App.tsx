@@ -4,20 +4,22 @@ import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { errorText, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
-import { Emblem, nodeRtt } from './hud';
-import { PaletteIcon, RadarIcon, TerminalIcon, UploadIcon } from './icons';
+import { Emblem } from './hud';
+import { useMedia } from './kit';
+import { native, titleMouse, WindowControls, post } from './native';
+import { Check, CmdIcon, Send, TopoIcon } from './icons';
+import { PaletteIcon } from './openIcons';
 import { changeDemo, connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
-  syncTab, telemetry, useStore, waitingElsewhere } from './state';
-import { presets, tabs, wallpaperFor } from './types';
-import type { CoreTab, Preset } from './types';
+  syncTab, useStore, waitingElsewhere } from './state';
+import { presets, wallpaperFor } from './types';
+import type { CoreTab, Preset, Tab } from './types';
 import { Notice, themeAsset } from './ui';
 
-const webview = (window as Window & { chrome?: { webview?: { postMessage(message: string): void } } }).chrome?.webview;
-const windowActions = [['minimize', '最小化', '−'], ['maximize', '最大化或还原', '□'], ['close', '关闭', '×']] as const;
+const coreTabs = ['topology', 'commander', 'drop'] as const;
 const routes = {
-  topology: { label: '拓扑大屏', icon: RadarIcon, view: lazy(() => import('./views/TopologyView')) },
-  commander: { label: '总指挥', icon: TerminalIcon, view: lazy(() => import('./views/CommanderView')) },
-  drop: { label: '文件投递', icon: UploadIcon, view: lazy(() => import('./views/DropView')) },
+  topology: { label: '多机拓扑图', short: '拓扑', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
+  commander: { label: '总指挥', short: '总指挥', icon: CmdIcon, view: lazy(() => import('./views/CommanderView')) },
+  drop: { label: '文件传输口', short: '传文件', icon: Send, view: lazy(() => import('./views/DropView')) },
   theme: { label: '主题外观', icon: PaletteIcon, view: lazy(() => import('./views/ThemeView')) },
 };
 
@@ -31,28 +33,14 @@ class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?:
   }
 }
 
-function Statusline() {
-  const [clock, setClock] = useState(() => new Date());
-  const online = useStore(state => telemetry(state).online);
-  const running = useStore(state => telemetry(state).running);
-  const pending = useStore(state => state.pendingApprovals);
-  const demo = useStore(state => state.demo);
-  const hubRtt = useStore(state => state.hubRtt);
-  const connection = useStore(state => state.connection);
-  useEffect(() => {
-    const timer = setInterval(() => setClock(new Date()), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  return <div class="statusline">
-    <div><span class="sig-bars" aria-hidden="true"><i/><i/><i/><i/></span><b>{demo ? 'LIVE DEMO · SIM' : 'MESH TELEMETRY'}</b></div>
-    <span class="mission-pill">{online} 在线 · {running} 已观测运行 · {pending} 待审批</span>
-    <div><time>{clock.toLocaleTimeString('zh-CN', { hour12: false })}</time>
-      <span>{connection === 'live' ? '已连接' : connection === 'offline' ? '重连中' : '连接中'}</span>
-      <span>{demo ? 'SIM' : `HUB RTT ${nodeRtt(connection === 'offline' ? undefined : hubRtt)}`}</span></div>
-  </div>;
+export function shellMode(tab: Tab) {
+  if (tab === 'topology') return ' is-topology';
+  if (tab === 'commander') return ' is-commander is-ops';
+  return tab === 'drop' ? ' is-ops' : '';
 }
 
 export default function App() {
+  const mobile = useMedia('(max-width:890px)');
   const tab = useStore(state => state.tab);
   const theme = useStore(state => state.theme);
   const ready = useStore(state => Boolean(state.mesh));
@@ -126,47 +114,63 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = preset;
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', presets[preset].bg);
-    webview?.postMessage(preset === 'light' ? 'theme:light' : 'theme:dark');
+    post(preset === 'light' ? 'theme:light' : 'theme:dark');
   }, [preset]);
 
-  return <div class={webview ? 'shell desktop-shell' : 'shell'} style={wallpaper ? { '--art': `url("${wallpaper}")` } : undefined}>
+
+  useEffect(() => {
+    const style = document.documentElement.style;
+    if (wallpaper) style.setProperty('--art', 'url("' + wallpaper + '")');
+    else style.removeProperty('--art');
+    return () => style.removeProperty('--art');
+  }, [wallpaper]);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!mobile || !viewport) return;
+    const root = document.documentElement;
+    const size = () => {
+      root.classList.toggle('is-vv-kbd', window.innerHeight - viewport.height > 140);
+      root.style.setProperty('--vv-h', viewport.height + 'px');
+      root.style.setProperty('--vv-top', viewport.offsetTop + 'px');
+    };
+    viewport.addEventListener('resize', size); viewport.addEventListener('scroll', size); size();
+    return () => { viewport.removeEventListener('resize', size); viewport.removeEventListener('scroll', size);
+      root.classList.remove('is-vv-kbd'); root.style.removeProperty('--vv-h'); root.style.removeProperty('--vv-top'); };
+  }, [mobile]);
+
+  const nav = (compact = false) => <nav class={compact ? 'mobile-tabs' : undefined}
+    style={compact ? { '--tab-count': coreTabs.length + navSlots.length } : undefined} aria-label="主页面">
+    {coreTabs.map(id => {
+      const { label, short, icon: Icon } = routes[id];
+      return <button type="button" key={id} class={compact && id === 'commander' ? 'is-center-cmd' : undefined}
+        aria-label={label} aria-current={tab === id ? 'page' : undefined} onClick={() => { location.hash = '#' + id; }}>
+        <span class="nav-ico"><Icon/></span><span>{compact ? short : label}</span>
+        {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={pending + ' 项待审批'}>{pending}</b>}
+      </button>;
+    })}
+    {navSlots.map(({ key, ext, slot }) => <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
+      onClick={() => { location.hash = '#' + key; }}><span class="nav-ico"><Emblem/></span><span>{slot.label || ext.name}</span></button>)}
+  </nav>;
+
+  return <div class={'app' + shellMode(tab)
+    + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>跳到正文</a>
-    <header class="top">
-      <a class="brand" href="#topology"><Emblem/><b>Hyper <span>ADE</span></b></a>
-      <nav class="navigation" aria-label="主导航">
-        {tabs.map(id => {
-          const { label, icon: Icon } = routes[id];
-          return <a key={id} href={`#${id}`} aria-current={id === tab ? 'page' : undefined}><Icon/><span>{label}</span>
-            {id === 'commander' && pending > 0 && <small class="nav-count" aria-label={`${pending} 项待审批`}>{pending}</small>}</a>;
-        })}
-        {navSlots.map(({ key, ext, slot }) => <a key={key} href={`#${key}`} aria-current={key === tab ? 'page' : undefined}>
-          <Emblem/><span>{slot.label || ext.name}</span></a>)}
-      </nav>
+    <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.3.0</small></a>
+      {!mobile && nav()}
       <div class="top-right">
         <div class="theme-switch" role="group" aria-label="主题预设">
-          {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={`theme-dot ${id}`}
+          {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
             aria-label={presets[id].label} title={presets[id].label} aria-pressed={id === preset} disabled={!ready || switching || themeBusy}
-            onClick={() => void chooseTheme(id)}/>)}
+            onClick={() => void chooseTheme(id)}>{preset === id && <Check size={10}/>}</button>)}
         </div>
+        <a class="appearance-button" href="#theme" title="外观与扩展" aria-label="外观与扩展" aria-current={tab === 'theme' ? 'page' : undefined}><PaletteIcon/></a>
         <button type="button" class="demo-toggle" aria-pressed={demo} disabled={!ready || switching || writes > 0}
           onClick={() => void changeDemo()}>LIVE DEMO <b>{switching ? '…' : demo ? 'ON' : 'OFF'}</b></button>
-        {webview && <div class="window-controls" role="group" aria-label="窗口控制">
-          <span class="window-grip" title="拖动窗口" aria-hidden="true" onPointerDown={event => {
-            if (event.button === 0) { event.preventDefault(); webview.postMessage('drag'); }
-          }}>⠿</span>
-          {windowActions.map(([action, label, icon]) => <button key={action} type="button" title={label} aria-label={label}
-            onClick={() => webview.postMessage(action)}>{icon}</button>)}
-        </div>}
       </div>
+      <WindowControls/>
     </header>
-    <div class="shell-body">
-      {tab === 'topology' && <section class="mast"><div class="mast-ruler" aria-hidden="true"/><div>
-        <div class="eyebrow"><span>///</span> CONTROL ROOM</div>
-        <h1>Hyper<span>ADE</span> 作战控制室</h1>
-        <p>多节点协同 <span>·</span> MESH COMMAND &amp; RELAY</p>
-      </div><div class="edition"><small>OPEN CORE</small><b>03</b><small>WARROOM HUD</small></div></section>}
-      <Statusline/>
-      <main id="main" tabIndex={-1} class="main-area">
+    <main id="main" tabIndex={-1}>
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>另有会话待审批 · 前往查看</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>重新连接</button></div>}
@@ -175,7 +179,7 @@ export default function App() {
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
             : <Notice>扩展标签页暂不可用。<a href="#topology">返回拓扑</a></Notice>}
         </ViewBoundary>}
-      </main>
-    </div>
+    </main>
+    {mobile && nav(true)}
   </div>;
 }

@@ -1,16 +1,22 @@
 import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
-import { AgentIcon, SendIcon, StopIcon } from '../icons';
-import { Portrait } from '../hud';
+import { AgentIcon, SendIcon, StopIcon } from '../openIcons';
+import { Art } from '../Art';
+import { SegmentedSwitch } from '../SegmentedSwitch';
+import { RefreshButton } from '../RefreshButton';
+import { RefreshCw } from '../IconsExtra';
+import '../ops.css';
+import '../replyReader.css';
 import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
-import { agentDisplay } from '../types';
+import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../ui';
 import { SegDigits } from './SegDigits';
 import { nodeIsOnline, observeThreadList, observedRunning, telemetry } from '../state';
-import { Artifacts, Markdown, useArtifactPreview } from './Markdown';
+import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
+import { ReplyReader } from '../ReplyReader';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
@@ -30,12 +36,12 @@ function readChoice(key: string): ModelChoice {
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
-const MessageRow = memo(({ role, text, target, label, preview }: Pick<Message, 'role' | 'text'> & {
-  target: AgentTarget; label: string; preview: (url: string, label: string) => void;
-}) => <article class={`message ${role === 'user' ? 'user-message' : ''}`}>
-  {role === 'assistant' && <Portrait adapter={target.adapter} className="msg-ava-pop"/>}
+const MessageRow = memo(({ role, text, target, label, preview, streaming }: Pick<Message, 'role' | 'text'> & {
+  target: AgentTarget; label: string; streaming: boolean; preview: (url: string, label: string) => void;
+}) => <article data-role={role}>
+  {role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
   <div class="msg-body"><span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : label}</span>
-    {role === 'assistant' ? <Markdown text={text} node={target.node} preview={preview}/> : <div class="prose-line">{text}</div>}</div>
+    {role === 'assistant' ? <ReplyReader text={text} node={target.node} preview={preview} streaming={streaming}/> : <div class="prose-line">{text}</div>}</div>
 </article>);
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
@@ -371,10 +377,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   }
 
   return <>
-    <div class="commander war-deck" data-chat={showChat ? 'true' : 'false'}>
+    <div class={showChat ? 'commander war-deck chat-open' : 'commander war-deck'} data-chat={showChat ? 'true' : 'false'}>
       <aside class="panel history cmd-index stack">
-        <div class="cmd-hero"><Portrait adapter={target.adapter} mood={running ? 'full' : undefined} className="pop-bust"/>
-          <div><small class="eyebrow">/// ACTIVE CHANNEL</small><h2>{label}</h2><span class="muted">{unavailable ? '代理离线' : '会话与项目'}</span></div></div>
+        <div class={running ? 'cmd-hero is-active' : 'cmd-hero'}><Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
+          <div class="cmd-hero-copy"><small>/// ACTIVE CHANNEL</small><strong>{label}</strong><span class="muted">{unavailable ? '代理离线' : '会话与项目'}</span></div></div>
         <div class="field"><label for="commander-workspace">工作区</label>
           <div class="row workspace-tools">
             <select id="commander-workspace" value={selection.workspace} disabled={Boolean(busy)} onChange={event => selectCommander({ ...selection, workspace: event.currentTarget.value, thread: '' })}>
@@ -394,10 +400,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
             onInput={event => setSearch(event.currentTarget.value)}/>
           <div class="row spread history-tools">
             <button type="button" disabled={Boolean(busy)} onClick={() => choose('')} class={!thread ? 'selected' : ''}>新会话</button>
-            <button type="button" onClick={() => setListRefresh(value => value + 1)}>刷新列表</button>
+            <RefreshButton onClick={() => setListRefresh(value => value + 1)}><RefreshCw size={13}/>刷新列表</RefreshButton>
           </div>
           {listError ? <Notice error>{listError}</Notice> : !page ? <p class="muted">正在读取会话…</p> : null}
-          <div class="thread-list">
+          <div class="thread-list cmd-threads">
             {groups.map(([id, group]) => <div class="thread-rows" key={id}>
               {byProject && <h3>{workspaces.find(workspace => workspace.id === id)?.name || (id ? '其他项目' : '未归档')}</h3>}
               {group.map(row => <button key={row.id} type="button" disabled={Boolean(busy)} aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
@@ -410,12 +416,12 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
         </div>
       </aside>
       <section class="panel conversation cmd-chat" aria-label="消息区">
-        <header class="row spread conversation-header"><button class="chat-back" type="button" onClick={() => setShowChat(false)}>‹ 返回</button>
-          <h2>{live.detail?.title || listedThread?.title || (thread ? '会话详情' : '新会话')}</h2>
+        <header class="row spread conversation-header"><button class="cmd-back" type="button" onClick={() => setShowChat(false)}>‹ 返回</button>
+          <h2 class="cmd-chat-title">{live.detail?.title || listedThread?.title || (thread ? '会话详情' : '新会话')}</h2>
           {demo && <span class="badge chat-demo">LIVE DEMO</span>}
           <span class="badge"><i class={running && !unavailable ? 'dot online' : 'dot'}/>{unavailable ? '代理离线' : running ? '运行中' : (health?.online ?? agent?.online) === true ? '在线 · 待命' : '状态未知'}</span>
         </header>
-        <div class="feed stack" ref={feed} onScroll={event => {
+        <div class="cmd-turns" ref={feed} onScroll={event => {
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
@@ -424,7 +430,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           </div>}
           {loading && !live.detail && <Notice>正在读取消息…</Notice>}
           {!rows.length && !loading && !detailError && <div class="empty">{thread ? '还没有消息。' : '输入第一条指令，开启会话。'}</div>}
-          {rows.map((row, index) => <MessageRow key={index} role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
+          {rows.map((row, index) => <MessageRow key={key + ':' + index} streaming={running && index === rows.length - 1} role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
             await answerApproval(target, thread, approval.request_id, decision);
@@ -432,7 +438,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           })}/>)}
           {live.error && <Notice error>{live.error}</Notice>}
         </div>
-        <form class="composer stack" onSubmit={event => { event.preventDefault(); send(); }}
+        <div class="cmd-dock"><form class="composer stack" onSubmit={event => { event.preventDefault(); send(); }}
           onDragOver={event => {
             if (!event.dataTransfer?.types.includes('Files')) return;
             event.preventDefault();
@@ -451,7 +457,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
             {quickPrompts.map(prompt => <button key={prompt} type="button" class="pill" disabled={blocked || (running && !steer)}
               onClick={() => setDraft(value => value.trim() ? `${value}${/\s$/.test(value) ? '' : '\n'}${prompt}` : prompt)}>{prompt}</button>)}
           </div>
-          <textarea rows={3} value={draft} aria-label="输入指令" placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : '输入指令…'}
+          <div class="cmd-input-wrap"><div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div><textarea rows={1} value={draft} aria-label="输入指令" placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : '输入指令…'}
             aria-describedby={restart ? 'steer-restart-hint' : undefined}
             disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
             onPaste={event => {
@@ -461,7 +467,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
               if (!event.clipboardData.getData('text/plain')) event.preventDefault();
               void addFiles(images);
             }}
-            onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
+            onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/></div>
           {!!attachments.length && <div class="row wrap" role="group" aria-label="已选附件">
             {attachments.map(row => <button key={row.media_id} type="button" class="pill attachment-pill"
               disabled={Boolean(busy)} title={row.name} aria-label={`移除附件 ${row.name}（${attachmentSize(row.size)}）`}
@@ -509,7 +515,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
             </div>
           </div>
           {restart ? <small id="steer-restart-hint">将中止本轮并携上下文续发</small> : <small>Ctrl / ⌘ + Enter 发送</small>}
-        </form>
+        </form></div>
       </section>
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
@@ -552,15 +558,15 @@ export default function CommanderView() {
   const roster = nodes.filter(row => row.adapters.length);
   return <section class="page commander-page stack">
     <header class="war-banner">
-      <Portrait adapter={adapter} className="pop-bust"/>
-      <div><span class="eyebrow">/// COMMANDER</span><h1>作战总指挥</h1></div>
+      {adapter && <Art family={adapter} className="war-banner-art"/>}
+      <div class="war-banner-copy"><small>/// COMMANDER</small><h2>作战总指挥</h2></div>
       <div class="war-kpis">{([[online, '在线节点'], [running, '已观测运行'], [pending, '待审批']] as const).map(([value, label]) =>
-        <div key={label} class={label === '待审批' && value > 0 ? 'is-hot' : undefined}><small>{label}</small><SegDigits value={value}/></div>)}</div>
+        <span key={label} class={label === '待审批' && value > 0 ? 'is-hot' : undefined}><small>{label}</small><SegDigits value={value}/></span>)}</div>
     </header>
     <div class="switches stack">
       {!!roster.length && <div class="switch-row"><span class="eyebrow">节点</span><div class="switch-scroll">
-        <div class="cmd-switch" role="group" aria-label="节点" style={{ '--selected': roster.indexOf(node!), '--count': roster.length }}>
-        {roster.map(row => <button key={row.id} type="button" aria-pressed={row.id === node?.id}
+        <SegmentedSwitch kind="host" label="节点" active={Math.max(0,roster.indexOf(node!))} count={roster.length}>
+        {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node?.id}
           onClick={() => {
             if (row.id === node?.id) return;
             const next = row.adapters.find(entry => entry.id === adapter && entry.online !== false)
@@ -569,11 +575,11 @@ export default function CommanderView() {
           }}>
           <i class={nodeIsOnline(row) ? 'dot online' : 'dot'}/>{row.name}
         </button>)}
-      </div></div></div>}
+      </SegmentedSwitch></div></div>}
       {node && <div class="switch-row"><span class="eyebrow">代理</span><div class="switch-scroll">
-        <div class="cmd-switch" role="group" aria-label="代理" style={{ '--selected': node.adapters.findIndex(entry => entry.id === adapter), '--count': node.adapters.length }}>
+        <SegmentedSwitch kind="engine" label="代理" accent={spriteFamily(adapter)[1]} active={Math.max(0,node.adapters.findIndex(entry => entry.id === adapter))} count={node.adapters.length}>
         {node.adapters.map(({ id, online, display_name }) => <button key={id} type="button" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</button>)}
-      </div></div></div>}
+      </SegmentedSwitch></div></div>}
     </div>
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>
       : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
