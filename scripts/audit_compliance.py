@@ -3,6 +3,7 @@
 import argparse
 import ast
 import gzip
+import json
 import os
 import re
 import stat
@@ -20,6 +21,7 @@ PRIVATE = re.compile(
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(r"nodes\.json|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)
+FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
 ASSET = re.compile(r"anon-.*\.webp|gemini\.svg", re.I)
 ACCENT = re.compile(
     r"\b(?:border-(?:left|inline-start)(?:-(?:width|color|style))?|"
@@ -58,6 +60,8 @@ def check_text(path, text, findings):
     for i, line in enumerate(text.splitlines(), 1):
         if PRIVATE.search(line):
             findings.append(f"{path}:{i}: forbidden legacy/private reference")
+        if FORBIDDEN_WORD.search(line):
+            findings.append(f"{path}:{i}: forbidden product name")
     if path.parts[:3] != ("packages", "web-ui", "src") or path.suffix.lower() not in {".css", ".ts", ".tsx"}:
         return
     code = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n") + " ", text, flags=re.S)
@@ -148,9 +152,31 @@ def check_bundle(findings):
         paths.add(path)
     if not any(p.suffix == ".css" for p in paths) or not any(p.suffix in {".js", ".mjs"} for p in paths):
         raise ValueError("built index must reference both entry JS and CSS")
-    default = {p.resolve() for p in (dist / "assets").glob("CommanderView*.js")}
-    if not default or any(not p.is_relative_to(dist.resolve()) for p in default):
-        raise ValueError("missing or invalid CommanderView build assets")
+    manifest = json.loads((dist / ".vite/manifest.json").read_text(encoding="utf-8"))
+    route = "src/views/TopologyView.tsx"
+    if not (dist / manifest.get(route, {}).get("file", "")).match("TopologyView*.js"):
+        raise ValueError("missing or invalid TopologyView build assets")
+    default, visited = set(), set()
+
+    def visit(key):
+        if key in visited:
+            return
+        visited.add(key)
+        chunk = manifest.get(key)
+        if not chunk:
+            raise ValueError(f"missing build chunk: {key}")
+        for ref in [chunk["file"], *chunk.get("css", [])]:
+            path = (dist / ref).resolve()
+            if not path.is_relative_to(dist.resolve()) or path.suffix not in {".js", ".css"}:
+                raise ValueError(f"invalid default route asset: {ref}")
+            default.add(path)
+        for dependency in chunk.get("imports", []):
+            visit(dependency)
+
+    visit(route)
+    for disk in sorted(dist.rglob("*")):
+        if disk.is_file() and disk.suffix in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
+            check_text(disk.relative_to(ROOT), disk.read_text(encoding="utf-8-sig"), findings)
     sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in paths | default}
     for label, assets in (("Entry-only", paths), ("Entry+Default-route", paths | default)):
         size = sum(sizes[p] for p in assets)

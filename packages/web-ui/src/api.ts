@@ -1,7 +1,7 @@
 import { isAdapterId } from './types';
 import type {
   AgentEvent, AgentEventType, AgentHealth, AgentTarget, ApprovalDecision, Discovery, DropChunk,
-  DropReceipt, DropRecent, DropSession, DropStatus, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig, UnpairResponse,
+  DropReceipt, DropRecent, DropSession, DropStatus, ExtensionEntry, MediaReceipt, MeshState, ModelCatalog, PairRequest, PairResponse, ThemeConfig, UnpairResponse,
   ThemeUploadKind, ThemeUploadResponse, ThreadDetail, ThreadsPage, TurnReceipt, TurnRequest, Workspace, WorkspaceRequest,
 } from './types';
 
@@ -24,13 +24,13 @@ function segment(value: string) {
   return encodeURIComponent(value);
 }
 
-export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function fetchApiResponse(path: string, init: RequestInit = {}, accept = 'application/json') {
   const url = new URL(path, location.origin);
   if (url.origin !== location.origin || !url.pathname.startsWith('/api/') || url.hash) {
     throw new Error('只允许访问同源 API。');
   }
   const headers = new Headers(init.headers);
-  headers.set('Accept', 'application/json');
+  if (accept !== '*/*' || !headers.has('Accept')) headers.set('Accept', accept);
   const response = await fetch(url.pathname + url.search, {
     ...init, headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
   });
@@ -39,6 +39,11 @@ export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise
     const message = body?.message ?? body?.error;
     throw new ApiError(response.status, typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`, body?.error);
   }
+  return response;
+}
+
+export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetchApiResponse(path, init);
   return response.status === 204 ? undefined as T : response.json() as Promise<T>;
 }
 
@@ -56,6 +61,37 @@ const threadPath = (target: AgentTarget, id: string) => `${agentPath(target)}/th
 const dropPath = (node: string) => `/api/nodes/${segment(node)}/drop`;
 
 export const readMesh = (signal?: AbortSignal) => apiFetch<MeshState>('/api/mesh/state', { signal });
+export const readExtensions = (signal?: AbortSignal) => apiFetch<ExtensionEntry[]>('/api/extensions', { signal });
+export function extensionAsset(extId: string, url: unknown, kind: 'module' | 'style'): string | undefined {
+  if (!isAdapterId(extId) || typeof url !== 'string') return;
+  const prefix = `/api/ext-assets/${extId}/`;
+  if (!url.startsWith(prefix) || /[?#\\:\s]/.test(url)) return;
+  try {
+    const parts = url.slice(prefix.length).split('/').map(decodeURIComponent);
+    if (parts[0] !== 'ui' || parts.some(part => !part || part.startsWith('.') || part.includes('..') ||
+      /[%/\\:?#<>|"*\u0000-\u001f\u007f-\u009f]/.test(part))) return;
+    if ((kind === 'module' ? /\.m?js$/ : /\.css$/).test(parts.at(-1) ?? '')) return url;
+  } catch { /* Invalid percent encoding. */ }
+}
+
+export type ExtensionResponse<T = unknown> = T | string | ArrayBuffer | undefined;
+
+export function requestExtension<T = unknown>(extId: string, path: string, init?: RequestInit, nodeId?: string): Promise<ExtensionResponse<T>> {
+  if (!isAdapterId(extId) || (nodeId !== undefined && !isAdapterId(nodeId))) throw new Error('无效的扩展或节点标识。');
+  const [relative, query] = path.split(/\?(.*)/s, 2);
+  const parts = relative.split('/');
+  if (parts.some(part => !part || part === '.' || part.includes('..') || /[%\\:?#<>|"*\u0000-\u001f\u007f-\u009f]/.test(part))) {
+    throw new Error('无效的扩展路径。');
+  }
+  const root = nodeId === undefined ? '/api/ext' : `/api/nodes/${nodeId}/ext`;
+  return fetchApiResponse(`${root}/${extId}/${parts.map(encodeURIComponent).join('/')}${query ? '?' + new URLSearchParams(query) : ''}`,
+    init, '*/*').then<ExtensionResponse<T>>(response => {
+    if (response.status === 204 || response.status === 205) return undefined;
+    const mime = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase() ?? '';
+    if (mime === 'application/json' || mime.endsWith('+json')) return response.json() as Promise<T>;
+    return mime.startsWith('text/') ? response.text() : response.arrayBuffer();
+  });
+}
 export const discoverMesh = (signal?: AbortSignal) => apiFetch<Discovery>('/api/mesh/discover', { signal });
 export const pairPeer = (payload: PairRequest) => post<PairResponse>('/api/mesh/pair', payload);
 export const unpairPeer = (node_id: string) => post<UnpairResponse>('/api/mesh/unpair', { node_id });

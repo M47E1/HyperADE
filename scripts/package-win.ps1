@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param()
+param([switch]$Commercial)
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -31,10 +31,12 @@ function Copy-CleanTree($Source, $Destination) {
 
 Push-Location -LiteralPath $web
 try {
+    $priorMode = $env:HYPERADE_COMMERCIAL
+    $env:HYPERADE_COMMERCIAL = if ($Commercial) { '1' } else { '0' }
     & npm.cmd run build
     if ($LASTEXITCODE -ne 0) { throw 'Web UI build failed. Install the web build dependencies on the build host first.' }
 }
-finally { Pop-Location }
+finally { $env:HYPERADE_COMMERCIAL = $priorMode; Pop-Location }
 if (-not (Test-Path -LiteralPath (Join-Path $web 'dist/index.html') -PathType Leaf)) {
     throw 'The web build did not produce dist/index.html.'
 }
@@ -67,6 +69,16 @@ if (-not (Test-Path -LiteralPath (Join-Path $stage 'hub/hyperade_hub_gateway/__m
     throw 'Missing bundled hub.'
 }
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')
+$sprites = Join-Path $stage 'web-dist/theme/sprites'
+if ($Commercial) {
+    if (Test-Path -LiteralPath $sprites) { throw 'Commercial packages must not include sprite assets.' }
+} else {
+    if (-not (Test-Path -LiteralPath $sprites -PathType Container) -or
+        @(Get-ChildItem -LiteralPath $sprites -File -Filter '*.webp').Count -ne 28 -or
+        -not (Test-Path -LiteralPath (Join-Path $sprites 'LICENSE.md') -PathType Leaf)) {
+        throw 'Standard packages must include all 28 non-commercial sprites and their license.'
+    }
+}
 
 @'
 [CmdletBinding()]

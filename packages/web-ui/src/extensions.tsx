@@ -1,0 +1,128 @@
+import { Component } from 'preact';
+import type { ComponentChildren } from 'preact';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { extensionAsset, requestExtension } from './api';
+import type { ExtensionResponse } from './api';
+import { getState } from './state';
+import type { ExtensionEntry, ExtensionSlot, MeshNode, SlotKind } from './types';
+
+type ExtensionAPI = {
+  extId: string;
+  nodeId?: string;
+  node?: MeshNode;
+  mesh: ReturnType<typeof getState>['mesh'];
+  theme: ReturnType<typeof getState>['theme'];
+  fetchExt: <T = unknown>(path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
+  fetchNodeExt: <T = unknown>(nodeId: string, path: string, init?: RequestInit) => Promise<ExtensionResponse<T>>;
+};
+type ExtensionModule = { mount(slot: ExtensionSlot, container: HTMLElement, api: ExtensionAPI): (() => void) | void };
+interface Placement { key: string; ext: ExtensionEntry; slot: ExtensionSlot; entry: string; style?: string }
+type Outlet = { kind: SlotKind; local?: boolean; position?: ExtensionSlot['position']; tab?: string };
+
+export function extensionSlots(extensions: ExtensionEntry[], outlet: Outlet): Placement[] {
+  const placements: Placement[] = [];
+  for (const ext of extensions) {
+    if (!ext?.ui || ext.status === 'error' || !Array.isArray(ext.ui.slots)) continue;
+    const entry = extensionAsset(ext.id, ext.ui.entry, 'module');
+    const style = extensionAsset(ext.id, ext.ui.style, 'style');
+    if (!entry || (ext.ui.style !== undefined && !style)) continue;
+    ext.ui.slots.forEach((slot, i) => {
+      const key = `ext/${ext.id}/${i}`;
+      if (slot?.kind !== outlet.kind || (outlet.tab && outlet.tab !== key)) return;
+      if (outlet.local !== undefined && slot.node_scope && slot.node_scope !== 'all' &&
+        slot.node_scope !== (outlet.local ? 'local' : 'remote')) return;
+      if (outlet.position && (slot.position ?? 'after_agents') !== outlet.position) return;
+      placements.push({ key, ext, slot, entry, style });
+    });
+  }
+  return placements.sort((a, b) => (a.slot.order ?? 0) - (b.slot.order ?? 0));
+}
+
+const modules = new Map<string, Promise<ExtensionModule>>();
+const styles = new Map<string, { link: HTMLLinkElement; count: number }>();
+
+function loadModule(url: string) {
+  let result = modules.get(url);
+  if (!result) {
+    result = import(/* @vite-ignore */ url);
+    modules.set(url, result!);
+  }
+  return result!;
+}
+
+function retainStyle(url: string) {
+  let entry = styles.get(url);
+  if (!entry) {
+    const link = document.createElement('link');
+    link.rel = 'stylesheet'; link.href = url;
+    document.head.append(link);
+    styles.set(url, entry = { link, count: 0 });
+  }
+  entry.count++;
+  return () => {
+    if (--entry.count === 0) { entry.link.remove(); styles.delete(url); }
+  };
+}
+
+class SlotBoundary extends Component<{ name: string; children: ComponentChildren }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  render() {
+    return this.state.failed ? <small class="notice danger" role="status">扩展「{this.props.name}」未能加载</small> : this.props.children;
+  }
+}
+
+function MountedSlot({ placement, nodeId }: { placement: Placement; nodeId?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [failure, setFailure] = useState<Error>();
+  const { ext, entry, style, slot } = placement;
+  useEffect(() => {
+    if (!extensionModeAllowed()) return;
+    const container = ref.current!;
+    let disposed = false;
+    let cleanup: (() => void) | void;
+    let release: (() => void) | undefined;
+    const lifetime = new AbortController();
+    const withinLifetime = (init?: RequestInit) => {
+      if (!extensionModeAllowed() || lifetime.signal.aborted) throw new Error('当前模式不可调用真实扩展。');
+      return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal };
+    };
+    const api: ExtensionAPI = {
+      extId: ext.id, nodeId,
+      get node() { return nodeId ? getState().nodes.find(row => row.id === nodeId) : undefined; },
+      get mesh() { return getState().mesh; },
+      get theme() { return getState().theme; },
+      fetchExt: async (path, init) => requestExtension(ext.id, path, withinLifetime(init)),
+      fetchNodeExt: async (id, path, init) => requestExtension(ext.id, path, withinLifetime(init), id),
+    };
+    void loadModule(entry).then(mod => {
+      if (disposed || !extensionModeAllowed()) return;
+      if (typeof mod.mount !== 'function') throw new Error('扩展缺少 mount。');
+      if (style) release = retainStyle(style);
+      cleanup = mod.mount(slot, container, api);
+    }).catch(error => {
+      if (!disposed) setFailure(error instanceof Error ? error : new Error('扩展挂载失败。'));
+    });
+    return () => {
+      disposed = true;
+      lifetime.abort();
+      try { if (typeof cleanup === 'function') cleanup(); }
+      catch (error) { console.warn('扩展清理失败', ext.id, error); }
+      finally { release?.(); container.replaceChildren(); }
+    };
+  }, [entry, style, slot, ext.id, nodeId]);
+  if (failure) throw failure;
+  return <div class="extension-slot" data-extension={ext.id} data-slot={slot.kind} ref={ref}/>;
+}
+
+const extensionModeAllowed = () => !getState().demo && !getState().switching;
+
+export function ExtensionHost({ extensions, nodeId, ...outlet }:
+  Outlet & { extensions: ExtensionEntry[]; nodeId?: string }) {
+  if (!extensions.length || !extensionModeAllowed()) return null;
+  const placements = extensionSlots(extensions, outlet);
+  if (!placements.length) return null;
+  return <>{placements.map(placement => <SlotBoundary key={`${placement.key}:${placement.entry}:${nodeId ?? ''}`} name={placement.ext.name}>
+    <MountedSlot placement={placement} nodeId={nodeId}/>
+  </SlotBoundary>)}</>;
+}

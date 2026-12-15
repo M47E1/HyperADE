@@ -71,7 +71,7 @@ internal static class Program
 
     private static int Run(int port, bool demo)
     {
-        Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF0B0E14");
+        Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF231C33");
         using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, Activation);
         using var map = MemoryMappedFile.CreateOrOpen(Owner, sizeof(int));
         using var view = map.CreateViewAccessor(0, sizeof(int));

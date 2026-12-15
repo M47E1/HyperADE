@@ -1,4 +1,11 @@
-export type Tab = 'commander' | 'drop' | 'mesh' | 'theme';
+export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
+export type CoreTab = typeof tabs[number];
+export type Tab = CoreTab | `ext/${string}`;
+export function tabFromHash(hash: string): Tab {
+  const name = hash.slice(1);
+  if (/^ext\/[a-z0-9][a-z0-9_-]{0,31}\/\d+$/.test(name)) return name as Tab;
+  return tabs.find(tab => tab === name) ?? 'topology';
+}
 export type AdapterId = string;
 export const isAdapterId = (id: unknown): id is AdapterId => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(id);
 const labels = new Map([
@@ -121,17 +128,55 @@ export interface DropChunk { ok: boolean; session_id: string; received: number; 
 export interface DropStatus extends DropSession { ok: boolean; received: number; busy: boolean }
 export interface DropReceipt { ok: boolean; node_id: string; name: string; size: number; saved_at: number }
 
-export type Preset = 'obsidian' | 'slate' | 'daylight';
-export const spriteModels = ['codex', 'agy-acp', 'claude-code'] as const;
+export const presets = {
+  dark: { label: '暗夜紫韵', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
+  light: { label: '奶油浅粉', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
+  geek: { label: '极客青蓝', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
+} as const;
+export type Preset = keyof typeof presets;
+export const commercial = typeof __COMMERCIAL__ !== 'undefined' && __COMMERCIAL__;
+export const spriteModels = ['codex', 'agy-acp', 'claude-code', 'dsh', 'qwen-code', 'opencode', 'kimi-code'] as const;
 export type SpriteModel = typeof spriteModels[number];
 export type SpriteMood = 'idle' | 'focus' | 'happy';
+export type Expression = 'smile' | 'focus' | 'happy' | 'full';
+const spriteFamilies = new Map<string, readonly [string, string]>([
+  ['codex', ['gpt', '#34e0b8']], ['agy-acp', ['gemini', '#c98eff']], ['gemini-cli', ['gemini', '#c98eff']],
+  ['claude-code', ['claude', '#ff9c6e']], ['dsh', ['deepseek', '#5cd2ff']], ['qwen-code', ['qwen', '#a58bff']],
+  ['kimi-code', ['minimax', '#eb7ad9']],
+]);
+export const spriteFamily = (adapter: string) => spriteFamilies.get(adapter) ?? ['glm', '#72d6ff'] as const;
+export const spriteUrl = (enabled: boolean, adapter: string, expression: Expression) =>
+  enabled && !commercial ? `/theme/sprites/${spriteFamily(adapter)[0]}_${expression}.webp` : undefined;
 export interface ThemeConfig {
   preset: Preset;
   sprite_enabled: boolean;
   sprite_model: SpriteModel;
   sprite_mood: SpriteMood;
   wallpaper_url?: string | null;
+  wallpapers?: Partial<Record<Preset, string | null>>;
   node_icons?: Record<string, string>;
 }
-export type ThemeUploadKind = 'wallpaper' | 'node_icon';
+export const wallpaperFor = (theme: ThemeConfig, preset = theme.preset) => theme.wallpapers?.[preset] ?? theme.wallpaper_url;
+export type ThemeUploadKind = 'wallpaper' | `wallpaper_${Preset}` | 'node_icon';
 export interface ThemeUploadResponse { ok: true; url: string; theme: ThemeConfig }
+
+export type SlotKind = 'nav_tab' | 'topology_node_card' | 'topology_header_widget' | 'patch_bay_item';
+export interface ExtensionSlot {
+  kind: SlotKind;
+  id?: string;
+  label?: string;
+  icon?: string;
+  node_scope?: 'local' | 'remote' | 'all';
+  position?: 'before_agents' | 'after_agents';
+  order?: number;
+  badge_endpoint?: string;
+}
+export interface ExtensionEntry {
+  id: string;
+  name: string;
+  version: string;
+  target: 'hub' | 'node' | 'both';
+  status?: 'active' | 'error';
+  error?: string;
+  ui?: { entry: string; style?: string; slots: ExtensionSlot[] };
+}

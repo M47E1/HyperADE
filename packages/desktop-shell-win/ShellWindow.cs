@@ -30,7 +30,7 @@ internal sealed class ShellWindow : Window
         Width = 1140; Height = 760; MinWidth = 480; MinHeight = 320;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowStyle = WindowStyle.None;
-        Background = new SolidColorBrush(Color.FromRgb(11, 14, 20));
+        Background = new SolidColorBrush(Color.FromRgb(35, 28, 51));
         Content = content;
         content.Children.Add(new TextBlock
         {

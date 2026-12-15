@@ -1,41 +1,42 @@
 import { useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../icons';
-import { beginWrite, getState, setTheme, useStore } from '../state';
-import { agentDisplay, spriteModels } from '../types';
+import { getState, mutateTheme, refreshExtensions, useStore } from '../state';
+import { commercial, presets, spriteFamily, spriteModels } from '../types';
 import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
+import { Portrait } from '../hud';
 
-const choices: { id: Preset; label: string; note: string }[] = [
-  { id: 'obsidian', label: '黑曜', note: '低光环境 · 深色渐变' },
-  { id: 'slate', label: '岩板', note: '低饱和 · 蓝灰渐变' },
-  { id: 'daylight', label: '日光', note: '高亮环境 · 浅色渐变' },
-];
+const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
 
 export default function ThemeView() {
   const theme = useStore(state => state.theme);
   const nodes = useStore(state => state.nodes);
+  const extensions = useStore(state => state.extensions);
+  const extensionsError = useStore(state => state.extensionsError);
+  const extensionsLoading = useStore(state => state.extensionsLoading);
+  const demo = useStore(state => state.demo);
   const ready = useStore(state => Boolean(state.mesh));
   const readError = useStore(state => state.themeError);
   const epoch = useStore(state => state.epoch);
   const [selected, setSelected] = useState('');
+  const [wall, setWall] = useState<Preset | 'global'>('global');
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
   const disabled = !ready || busy;
+  const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
 
   async function change(operation: () => Promise<Partial<ThemeConfig>>, message: string) {
     if (disabled) return;
     setBusy(true); setNotice(''); setError('');
-    let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
-      const result = await operation();
-      if (getState().epoch === epoch) { setTheme(result); setNotice(message); }
+      await mutateTheme(epoch, operation);
+      if (getState().epoch === epoch) setNotice(message);
     } catch (error) { setError(errorText(error)); }
-    finally { end?.(); setBusy(false); }
+    finally { setBusy(false); }
   }
 
   function save(patch: Partial<ThemeConfig>) {
@@ -52,49 +53,64 @@ export default function ThemeView() {
   }
 
   return <section class="page stack">
-    <PageHeading index="04 · THEME" title="主题外观">用纯 CSS 渐变布置控制台，也可上传自己的壁纸和节点图标。</PageHeading>
+    <PageHeading index="THEME / VISUAL SYSTEM" title="主题外观">切换作战室配色，或上传自己的壁纸和节点图标。</PageHeading>
     {readError && <Notice error>{readError}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
     {busy && <Notice>正在保存外观设置…</Notice>}
     <section class="panel stack">
-      <h2>渐变预设</h2>
+      <h2>作战室预设</h2>
       <div class="preset-grid">
-        {choices.map(choice => <button type="button" key={choice.id} class="preset-card" aria-pressed={theme.preset === choice.id}
-          disabled={disabled} onClick={() => save({ preset: choice.id })}>
-          <span class={`swatch ${choice.id}`} aria-hidden="true"/>
-          <span class="row spread"><strong>{choice.label}</strong>{theme.preset === choice.id && <CheckIcon/>}</span>
-          <small>{choice.note}</small>
-        </button>)}
+        {choices.map(id => {
+          const choice = presets[id];
+          return <button type="button" key={id} class="preset-card" aria-pressed={theme.preset === id}
+            disabled={disabled} onClick={() => save({ preset: id })}>
+            <span class={`swatch ${id}`} style={{ '--swatch-bg': choice.bg, '--swatch-card': choice.card,
+              '--swatch-accent': choice.accent, '--swatch-second': choice.second }} aria-hidden="true"><i/><i/><i/></span>
+            <span class="row spread"><strong>{choice.label}</strong>{theme.preset === id && <CheckIcon/>}</span>
+            <small>{id.toUpperCase()} / WARROOM HUD</small>
+          </button>;
+        })}
       </div>
     </section>
     <div class="split-grid">
       <section class="panel stack">
-        <h2>像素伙伴</h2>
-        <p class="muted">使用网关本地的可选资源包。没有对应图片时，伙伴自动隐藏。</p>
-        <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled}
+        <h2>AI 角色立绘</h2>
+        {commercial ? <Notice>当前为商用构建，不包含角色立绘，统一使用几何纹章。</Notice> : <>
+        <div class="sprite-preview"><Portrait className="preview-bust"/></div>
+        <p class="muted">标准构建的立绘仅供非商业用途。<a href="/theme/sprites/LICENSE.md">授权与署名</a></p>
+        <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled || commercial}
           onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>显示伙伴</label>
         <div class="row wrap" role="group" aria-label="角色">
           {spriteModels.map(id => <button type="button" key={id} class="pill" aria-pressed={theme.sprite_model === id}
-            disabled={disabled} onClick={() => save({ sprite_model: id })}><AgentIcon id={id}/>{agentDisplay(id)}</button>)}
+            disabled={disabled} onClick={() => save({ sprite_model: id })}><AgentIcon id={id}/>{spriteFamily(id)[0].toUpperCase()}</button>)}
         </div>
         <label class="field"><span>状态</span><select disabled={disabled} value={theme.sprite_mood}
           onChange={event => save({ sprite_mood: event.currentTarget.value as SpriteMood })}>
           <option value="idle">待机</option><option value="focus">专注</option><option value="happy">开心</option>
         </select></label>
+        </>}
       </section>
       <section class="panel stack">
         <h2>自定义图片</h2>
         <p class="muted">仅选择你有权使用的 PNG、JPEG 或 WebP 文件。选择后会上传到当前网关。</p>
+        <label class="field"><span>壁纸范围</span><select disabled={disabled} value={wall}
+          onChange={event => setWall(event.currentTarget.value as Preset | 'global')}>
+          <option value="global">全局壁纸</option>
+          {choices.map(id => <option key={id} value={id}>{presets[id].label}</option>)}
+        </select></label>
+        <div class="wallpaper-preview" style={wallpaper ? { '--art': `url("${wallpaper}")` } : undefined}/>
         <div class="row wrap">
           <label class={`file-button ${disabled ? 'file-disabled' : ''}`}><UploadIcon/>上传壁纸
             <input type="file" accept={accept} disabled={disabled} onChange={event => {
               const input = event.currentTarget;
-              const file = input.files?.[0]; if (file) upload('wallpaper', file); input.value = '';
+              const file = input.files?.[0]; if (file) upload(wall === 'global' ? 'wallpaper' : `wallpaper_${wall}`, file); input.value = '';
             }}/>
           </label>
-          {theme.wallpaper_url && <button type="button" disabled={disabled} onClick={() => save({ wallpaper_url: null })}>恢复渐变</button>}
+          <button type="button" disabled={disabled || !wallpaper} onClick={() =>
+            save(wall === 'global' ? { wallpaper_url: null } : { wallpapers: { [wall]: null } })}>清除壁纸</button>
         </div>
+        <small>清除专属壁纸后使用全局壁纸；两者都未设置时显示光学网格。</small>
         <label class="field"><span>图标所属节点</span><select value={node?.id ?? ''} disabled={disabled || !node} onChange={event => setSelected(event.currentTarget.value)}>
           {!node && <option value="">暂无节点</option>}
           {nodes.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
@@ -110,5 +126,17 @@ export default function ThemeView() {
         </div>
       </section>
     </div>
+    <section class="panel stack">
+      <header class="row spread wrap"><h2>扩展状态</h2>{!demo && <button type="button" disabled={extensionsLoading || !ready}
+        onClick={() => void refreshExtensions()}>{extensionsLoading ? '读取中…' : '重新读取'}</button>}</header>
+      {demo ? <Notice>LIVE DEMO 不加载真实扩展。</Notice> : <>
+        {extensionsError && <Notice error>{extensionsError}</Notice>}
+        {extensions.length ? <ul class="extension-status stack">{extensions.map((ext, index) => <li class="row spread wrap" key={`${ext.id}/${index}`}>
+          <div><strong>{ext.name}</strong><br/><small>{ext.id} · {ext.version || '—'} · {ext.target} · {ext.ui?.slots?.length ?? 0} 个界面插槽</small></div>
+          <div class="row wrap"><span class={`badge ${ext.status === 'error' ? 'danger' : 'good'}`}>{ext.status === 'error' ? '加载失败' : '已启用'}</span>
+            {ext.status === 'error' && ext.error && <code>{ext.error}</code>}</div>
+        </li>)}</ul> : !extensionsLoading && !extensionsError && <p class="muted">未加载外部扩展 — 零额外开销</p>}
+      </>}
+    </section>
   </section>;
 }

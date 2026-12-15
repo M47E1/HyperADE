@@ -1,13 +1,12 @@
 import { useSyncExternalStore } from 'preact/compat';
-import { controlTurn, errorText, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
-import { isAdapterId } from './types';
+import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
+import { commercial, isAdapterId, tabFromHash } from './types';
 import type {
-  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
-  ThreadDetail, TurnReceipt,
+  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
+  Thread, ThreadDetail, TurnReceipt,
 } from './types';
 
-export const tabs = ['commander', 'drop', 'mesh', 'theme'] as const;
-export const defaultTheme: ThemeConfig = { preset: 'obsidian', sprite_enabled: false, sprite_model: 'codex', sprite_mood: 'idle' };
+export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
 
 export interface LiveThread {
   detail?: ThreadDetail;
@@ -16,6 +15,7 @@ export interface LiveThread {
   version: number;
   revision: number;
   running?: boolean;
+  runningVersion?: number;
   turn?: string;
   redirect?: string;
   prompt?: string;
@@ -74,11 +74,16 @@ const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approva
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
 const blankSelection: Selection = { node: '', adapter: '', workspace: '', thread: '' };
 type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
+type RunningObservation = { running: boolean; readAt: number };
 
 interface State {
   tab: Tab;
   mesh?: MeshState;
   nodes: KnownNode[];
+  extensions: ExtensionEntry[];
+  extensionsError: string;
+  extensionsLoading: boolean;
+  hubRtt?: number;
   connection: 'connecting' | 'live' | 'offline';
   demo: boolean;
   switching: boolean;
@@ -93,21 +98,41 @@ interface State {
   threads: ReadonlyMap<string, LiveThread>;
   pendingApprovals: number;
   threadLists: ReadonlyMap<string, number>;
+  runningLists: ReadonlyMap<string, RunningObservation>;
   recovery: number;
 }
 
 function locationTab(): Tab {
-  return tabs.find(tab => `#${tab}` === location.hash) ?? 'commander';
+  return tabFromHash(location.hash);
 }
 
 let current: State = {
-  tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
+  tab: locationTab(), nodes: [], extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting', demo: false, switching: false,
   epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
-  selection: blankSelection, dropNode: '', threads: new Map(), pendingApprovals: 0, threadLists: new Map(), recovery: 0,
+  selection: blankSelection, dropNode: '', threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
 export const getState = () => current;
+export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
+export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
+  node.online === true ? '在线' : node.online === false ? '离线' : '状态未知';
+export function observedRunning(state: State, key: string) {
+  const live = state.threads.get(key);
+  if (live?.redirect) return false;
+  const listed = state.runningLists.get(key);
+  return listed && (live?.running === undefined || (live.runningVersion ?? live.version) <= listed.readAt) ? listed.running : live?.running;
+}
+export function telemetry(state: State) {
+  const agents = new Set<string>();
+  for (const key of state.threads.keys()) if (observedRunning(state, key)) agents.add(agentKey(selectionFromKey(key)));
+  for (const key of state.runningLists.keys()) if (observedRunning(state, key)) agents.add(agentKey(selectionFromKey(key)));
+  return {
+    online: state.nodes.filter(nodeIsOnline).length,
+    running: agents.size,
+    pending: state.pendingApprovals,
+  };
+}
 export function useStore<T>(select: (state: State) => T): T {
   return useSyncExternalStore(subscribeState, () => select(current));
 }
@@ -125,6 +150,24 @@ export const threadKey = (target: AgentTarget, id: string) => JSON.stringify([ta
 const agentKey = (target: AgentTarget) => threadKey(target, '');
 export const getListRevision = (state: State, target: AgentTarget) => state.threadLists.get(agentKey(target)) ?? 0;
 export const getThreadState = (state: State, key: string) => state.threads.get(key) ?? blankThread;
+export function observeThreadList(target: AgentTarget, rows: Thread[], readAt: number, epoch: number, append = false) {
+  if (epoch !== current.epoch || readAt < snapshotFloor || current.switching ||
+      !current.nodes.some(node => node.id === target.node)) return;
+  const prefix = JSON.stringify([target.node, target.adapter]).slice(0, -1) + ',';
+  const runningLists = new Map(current.runningLists);
+  // A newer front page replaces earlier observations for that agent. A late
+  // page from an older request cannot erase the newer list or a newer SSE event.
+  if (!append) for (const [key, row] of runningLists) {
+    if (key.startsWith(prefix) && row.readAt <= readAt) runningLists.delete(key);
+  }
+  for (const row of rows) {
+    if (typeof row.running !== 'boolean' || !row.id) continue;
+    const key = threadKey(target, row.id);
+    if ((runningLists.get(key)?.readAt ?? -1) <= readAt) runningLists.set(key, { running: row.running, readAt });
+  }
+  while (runningLists.size > 512) runningLists.delete(runningLists.keys().next().value!);
+  update({ runningLists });
+}
 export function controlSelectedTurn(target: AgentTarget, id: string, action: 'stop' | 'steer', text?: string) {
   const { detail, turnSeq } = getThreadState(current, threadKey(target, id));
   if (!detail) throw new Error('请先读取会话详情。');
@@ -161,9 +204,9 @@ function meshNodes(mesh: MeshState): KnownNode[] {
   return [...nodes.values()];
 }
 
-function applyMesh(mesh: MeshState, requestedMode?: boolean) {
-  const nodes = meshNodes(mesh);
+function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   const demo = mesh.demo ?? mesh.demo_mode ?? requestedMode ?? current.demo;
+  const nodes = meshNodes(mesh);
   const changed = demo !== current.demo;
   const selection = changed ? blankSelection : current.selection;
   const node = nodes.find(row => row.id === selection.node && row.adapters?.length)
@@ -172,43 +215,86 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean) {
     ?? node?.adapters.find(entry => entry.online !== false)?.id ?? node?.adapters[0]?.id ?? '';
   const valid = node?.id === selection.node && adapter === selection.adapter;
   const drop = changed ? '' : current.dropNode;
-  const dropNode = nodes.find(row => row.id === drop && row.drop_enabled)?.id
-    ?? nodes.find(row => row.online !== false && row.drop_enabled)?.id ?? nodes.find(row => row.drop_enabled)?.id ?? '';
+  const source = (demo ? nodes[0]?.id : mesh.self?.id) ?? nodes[0]?.id;
+  const eligible = nodes.filter(row => row.drop_enabled);
+  const remote = eligible.filter(row => row.id !== source);
+  const dropNode = (eligible.find(row => row.id === drop) ?? remote.find(nodeIsOnline)
+    ?? remote.find(row => row.online !== false) ?? remote[0] ?? eligible[0])?.id ?? '';
   const removed = new Set(current.nodes.filter(row => !nodes.some(node => node.id === row.id)).map(row => row.id));
-  update({ mesh, nodes, demo, meshError: '', dropNode,
-    ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
+  update({ mesh, nodes, demo, meshError: '', dropNode, hubRtt,
+    ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
+      runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
     selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },
-    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), theme: defaultTheme, themeError: '', connection: 'connecting' } : {}),
+    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeError: '',
+      extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting' } : {}),
+    ...(demo && current.tab.startsWith('ext/') ? { tab: 'topology' as const } : {}),
   });
 }
 
 let meshRead = 0;
 let themeWrite = 0;
+let themePending = 0;
+let themeQueue: Promise<unknown> = Promise.resolve();
+let extensionsRead = 0;
 export async function refreshMesh(signal?: AbortSignal) {
   if (current.switching) return;
   const request = ++meshRead;
   try {
+    const start = performance.now();
     const value = await readMesh(signal);
-    if (!signal?.aborted && request === meshRead) applyMesh(value);
+    if (!signal?.aborted && request === meshRead) applyMesh(value, undefined, Math.round(performance.now() - start));
   } catch (error) {
     if (!signal?.aborted && request === meshRead) update({ meshError: errorText(error) });
+  }
+}
+
+export async function refreshExtensions(signal?: AbortSignal) {
+  if (!current.mesh || current.demo || current.switching || current.extensionsLoading || signal?.aborted) return;
+  const epoch = current.epoch;
+  const request = ++extensionsRead;
+  const active = () => request === extensionsRead && current.epoch === epoch;
+  const live = () => active() && !current.demo && !current.switching && !signal?.aborted;
+  update({ extensionsLoading: true });
+  try {
+    const extensions = await readExtensions(signal);
+    if (!Array.isArray(extensions)) throw new Error('网关未返回有效的扩展列表。');
+    if (live()) update({ extensions, extensionsError: '' });
+  } catch (error) {
+    if (live()) update({ extensionsError: errorText(error) });
+  } finally {
+    if (active()) update({ extensionsLoading: false });
   }
 }
 
 export async function refreshTheme(signal?: AbortSignal) {
   const epoch = current.epoch;
   const revision = themeWrite;
+  if (themePending) return;
+  const active = () => epoch === current.epoch && revision === themeWrite && !themePending && !signal?.aborted;
   try {
     const theme = await readTheme(signal);
-    if (epoch === current.epoch && revision === themeWrite && !signal?.aborted) setTheme(theme);
+    if (active()) setTheme(theme);
   } catch (error) {
-    if (epoch === current.epoch && revision === themeWrite && !signal?.aborted) update({ themeError: errorText(error) });
+    if (active()) update({ themeError: errorText(error) });
   }
 }
 
-export function setTheme(theme: Partial<ThemeConfig>) {
+function setTheme(theme: Partial<ThemeConfig>) {
+  update({ theme: { ...current.theme, ...theme, ...(commercial ? { sprite_enabled: false } : {}) }, themeError: '' });
+}
+
+export async function mutateTheme(epoch: number, operation: () => Promise<Partial<ThemeConfig>>) {
+  const end = beginWrite(epoch);
+  themePending++;
   themeWrite++;
-  update({ theme: { ...current.theme, ...theme }, themeError: '' });
+  const next = themeQueue.then(async () => {
+    if (current.epoch !== epoch || current.switching) throw new Error('主题上下文已切换。');
+    const result = await operation();
+    if (current.epoch === epoch && !current.switching) setTheme(result);
+  });
+  themeQueue = next.catch(() => {});
+  try { await next; }
+  finally { themePending--; end(); }
 }
 
 /** A pending write and a requested mode switch cannot run at the same time. */
@@ -230,7 +316,8 @@ export async function changeDemo() {
     if (current.demo !== enabled) throw new Error('网关未切换到请求的模式。');
   } catch (error) {
     try { applyMesh(await readMesh()); }
-    catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), theme: defaultTheme, selection: blankSelection, dropNode: '' }); }
+    catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(),
+      theme: defaultTheme, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
   } finally {
     try { await recoverThreads(AbortSignal.timeout(10_000)); }
@@ -284,7 +371,7 @@ function flushDeltas() {
         replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
     });
     messages.push(...chunks.values());
-    rows.push([key, { ...old, messages, version: ++version, running: true }]);
+    rows.push([key, { ...old, messages, version: ++version, running: true, runningVersion: version }]);
   }
   clearDeltas();
   putThreads(rows);
@@ -340,14 +427,17 @@ function applyEvent(event: AgentEvent, replay: boolean) {
   let refreshList = false;
   switch (event.type) {
     case 'thread.updated':
-      if (typeof p.running === 'boolean') next.running = p.running;
+      if (typeof p.running === 'boolean') {
+        next.running = p.running;
+        next.runningVersion = next.version;
+      }
       if (isText(p.resolved_approval_id)) resolveApproval(next, p.resolved_approval_id);
       next.revision++;
       refreshList = true;
       break;
     case 'turn.started': {
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
-      Object.assign(next, { turn, running: true, error: '', prompt: received ? previous.prompt : undefined,
+      Object.assign(next, { turn, running: true, runningVersion: next.version, error: '', prompt: received ? previous.prompt : undefined,
         messages: [], approvals: [] });
       break;
     }
@@ -367,6 +457,7 @@ function applyEvent(event: AgentEvent, replay: boolean) {
     case 'turn.completed':
       if (turn && next.turn && turn !== next.turn) break;
       next.running = false;
+      next.runningVersion = next.version;
       next.approvals = [];
       next.error = event.type === 'turn.failed' ? statusError(p) : '';
       if (isText(p.text) && p.text && next.messages.length <= 1) next.messages = [{ id: next.messages[0]?.id ?? 'stream', text: p.text }];
@@ -389,7 +480,7 @@ async function recoverThreads(signal: AbortSignal) {
     if (!row.redirect && (row.running || row.approvals.length)) reads.add(key);
     threads.set(key, { ...row, version: reset, messages: [], artifacts: [], error: '' });
   }
-  update({ threads, recovery: current.recovery + 1 });
+  update({ threads, runningLists: new Map(), recovery: current.recovery + 1 });
   const queue = reads.values();
   await Promise.all(Array.from({ length: Math.min(6, reads.size) }, async () => {
     for (const key of queue) {
@@ -443,8 +534,9 @@ export function saveDetail(key: string, detail: ThreadDetail, readAt: number, ep
   const fresh = old.version <= readAt;
   const pending = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
   const approvals = fresh ? pending : old.approvals;
+  const hasRunning = fresh && detail.running !== undefined && readAt >= (old.runningVersion ?? 0);
   putThread(key, { ...old, detail, detailVersion: readAt, turnSeq: detail.turn_seq,
-    running: fresh ? detail.running ?? old.running : old.running, approvals });
+    ...(hasRunning ? { running: detail.running, runningVersion: readAt } : {}), approvals });
 }
 
 export function eventVersion() { flushDeltas(); return ++version; }
@@ -456,8 +548,9 @@ export function saveReceipt(target: AgentTarget, receipt: TurnReceipt, prompt: s
   const old = getThreadState(current, key);
   const newer = old.version > startedAfter;
   const running = !/^(completed|failed|cancelled|canceled|interrupted)$/i.test(receipt.status);
+  const keepRunning = old.running !== undefined && (newer || (old.runningVersion ?? 0) > startedAfter);
   putThread(key, { ...old, prompt, request, turn: receipt.turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1,
-    running: (newer ? old.running : undefined) ?? running,
+    ...(keepRunning ? {} : { running, runningVersion: ++version }),
     ...(receipt.turn_seq === undefined ? {} : { turnSeq: receipt.turn_seq, detailVersion: ++version,
       ...(old.detail ? { detail: { ...old.detail, turn_seq: receipt.turn_seq } } : {}) }),
     ...(newer ? {} : { messages: [], error: '' }),
@@ -477,4 +570,7 @@ function resolveApproval(row: LiveThread, request: string) {
   if (!row.dismissed.includes(request)) row.dismissed = [...row.dismissed.slice(-127), request];
 }
 
-export function syncTab() { update({ tab: locationTab() }); }
+export function syncTab() {
+  const tab = locationTab();
+  update({ tab: current.demo && tab.startsWith('ext/') ? 'topology' : tab });
+}

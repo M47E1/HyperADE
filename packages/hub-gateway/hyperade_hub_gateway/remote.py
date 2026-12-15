@@ -99,6 +99,7 @@ class RemoteNode:
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         self.adapters = {aid: aid for aid in peer["adapters"]}
         self.extensions = {}
+        self.connected = False
         configured = set(self.adapters)
         self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
@@ -276,26 +277,34 @@ class RemoteNode:
 
     def events(self, since):
         target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")
-        with self._signed("GET", target, {"Accept": SSE}, None, pool=False) as response:
-            if response.status == 409:
-                raise CursorReset()
-            if response.status != 200 or _media(response) != SSE:
-                raise ValueError("Expected node SSE")
-            self.schedule_adapters()
-            fields, size = [], 0
-            while not self.stopped.is_set():
-                line = response.readline((1 << 20) + 1)
-                if not line:
-                    return
-                size += len(line)
-                if size > 1 << 20:
-                    raise ValueError("Node SSE frame too large")
-                if line in (b"\n", b"\r\n"):
-                    if fields:
-                        yield validate_agent_event(decode_json(b"\n".join(fields)))
-                    fields, size = [], 0
-                elif line.startswith(b"data:"):
-                    fields.append(line[5:].strip())
+        try:
+            with self._signed("GET", target, {"Accept": SSE}, None, pool=False) as response:
+                if response.status == 409:
+                    raise CursorReset()
+                if response.status != 200 or _media(response) != SSE:
+                    raise ValueError("Expected node SSE")
+                with self._pool_lock:
+                    if self.stopped.is_set():
+                        return
+                    self.connected = True
+                self.schedule_adapters()
+                fields, size = [], 0
+                while not self.stopped.is_set():
+                    line = response.readline((1 << 20) + 1)
+                    if not line:
+                        return
+                    size += len(line)
+                    if size > 1 << 20:
+                        raise ValueError("Node SSE frame too large")
+                    if line in (b"\n", b"\r\n"):
+                        if fields:
+                            yield validate_agent_event(decode_json(b"\n".join(fields)))
+                        fields, size = [], 0
+                    elif line.startswith(b"data:"):
+                        fields.append(line[5:].strip())
+        finally:
+            with self._pool_lock:
+                self.connected = False
 
     def revoke(self):
         succeeded = Event()
@@ -319,6 +328,7 @@ class RemoteNode:
     def close(self):
         with self._pool_lock:
             self.stopped.set()
+            self.connected = False
             for conn in self._active:
                 conn.interrupt()
             for _, conn in self._idle:

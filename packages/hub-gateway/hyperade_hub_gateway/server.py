@@ -221,6 +221,10 @@ class Handler(BaseHTTPRequestHandler):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
+        parts = path.split("/", 5)
+        node_extension = len(parts) >= 5 and parts[1:3] == ["api", "nodes"] and parts[4] == "ext"
+        if path.startswith(("/api/ext/", "/api/ext-assets/")) or node_extension:
+            hub.require_live_extensions()
         if method == "GET":
             if path == "/api/events":
                 seq = parse_qs(url.query, keep_blank_values=True, max_num_fields=16).get("since", [])
@@ -245,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/mesh/state":
                 return self._send(reply(hub.state()))
             if path == "/api/extensions":
-                return self._send(reply(hub.extensions.listing()))
+                return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):
                 ext_id, sep, relative = path[len("/api/ext-assets/"):].partition("/")
                 return self._send(hub.extensions.asset(ext_id, relative)) if sep else self._deny(404, "not_found")
@@ -262,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
             if not sep:
                 return self._deny(404, "not_found")
             body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
+            hub.require_live_extensions()
             return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
                                                       self.headers, body))
         if method == "POST" and path == "/api/theme":
@@ -307,6 +312,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith(PREFIX + "/ext/"):
             headers = {key: self._one(key) for key in node_extension_headers(self.headers)}
             body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
+            self.server.gateway.require_live_extensions()
             return node.request(method, target, headers, body)
         if path != PREFIX + "/drop/chunk":
             limit = DEFAULT_MAX_JSON_BYTES

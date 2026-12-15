@@ -2,18 +2,23 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import nullcontext
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from time import monotonic, sleep
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from test_hub_gateway import PNG, TOKEN, directory_link, request, running
 
 from hyperade_artifact_sandbox import SVG_CSP
 from hyperade_hub_gateway.gateway import Gateway
-from hyperade_hub_gateway.remote import PREFIX
+from hyperade_hub_gateway.local import UnavailableNode
+from hyperade_hub_gateway.remote import PREFIX, RemoteNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_hub_gateway.theme import DEFAULT_THEME, ThemeStore
 from hyperade_node_agent import NodeApp, NodeServer
+from hyperade_mesh_auth import format_public_key
 
 SAMPLE = Path(__file__).resolve().parents[3] / "examples/sample-extension"
 
@@ -187,7 +192,7 @@ def register_hub(ctx):
             alias = root / "linked-root"
             with (directory_link(assets / "escape", outside), directory_link(bad_ui / "ui", outside),
                   directory_link(alias, ui_only)):
-                hub = Gateway(data_dir=root / "hub", demo=True, ext_dirs=(root, root / "missing", alias))
+                hub = Gateway(data_dir=root / "hub", local_node=UnavailableNode(), ext_dirs=(root, root / "missing", alias))
                 with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
                     port = server.server_port
                     rows = json.loads(request(port, "GET", "/api/extensions")[2])
@@ -207,6 +212,80 @@ def register_hub(ctx):
                                  "/api/ext/f-active/%2e%2e/fail", "/api/nodes/local/ext/f-active/%2e%2e/fail"):
                         self.assertEqual(request(port, "GET", path)[0], 400, path)
             self.assertTrue((hub.data / "ext" / clean.name / "closed").is_file())
+
+    def test_demo_hides_manifest_and_rejects_extensions_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Gateway(data_dir=tmp, local_node=UnavailableNode(), ext_dirs=(SAMPLE,))
+            with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
+                port = server.server_port
+                listing = "/api/extensions"
+                hub_ext = "/api/ext/hello-warroom/"
+                node_ext = "/api/nodes/local/ext/hello-warroom/info"
+                remote_ext = "/api/nodes/desk/ext/hello-warroom/info"
+                assets = "/api/ext-assets/hello-warroom/ui/index.js"
+                self.assertEqual(json.loads(request(port, "GET", listing)[2])[0]["status"], "active")
+                self.assertEqual(request(port, "GET", hub_ext + "ping")[0], 200)
+                hub.toggle_demo(True)
+                status, _, raw = request(port, "GET", listing)
+                self.assertEqual((status, json.loads(raw)), (200, []))
+                self.assertEqual(request(port, "GET", hub_ext + "ping", auth=False)[0], 401)
+                with (patch.object(hub.extensions, "dispatch") as dispatch,
+                      patch.object(hub.local, "request") as local_request):
+                    for method, path in (("GET", hub_ext + "ping"), ("POST", hub_ext + "echo"),
+                                         ("GET", node_ext), ("POST", node_ext), ("GET", remote_ext),
+                                         ("POST", remote_ext), ("GET", assets)):
+                        with self.subTest(method=method, path=path):
+                            status, _, raw = request(port, method, path, {"echo": 1} if method == "POST" else None)
+                            self.assertEqual((status, json.loads(raw)), (409, {"error": "extensions_disabled_in_demo"}))
+                    dispatch.assert_not_called()
+                    local_request.assert_not_called()
+                hub.toggle_demo(False)
+                self.assertEqual(request(port, "GET", hub_ext + "ping")[0], 200)
+
+    def test_mesh_online_follows_remote_stream_not_cached_adapters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = Gateway(data_dir=tmp, local_node=UnavailableNode())
+            self.addCleanup(hub.close)
+            peer = {"id": "desk", "name": "Desk", "tailscale_ip": "100.64.0.4", "port": 18090,
+                    "public_key": format_public_key(hub.public), "adapters": ["codex"], "drop_enabled": True}
+            remote = RemoteNode(peer, hub.local_id, hub.seed)
+            hub.registry["nodes"].append(peer)
+            hub.remote["desk"] = remote
+            remote.adapters = {"codex": {"id": "codex", "online": True}}
+            headers = Message()
+            headers["Content-Type"] = "text/event-stream"
+            beat = {"seq": 1, "ts": "2026-12-01T00:00:00Z", "node_id": "desk", "adapter_id": "codex",
+                    "type": "heartbeat", "payload": {}}
+            frame = b"data: " + json.dumps(beat).encode() + b"\n"
+            def report():
+                return {row["id"]: row["online"] for row in hub.state()["nodes"]}
+            self.assertEqual(report(), {"local": False, "desk": False})
+            with patch.object(remote, "schedule_adapters"):
+                for end in (b"", OSError("connection lost"), "close-generator", "close-client"):
+                    with self.subTest(end=end):
+                        terminal = end if isinstance(end, (bytes, OSError)) else b""
+                        response = SimpleNamespace(status=200, headers=headers,
+                                                   readline=Mock(side_effect=[frame, b"\n", terminal]))
+                        with patch.object(remote, "_signed", return_value=nullcontext(response)):
+                            events = remote.events(None)
+                            self.assertEqual(next(events), beat)
+                            self.assertEqual(report(), {"local": False, "desk": True})
+                            if end == "close-client":
+                                remote.close()
+                                self.assertFalse(report()["desk"])
+                                events.close()
+                            elif end == "close-generator":
+                                events.close()
+                            elif isinstance(end, OSError):
+                                with self.assertRaises(OSError):
+                                    next(events)
+                            else:
+                                with self.assertRaises(StopIteration):
+                                    next(events)
+                            self.assertFalse(report()["desk"])
+                            self.assertTrue(remote.adapters["codex"]["online"])
+            hub.toggle_demo(True)
+            self.assertTrue(all(report().values()))
 
 
 class WallpaperTest(unittest.TestCase):

@@ -2,11 +2,14 @@ import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
 import { AgentIcon, SendIcon, StopIcon } from '../icons';
+import { Portrait } from '../hud';
 import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
 import { agentDisplay } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
-import { Notice, PageHeading } from '../ui';
+import { Notice } from '../ui';
+import { SegDigits } from './SegDigits';
+import { nodeIsOnline, observeThreadList, observedRunning, telemetry } from '../state';
 import { Artifacts, Markdown, useArtifactPreview } from './Markdown';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
@@ -30,8 +33,9 @@ const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20
 const MessageRow = memo(({ role, text, target, label, preview }: Pick<Message, 'role' | 'text'> & {
   target: AgentTarget; label: string; preview: (url: string, label: string) => void;
 }) => <article class={`message ${role === 'user' ? 'user-message' : ''}`}>
-  <span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : label}</span>
-  {role === 'assistant' ? <Markdown text={text} node={target.node} preview={preview}/> : <div class="prose-line">{text}</div>}
+  {role === 'assistant' && <Portrait adapter={target.adapter} className="msg-ava-pop"/>}
+  <div class="msg-body"><span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : label}</span>
+    {role === 'assistant' ? <Markdown text={text} node={target.node} preview={preview}/> : <div class="prose-line">{text}</div>}</div>
 </article>);
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
@@ -79,6 +83,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
 }) {
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
+  const knownRunning = useStore(state => observedRunning(state, key));
+  const demo = useStore(state => state.demo);
   const recovery = useStore(state => state.recovery);
   const listRevision = useStore(state => getListRevision(state, target));
   const [page, setPage] = useState<ThreadsPage>();
@@ -98,6 +104,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [loading, setLoading] = useState(false);
   const [more, setMore] = useState(false);
   const [draft, setDraft] = useState('');
+  const [showChat, setShowChat] = useState(Boolean(selection.thread));
+  const [byProject, setByProject] = useState(false);
+  const [search, setSearch] = useState('');
+  useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
   const [busy, setBusy] = useState('');
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
@@ -161,7 +171,13 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     const abort = new AbortController();
     const signal = abort.signal;
     setListError('');
-    void readThreads(target, signal).then(value => { if (!signal.aborted) setPage(value); })
+    const readAt = eventVersion();
+    void readThreads(target, signal).then(value => {
+      if (!signal.aborted) {
+        setPage(value);
+        observeThreadList(target, value.threads, readAt, epoch);
+      }
+    })
       .catch(error => { if (!signal.aborted) setListError(errorText(error)); });
     return () => { abort.abort(); moreRead.current?.abort(); };
   }, [listRefresh, recovery, listRevision]);
@@ -196,9 +212,13 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     const abort = new AbortController();
     moreRead.current = abort;
     setMore(true);
+    const readAt = eventVersion();
     try {
       const result = await readThreads(target, abort.signal, page.next_cursor);
-      if (!abort.signal.aborted) setPage({ ...result, threads: [...page.threads, ...result.threads.filter(row => !page.threads.some(old => old.id === row.id))] });
+      if (!abort.signal.aborted) {
+        setPage({ ...result, threads: [...page.threads, ...result.threads.filter(row => !page.threads.some(old => old.id === row.id))] });
+        observeThreadList(target, result.threads, readAt, epoch, true);
+      }
     } catch (error) { if (!abort.signal.aborted) setListError(errorText(error)); }
     finally { setMore(false); }
   }
@@ -223,15 +243,27 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     finally { end?.(); lock.current = false; setBusy(''); }
   }
 
-  const listed = useMemo(() => page?.threads.filter(row => !selection.workspace || row.workspace_id === selection.workspace), [page, selection.workspace]);
+  const listed = useMemo(() => page?.threads.filter(row => (!selection.workspace || row.workspace_id === selection.workspace) &&
+    `${row.title} ${row.preview ?? ''}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())),
+    [page, selection.workspace, search]);
+  const groups = useMemo(() => {
+    const rows = new Map<string, NonNullable<typeof listed>>();
+    for (const row of listed ?? []) {
+      const id = byProject ? row.workspace_id ?? '' : '';
+      let group = rows.get(id);
+      if (!group) rows.set(id, group = []);
+      group.push(row);
+    }
+    return [...rows];
+  }, [listed, byProject]);
   const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
-  const running = Boolean(thread && (live.running ?? listedThread?.running));
+  const running = Boolean(thread && knownRunning);
   const steer = running && capabilities.steer === true;
   const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
   const unavailable = offline || (agent?.online ?? health?.online) === false;
   const blocked = Boolean(busy) || unavailable;
   const canControl = running && !blocked && Boolean(live.detail);
-  const choose = (next: string) => { if (next !== thread) selectCommander({ ...selection, thread: next }); };
+  const choose = (next: string) => { setShowChat(true); if (next !== thread) selectCommander({ ...selection, thread: next }); };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
 
@@ -339,8 +371,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   }
 
   return <>
-    <div class="commander-layout">
-      <aside class="panel history stack">
+    <div class="commander war-deck" data-chat={showChat ? 'true' : 'false'}>
+      <aside class="panel history cmd-index stack">
+        <div class="cmd-hero"><Portrait adapter={target.adapter} mood={running ? 'full' : undefined} className="pop-bust"/>
+          <div><small class="eyebrow">/// ACTIVE CHANNEL</small><h2>{label}</h2><span class="muted">{unavailable ? '代理离线' : '会话与项目'}</span></div></div>
         <div class="field"><label for="commander-workspace">工作区</label>
           <div class="row workspace-tools">
             <select id="commander-workspace" value={selection.workspace} disabled={Boolean(busy)} onChange={event => selectCommander({ ...selection, workspace: event.currentTarget.value, thread: '' })}>
@@ -351,26 +385,35 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
           </div>
         </div>
         {workspaceError && <Notice error>{workspaceError}</Notice>}
-        <details open class="thread-group">
-          <summary>会话</summary>
+        <div class="thread-group stack">
+          <div class="cmd-viewbar row wrap" role="group" aria-label="会话视图">
+            <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}>最近</button>
+            <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}>按项目</button>
+          </div>
+          <input type="search" aria-label="筛选会话" placeholder="搜索会话…" value={search}
+            onInput={event => setSearch(event.currentTarget.value)}/>
           <div class="row spread history-tools">
             <button type="button" disabled={Boolean(busy)} onClick={() => choose('')} class={!thread ? 'selected' : ''}>新会话</button>
             <button type="button" onClick={() => setListRefresh(value => value + 1)}>刷新列表</button>
           </div>
           {listError ? <Notice error>{listError}</Notice> : !page ? <p class="muted">正在读取会话…</p> : null}
           <div class="thread-list">
-            {listed?.map(row => <button key={row.id} type="button" disabled={Boolean(busy)} aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
+            {groups.map(([id, group]) => <div class="thread-rows" key={id}>
+              {byProject && <h3>{workspaces.find(workspace => workspace.id === id)?.name || (id ? '其他项目' : '未归档')}</h3>}
+              {group.map(row => <button key={row.id} type="button" disabled={Boolean(busy)} aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
               <strong>{row.title || '未命名会话'}</strong>
               {row.preview && <small>{row.preview}</small>}
-            </button>)}
-            {listed?.length === 0 && <p class="muted">这个工作区还没有会话。</p>}
+            </button>)}</div>)}
+            {listed?.length === 0 && <p class="muted">没有匹配的会话。</p>}
           </div>
           {page?.next_cursor != null && <button type="button" disabled={more} onClick={() => void loadMore()}>{more ? '加载中…' : '加载更多'}</button>}
-        </details>
+        </div>
       </aside>
-      <section class="panel conversation" aria-label="消息区">
-        <header class="row spread conversation-header"><h2>{live.detail?.title || listedThread?.title || (thread ? '会话详情' : '新会话')}</h2>
-          <span class="badge"><i class={running && !unavailable ? 'dot online' : 'dot'}/>{unavailable ? '代理离线' : running ? '运行中' : '待命'}</span>
+      <section class="panel conversation cmd-chat" aria-label="消息区">
+        <header class="row spread conversation-header"><button class="chat-back" type="button" onClick={() => setShowChat(false)}>‹ 返回</button>
+          <h2>{live.detail?.title || listedThread?.title || (thread ? '会话详情' : '新会话')}</h2>
+          {demo && <span class="badge chat-demo">LIVE DEMO</span>}
+          <span class="badge"><i class={running && !unavailable ? 'dot online' : 'dot'}/>{unavailable ? '代理离线' : running ? '运行中' : (health?.online ?? agent?.online) === true ? '在线 · 待命' : '状态未知'}</span>
         </header>
         <div class="feed stack" ref={feed} onScroll={event => {
           const box = event.currentTarget;
@@ -401,6 +444,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
             event.preventDefault();
             void addFiles(files);
           }}>
+          <div class="compose-scroll stack">
           {actionError && <Notice error>{actionError}</Notice>}
           {mediaError && <Notice error>{mediaError}</Notice>}
           <div class="row wrap quick-prompts" role="group" aria-label="快捷短语">
@@ -426,7 +470,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
             </button>)}
           </div>}
           {modelError && supportsModels && <small class="muted" role="status">未能读取模型列表：{modelError}</small>}
-          <div class="row spread wrap">
+          </div>
+          <div class="row spread wrap compose-actions">
             <div class="row wrap composer-tools">
               {capabilities.media && <>
                 <input ref={fileInput} type="file" multiple hidden onChange={event => {
@@ -497,30 +542,40 @@ export default function CommanderView() {
   const nodes = useStore(state => state.nodes);
   const selection = useStore(state => state.selection);
   const epoch = useStore(state => state.epoch);
+  const online = useStore(state => telemetry(state).online);
+  const running = useStore(state => telemetry(state).running);
+  const pending = useStore(state => state.pendingApprovals);
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
-  return <section class="page stack">
-    <PageHeading index="01 · COMMANDER" title="指挥台">在同一个会话面板里切换节点与代理，查看实时回复和审批。</PageHeading>
-    <div class="panel switches stack">
-      <div class="row wrap" role="group" aria-label="节点"><span class="muted group-label">节点</span>
-        {nodes.filter(row => row.adapters.length).map(row => <button key={row.id} type="button" class="pill" aria-pressed={row.id === node?.id}
+  const roster = nodes.filter(row => row.adapters.length);
+  return <section class="page commander-page stack">
+    <header class="war-banner">
+      <Portrait adapter={adapter} className="pop-bust"/>
+      <div><span class="eyebrow">/// COMMANDER</span><h1>作战总指挥</h1></div>
+      <div class="war-kpis">{([[online, '在线节点'], [running, '已观测运行'], [pending, '待审批']] as const).map(([value, label]) =>
+        <div key={label} class={label === '待审批' && value > 0 ? 'is-hot' : undefined}><small>{label}</small><SegDigits value={value}/></div>)}</div>
+    </header>
+    <div class="switches stack">
+      {!!roster.length && <div class="switch-row"><span class="eyebrow">节点</span><div class="switch-scroll">
+        <div class="cmd-switch" role="group" aria-label="节点" style={{ '--selected': roster.indexOf(node!), '--count': roster.length }}>
+        {roster.map(row => <button key={row.id} type="button" aria-pressed={row.id === node?.id}
           onClick={() => {
             if (row.id === node?.id) return;
             const next = row.adapters.find(entry => entry.id === adapter && entry.online !== false)
               ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
             selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
           }}>
-          <i class={row.online ? 'dot online' : 'dot'}/>{row.name}
+          <i class={nodeIsOnline(row) ? 'dot online' : 'dot'}/>{row.name}
         </button>)}
-        {!node && <span class="muted">还没有可用的代理节点。</span>}
-      </div>
-      {node && <div class="row wrap" role="group" aria-label="代理"><span class="muted group-label">代理</span>
-        {node.adapters.map(({ id, online, display_name }) => <button key={id} type="button" class="pill" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</button>)}
-      </div>}
+      </div></div></div>}
+      {node && <div class="switch-row"><span class="eyebrow">代理</span><div class="switch-scroll">
+        <div class="cmd-switch" role="group" aria-label="代理" style={{ '--selected': node.adapters.findIndex(entry => entry.id === adapter), '--count': node.adapters.length }}>
+        {node.adapters.map(({ id, online, display_name }) => <button key={id} type="button" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</button>)}
+      </div></div></div>}
     </div>
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>
-      : <div class="empty panel">请先在 <a href="#mesh">节点组网</a> 中配对至少一个启用代理的节点。</div>}
+      : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
   </section>;
 }

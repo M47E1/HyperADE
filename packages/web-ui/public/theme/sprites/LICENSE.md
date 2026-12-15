@@ -26,7 +26,7 @@ Upstream provenance catalog reference: [`shuaizenge/ai-girls`](https://github.co
 
 ## Commercial Distribution Note / 商业分发说明
 
-If you redistribute HyperADE commercially under the MIT License, **remove this directory (`packages/web-ui/public/theme/sprites/`) before building or redistributing** so that Vite does not copy these non-commercial artwork files into `dist/`. The UI sprite companion toggle is off by default and HyperADE works without these files.
+If you redistribute HyperADE commercially under the MIT License, **build with `npm run build -- --commercial` or use `scripts/package-win.ps1 -Commercial`**. Those builds exclude the entire sprite directory and use geometry in place of artwork. Standard builds include the pack and enable it by default for non-commercial use.
 
 ## Trademarks & Takedown / 商标与撤下声明
 

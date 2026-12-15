@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from collections import deque
+from contextlib import closing, nullcontext
 from copy import deepcopy
 from itertools import islice
 from pathlib import Path
@@ -38,7 +39,7 @@ from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
 from .extensions import HubExtensions
-from .local import EmbeddedNode, create_local_node
+from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
@@ -183,19 +184,21 @@ class Gateway:
                 stop.wait(0.5)
                 continue
             try:
-                for event in source(since):
-                    if self.closed.is_set() or stop.is_set() or self.demo_mode:
-                        break
-                    if client is not None:
-                        client.schedule_adapters()
-                    if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
-                        since = event["seq"]
-                        if client is not None and client.allowlist is not None and event["adapter_id"] not in client.allowlist:
-                            continue
-                        with self.lock:
-                            if client is not None and self.remote.get(node_id) is not client:
-                                break
-                            self._publish(dict(event, node_id=node_id), demo=False)
+                events = source(since)
+                with (closing(events) if client is not None else nullcontext(events)) as stream:
+                    for event in stream:
+                        if self.closed.is_set() or stop.is_set() or self.demo_mode:
+                            break
+                        if client is not None:
+                            client.schedule_adapters()
+                        if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
+                            since = event["seq"]
+                            if client is not None and client.allowlist is not None and event["adapter_id"] not in client.allowlist:
+                                continue
+                            with self.lock:
+                                if client is not None and self.remote.get(node_id) is not client:
+                                    break
+                                self._publish(dict(event, node_id=node_id), demo=False)
             except CursorReset:
                 if since is not None:
                     # Replay from zero after a restart; an evicted zero needs the live edge instead.
@@ -226,12 +229,14 @@ class Gateway:
                                           else list(self.local.adapters))
         local_extensions = {} if demo else getattr(self.local, "extensions", {})
         nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": True,
-                   "extensions": {}}
+                   "extensions": {}, "online": True}
                    for node in self.simulated.values()] if demo else
                  [{"id": self.local_id, "name": self.local.name, "adapters": local_adapters,
                    "drop_enabled": getattr(self.local, "drop_enabled", True),
+                   "online": not isinstance(self.local, UnavailableNode),
                    "extensions": local_extensions if isinstance(local_extensions, dict) else {}},
                   *(dict(row, adapters=list(remote[row["id"]].adapters.values()),
+                         online=remote[row["id"]].connected,
                          extensions=deepcopy(remote[row["id"]].extensions)) for row in peers if row["id"] in remote)])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
@@ -323,6 +328,10 @@ class Gateway:
                 self.demo_mode = enabled
                 self.log.reset()
 
+    def require_live_extensions(self):
+        if self.demo_mode:
+            raise AdapterError(409, "extensions_disabled_in_demo", "Extensions are disabled in demo mode")
+
     def route_node(self, method, path, query):
         match = _ROUTE.fullmatch(path)
         if not match:
@@ -330,6 +339,7 @@ class Gateway:
         node_id, suffix = match.groups()
         ext = suffix.startswith("/ext/")
         if ext:
+            self.require_live_extensions()
             _, _, ext_id, tail = suffix.split("/", 3)
             validate_ext_id(unquote(ext_id, errors="strict"))
             for part in tail.split("/"):
@@ -351,9 +361,10 @@ class Gateway:
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         if (method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post)):
             return None, ""
-        if ext and self.demo_mode:
-            return None, ""
-        node = (self.simulated.get(node_id) if self.demo_mode else
+        demo = self.demo_mode
+        if ext and demo:
+            self.require_live_extensions()
+        node = (self.simulated.get(node_id) if demo else
                 self.local if node_id == self.local_id else self.remote.get(node_id))
         if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not node.peer["drop_enabled"]
                 or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.adapters):
