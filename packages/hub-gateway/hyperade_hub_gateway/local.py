@@ -1,6 +1,7 @@
 """Embed NodeApp without opening a second HTTP listener."""
 
 from importlib import import_module
+import os
 
 from hyperade_adapter_base import AdapterError
 from hyperade_drop.protocol import validate_chunk_headers
@@ -59,10 +60,10 @@ def create_local_node(data, *, adapters=None):
             raise
         return UnavailableNode()
     if adapters is None:
-        # Don't auto-enable ACP: its bundled transport opts out of permission prompts.
         adapters = {}
         for aid, module, cls in (("codex", "codex", "CodexAdapter"),
-                                 ("claude-code", "claude_code", "ClaudeCodeAdapter")):
+                                 ("claude-code", "claude_code", "ClaudeCodeAdapter"),
+                                 ("agy-acp", "agy_acp", "AgyAcpAdapter")):
             name = "hyperade_adapter_" + module
             try:
                 factory = getattr(import_module(name), cls)
@@ -70,6 +71,9 @@ def create_local_node(data, *, adapters=None):
                 if exc.name != name:
                     raise
             else:
-                adapters[aid] = factory(node_id="local")
+                options = {}
+                if aid == "agy-acp":
+                    options["skip_permissions"] = os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1"
+                adapters[aid] = factory(node_id="local", **options)
     return EmbeddedNode(package.NodeApp(data_dir=data / "local-node", drop_dir=data / "drop",
                                         allowed_roots=(data / "artifacts",), adapters=adapters))

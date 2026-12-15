@@ -2,37 +2,17 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess as sp
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest
+from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
+from hyperade_adapter_base.models import curated_models
+from hyperade_adapter_base.process import bounded_lines, terminate_process, windows_command as _windows_command
+from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import LINE_LIMIT, Projection, blocks, frame, obj, offset, stamp, title, workspace
-
-def _windows_command(argv, system):
-    cli, *args = argv
-    suffix = Path(cli).suffix.lower()
-    if suffix not in (".cmd", ".bat", ".ps1"):
-        return argv
-    if any(not re.fullmatch(r"[\w.:/@+\[\]-]+", arg, re.ASCII) for arg in args):
-        raise AdapterError(400, "invalid_request", "Unsafe argument for a Windows launcher")
-    if suffix == ".ps1":
-        return [str(system / "WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile",
-                "-ExecutionPolicy", "Bypass", "-File", cli, *args]
-    if re.search(r'["%!^&|<>\x00-\x1f]', cli):
-        raise AdapterError(400, "invalid_request", "Unsafe Windows batch launcher path")
-    # cmd parses a raw command line, not Windows CRT argv quoting.
-    return f'{sp.list2cmdline([str(system / "cmd.exe")])} /d /v:off /s /c ""{cli}" {" ".join(args)}"'
-
-def _lines(pipe):
-    while raw := pipe.readline(LINE_LIMIT + 2):
-        if len(raw.rstrip(b"\r\n")) <= LINE_LIMIT and (len(raw) < LINE_LIMIT + 2 or raw.endswith(b"\n")):
-            yield raw.rstrip(b"\r\n")
-        elif not raw.endswith(b"\n"):
-            while (raw := pipe.readline(65536)) and not raw.endswith(b"\n"):
-                pass
 
 @dataclass
 class _Turn:
@@ -40,8 +20,12 @@ class _Turn:
     thread: dict
     initial: str
     request_id: str | None
+    turn_id: str
+    model: str | None
+    effort: str | None
     cancelled: bool = False
     done: Event = field(default_factory=Event)
+    ready: Event = field(default_factory=Event)
     reply: list[str] = field(default_factory=list)
     partial: dict[int, list[str]] = field(default_factory=dict)
     block: int | None = None
@@ -50,15 +34,11 @@ class _Turn:
 class ClaudeCodeAdapter:
     id = "claude-code"
     display_name = "Claude Code"
-    capabilities = {"steer": False, "approvals": False, "media": False, "models": True, "workspaces": True}
+    capabilities = {"steer": True, "approvals": False, "media": True, "models": True, "workspaces": True}
 
     def __init__(self, *, node_id="local", cli_path=None, projects_dir=None, default_cwd=None,
                  spawn=None, permission_mode=None):
-        found = cli_path
-        if not found:
-            found = shutil.which("claude") if os.name != "nt" else next((p
-                for name in ("claude.exe", "claude.cmd", "claude.ps1") for root in os.get_exec_path()
-                if os.path.isabs(root) and (p := shutil.which(os.path.join(root, name)))), None)
+        found = cli_path or find_cli("claude", windows_suffixes=(".exe", ".cmd", ".ps1"))
         self._cli = os.path.abspath(found) if found else None
         self._default = os.path.abspath(default_cwd) if default_cwd is not None else os.getcwd()
         self._disk = Projection(projects_dir if projects_dir is not None else Path.home() / ".claude/projects")
@@ -69,15 +49,20 @@ class ClaudeCodeAdapter:
         self._hub, self._ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
         self._recent, self._closed = {}, False
+        self._created = WorkspaceCatalog(workspace)
+        self.register_workspace = self._created.register
 
     def health(self):
-        return {"online": self._online, "adapter_id": self.id, "cli_path": self._cli}
+        return {"online": self._online, "adapter_id": self.id, "cli_path": self._cli, "steer_mode": "restart"}
+    def list_models(self):
+        return curated_models(self.id)
     def _merged(self, disk):
         return disk | {key: row for key, row in self._recent.items()
                        if row["running"] or key not in disk or row["updated_at"] >= disk[key]["updated_at"]}
     def _workspaces(self, rows):
-        return {item["id"]: item for path in [self._default, *(r["cwd"] for r in rows.values())]
-                if (item := workspace(path)) is not None}
+        found = {item["id"]: item for path in [self._default, *(r["cwd"] for r in rows.values())]
+                 if (item := workspace(path)) is not None}
+        return found | {item["id"]: item for item in self._created.list()}
     def list_workspaces(self):
         disk = self._disk.read()
         with self._lock:
@@ -104,9 +89,9 @@ class ClaudeCodeAdapter:
             if (run := self._active.get(row["id"])) and run.reply:
                 view["messages"].append({"role": "assistant", "text": "".join(run.reply)})
             return view
-    def _command(self, thread_id, req):
+    def _command(self, key, resume, req):
         argv = [self._cli, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
-        for flag, value in (("--resume", thread_id), ("--model", req.model), ("--effort", req.effort),
+        for flag, value in (("--resume" if resume else "--session-id", key), ("--model", req.model), ("--effort", req.effort),
                             ("--permission-mode", self._permission)):
             if value is not None:
                 if not isinstance(value, str) or not value.strip() or value.startswith("-") or any(ord(c) < 32 for c in value):
@@ -116,12 +101,10 @@ class ClaudeCodeAdapter:
     def start_turn(self, req: TurnRequest):
         if not isinstance(req.prompt, str) or not req.prompt.strip():
             raise AdapterError(400, "invalid_request", "A nonblank prompt is required")
-        if req.attachments:
-            raise AdapterError(400, "unsupported", "Claude Code adapter does not support attachments")
-        try:
-            prompt = req.prompt.encode("utf-8")
-        except UnicodeError as exc:
-            raise AdapterError(400, "invalid_request", "Prompt must be valid Unicode") from exc
+        if len(req.attachments) > 8:
+            raise AdapterError(400, "invalid_request", "Too many attachments")
+        paths = [media_descriptor(part)["path"] for part in req.attachments]
+        prompt = encode_prompt(prompt_with_files(req.prompt, paths))
         disk = self._disk.read()
         with self._submit:
             return self._start(req, disk, prompt)
@@ -144,7 +127,7 @@ class ClaudeCodeAdapter:
                     cwd = self._workspaces(rows)[req.workspace_id]["path"]
                 except KeyError as exc:
                     raise AdapterError(404, "not_found", "Claude Code workspace not found") from exc
-            argv = self._command(resume, req)
+            argv = self._command(key, resume, req)
             row = {"id": key, "title": previous.get("title") or title(req.prompt), "cwd": cwd,
                    "running": True, "updated_at": stamp(), "messages": previous.get("messages", [])[-127:] +
                    [{"role": "user", "text": req.prompt}]}
@@ -155,9 +138,10 @@ class ClaudeCodeAdapter:
         with self._lock:
             closed = self._closed
             if not closed and key not in self._active and key not in self._aliases:
-                run = self._active[key] = _Turn(child, row, key, req.request_id)
+                run = self._active[key] = _Turn(child, row, key, req.request_id, uuid4().hex, req.model, req.effort)
                 self._recent[key] = row
-                reply = {"accepted": True, "status": "running", "thread_id": key, "request_id": req.request_id}
+                reply = {"accepted": True, "status": "running", "thread_id": key,
+                         "turn_id": run.turn_id, "request_id": req.request_id}
                 if req.request_id:
                     self._ledger.put(req.request_id, reply)
                 self._emit(run, "turn.started")
@@ -173,7 +157,8 @@ class ClaudeCodeAdapter:
             raise AdapterError(503, "unavailable", "Claude Code CLI is unavailable")
         raise AdapterError(409, "conflict", "A turn is already running on this session")
     def _emit(self, run, kind, **payload):
-        self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial, **payload},
+        self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial,
+                                 "turn_id": run.turn_id, **payload},
                           thread_id=run.thread["id"])
     def _identify(self, run, key):
         old = run.thread["id"]
@@ -196,6 +181,10 @@ class ClaudeCodeAdapter:
         kind = row.get("type")
         if kind == "result" or kind == "system" and row.get("subtype") == "init":
             self._identify(run, row.get("session_id"))
+            if run.model is None and isinstance(row.get("model"), str):
+                run.model = row["model"]
+            if isinstance(row.get("session_id"), str) and row["session_id"]:
+                run.ready.set()
         if kind == "stream_event":
             event = obj(row.get("event"))
             subtype, index = event.get("type"), event.get("index", 0)
@@ -243,7 +232,7 @@ class ClaudeCodeAdapter:
         Thread(target=drain, daemon=True).start()
         try:
             with child.stdout:
-                for raw in _lines(child.stdout):
+                for raw in bounded_lines(child.stdout, LINE_LIMIT):
                     row = frame(raw)
                     with self._lock:
                         if not run.cancelled:
@@ -279,8 +268,9 @@ class ClaudeCodeAdapter:
             if error:
                 self._emit(run, "turn.failed", error=error, cancelled=cancelled)
             else:
-                self._emit(run, "turn.completed", text=text)
+                self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
             run.done.set()
+            run.ready.set()
     def _terminate(self, child):
         if self._wrapper and self._spawn is sp.Popen and child.poll() is None:
             try:
@@ -288,32 +278,39 @@ class ClaudeCodeAdapter:
                        stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=2)
             except (OSError, sp.TimeoutExpired):
                 pass
+        return terminate_process(child, 2)
+    def _cancel(self, run, *, restart=False):
+        stopped = False
         try:
-            child.terminate()
-            try:
-                child.wait(timeout=2)
-            except sp.TimeoutExpired:
-                child.kill()
-                child.wait(timeout=2)
-        except (ProcessLookupError, sp.TimeoutExpired):
-            pass
-    def _cancel(self, run):
-        try:
-            self._terminate(run.process)
+            stopped = self._terminate(run.process)
         finally:
-            self._finish(run, "Claude Code turn cancelled", cancelled=True)
+            error = (None if restart and stopped else
+                     "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn")
+            self._finish(run, error, cancelled=True)
+        return stopped
     def steer_or_stop(self, thread_id, action, text=""):
-        if action == "steer":
-            raise AdapterError(400, "unsupported", "Claude Code adapter does not support mid-turn steer")
-        if action != "stop":
-            raise AdapterError(400, "invalid_action", "Expected stop or steer")
-        with self._lock:
-            run = self._active.get(self._aliases.get(thread_id, thread_id))
-            if run is None or run.cancelled:
-                raise AdapterError(404, "not_found", "No running Claude Code turn")
-            run.cancelled = True
-        self._cancel(run)
-        return {"ok": True, "thread_id": run.thread["id"]}
+        restart = action == "steer"
+        if action not in ("stop", "steer") or (restart and (not isinstance(text, str) or not text.strip())):
+            raise AdapterError(400, "invalid_action", "Expected stop or steer with text")
+        prompt = encode_prompt(text) if restart else None
+        with self._submit:
+            with self._lock:
+                run = self._active.get(self._aliases.get(thread_id, thread_id))
+                if run is None or run.cancelled:
+                    raise AdapterError(404, "not_found", "No running Claude Code turn")
+            if restart and not run.ready.wait(5):
+                raise AdapterError(409, "session_not_ready", "Claude Code has not initialized this session")
+            with self._lock:
+                if run.cancelled or self._active.get(run.thread["id"]) is not run:
+                    raise AdapterError(404, "not_found", "No running Claude Code turn")
+                run.cancelled = True
+            if not self._cancel(run, restart=restart):
+                raise AdapterError(504, "timed_out", "Could not stop Claude Code turn")
+            if not restart:
+                return {"ok": True, "thread_id": run.thread["id"]}
+            req = TurnRequest(text, thread_id=run.thread["id"], model=run.model, effort=run.effort)
+            result = self._start(req, self._disk.read(), prompt)
+            return {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": result["turn_id"]}
     def answer_approval(self, *args, **kwargs):
         raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")
     def stream_events(self, *, since_seq=0):

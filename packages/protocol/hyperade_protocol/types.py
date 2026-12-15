@@ -57,7 +57,15 @@ class _OptionalThread(TypedDict, total=False):
     thread_id: str
 
 
-class TurnRequest(_OptionalThread):
+class _TurnOptions(_OptionalThread, total=False):
+    workspace_id: str
+    model: str
+    effort: str
+    request_id: str
+    media_ids: list[str]
+
+
+class TurnRequest(_TurnOptions):
     prompt: str
 
 

@@ -62,6 +62,8 @@ def _agent(app, method, parts, query, payload, cached_health):
             return app.list_threads(aid, cursor=query.get("cursor"), limit=limit)
         case "GET", [aid, "workspaces"] if not query:
             return app.list_workspaces(aid)
+        case "GET", [aid, "models"] if not query:
+            return app.list_models(aid)
         case "GET", [aid, "health"] if not query:
             return app.adapter_metadata(aid) if cached_health else app.agent_health(aid)
         case "GET", [aid, "threads", tid] if not query:
@@ -83,6 +85,8 @@ def _agent(app, method, parts, query, payload, cached_health):
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False):
+    if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
+        return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health)
         return json_reply(200, {"ok": True} if value is None else value)

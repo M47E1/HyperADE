@@ -71,7 +71,7 @@ class RpcConnection:
                 ):
                     raise
 
-    def _submit(self, message, request_id=None):
+    def _submit(self, message, request_id=None, *, best_effort=False):
         try:
             wire = json.dumps(message, allow_nan=False).encode() + b"\n"
         except (ValueError, TypeError, RecursionError) as exc:
@@ -88,18 +88,23 @@ class RpcConnection:
                 self.pending[request_id] = future
             self.outbox.put((wire, future if request_id is None else None))
         try:
-            return future.result(timeout=self.timeout)
+            return future.result(timeout=min(2, self.timeout) if best_effort else self.timeout)
         except TimeoutError as exc:
-            self._fail()
+            if best_effort:
+                with self.lock:
+                    self.pending.pop(request_id, None)
+            else:
+                self._fail()
             raise AdapterError(504, "timed_out", "Codex RPC timed out") from exc
 
     def send(self, message):
         self._submit(message)
 
-    def call(self, method, params):
+    def call(self, method, params, *, best_effort=False):
         with self.lock:
             request_id = next(self.ids)
-        reply = self._submit({"method": method, "id": request_id, "params": params}, request_id)
+        reply = self._submit({"method": method, "id": request_id, "params": params}, request_id,
+                             best_effort=best_effort)
         if "error" not in reply:
             return reply["result"]
         error = reply["error"]

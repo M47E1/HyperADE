@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from threading import Lock
+from threading import Lock, Thread
 from time import monotonic
 from typing import ClassVar
 from uuid import uuid4
@@ -21,6 +21,9 @@ from hyperade_adapter_base import (
     strict_json_loads,
 )
 from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.media import IMAGE_MIMES, media_descriptor, prompt_with_files
+from hyperade_adapter_base.models import curated_models, model_catalog, model_row
+from hyperade_adapter_base.workspaces import WorkspaceCatalog
 
 from .rpc import MAX_LINE, RpcConnection
 
@@ -91,7 +94,7 @@ class CodexAdapter:
         "steer": True, "approvals": True, "media": True, "models": True, "workspaces": True,
     }
 
-    def __init__(self, node_id="local", *, exe=None, codex_home=None, spawn=None, timeout=15):
+    def __init__(self, node_id="local", *, exe=None, codex_home=None, workspace_roots=None, spawn=None, timeout=15):
         self.exe = find_cli("codex", exe)
         self.home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         self.spawn, self.timeout = spawn or subprocess.Popen, timeout
@@ -102,10 +105,15 @@ class CodexAdapter:
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self.active, self.approvals, self.finished = {}, {}, OrderedDict()
         self.pages, self.generation, self.workspace_ids = {}, 0, {}
+        roots = workspace_roots if workspace_roots is not None else os.environ.get("CODEX_WORKSPACE_ROOTS", "").split(os.pathsep)
+        self.roots = tuple(os.path.abspath(p) for p in roots if p)
+        self.thread_roots, self.model_cache = {}, None
+        self.workspaces = WorkspaceCatalog()
+        self.register_workspace = self.workspaces.register
 
     def health(self):
         conn = self.conn
-        return {"adapter_id": self.id,
+        return {"adapter_id": self.id, "steer_mode": "native",
                 "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
                 "connected": bool(not self.closed and conn and conn.ready and conn.alive)}
 
@@ -119,10 +127,44 @@ class CodexAdapter:
             if self.conn is None:
                 self.conn = RpcConnection.connect(
                     self.exe, self.spawn, self._message, self._lost, self.timeout)
+                Thread(target=self._discover_models, args=(self.conn,), daemon=True).start()
             return self.conn
 
+    def list_models(self):
+        with self.state_lock:
+            return deepcopy(self.model_cache) if self.model_cache else curated_models(self.id)
+
+    def _discover_models(self, conn):
+        try:
+            result = conn.call("model/list", {"limit": 100}, best_effort=True)
+        except AdapterError:
+            return
+        rows = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(rows, list):
+            return
+        models, default = [], None
+        for row in rows:
+            if not isinstance(row, dict) or row.get("hidden"):
+                continue
+            model = row.get("model") or row.get("id")
+            if not isinstance(model, str) or not model:
+                continue
+            effort_rows = row.get("supportedReasoningEfforts")
+            levels = [level["reasoningEffort"] for level in (effort_rows if isinstance(effort_rows, list) else [])
+                      if isinstance(level, dict) and isinstance(level.get("reasoningEffort"), str)]
+            label = row.get("displayName")
+            models.append(model_row(model, label if isinstance(label, str) and label else model,
+                                    levels, row.get("defaultReasoningEffort")))
+            if row.get("isDefault") is True:
+                default = model
+        if models:
+            with self.state_lock:
+                if self.conn is conn and not self.closed:
+                    self.model_cache = model_catalog(models, default)
+
     def list_workspaces(self):
-        rows = []
+        with self.state_lock:
+            rows = [*self.roots, *self.thread_roots]
         try:
             path = self.home / ".codex-global-state.json"
             info = path.lstat()
@@ -144,12 +186,15 @@ class CodexAdapter:
         conn = self.conn
         if not self.closed and conn and conn.ready and conn.alive:
             try:
-                result = conn.call("project/list", {})
-                rows.extend(result if isinstance(result, list) else
-                            result.get("projects", result.get("data", [])))
+                result = conn.call("project/list", {}, best_effort=True)
+                if isinstance(result, list):
+                    rows.extend(result)
+                elif isinstance(result, dict):
+                    rows.extend(result.get("projects") or result.get("data") or [])
             except AdapterError:
                 pass
         projects = {}
+        rows.extend(self.workspaces.list())
         for row in rows:
             row = {"path": row} if isinstance(row, str) else row
             path = (row.get("path") or row.get("cwd")) if isinstance(row, dict) else None
@@ -167,6 +212,10 @@ class CodexAdapter:
 
     def _summary(self, thread):
         tid, path = thread["id"], thread.get("cwd") or ""
+        if os.path.isabs(path) and path not in self.thread_roots:
+            if len(self.thread_roots) >= 256:
+                self.thread_roots.pop(next(iter(self.thread_roots)))
+            self.thread_roots[path] = None
         stamp = thread.get("updatedAt")
         if isinstance(stamp, (int, float)):
             stamp = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
@@ -232,15 +281,23 @@ class CodexAdapter:
     def start_turn(self, req):
         if not isinstance(req.prompt, str) or not req.prompt.strip():
             raise AdapterError(400, "invalid_request", "Prompt must not be blank")
-        inputs = [{"type": "text", "text": req.prompt}]
+        images, paths = [], []
         for part in req.attachments:
             if not isinstance(part, dict):
                 raise AdapterError(400, "invalid_request", "Expected a Codex image attachment")
+            if "media_id" in part:
+                media = media_descriptor(part)
+                if media["mime"] in IMAGE_MIMES:
+                    images.append({"type": "localImage", "path": media["path"]})
+                else:
+                    paths.append(media["path"])
+                continue
             kind = part.get("type")
             key = {"image": "url", "localImage": "path"}.get(kind)
             if not key or not isinstance(part.get(key), str) or not part[key]:
                 raise AdapterError(400, "invalid_request", "Expected a Codex image attachment")
-            inputs.append({"type": kind, key: part[key]})
+            images.append({"type": kind, key: part[key]})
+        inputs = [{"type": "text", "text": prompt_with_files(req.prompt, paths)}, *images]
         with self.submit_lock:
             previous = self.ledger.get(req.request_id) if req.request_id else None
             if isinstance(previous, AdapterError):

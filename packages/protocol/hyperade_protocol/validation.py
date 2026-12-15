@@ -11,6 +11,7 @@ from .constants import ADAPTER_IDS, DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
 from .types import AgentEvent, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_MEDIA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _KEY = re.compile(r"^ed25519:[A-Za-z0-9+/=]{43,44}$")
 _IP = re.compile(r"[0-9A-Fa-f:.]+")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
@@ -171,9 +172,13 @@ def validate_agent_event(value: object) -> AgentEvent:
 
 
 def validate_turn_request(value: object) -> TurnRequest:
-    turn = _record(value, "turn request", "prompt", "thread_id")
-    if not _text(turn["prompt"], "prompt").strip():
-        raise ValueError("prompt must not be blank")
-    if "thread_id" in turn:
-        _text(turn["thread_id"], "thread_id")
+    turn = _record(value, "turn request", "prompt", "thread_id workspace_id model effort request_id media_ids")
+    for key, val in turn.items():
+        if key == "media_ids":
+            if not isinstance(val, list) or len(val) > 8:
+                raise ValueError("expected up to eight media IDs")
+            for item in val:
+                _text(item, "media ID", _MEDIA_ID)
+        elif not _text(val, key).strip():
+            raise ValueError(f"{key} must not be blank")
     return cast(TurnRequest, turn)

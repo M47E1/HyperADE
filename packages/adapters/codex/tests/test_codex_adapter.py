@@ -8,6 +8,7 @@ from itertools import islice
 from pathlib import Path
 from subprocess import TimeoutExpired
 from threading import Event, Thread
+from time import monotonic, sleep
 from unittest.mock import patch
 
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
@@ -89,6 +90,11 @@ class FakeCodex:
                     result = {"userAgent": "fake"}
                 elif method == "project/list":
                     result = {"projects": [{"id": "project", "path": self.workspace}]}
+                elif method == "model/list":
+                    result = {"data": [{"id": "catalog-model", "model": "wire-model",
+                                        "displayName": "Live test model", "isDefault": True,
+                                        "supportedReasoningEfforts": [{"reasoningEffort": "high"}],
+                                        "defaultReasoningEffort": "high"}]}
                 elif method == "thread/list":
                     start = int(p.get("cursor") or 0)
                     end = start + p["limit"]
@@ -188,6 +194,7 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
 
     def test_three_approvals_round_trip_steer_and_stop(self):
         adapter = self.make_adapter()
+        self.assertEqual(adapter.health()["steer_mode"], "native")
         self.fake.hold = True
         self.fake.approvals = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                                "item/tool/requestUserInput")
@@ -207,11 +214,25 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                                    (19, {"answers": {"answer": {"answers": ["yes"]}}})])
         calls = {m["method"]: m["params"] for m in self.fake.received if "method" in m}
         self.assertEqual(calls["turn/steer"]["expectedTurnId"], turn)
+        self.assertEqual(calls["turn/steer"]["input"], [{"type": "text", "text": "focus"}])
         self.assertEqual(calls["turn/interrupt"], {"threadId": tid, "turnId": turn})
         self.assertFalse(adapter.get_thread(tid)["running"])
         events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
         self.assertEqual(sum(e.type == "turn.started" for e in events), 1)
         self.assertEqual(sum(e.type == "turn.approval_required" for e in events), 3)
+
+    def test_model_catalog_returns_fallback_without_launch_then_uses_cache(self):
+        adapter = self.make_adapter()
+        self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(self.fake.argv, [])
+        adapter.list_threads()
+        deadline = monotonic() + 2
+        while adapter.list_models()["default_model"] != "wire-model" and monotonic() < deadline:
+            sleep(0.005)
+        self.assertEqual(adapter.list_models(), {
+            "models": [{"id": "wire-model", "label": "Live test model", "efforts": ["high"], "default_effort": "high"}],
+            "default_model": "wire-model", "efforts": ["high"], "default_effort": "high",
+        })
 
     def test_disconnect_never_replays_uncertain_write(self):
         adapter = self.make_adapter()

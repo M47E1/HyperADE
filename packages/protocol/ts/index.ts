@@ -72,7 +72,15 @@ export type NodeConfig = {
 };
 
 export type NodesRegistry = { schema: 1; hub: HubConfig; nodes: NodeConfig[] };
-export type TurnRequest = { prompt: string; thread_id?: string };
+export type TurnRequest = {
+  prompt: string;
+  thread_id?: string;
+  workspace_id?: string;
+  model?: string;
+  effort?: string;
+  request_id?: string;
+  media_ids?: string[];
+};
 export type AdapterCapabilities = { supports_approvals: boolean; supports_artifacts: boolean };
 
 export type AgentEvent = {

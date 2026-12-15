@@ -11,14 +11,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "packages"
 NODE_CORE = ("protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
+ADAPTERS = ("adapters/agy-acp", "adapters/claude-code", "adapters/codex")
 SUITES = {
     "protocol": (), "loopback-auth": (), "mesh-auth": (), "drop-v2": (),
     "artifact-sandbox": (), "adapters/base": (),
     "adapters/agy-acp": ("adapters/base",),
     "adapters/claude-code": ("adapters/base",),
     "adapters/codex": ("adapters/base",),
-    "node-agent": NODE_CORE,
-    "hub-gateway": (*NODE_CORE, "node-agent"),
+    "node-agent": (*NODE_CORE, *ADAPTERS, *(p + "/tests" for p in ADAPTERS)),
+    "hub-gateway": (*NODE_CORE, "node-agent", *ADAPTERS),
 }
 
 

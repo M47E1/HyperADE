@@ -56,6 +56,7 @@ class FakeAcp:
     def __init__(self):
         self.argv, self.received = [], []
         self.hold = self.drop = self.malformed = self.ask_client = self.auth = False
+        self.cancel_error = False
         self.serial = 0
 
     def spawn(self, argv, **kwargs):
@@ -86,7 +87,10 @@ class FakeAcp:
                         continue
                     self.serial += 1
                     result = {"sessionId": f"session-{self.serial}", "configOptions": [
-                        {"id": "model", "category": "model", "type": "select", "currentValue": "default"},
+                        {"id": "model", "category": "model", "type": "select", "currentValue": "default",
+                         "options": [{"value": "default", "name": "Fixture Default"}, {"value": "choice", "name": "Choice"}]},
+                        {"id": "thought", "category": "thought_level", "type": "select", "currentValue": "low",
+                         "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
                     ]}
                 elif method == "session/load":
                     update(p["sessionId"], "agent_message_chunk", content={"type": "text", "text": "Replay"})
@@ -111,7 +115,11 @@ class FakeAcp:
                         continue
                     result = {"stopReason": "end_turn"}
                 elif method == "session/cancel":
-                    send(id=prompts.pop(p["sessionId"]), result={"stopReason": "cancelled"})
+                    rid = prompts.pop(p["sessionId"])
+                    if self.cancel_error:
+                        send(id=rid, error={"code": -32800, "message": "Request cancelled"})
+                    else:
+                        send(id=rid, result={"stopReason": "cancelled"})
                     continue
                 elif method is None:
                     continue
@@ -253,6 +261,38 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)
         opted_in.client.connection()
         self.assertEqual(self.fake.argv[0][-1], "--dangerously-skip-permissions")
+
+    def test_soft_steer_waits_for_cancel_then_restarts_in_same_session(self):
+        for cancel_error in (False, True):
+            with self.subTest(cancel_error=cancel_error):
+                adapter = self.make_adapter()
+                self.assertEqual(adapter.health()["steer_mode"], "restart")
+                self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high"])
+                self.assertEqual(self.fake.argv, [])
+                self.fake.hold, self.fake.cancel_error = True, cancel_error
+                first = adapter.start_turn(TurnRequest("Initial", model="choice", effort="high"))
+                tid = first["thread_id"]
+                self.assertEqual(adapter.list_models()["default_model"], "default")
+                self.assertEqual(adapter.list_models()["efforts"], ["low", "high"])
+                with self.assertRaises(AdapterError) as error:
+                    adapter.steer_or_stop(tid, "steer", " ")
+                self.assertEqual(error.exception.status, 400)
+                next_turn = adapter.steer_or_stop(tid, "steer", "Narrow scope")
+                self.assertEqual(next_turn, {"ok": True, "mode": "restart", "thread_id": tid,
+                                             "turn_id": next_turn["turn_id"]})
+                self.assertNotEqual(next_turn["turn_id"], first["turn_id"])
+                self._until(lambda: sum(m.get("method") == "session/prompt" for m in self.fake.received) == 2)
+                calls = self.fake.received
+                self.assertEqual(self.fake.serial, 1)
+                self.assertEqual([m["params"]["value"] for m in calls if m.get("method") == "session/set_config_option"],
+                                 ["choice", "high", "choice", "high"])
+                self.assertEqual([m["params"]["prompt"][0]["text"] for m in calls if m.get("method") == "session/prompt"],
+                                 ["Initial", "Narrow scope"])
+                events = [e for e in self._events(adapter) if e.type in ("turn.started", "turn.completed", "turn.failed")]
+                self.assertEqual([e.type for e in events], ["turn.started", "turn.completed", "turn.started"])
+                self.assertEqual(events[1].payload, {"status": "cancelled", "turn_id": first["turn_id"]})
+                self.assertEqual([m["text"] for m in adapter.get_thread(tid)["messages"] if m["role"] == "user"],
+                                 ["Initial", "Narrow scope"])
 
     @unittest.skipUnless(os.name == "nt", "Windows launcher discovery")
     def test_windows_discovery_ignores_cwd_and_relative_paths(self):

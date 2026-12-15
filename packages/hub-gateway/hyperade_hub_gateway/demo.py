@@ -4,12 +4,15 @@ import secrets
 import time
 from collections import deque
 from copy import deepcopy
+from pathlib import Path
 from threading import RLock, Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from hyperade_adapter_base import AdapterError, normalize_turn_request, utc_now
+from hyperade_adapter_base.models import curated_models
+from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import response_headers
-from hyperade_drop.protocol import validate_init, validate_session_id
+from hyperade_drop.protocol import DropError, clean_drop_name, validate_init, validate_session_id
 from hyperade_protocol import ADAPTER_IDS, CHUNK_SIZE
 
 from .local import chunk_args, object_body
@@ -23,8 +26,10 @@ _SVG = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 90">'
 class DemoAdapter:
     def __init__(self, node, adapter, publish):
         self.node, self.id, self.publish = node, adapter, publish
-        self.capabilities = {"steer": True, "approvals": True, "media": True, "models": False, "workspaces": True}
+        self.capabilities = {"steer": True, "approvals": True, "media": True, "models": True, "workspaces": True}
         self.lock, self.active = RLock(), {}
+        self.workspaces = {"sample-project": {"id": "sample-project", "name": "Sample project",
+                                              "path": str(Path(Path.cwd().anchor) / "hyperade-demo" / "sample-project")}}
         self.threads = {
             key: {"id": key, "title": title, "workspace_id": "sample-project", "updated_at": utc_now(),
                   "messages": [{"role": "user", "text": prompt}, {"role": "assistant", "text": response}]}
@@ -35,10 +40,29 @@ class DemoAdapter:
         }
 
     def health(self):
-        return {"adapter_id": self.id, "online": True}
+        return {"adapter_id": self.id, "online": True, "steer_mode": "native"}
+
+    def list_models(self):
+        return curated_models(self.id)
 
     def list_workspaces(self):
-        return [{"id": "sample-project", "name": "Sample project"}]
+        with self.lock:
+            return deepcopy(list(self.workspaces.values()))
+
+    def create_workspace(self, payload):
+        name, parent_id, _ = workspace_request(payload)
+        with self.lock:
+            parent = self.workspaces.get(parent_id or "sample-project")
+            if parent is None:
+                raise AdapterError(400, "invalid_request", "No valid workspace parent")
+            path = str(Path(parent["path"]) / name)
+            if any(row["path"].casefold() == path.casefold() for row in self.workspaces.values()):
+                raise AdapterError(409, "already_exists", "Workspace already exists")
+            if len(self.workspaces) >= 128:
+                raise AdapterError(409, "demo_limit", "Demo workspace limit reached")
+            key = secrets.token_hex(10)
+            self.workspaces[key] = {"id": key, "name": name, "path": path}
+            return dict(self.workspaces[key], git_initialized=False)
 
     def list_threads(self, *, cursor=None, limit=40):
         with self.lock:
@@ -66,27 +90,37 @@ class DemoAdapter:
                           "ts": utc_now(), "payload": payload})
 
     def _complete(self, thread, text, status="completed"):
-        self.active.pop(thread, None)
+        active = self.active.pop(thread)
+        text += f" Model: {active['model']}; effort: {active['effort']}."
+        if active["files"]:
+            text += " Attached files: " + ", ".join(active["files"]) + "."
         self.threads[thread]["messages"].append({"role": "assistant", "text": text})
         self._emit(thread, "turn.completed", status=status, text=text)
 
-    def start_turn(self, req):
+    def start_turn(self, req, files=()):
         with self.lock:
             thread = req.thread_id or secrets.token_hex(10)
             if req.thread_id:
                 self.get_thread(thread)
+            workspace = req.workspace_id or self.threads.get(thread, {}).get("workspace_id") or "sample-project"
+            if workspace not in self.workspaces:
+                raise AdapterError(400, "invalid_request", "Unknown demo workspace")
             if thread in self.active or len(self.active) >= 8 or (not req.thread_id and len(self.threads) >= 128):
                 raise AdapterError(409, "demo_limit", "Demo thread is busy or capacity reached")
             row = self.threads.setdefault(thread, {"id": thread, "title": req.prompt[:80],
-                                                       "workspace_id": "sample-project", "messages": []})
+                                                       "workspace_id": workspace, "messages": []})
             row["updated_at"] = utc_now()
             del row["messages"][:-38]
             row["messages"].append({"role": "user", "text": req.prompt[:4000]})
             turn = secrets.token_hex(10)
-            active = self.active[thread] = {"turn": turn, "approval": None}
-            self._emit(thread, "turn.started", turn_id=turn)
+            catalog = self.list_models()
+            model = req.model or catalog["default_model"]
+            effort = req.effort or catalog["default_effort"]
+            active = self.active[thread] = {"turn": turn, "approval": None, "model": model, "effort": effort,
+                                           "files": files}
+            self._emit(thread, "turn.started", turn_id=turn, model=model, effort=effort)
             Thread(target=self._run, args=(thread, active, req.prompt), daemon=True).start()
-            return {"thread_id": thread, "turn_id": turn, "status": "started"}
+            return {"thread_id": thread, "turn_id": turn, "status": "started", "model": model, "effort": effort}
 
     def _run(self, thread, active, prompt):
         for text in ("Checking the sample project. ", "Preparing a sandboxed preview."):
@@ -108,6 +142,8 @@ class DemoAdapter:
                 self._complete(thread, "Demo preview is ready.")
 
     def steer_or_stop(self, thread, action, text):
+        if action not in ("steer", "stop") or (action == "steer" and (not isinstance(text, str) or not text.strip())):
+            raise AdapterError(400, "invalid_request", "Expected stop or steer with text")
         with self.lock:
             if thread not in self.active:
                 raise AdapterError(404, "not_found", "No active demo turn")
@@ -135,12 +171,16 @@ class DemoAdapter:
                 raise ValueError("Invalid approval decision")
             return {"ok": True}
 
-    def request(self, method, parts, query, body):
+    def request(self, method, parts, query, body, media=None):
         match method, parts:
             case "GET", ["health"]:
                 return dict(self.health(), capabilities=self.capabilities)
             case "GET", ["workspaces"]:
                 return self.list_workspaces()
+            case "POST", ["workspaces"] if not query:
+                return self.create_workspace(object_body(body))
+            case "GET", ["models"] if not query:
+                return self.list_models()
             case "GET", ["threads"]:
                 args = parse_qs(query, max_num_fields=4)
                 return self.list_threads(cursor=args.get("cursor", [None])[0],
@@ -148,7 +188,12 @@ class DemoAdapter:
             case "GET", ["threads", thread]:
                 return self.get_thread(thread)
             case "POST", ["turns"]:
-                return self.start_turn(normalize_turn_request(object_body(body)))
+                req = normalize_turn_request(object_body(body))
+                if req.attachments:
+                    raise AdapterError(400, "invalid_request", "Use media_ids instead of client attachments")
+                if req.media_ids and media is None:
+                    raise AdapterError(404, "media_not_found", "Uploaded media not found")
+                return self.start_turn(req, media(req.media_ids) if req.media_ids else ())
             case "POST", ["threads", thread, ("steer" | "stop") as action]:
                 text = object_body(body or b"{}").get("text", "")
                 if not isinstance(text, str):
@@ -167,20 +212,38 @@ class DemoNode:
         self.node_id, self.name = node_id, name
         self.adapters = {key: DemoAdapter(node_id, key, publish) for key in ADAPTER_IDS}
         self.uploads, self.recent, self.lock = {}, deque(maxlen=25), RLock()
+        self.media = {}
+
+    def _media_names(self, ids):
+        with self.lock:
+            try:
+                return tuple(self.media[key][0] for key in ids)
+            except KeyError as exc:
+                raise AdapterError(404, "media_not_found", "Uploaded media not found") from exc
 
     def request(self, method, target, headers, body):
         url = urlsplit(target)
         parts = [unquote(p) for p in url.path[len(PREFIX) + 1:].split("/")]
         match method, parts:
             case _, ["agents", adapter, *rest] if adapter in self.adapters:
-                return reply(self.adapters[adapter].request(method, rest, url.query, body))
+                result = self.adapters[adapter].request(method, rest, url.query, body, self._media_names)
+                return reply(result, 201 if method == "POST" and rest == ["workspaces"] else 200)
             case "GET", ["artifacts", kind, cap]:
                 if kind == "html" and cap == self.node_id + "_" + "1" * 32:
                     return 200, response_headers(kind, "text/html; charset=utf-8", "inline"), _HTML
                 if kind == "img" and cap == self.node_id + "_" + "2" * 32:
                     return 200, response_headers(kind, "image/svg+xml", "inline"), _SVG
-            case "POST", ["media"]:
-                return reply({"media_id": secrets.token_hex(16), "demo": True}, 201)
+            case "POST", ["media"] if not url.query:
+                if headers.get("Content-Type", "").lower() != "application/octet-stream":
+                    raise DropError(415, "Expected application/octet-stream")
+                if not isinstance(body, bytes) or len(body) > 25 << 20:
+                    raise DropError(413, "Media exceeds size limit")
+                name, key = clean_drop_name(headers.get("X-HyperADE-Media-Name")), secrets.token_hex(16)
+                with self.lock:
+                    if len(self.media) >= 64:
+                        self.media.pop(next(iter(self.media)))
+                    self.media[key] = name, len(body)
+                return reply({"media_id": key, "name": name, "size": len(body), "demo": True}, 201)
             case _, ["drop", action]:
                 return self._drop(method, action, headers, body)
         return reply({"error": "not_found"}, 404)

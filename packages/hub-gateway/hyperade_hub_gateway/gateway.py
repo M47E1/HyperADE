@@ -39,7 +39,7 @@ from .theme import ThemeStore
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/(?:codex|agy-acp|claude-code)/"
-    r"(?:health|workspaces|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
+    r"(?:health|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent)))"
 )
 
@@ -273,10 +273,11 @@ class Gateway:
         if not match:
             return None, ""
         node_id, suffix = match.groups()
+        workspace = suffix.startswith("/agents/") and suffix.count("/") == 3 and suffix.endswith("/workspaces")
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
-        if (method == "POST") != post:
+        if ((workspace and method not in ("GET", "POST")) or (not workspace and (method == "POST") != post)):
             return None, ""
         node = (self.simulated.get(node_id) if self.demo_mode else
                 self.local if node_id == self.local_id else self.remote.get(node_id))

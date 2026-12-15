@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, fields
+import re
 from typing import Any, Iterator, Mapping, Protocol
 
 EVENT_TYPES = (
@@ -28,6 +29,7 @@ class TurnRequest:
     effort: str | None = None
     request_id: str | None = None
     attachments: tuple[dict[str, Any], ...] = ()
+    media_ids: tuple[str, ...] = ()
 
 
 _TURN_FIELDS = tuple(field.name for field in fields(TurnRequest))
@@ -46,7 +48,7 @@ def normalize_turn_request(req: TurnRequest | Mapping[str, Any]) -> TurnRequest:
     prompt = data.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise AdapterError(400, "invalid_request", "Prompt must not be blank")
-    for name in _TURN_FIELDS[1:-1]:
+    for name in ("thread_id", "workspace_id", "model", "effort", "request_id"):
         value = data.get(name)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             raise AdapterError(400, "invalid_request", f"{name} must be a non-blank string")
@@ -54,6 +56,12 @@ def normalize_turn_request(req: TurnRequest | Mapping[str, Any]) -> TurnRequest:
     if not isinstance(attachments, (list, tuple)) or any(not isinstance(item, dict) for item in attachments):
         raise AdapterError(400, "invalid_request", "Attachments must be a sequence of objects")
     data["attachments"] = tuple(deepcopy(item) for item in attachments)
+    media = data.get("media_ids", ())
+    if (not isinstance(media, (list, tuple)) or len(media) > 8
+            or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", item)
+                   for item in media)):
+        raise AdapterError(400, "invalid_request", "Expected up to eight plain media IDs")
+    data["media_ids"] = tuple(media)
     return TurnRequest(**data)
 
 
@@ -81,6 +89,7 @@ class AgentAdapter(Protocol):
 
     def health(self) -> dict[str, Any]: ...
     def list_workspaces(self) -> list[dict[str, Any]]: ...
+    def list_models(self) -> dict[str, Any]: ...
     def list_threads(self, *, cursor: str | None = None, limit: int = 40) -> dict[str, Any]: ...
     def get_thread(self, thread_id: str) -> dict[str, Any]: ...
     def start_turn(self, req: TurnRequest) -> dict[str, Any]: ...

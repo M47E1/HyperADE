@@ -21,6 +21,8 @@ from unittest.mock import Mock, patch
 sys.path.append(str(Path(__file__).resolve().parents[2] / "node-agent"))
 
 from hyperade_adapter_base import EventHub, utc_now
+from hyperade_adapter_base.models import curated_models
+from hyperade_adapter_base.workspaces import path_workspace
 from hyperade_artifact_sandbox import HTML_CSP, SVG_CSP, response_headers
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
@@ -153,12 +155,21 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual(json.loads(request(port, "GET", base + "/agents/codex/health")[2]),
                                  {"id": "codex", "display_name": "Codex", "online": True, "capabilities": {"steer": True}})
                 self.assertEqual(json.loads(request(port, "GET", base + "/agents/codex/workspaces")[2])[0]["id"], "test")
+                agent = base + "/agents/codex"
+                adapter.capabilities["models"] = True
+                adapter.list_models.return_value = curated_models("codex")
+                self.assertEqual(json.loads(request(port, "GET", agent + "/models")[2]), curated_models("codex"))
+                adapter.list_workspaces.return_value = [{"id": "parent", "name": "Root", "path": str(data.resolve())}]
+                adapter.register_workspace.side_effect = lambda path, verify: path_workspace(path)
+                status, _, raw = request(port, "POST", agent + "/workspaces", {"name": "new", "parent_id": "parent"})
+                self.assertEqual((status, json.loads(raw)["path"]), (201, str(data.resolve() / "new")))
                 status, _, raw = request(port, "POST", base + "/media", PNG,
                                          {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": "pic.png"})
                 self.assertEqual(status, 201)
                 self.assertEqual(json.loads(raw)["size"], len(PNG))
-                turn = {"prompt": "fixture"}
+                turn = {"prompt": "fixture", "media_ids": [json.loads(raw)["media_id"]]}
                 self.assertEqual(request(port, "POST", base + "/agents/codex/turns", turn)[0], 200)
+                self.assertEqual(adapter.start_turn.call_args.args[0].attachments[0]["mime"], "image/png")
                 thread = base + "/agents/codex/threads/task%2Fone"
                 self.assertEqual(json.loads(request(port, "GET", thread)[2])["id"], "task/one")
                 for decision in ("accept", "decline", "cancel", {"answers": {"one": "two"}}):
@@ -197,6 +208,23 @@ class GatewayTests(unittest.TestCase):
                 self.assertIsInstance(fallback, UnavailableNode)
                 self.assertEqual(fallback.request("POST", PREFIX + "/drop/finish", {}, body)[0], 503)
                 fallback.close()
+
+    def test_local_acp_is_registered_without_permission_bypass_by_default(self):
+        for env, bypass in (({}, False), ({"HYPERADE_AGY_SKIP_PERMISSIONS": "true"}, False),
+                            ({"HYPERADE_AGY_SKIP_PERMISSIONS": "1"}, True)):
+            with self.subTest(env=env), patch.dict(os.environ, env), patch("hyperade_node_agent.NodeApp") as factory:
+                if not env:
+                    os.environ.pop("HYPERADE_AGY_SKIP_PERMISSIONS", None)
+                create_local_node(Path("fixtures"))
+                adapters = factory.call_args.kwargs["adapters"]
+                try:
+                    self.assertEqual(set(adapters), {"codex", "claude-code", "agy-acp"})
+                    adapter = adapters["agy-acp"]
+                    self.assertEqual("--dangerously-skip-permissions" in adapter.client.argv, bypass)
+                    self.assertIsNone(adapter.client.conn)
+                finally:
+                    for adapter in adapters.values():
+                        adapter.close()
 
     def test_nonce_proof_ticket_cookie_and_rejections(self):
         with self.hub() as (port, root, _):
@@ -270,6 +298,7 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(set(state["nodes"][1]["adapters"]), {"codex", "agy-acp", "claude-code"})
             health = json.loads(request(port, "GET", AGENT + "/health")[2])
             self.assertTrue(health["online"] and health["capabilities"]["approvals"])
+            self.assertEqual(health["steer_mode"], "native")
             self.assertTrue(json.loads(request(port, "GET", AGENT + "/threads/release-notes")[2])["messages"])
             turn = json.loads(request(port, "POST", AGENT + "/turns", {"prompt": "Ask for approval"})[2])
             start, delta = read_events(port, "/api/events?since=0", 2)
@@ -288,7 +317,8 @@ class GatewayTests(unittest.TestCase):
             demo_adapter = hub.simulated["workstation-1"].adapters["codex"]
             for decision in ("decline", "cancel", {"approved": True}, {"answers": {}}):
                 with demo_adapter.lock:
-                    demo_adapter.active["release-notes"] = {"approval": "fixture"}
+                    demo_adapter.active["release-notes"] = {"approval": "fixture", "model": "gpt-5.4",
+                                                            "effort": "medium", "files": ()}
                 self.assertEqual(request(port, "POST", AGENT + "/threads/release-notes/approve",
                                          {"request_id": "fixture", "decision": decision})[0], 200)
             second = json.loads(request(port, "POST", AGENT + "/turns", {"prompt": "approval"})[2])
@@ -300,6 +330,38 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(json.loads(request(port, "POST", drop + "chunk", b"test", h)[2])["received"], 4)
             self.assertEqual(request(port, "POST", drop + "finish", {"session_id": sid})[0], 201)
             self.assertEqual(json.loads(request(port, "GET", drop + "recent")[2])["files"][0]["name"], "demo.txt")
+
+    def test_demo_workspace_model_and_media_round_trip(self):
+        with self.hub() as (port, _, _):
+            for aid in ("codex", "agy-acp", "claude-code"):
+                status, _, raw = request(port, "GET", DEMO + "/agents/" + aid + "/models")
+                self.assertEqual((status, json.loads(raw)), (200, curated_models(aid)))
+            workspaces = AGENT + "/workspaces"
+            status, _, raw = request(port, "POST", workspaces, {"name": "demo-new", "git_init": True})
+            receipt = json.loads(raw)
+            self.assertEqual((status, receipt["name"], receipt["git_initialized"]), (201, "demo-new", False))
+            self.assertTrue(Path(receipt["path"]).is_absolute())
+            self.assertIn(receipt["id"], {row["id"] for row in json.loads(request(port, "GET", workspaces)[2])})
+            self.assertEqual(request(port, "POST", workspaces, {"name": "demo-new"})[0], 409)
+            self.assertEqual(request(port, "POST", workspaces, {"name": "NUL"})[0], 400)
+            status, _, raw = request(port, "POST", DEMO + "/media", PNG,
+                                     {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": "demo.png"})
+            media = json.loads(raw)
+            self.assertEqual((status, media), (201, {"media_id": media["media_id"], "name": "demo.png",
+                                                      "size": len(PNG), "demo": True}))
+            body = {"prompt": "Look at the image", "workspace_id": receipt["id"], "model": "gpt-5.4", "effort": "xhigh"}
+            for bad, status, code in (("../bad", 400, "invalid_request"), ("upload-missing", 404, "media_not_found")):
+                actual, _, raw = request(port, "POST", AGENT + "/turns", body | {"media_ids": [bad]})
+                self.assertEqual((actual, json.loads(raw)["error"]), (status, code))
+            status, _, raw = request(port, "POST", AGENT + "/turns", body | {"media_ids": [media["media_id"]]})
+            turn = json.loads(raw)
+            self.assertEqual((status, turn["model"], turn["effort"]), (200, "gpt-5.4", "xhigh"))
+            finished = read_events(port, "/api/events?since=0", 6)[-1]
+            self.assertEqual(finished["type"], "turn.completed")
+            for word in ("demo.png", "gpt-5.4", "xhigh"):
+                self.assertIn(word, finished["payload"]["text"])
+            thread = json.loads(request(port, "GET", AGENT + "/threads/" + turn["thread_id"])[2])
+            self.assertEqual(thread["workspace_id"], receipt["id"])
 
     def test_mode_switch_disconnects_previous_history(self):
         local = Mock(node_id="local", adapters={}, drop_enabled=True)

@@ -58,6 +58,15 @@ class AdapterContractMixin:
         self.assertIsInstance(health, dict)
         self.assertIs(type(health["online"]), bool)
         self.assertEqual(health["adapter_id"], adapter.id)
+        if adapter.capabilities["models"]:
+            catalog = adapter.list_models()
+            rows = {item["id"]: item for item in catalog["models"]}
+            default = rows[catalog["default_model"]]
+            self.assertEqual((catalog["efforts"], catalog["default_effort"]),
+                             (default["efforts"], default["default_effort"]))
+            for model in rows.values():
+                self.assertTrue(model["label"])
+                self.assertIn(model["default_effort"], model["efforts"] or [None])
         workspaces = adapter.list_workspaces()
         self.assertIsInstance(workspaces, list)
         for workspace in workspaces:

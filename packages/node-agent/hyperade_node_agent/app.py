@@ -7,7 +7,7 @@ import stat
 import tempfile
 from collections import deque
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from ipaddress import ip_network
 from pathlib import Path
 from secrets import token_bytes
@@ -17,6 +17,7 @@ from time import monotonic
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentEvent, normalize_turn_request
+from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
 from hyperade_drop.protocol import clean_drop_name, plain_segment
@@ -24,6 +25,7 @@ from hyperade_loopback_auth.fs import read_private, write_private
 
 from .plugins import PluginRegistry
 from .routes import dispatch, split_target
+from .storage import create_workspace, resolve_media
 
 MAX_MEDIA = 25 << 20
 MAX_MEDIA_TOTAL, MAX_MEDIA_FILES = 128 << 20, 64
@@ -183,6 +185,12 @@ class NodeApp:
         self._keys = {wire.validate_node_id(k): mesh.parse_public_key(v["public_key"]) for k, v in self._peers.items()}
         self._peer_lock = Lock()
         self._media_lock = Lock()
+        self._workspace_lock = Lock()
+        self._workspace_path = self.data_dir / "workspaces.json"
+        try:
+            self._workspaces = wire.decode_json(_read_state(self._workspace_path, wire.DEFAULT_MAX_JSON_BYTES))
+        except FileNotFoundError:
+            self._workspaces = {}
         sessions = mesh.SessionStore()
         self._acceptor = mesh.SessionAcceptor(node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
@@ -227,8 +235,14 @@ class NodeApp:
         try:
             if aid != adapter.id:
                 raise ValueError("Adapter ID does not match registry key")
+            health = adapter.health()
             metadata = {"id": aid, "display_name": adapter.display_name,
-                        "online": bool(adapter.health()["online"]), "capabilities": dict(adapter.capabilities)}
+                        "online": bool(health["online"]), "capabilities": dict(adapter.capabilities)}
+            if health.get("steer_mode") in ("native", "restart"):
+                metadata["steer_mode"] = health["steer_mode"]
+            for path in self._workspaces.get(aid, ()):
+                if is_plain_local(Path(path)):
+                    adapter.register_workspace(Path(path), is_plain_local)
             with self._lock:
                 if not self._closed.is_set():
                     self._adapters[aid], self._health[aid] = adapter, metadata
@@ -302,6 +316,36 @@ class NodeApp:
 
     def list_workspaces(self, adapter_id):
         return self._adapter(adapter_id).list_workspaces()
+
+    def create_workspace(self, adapter_id, payload):
+        name, parent_id, git_init = workspace_request(payload)
+        adapter = self._adapter(adapter_id)
+        register = getattr(adapter, "register_workspace", None)
+        if register is None:
+            raise AdapterError(400, "unsupported", "Adapter does not support workspace creation")
+        with self._workspace_lock:
+            roots = (Path(row["path"]) for row in adapter.list_workspaces()
+                     if (parent_id is None or parent_id == row["id"]) and isinstance(row.get("path"), str))
+            parent = next((path for path in roots if is_plain_local(path)), None)
+            if parent is None:
+                raise AdapterError(400, "invalid_request", "No valid workspace parent")
+            path = parent / name
+            paths = self._workspaces.get(adapter_id, [])
+            updated = self._workspaces | {adapter_id: list(dict.fromkeys([*paths, str(path)]))}
+            data = wire.encode_json(updated)
+            if len(data) > wire.DEFAULT_MAX_JSON_BYTES:
+                raise AdapterError(409, "workspace_registry_full", "Workspace registry is full")
+            initialized = create_workspace(parent, name, git_init)
+            _write_state(self._workspace_path, data)
+            self._workspaces = updated
+            return dict(register(path, is_plain_local), git_initialized=initialized)
+
+    def list_models(self, adapter_id):
+        adapter = self._adapter(adapter_id)
+        if not adapter.capabilities.get("models"):
+            raise AdapterError(400, "unsupported", "Adapter does not support model discovery")
+        return adapter.list_models()
+
     def list_threads(self, adapter_id, *, cursor=None, limit=40):
         if adapter_id == "claude-code" and isinstance(cursor, str):
             cursor = int(cursor)
@@ -310,7 +354,15 @@ class NodeApp:
         return self.artifacts.project_thread(self._adapter(adapter_id).get_thread(thread_id))
 
     def start_turn(self, adapter_id, payload):
-        return self._adapter(adapter_id).start_turn(normalize_turn_request(payload))
+        adapter = self._adapter(adapter_id)
+        req = normalize_turn_request(payload)
+        if req.attachments:
+            raise AdapterError(400, "invalid_request", "Use media_ids instead of client attachments")
+        if req.media_ids:
+            with self._media_lock:
+                attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
+            req = replace(req, attachments=attachments)
+        return adapter.start_turn(req)
     def steer_or_stop(self, adapter_id, thread_id, action, text=""):
         return self._adapter(adapter_id).steer_or_stop(thread_id, action, text)
     def answer_approval(self, adapter_id, thread_id, request_id, decision):

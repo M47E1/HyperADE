@@ -253,10 +253,14 @@ class ValidationTests(unittest.TestCase):
             p.validate_agent_event(value)
 
     def test_turn_request_and_protocol_error(self):
-        for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1"}):
+        for value in ({"prompt": "Hello"}, {"prompt": "Continue", "thread_id": "thread-1"},
+                      {"prompt": "See files", "workspace_id": "ws", "model": "sonnet",
+                       "effort": "medium", "request_id": "req", "media_ids": ["upload-test", "abcd"]}):
             self.assertEqual(p.validate_turn_request(value), value)
         for value in ({}, {"prompt": False}, {"prompt": " \t"}, {"prompt": "x", "thread_id": ""},
-                      {"prompt": "x", "extra": 1}):
+                      {"prompt": "x", "extra": 1}, {"prompt": "x", "model": " "},
+                      *({"prompt": "x", "media_ids": value} for value in
+                        (["../bad"], ["a/b"], ["a\\b"], ["%2f"], ["a\n"], ["abcd"] * 9, "abcd", [5]))):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 p.validate_turn_request(value)
         problem = p.ProtocolError(400, "invalid_request", "Invalid request")

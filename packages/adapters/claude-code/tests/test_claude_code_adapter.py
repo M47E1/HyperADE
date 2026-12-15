@@ -5,6 +5,7 @@ from pathlib import Path
 from queue import Queue
 import stat
 import subprocess
+from itertools import islice
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -180,6 +181,29 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertIs(events[-1].payload["cancelled"], True)
         self.assertEqual(events[-1].thread_id, canonical)
         self.assertFalse(adapter.get_thread(initial)["running"])
+
+    def test_soft_steer_resumes_same_session_with_model_and_effort(self):
+        adapter, _, calls = self.make_fixture(hold=True)
+        self.assertEqual(adapter.health()["steer_mode"], "restart")
+        self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high", "max"])
+        self.assertEqual(calls, [])
+        first = adapter.start_turn(TurnRequest("Initial", model="opus", effort="max"))
+        initial = first["thread_id"]
+        canonical = self.events_through(adapter, "turn.delta")[-1].thread_id
+        with self.assertRaises(AdapterError) as error:
+            adapter.steer_or_stop(initial, "steer", " ")
+        self.assertEqual(error.exception.status, 400)
+        restart = adapter.steer_or_stop(initial, "steer", "Focus on the tests")
+        self.assertEqual(restart, {"ok": True, "mode": "restart", "thread_id": initial, "turn_id": restart["turn_id"]})
+        self.assertNotEqual(restart["turn_id"], first["turn_id"])
+        self.assertTrue(calls[0][2].exited.is_set())
+        self.assertEqual(calls[1][0][-6:], ["--resume", canonical, "--model", "opus", "--effort", "max"])
+        events = list(islice(adapter.stream_events(), adapter._hub.latest_seq()))
+        relevant = [e for e in events if e.type in ("turn.started", "turn.completed", "turn.failed")]
+        self.assertEqual([e.type for e in relevant], ["turn.started", "turn.completed", "turn.started"])
+        self.assertEqual(relevant[1].payload["status"], "cancelled")
+        self.assertEqual([m["text"] for m in adapter.get_thread(initial)["messages"] if m["role"] == "user"],
+                         ["Initial", "Focus on the tests"])
 
     def test_close_reaps_active_process(self):
         adapter, _, calls = self.make_fixture(hold=True)
