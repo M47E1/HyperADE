@@ -9,7 +9,7 @@
   <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.48%20MiB-Windows%20Portable-334155" alt="2.48 MiB Windows Portable" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.60%20MiB-Windows%20Portable-334155" alt="2.60 MiB Windows Portable" /></a>
 </p>
 
 <p align="center">
@@ -43,17 +43,17 @@ flowchart LR
     Shell["Windows WebView2 桌面壳"] -->|"回环 Nonce/Proof + Job Object"| Hub
     Hub -->|"默认同进程内嵌 NodeApp"| Local["本机节点"]
     Hub -->|"Tailscale 上 1-RTT 握手 + HMAC-SHA256"| Remote["远端 node-agent"]
-    Local --> Agents["Codex · Claude Code · Agy ACP"]
+    Local --> Agents["Codex · Claude Code · 通用 ACP · Pi RPC · DSH"]
     Remote --> RemoteAgents["远端 CLI 适配器"]
 ```
 
-## 极致轻量，v0.1 全项实测
+## 极致轻量，v0.2 全项实测
 
-| 维度 | HyperADE（v0.1 实测） | 重型方案参考 |
+| 维度 | HyperADE（v0.2 实测） | 重型方案参考 |
 | --- | --- | --- |
 | 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库实测通过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
-| Web UI 首屏体积（gzip，本次指挥席更新） | 入口 JS **17.07 KiB** · 入口 JS + CSS **21.06 KiB** · 入口 + 默认指挥席共 **28.70 KiB**（预算 `< 60 KiB`） | Preact + Vite；4 个懒加载路由分块 |
-| Windows 桌面便携包 | 完整绿色包（桌面壳 + 后端 + 前端）共 **2.48 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
+| Web UI 首屏体积（gzip） | 入口 JS **19.40 KiB** · 入口 JS + CSS **23.44 KiB** · 入口 + 默认指挥席共 **31.26 KiB**（预算 `< 60 KiB`） | Preact + Vite；4 个懒加载路由分块 |
+| Windows 桌面便携包 | 完整绿色包（桌面壳 + 后端全适配器 + 前端）共 **2.60 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
 | 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
 | 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |
 | Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 恒定缓冲 | Hub 对标准 8 MiB 块走内存快路径不落临时盘；双端原子落盘永不覆盖 |
@@ -93,7 +93,7 @@ $ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_pack
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
-> 想要无边框原生 Windows 桌面客户端？运行 `scripts/package-win.ps1` 即可生成仅 **2.48 MiB** 的 `dist/HyperADE-win-x64/` 绿色便携目录，详见 [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md)。
+> 想要无边框原生 Windows 桌面客户端？运行 `scripts/package-win.ps1` 即可生成仅 **2.60 MiB** 的 `dist/HyperADE-win-x64/` 绿色便携目录，详见 [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md)。
 
 ## Tailscale 自动发现 + 6 位码一键配对
 

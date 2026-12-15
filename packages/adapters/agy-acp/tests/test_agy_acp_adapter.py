@@ -59,6 +59,7 @@ class FakeAcp:
         self.argv, self.received = [], []
         self.hold = self.drop = self.malformed = self.ask_client = self.auth = False
         self.cancel_error = False
+        self.image = False
         self.serial = 0
 
     def spawn(self, argv, **kwargs):
@@ -82,7 +83,9 @@ class FakeAcp:
                 method, p, request = msg.get("method"), msg.get("params", {}), msg.get("id")
                 result = {}
                 if method == "initialize":
-                    result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
+                    result = {"protocolVersion": 1, "agentCapabilities": {
+                        "loadSession": True, "promptCapabilities": {"image": self.image},
+                    }}
                 elif method == "session/new":
                     if self.auth:
                         send(id=request, error={"code": -32000, "message": "Authentication required"})
@@ -155,6 +158,19 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def test_image_capability_is_inherited(self):
+        for supported in (False, True):
+            with self.subTest(supported=supported):
+                adapter = self.make_adapter()
+                self.fake.image = supported
+                image = self.root / "pixel.png"
+                image.write_bytes(b"pixel")
+                media = {"media_id": "fixture", "name": image.name, "path": str(image), "mime": "image/png", "size": 5}
+                adapter.start_turn(TurnRequest("Look", attachments=(media,)))
+                self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+                content = next(row["params"]["prompt"] for row in self.fake.received if row.get("method") == "session/prompt")
+                self.assertEqual([item["type"] for item in content], ["text", "image"] if supported else ["text"])
+                self.assertEqual(json.dumps(str(image)) in content[0]["text"], not supported)
     def _until(self, predicate):
         end = monotonic() + 2
         while not predicate():

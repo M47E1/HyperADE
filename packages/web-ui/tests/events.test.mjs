@@ -6,6 +6,9 @@ const { watchEvents } = await import(apiUrl);
 const settle = async () => { await setImmediate(); await setImmediate(); };
 const event = (seq, type, payload = {}) => ({ seq, type, payload, node_id: 'local', adapter_id: 'codex', thread_id: 'thread' });
 const frame = (seq, type, payload) => `data: ${JSON.stringify(event(seq, type, payload))}\n\n`;
+const loadState = (name = '') => moduleUrl('state.ts', {
+  './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+}, source => source + '\n// ' + name).then(url => import(url));
 
 function stream(signal) {
   const { readable, writable } = new TransformStream();
@@ -109,7 +112,7 @@ test('tokens share one frame update, flush before approvals, and reconnect refre
   t.after(() => {
     for (const name of ['location', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
   });
-  const state = await import(await moduleUrl('state.ts', { './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat') }));
+  const state = await loadState();
   const target = { node: 'local', adapter: 'codex' };
   const key = state.threadKey(target, 'thread');
   const calls = [];
@@ -189,4 +192,89 @@ test('tokens share one frame update, flush before approvals, and reconnect refre
   t.after(state.connectEvents(state.getState().epoch));
   await settle();
   assert.deepEqual(calls.slice(-3), ['/api/demo/toggle', '/api/mesh/state', '/api/events']);
+});
+
+test('Stop and Steer wait for detail, then send the sequence or support a legacy node', async t => {
+  globalThis.location = { hash: '', origin: 'http://example.test' };
+  t.after(() => { delete globalThis.location; });
+  const state = await loadState('control');
+  const target = { node: 'local', adapter: 'codex' };
+  const key = state.threadKey(target, 'thread');
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, { body }) => {
+    requests.push([url.split('/').at(-1), JSON.parse(body)]);
+    return Response.json({ ok: true });
+  });
+  for (const action of ['stop', 'steer']) {
+    assert.throws(() => state.controlSelectedTurn(target, 'thread', action), /会话详情/);
+  }
+  assert.deepEqual(requests, []);
+  state.saveDetail(key, { messages: [], turn_seq: 0 }, state.eventVersion(), 0);
+  await state.controlSelectedTurn(target, 'thread', 'steer', '继续');
+  await state.controlSelectedTurn(target, 'thread', 'stop');
+  state.saveDetail(key, { messages: [] }, state.eventVersion(), 0);
+  await state.controlSelectedTurn(target, 'thread', 'stop');
+  await state.controlSelectedTurn(target, 'thread', 'steer', '继续');
+  assert.deepEqual(requests, [
+    ['steer', { text: '继续', expected_turn_seq: 0 }], ['stop', { expected_turn_seq: 0 }],
+    ['stop', {}], ['steer', { text: '继续' }],
+  ]);
+});
+
+test('reconnect folds replayed suffix into the recovered message and keeps live repeats', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let animate;
+  Object.assign(globalThis, {
+    location: { hash: '', origin: 'http://example.test' },
+    requestAnimationFrame: fn => { animate = fn; return 1; },
+    cancelAnimationFrame: () => { animate = undefined; },
+  });
+  t.after(() => {
+    for (const name of ['location', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
+  });
+  const state = await loadState('replay');
+  const target = { node: 'local', adapter: 'codex' };
+  const key = state.threadKey(target, 'thread');
+  const snapshot = [{ role: 'user', text: '开始' }, { role: 'assistant', text: '甲乙' }];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal } = {}) => {
+    if (url.startsWith('/api/events')) return (link = stream(signal)).response;
+    if (url === '/api/mesh/state') return Response.json({ nodes: [{ id: 'local', adapters: ['codex'] }] });
+    return Response.json({ id: 'thread', messages: snapshot, running: true });
+  });
+  await state.refreshMesh();
+  state.selectCommander({ ...target, thread: 'thread', workspace: '' });
+  t.after(state.connectEvents(0));
+  await settle();
+  await link.send(frame(1, 'turn.delta', { delta: '甲' }));
+  await link.end();
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  const rows = () => {
+    const live = state.getThreadState(state.getState(), key);
+    return state.visibleMessages(live.detail.messages, live.prompt, live.messages).map(row => row.text);
+  };
+  await link.send(frame(2, 'turn.delta', { delta: '乙' }));
+  await settle();
+  animate();
+  assert.deepEqual(rows(), ['开始', '甲乙']);
+  await link.send(frame(3, 'turn.delta', { delta: '丙' }) + 'event: heartbeat\n\n' +
+    frame(4, 'turn.delta', { delta: '丙' }));
+  await settle();
+  animate();
+  assert.deepEqual(rows(), ['开始', '甲乙丙丙']);
+
+  await link.send(frame(5, 'turn.approval_required', { request_id: 'remote' }));
+  await settle();
+  assert.equal(state.getState().pendingApprovals, 1);
+  await link.send(frame(6, 'thread.updated', { resolved_approval_id: 'remote' }));
+  await settle();
+  assert.equal(state.getState().pendingApprovals, 0);
+  assert.deepEqual(state.getThreadState(state.getState(), key).approvals, []);
+  await link.send(frame(7, 'turn.approval_required', { request_id: 'remote' }));
+  await settle();
+  state.saveDetail(key, { messages: snapshot, pending_approvals: [{ request_id: 'remote' }] }, state.eventVersion(), 0);
+  assert.equal(state.getState().pendingApprovals, 0);
+  assert.deepEqual(state.getThreadState(state.getState(), key).dismissed, ['remote']);
 });

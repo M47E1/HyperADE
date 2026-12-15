@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from hyperade_adapter_base import AdapterError, TurnRequest, normalize_turn_request, strict_json_loads
 from hyperade_adapter_base.discovery import find_cli
@@ -115,6 +115,17 @@ class DshAdapter(LocalAdapter):
 
     def _read(self, tid, run, row):
         proc, plain, terminal, json_mode = run["proc"], bytearray(), None, False
+        drained = Event()
+
+        def reap():
+            try:
+                proc.wait()
+            except (OSError, ValueError):
+                pass
+            if not drained.wait(0.5):
+                self._terminate(proc)
+
+        Thread(target=reap, daemon=True).start()
         error = None
         try:
             with proc.stdout as stream:
@@ -155,6 +166,7 @@ class DshAdapter(LocalAdapter):
         except (OSError, ValueError, subprocess.TimeoutExpired):
             error = AdapterError(502, "disconnected", "DSH output interrupted")
         finally:
+            drained.set()
             self._terminate(proc)
             with self.lock:
                 if terminal:

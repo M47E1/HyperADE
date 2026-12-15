@@ -64,11 +64,13 @@ def image_attachment(media, budget):
     return {"type": "image", "data": b64encode(raw).decode("ascii"), "mimeType": media["mime"]}
 
 
-def prompt_images(prompt, attachments, *, native_types=()):
+def prompt_images(prompt, attachments, *, native_types=(), allow_images=True):
     items, paths, budget = [], [], IMAGE_BUDGET
     for part in attachments:
         if isinstance(part, dict) and "media_id" not in part and part.get("type") in native_types:
             if part["type"] == "image":
+                if not allow_images:
+                    raise AdapterError(400, "unsupported", "ACP peer does not support inline images")
                 data = part.get("data")
                 size = (len(data) // 4 * 3 - (len(data) - len(data.rstrip("=")))) if isinstance(data, str) else -1
                 if not 0 <= size <= budget or part.get("mimeType") not in IMAGE_MIMES:
@@ -77,7 +79,7 @@ def prompt_images(prompt, attachments, *, native_types=()):
             items.append(part)
         else:
             media = media_descriptor(part)
-            if image := image_attachment(media, budget):
+            if allow_images and (image := image_attachment(media, budget)):
                 budget -= media["size"]
                 items.append(image)
             else:

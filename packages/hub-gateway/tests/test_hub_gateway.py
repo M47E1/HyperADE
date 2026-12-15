@@ -745,13 +745,69 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(list(client.adapters), ["codex"])
                 with patch.object(client, "request", return_value=reply(snapshot)):
                     client.refresh_adapters()
-                self.assertEqual(hub.state()["nodes"][-1]["adapters"], [{"id": "codex"}, {"id": "extra_acp", "display_name": "Extra"}])
+                self.assertEqual(hub.state()["nodes"][-1]["adapters"], [{"id": "codex"}])
                 path = "/api/nodes/desk/agents/extra_acp/threads/a%2Fb"
-                self.assertEqual(hub.route_node("GET", path, ""), (client, PREFIX + "/agents/extra_acp/threads/a%2Fb"))
-                for denied in (path.replace("desk", "other"), path.replace("extra_acp", "claude-code"), path.replace("extra_acp", "bad%2Fpath")):
+                for denied in (path, path.replace("desk", "other"), path.replace("extra_acp", "claude-code"),
+                               path.replace("extra_acp", "bad%2Fpath")):
                     self.assertIsNone(hub.route_node("GET", denied, "")[0])
             finally:
                 hub.close()
+
+    def test_default_registry_lists_discover_builtin_and_custom_adapters(self):
+        from hyperade_protocol import ADAPTER_IDS
+
+        seed, key = generate_keypair()
+        row = {"id": "desk", "public_key": format_public_key(key)}
+        reported = {"codex": {}, "pi-rpc": {}, "dsh": {}, "custom_acp": {}, "bad/id": {}, "malformed": []}
+        snapshot = reply(dict(row, node_id="desk", adapters=reported))
+        for configured, expected in ((["agy-acp", "claude-code", "codex"], {"codex", "pi-rpc", "dsh", "custom_acp"}),
+                                     (list(ADAPTER_IDS), {"codex", "pi-rpc", "dsh", "custom_acp"}),
+                                     (["custom_acp"], {"custom_acp"})):
+            with self.subTest(configured=configured):
+                client = RemoteNode(dict(row, adapters=configured), "local", seed)
+                self.addCleanup(client.close)
+                with patch.object(client, "request", return_value=snapshot):
+                    client.refresh_adapters()
+                self.assertEqual(set(client.adapters), expected)
+
+    def test_slow_metadata_is_coalesced_and_does_not_hold_the_pump(self):
+        seed, key = generate_keypair()
+        client = RemoteNode({"id": "desk", "public_key": format_public_key(key), "adapters": ["codex"]}, "local", seed)
+        entered, release, delivered, done = Event(), Event(), Event(), Event()
+        event = {"node_id": "desk", "adapter_id": "codex", "thread_id": "task", "ts": utc_now(), "payload": {}}
+
+        def slow(*, metadata):
+            self.assertTrue(metadata)
+            entered.set()
+            release.wait(5)
+            done.set()
+
+        def source(since):
+            yield dict(event, type="heartbeat", seq=0)
+            if not entered.wait(2):
+                return
+            client._next_refresh = 0  # Another refresh becomes due while the first is still running.
+            yield dict(event, type="turn.delta", seq=1)
+            yield dict(event, type="turn.approval_required", seq=2)
+            delivered.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            hub = Gateway(data_dir=directory, demo=True)
+            hub.demo_mode = False
+            hub.remote["desk"] = client
+            with patch.object(client, "refresh_adapters", side_effect=slow) as refresh:
+                worker = Thread(target=hub._pump, args=("desk", source, client), daemon=True)
+                worker.start()
+                try:
+                    self.assertTrue(delivered.wait(2))
+                    self.assertFalse(done.is_set())
+                    self.assertEqual(refresh.call_count, 1)
+                    self.assertEqual(hub.log.seq, 2)
+                finally:
+                    hub.close()
+                    release.set()
+                    worker.join(3)
+                self.assertTrue(done.wait(2))
 
     def test_pair_hot_load_one_handshake_verified_forward_and_no_unknown_replay(self):
         seed, key = generate_keypair()

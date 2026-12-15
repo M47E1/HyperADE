@@ -7,7 +7,7 @@ import socket
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
 
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
 from hyperade_artifact_sandbox.policy import MAX_BYTES
@@ -34,6 +34,7 @@ PREFIX = "/node/v1"
 JSON = "application/json"
 SSE = "text/event-stream"
 JSON_LIMIT = 4 << 20
+LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
                   "thread_busy", "stale_turn_seq")
 
@@ -62,13 +63,14 @@ class _Connection(http.client.HTTPConnection):
         super().__init__(peer["tailscale_ip"], peer["port"], timeout=min(timeout, 2))
         self.stopped, self.read_timeout, self.active_socket = stopped, timeout, None
         self._socket_lock = Lock()
+        self.interrupted = False
 
     def connect(self):
-        if self.stopped.is_set():
+        if self.stopped.is_set() or self.interrupted:
             raise ConnectionError("Remote client is closed")
         super().connect()
         with self._socket_lock:
-            if self.stopped.is_set():
+            if self.stopped.is_set() or self.interrupted:
                 self.close()
                 raise ConnectionError("Remote client is closed")
             self.active_socket = self.sock
@@ -76,6 +78,7 @@ class _Connection(http.client.HTTPConnection):
 
     def interrupt(self):
         with self._socket_lock:
+            self.interrupted = True
             sock, self.active_socket = self.active_socket, None
             if sock is None:
                 return
@@ -93,13 +96,16 @@ class RemoteNode:
     def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         self.adapters = {aid: aid for aid in peer["adapters"]}
+        configured = set(self.adapters)
+        self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
         self._idle, self._active, self.stopped = [], set(), Event()
         self.timeout, self.max_idle = timeout, max_idle
+        self._refresh_lock, self._next_refresh = Lock(), 0
 
     @contextmanager
-    def _exchange(self, method, target, body=None, headers=None, *, pool=True):
+    def _exchange(self, method, target, body=None, headers=None, *, pool=True, timeout=None):
         conn = None
         with self._pool_lock:
             if self.stopped.is_set():
@@ -111,8 +117,12 @@ class RemoteNode:
                     break
                 candidate.close()
             if conn is None:
-                conn = _Connection(self.peer, self.timeout, self.stopped)
+                conn = _Connection(self.peer, self.timeout if timeout is None else timeout, self.stopped)
             self._active.add(conn)
+        timer = Timer(timeout, conn.interrupt) if timeout is not None else None
+        if timer:
+            timer.daemon = True
+            timer.start()
         reused = False
         try:
             if body is not None and not isinstance(body, bytes):
@@ -122,6 +132,8 @@ class RemoteNode:
                 yield response
                 reused = pool and response.isclosed() and conn.sock is not None
         finally:
+            if timer:
+                timer.cancel()
             with self._pool_lock:
                 self._active.discard(conn)
                 if reused and not self.stopped.is_set() and len(self._idle) < self.max_idle:
@@ -157,13 +169,22 @@ class RemoteNode:
                 _bounded(response, 4096)
             session = self._session(session.session_id)
 
-    def request(self, method, target, headers, body, *, binding=None):
+    def request(self, method, target, headers, body, *, binding=None, metadata=False):
         health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
         if health:
             validate_adapter_id(health[1])
             target = PREFIX + "/health"  # Wave 3A exposes all adapter health in one node-wide snapshot.
         kind = target.split("?")[0].split("/")[4] if target.startswith(PREFIX + "/artifacts/") else None
-        with self._signed(method, target, headers, body, binding=binding) as response:
+        if metadata:
+            # Reuse the SSE session, but never make SSE wait on a metadata handshake or socket.
+            session = self.store.get(self.sid)
+            if session is None:
+                raise ValueError("Metadata requires a live session")
+            auth = sign_session_request(session, method, target, b"")
+            exchange = self._exchange(method, target, headers=headers | auth, pool=False, timeout=3)
+        else:
+            exchange = self._signed(method, target, headers, body, binding=binding)
+        with exchange as response:
             if kind is not None and response.status == 200:
                 if not verify_proxy_headers(kind, response.getheaders()) or response.headers.get("Content-Encoding"):
                     raise ValueError("Unsafe artifact response")
@@ -190,8 +211,8 @@ class RemoteNode:
                     return reply({"error": "not_found"}, 404)
             return reply(value, response.status)
 
-    def refresh_adapters(self):
-        status, _, raw = self.request("GET", PREFIX + "/health", {}, None)
+    def refresh_adapters(self, *, metadata=False):
+        status, _, raw = self.request("GET", PREFIX + "/health", {}, None, metadata=metadata)
         if status != 200:
             raise ValueError("Node health unavailable")
         value = decode_json(raw, max_bytes=JSON_LIMIT)
@@ -204,9 +225,24 @@ class RemoteNode:
                 validate_adapter_id(aid)
             except ValueError:
                 continue
-            if isinstance(row, dict) and (aid not in ADAPTER_IDS or aid in self.peer["adapters"]):
+            if isinstance(row, dict) and (self.allowlist is None or aid in self.allowlist):
                 adapters[aid] = dict(row, id=aid)
         self.adapters = adapters
+
+    def schedule_adapters(self):
+        if self.stopped.is_set() or time.monotonic() < self._next_refresh or not self._refresh_lock.acquire(False):
+            return
+        self._next_refresh = time.monotonic() + 15
+
+        def refresh():
+            try:
+                self.refresh_adapters(metadata=True)
+            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                pass
+            finally:
+                self._refresh_lock.release()
+
+        Thread(target=refresh, daemon=True).start()
 
     def events(self, since):
         target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")
@@ -215,6 +251,7 @@ class RemoteNode:
                 raise CursorReset()
             if response.status != 200 or _media(response) != SSE:
                 raise ValueError("Expected node SSE")
+            self.schedule_adapters()
             fields, size = [], 0
             while not self.stopped.is_set():
                 line = response.readline((1 << 20) + 1)

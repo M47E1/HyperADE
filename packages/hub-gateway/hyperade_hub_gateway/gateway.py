@@ -9,7 +9,6 @@ from collections import deque
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, RLock, Thread
-from time import monotonic
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_loopback_auth import current
@@ -169,34 +168,25 @@ class Gateway:
     def _pump(self, node_id, source, client=None):
         stop = self.closed if client is None else client.stopped
         since = 0
-        next_health = 0
-
-        def sample_health():
-            nonlocal next_health
-            if client is not None and monotonic() >= next_health:
-                next_health = monotonic() + 15
-                try:
-                    client.refresh_adapters()
-                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
-                    pass  # Metadata must not block older peers from streaming.
 
         while not self.closed.is_set() and not stop.is_set():
             if self.demo_mode:
                 stop.wait(0.5)
                 continue
             try:
-                sample_health()
                 for event in source(since):
                     if self.closed.is_set() or stop.is_set() or self.demo_mode:
                         break
+                    if client is not None:
+                        client.schedule_adapters()
                     if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
                         since = event["seq"]
+                        if client is not None and client.allowlist is not None and event["adapter_id"] not in client.allowlist:
+                            continue
                         with self.lock:
                             if client is not None and self.remote.get(node_id) is not client:
                                 break
                             self._publish(dict(event, node_id=node_id), demo=False)
-                    else:
-                        sample_health()
             except CursorReset:
                 if since is not None:
                     # Replay from zero after a restart; an evicted zero needs the live edge instead.

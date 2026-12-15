@@ -9,9 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 # The repository suite runner predates the node identity's loopback-auth dependency.
 sys.path.append(str(Path(__file__).resolve().parents[2] / "loopback-auth"))
@@ -31,7 +31,7 @@ from hyperade_mesh_auth import (
     sign_session_request,
 )
 from hyperade_node_agent import NodeApp, NodeServer, PluginRegistry
-from hyperade_node_agent.app import MAX_EVENT_FRAME
+from hyperade_node_agent.app import MAX_EVENT_FRAME, MAX_THREAD_DETAIL
 from hyperade_protocol import decode_json, encode_json
 
 BASE = "/node/v1"
@@ -87,6 +87,32 @@ class DummyAdapter:
 
 
 class NodeAgentTest(unittest.TestCase):
+    def test_thread_detail_bounds_encoded_history_without_mutating_adapter(self):
+        app = NodeApp.__new__(NodeApp)
+        app._turn_lock, app._turns = Lock(), {}
+        app._adapter = Mock(return_value=self.adapter)
+        app.artifacts = Mock()
+        app.artifacts.project_thread.side_effect = lambda detail: detail
+        text = '甲"\n' * 300_000
+        newest = {"role": "assistant", "text": "最新"}
+        messages = [{"role": "user", "text": text}, {"role": "assistant", "text": text},
+                    {"role": "user", "text": text}, newest]
+        detail = {"id": "thread", "title": "History", "messages": messages}
+        with patch.object(self.adapter, "get_thread", return_value=detail):
+            result = app.get_thread("codex", "thread")
+        self.assertLessEqual(len(encode_json(result)), MAX_THREAD_DETAIL)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["messages"], messages[-2:])
+        self.assertEqual(result["turn_seq"], 0)
+        self.assertEqual(len(detail["messages"]), 4)
+        oversized = {"role": "assistant", "text": "甲" * (2 << 20) + "末尾"}
+        with patch.object(self.adapter, "get_thread", return_value=dict(detail, messages=[oversized])):
+            result = app.get_thread("codex", "thread")
+        self.assertLessEqual(len(encode_json(result)), MAX_THREAD_DETAIL)
+        self.assertTrue(result["truncated"])
+        self.assertTrue(result["messages"][0]["text"].endswith("末尾"))
+        self.assertEqual(len(oversized["text"]), (2 << 20) + 2)
+
     def setUp(self):
         directory = self.enter_temp()
         self.root = directory

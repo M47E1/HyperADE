@@ -1,8 +1,8 @@
 import { memo } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { answerApproval, controlTurn, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
+import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
 import { AgentIcon, SendIcon, StopIcon } from '../icons';
-import { beginWrite, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
 import { agentDisplay } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
@@ -26,26 +26,6 @@ function readChoice(key: string): ModelChoice {
 
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
-
-function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: { id: string; text: string }[]) {
-  if (!prompt && !messages.length) return history ?? [];
-  const rows = [...(history ?? [])];
-  let lastUser = rows.length - 1;
-  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
-  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
-  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
-  let from = needsPrompt ? rows.length : lastUser + 1;
-  for (const message of messages) {
-    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === message.id ||
-      (row.text && (row.text.startsWith(message.text) || message.text.startsWith(row.text)))));
-    if (index < 0) { rows.push({ ...message, role: 'assistant' }); from = rows.length; }
-    else {
-      if (message.text.length > rows[index].text.length) rows[index] = { ...rows[index], text: message.text };
-      from = index + 1;
-    }
-  }
-  return rows;
-}
 
 const MessageRow = memo(({ role, text, target, label, preview }: Pick<Message, 'role' | 'text'> & {
   target: AgentTarget; label: string; preview: (url: string, label: string) => void;
@@ -250,9 +230,10 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
   const unavailable = offline || (agent?.online ?? health?.online) === false;
   const blocked = Boolean(busy) || unavailable;
+  const canControl = running && !blocked && Boolean(live.detail);
   const choose = (next: string) => { if (next !== thread) selectCommander({ ...selection, thread: next }); };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
-  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer : !uploading && (!thread || Boolean(live.detail)));
+  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
 
   function expectedSeq() {
     const latest = getThreadState(getState(), key);
@@ -331,7 +312,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
       if (running) {
-        await controlTurn(target, thread, 'steer', prompt, expectedSeq());
+        await controlSelectedTurn(target, thread, 'steer', prompt);
         await syncAfterControl();
       } else {
         const media_ids = attachments.map(row => row.media_id);
@@ -473,10 +454,12 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
               </>}
             </div>
             <div class="row wrap">
-              {running && <button type="button" disabled={blocked} onClick={() => void act('stop', async () => {
-                await controlTurn(target, thread, 'stop', undefined, expectedSeq());
-                await syncAfterControl();
-              })}><StopIcon/>停止</button>}
+              {running && <button type="button" disabled={!canControl} onClick={() => {
+                if (canControl && isCurrent()) void act('stop', async () => {
+                  await controlSelectedTurn(target, thread, 'stop');
+                  await syncAfterControl();
+                });
+              }}><StopIcon/>停止</button>}
               <button type="submit" class="primary" disabled={!canSend}><SendIcon/>{busy === 'send' || busy === 'steer' ? '发送中…' : running ? '中途引导' : '发送'}</button>
             </div>
           </div>

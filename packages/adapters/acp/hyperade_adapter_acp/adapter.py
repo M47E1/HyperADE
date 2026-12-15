@@ -154,8 +154,6 @@ class AcpAdapter:
 
     def start_turn(self, req):
         req = normalize_turn_request(req)
-        prompt, items = prompt_images(req.prompt, req.attachments, native_types=("image", "audio", "resource", "resource_link"))
-        content = [{"type": "text", "text": prompt}, *items]
         with self.submit_lock:
             previous = self.ledger.get(req.request_id) if req.request_id else None
             if isinstance(previous, AdapterError):
@@ -163,7 +161,7 @@ class AcpAdapter:
             if previous is not None:
                 return dict(previous)
             try:
-                receipt = self._start(req, content)
+                receipt = self._start(req)
             except AdapterError as exc:
                 if req.request_id and exc.code in UNCERTAIN:
                     self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
@@ -172,7 +170,7 @@ class AcpAdapter:
                 self.ledger.put(req.request_id, receipt)
             return dict(receipt)
 
-    def _start(self, req, content):
+    def _start(self, req):
         tid = req.thread_id
         record = self.local_store.record(tid) if tid and self.local_store else None
         rows = record["messages"] if record else self.store.read(tid)[0] if tid else None
@@ -188,6 +186,8 @@ class AcpAdapter:
         if workspace not in roots or (saved_workspace and saved_workspace != workspace):
             raise AdapterError(400, "invalid_request", "Unknown or different workspace")
         conn = self.client.connection()
+        prompt, items = prompt_images(req.prompt, req.attachments, allow_images=conn.image,
+                                      native_types=("image", "audio", "resource", "resource_link"))
         if session is None or session["conn"] is not conn:
             params = {"cwd": roots[workspace], "mcpServers": []}
             if tid:
@@ -230,7 +230,7 @@ class AcpAdapter:
         with self.lock:
             if self.closed:
                 raise AdapterError(503, "offline", "ACP adapter is closed")
-            future = conn.begin("session/prompt", {"sessionId": tid, "prompt": content})
+            future = conn.begin("session/prompt", {"sessionId": tid, "prompt": [{"type": "text", "text": prompt}, *items]})
             config = session["config"]
             models = config.get("models")
             model = (_option(config, "model").get("currentValue")
@@ -325,7 +325,7 @@ class AcpAdapter:
             if active.error is not None:
                 raise active.error
             req = TurnRequest(text, thread_id=thread_id, model=active.model, effort=active.effort)
-            result = self._start(req, [{"type": "text", "text": text}])
+            result = self._start(req)
             return {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": result["turn_id"]}
 
     def _permission(self, conn, peer_id, params):
@@ -361,6 +361,7 @@ class AcpAdapter:
                         conn.reply_permission(peer)
                     except AdapterError:
                         pass
+                self.events.publish("thread.updated", {"resolved_approval_id": rid}, thread_id=thread)
 
     def answer_approval(self, thread_id, request_id, decision):
         if not self.capabilities["approvals"]:
@@ -381,6 +382,7 @@ class AcpAdapter:
                 choice = next((o["optionId"] for kind in kinds for o in options if o.get("kind") == kind), None)
             conn.reply_permission(peer, choice)
             del self.permissions[request_id]
+            self.events.publish("thread.updated", {"resolved_approval_id": request_id}, thread_id=thread_id)
         return {"ok": True}
 
     def stream_events(self, *, since_seq=0):

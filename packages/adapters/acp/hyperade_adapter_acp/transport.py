@@ -23,6 +23,7 @@ class AcpConnection:
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start ACP") from exc
         self.on_update, self.ready = on_update, False
+        self.image = False
         self.on_lost, self.on_permission = on_lost, on_permission
         self.dead, self.lock, self.outbox = Event(), Lock(), Queue()
         self.ids, self.pending = count(1), {}
@@ -223,6 +224,9 @@ class AcpClient:
                 }, self.timeout)
                 if not isinstance(result, dict) or result.get("protocolVersion") != 1:
                     raise AdapterError(502, "protocol_error", "ACP v1 was not negotiated")
+                caps = result.get("agentCapabilities")
+                prompt = caps.get("promptCapabilities") if isinstance(caps, dict) else None
+                conn.image = isinstance(prompt, dict) and prompt.get("image") is True
             except AdapterError:
                 conn.close()
                 raise

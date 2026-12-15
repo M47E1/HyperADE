@@ -15,6 +15,7 @@ class Peer:
         self.calls, self.children = [], []
         self.model = {"id": "test", "provider": "fixture", "name": "Fixture Model", "reasoning": True}
         self.hold = self.confirm = False
+        self.reject = None
         self.file = root / "session.jsonl"
         self.file.touch()
 
@@ -30,6 +31,9 @@ class Peer:
             self.calls.append(msg)
             cmd, rid = msg["type"], msg["id"]
             if cmd == "extension_ui_response":
+                continue
+            if cmd == self.reject:
+                emit("response", id=rid, command=cmd, success=False, error="fixture rejected")
                 continue
             data = {}
             if cmd == "get_state":
@@ -59,6 +63,11 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
     def adapter(self):
         return PiRpcAdapter(cli_path=sys.executable, spawn=self.peer.spawn, data_dir=self.root / "threads",
                             workspace_roots=[self.root], timeout=2)
+
+    def _wire_adapter(self):
+        adapter = self._contract_adapter()
+        adapter.list_workspaces = lambda: [{"id": "fixture", "path": str(self.root)}]
+        return adapter
 
     def test_models_native_steer_and_abort_with_resident_process(self):
         adapter = self._contract_adapter()
@@ -90,7 +99,7 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         self.assertIn(str(self.peer.file), [c.get("sessionPath") for c in self.peer.calls])
 
     def test_confirm_and_cancel_non_confirm_dialog(self):
-        adapter = self._contract_adapter()
+        adapter = self._wire_adapter()
         self.peer.hold = self.peer.confirm = True
         tid = adapter.start_turn(TurnRequest("Fixture"))["thread_id"]
         event, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.approval_required")
@@ -98,11 +107,43 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [event.payload])
         adapter.answer_approval(tid, event.payload["request_id"], {"approved": True})
         self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
+        resolved, = self._contract_events(adapter, event.seq, 1, lambda e: "resolved_approval_id" in e.payload)
+        self.assertEqual((resolved.type, resolved.thread_id, resolved.payload["resolved_approval_id"]),
+                         ("thread.updated", tid, event.payload["request_id"]))
         until(lambda: sum(c["type"] == "extension_ui_response" for c in self.peer.calls) == 2)
         self.assertIn({"type": "extension_ui_response", "id": "approve", "confirmed": True}, self.peer.calls)
         self.assertIn({"type": "extension_ui_response", "id": "select", "cancelled": True}, self.peer.calls)
         self._contract_error((404,), adapter.answer_approval, tid, event.payload["request_id"], "accept")
         adapter.steer_or_stop(tid, "stop")
+
+    def test_stop_publishes_pending_confirmation_resolution(self):
+        adapter = self._wire_adapter()
+        self.peer.hold = self.peer.confirm = True
+        tid = adapter.start_turn(TurnRequest("Fixture"))["thread_id"]
+        asked, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.approval_required")
+        adapter.steer_or_stop(tid, "stop")
+        resolved, = self._contract_events(adapter, asked.seq, 1, lambda e: "resolved_approval_id" in e.payload)
+        self.assertEqual(resolved.payload["resolved_approval_id"], asked.payload["request_id"])
+
+    def test_setup_failures_do_not_leave_a_new_process(self):
+        adapter = self._wire_adapter()
+        self._contract_error((400,), adapter.start_turn, TurnRequest("bad", model="missing-provider"))
+        self.assertEqual(self.peer.children, [])
+        for reject, req in (("set_model", TurnRequest("bad", model="fixture/test")),
+                            ("set_thinking_level", TurnRequest("bad", effort="high")),
+                            (None, TurnRequest("甲" * 750_000))):
+            with self.subTest(command=reject or "prompt send"):
+                self.peer.reject = reject
+                self._contract_error((400,), adapter.start_turn, req)
+                self.assertEqual(adapter.sessions, {})
+                self.assertEqual(adapter.active, {})
+                self.assertTrue(self.peer.children[-1].done.is_set())
+        self.peer.reject = "prompt"
+        receipt = adapter.start_turn(TurnRequest("rejected prompt"))
+        failed, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.failed")
+        self.assertEqual(failed.thread_id, receipt["thread_id"])
+        until(lambda: not adapter.sessions)
+        self.assertTrue(self.peer.children[-1].done.is_set())
 
     def test_native_image_and_file_fallback(self):
         adapter = self._contract_adapter()

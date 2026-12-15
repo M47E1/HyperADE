@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -87,6 +88,28 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
         adapter.steer_or_stop(tid, "stop")
         self.assertTrue(all(p.done.is_set() for p in self.peer.children))
         self.assertFalse(adapter.get_thread(tid)["running"])
+
+    def test_main_exit_drains_stdout_held_by_a_real_grandchild(self):
+        adapter = self._contract_adapter()
+        adapter.list_workspaces = lambda: [{"id": "fixture", "path": str(self.root)}]
+        script = (
+            "import subprocess,sys;sys.stdin.buffer.read();"
+            "subprocess.Popen([sys.executable,'-S','-c','import time;time.sleep(12)']);"
+            "print('{\"type\":\"delta\",\"text\":\"First \"}',flush=True);"
+            "print('{\"type\":\"final\",\"text\":\"First second\"}',flush=True)"
+        )
+
+        def spawn(_, **options):
+            child = subprocess.Popen([sys.executable, "-S", "-c", script], **options)
+            self.addCleanup(adapter._terminate, child)
+            return child
+
+        adapter.spawn = spawn
+        tid = adapter.start_turn(TurnRequest("fixture"))["thread_id"]
+        until(lambda: not adapter.get_thread(tid)["running"])
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "First second")
+        done, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        self.assertEqual(done.payload["status"], "completed")
 
     def test_discovery_path_then_windows_desktop(self):
         adapter = self._contract_adapter()

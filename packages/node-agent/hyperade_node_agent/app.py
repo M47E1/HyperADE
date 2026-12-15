@@ -32,8 +32,46 @@ from .storage import create_workspace, resolve_media
 MAX_MEDIA = 25 << 20
 MAX_MEDIA_TOTAL, MAX_MEDIA_FILES = 128 << 20, 64
 MAX_EVENT_FRAME = 512 << 10
+MAX_THREAD_DETAIL = 3 << 20
 _LOG = logging.getLogger(__name__)
 _KEY_LOCK = Lock()
+
+
+def _bounded_detail(detail):
+    if len(wire.encode_json(detail)) <= MAX_THREAD_DETAIL:
+        return detail
+    messages = detail.get("messages", [])
+    result = dict(detail, messages=[], truncated=True)
+    remaining = MAX_THREAD_DETAIL - len(wire.encode_json(result))
+    if remaining < 0:
+        # A large non-message field (e.g. pending approvals) must not bypass the cap.
+        for key in sorted(result.keys() - {"id", "turn_seq", "messages", "truncated"},
+                          key=lambda k: len(wire.encode_json(result[k])), reverse=True):
+            del result[key]
+            remaining = MAX_THREAD_DETAIL - len(wire.encode_json(result))
+            if remaining >= 0:
+                break
+    recent = []
+    for row in reversed(messages):
+        size = len(wire.encode_json(row)) + bool(recent)
+        if size > remaining:
+            if not recent and isinstance(row, dict) and isinstance(text := row.get("text"), str):
+                # Even one oversized newest message can retain its tail.
+                low, high = 0, min(len(text), remaining)
+                while low < high:
+                    mid = (low + high + 1) // 2
+                    if len(wire.encode_json(dict(row, text=text[-mid:]))) <= remaining:
+                        low = mid
+                    else:
+                        high = mid - 1
+                if low:
+                    recent.append(dict(row, text=text[-low:]))
+            break
+        recent.append(row)
+        remaining -= size
+    result["messages"] = recent[::-1]
+    return result
+
 
 def _default_data(node_id):
     setting, suffix = (("LOCALAPPDATA", "AppData/Local") if os.name == "nt" else ("XDG_STATE_HOME", ".local/state"))
@@ -389,7 +427,7 @@ class NodeApp:
         with self._turn_lock:
             seq = self._turns.get(self._turn_key(adapter, thread_id), 0)
         detail = self.artifacts.project_thread(adapter.get_thread(thread_id))
-        return dict(detail, turn_seq=seq)
+        return _bounded_detail(dict(detail, turn_seq=seq))
 
     @staticmethod
     def _turn_key(adapter, tid):

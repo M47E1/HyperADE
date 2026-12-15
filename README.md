@@ -9,7 +9,7 @@
   <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.48%20MiB-Windows%20Portable-334155" alt="2.48 MiB Windows Portable" /></a>
+  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.60%20MiB-Windows%20Portable-334155" alt="2.60 MiB Windows Portable" /></a>
 </p>
 
 <p align="center">
@@ -43,17 +43,17 @@ flowchart LR
     Shell["Windows WebView2 shell"] -->|"Loopback Nonce/Proof + Job Object"| Hub
     Hub -->|"In-process embedded NodeApp"| Local["Local node"]
     Hub -->|"1-RTT Ed25519/X25519 + HMAC-SHA256 over Tailscale"| Remote["Remote node-agent"]
-    Local --> Agents["Codex · Claude Code · Agy ACP"]
+    Local --> Agents["Codex · Claude Code · Universal ACP · Pi RPC · DSH"]
     Remote --> RemoteAgents["Remote CLI adapters"]
 ```
 
-## Small by design, measured at v0.1
+## Small by design, measured at v0.2
 
-| Measure | HyperADE (v0.1 measured) | Heavyweight reference |
+| Measure | HyperADE (v0.2 measured) | Heavyweight reference |
 | --- | --- | --- |
 | Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
-| Web UI bundle (gzip; Commander update) | **17.07 KiB** entry JS · **21.06 KiB** entry JS + CSS · **28.70 KiB** entry + default `Commander` route (budget `< 60 KiB`) | Preact + Vite; 4 lazy route chunks |
-| Windows desktop package | **2.48 MiB** complete portable bundle (WPF/WebView2 shell + Hub + Web UI); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
+| Web UI bundle (gzip) | **19.40 KiB** entry JS · **23.44 KiB** entry JS + CSS · **31.26 KiB** entry + default `Commander` route (budget `< 60 KiB`) | Preact + Vite; 4 lazy route chunks |
+| Windows desktop package | **2.60 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all adapters + Web UI); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
 | Mesh control-plane handshake | **13.56 ms** stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
 | Mesh data-plane auth | **15.5 µs/op** C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |
 | Drop v2 streaming | **2,409 MiB/s** local 64 MiB streaming benchmark; up to **100 GiB/file**, **8 MiB** chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
@@ -93,7 +93,7 @@ $ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_pack
 if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
 ```
 
-> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` to assemble the **2.48 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
+> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` to assemble the **2.60 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
 
 ## Tailscale auto-discovery + 6-digit pairing
 

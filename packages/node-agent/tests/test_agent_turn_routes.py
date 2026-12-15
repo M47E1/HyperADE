@@ -33,6 +33,7 @@ class AgentTurnRoutesTest(unittest.TestCase):
 
     def app_with_adapters(self):
         self.codex_peer, self.acp_peer, self.claude_calls = FakeCodex(str(self.parent)), FakeAcp(), []
+        self.acp_peer.image = True
         calls = self.claude_calls
 
         def spawn(argv, *, cwd, **_):

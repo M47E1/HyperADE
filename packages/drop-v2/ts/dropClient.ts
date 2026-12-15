@@ -9,6 +9,9 @@ const SESSION = /^[0-9a-f]{32}$/;
 const NODE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const TEMP_PREFIX = ".hyperade-drop-";
 const DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)$/i;
+const INVALID = /[<>:"/\\|?*\x00-\x1f]/g;
+const reserved = (name: string) => DEVICE.test(name.split(".", 1)[0].replace(/ +$/, ""));
+const encoder = new TextEncoder();
 
 export type DropReceipt = {
   ok: true;
@@ -25,9 +28,34 @@ function record(value: unknown): value is Record<string, unknown> {
 function safeName(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 160 &&
     !/[<>:"/\\|?*\x00-\x1f\uD800-\uDFFF]/u.test(value) && !/[ .]$/.test(value) &&
-    !DEVICE.test(value.split(".", 1)[0].trimEnd()) &&
+    !reserved(value) &&
     !value.toLowerCase().startsWith(TEMP_PREFIX) &&
     !/\.(?:lnk|url|scf|pif)$/i.test(value);
+}
+
+// Keep in sync with the receiver's clean_drop_name, including both filesystem budgets.
+function cleanDropName(raw: string) {
+  if ([...raw].length > 2048 || /[\uD800-\uDFFF]/u.test(raw)) return "";
+  const leaf = raw.split(/[/\\]/).at(-1)!.replace(/^ +|[ .]+$/g, "");
+  if (!leaf || leaf.toLowerCase().startsWith(TEMP_PREFIX)) return "";
+  const name = leaf.replace(INVALID, "_");
+  const dot = name.lastIndexOf(".");
+  const ext = dot < 0 ? "" : name.slice(dot);
+  const stem = dot < 0 ? name : name.slice(0, dot);
+  const extBytes = encoder.encode(ext).length;
+  if (ext.length > 154 || extBytes > 249 || /\.(?:lnk|url|scf|pif)$/i.test(ext)) return "";
+  function fit(head: string) {
+    let wide = 160 - ext.length, bytes = 255 - extBytes, result = "";
+    for (const char of head) {
+      if ((wide -= char.length) < 0 || (bytes -= encoder.encode(char).length) < 0) break;
+      result += char;
+    }
+    return result.replace(/[ .]+$/, "") + ext;
+  }
+  const head = reserved(name) ? "_" + stem : stem;
+  const fitted = fit(head);
+  const result = reserved(fitted) ? fit("_" + head) : fitted;
+  return safeName(result) ? result : "";
 }
 
 export function validDropReceipt(value: unknown): value is DropReceipt {
@@ -109,6 +137,8 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
   }
   const request = options.fetcher ?? fetch;
   const base = options.baseUrl.replace(/\/+$/, "");
+  const expectedName = cleanDropName(file.name);
+  if (!expectedName) throw new Error("Invalid drop filename");
   let session = resumeSessionId;
   let ownsSession = false, retries = 0;
   async function retry(error: unknown) {
@@ -165,7 +195,7 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
     let meta: ReturnType<typeof info>, offset = 0;
     if (session) {
       const resumed = await status();
-      if (resumed.name !== file.name) throw new Error("Drop session belongs to another filename");
+      if (resumed.name !== expectedName) throw new Error("Drop session belongs to another filename");
       meta = resumed;
       offset = resumed.offset;
       ownsSession = true;
@@ -176,6 +206,7 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
         ownsSession = true;
       }
       meta = info(init);
+      if (meta.name !== expectedName) throw new Error("Invalid receiver-sanitized filename");
     }
     onProgress?.(offset, file.size);
 

@@ -15,7 +15,7 @@ from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnReques
 class Peer:
     def __init__(self):
         self.args, self.inbox, self.hold, self.ask = [], [], False, False
-        self.reject, self.serial = True, 0
+        self.reject, self.serial, self.image = True, 0, None
 
     def spawn(self, argv, **options):
         self.args.append(argv)
@@ -36,6 +36,8 @@ class Peer:
             data = {}
             if kind == "initialize":
                 data = {"protocolVersion": 1}
+                if self.image is not None:
+                    data["agentCapabilities"] = {"promptCapabilities": {"image": self.image}}
             elif kind == "session/new":
                 self.serial += 1
                 data = {"sessionId": f"session-{self.serial}", "configOptions": [
@@ -77,6 +79,11 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                           data_dir=self.root / "threads", workspace_roots=[self.root],
                           timeout=2, prompt_timeout=4, **({"exe": sys.executable, "spawn": self.peer.spawn} | kwargs))
 
+    def _wire_adapter(self):
+        adapter = self._contract_adapter()
+        adapter.list_workspaces = lambda: [{"id": "fixture", "path": str(self.root)}]
+        return adapter
+
     def test_presets_and_custom_validation(self):
         self.assertEqual({k: (p["command"], *p["args"]) for k, p in ACP_PRESETS.items()}, {
             "opencode": ("opencode", "acp"), "gemini-cli": ("gemini", "--acp"),
@@ -97,7 +104,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                  ("decline", "no"), ("cancel", None), ("stop", None), ("close", None), ("no_reject", None)]
         for action, selected in cases:
             with self.subTest(action=action):
-                adapter = self._contract_adapter()
+                adapter = self._wire_adapter()
                 self.peer.hold = self.peer.ask = True
                 self.peer.reject = action != "no_reject"
                 tid = adapter.start_turn(TurnRequest("Fixture"))["thread_id"]
@@ -111,7 +118,9 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                 if action == "stop":
                     adapter.steer_or_stop(tid, "stop")
                 elif action == "close":
-                    adapter.close()
+                    with patch.object(adapter.events, "publish", wraps=adapter.events.publish) as publish:
+                        adapter.close()
+                    publish.assert_any_call("thread.updated", {"resolved_approval_id": rid}, thread_id=tid)
                 else:
                     adapter.answer_approval(tid, rid, "decline" if action == "no_reject" else action)
                 until(lambda: any(m.get("id") == "permission" for m in self.peer.inbox))
@@ -119,6 +128,10 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                 outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}
                 self.assertEqual(answer["result"]["outcome"], outcome)
                 self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
+                if action != "close":
+                    resolved, = self._contract_events(adapter, evt.seq, 1, lambda e: "resolved_approval_id" in e.payload)
+                    self.assertEqual((resolved.type, resolved.thread_id, resolved.payload["resolved_approval_id"]),
+                                     ("thread.updated", tid, rid))
                 self._contract_error((404,), adapter.answer_approval, tid, rid, "accept")
                 adapter.close()
 
@@ -130,6 +143,31 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         adapter.client.conn.proc.terminate()
         self._contract_events(adapter, evt.seq, 1, lambda e: e.type == "turn.failed")
         self._contract_error((404,), adapter.answer_approval, tid, evt.payload["request_id"], "accept")
+
+    def test_image_negotiation_for_uploaded_and_inline_media(self):
+        for capability in (True, False, None, "true"):
+            with self.subTest(capability=capability):
+                adapter = self._wire_adapter()
+                self.peer.image = capability
+                image = self.root / "image.png"
+                image.write_bytes(b"pixel")
+                media = {"media_id": "fixture", "name": image.name, "path": str(image), "mime": "image/png", "size": 5}
+                inline = {"type": "image", "data": "cGl4ZWw=", "mimeType": "image/png"}
+                adapter.start_turn(TurnRequest("view", attachments=(media,)))
+                done, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+                content = next(row["params"]["prompt"] for row in self.peer.inbox if row.get("method") == "session/prompt")
+                if capability is True:
+                    self.assertEqual(content, [{"type": "text", "text": "view"}, inline])
+                    adapter.start_turn(TurnRequest("inline", attachments=(inline,)))
+                    self._contract_events(adapter, done.seq, 1, lambda e: e.type == "turn.completed")
+                else:
+                    self.assertEqual(len(content), 1)
+                    self.assertIn(json.dumps(str(image)), content[0]["text"])
+                    with self.assertRaises(AdapterError) as error:
+                        adapter.start_turn(TurnRequest("inline", attachments=(inline,)))
+                    self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported"))
+                    self.assertEqual(sum(row.get("method") == "session/prompt" for row in self.peer.inbox), 1)
+                adapter.close()
 
     def test_models_restart_and_persistence(self):
         adapter = self._contract_adapter()
