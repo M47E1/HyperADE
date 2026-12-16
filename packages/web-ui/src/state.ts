@@ -236,16 +236,20 @@ let themeWrite = 0;
 let themePending = 0;
 let themeQueue: Promise<unknown> = Promise.resolve();
 let extensionsRead = 0;
-export async function refreshMesh(signal?: AbortSignal) {
-  if (current.switching) return;
+export async function refreshMesh(signal?: AbortSignal): Promise<MeshState | undefined> {
+  if (current.switching) return undefined;
   const request = ++meshRead;
   try {
     const start = performance.now();
     const value = await readMesh(signal);
-    if (!signal?.aborted && request === meshRead) applyMesh(value, undefined, Math.round(performance.now() - start));
+    if (!signal?.aborted && request === meshRead) {
+      applyMesh(value, undefined, Math.round(performance.now() - start));
+      return value;
+    }
   } catch (error) {
     if (!signal?.aborted && request === meshRead) update({ meshError: errorText(error) });
   }
+  return undefined;
 }
 
 export async function refreshExtensions(signal?: AbortSignal) {
@@ -496,6 +500,9 @@ export function connectEvents(epoch: number) {
   const active = () => current.epoch === epoch && !current.switching;
   const abort = new AbortController();
   const replayReads = new Map<string, Promise<void>>();
+  const initialCursor = typeof current.mesh?.event_cursor === 'number'
+    && Number.isSafeInteger(current.mesh.event_cursor) && current.mesh.event_cursor >= 0
+    ? current.mesh.event_cursor : undefined;
   const close = watchEvents((event, replay) => {
     if (!active()) return;
     applyEvent(event, replay);
@@ -512,10 +519,15 @@ export function connectEvents(epoch: number) {
     if (!live) flushDeltas();
     update({ connection: live ? 'live' : 'offline' });
   }, async signal => {
-    if (!active()) return;
-    await refreshMesh(signal);
+    if (!active()) return undefined;
+    const mesh = await refreshMesh(signal);
+    if (!mesh) {
+      if (active() && !signal.aborted) throw new Error('网格快照刷新失败，等待重连。');
+      return undefined;
+    }
     if (active()) await recoverThreads(signal);
-  });
+    return mesh.event_cursor;
+  }, initialCursor);
   return () => { close(); abort.abort(); clearDeltas(); };
 }
 

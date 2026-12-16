@@ -226,13 +226,13 @@ async function streamEvents(
 
 export function watchEvents(
   receive: (event: AgentEvent, replay: boolean) => void, connected: (live: boolean) => void,
-  recover: (signal: AbortSignal) => Promise<void>, since = 0,
+  recover: (signal: AbortSignal) => Promise<number | undefined | void>, since?: number,
 ) {
   let active: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = 500;
   let closed = false;
-  let cursor = since > 0 ? since : undefined;
+  let cursor = typeof since === 'number' && Number.isSafeInteger(since) && since >= 0 ? since : undefined;
   let wakeQueued = false;
 
   async function open(reconnecting: boolean) {
@@ -244,7 +244,12 @@ export function watchEvents(
     };
     watchdog();
     try {
-      if (reconnecting) await recover(attempt.signal);
+      if (reconnecting) {
+        const recovered = await recover(attempt.signal);
+        if (cursor === undefined && typeof recovered === 'number' && Number.isSafeInteger(recovered) && recovered >= 0) {
+          cursor = recovered;
+        }
+      }
       attempt.signal.throwIfAborted();
       let replay = reconnecting && cursor !== undefined;
       await streamEvents(attempt.signal, cursor, event => {
@@ -277,7 +282,6 @@ export function watchEvents(
       active?.abort();
       connected(false);
       delay = 500;
-      cursor ??= 0;
       void open(true);
     });
   }

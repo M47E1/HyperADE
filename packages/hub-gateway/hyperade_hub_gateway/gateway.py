@@ -72,6 +72,10 @@ class EventLog:
         self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
         self.bytes = 0
 
+    def cursor(self) -> int:
+        with self.ready:
+            return self.seq
+
     def add(self, event, *, floor=None):
         data = encode_json({key: value for key, value in event.items() if key != "seq"})[1:]
         with self.ready:
@@ -259,6 +263,8 @@ class Gateway:
         return [row for row in self.registry["nodes"] if row["id"] != self.local_id]
 
     def state(self):
+        # Capture before collecting nodes so events published during recovery remain replayable.
+        event_cursor = self.log.cursor()
         peers = self._peers()
         remote = self.remote.copy()
         demo = self.demo_mode
@@ -278,7 +284,7 @@ class Gateway:
                          extensions=deepcopy(remote[row["id"]].extensions)) for row in peers if row["id"] in remote)])
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
-                     "nodes": nodes, "demo_mode": demo}
+                     "nodes": nodes, "demo_mode": demo, "event_cursor": event_cursor}
 
     def discover_nodes(self):
         if self.demo_mode:

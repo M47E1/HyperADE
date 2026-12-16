@@ -171,6 +171,27 @@ class LauncherTests(IsolatedFiles):
             probe.settimeout(0.2)
             self.assertNotEqual(probe.connect_ex((result["host"], result["port"])), 0)
 
+    def test_up_passes_environment_and_repeated_flags_to_extension_loader(self):
+        dirs = tuple(self.root / name for name in ("env-first", "env-second", "cli-first", "cli-second"))
+        env = {ENV_TOKEN: "a" * 64, "HYPERADE_EXT_DIRS": os.pathsep.join(map(str, dirs[:2]))}
+        stop = Event()
+        stop.set()
+        # Exercise startup through Gateway; isolate the filesystem work done by the loader.
+        with (patch.dict(os.environ, env),
+              patch("hyperade_hub_gateway.extensions.ExtensionRegistry.load") as load,
+              patch.object(launcher, "Event", return_value=stop),
+              redirect_stdout(io.StringIO())):
+            launcher.run_up(self.args(), stop_event=stop)
+            load.assert_called_once()
+            self.assertEqual(load.call_args.args[:2], (dirs[:2], "hub"))
+
+            load.reset_mock()
+            self.assertEqual(launcher.main(["--demo", "--isolated-token", "--listen", "127.0.0.1:0",
+                                           "--data-dir", str(self.root / "state"),
+                                           "--ext-dir", str(dirs[2]), "--ext-dir", str(dirs[3])]), 0)
+            load.assert_called_once()
+            self.assertEqual(load.call_args.args[:2], (dirs, "hub"))
+
     def test_no_built_web_dist_fails_before_gateway_starts(self):
         with patch.object(launcher, "resolve_web_dist", return_value=None):
             with self.assertRaisesRegex(RuntimeError, r"npm run build.*--demo"):

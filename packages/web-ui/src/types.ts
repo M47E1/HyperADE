@@ -38,6 +38,7 @@ export interface MeshState {
   nodes?: MeshNode[];
   demo?: boolean;
   demo_mode?: boolean;
+  event_cursor?: number;
 }
 
 export interface TailnetPeer {

@@ -100,6 +100,7 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
     if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
         raise ValueError("--qr-host and --qr-svg require --qr")
 
+    from hyperade_hub_gateway.extensions import resolve_ext_dirs
     from hyperade_hub_gateway.gateway import Gateway
     from hyperade_hub_gateway.server import GatewayServer
     from hyperade_mesh_auth import is_allowed_ip
@@ -108,7 +109,8 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
     stop = stop_event if stop_event is not None else Event()
     out = out if out is not None else sys.stdout
     open_browser = open_browser if open_browser is not None else webbrowser.open
-    hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=dist, demo=args.demo)
+    hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=dist, demo=args.demo,
+                  ext_dirs=resolve_ext_dirs(getattr(args, "ext_dir", None)))
     server = worker = None
     warnings = []
     try:
@@ -195,6 +197,7 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", default="data")
     parser.add_argument("--config")
     parser.add_argument("--web-dist")
+    parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
     parser.add_argument("--qr-host", help="IP encoded in the QR code")
     parser.add_argument("--qr-svg", help="Write a new SVG file at this path")
     for flag in ("demo", "isolated-token", "open", "qr"):

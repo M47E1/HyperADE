@@ -182,7 +182,10 @@ export default function DropView() {
 
   if (mobile) {
     const activeJob = jobs.find(j => j.stage === 'sending' || j.stage === 'queued');
+    const failedJobs = jobs.filter(j => j.stage === 'failed');
+    const clearable = jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage));
     const pct = activeJob ? Math.round((activeJob.sent / Math.max(1, activeJob.size)) * 100) : 0;
+    const mobileRows = receipts;
     return <section class="desk-surface channel-surface transfer-surface war-deck mobile-drop-deck" aria-label="文件传输口">
       <div class={'desk-title war-banner' + (activeJob ? ' is-active' : '')} style={{ '--unit': '#5cd2ff' } as CSSProperties}>
         <Send className="war-banner-art" size={34}/>
@@ -208,13 +211,50 @@ export default function DropView() {
         {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
       </button>
       {activeJob && <button type="button" class="war-mini-btn" onClick={() => void cancel(activeJob, epoch).catch(err => setError(errorText(err)))}>取消传输</button>}
+      {!!failedJobs.length && <div class="mobile-drop-queue" role="region" aria-label="中断与失败任务">
+        {failedJobs.map(row => {
+          const rowPct = Math.min(100, Math.round((row.sent / Math.max(1, row.size)) * 100));
+          const canResume = Boolean(row.resumeSessionId) && dropNodes.some(n => n.id === row.node && n.online !== false);
+          return <article key={row.id} class="mobile-drop-job">
+            <div class="mobile-drop-job-head">
+              <FileMark name={row.receipt?.name || row.name}/>
+              <div class="mobile-drop-job-copy">
+                <strong>{row.receipt?.name || row.name}</strong>
+                <small>{rowPct}% · {formatSize(row.sent)} / {formatSize(row.size)} · {row.message || stageLabel[row.stage]}</small>
+              </div>
+            </div>
+            <div class="mobile-drop-job-ops">
+              {row.resumeSessionId && <button type="button" class="war-mini-btn" disabled={!canResume}
+                onClick={() => { try { setError(''); resume(row, epoch); } catch (err) { setError(errorText(err)); } }}>继续传输</button>}
+              <button type="button" class="war-mini-btn"
+                onClick={() => void cancel(row, epoch).catch(err => setError(errorText(err)))}>{row.resumeSessionId ? '取消续传' : '移除'}</button>
+            </div>
+          </article>;
+        })}
+        {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>清除已结束任务</button>}
+      </div>}
       {error && <p class="drop-err" role="alert">{error}</p>}
       <div class="drop-receipts">
-        <div class="war-side-head"><div class="section-label"><CheckCircle2 size={13}/> 本次投递回执 ({delivered.length})</div></div>
-        {delivered.length ? <ul class="transfer-files">{delivered.map(r => <li key={r.id}>
+        <div class="war-side-head">
+          <div class="log-tabs" role="group" aria-label="移动端记录切换">
+            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>本次回执 ({delivered.length})</button>
+            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>接收目录 ({recvFiles.length})</button>
+          </div>
+          {recordMode === 'directory' && <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={12}/></RefreshButton>}
+        </div>
+        {recordMode === 'directory' && agentNodes.length > 1 && <div class="mobile-handoff-bar">
+          <small>交接目标</small>
+          <select aria-label="交接目标节点" value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
+            {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+          </select>
+        </div>}
+        {mobileRows.length ? <ul class="transfer-files">{mobileRows.map(r => <li key={r.id}>
           <FileMark name={r.name}/>
-          <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node} · {new Date(r.time * 1000).toLocaleTimeString('zh-CN')}</small></div>
-        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>支持图片、视频与大文件流式投递至目标节点接收目录。</span></div>}
+          <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString('zh-CN')}</small></div>
+          {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={Boolean(handoffBusy)}
+            onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? '交接中…' : '送进总指挥'}</button>}
+        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? '正在读取目标接收目录…' : '支持图片、视频与大文件流式投递至目标节点接收目录。'}</span></div>}
+        {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
       </div>
     </section>;
   }

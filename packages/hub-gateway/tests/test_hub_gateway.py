@@ -433,6 +433,37 @@ class GatewayTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+    def test_mesh_state_cursor_replays_approval_published_during_recovery(self):
+        with self.hub() as (port, _, hub):
+            stale_cursor = hub.log.seq
+            hub.log.reset()
+            self.assertEqual(request(port, "GET", f"/api/events?since={stale_cursor}")[0], 409)
+
+            status, _, body = request(port, "GET", "/api/mesh/state")
+            self.assertEqual(status, 200)
+            cursor = json.loads(body)["event_cursor"]
+            self.assertIs(type(cursor), int)
+            self.assertEqual(cursor, hub.log.seq)
+
+            approval = {"type": "turn.approval_required", "ts": utc_now(), "node_id": "workstation-1",
+                        "adapter_id": "codex", "thread_id": "release-notes",
+                        "payload": {"request_id": "snapshot-approval", "text": "Approve simulated action?"}}
+            peers = hub._peers
+
+            def snapshot_peers():
+                hub._publish_demo(approval)
+                return peers()
+
+            # Publish at the first step of building the snapshot, before its HTTP response.
+            with patch.object(hub, "_peers", side_effect=snapshot_peers):
+                status, _, body = request(port, "GET", "/api/mesh/state")
+            self.assertEqual(status, 200)
+            self.assertEqual(hub.log.seq, cursor + 1)
+            recovered = json.loads(body)["event_cursor"]
+            self.assertEqual(recovered, cursor)
+            event, = read_events(port, f"/api/events?since={recovered}", 1)
+            self.assertEqual(event, dict(approval, seq=cursor + 1))
+
     def test_live_cursor_starts_after_existing_replay_and_offsets_slice(self):
         log, stop = EventLog(), Event()
 

@@ -100,6 +100,29 @@ test('a rejected positive cursor performs recovery before opening a cursor-free 
   assert.deepEqual(calls, ['/api/events?since=900', 'snapshot', '/api/events']);
 });
 
+test('a rejected cursor resumes from the snapshot event_cursor returned by recover', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [];
+  const replays = [];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    calls.push(url);
+    return calls.length === 1 ? new Response(null, { status: 409 }) : (link = stream(signal)).response;
+  });
+  const close = watchEvents((ev, replay) => replays.push([ev.seq, ev.type, replay]), () => {}, async () => {
+    calls.push('snapshot');
+    return 950;
+  }, 900);
+  t.after(close);
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.deepEqual(calls, ['/api/events?since=900', 'snapshot', '/api/events?since=950']);
+  await link.send(frame(951, 'turn.approval_required', { request_id: 'ap-951' }));
+  await settle();
+  assert.deepEqual(replays, [[951, 'turn.approval_required', true]]);
+});
+
 test('tokens share one frame update, flush before approvals, and reconnect refreshes mesh and detail', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const frames = new Map();
