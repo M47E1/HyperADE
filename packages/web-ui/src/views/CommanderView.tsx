@@ -45,7 +45,7 @@ function relativeTime(iso?: string) {
 }
 
 const shortAdapter = (id: string, displayName?: string) =>
-  id === 'agy-acp' ? 'Agy' : id === 'claude-code' ? 'Claude' : id === 'codex' ? 'Codex' : agentDisplay(id, displayName);
+  id === 'agy-acp' ? 'Agy' : id === 'claude-code' ? 'Claude' : id === 'codex' ? 'Codex' : id === 'dsh' ? 'DSH' : agentDisplay(id, displayName);
 
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;

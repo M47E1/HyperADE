@@ -90,7 +90,13 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
 
   const leftNode = data.fleetMode ? data.seatLeft : local;
   const rightNode = data.fleetMode ? data.seatRight : data.remotes[0];
-  const single = data.singleNode && Boolean(local);
+  const remoteHeaderExt = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_header_widget', local: false }) : [];
+  const remoteAfterExt = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }) : [];
+  const hasRemoteExt = remoteHeaderExt.length > 0 || remoteAfterExt.length > 0;
+  const single = data.singleNode && Boolean(local) && !hasRemoteExt;
+  const standbyIconEntry = Object.entries(data.icons ?? {}).find(([k, v]) => k !== local?.id && Boolean(v));
+  const standbyIconSrc = themeAsset(standbyIconEntry?.[1]);
+  const standbyTitle = standbyIconEntry?.[0] ? standbyIconEntry[0].replace(/^[a-z]/, c => c.toUpperCase()) : '待配对远端';
 
   const links = single && local ? [
     ...local.adapters.map((agent, idx) => ({
@@ -360,17 +366,17 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
 
       {single && local ? singleRight(local) : rightNode ? column(rightNode, 'right') : <section class="device-col peer">
         <header class="device">
-          <span class="device-icon"><Monitor size={24}/></span>
-          <div class="device-name"><small>NODE B / FIELD TERMINAL</small><h2>待配对远端</h2></div>
-          {!data.demo && extensionSlots(data.extensions, { kind: 'topology_header_widget', local: false }).length > 0
+          <span class="device-icon">{standbyIconSrc ? <img src={standbyIconSrc} alt=""/> : <Monitor size={24}/>}</span>
+          <div class="device-name"><small>NODE B / FIELD TERMINAL</small><h2>{standbyTitle}</h2></div>
+          {remoteHeaderExt.length > 0
             ? <ExtensionHost kind="topology_header_widget" local={false} extensions={data.extensions}/>
             : <div class="device-telemetry"><span class="hw-tag"><i class="hw-dot idle"/>等待配对</span></div>}
         </header>
         <Section n="01" name="REMOTE HARNESS" aside="远端引擎"/>
-        <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点<ArrowUpRight size={14}/></button>
-        <Section n="02" name={!data.demo && extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }).length > 0 ? 'REMOTE MONITOR' : 'REMOTE EXTENSIONS'}
-          aside={!data.demo && extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }).length > 0 ? undefined : '远端外设 / 频道'}/>
-        {!data.demo && extensionSlots(data.extensions, { kind: 'topology_node_card', local: false, position: 'after_agents' }).length > 0
+        <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点 / 接入 Colab<ArrowUpRight size={14}/></button>
+        <Section n="02" name={remoteAfterExt.length > 0 ? 'REMOTE MONITOR' : 'REMOTE EXTENSIONS'}
+          aside={remoteAfterExt.length > 0 ? undefined : '远端外设 / 频道'}/>
+        {remoteAfterExt.length > 0
           ? <ExtensionHost kind="topology_node_card" local={false} position="after_agents" extensions={data.extensions}/>
           : <ExtensionPlaceholder variant="bar" title="远端外设扩展槽" sub="REMOTE MONITOR SLOT"/>}
       </section>}

@@ -10,6 +10,8 @@ internal sealed class TrayIcon : IDisposable
     private readonly HwndSource source;
     private readonly Action show, exit;
     private readonly int taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+    private readonly nint icon;
+    private readonly bool ownsIcon;
     private NotifyData data;
     internal bool Available { get; private set; }
 
@@ -18,10 +20,21 @@ internal sealed class TrayIcon : IDisposable
         this.source = source;
         this.show = show;
         this.exit = exit;
+        nint extracted = 0;
+        string? exe = Environment.ProcessPath;
+        if (!string.IsNullOrEmpty(exe) && ExtractIconExW(exe, 0, 0, out extracted, 1) > 0 && extracted != 0)
+        {
+            icon = extracted;
+            ownsIcon = true;
+        }
+        else
+        {
+            icon = LoadIcon(0, 32512);
+        }
         data = new NotifyData
         {
             Size = Marshal.SizeOf<NotifyData>(), Window = source.Handle, Id = 1, Flags = 0x87, // message | icon | tip | show tip
-            Message = Callback, Icon = LoadIcon(0, 32512), Tip = "HyperADE", Info = "", InfoTitle = ""
+            Message = Callback, Icon = icon, Tip = "HyperADE", Info = "", InfoTitle = ""
         };
         source.AddHook(OnMessage);
         Register();
@@ -63,8 +76,8 @@ internal sealed class TrayIcon : IDisposable
         if (menu == 0) return;
         try
         {
-            AppendMenu(menu, 0, 1, "Show");
-            AppendMenu(menu, 0, 2, "Exit");
+            AppendMenu(menu, 0, 1, "打开 HyperADE");
+            AppendMenu(menu, 0, 2, "彻底退出");
             SetForegroundWindow(hwnd);
             int result = TrackPopupMenu(menu, 0x0102, x, y, 0, hwnd, 0); // RETURNCMD | RIGHTBUTTON
             PostMessage(hwnd, 0, 0, 0); // Let the menu dismiss on an outside click.
@@ -78,6 +91,7 @@ internal sealed class TrayIcon : IDisposable
         if (Available) ShellNotify(Delete, ref data);
         Available = false;
         source.RemoveHook(OnMessage);
+        if (ownsIcon && icon != 0) DestroyIcon(icon);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -100,7 +114,9 @@ internal sealed class TrayIcon : IDisposable
     [StructLayout(LayoutKind.Sequential)] private struct Point { public int X, Y; }
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("shell32.dll", EntryPoint = "Shell_NotifyIconW")] private static extern bool ShellNotify(int message, ref NotifyData data);
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)] private static extern uint ExtractIconExW(string file, int index, nint large, out nint small, uint count);
     [DllImport("user32.dll", EntryPoint = "LoadIconW")] private static extern nint LoadIcon(nint instance, nint resource);
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(nint icon);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int RegisterWindowMessage(string name);
     [DllImport("user32.dll")] private static extern nint CreatePopupMenu();
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(nint menu, int flags, nuint id, string label);

@@ -22,12 +22,13 @@ internal sealed class ShellWindow : Window
     private WindowState restore = WindowState.Normal;
     private TrayIcon? tray;
     private nint hwnd;
+    private bool allowExit;
 
     internal ShellWindow(Backend backend)
     {
         this.backend = backend;
         Title = "HyperADE";
-        Width = 1140; Height = 760; MinWidth = 480; MinHeight = 320;
+        Width = 1420; Height = 900; MinWidth = 700; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowStyle = WindowStyle.None;
         Background = new SolidColorBrush(Color.FromRgb(35, 28, 51));
@@ -48,26 +49,45 @@ internal sealed class ShellWindow : Window
             SetTheme(1);
             int rounded = 2; // DWMWCP_ROUND
             DwmSetWindowAttribute(hwnd, 33, ref rounded, sizeof(int));
-            tray = new TrayIcon(HwndSource.FromHwnd(hwnd)!, ActivateShell, Close);
+            tray = new TrayIcon(HwndSource.FromHwnd(hwnd)!, ActivateShell, ExitShell);
         };
         StateChanged += (_, _) =>
         {
-            if (WindowState == WindowState.Minimized) { if (tray?.Available == true) Hide(); }
-            else { restore = WindowState; UpdateFrame(); }
+            if (WindowState != WindowState.Minimized) { restore = WindowState; UpdateFrame(); }
         };
         SizeChanged += (_, _) => UpdateFrame();
         LocationChanged += (_, _) => UpdateFrame();
         DpiChanged += (_, _) => UpdateFrame();
-        Closing += (_, _) => { stopping.Cancel(); tray?.Dispose(); web.Dispose(); };
+        Closing += (_, e) =>
+        {
+            if (!allowExit && tray?.Available == true)
+            {
+                e.Cancel = true;
+                Hide();
+                ShowInTaskbar = false;
+                return;
+            }
+            stopping.Cancel();
+            tray?.Dispose();
+            web.Dispose();
+        };
         Loaded += Start;
+    }
+
+    internal void ExitShell()
+    {
+        allowExit = true;
+        Close();
     }
 
     internal void ActivateShell()
     {
         if (stopping.IsCancellationRequested) return;
+        ShowInTaskbar = true;
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = restore;
         Activate();
+        if (hwnd != 0) SetForegroundWindow(hwnd);
     }
 
     private async void Start(object sender, RoutedEventArgs args)
@@ -188,4 +208,5 @@ internal sealed class ShellWindow : Window
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll", EntryPoint = "PostMessageW")] private static extern bool PostMessage(nint hwnd, int msg, nint wp, nint lp);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(nint hwnd);
 }

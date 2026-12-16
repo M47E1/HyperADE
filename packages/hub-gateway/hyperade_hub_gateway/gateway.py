@@ -296,7 +296,8 @@ class Gateway:
         client.pump.start()
 
     def _self(self, address="127.0.0.1"):
-        return {"id": self.local_id, "name": "Local node", "port": getattr(self, "port", 18089), "tailscale_ip": address,
+        name = getattr(self.local, "name", "Local node") if self.local is not None else "Local node"
+        return {"id": self.local_id, "name": name, "port": getattr(self, "port", 18089), "tailscale_ip": address,
                     "public_key": format_public_key(self.public)}
 
     def _peers(self):
