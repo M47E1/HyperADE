@@ -29,180 +29,19 @@ const rippleCore = (function () {
     patchFloor: 0.3,
   };
 
-  const WAVE_STEP = 1 / 600;
-  const MAX_ADVANCE = 0.05;
-  const REST_HEIGHT = 0.003;
-  const DIGITS = '0123456789';
-  const LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  const GLYPHS = DIGITS + LETTERS;
-  const COVERAGE_TO_THRESHOLD = 0.39;
-  const INVISIBLE_ALPHA = 0.01;
-
-  function hash(a, b) {
-    let h = (a * 374761393 + b * 668265263) | 0;
-    h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  }
-
-  function valueNoise(x, y) {
-    const x0 = Math.floor(x);
-    const y0 = Math.floor(y);
-    const fx = x - x0;
-    const fy = y - y0;
-    const sx = fx * fx * (3 - 2 * fx);
-    const sy = fy * fy * (3 - 2 * fy);
-    const top = hash(x0, y0) + (hash(x0 + 1, y0) - hash(x0, y0)) * sx;
-    const bottom = hash(x0, y0 + 1) + (hash(x0 + 1, y0 + 1) - hash(x0, y0 + 1)) * sx;
-    return top + (bottom - top) * sy;
-  }
-
-  function fractalNoise(x, y) {
-    return (valueNoise(x, y) * 4 + valueNoise(x * 2.1 + 7, y * 2.1 + 3) * 2 + valueNoise(x * 4.3 + 13, y * 4.3 + 11)) / 7;
-  }
-
-  function glyphIndex(column, row, tick) {
-    const digit = hash(column * 7 + tick * 13, row * 11 + tick * 3) < RIPPLE.digitRatio;
-    const pick = hash(column * 131 + tick, row * 197 + tick * 7);
-    return digit ? Math.floor(pick * DIGITS.length) : DIGITS.length + Math.floor(pick * LETTERS.length);
-  }
-
-  function smooth(value) {
-    const clamped = Math.max(0, Math.min(1, value));
-    return clamped * clamped * (3 - 2 * clamped);
-  }
-
-  function cloudClear(x, y) {
-    const noise = fractalNoise(x / RIPPLE.cloudScale, y / RIPPLE.cloudScale);
-    const threshold = 0.5 + (RIPPLE.cloudCoverage - 0.5) * COVERAGE_TO_THRESHOLD;
-    const cloud = smooth((noise - threshold + RIPPLE.cloudSoftness) / (2 * RIPPLE.cloudSoftness));
-    // Subtle dark-atmospheric matrix texture: low valley floor keeps bottom toolbar text crisp while cloud peaks match Figure 1.
-    return 0.22 + 0.78 * cloud;
-  }
-
-  function patchClear(x, y) {
-    const noise = fractalNoise(x / RIPPLE.patchScale + 31, y / RIPPLE.patchScale + 17);
-    return RIPPLE.patchFloor + (1 - RIPPLE.patchFloor) * smooth((noise - 0.35) / 0.3);
-  }
-
-  function createWaveField(columns, rows, random = Math.random) {
-    const cells = columns * rows;
-    const height = new Float32Array(cells);
-    const velocity = new Float32Array(cells);
-    const speedSquared = new Float32Array(cells);
-    const speedFactor = new Float32Array(cells);
-    const damping = new Float32Array(cells);
-    const seed = random() * 1000;
-    const { cellWidth, cellHeight } = RIPPLE;
-    const widthSquared = cellWidth * cellWidth;
-    const heightSquared = cellHeight * cellHeight;
-    let sources = [];
-    let moving = false;
-    let behind = 0;
-
-    for (let row = 0; row < rows; row++) {
-      for (let column = 0; column < columns; column++) {
-        const cell = row * columns + column;
-        const noise = fractalNoise((column * cellWidth) / RIPPLE.turbulenceScale + seed, (row * cellHeight) / RIPPLE.turbulenceScale + seed);
-        speedFactor[cell] = Math.min(1.4, Math.max(0.3, 1 + RIPPLE.turbulence * (noise - 0.5) * 3.2));
-        const edge = Math.min(column, row, columns - 1 - column, rows - 1 - row);
-        const border = Math.max(0, 1 - edge / RIPPLE.borderCells) ** 2;
-        damping[cell] = RIPPLE.damping + border * 12;
-      }
-    }
-
-    function raiseSpeeds(column, row) {
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < columns; c++) {
-          const cell = r * columns + c;
-          const distance = Math.hypot((c - column) * cellWidth, (r - row) * cellHeight);
-          const speed = (RIPPLE.speedFar + (RIPPLE.speedNear - RIPPLE.speedFar) * Math.exp(-distance / RIPPLE.speedFalloff)) * speedFactor[cell];
-          const squared = speed * speed;
-          if (squared > speedSquared[cell]) speedSquared[cell] = squared;
-        }
-      }
-    }
-
-    function drive() {
-      for (let s = 0; s < sources.length; s++) {
-        const source = sources[s];
-        const envelope = Math.sin((Math.PI * source.time) / source.duration);
-        const rate = Math.cos(2 * Math.PI * RIPPLE.sourceFrequency * source.time) * 2 * Math.PI * RIPPLE.sourceFrequency;
-        const radius = RIPPLE.sourceRadius * source.radiusScale;
-        const reachColumns = Math.ceil((radius * 3) / cellWidth);
-        const reachRows = Math.ceil((radius * 3) / cellHeight);
-        for (let r = Math.max(0, source.row - reachRows); r <= Math.min(rows - 1, source.row + reachRows); r++) {
-          for (let c = Math.max(0, source.column - reachColumns); c <= Math.min(columns - 1, source.column + reachColumns); c++) {
-            const dx = (c - source.column) * cellWidth;
-            const dy = (r - source.row) * cellHeight;
-            const gauss = Math.exp(-(dx * dx + dy * dy) / (2 * radius * radius));
-            height[r * columns + c] += RIPPLE.sourceAmplitude * source.amplitudeScale * envelope * rate * gauss * WAVE_STEP;
-          }
-        }
-        source.time += WAVE_STEP;
-      }
-      sources = sources.filter((source) => source.time < source.duration);
-    }
-
-    function step() {
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < columns; c++) {
-          const cell = r * columns + c;
-          const here = height[cell];
-          const left = height[c > 0 ? cell - 1 : cell];
-          const right = height[c < columns - 1 ? cell + 1 : cell];
-          const above = height[r > 0 ? cell - columns : cell];
-          const below = height[r < rows - 1 ? cell + columns : cell];
-          const laplacian = (left + right - 2 * here) / widthSquared + (above + below - 2 * here) / heightSquared;
-          velocity[cell] += (speedSquared[cell] * laplacian - damping[cell] * velocity[cell]) * WAVE_STEP;
-        }
-      }
-      let peak = 0;
-      for (let cell = 0; cell < cells; cell++) {
-        height[cell] += velocity[cell] * WAVE_STEP;
-        // Bleed any uniform DC offset gently so small/narrow windows also settle to rest.
-        height[cell] *= 1 - 0.35 * WAVE_STEP;
-        peak = Math.max(peak, Math.abs(height[cell]));
-      }
-      drive();
-      moving = sources.length > 0 || peak > REST_HEIGHT;
-      if (!moving) {
-        height.fill(0);
-        velocity.fill(0);
-        speedSquared.fill(0);
-      }
-    }
-
-    return {
-      height,
-      active: () => moving,
-      disturb(column, row) {
-        if (columns <= 0 || rows <= 0) return;
-        const c = Math.max(0, Math.min(columns - 1, Math.floor(column)));
-        const r = Math.max(0, Math.min(rows - 1, Math.floor(row)));
-        raiseSpeeds(c, r);
-        sources.push({
-          column: c,
-          row: r,
-          time: 0,
-          duration: (1 + Math.floor(random() * 2)) / RIPPLE.sourceFrequency,
-          radiusScale: 0.7 + random() * 1.1,
-          amplitudeScale: 0.6 + random() * 0.8,
-        });
-        moving = true;
-      },
-      advance(seconds) {
-        if (!moving && sources.length === 0) {
-          behind = 0;
-          return;
-        }
-        behind += Math.min(seconds, MAX_ADVANCE);
-        while (behind >= WAVE_STEP) {
-          step();
-          behind -= WAVE_STEP;
-        }
-      },
-    };
-  }
+  const PI2 = Math.PI * 2;
+  const CARD_SELECTOR = [
+    '.device-col .unit',
+    '.device-col .slot-card',
+    '.device-col .slot-bar',
+    '.device-col .peer-pair',
+    '.device-col .ext-monitor',
+    '.device-col .ext-owner-entry',
+    '.mobile-section .unit',
+    '.mobile-section .slot-mini',
+    '.mobile-section .ext-monitor',
+    '.mobile-section .ext-owner-entry',
+  ].join(', ');
 
   function parseCssColorToRgb(cssColor) {
     const s = String(cssColor || '').trim();
@@ -221,283 +60,487 @@ const rippleCore = (function () {
     return null;
   }
 
-  const VERTEX_SHADER = `#version 300 es
-void main() {
-  vec2 corner = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
-  gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
-}`;
-
-  const FRAGMENT_SHADER = `#version 300 es
-precision highp float;
-uniform sampler2D cells;
-uniform sampler2D atlas;
-uniform vec2 size;
-uniform vec2 grid;
-uniform vec2 cellPixels;
-uniform vec2 atlasCell;
-uniform float glyphCount;
-uniform vec3 ink;
-uniform vec3 wave;
-out vec4 color;
-void main() {
-  vec2 position = vec2(gl_FragCoord.x, size.y - gl_FragCoord.y);
-  vec2 cell = min(floor(position / cellPixels), grid - 1.0);
-  vec2 local = position - cell * cellPixels;
-  vec4 data = texelFetch(cells, ivec2(cell), 0);
-  float glyph = floor(data.r * 255.0 + 0.5);
-  vec2 inAtlas = vec2(glyph * atlasCell.x + local.x * atlasCell.x / cellPixels.x, local.y * atlasCell.y / cellPixels.y);
-  float coverage = texture(atlas, inAtlas / vec2(glyphCount * atlasCell.x, atlasCell.y)).a;
-  float alpha = data.g * coverage;
-  color = vec4(mix(ink, wave, data.b) * alpha, alpha);
-}`;
-
-  function createWebGL2Renderer(canvas, columns, rows) {
-    const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, preserveDrawingBuffer: true });
-    if (!gl) return null;
-    const atlasCanvas = canvas.ownerDocument.createElement('canvas');
-    const atlasContext = atlasCanvas.getContext('2d');
-    if (!atlasContext) return null;
-    const data = new Uint8Array(columns * rows * 4);
-    let program, cellTexture, atlasTexture, uniforms, atlasKey = '';
-
-    function compile(type, source) {
-      const sh = gl.createShader(type);
-      gl.shaderSource(sh, source);
-      gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh) || 'shader compile error');
-      return sh;
-    }
-
-    function createTex(unit, filter) {
-      const tex = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      return tex;
-    }
-
-    function build() {
-      program = gl.createProgram();
-      gl.attachShader(program, compile(gl.VERTEX_SHADER, VERTEX_SHADER));
-      gl.attachShader(program, compile(gl.FRAGMENT_SHADER, FRAGMENT_SHADER));
-      gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || 'program link error');
-      gl.useProgram(program);
-      uniforms = {};
-      for (const name of ['cells', 'atlas', 'size', 'grid', 'cellPixels', 'atlasCell', 'glyphCount', 'ink', 'wave']) {
-        uniforms[name] = gl.getUniformLocation(program, name);
-      }
-      cellTexture = createTex(0, gl.NEAREST);
-      atlasTexture = createTex(1, gl.LINEAR);
-      gl.uniform1i(uniforms.cells, 0);
-      gl.uniform1i(uniforms.atlas, 1);
-      atlasKey = '';
-    }
-
-    function buildAtlas(font, dpr) {
-      const key = font + '|' + dpr;
-      if (key === atlasKey) return;
-      const width = Math.ceil(RIPPLE.cellWidth * dpr);
-      const height = Math.ceil(RIPPLE.cellHeight * dpr);
-      atlasCanvas.width = width * GLYPHS.length;
-      atlasCanvas.height = height;
-      atlasContext.setTransform(width / RIPPLE.cellWidth, 0, 0, height / RIPPLE.cellHeight, 0, 0);
-      atlasContext.clearRect(0, 0, RIPPLE.cellWidth * GLYPHS.length, RIPPLE.cellHeight);
-      atlasContext.font = `${RIPPLE.fontSize}px ${font}`;
-      atlasContext.textBaseline = 'middle';
-      atlasContext.textAlign = 'center';
-      atlasContext.fillStyle = '#fff';
-      for (let i = 0; i < GLYPHS.length; i++) {
-        atlasContext.fillText(GLYPHS[i], i * RIPPLE.cellWidth + RIPPLE.cellWidth / 2, RIPPLE.cellHeight / 2);
-      }
-      gl.activeTexture(gl.TEXTURE1);
-      gl.bindTexture(gl.TEXTURE_2D, atlasTexture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, atlasCanvas);
-      gl.uniform2f(uniforms.atlasCell, width, height);
-      gl.uniform1f(uniforms.glyphCount, GLYPHS.length);
-      atlasKey = key;
-    }
-
-    build();
-    return {
-      mode: 'webgl2',
-      data,
-      build,
-      draw(palette, dpr) {
-        buildAtlas(palette.fontFamily, dpr);
-        gl.viewport(0, 0, canvas.width, canvas.height);
-        gl.uniform2f(uniforms.size, canvas.width, canvas.height);
-        gl.uniform2f(uniforms.grid, columns, rows);
-        gl.uniform2f(uniforms.cellPixels, RIPPLE.cellWidth * dpr, RIPPLE.cellHeight * dpr);
-        gl.uniform3f(uniforms.ink, palette.ink[0] / 255, palette.ink[1] / 255, palette.ink[2] / 255);
-        gl.uniform3f(uniforms.wave, palette.wave[0] / 255, palette.wave[1] / 255, palette.wave[2] / 255);
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, cellTexture);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, columns, rows, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-      },
-      dispose() {
-        gl.deleteProgram(program);
-        gl.deleteTexture(cellTexture);
-        gl.deleteTexture(atlasTexture);
-      },
-    };
+  function mixRgb(a, b, ratio) {
+    return [
+      Math.round(a[0] + (b[0] - a[0]) * ratio),
+      Math.round(a[1] + (b[1] - a[1]) * ratio),
+      Math.round(a[2] + (b[2] - a[2]) * ratio),
+    ];
   }
 
-  function create2DRenderer(canvas, columns, rows) {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    const data = new Uint8Array(columns * rows * 4);
-    return {
-      mode: '2d',
-      data,
-      build() {},
-      draw(palette, dpr) {
+  function buildPaletteLuts(tone, accentRgb, kind) {
+    const isLight = tone === 'light';
+    const isStage = kind === 'stage';
+    const baseNeutral = isLight ? [116, 82, 126] : tone === 'geek' ? [124, 194, 232] : [196, 178, 230];
+    const baseRgb = mixRgb(baseNeutral, accentRgb, isStage ? (isLight ? 0.52 : 0.44) : (isLight ? 0.36 : 0.34));
+    const waveCore = isLight ? mixRgb(accentRgb, [84, 18, 88], 0.36) : mixRgb(accentRgb, [255, 255, 255], 0.16);
+    const wavePeak = isLight ? mixRgb(accentRgb, [36, 14, 52], 0.25) : mixRgb(accentRgb, [255, 255, 255], 0.48);
+
+    const ambSteps = 16;
+    const minA = isStage ? (isLight ? 0.11 : 0.10) : kind === 'strip' ? (isLight ? 0.08 : 0.07) : (isLight ? 0.07 : 0.06);
+    const maxA = isStage ? (isLight ? 0.42 : 0.39) : kind === 'strip' ? (isLight ? 0.28 : 0.26) : (isLight ? 0.25 : 0.23);
+    const ambient = new Array(ambSteps);
+    for (let i = 0; i < ambSteps; i++) {
+      const u = i / (ambSteps - 1);
+      const a = minA + (maxA - minA) * u;
+      ambient[i] = `rgba(${baseRgb[0]},${baseRgb[1]},${baseRgb[2]},${a.toFixed(3)})`;
+    }
+
+    const crestSteps = 20;
+    const crest = new Array(crestSteps);
+    const peakAlpha = isLight ? 0.84 : 0.80;
+    for (let i = 0; i < crestSteps; i++) {
+      const u = i / (crestSteps - 1);
+      const rgb = u < 0.65 ? mixRgb(baseRgb, waveCore, u / 0.65) : mixRgb(waveCore, wavePeak, (u - 0.65) / 0.35);
+      const a = Math.min(peakAlpha, maxA + (peakAlpha - maxA) * Math.pow(u, 0.78));
+      crest[i] = `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a.toFixed(3)})`;
+    }
+
+    const haloSteps = 8;
+    const halo = new Array(haloSteps);
+    for (let i = 0; i < haloSteps; i++) {
+      const u = (i + 1) / haloSteps;
+      const a = (isLight ? 0.14 : 0.20) * u;
+      halo[i] = `rgba(${waveCore[0]},${waveCore[1]},${waveCore[2]},${a.toFixed(3)})`;
+    }
+
+    return { ambient, crest, halo };
+  }
+
+  function cardKind(el) {
+    if (el.classList.contains('unit')) return el.classList.contains('stage') ? 'stage' : 'strip';
+    return 'slot';
+  }
+
+  function readCardColor(el, tone) {
+    const cs = getComputedStyle(el);
+    const unitRaw = cs.getPropertyValue('--unit').trim();
+    if (unitRaw) {
+      const parsed = parseCssColorToRgb(unitRaw);
+      if (parsed) return parsed;
+    }
+    const accentRaw = cs.getPropertyValue('--accent').trim();
+    const parsedAccent = parseCssColorToRgb(accentRaw);
+    if (parsedAccent) return parsedAccent;
+    return tone === 'geek' ? [92, 210, 255] : tone === 'light' ? [229, 88, 168] : [235, 122, 217];
+  }
+
+  function attachDotMatrixHost(root, initialTone) {
+    if (!root) return { setTone() {}, dispose() {} };
+    let tone = initialTone || 'dark';
+    let disposed = false;
+    let raf = 0;
+    let nextPhase = 0;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const entries = new Map(); // el -> entry
+
+    function wake() {
+      if (disposed || document.hidden || raf) return;
+      raf = requestAnimationFrame(tick);
+    }
+
+    function stop() {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    }
+
+    function createEntry(el) {
+      const host = el.classList.contains('unit')
+        ? (el.querySelector(':scope > .unit-surface') || el)
+        : el;
+      if (!host) return null;
+      const canvas = document.createElement('canvas');
+      canvas.className = 'activity-field dot-matrix-field';
+      canvas.setAttribute('aria-hidden', 'true');
+      host.prepend(canvas);
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        canvas.remove();
+        return null;
+      }
+
+      const phase = (nextPhase++ * 1.37) % PI2;
+      const entry = {
+        el,
+        host,
+        canvas,
+        ctx,
+        kind: cardKind(el),
+        phase,
+        w: 0,
+        h: 0,
+        dpr: 1,
+        cols: 0,
+        rows: 0,
+        bx: new Float32Array(0),
+        by: new Float32Array(0),
+        mask: new Float32Array(0),
+        count: 0,
+        luts: null,
+        waves: [],
+        lastMove: 0,
+        lastX: -100,
+        lastY: -100,
+        ro: null,
+        onDown: null,
+        onMove: null,
+      };
+
+      function refreshPalette() {
+        entry.kind = cardKind(el);
+        const rgb = readCardColor(el, tone);
+        entry.luts = buildPaletteLuts(tone, rgb, entry.kind);
+      }
+
+      function layout() {
+        if (disposed) return;
+        const w = host.clientWidth;
+        const h = host.clientHeight;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const nextKind = cardKind(el);
+        const kindChanged = nextKind !== entry.kind;
+        if (!kindChanged && w === entry.w && h === entry.h && dpr === entry.dpr) return;
+        entry.w = w;
+        entry.h = h;
+        entry.dpr = dpr;
+        refreshPalette();
+        if (w <= 2 || h <= 2) {
+          entry.count = 0;
+          return;
+        }
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        ctx.clearRect(0, 0, columns * RIPPLE.cellWidth, rows * RIPPLE.cellHeight);
-        ctx.font = `${RIPPLE.fontSize}px ${palette.fontFamily}`;
-        ctx.textBaseline = 'middle';
-        ctx.textAlign = 'center';
+
+        const step = entry.kind === 'stage' ? 9.0 : 8.5;
+        const padX = (w % step) * 0.5 + step * 0.5;
+        const padY = (h % step) * 0.5 + step * 0.5;
+        const cols = Math.max(1, Math.floor((w - padX) / step) + 1);
+        const rows = Math.max(1, Math.floor((h - padY) / step) + 1);
+        const total = cols * rows;
+        const bx = new Float32Array(total);
+        const by = new Float32Array(total);
+        const mask = new Float32Array(total);
+        let idx = 0;
+        const isStage = entry.kind === 'stage';
         for (let r = 0; r < rows; r++) {
-          for (let c = 0; c < columns; c++) {
-            const at = (r * columns + c) * 4;
-            const alpha = data[at + 1] / 255;
-            if (alpha <= 0) continue;
-            const mix = data[at + 2] / 255;
-            const rr = Math.round(palette.ink[0] + (palette.wave[0] - palette.ink[0]) * mix);
-            const gg = Math.round(palette.ink[1] + (palette.wave[1] - palette.ink[1]) * mix);
-            const bb = Math.round(palette.ink[2] + (palette.wave[2] - palette.ink[2]) * mix);
-            ctx.fillStyle = `rgba(${rr},${gg},${bb},${alpha.toFixed(3)})`;
-            ctx.fillText(GLYPHS[data[at]] || '0', c * RIPPLE.cellWidth + RIPPLE.cellWidth / 2, r * RIPPLE.cellHeight + RIPPLE.cellHeight / 2);
+          const y = padY + r * step;
+          const edgeY = Math.min(1, (Math.min(y, h - y) + 2) / 14);
+          for (let c = 0; c < cols; c++) {
+            const x = padX + c * step;
+            const nx = x / w;
+            const edgeX = Math.min(1, (Math.min(x, w - x) + 2) / 18);
+            // Soft readability taper behind left title block; full vibrant lattice across mid-to-right stage.
+            const textMask = isStage
+              ? (nx < 0.22 ? 0.52 + (nx / 0.22) * 0.48 : nx > 0.94 ? Math.max(0.45, 1 - (nx - 0.94) * 6) : 1)
+              : (nx < 0.14 ? 0.62 + (nx / 0.14) * 0.38 : 1);
+            bx[idx] = x;
+            by[idx] = y;
+            mask[idx] = edgeX * edgeY * textMask;
+            idx++;
           }
         }
-      },
-      dispose() {},
-    };
-  }
-
-  function createGlyphField(canvas, columns, rows, waves) {
-    const renderer = (columns > 0 && rows > 0)
-      ? (createWebGL2Renderer(canvas, columns, rows) || create2DRenderer(canvas, columns, rows))
-      : null;
-    const { cellWidth, cellHeight } = RIPPLE;
-    const cells = columns * rows;
-    const glow = new Float32Array(cells);
-    const patch = new Float32Array(cells);
-    const glyphs = new Uint8Array(cells);
-    const cloudColumns = new Map();
-    let lastTick = -1;
-    let lastDraw = 0;
-    let glowing = false;
-    let stale = true;
-
-    for (let row = 0; row < rows; row++) {
-      for (let column = 0; column < columns; column++) {
-        patch[row * columns + column] = patchClear(column * cellWidth + cellWidth / 2, row * cellHeight + cellHeight / 2);
+        entry.cols = cols;
+        entry.rows = rows;
+        entry.bx = bx;
+        entry.by = by;
+        entry.mask = mask;
+        entry.count = total;
       }
+
+      function addWave(x, y, click) {
+        if (reduced.matches) return;
+        const now = performance.now();
+        entry.waves.push({
+          x,
+          y,
+          t: now,
+          click,
+          power: click ? 1.65 : 0.36,
+          life: click ? 2250 : 760,
+          lifeSec: click ? 2.25 : 0.76,
+        });
+        if (entry.waves.length > 6) entry.waves.shift();
+        wake();
+      }
+
+      entry.onDown = (event) => {
+        if (event.button !== 0 && event.pointerType !== 'touch') return;
+        const rect = host.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        addWave(event.clientX - rect.left, event.clientY - rect.top, true);
+      };
+
+      entry.onMove = (event) => {
+        if (event.pointerType === 'touch' || reduced.matches) return;
+        const now = performance.now();
+        if (now - entry.lastMove < 95) return;
+        const rect = host.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const x = event.clientX - rect.left;
+        const y = event.clientY - rect.top;
+        if (Math.hypot(x - entry.lastX, y - entry.lastY) < 22) return;
+        entry.lastMove = now;
+        entry.lastX = x;
+        entry.lastY = y;
+        addWave(x, y, false);
+      };
+
+      entry.refreshPalette = refreshPalette;
+      entry.layout = layout;
+      entry.ro = new ResizeObserver(layout);
+      entry.ro.observe(host);
+      el.addEventListener('pointerdown', entry.onDown, { passive: true });
+      el.addEventListener('pointermove', entry.onMove, { passive: true });
+      layout();
+      return entry;
     }
 
-    function onContextLost(e) { e.preventDefault(); }
-    function onContextRestored() {
-      if (renderer) renderer.build();
-      stale = true;
-    }
-    if (canvas && canvas.addEventListener) {
-      canvas.addEventListener('webglcontextlost', onContextLost);
-      canvas.addEventListener('webglcontextrestored', onContextRestored);
+    function destroyEntry(el, entry) {
+      entry.ro?.disconnect();
+      el.removeEventListener('pointerdown', entry.onDown);
+      el.removeEventListener('pointermove', entry.onMove);
+      entry.canvas.remove();
     }
 
-    function tickAt(now, still) {
-      return still ? 0 : Math.floor((now / 1000) * RIPPLE.changeRate);
-    }
-
-    function cloudColumn(absolute) {
-      let col = cloudColumns.get(absolute);
-      if (!col) {
-        col = new Float32Array(rows);
-        for (let row = 0; row < rows; row++) {
-          col[row] = cloudClear(absolute * cellWidth + cellWidth / 2, row * cellHeight + cellHeight / 2);
+    function syncCards() {
+      if (disposed) return;
+      const found = new Set(root.querySelectorAll(CARD_SELECTOR));
+      for (const [el, entry] of entries) {
+        if (!found.has(el) || !el.isConnected) {
+          destroyEntry(el, entry);
+          entries.delete(el);
+        } else {
+          // If class flipped between .strip and .stage (e.g. ext-models passive probe), refresh immediately.
+          const nextKind = cardKind(el);
+          if (nextKind !== entry.kind) entry.layout();
         }
-        cloudColumns.set(absolute, col);
       }
-      return col;
+      for (const el of found) {
+        if (!entries.has(el)) {
+          const entry = createEntry(el);
+          if (entry) entries.set(el, entry);
+        }
+      }
+      if (entries.size > 0) {
+        if (reduced.matches) drawAll(performance.now(), true);
+        else wake();
+      }
     }
+
+    function drawEntry(entry, now, still) {
+      const { ctx, w, h, count, bx, by, mask, luts, waves, phase, kind } = entry;
+      if (!count || !luts) return;
+
+      // Expire finished ripples.
+      let wLen = waves.length;
+      if (wLen > 0) {
+        let keep = 0;
+        for (let i = 0; i < wLen; i++) {
+          if (now - waves[i].t < waves[i].life) waves[keep++] = waves[i];
+        }
+        waves.length = keep;
+        wLen = keep;
+      }
+
+      ctx.clearRect(0, 0, w, h);
+
+      const t = still ? 0 : now * 0.001;
+      const isStage = kind === 'stage';
+      const baseMinR = isStage ? 0.95 : kind === 'strip' ? 0.85 : 0.80;
+      const baseSpanR = isStage ? 0.82 : kind === 'strip' ? 0.60 : 0.56;
+      const driftX = still ? 0 : (isStage ? 1.45 : 1.10);
+      const driftY = still ? 0 : (isStage ? 1.75 : 1.25);
+
+      const { ambient, crest, halo } = luts;
+      const ambMax = ambient.length - 1;
+      const crestMax = crest.length - 1;
+      const haloMax = halo.length - 1;
+
+      // Precompute active wave parameters once per card per frame.
+      let wX, wY, wFront, wInv2, wTrailOffset, wFade, wClick;
+      if (wLen > 0) {
+        wX = new Float32Array(wLen);
+        wY = new Float32Array(wLen);
+        wFront = new Float32Array(wLen);
+        wInv2 = new Float32Array(wLen);
+        wTrailOffset = new Float32Array(wLen);
+        wFade = new Float32Array(wLen);
+        wClick = new Uint8Array(wLen);
+        for (let j = 0; j < wLen; j++) {
+          const wv = waves[j];
+          const age = (now - wv.t) * 0.001;
+          const progress = age / wv.lifeSec;
+          wX[j] = wv.x;
+          wY[j] = wv.y;
+          // Smooth outward pond-ripple expansion sweeping all the way across the horizontal bar over 2.25s.
+          wFront[j] = wv.click ? (268 * age - 14 * age * age) : (165 * age);
+          const band = wv.click ? (15 + age * 14) : (13 + age * 9);
+          wInv2[j] = 1 / (2 * band * band);
+          wTrailOffset[j] = band * 2.15;
+          wFade[j] = Math.pow(Math.max(0, 1 - progress), 1.15) * Math.exp(-age * 0.34) * wv.power;
+          wClick[j] = wv.click ? 1 : 0;
+        }
+      }
+
+      for (let i = 0; i < count; i++) {
+        const m = mask[i];
+        if (m <= 0.02) continue;
+        const x0 = bx[i];
+        const y0 = by[i];
+
+        // Continuous organic flowing current across the card.
+        const wA = Math.sin(x0 * 0.026 - t * 1.48 + y0 * 0.015 + phase);
+        const wB = Math.sin(x0 * 0.015 + y0 * 0.038 - t * 0.94 + phase * 1.7);
+        const wC = Math.cos((x0 - y0 * 0.6) * 0.012 - t * 0.56 + phase * 0.5);
+        const flow = 0.48 * wA + 0.34 * wB + 0.18 * wC;
+        const flowNorm = flow * 0.5 + 0.5;
+
+        let px = x0 + wB * driftX;
+        let py = y0 + wA * driftY;
+        let energy = 0;
+
+        if (wLen > 0) {
+          let pushX = 0;
+          let pushY = 0;
+          for (let j = 0; j < wLen; j++) {
+            const dx = x0 - wX[j];
+            const dy = y0 - wY[j];
+            const distSq = dx * dx + dy * dy;
+            const front = wFront[j];
+            // Quick radial bounding check to skip distant dots.
+            const maxReach = front + 110;
+            if (distSq > maxReach * maxReach) continue;
+            const dist = Math.sqrt(distSq);
+            const delta = dist - front;
+            const inv2 = wInv2[j];
+            const mainBand = Math.exp(-(delta * delta) * inv2);
+            const tDelta = delta + wTrailOffset[j];
+            const trailBand = wClick[j] ? Math.exp(-(tDelta * tDelta) * inv2 * 1.45) * 0.52 : 0;
+            const envelope = mainBand + trailBand;
+            if (envelope < 0.015) continue;
+
+            const fade = wFade[j];
+            const osc = Math.cos(delta * 0.11);
+            const localEnergy = envelope * fade * (0.76 + 0.34 * Math.max(0, osc));
+            energy += localEnergy;
+
+            if (dist > 0.5) {
+              // Crisp physical outward shove along the wave front, pulling back gently in the trough behind it.
+              const radialMag = (mainBand * (0.92 + 0.36 * osc) - 0.24 * trailBand) * fade * (wClick[j] ? 7.2 : 2.5);
+              const invDist = 1 / dist;
+              pushX += dx * invDist * radialMag;
+              pushY += dy * invDist * radialMag;
+            }
+          }
+          // Smooth tanh clamp so overlapping clicks stay organic and never explode off-grid.
+          px += 8.5 * Math.tanh(pushX / 8.5);
+          py += 8.5 * Math.tanh(pushY / 8.5);
+        }
+
+        const clampedEnergy = Math.tanh(energy * 0.88);
+        const radius = baseMinR + baseSpanR * flowNorm + clampedEnergy * 1.45;
+
+        if (clampedEnergy > 0.05) {
+          // Soft luminous bloom ONLY on active ripple crest dots (zero shadowBlur overhead).
+          if (clampedEnergy > 0.28) {
+            const hIdx = Math.min(haloMax, Math.floor(((clampedEnergy - 0.28) / 0.72) * haloMax));
+            ctx.fillStyle = halo[hIdx];
+            ctx.beginPath();
+            ctx.arc(px, py, radius * 1.95, 0, PI2);
+            ctx.fill();
+          }
+          const cIdx = Math.min(crestMax, Math.floor(clampedEnergy * crestMax));
+          ctx.fillStyle = crest[cIdx];
+        } else {
+          const aIdx = Math.min(ambMax, Math.max(0, Math.floor(flowNorm * m * ambMax)));
+          ctx.fillStyle = ambient[aIdx];
+        }
+
+        ctx.beginPath();
+        ctx.arc(px, py, radius, 0, PI2);
+        ctx.fill();
+      }
+    }
+
+    function drawAll(now, still) {
+      for (const entry of entries.values()) {
+        drawEntry(entry, now, still);
+      }
+    }
+
+    function tick(now) {
+      raf = 0;
+      if (disposed || document.hidden) return;
+      const still = reduced.matches;
+      drawAll(now, still);
+      if (!still && entries.size > 0) {
+        raf = requestAnimationFrame(tick);
+      }
+    }
+
+    let syncTimer = 0;
+    function scheduleSync() {
+      if (disposed || syncTimer) return;
+      syncTimer = requestAnimationFrame(() => {
+        syncTimer = 0;
+        syncCards();
+      });
+    }
+
+    const mo = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === 'childList') {
+          const nodes = [...m.addedNodes, ...m.removedNodes];
+          if (nodes.every(n => n instanceof HTMLElement && n.classList.contains('dot-matrix-field'))) continue;
+        }
+        scheduleSync();
+        return;
+      }
+    });
+    mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+
+    const onVisibility = () => {
+      if (document.hidden) stop();
+      else if (entries.size > 0 && !reduced.matches) wake();
+    };
+    const onMotion = () => {
+      stop();
+      if (entries.size > 0) {
+        if (reduced.matches) drawAll(performance.now(), true);
+        else wake();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibility);
+    reduced.addEventListener('change', onMotion);
+    syncCards();
 
     return {
-      invalidate() { stale = true; },
-      busy: () => waves.active() || glowing,
-      needsDraw(now, still) {
-        return stale || waves.active() || glowing || tickAt(now, still) !== lastTick;
-      },
-      draw(now, palette, still) {
-        if (!renderer || columns <= 0 || rows <= 0) return;
-        const tick = tickAt(now, still);
-        if (tick !== lastTick) {
-          for (let row = 0; row < rows; row++) {
-            for (let column = 0; column < columns; column++) {
-              glyphs[row * columns + column] = glyphIndex(column, row, tick);
-            }
-          }
-        }
-        const drift = Math.floor(((still ? 0 : now / 1000) * RIPPLE.cloudDrift) / cellWidth);
-        for (const abs of cloudColumns.keys()) if (abs < drift) cloudColumns.delete(abs);
-        const decay = Math.exp(-Math.min(Math.max(0, (now - lastDraw) / 1000), 0.1) / RIPPLE.glowDecay);
-        const idleAlpha = palette.dark ? RIPPLE.idleAlphaDark : RIPPLE.idleAlphaLight;
-        const { data } = renderer;
-
-        let brightest = 0;
-        for (let column = 0; column < columns; column++) {
-          const clouds = cloudColumn(column + drift);
-          for (let row = 0; row < rows; row++) {
-            const cell = row * columns + column;
-            const strength = Math.tanh(RIPPLE.waveGain * Math.abs(waves.height[cell]));
-            const shown = Math.max(glow[cell] * decay, strength);
-            const lit = shown < 0.01 ? 0 : shown;
-            glow[cell] = lit;
-            let alpha = idleAlpha * clouds[row];
-            if (lit > 0) {
-              brightest = Math.max(brightest, lit);
-              alpha = Math.min(1, alpha + patch[cell] * (lit * RIPPLE.glowAlpha + strength * RIPPLE.waveAlpha));
-            }
-            const at = cell * 4;
-            data[at] = glyphs[cell];
-            data[at + 1] = alpha < INVISIBLE_ALPHA ? 0 : Math.round(alpha * 255);
-            data[at + 2] = lit > 0 ? Math.round(strength * 255) : 0;
-          }
-        }
-        renderer.draw(palette, canvas.width / (columns * cellWidth));
-        glowing = brightest > 0;
-        lastTick = tick;
-        lastDraw = now;
-        stale = false;
+      setTone(nextTone) {
+        tone = nextTone || 'dark';
+        for (const entry of entries.values()) entry.refreshPalette();
+        if (reduced.matches) drawAll(performance.now(), true);
       },
       dispose() {
-        if (canvas && canvas.removeEventListener) {
-          canvas.removeEventListener('webglcontextlost', onContextLost);
-          canvas.removeEventListener('webglcontextrestored', onContextRestored);
-        }
-        if (renderer) renderer.dispose();
+        disposed = true;
+        if (syncTimer) { cancelAnimationFrame(syncTimer); syncTimer = 0; }
+        stop();
+        mo.disconnect();
+        document.removeEventListener('visibilitychange', onVisibility);
+        reduced.removeEventListener('change', onMotion);
+        for (const [el, entry] of entries) destroyEntry(el, entry);
+        entries.clear();
       },
     };
   }
 
   return {
     RIPPLE,
-    GLYPHS,
-    hash,
-    valueNoise,
-    fractalNoise,
-    glyphIndex,
-    cloudClear,
-    patchClear,
-    createWaveField,
     parseCssColorToRgb,
-    createGlyphField,
+    attachDotMatrixHost,
   };
 })();
 

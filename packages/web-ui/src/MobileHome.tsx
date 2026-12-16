@@ -1,7 +1,8 @@
 
+import { useRef } from './kit';
 import { Send } from './icons';
 import { Cable, Network, Radio, Smartphone, Terminal } from './IconsExtra';
-import { Section } from './Effects';
+import { Section, useDotMatrixHost } from './Effects';
 import { MobileMesh } from './MobileMesh';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { ExtensionPlaceholder } from './ExtensionPlaceholder';
@@ -9,6 +10,8 @@ import { cardId, type TopologyProps } from './topologyData';
 import { AgentCard } from './UnitCards';
 
 export function MobileHome({data,onPair}:TopologyProps) {
+ const root=useRef<HTMLDivElement>(null);
+ useDotMatrixHost(root);
  const roster=[...(data.local?[data.local]:[]),...data.remotes];
  const localBefore=!data.demo&&data.local?extensionSlots(data.extensions,{kind:'topology_node_card',local:true,position:'before_agents'}):[];
  const hasPatchExt=!data.demo&&extensionSlots(data.extensions,{kind:'patch_bay_item'}).length>0;
@@ -16,7 +19,7 @@ export function MobileHome({data,onPair}:TopologyProps) {
    const el=[...document.querySelectorAll<HTMLElement>('.mobile-topology [data-node]')].find(row=>row.dataset.node===id);
    el?.scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'center'});
  };
- return <div className="mobile-topology">
+ return <div ref={root} className="mobile-topology">
   <MobileMesh data={data} onPair={onPair} onJumpCard={jumpMobileCard}/>
   {data.local&&<section className="mobile-section mobile-slots">
    <Section n="01" name="EXTENSION SLOTS" aside="算力 / 扩展槽"/>

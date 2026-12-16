@@ -57,7 +57,7 @@ flowchart LR
 | Measure | HyperADE (v0.3.5 measured) | Heavyweight reference |
 | --- | --- | --- |
 | Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
-| Web UI bundle (gzip) | **40.13 KiB** entry JS + CSS · **55.90 KiB** desktop board · **56.76 KiB** mobile topology · **57.44 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
+| Web UI bundle (gzip) | **40.19 KiB** entry JS + CSS · **54.82 KiB** desktop board · **55.73 KiB** mobile topology · **56.39 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
 | Windows desktop package | **2.95 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all 18 modules + Web UI + license notices); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
 | Mesh control-plane handshake | **13.56 ms** (v0.2 baseline) stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
 | Mesh data-plane auth | **15.5 µs/op** (v0.2 baseline) C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |

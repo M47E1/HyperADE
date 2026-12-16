@@ -1,7 +1,7 @@
 import {memo,useEffect,useLayoutEffect,useRef,useState,useMedia,type ReactNode,type CSSProperties,type PointerEvent,type MouseEvent} from './kit'
 import {spriteFamily} from './types'
 import {Art} from './Art'
-import type {RippleCore,RippleGlyphField,RippleWaveField} from './rippleCore'
+import type {DotMatrixHost} from './rippleCore'
 
 type ThemeTone='dark'|'light'|'geek'
 
@@ -24,151 +24,26 @@ export function useThemeTone():ThemeTone{
  return tone
 }
 
-function mixHex(core:RippleCore,hexA:string,hexB:string,ratio:number):[number,number,number]{
- const a=core.parseCssColorToRgb(hexA)??[181,156,255]
- const b=core.parseCssColorToRgb(hexB)??[255,255,255]
- return [
-  Math.round(a[0]+(b[0]-a[0])*ratio),
-  Math.round(a[1]+(b[1]-a[1])*ratio),
-  Math.round(a[2]+(b[2]-a[2])*ratio),
- ]
-}
-
-function mountPortraitRipple(canvas:HTMLCanvasElement,tone:ThemeTone,accent:string,core:RippleCore){
-  const surface=canvas?.parentElement
-  const card=surface?.closest<HTMLElement>('.unit.stage')
-  if(!canvas||!surface||!card)return
-  const {cellWidth,cellHeight,changeRate}=core.RIPPLE
-  const unitHex=accent||'#b59cff'
-  canvas.style.maskImage=tone==='light'
-   ?'linear-gradient(106deg,rgba(0,0,0,.02) 0%,rgba(0,0,0,.08) 25%,rgba(0,0,0,.48) 42%,rgba(0,0,0,.90) 58%,rgba(0,0,0,.85) 86%,rgba(0,0,0,.28) 100%)'
-   :'linear-gradient(106deg,rgba(0,0,0,.05) 0%,rgba(0,0,0,.14) 24%,rgba(0,0,0,.58) 40%,rgba(0,0,0,.96) 56%,rgba(0,0,0,.92) 86%,rgba(0,0,0,.35) 100%)'
-  const reduced=window.matchMedia('(prefers-reduced-motion: reduce)')
-  const palette={
-   dark:tone!=='light',
-   fontFamily:'"Cascadia Mono", ui-monospace, Consolas, monospace',
-   ink:tone==='light'
-    ?mixHex(core,unitHex,'#7e708c',.72)
-    :tone==='geek'
-     ?mixHex(core,unitHex,'#729bb5',.62)
-     :mixHex(core,unitHex,'#b8abd6',.52),
-   wave:tone==='light'
-    ?mixHex(core,unitHex,'#341d52',.36)
-    :mixHex(core,unitHex,'#ffffff',.34),
-  }
-  let columns=0,rows=0,dpr=0,waves:RippleWaveField|null=null,field:RippleGlyphField|null=null
-  let previous=0,timer=0,frame=0,disposed=false
-  let lastMove=0,lastX=-1,lastY=-1,introTimer=0
-  function stop(){
-   clearTimeout(timer);clearTimeout(introTimer);cancelAnimationFrame(frame)
-   timer=frame=introTimer=0
-  }
-  function wake(){
-   if(disposed||document.hidden||frame||!field)return
-   clearTimeout(timer)
-   frame=requestAnimationFrame(draw)
-  }
-  function draw(now:number){
-   frame=0
-   if(disposed||document.hidden||!field||!waves)return
-   if(dpr!==Math.min(window.devicePixelRatio||1,2)){layout();return}
-   const still=reduced.matches
-   waves.advance(still?0:Math.max(0,now-previous)/1000)
-   previous=now
-   if(field.needsDraw(now,still))field.draw(now,palette,still)
-   if(still)return
-   if(field.busy())wake()
-   else{
-    const period=1000/changeRate
-    timer=window.setTimeout(wake,period-(now%period)+1)
-   }
-  }
-  function layout(reset=false){
-   if(disposed||!canvas||!surface)return
-   const w=surface.clientWidth,h=surface.clientHeight
-   const ratio=Math.min(window.devicePixelRatio||1,2)
-   const cols=Math.ceil(w/cellWidth),lines=Math.ceil(h/cellHeight)
-   if(!reset&&cols===columns&&lines===rows&&ratio===dpr)return
-   stop()
-   field?.dispose();field=null;waves=null
-   columns=cols;rows=lines;dpr=ratio
-   if(!cols||!lines)return
-   canvas.width=Math.round(cols*cellWidth*dpr)
-   canvas.height=Math.round(lines*cellHeight*dpr)
-   canvas.style.width=cols*cellWidth+'px'
-   canvas.style.height=lines*cellHeight+'px'
-   waves=core.createWaveField(cols,lines)
-   field=core.createGlyphField(canvas,cols,lines,waves)
-   previous=performance.now()
-   draw(previous)
-  }
-  function disturb(x:number,y:number){
-   if(!waves||disposed||reduced.matches||document.hidden)return
-   previous=performance.now()
-   waves.disturb(x*columns,y*rows)
-   wake()
-  }
-  function press(event:globalThis.PointerEvent){
-   if(event.button!==0||(event.target instanceof Element&&event.target.closest('button,a,input,select,textarea,[role=button]')))return
-   const rect=canvas!.getBoundingClientRect()
-   if(!rect.width||!rect.height)return
-   disturb((event.clientX-rect.left)/rect.width,(event.clientY-rect.top)/rect.height)
-  }
-  function glide(event:globalThis.PointerEvent){
-   if(event.pointerType==='touch')return
-   const now=performance.now()
-   if(now-lastMove<120)return
-   const rect=canvas!.getBoundingClientRect()
-   if(!rect.width||!rect.height)return
-   const nx=(event.clientX-rect.left)/rect.width,ny=(event.clientY-rect.top)/rect.height
-   if(Math.hypot((nx-lastX)*rect.width,(ny-lastY)*rect.height)<20)return
-   lastMove=now;lastX=nx;lastY=ny
-   disturb(nx,ny)
-  }
-  function enter(event:globalThis.PointerEvent){
-   if(event.pointerType==='touch')return
-   const rect=canvas!.getBoundingClientRect()
-   if(!rect.width||!rect.height)return
-   lastMove=performance.now()
-   lastX=(event.clientX-rect.left)/rect.width
-   lastY=(event.clientY-rect.top)/rect.height
-   disturb(lastX,lastY)
-  }
-  function visibility(){stop();if(!document.hidden){previous=performance.now();wake()}}
-  function reset(){layout(true)}
-  const observer=new ResizeObserver(()=>layout())
-  observer.observe(surface)
-  layout()
-  introTimer=window.setTimeout(()=>disturb(.58,.50),260)
-  card.addEventListener('pointerdown',press,{passive:true})
-  card.addEventListener('pointerenter',enter,{passive:true})
-  card.addEventListener('pointermove',glide,{passive:true})
-  document.addEventListener('visibilitychange',visibility)
-  reduced.addEventListener('change',reset)
-  return()=>{
-   disposed=true
-   observer.disconnect();stop()
-   card.removeEventListener('pointerdown',press)
-   card.removeEventListener('pointerenter',enter)
-   card.removeEventListener('pointermove',glide)
-   document.removeEventListener('visibilitychange',visibility)
-   reduced.removeEventListener('change',reset)
-   field?.dispose();field=null;waves=null
-  }
-}
-
-export const PortraitRipple=memo(function PortraitRipple({tone,accent}:{tone:ThemeTone;accent:string}){
- const ref=useRef<HTMLCanvasElement>(null)
+export function useDotMatrixHost(rootRef:{current:HTMLElement|null}){
+ const tone=useThemeTone()
+ const hostRef=useRef<DotMatrixHost|null>(null)
  useEffect(()=>{
   let disposed=false
-  let dispose:(()=>void)|undefined
   void import('./rippleCore').then(({default:core})=>{
-   if(!disposed&&ref.current)dispose=mountPortraitRipple(ref.current,tone,accent,core)
-  }).catch(()=>{}) // A failed optional effect must not take down the card.
-  return()=>{disposed=true;dispose?.()}
- },[tone,accent])
- return <canvas className="activity-field" aria-hidden="true" ref={ref}/>
-})
+   if(!disposed&&rootRef.current){
+    hostRef.current=core.attachDotMatrixHost(rootRef.current,tone)
+   }
+  }).catch(()=>{}) // Optional visual effect must never take down the board.
+  return()=>{
+   disposed=true
+   hostRef.current?.dispose()
+   hostRef.current=null
+  }
+ },[rootRef])
+ useEffect(()=>{
+  hostRef.current?.setTone(tone)
+ },[tone])
+}
 
 export const OrbitRipple=memo(function OrbitRipple({tone}:{tone:ThemeTone}){
  const ref=useRef<HTMLCanvasElement>(null)
@@ -256,7 +131,7 @@ export const OrbitRipple=memo(function OrbitRipple({tone}:{tone:ThemeTone}){
 })
 
 export const Card=memo(function Card({id,family,title,code,sub,active,status,phase,children,extra,meta,onOpen}:{id:string;family:string;title:string;code:string;sub:string;active:boolean;status:string;phase?:string;children?:ReactNode;extra?:ReactNode;meta?:ReactNode;onOpen?:()=>void}){
- const reduce=useReducedMotion(),isMobile=useMedia('(max-width: 890px)'),tone=useThemeTone()
+ const reduce=useReducedMotion(),isMobile=useMedia('(max-width: 890px)')
  const rect=useRef<DOMRect|null>(null),raf=useRef(0),pos=useRef<{x:number;y:number;w:number;h:number}|null>(null)
  const [hovered,setHovered]=useState(false)
  const [artFamily,color]=spriteFamily(family)
@@ -291,7 +166,6 @@ export const Card=memo(function Card({id,family,title,code,sub,active,status,pha
   style={{'--unit':color} as CSSProperties}
   title={onOpen?'点击立绘或卡片直接进入 '+title+' 线程对话':undefined}>
   <div className="unit-surface" aria-hidden="true">
-   {active&&!isMobile&&<PortraitRipple tone={tone} accent={color}/>}
    <div className="spot"/>
    <div className="unit-reticle"/>
    {active&&!isMobile&&<svg className="stage-halo" viewBox="0 0 180 180" fill="none" stroke="currentColor">
@@ -315,6 +189,7 @@ const nodeAt=(el:EventTarget|null)=>el instanceof Element?el.closest<HTMLElement
 export function Topology({links,children}:{links:Link[];children:ReactNode}){
  const root=useRef<HTMLDivElement>(null),[hoveredNode,hover]=useState<string|null>(null),[keyboardNode,focus]=useState<string|null>(null)
  const focusedNode=hoveredNode??keyboardNode
+ useDotMatrixHost(root)
  useLayoutEffect(()=>{
    const lit=new Set([focusedNode])
    for(const l of links)if(touches(l,focusedNode)){lit.add(l.from);lit.add(l.to)}
@@ -369,7 +244,7 @@ export const Beams=memo(function Beams({links,focusedNode}:{links:Link[];focused
    const pick=(id:string)=>id==='ts'?nodes.get(id)?.querySelector<HTMLElement>('.orb')??nodes.get(id):nodes.get(id)
    const a=pick(l.from),z=pick(l.to)
    return a&&z?[{...l,...beamGeo(l,a.getBoundingClientRect(),z.getBoundingClientRect(),b,stacked.matches)}]:[]
- });setPaths(prev=>prev.length===result.length&&prev.every((p,i)=>p.d===result[i].d&&p.from===result[i].from&&p.to===result[i].to&&p.live===result[i].live&&p.color===result[i].color)?prev:result)}
+  });setPaths(prev=>prev.length===result.length&&prev.every((p,i)=>p.d===result[i].d&&p.from===result[i].from&&p.to===result[i].to&&p.live===result[i].live&&p.color===result[i].color)?prev:result)}
  function schedule(){
   if(raf)return
   raf=requestAnimationFrame(()=>{raf=0;draw();if(follow)clearTimeout(follow);follow=window.setTimeout(draw,90)})
