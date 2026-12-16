@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero-dark.png" alt="HyperADE v0.3.6 War-Room HUD desktop and mobile interface" width="100%" />
+  <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 War-Room HUD desktop and mobile interface" width="100%" />
 </p>
 
 ---
@@ -34,7 +34,7 @@ In a **full production deployment**, HyperADE gives you one place to run local A
 - **Lightweight native runtime:** A native Windows WebView2 shell and mobile PWA, with no Electron, no Docker, and zero required pip packages for the control-plane runtime. The production warm-path figure is **P95 < 0.3 ms**; it is not an end-to-end latency measurement or a result from the v0.2 table below.
 - **Private, zero-trust mesh:** Node-to-node traffic stays on Tailscale. Windows device identity uses hardware-backed **RSA-3072** via Windows CNG; mesh peers use a **1-RTT Ed25519 + X25519** handshake and **HMAC-SHA256** request authentication. Cloudflare Access gates mobile sign-in with OTP and JWT validation. No HyperADE service ports are exposed to the public internet.
 
-### What this MIT open-core repository ships (v0.3.6)
+### What this MIT open-core repository ships (v0.4.0)
 
 The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
 

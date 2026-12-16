@@ -45,7 +45,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         shell = ROOT / "packages/desktop-shell-win"
         shell_version = ElementTree.parse(shell / "HyperADEShell.csproj").findtext("PropertyGroup/Version")
         identity = ElementTree.parse(shell / "app.manifest").find("{*}assemblyIdentity")
-        self.assertEqual({version, hub_version, node_version, shell_version}, {"0.3.6"})
+        self.assertEqual({version, hub_version, node_version, shell_version}, {"0.4.0"})
         self.assertEqual(identity.get("version"), version + ".0")
 
     def test_windows_release_verifies_all_source_modules_and_notices(self):
