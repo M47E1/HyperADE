@@ -1,4 +1,4 @@
-# HyperADE v0.4.0 architecture and security model
+# HyperADE v0.4.1 architecture and security model
 
 HyperADE separates the browser-facing gateway from the process that runs an agent. The same node contract serves a local workstation or a remote peer. **The trust boundary is the operator and their machines, not an untrusted tenant.** Pairing grants access to agent sessions and actions; it does not sandbox agent execution or override the CLI's permission policy.
 
@@ -37,7 +37,7 @@ flowchart LR
 - **Write leases:** The Node Agent serializes writes to a thread, rejecting concurrent writes with `409 thread_busy` and outdated `expected_turn_seq` with `409 stale_turn_seq`. Starts return `turn_seq`; the UI rereads detail after steer/stop and on a conflict. This is per thread and process, not a distributed lock. An interrupted write is not silently replayed by the UI.
 - **Adapter transports:** A universal ACP stdio engine drives Antigravity, OpenCode, Gemini CLI, the experimental Kimi Code and Qwen Code presets, and custom `HYPERADE_ACP_CUSTOM` entries. Pi uses native RPC, while DSH uses its generic adapter. Codex, Claude Code, and Antigravity are live-tested; OpenCode, Gemini CLI, Pi RPC, and DSH are protocol-tested and contract-verified. See the [adapter guide](adapter-guide.md) for verification boundaries. ACP and Pi expose live approvals in thread detail so the UI can restore prompts after a disconnect.
 
-| Surface | v0.4.0 routes |
+| Surface | v0.4.1 routes |
 | --- | --- |
 | Hub bootstrap | `GET /api/health`, `POST /api/browser/ticket` |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
@@ -51,7 +51,7 @@ flowchart LR
 | Handoff and media | `POST /api/drop/handoff` stages a named file locally via `POST /node/v1/drop/handoff` or relays it via `POST /node/v1/drop/read` and `POST /node/v1/media`. Browsers can upload to `POST /api/nodes/{id}/media`, not the raw Drop read endpoint. |
 | Opt-in extensions | `GET /api/extensions`, `GET /api/ext-assets/{ext}/ui/…`, `GET/POST /api/ext/{ext}/…` and `GET/POST /api/nodes/{id}/ext/{ext}/…` (Node `/node/v1/ext/{ext}/…`). The Hub checks browser access before serving assets, including gzip variants. |
 
-The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and `version` (0.4.0).
+The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and `version` (0.4.1).
 The Hub requests **`GET /node/v1/status` with a session MAC** for the node identity, cached adapter details,
 extension telemetry and `drop_enabled`. It verifies the paired ID and public key before using the snapshot.
 Until then, `GET /api/mesh/state` advertises no remote engines and disables remote Drop; registry adapter

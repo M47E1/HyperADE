@@ -20,7 +20,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
-    <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 LIVE DEMO on desktop and mobile" width="100%" />
+    <img src="docs/hero-dark.png" alt="HyperADE v0.4.1 on desktop and mobile" width="100%" />
   </picture>
 </p>
 
@@ -40,7 +40,7 @@
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default); SSE replay is bounded and in memory only.
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations you configure are separate from this guarantee.
 
-## What this MIT open-core repository ships (v0.4.0)
+## What this MIT open-core repository ships (v0.4.1)
 
 The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
 
@@ -154,7 +154,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 | Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256 (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark, not end-to-end latency |
 | Drop v2 streaming | **2,409 MiB/s** on a local 64 MiB test; up to **100 GiB/file**, **8 MiB** default chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
 
-*Baselines reported in `184a09c`, not v0.4.0 measurements. Python tests ran on 3.10.11 without third-party pip packages (`python -S`).*
+*Baselines reported in `184a09c`, not v0.4.1 measurements. Python tests ran on 3.10.11 without third-party pip packages (`python -S`).*
 
 ## License & artwork notice
 

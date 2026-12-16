@@ -20,7 +20,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
-    <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 桌面与移动端 LIVE DEMO" width="100%" />
+    <img src="docs/hero-dark.png" alt="HyperADE v0.4.1 桌面与移动端界面" width="100%" />
   </picture>
 </p>
 
@@ -40,7 +40,7 @@
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）；SSE 回放仅限有界内存。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
 
-## 本仓库的 MIT 开源核心包含什么？（v0.4.0）
+## 本仓库的 MIT 开源核心包含什么？（v0.4.1）
 
 开源核心包含对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（4 类 UI 扩展槽 + 有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
 
@@ -152,7 +152,7 @@ python3 scripts/hyperade.py up --open
 | 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 微基准，不是端到端耗时 |
 | Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 缓冲 | Hub 对标准 8 MiB 块走内存，Windows 和 POSIX 原子落盘不覆盖 |
 
-*基线出自 `184a09c`，不是 v0.4.0 的实测值。Python 测试在 3.10.11、无第三方 pip 包的环境中运行（`python -S`）。*
+*基线出自 `184a09c`，不是 v0.4.1 的实测值。Python 测试在 3.10.11、无第三方 pip 包的环境中运行（`python -S`）。*
 
 ## 开源许可与可选立绘说明
 

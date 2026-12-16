@@ -88,7 +88,7 @@ export default function TopologyView() {
     {!mobile && <footer class="page-foot">
       <span><ShieldCheck size={13}/> {data.demo ? 'SANDBOX DEMO' : 'LOOPBACK ONLY'}</span>
       <span>OPEN CORE // MESH · {data.online}/{data.nodes.length} ONLINE</span>
-      <span>Hyper ADE　·　v0.4.0</span>
+      <span>Hyper ADE　·　v0.4.1</span>
     </footer>}
     {discovering && <Suspense fallback={null}><PairModal close={() => setDiscovering(false)} onNotice={setNotice}
       onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/></Suspense>}
