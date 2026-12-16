@@ -175,7 +175,7 @@ export default function TopologyView() {
     {!mobile && <footer class="page-foot">
       <span><ShieldCheck size={13}/> {data.demo ? 'SANDBOX DEMO' : 'LOOPBACK ONLY'}</span>
       <span>OPEN CORE // MESH · {data.online}/{data.nodes.length} ONLINE</span>
-      <span>Hyper ADE　·　v0.3.5</span>
+      <span>Hyper ADE　·　v0.3.6</span>
     </footer>}
     {discovering && !target && <Modal title="Tailscale 发现与配对" close={() => setDiscovering(false)}>
       <div class="stack">

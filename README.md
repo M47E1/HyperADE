@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero-dark.png" alt="HyperADE v0.3.5 War-Room HUD desktop and mobile interface" width="100%" />
+  <img src="docs/hero-dark.png" alt="HyperADE v0.3.6 War-Room HUD desktop and mobile interface" width="100%" />
 </p>
 
 ---
@@ -34,13 +34,13 @@ In a **full production deployment**, HyperADE gives you one place to run local A
 - **Lightweight native runtime:** A native Windows WebView2 shell and mobile PWA, with no Electron, no Docker, and zero required pip packages for the control-plane runtime. The production warm-path figure is **P95 < 0.3 ms**; it is not an end-to-end latency measurement or a result from the v0.2 table below.
 - **Private, zero-trust mesh:** Node-to-node traffic stays on Tailscale. Windows device identity uses hardware-backed **RSA-3072** via Windows CNG; mesh peers use a **1-RTT Ed25519 + X25519** handshake and **HMAC-SHA256** request authentication. Cloudflare Access gates mobile sign-in with OTP and JWT validation. No HyperADE service ports are exposed to the public internet.
 
-### What this MIT open-core repository ships (v0.3.5)
+### What this MIT open-core repository ships (v0.3.6)
 
 The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
 
 Use the bundled UI to follow sessions, inspect read-only Git diffs, steer or stop supported runs, and handle approvals. Model and reasoning settings depend on the adapter; project creation and chat attachments are available. Per-thread write leases protect against conflicting writes. LIVE DEMO uses simulated nodes and requires no agent login.
 
-The diagram, v0.3.5 measurements, and quickstart below describe the open-core bundle.
+The diagram, historical measurements (reported in `184a09c`), and quickstart below describe the open-core bundle.
 
 ```mermaid
 flowchart LR
@@ -52,9 +52,9 @@ flowchart LR
     Remote --> RemoteAgents["Remote CLI adapters"]
 ```
 
-## Small by design, measured at v0.3.5
+## Small by design: historical measurements
 
-| Measure | HyperADE (v0.3.5 measured) | Heavyweight reference |
+| Measure | HyperADE (historical baseline) | Heavyweight reference |
 | --- | --- | --- |
 | Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
 | Web UI bundle (gzip) | **40.19 KiB** entry JS + CSS · **54.82 KiB** desktop board · **55.73 KiB** mobile topology · **56.39 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |

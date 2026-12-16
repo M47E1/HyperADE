@@ -56,7 +56,7 @@ class RpcConnection:
                        spawn, on_message, on_lost, timeout)
             try:
                 conn.call("initialize", {
-                    "clientInfo": {"name": "hyperade", "version": "0.3.5"},
+                    "clientInfo": {"name": "hyperade", "version": "0.3.6"},
                     "capabilities": {"experimentalApi": True},
                 })
                 conn.send({"method": "initialized", "params": {}})

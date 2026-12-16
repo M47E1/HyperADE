@@ -1,4 +1,4 @@
-# HyperADE Web UI (v0.3.5)
+# HyperADE Web UI (v0.3.6)
 
 同一份 Preact 界面适配桌面和手机：宽屏（`> 890px`）采用顶栏三栏战情室拓扑与平铺工作区，`≤ 890px` 切换为底部导航（中央突出切角「总指挥」入口）。主要页面与扩展面板全部通过 `import()` 懒加载，默认首页为「多机拓扑图」（`#topology`，保留 `#mesh` 兼容别名），桌面/云状/手机首屏 gzip 体积均控制在 `< 60 KiB`。
 
@@ -14,7 +14,7 @@
 - 标准构建默认展示社区开源立绘（可在主题页随时关闭）；商用构建或图片缺失时自动降级为内联几何徽标。
 - Extension API v1 支持 4 类插槽：`nav_tab`（含 `short_label` 与 `badge_endpoint` 未读角标）、`topology_header_widget`、`topology_node_card`（`before_agents` / `after_agents`）、`patch_bay_item`，并提供命名空间 PCB 连线注册与布局/徽标刷新通知；零插件时零额外运行时开销。
 
-## 网关联调（v0.3.5）
+## 网关联调（v0.3.6）
 
 `src/api.ts` 维护全量 HTTP 映射，`src/types.ts` 维护客户端契约：
 

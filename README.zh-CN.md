@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/hero-dark.png" alt="HyperADE v0.3.5 斜切战情室桌面与移动端界面" width="100%" />
+  <img src="docs/hero-dark.png" alt="HyperADE v0.3.6 斜切战情室桌面与移动端界面" width="100%" />
 </p>
 
 ---
@@ -34,13 +34,13 @@
 - **轻量原生运行时：** Windows 原生 WebView2 桌面壳搭配手机端 PWA，控制面运行无需 Electron、Docker 或任何必装 pip 包。生产部署热态路径的延迟指标为 **P95 < 0.3 ms**，不是端到端耗时，也不属于下方的 v0.2 实测表。
 - **私有零信任组网：** 节点间通信只走 Tailscale 私有网络。Windows 设备身份使用 Windows CNG 提供的硬件支持 **RSA-3072** 密钥；节点间使用 **1-RTT Ed25519 + X25519** 握手和 **HMAC-SHA256** 请求验签。手机端通过 Cloudflare Access 的一次性验证码（OTP）登录，并校验 JWT。HyperADE 服务端口不对公网开放。
 
-### 本仓库的 MIT 开源核心包含什么？（v0.3.5）
+### 本仓库的 MIT 开源核心包含什么？（v0.3.6）
 
 开源核心包含对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（4 类 UI 扩展槽 + 有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
 
 开源界面支持跟进会话、查看工作区只读 Git Diff、处理审批，以及在适配器支持时引导或停止任务。可以创建项目、发送聊天附件；模型和思考力度选项取决于适配器。每个会话的写租约防止写入冲突。LIVE DEMO 使用模拟节点，不需要登录代理。
 
-下方的架构图、v0.3.5 实测数据和快速上手步骤，均对应开源核心。
+下方的架构图、历史实测数据（见 `184a09c`）和快速上手步骤，均对应开源核心。
 
 ```mermaid
 flowchart LR
@@ -52,9 +52,9 @@ flowchart LR
     Remote --> RemoteAgents["远端 CLI 适配器"]
 ```
 
-## 极致轻量，v0.3.5 全项实测
+## 极致轻量：历史实测数据
 
-| 维度 | HyperADE（v0.3.5 实测） | 重型方案参考 |
+| 维度 | HyperADE（历史基线） | 重型方案参考 |
 | --- | --- | --- |
 | 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
 | Web UI 首屏体积（gzip） | 入口 JS + CSS **40.19 KiB** · 桌面板状 **54.82 KiB** · 手机拓扑 **55.73 KiB** · 桌面云状 **56.39 KiB**（全线 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需懒加载 |
