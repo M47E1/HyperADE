@@ -35,6 +35,32 @@ class ExtensionManifestTest(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValueError):
                 validate_extension_manifest(self.manifest | patch)
 
+    def test_v11_slots_and_default_without_manifest_rewrites(self):
+        kinds = ("nav_tab", "topology_node_card", "topology_header_widget", "patch_bay_item",
+                 "commander_hero_widget", "fleet_compute_card")
+        self.assertEqual(UI_SLOT_KINDS, kinds)
+        for kind in kinds:
+            manifest = deepcopy(self.manifest)
+            slot = {"kind": kind}
+            manifest["ui"]["slots"] = [slot]
+            self.assertEqual(validate_extension_manifest(manifest), manifest)
+            self.assertNotIn("node_kind", validate_extension_manifest(manifest)["ui"]["slots"][0])
+            for node_kind in ("host", "ephemeral", "endpoint", "all"):
+                slot.update(node_kind=node_kind, adapter_scope=["codex", "custom_acp-2"])
+                self.assertEqual(validate_extension_manifest(manifest), manifest)
+            slot["adapter_scope"] = [f"adapter-{index}" for index in range(16)]
+            self.assertEqual(validate_extension_manifest(manifest), manifest)
+
+    def test_reject_invalid_v11_slot_filters(self):
+        for changes in ({"node_kind": "remote"}, {"node_kind": "HOST"}, {"node_kind": None},
+                        *({"adapter_scope": value} for value in
+                          (None, "codex", ("codex",), [], [f"a{i}" for i in range(17)], ["codex", "codex"],
+                           ["../bad"], ["Uppercase"], ["a" * 33], ["id\n"], [True], [[]]))):
+            manifest = deepcopy(self.manifest)
+            manifest["ui"]["slots"][0].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                validate_extension_manifest(manifest)
+
     def test_reject_invalid_paths_and_slots(self):
         for path in ("/backend.py", "../backend.py", "a/../backend.py", "a\\backend.py",
                      "C:backend.py", "a\x00.py", "pkg//backend.py", "backend.txt"):

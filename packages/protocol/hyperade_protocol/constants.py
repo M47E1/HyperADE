@@ -22,6 +22,9 @@ ROUTE_PREFIXES = {
 }
 
 ADAPTER_IDS = ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh")
+NODE_KINDS = ("host", "ephemeral", "endpoint")
+NODE_TRANSPORTS = ("loopback", "lan", "tailscale", "reverse_tunnel")
+SLOT_NODE_KINDS = ("host", "ephemeral", "endpoint", "all")
 EVENT_TYPES = (
     "thread.updated",
     "turn.started",

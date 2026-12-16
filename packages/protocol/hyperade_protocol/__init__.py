@@ -3,7 +3,7 @@
 from .constants import (
     ADAPTER_IDS, CHUNK_SIZE, DEFAULT_ALLOWED_CIDRS, DEFAULT_ICON, DEFAULT_LISTEN,
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, HEADERS, HEARTBEAT_INTERVAL, MAX_CHUNK,
-    MAX_FILE, ROUTE_PREFIXES,
+    MAX_FILE, NODE_KINDS, NODE_TRANSPORTS, ROUTE_PREFIXES, SLOT_NODE_KINDS,
 )
 from .extensions import (
     EXT_ID_PATTERN, EXTENSION_TARGETS, MAX_EXT_TELEMETRY_BYTES, MAX_EXT_TELEMETRY_DEPTH, UI_SLOT_KINDS,
@@ -13,8 +13,8 @@ from .types import (
     AdapterCapabilities, AdapterId, AgentEvent, BuiltinAdapterId, CloudflareAccess, DropCancelRequest,
     DropCancelResponse, DropFinishRequest, DropInitRequest, DropInitResponse, DropReceipt,
     EventType, HandshakeRequest, HandshakeResponse, HubConfig, IngressMode, MeshDiscoverResponse,
-    MeshPeer, MeshStateResponse, NodeConfig, NodesRegistry, PairRequest, PairResponse,
-    ProtocolError, TurnRequest,
+    MeshPeer, MeshStateResponse, NodeCapabilities, NodeComputeInfo, NodeConfig, NodeEphemeralInfo,
+    NodeKind, NodeTransport, NodesRegistry, PairRequest, PairResponse, ProtocolError, SlotNodeKind, TurnRequest,
 )
 from .validation import (
     decode_json, encode_json, validate_adapter_id, validate_agent_event, validate_node_id,
@@ -26,11 +26,13 @@ __all__ = [
     "ExtensionTelemetryOversized", "validate_ext_id", "validate_ext_telemetry", "validate_extension_manifest",
     "ADAPTER_IDS", "CHUNK_SIZE", "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "DEFAULT_LISTEN",
     "DEFAULT_MAX_JSON_BYTES", "EVENT_TYPES", "HEADERS", "HEARTBEAT_INTERVAL", "MAX_CHUNK",
-    "MAX_FILE", "ROUTE_PREFIXES", "AdapterCapabilities", "AdapterId", "AgentEvent",
+    "MAX_FILE", "NODE_KINDS", "NODE_TRANSPORTS", "ROUTE_PREFIXES", "SLOT_NODE_KINDS",
+    "AdapterCapabilities", "AdapterId", "AgentEvent",
     "BuiltinAdapterId", "CloudflareAccess", "DropCancelRequest", "DropCancelResponse", "DropFinishRequest",
     "DropInitRequest", "DropInitResponse", "DropReceipt", "EventType", "HandshakeRequest",
     "HandshakeResponse", "HubConfig", "IngressMode", "MeshDiscoverResponse", "MeshPeer",
-    "MeshStateResponse", "NodeConfig", "NodesRegistry", "PairRequest", "PairResponse", "ProtocolError",
+    "MeshStateResponse", "NodeCapabilities", "NodeComputeInfo", "NodeConfig", "NodeEphemeralInfo",
+    "NodeKind", "NodeTransport", "NodesRegistry", "PairRequest", "PairResponse", "ProtocolError", "SlotNodeKind",
     "TurnRequest", "decode_json", "encode_json", "validate_adapter_id", "validate_agent_event", "validate_node_id",
     "validate_nodes_registry", "validate_turn_request", "validate_turn_seq",
 ]

@@ -58,7 +58,8 @@
         "paired": {"type": "boolean"},
         "local": {"$ref": "#/$defs/pairLocal"},
         "peer": {"$ref": "#/$defs/peer"},
-        "error": {"type": "string"}
+        "error": {"type": "string"},
+        "transport": {"type": "string", "enum": ["loopback", "lan", "tailscale"]}
       }
     },
     "handshakeRequest": {

@@ -3,6 +3,7 @@
 import hashlib
 import hmac
 import re
+import socket
 from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
@@ -223,6 +224,8 @@ class _Handler(BaseHTTPRequestHandler):
 class NodeServer(ThreadingHTTPServer):
     def __init__(self, app, host="127.0.0.1", port=18090):
         self.app, self._slots = app, BoundedSemaphore(64)
+        if ":" in host:
+            self.address_family = socket.AF_INET6
         super().__init__((host, port), _Handler)
 
     def process_request(self, request, client_address):

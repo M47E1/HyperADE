@@ -6,10 +6,9 @@ import time
 from copy import deepcopy
 from threading import Lock, Thread
 
-from hyperade_mesh_auth import is_allowed_ip
+from hyperade_mesh_auth import TAILNET_CIDRS as TAILNET, is_allowed_ip
 from hyperade_protocol import decode_json
 
-TAILNET = ("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 COMMAND = ["tailscale", "status", "--json"]
 _CACHE, _BUSY, _LOCK = {}, set(), Lock()
 _EMPTY = {"tailscale_available": False, "self": None, "peers": []}

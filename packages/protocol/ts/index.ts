@@ -22,6 +22,9 @@ export const ROUTE_PREFIXES = {
 } as const;
 
 export const ADAPTER_IDS = ["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"] as const;
+export const NODE_KINDS = ["host", "ephemeral", "endpoint"] as const;
+export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel"] as const;
+export const SLOT_NODE_KINDS = ["host", "ephemeral", "endpoint", "all"] as const;
 export const EVENT_TYPES = [
   "thread.updated",
   "turn.started",
@@ -46,6 +49,35 @@ export type BuiltinAdapterId = typeof ADAPTER_IDS[number];
 export type AdapterId = string;
 export type EventType = typeof EVENT_TYPES[number];
 export type IngressMode = "tailscale-direct" | "cloudflare-access";
+export type NodeKind = typeof NODE_KINDS[number];
+export type NodeTransport = typeof NODE_TRANSPORTS[number];
+export type SlotNodeKind = typeof SLOT_NODE_KINDS[number];
+
+export type NodeCapabilities = {
+  compute?: boolean;
+  agents?: boolean;
+  drop?: boolean;
+  telemetry?: boolean;
+};
+
+export type NodeComputeInfo = {
+  provider?: string;
+  gpu_name?: string;
+  vram_used_mb?: number;
+  vram_total_mb?: number;
+  model_id?: string;
+  tok_s?: number;
+  openai_proxy_ready?: boolean;
+  bound_consumers?: string[];
+};
+
+export type NodeEphemeralInfo = {
+  session_id: string;
+  joined_at: string;
+  expires_at: string;
+  warning_before_s: number;
+  auto_archive: boolean;
+};
 
 export type CloudflareAccess = {
   enabled: boolean;
@@ -58,6 +90,7 @@ export type HubConfig = {
   listen?: string;
   ingress_mode: IngressMode;
   allowed_cidrs?: string[];
+  lan_pair_cidrs?: string[];
   cloudflare_access?: CloudflareAccess;
 };
 
@@ -70,6 +103,9 @@ export type NodeConfig = {
   public_key: string;
   adapters: AdapterId[];
   drop_enabled: boolean;
+  kind?: Exclude<NodeKind, "ephemeral">;
+  transport?: Exclude<NodeTransport, "reverse_tunnel">;
+  capabilities?: NodeCapabilities;
 };
 
 export type NodesRegistry = { schema: 1; hub: HubConfig; nodes: NodeConfig[] };
@@ -122,7 +158,13 @@ export type MeshPeer = MeshIdentity & {
 export type MeshDiscoverResponse = { peers: MeshPeer[] };
 export type MeshStateResponse = MeshDiscoverResponse & { self: MeshPeer };
 export type PairRequest = { code: string; peer: MeshPeer };
-export type PairResponse = { paired: boolean; local?: MeshIdentity; peer?: MeshPeer; error?: string };
+export type PairResponse = {
+  paired: boolean;
+  local?: MeshIdentity;
+  peer?: MeshPeer;
+  error?: string;
+  transport?: Exclude<NodeTransport, "reverse_tunnel">;
+};
 
 export type HandshakeRequest = {
   initiator: string;

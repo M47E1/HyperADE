@@ -1,13 +1,15 @@
-"""Extension API v1 manifest, telemetry, and path validation."""
+"""Extension API v1.1 manifest, telemetry, and path validation."""
 
 import re
 from urllib.parse import parse_qs
 
-from .validation import encode_json
+from .constants import SLOT_NODE_KINDS
+from .validation import encode_json, validate_adapter_id
 
 EXT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 EXTENSION_TARGETS = ("hub", "node", "both")
-UI_SLOT_KINDS = ("nav_tab", "topology_node_card", "topology_header_widget", "patch_bay_item")
+UI_SLOT_KINDS = ("nav_tab", "topology_node_card", "topology_header_widget", "patch_bay_item",
+                 "commander_hero_widget", "fleet_compute_card")
 MAX_EXT_TELEMETRY_BYTES = 16 << 10
 MAX_EXT_TELEMETRY_DEPTH = 16
 _UNSAFE = re.compile(r'[%\\:?#<>|"*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
@@ -126,7 +128,8 @@ def validate_extension_manifest(value: object) -> dict:
         if not isinstance(slots, list) or not 1 <= len(slots) <= 16:
             raise ValueError("Invalid extension slots")
         for slot in slots:
-            _record(slot, "kind", "id label short_label icon position node_scope order badge_endpoint")
+            _record(slot, "kind", "id label short_label icon position node_scope order badge_endpoint "
+                    "node_kind adapter_scope")
             if slot["kind"] not in UI_SLOT_KINDS:
                 raise ValueError("Invalid slot kind")
             if "id" in slot:
@@ -138,9 +141,18 @@ def validate_extension_manifest(value: object) -> dict:
                 raise ValueError("Invalid slot position")
             if "node_scope" in slot and slot["node_scope"] not in ("local", "remote", "all"):
                 raise ValueError("Invalid slot node scope")
+            if "node_kind" in slot and slot["node_kind"] not in SLOT_NODE_KINDS:
+                raise ValueError("Invalid slot node kind")
+            if "adapter_scope" in slot:
+                scope = slot["adapter_scope"]
+                if not isinstance(scope, list) or not 1 <= len(scope) <= 16:
+                    raise ValueError("Invalid slot adapter scope")
+                if len({validate_adapter_id(aid) for aid in scope}) != len(scope):
+                    raise ValueError("Duplicate slot adapter ID")
             if "order" in slot and type(slot["order"]) is not int:
                 raise ValueError("Invalid slot order")
             if "badge_endpoint" in slot:
                 extension_subpath(slot["badge_endpoint"])
+        # Missing node_kind means "all"; preserve the shape of v1 manifests.
         result["ui"] = dict(ui, slots=[dict(slot) for slot in slots])
     return result

@@ -2,6 +2,7 @@
 
 import http.client
 import ipaddress
+import math
 import re
 import socket
 import time
@@ -19,10 +20,13 @@ from hyperade_mesh_auth import (
     is_allowed_ip,
     parse_public_key,
     sign_session_request,
+    validate_pairing_cidrs,
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import (
     ADAPTER_IDS,
+    NodeCapabilities,
+    NodeComputeInfo,
     decode_json,
     encode_json,
     validate_adapter_id,
@@ -76,6 +80,41 @@ def drop_media_name(encoded):
     return name
 
 
+def snapshot_capabilities(value) -> NodeCapabilities:
+    if not isinstance(value, dict):
+        return {}
+    return {key: value[key] for key in ("compute", "agents", "drop", "telemetry") if type(value.get(key)) is bool}
+
+
+def snapshot_compute(value) -> NodeComputeInfo | None:
+    if not isinstance(value, dict):
+        return None
+
+    def label(item):
+        return isinstance(item, str) and 0 < len(item) <= 256 and item.isprintable()
+
+    info = {}
+    for key in ("provider", "gpu_name", "model_id"):
+        item = value.get(key)
+        if label(item):
+            info[key] = item
+    for key in ("vram_used_mb", "vram_total_mb"):
+        item = value.get(key)
+        if type(item) is int and 0 <= item < 2**53:
+            info[key] = item
+    rate = value.get("tok_s")
+    if (type(rate) is int and 0 <= rate < 2**53
+            or type(rate) is float and math.isfinite(rate) and rate >= 0):
+        info["tok_s"] = rate
+    ready = value.get("openai_proxy_ready")
+    if type(ready) is bool:
+        info["openai_proxy_ready"] = ready
+    consumers = value.get("bound_consumers")
+    if isinstance(consumers, list) and len(consumers) <= 64 and all(map(label, consumers)):
+        info["bound_consumers"] = consumers.copy()
+    return info or None
+
+
 class _Connection(http.client.HTTPConnection):
     """Keep a socket reference so close can wake an active response reader."""
     def __init__(self, peer, timeout, stopped):
@@ -118,7 +157,11 @@ class RemoteNode:
         self.adapters = {}
         self.extensions = {}
         self.drop_enabled = False
+        self.capabilities: NodeCapabilities = {}
+        self.compute: NodeComputeInfo | None = None
+        self.rtt_ms: float | None = None
         self.connected = False
+        self._connection_epoch = 0
         self._on_connection_change = on_connection_change
         configured = set(peer["adapters"])
         self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
@@ -277,7 +320,11 @@ class RemoteNode:
             raise ValueError("Invalid peer adapter snapshot")
 
     def refresh_adapters(self, *, metadata=False):
+        with self._pool_lock:
+            epoch = self._connection_epoch
+        started = time.perf_counter()
         status, _, raw = self.request("GET", PREFIX + "/status", {}, None, metadata=metadata)
+        rtt_ms = round((time.perf_counter() - started) * 1000, 1)
         if status != 200:
             raise ValueError("Node status unavailable")
         value = decode_json(raw, max_bytes=JSON_LIMIT)
@@ -301,6 +348,11 @@ class RemoteNode:
                     continue
         self.adapters, self.extensions = adapters, extensions
         self.drop_enabled = value.get("drop_enabled") is True
+        self.capabilities = snapshot_capabilities(value.get("capabilities"))
+        self.compute = snapshot_compute(value.get("compute"))
+        with self._pool_lock:
+            if self.connected and self._connection_epoch == epoch:
+                self.rtt_ms = rtt_ms
 
     def schedule_adapters(self):
         if self.stopped.is_set() or time.monotonic() < self._next_refresh or not self._refresh_lock.acquire(False):
@@ -323,6 +375,10 @@ class RemoteNode:
                 return False
             changed = self.connected != connected
             self.connected = connected
+            if changed:
+                self._connection_epoch += 1
+            if not connected:
+                self.rtt_ms = None
         # The gateway takes its own lock; never call it under the pool lock.
         if changed and self._on_connection_change is not None:
             self._on_connection_change(self, connected)
@@ -379,6 +435,7 @@ class RemoteNode:
         with self._pool_lock:
             self.stopped.set()
             self.connected = False
+            self.rtt_ms = None
             for conn in self._active:
                 conn.interrupt()
             for _, conn in self._idle:
@@ -390,10 +447,12 @@ class CursorReset(Exception):
     pass
 
 
-def pair_remote_node(tailscale_ip, port, code, local_peer):
-    if (not is_allowed_ip(tailscale_ip, TAILNET) or type(port) is not int or not 1024 <= port <= 65535
+def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None):
+    """Pair with a tailnet address by default, or an explicitly allowed safe prefix."""
+    networks = validate_pairing_cidrs(TAILNET if allowed_cidrs is None else allowed_cidrs)
+    if (not is_allowed_ip(tailscale_ip, networks) or type(port) is not int or not 1024 <= port <= 65535
             or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)):
-        raise ValueError("Expected a tailnet IP, node port and six-digit code")
+        raise ValueError("Expected an allowed pairing IP, node port and six-digit code")
     conn = http.client.HTTPConnection(tailscale_ip, port, timeout=5)
     try:
         conn.request("POST", PREFIX + "/pair", encode_json({"code": code, "peer": local_peer}),

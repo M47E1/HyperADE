@@ -1,4 +1,5 @@
 import hashlib
+import io
 import os
 import re
 import sys
@@ -6,6 +7,7 @@ import tempfile
 import unittest
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
@@ -32,7 +34,7 @@ from hyperade_mesh_auth import (
 )
 from hyperade_node_agent import NodeApp, NodeServer, PluginRegistry
 from hyperade_node_agent.app import MAX_EVENT_FRAME, MAX_THREAD_DETAIL
-from hyperade_protocol import decode_json, encode_json
+from hyperade_protocol import DEFAULT_ALLOWED_CIDRS, decode_json, encode_json
 
 BASE = "/node/v1"
 
@@ -176,6 +178,49 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("POST", BASE + "/handshake", payload)[0], 401)
         return session
 
+    def test_lan_pairing_filters_ingress_and_exposes_capabilities_only_in_status(self):
+        app = self.start_server(allowed_cidrs=("127.0.0.0/8", "100.64.0.0/10", "192.168.1.0/24", "0.0.0.0/0", "::/0"))
+        self.assertEqual(app.health()["capabilities"],
+                         {"compute": False, "agents": True, "drop": True, "telemetry": True})
+        self.assertNotIn("capabilities", self.json("GET", BASE + "/health")[1])
+        code = app.issue_pairing_code().code
+        for ip in ("192.168.2.8", "8.8.8.8", "2001:4860::8"):
+            with self.subTest(ip=ip):
+                denied = self.json("POST", BASE + "/pair", {"code": code, "peer": dict(self.peer, tailscale_ip=ip)})
+                self.assertEqual(denied, (403, {"paired": False, "error": "invalid_peer"}))
+        # The legacy IPv4 tailnet policy still permits an IPv6 tailnet descriptor.
+        legacy = dict(self.peer, tailscale_ip="fd7a:115c:a1e0::8")
+        self.assertEqual(self.json("POST", BASE + "/pair", {"code": code, "peer": legacy})[0], 200)
+        self.peer["tailscale_ip"] = "192.168.1.8"
+        self.pair(app)
+        session = self.handshake(app)
+        status, body = self.json("GET", BASE + "/status", session=session)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["capabilities"], app.health()["capabilities"])
+
+    def test_lan_policy_and_capabilities_with_no_adapters_or_drop(self):
+        seed, _ = generate_keypair(backend="pure-python")
+        # Isolate platform-specific state I/O; exercise NodeApp's real pairing policy.
+        with (patch("hyperade_node_agent.app.is_plain_local", return_value=True),
+              patch("hyperade_node_agent.app._private", return_value=True),
+              patch("hyperade_node_agent.app._read_state", side_effect=FileNotFoundError),
+              patch("hyperade_node_agent.app._write_state") as save):
+            app = NodeApp("desk", "Desk", data_dir=self.root / "state", private_seed=seed,
+                          adapters={}, allowed_roots=(), drop_enabled=False,
+                          allowed_cidrs=("fd12::/64", "0.0.0.0/0", "::/0", "8.8.8.0/24"))
+            self.addCleanup(app.close)
+            self.assertEqual(app.health()["capabilities"],
+                             {"compute": False, "agents": False, "drop": False, "telemetry": True})
+            code = app.issue_pairing_code().code
+            for ip in ("8.8.8.8", "fd13::2"):
+                self.assertFalse(app.redeem_pairing_code(code, dict(self.peer, tailscale_ip=ip))["paired"])
+            save.assert_not_called()
+            tailnet = app.redeem_pairing_code(code, self.peer)
+            self.assertEqual(tailnet["peer"], self.peer)
+            peer = dict(self.peer, tailscale_ip="fd12::2")
+            self.assertEqual(app.redeem_pairing_code(app.issue_pairing_code().code, peer)["peer"], peer)
+            self.assertEqual(decode_json(save.call_args.args[1]), {"client": peer})
+
     def test_sample_extension_requires_session_and_publishes_only_in_status(self):
         sample = Path(__file__).resolve().parents[3] / "examples/sample-extension"
         app = self.start_server(ext_dirs=(sample,))
@@ -242,6 +287,33 @@ class NodeAgentTest(unittest.TestCase):
         disabled = NodeApp(data_dir=self.root / "empty", adapters={}, allowed_roots=())
         self.addCleanup(disabled.close)
         self.assertEqual(disabled.artifacts.allowed_roots, ())
+
+    def test_cli_allow_cidr_adds_to_defaults_and_keeps_explicit_bind(self):
+        from hyperade_node_agent.__main__ import main
+
+        for extra in ((), ("192.168.1.0/24", "fd12::/64")):
+            args = ["node", "--host", "192.168.1.25"]
+            for cidr in extra:
+                args += ["--allow-cidr", cidr]
+            with (self.subTest(extra=extra), patch.object(sys, "argv", args),
+                  patch("hyperade_node_agent.__main__.NodeApp") as app,
+                  patch("hyperade_node_agent.__main__.NodeServer") as server):
+                main()
+                self.assertEqual(app.call_args.kwargs["allowed_cidrs"], (*DEFAULT_ALLOWED_CIDRS, *extra))
+                server.assert_called_once_with(app.return_value, "192.168.1.25", 18090)
+
+    def test_cli_allow_cidr_rejects_unrestricted_or_invalid_prefix_before_startup(self):
+        from hyperade_node_agent.__main__ import main
+
+        for bad in ("0.0.0.0/0", "::/0", "192.168.1.1/24", "192.168.1.0/33", "192.168.1.1",
+                    "192.168.1.0/255.255.255.0", "fd12::1%eth0/128", "bad"):
+            with (self.subTest(cidr=bad), patch.object(sys, "argv", ["node", "--allow-cidr", bad]),
+                  patch("hyperade_node_agent.__main__.NodeApp") as app, redirect_stderr(io.StringIO()) as stderr,
+                  self.assertRaises(SystemExit) as exit_error):
+                main()
+            app.assert_not_called()
+            self.assertEqual(exit_error.exception.code, 2)
+            self.assertIn("--allow-cidr", stderr.getvalue())
 
     def test_loopback_lifecycle_and_replay(self):
         app = self.start_server()

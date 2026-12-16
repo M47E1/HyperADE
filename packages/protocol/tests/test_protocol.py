@@ -68,6 +68,14 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(hub["properties"]["listen"]["default"], p.DEFAULT_LISTEN)
         self.assertEqual(tuple(hub["properties"]["allowed_cidrs"]["default"]), p.DEFAULT_ALLOWED_CIDRS)
         self.assertEqual(node["properties"]["icon"]["default"], p.DEFAULT_ICON)
+        self.assertEqual(node["properties"]["kind"]["default"], "host")
+        for name in ("kind", "transport"):
+            self.assertEqual(tuple(node["properties"][name]["enum"]), get_args(p.NodeConfig.__annotations__[name]))
+        caps = node["properties"]["capabilities"]
+        self.assertFalse(caps["additionalProperties"])
+        self.assertEqual(set(caps["properties"]), p.NodeCapabilities.__optional_keys__)
+        self.assertFalse(p.NodeCapabilities.__required_keys__)
+        self.assertTrue(all(shape == {"type": "boolean"} for shape in caps["properties"].values()))
         self.assertEqual(p.ADAPTER_IDS, ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli",
                                          "kimi-code", "qwen-code", "pi-rpc", "dsh"))
         self.assertEqual(get_args(p.BuiltinAdapterId), p.ADAPTER_IDS)
@@ -109,7 +117,10 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(mesh["pairResponse"]["properties"], {
             "paired": {"type": "boolean"}, "local": {"$ref": "#/$defs/pairLocal"},
             "peer": {"$ref": "#/$defs/peer"}, "error": {"type": "string"},
+            "transport": {"type": "string", "enum": ["loopback", "lan", "tailscale"]},
         })
+        self.assertEqual(get_args(p.PairResponse.__annotations__["transport"]),
+                         tuple(mesh["pairResponse"]["properties"]["transport"]["enum"]))
         client = mesh["handshakeRequest"]["properties"]
         server = mesh["handshakeResponse"]["properties"]
         self.assertEqual(set(client), {"initiator", "responder", "timestamp", "nonce", "ephemeral", "signature"})
@@ -139,6 +150,7 @@ class SchemaTests(unittest.TestCase):
             "HEADERS", "ROUTE_PREFIXES", "ADAPTER_IDS", "EVENT_TYPES", "DEFAULT_LISTEN",
             "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "CHUNK_SIZE", "MAX_CHUNK",
             "MAX_FILE", "HEARTBEAT_INTERVAL", "DEFAULT_MAX_JSON_BYTES",
+            "NODE_KINDS", "NODE_TRANSPORTS", "SLOT_NODE_KINDS",
         ):
             with self.subTest(constant=name):
                 literal = re.search(rf"^export const {name} = (.*?)(?: as const)?;", source, re.M | re.S)
@@ -148,6 +160,9 @@ class SchemaTests(unittest.TestCase):
                 self.assertEqual(actual, list(expected) if isinstance(expected, tuple) else expected)
         self.assertEqual(p.HEADERS["session_id"], "X-HyperADE-Session-Id")
         self.assertEqual(p.HEADERS["mac"], "X-HyperADE-MAC")
+        self.assertEqual(get_args(p.NodeKind), p.NODE_KINDS)
+        self.assertEqual(get_args(p.NodeTransport), p.NODE_TRANSPORTS)
+        self.assertEqual(get_args(p.SlotNodeKind), p.SLOT_NODE_KINDS)
 
 
 class CodecTests(unittest.TestCase):
@@ -230,6 +245,56 @@ class ValidationTests(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 p.validate_nodes_registry({**base, "nodes": [{**base["nodes"][0], **changes}]})
+
+    def test_persistent_node_v2_options_are_incremental(self):
+        value = registry()
+        self.assertEqual(p.validate_nodes_registry(value), value)
+        self.assertEqual(value["schema"], 1)
+        self.assertTrue({"kind", "transport", "capabilities"}.isdisjoint(value["nodes"][0]))
+        node = value["nodes"][0]
+        for kind in ("host", "endpoint"):
+            for transport in ("loopback", "lan", "tailscale"):
+                node.update(kind=kind, transport=transport, capabilities={"compute": True, "agents": False})
+                self.assertEqual(p.validate_nodes_registry(value), value)
+        node["capabilities"] = {}
+        self.assertEqual(p.validate_nodes_registry(value), value)
+
+    def test_lan_pair_cidrs_is_independent_and_strict(self):
+        value = registry()
+        self.assertNotIn("lan_pair_cidrs", p.validate_nodes_registry(value)["hub"])
+        shape = schema("nodes")["$defs"]["hub"]["properties"]["lan_pair_cidrs"]
+        self.assertEqual(shape["type"], "array")
+        pattern = re.compile(shape["items"]["pattern"])
+        self.assertEqual(shape["items"]["type"], "string")
+        private = ["10.0.0.0/8", "172.16.0.0/12", "172.31.255.255/32", "192.168.1.0/24",
+                   "fc00::/7", "FD12:1234::/64", "fd12::1/128"]
+        self.assertTrue(all(pattern.fullmatch(cidr) for cidr in private))
+        for allowed in ([], private):
+            value["hub"]["lan_pair_cidrs"] = allowed
+            self.assertEqual(p.validate_nodes_registry(value), value)
+            self.assertNotIn("allowed_cidrs", value["hub"])
+        non_lan = ("0.0.0.0/0", "::/0", "8.8.8.0/24", "2001:4860::/32", "224.0.0.0/4", "ff00::/8",
+                   "127.0.0.0/8", "::1/128", "100.64.0.0/10", "169.254.0.0/16", "fe80::/10",
+                   "10.0.0.0/7", "172.0.0.0/11", "192.168.0.0/15", "fc00::/6")
+        self.assertFalse(any(pattern.fullmatch(cidr) for cidr in non_lan))
+        for cidrs in (None, True, "10.0.0.0/8", ("10.0.0.0/8",), [True],
+                      *([cidr] for cidr in (*non_lan, "192.168.1.2/24", "fd12::1/64", "fd12:::1/128",
+                                            "fd12::1%eth0/128", "10.0.0.1", "10.0.0.0/255.0.0.0"))):
+            value["hub"]["lan_pair_cidrs"] = cidrs
+            with self.subTest(cidrs=cidrs), self.assertRaises(ValueError):
+                p.validate_nodes_registry(value)
+
+    def test_rejects_invalid_persistent_node_v2_options(self):
+        for patch in ({"kind": "ephemeral"}, {"kind": "all"}, {"kind": None}, {"kind": []},
+                      {"transport": "reverse_tunnel"}, {"transport": "public"}, {"transport": True},
+                      {"capabilities": []}, {"capabilities": None}, {"capabilities": {"gpu": True}},
+                      {"capabilities": {"compute": 1}}, {"capabilities": {"agents": "false"}},
+                      {"capabilities": {"drop": 0}}, {"capabilities": {"telemetry": None}},
+                      {"compute": {}}, {"ephemeral": {}}):
+            value = registry()
+            value["nodes"][0].update(patch)
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                p.validate_nodes_registry(value)
 
     def test_valid_agent_events(self):
         for event_type in p.EVENT_TYPES:

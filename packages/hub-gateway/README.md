@@ -21,7 +21,8 @@ python -B -m hyperade_hub_gateway --demo --web-dist packages/web-ui/dist --data-
 
 ## 对接
 
-- Hub 配对：`POST /api/mesh/pair` 接收 `{"code":"123456","peer":{"tailscale_ip":"100.64.0.2","port":18090}}`，也接受扁平字段。六位码在远端生成；仅向 Tailscale 地址发起配对。保存 `nodes.json` 和私有目录 `DATA_DIR/identity/`，否则已配对节点不再认可 Hub 身份。
+- Hub 配对：`POST /api/mesh/pair` 接收 `{"code":"123456","peer":{"tailscale_ip":"100.64.0.2","port":18090}}`，也接受扁平字段。六位码在远端生成，地址字段沿用 `tailscale_ip`。默认只向 Tailscale 地址发起配对；成功响应含 `transport`（`tailscale` 或 `lan`）。保存 `nodes.json` 和私有目录 `DATA_DIR/identity/`，否则已配对节点不再认可 Hub 身份。
+- LAN 直连配对只在受信任私网中通过 `hub.lan_pair_cidrs` 显式启用（例如 `["192.168.1.0/24"]`）。目标和 Hub 的 LAN 源地址都必须命中此名单，远端 Node 也须通过 `--allow-cidr` 允许 Hub 源地址。该名单只控制 Hub 向外配对，不改变 `hub.allowed_cidrs` 的 HTTP 入站限制；仅添加入站网段也不会开启 LAN 配对。直连使用 HTTP，不提供传输层加密。
 - 节点接口：将 `/api/nodes/{id}` 替换为 `/node/v1`，保留原始 path/query。远端适配器 health、扩展遥测和 Drop 能力来自会话认证的 `GET /node/v1/status`，不是公开的 `GET /node/v1/health`。首次收到有效快照前，远端引擎列表为空，Drop 不可用。
 - Drop 块用 session MAC 签名绑定会话、偏移、长度和内容摘要，标准 8 MiB 块不落临时盘。只有节点返回 `401` 且带 `X-HyperADE-Auth-Failed: 1` 时才重新握手并重试；适配器错误和传输失败不会触发 POST 重发。
 - 可注入本机节点：`Gateway(local_node=...)` 接收带 `node_id`、`name`、`adapters`、`request(method, target, headers, body)` 和 `close()` 的对象。返回 `(status, headers, bytes)`。Drop 块的 `body` 是可增量读取的输入；其他 POST 是 bytes。事件可提供 `events(since)`（产出线协议字典），或使用适配器的 `stream_events(since_seq=...)`。

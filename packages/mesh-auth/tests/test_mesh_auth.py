@@ -278,6 +278,47 @@ class PairingTests(unittest.TestCase):
         self.assertFalse(self.manager.redeem(code, self.peer)["paired"])
         self.assertTrue(self.manager.redeem(self.manager.issue().code, self.peer)["paired"])
 
+    def test_default_remains_tailnet_only_including_ipv6(self):
+        code = self.manager.issue().code
+        for ip in ("127.0.0.1", "192.168.1.8", "fd00::8"):
+            self.assertEqual(self.manager.redeem(code, dict(self.peer, tailscale_ip=ip)),
+                             {"paired": False, "error": "invalid_peer"})
+        self.assertTrue(self.manager.redeem(code, dict(self.peer, tailscale_ip="fd7a:115c:a1e0::8"))["paired"])
+
+    def test_pairing_with_explicit_private_lan_and_loopback(self):
+        manager = PairingCodeManager(NODE_A, "Workstation", format_public_key(PUBLIC_A),
+                                     allowed_cidrs=["192.168.1.0/24", "fd12::/64", "127.0.0.0/8", "::1/128"])
+        code = manager.issue().code
+        self.assertFalse(manager.redeem(code, self.peer)["paired"])
+        self.assertFalse(manager.redeem(code, dict(self.peer, tailscale_ip="192.168.2.8"))["paired"])
+        self.assertTrue(manager.redeem(code, dict(self.peer, tailscale_ip="192.168.1.8"))["paired"])
+        for ip in ("fd12::8", "127.0.0.1", "::1"):
+            self.assertTrue(manager.redeem(manager.issue().code, dict(self.peer, tailscale_ip=ip))["paired"])
+
+    def test_extra_lan_keeps_both_default_tailnet_prefixes_and_current_override(self):
+        manager = PairingCodeManager(NODE_A, "Workstation", format_public_key(PUBLIC_A),
+                                     extra_lan_cidrs=("192.168.1.0/24",))
+        for ip in ("100.64.0.8", "fd7a:115c:a1e0::8", "192.168.1.8"):
+            self.assertTrue(manager.redeem(manager.issue().code, dict(self.peer, tailscale_ip=ip))["paired"])
+        with patch("hyperade_mesh_auth.pairing._TAILNET", ("127.0.0.0/8",)):
+            for ip in ("127.0.0.1", "192.168.1.8"):
+                self.assertTrue(manager.redeem(manager.issue().code, dict(self.peer, tailscale_ip=ip))["paired"])
+            self.assertFalse(manager.redeem(manager.issue().code, self.peer)["paired"])
+        self.assertFalse(manager.redeem(manager.issue().code, dict(self.peer, tailscale_ip="127.0.0.1"))["paired"])
+
+    def test_extra_lan_rejects_loopback_and_unsafe_networks(self):
+        for cidr in ("127.0.0.0/8", "::1/128", "100.64.0.0/10", "0.0.0.0/0", "::/0", "8.8.8.0/24"):
+            with self.subTest(cidr=cidr), self.assertRaises(ValueError):
+                PairingCodeManager(NODE_A, "Workstation", format_public_key(PUBLIC_A), extra_lan_cidrs=(cidr,))
+
+    def test_unsafe_pairing_prefix_rejected_as_a_whole(self):
+        for unsafe in ("0.0.0.0/0", "::/0", "8.8.8.0/24", "2001:4860::/32",
+                       "192.168.0.0/15", "100.0.0.0/8", "fc00::/6", "224.0.0.0/4",
+                       "ff00::/8", "0.0.0.0/32", "::/128", "169.254.0.0/16", "2001:db8::/32"):
+            with self.subTest(cidr=unsafe), self.assertRaises(ValueError):
+                PairingCodeManager(NODE_A, "Workstation", format_public_key(PUBLIC_A),
+                                   allowed_cidrs=("10.0.0.0/8", unsafe))
+
 
 class SessionTests(unittest.TestCase):
     def setUp(self):

@@ -226,7 +226,8 @@ class NodeApp:
         if expected is not None and expected != derived:
             raise ValueError("Node public key does not match the seed")
         self.public_key = mesh.format_public_key(derived)
-        self._pairing = mesh.PairingCodeManager(node_id, name, self.public_key)
+        self._pairing = mesh.PairingCodeManager(
+            node_id, name, self.public_key, extra_lan_cidrs=mesh.node_pairing_cidrs(self.allowed_cidrs))
         self._peer_path = self.data_dir / "peers.json"
         try:
             self._peers = wire.decode_json(_read_state(self._peer_path, wire.DEFAULT_MAX_JSON_BYTES))
@@ -388,7 +389,9 @@ class NodeApp:
         with self._lock:
             return {**self.public_health(), "icon": self.icon,
                     "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy(self._health),
-                    "extensions": extensions}
+                    "extensions": extensions,
+                    "capabilities": {"compute": False, "agents": bool(self._health),
+                                     "drop": self.drop_enabled, "telemetry": True}}
 
     def _adapter(self, aid):
         with self._lock:

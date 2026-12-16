@@ -5,6 +5,9 @@ from typing import Literal, TypedDict
 AdapterId = str
 BuiltinAdapterId = Literal["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"]
 IngressMode = Literal["tailscale-direct", "cloudflare-access"]
+NodeKind = Literal["host", "ephemeral", "endpoint"]
+NodeTransport = Literal["loopback", "lan", "tailscale", "reverse_tunnel"]
+SlotNodeKind = Literal["host", "ephemeral", "endpoint", "all"]
 ThreadEventType = Literal[
     "thread.updated",
     "turn.started",
@@ -27,6 +30,7 @@ class CloudflareAccess(TypedDict):
 class _HubOptions(TypedDict, total=False):
     listen: str
     allowed_cidrs: list[str]
+    lan_pair_cidrs: list[str]
     cloudflare_access: CloudflareAccess
 
 
@@ -34,8 +38,37 @@ class HubConfig(_HubOptions):
     ingress_mode: IngressMode
 
 
+class NodeCapabilities(TypedDict, total=False):
+    compute: bool
+    agents: bool
+    drop: bool
+    telemetry: bool
+
+
+class NodeComputeInfo(TypedDict, total=False):
+    provider: str
+    gpu_name: str
+    vram_used_mb: int
+    vram_total_mb: int
+    model_id: str
+    tok_s: float
+    openai_proxy_ready: bool
+    bound_consumers: list[str]
+
+
+class NodeEphemeralInfo(TypedDict):
+    session_id: str
+    joined_at: str
+    expires_at: str
+    warning_before_s: int
+    auto_archive: bool
+
+
 class _NodeOptions(TypedDict, total=False):
     icon: str
+    kind: Literal["host", "endpoint"]
+    transport: Literal["loopback", "lan", "tailscale"]
+    capabilities: NodeCapabilities
 
 
 class NodeConfig(_NodeOptions):
@@ -151,6 +184,7 @@ class _PairResponseOptions(TypedDict, total=False):
     local: _MeshIdentity
     peer: MeshPeer
     error: str
+    transport: Literal["loopback", "lan", "tailscale"]
 
 
 class PairResponse(_PairResponseOptions):

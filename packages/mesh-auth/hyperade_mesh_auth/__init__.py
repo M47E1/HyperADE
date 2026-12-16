@@ -1,7 +1,10 @@
 """Standalone standard-library mesh authentication."""
 
 from .ed25519 import backend_name, format_public_key, generate_keypair, parse_public_key, public_key_from_seed, sign, verify
-from .pairing import PairingChallenge, PairingCodeManager
+from .pairing import (
+    TAILNET_CIDRS, PairingChallenge, PairingCodeManager, is_private_lan_network, node_pairing_cidrs,
+    validate_pairing_cidrs,
+)
 from .session import (
     DEFAULT_TTL_SECONDS, HEADER_MAC, HEADER_SESSION_ID, ClientHandshake, ClientHello,
     ServerHello, Session, SessionAcceptor, SessionMacVerifier, SessionStore, hkdf_sha256, sign_session_request,
@@ -14,8 +17,9 @@ from .signing import (
 __all__ = [
     "DEFAULT_TTL_SECONDS", "HEADER_MAC", "HEADER_NODE_ID", "HEADER_NONCE", "HEADER_SESSION_ID",
     "HEADER_SIGNATURE", "HEADER_TARGET_NODE", "HEADER_TIMESTAMP", "ClientHandshake", "ClientHello", "MeshVerifier",
-    "PairingChallenge", "PairingCodeManager", "ServerHello", "Session", "SessionAcceptor",
+    "PairingChallenge", "PairingCodeManager", "ServerHello", "Session", "SessionAcceptor", "TAILNET_CIDRS",
     "SessionMacVerifier", "SessionStore", "VerifyResult", "backend_name", "format_public_key",
-    "generate_keypair", "hkdf_sha256", "is_allowed_ip", "parse_public_key", "public_key_from_seed",
-    "sign", "sign_request", "sign_session_request", "verify",
+    "generate_keypair", "hkdf_sha256", "is_allowed_ip", "is_private_lan_network", "node_pairing_cidrs",
+    "parse_public_key", "public_key_from_seed", "sign", "sign_request", "sign_session_request",
+    "validate_pairing_cidrs", "verify",
 ]

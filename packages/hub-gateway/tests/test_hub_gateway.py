@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,10 +28,10 @@ from hyperade_artifact_sandbox import ArtifactMissing, HTML_CSP, SVG_CSP, respon
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.access import AccessVerifier
 from hyperade_hub_gateway.assets import CSP, THEME_LIMIT
-from hyperade_hub_gateway.gateway import EventLog, Gateway
-from hyperade_hub_gateway.local import UnavailableNode, create_local_node
-from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, reply
-from hyperade_hub_gateway.server import GatewayServer, _request_path
+from hyperade_hub_gateway.gateway import EventLog, Gateway, _lan_source_ip, classify_transport
+from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode, create_local_node
+from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, pair_remote_node, reply
+from hyperade_hub_gateway.server import GatewayServer, Handler, _request_path
 from hyperade_hub_gateway.tailscale import COMMAND, discover_peers
 from hyperade_hub_gateway.theme import DEFAULT_THEME, ThemeStore
 from hyperade_loopback_auth import (
@@ -54,7 +54,7 @@ from hyperade_mesh_auth import (
     parse_public_key,
 )
 from hyperade_node_agent import NodeApp, NodeServer
-from hyperade_protocol import encode_json, validate_agent_event, validate_nodes_registry
+from hyperade_protocol import DEFAULT_ALLOWED_CIDRS, encode_json, validate_agent_event, validate_nodes_registry
 
 TOKEN = "01" * 32
 DEMO = "/api/nodes/workstation-1"
@@ -701,6 +701,265 @@ class MockNode(BaseHTTPRequestHandler):
         return self.send(reply({"ok": True}))
 
     do_GET = do_POST = dispatch
+
+
+class Wave4ATests(unittest.TestCase):
+    @staticmethod
+    def empty_events(_since):
+        yield from ()
+
+    def saved_registry(self, folder, allowed=None, nodes=(), *, lan_pair=None):
+        config = Path(folder) / "config.json"
+        hub = {"ingress_mode": "tailscale-direct"}
+        if allowed is not None:
+            hub["allowed_cidrs"] = allowed
+        if lan_pair is not None:
+            hub["lan_pair_cidrs"] = lan_pair
+        config.write_bytes(encode_json({"schema": 1, "hub": hub, "nodes": list(nodes)}))
+        return config
+
+    def gateway(self, folder, **kwargs):
+        # Supply the test identity in-process; Windows key storage is exercised in other suites.
+        seed, _ = generate_keypair()
+        with patch("hyperade_hub_gateway.gateway.current", return_value=seed.hex()):
+            hub = Gateway(data_dir=folder, **kwargs)
+        self.addCleanup(hub.close)
+        return hub
+
+    def assert_pair_contract(self, body):
+        schema = Path(__file__).resolve().parents[2] / "protocol" / "schemas" / "mesh.schema.json"
+        definitions = json.loads(schema.read_bytes())["$defs"]
+        pair = definitions["pairResponse"]
+        self.assertLessEqual(set(pair["required"]), body.keys())
+        self.assertLessEqual(body.keys(), pair["properties"].keys())
+        self.assertIs(body["paired"], True)
+        self.assertIn(body["transport"], pair["properties"]["transport"]["enum"])
+        self.assertEqual(body["peer"].keys(), set(definitions["peer"]["required"]))
+
+    def test_lan_cidr_eligibility_and_no_outbound_request_before_validation(self):
+        for allowed in (None, [*DEFAULT_ALLOWED_CIDRS, "192.168.1.0/24", "fd12::/64"],
+                        ["127.0.0.0/8", "0.0.0.0/0", "::/0", "8.8.8.0/24", "192.168.0.0/15"]):
+            with self.subTest(allowed=allowed), tempfile.TemporaryDirectory() as directory:
+                config = self.saved_registry(directory, allowed)
+                pair, route, discover = Mock(), Mock(), Mock()
+                hub = self.gateway(directory, config=config, local_node=UnavailableNode(),
+                                   pair=pair, lan_source_ip=route, discover=discover)
+                with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
+                    for ip in ("192.168.1.2", "fd12::2", "8.8.8.8", "127.0.0.1", "0.0.0.0", "::"):
+                        status, _, _ = request(server.server_port, "POST", "/api/mesh/pair",
+                                               {"code": "123456", "tailscale_ip": ip})
+                        self.assertEqual(status, 400, ip)
+                pair.assert_not_called()
+                route.assert_not_called()
+                discover.assert_not_called()
+                self.assertEqual(json.loads(config.read_bytes())["nodes"], [])
+
+        with patch("hyperade_hub_gateway.remote.http.client.HTTPConnection") as dial:
+            for allowed in (None, ("0.0.0.0/0",), ("::/0",), ("8.8.8.0/24",), ("192.168.0.0/15",)):
+                with self.subTest(low_level=allowed), self.assertRaises(ValueError):
+                    pair_remote_node("192.168.1.2", 18090, "123456", {}, allowed_cidrs=allowed)
+            dial.assert_not_called()
+
+    def test_explicit_lan_pairs_without_tailscale(self):
+        family_cases = (("192.168.1.0/24", "192.168.1.2", "192.168.1.1", "192.168.2.1"),
+                        ("fd12::/64", "fd12::2", "fd12::1", "fd13::1"))
+        for cidr, target, source, outside in family_cases:
+            with self.subTest(cidr=cidr), tempfile.TemporaryDirectory() as directory:
+                config = self.saved_registry(directory, lan_pair=[cidr])
+                _, key = generate_keypair()
+                seed, _ = generate_keypair()
+                stub = MockNodeServer(("127.0.0.1", 0), MockNode)
+                stub.keys = {}
+                stub.pairing = PairingCodeManager("desk", "LAN node", format_public_key(key), allowed_cidrs=(cidr,))
+                discover = Mock(side_effect=AssertionError("LAN pairing must not call Tailscale"))
+                route = Mock(return_value=outside)
+                hub = self.gateway(directory, config=config, local_node=UnavailableNode(), discover=discover,
+                                   lan_source_ip=route)
+                self.assertEqual(tuple(map(str, hub.networks)), DEFAULT_ALLOWED_CIDRS)
+                self.assertEqual(tuple(map(str, hub._lan_networks)), (cidr,))
+                host = f"[{source}]" if ":" in source else source
+                ingress = SimpleNamespace(client_address=(target, 12345), connection=Mock(),
+                                          _one=lambda name, default=None: host if name == "Host" else default)
+                ingress.connection.getsockname.return_value = (source, 18089)
+                self.assertIsNone(Handler._ingress(ingress, hub))
+                http_connection = http.client.HTTPConnection
+
+                def dial(host, *args, **kwargs):
+                    # Test a private literal without binding a live LAN interface.
+                    return http_connection("127.0.0.1" if host == target else host, *args, **kwargs)
+
+                with (running(stub), running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server,
+                      patch("hyperade_hub_gateway.gateway.current", return_value=seed.hex()),
+                      patch.object(RemoteNode, "events", side_effect=self.empty_events),
+                      patch("hyperade_hub_gateway.remote.http.client.HTTPConnection", side_effect=dial) as connection):
+                    payload = {"tailscale_ip": target, "port": stub.server_port, "code": stub.pairing.issue().code}
+                    self.assertEqual(request(server.server_port, "POST", "/api/mesh/pair", payload)[0], 400)
+                    self.assertEqual(stub.keys, {})
+                    route.return_value = source
+                    status, _, body = request(server.server_port, "POST", "/api/mesh/pair", payload)
+                    self.assertEqual(status, 201)
+                    peer = {"id": "desk", "name": "LAN node", "public_key": format_public_key(key),
+                            "tailscale_ip": target, "port": stub.server_port}
+                    self.assertEqual(json.loads(body), {"paired": True, "peer": peer, "transport": "lan"})
+                    self.assert_pair_contract(json.loads(body))
+                    self.assertIn("local", stub.keys)
+                    connection.assert_any_call(target, stub.server_port, timeout=5)
+                    saved = validate_nodes_registry(json.loads(config.read_bytes()))
+                    self.assertEqual((saved["schema"], saved["nodes"][0]["kind"], saved["nodes"][0]["transport"]),
+                                     (1, "host", "lan"))
+                    mesh = json.loads(request(server.server_port, "GET", "/api/mesh/state")[2])
+                    remote = next(row for row in mesh["nodes"] if row["id"] == "desk")
+                    self.assertEqual((remote["kind"], remote["transport"], remote["rtt_ms"]), ("host", "lan", None))
+                route.assert_called_with(target, stub.server_port)
+                discover.assert_not_called()
+
+    def test_tailnet_discovery_and_legacy_pair_callback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, key = generate_keypair()
+            seed, _ = generate_keypair()
+            peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key),
+                    "tailscale_ip": "100.64.0.8", "port": 18090}
+            discover = Mock(return_value={"self": None, "peers": []})
+            pair, route = Mock(side_effect=lambda ip, port, code, local: peer), Mock()
+            hub = self.gateway(directory, local_node=UnavailableNode(), discover=discover, pair=pair, lan_source_ip=route)
+            with (running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server,
+                  patch("hyperade_hub_gateway.gateway.current", return_value=seed.hex()),
+                  patch.object(RemoteNode, "events", side_effect=self.empty_events)):
+                payload = {"code": "123456", "tailscale_ip": peer["tailscale_ip"]}
+                status, _, body = request(server.server_port, "POST", "/api/mesh/pair", payload)
+                self.assertEqual((status, json.loads(body)), (503, {"error": "tailscale_unavailable"}))
+                pair.assert_not_called()
+                discover.return_value["self"] = {"tailscale_ip": "100.64.0.1"}
+                status, _, body = request(server.server_port, "POST", "/api/mesh/pair", payload)
+                self.assertEqual((status, json.loads(body)), (201, {"paired": True, "peer": peer, "transport": "tailscale"}))
+                self.assert_pair_contract(json.loads(body))
+                self.assertEqual(pair.call_args.args[3]["tailscale_ip"], "100.64.0.1")
+                self.assertFalse(pair.call_args.kwargs)
+            route.assert_not_called()
+
+    def test_real_node_pairing_keeps_default_and_overridden_tailnet_descriptors(self):
+        loopback = ("127.0.0.0/8",)
+        for advertised in ("100.64.0.1", "127.0.0.1"):
+            with (self.subTest(advertised=advertised), tempfile.TemporaryDirectory() as directory,
+                  patch("hyperade_hub_gateway.gateway.TAILNET", loopback),
+                  patch("hyperade_hub_gateway.remote.TAILNET", loopback),
+                  patch("hyperade_node_agent.app.is_plain_local", return_value=True),
+                  patch("hyperade_node_agent.app._private", return_value=True),
+                  patch("hyperade_node_agent.app._read_state", side_effect=FileNotFoundError),
+                  patch("hyperade_node_agent.app._write_state") as write_state):
+                # Only replace platform-specific filesystem checks; use real pair/handshake/status.
+                seed, _ = generate_keypair()
+                app = NodeApp("desk", data_dir=Path(directory) / "desk", private_seed=seed, adapters={},
+                              allowed_roots=(), drop_enabled=False, allowed_cidrs=loopback)
+                self.addCleanup(app.close)
+                net_override = (patch("hyperade_mesh_auth.pairing._TAILNET", loopback)
+                                if advertised == "127.0.0.1" else nullcontext())
+                discover = Mock(return_value={"self": {"tailscale_ip": advertised}, "peers": []})
+                hub = self.gateway(Path(directory) / "hub", local_node=UnavailableNode(), discover=discover)
+                with (net_override, running(NodeServer(app, port=0)) as node,
+                      running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server,
+                      patch.object(RemoteNode, "events", side_effect=self.empty_events),
+                      patch("hyperade_hub_gateway.gateway.current", return_value=hub.seed.hex())):
+                    args = {"code": app.issue_pairing_code().code, "tailscale_ip": "127.0.0.1", "port": node.server_port}
+                    status, _, body = request(server.server_port, "POST", "/api/mesh/pair", args)
+                    self.assertEqual(status, 201, body)
+                    self.assert_pair_contract(json.loads(body))
+                    written = json.loads(write_state.call_args.args[1])
+                    self.assertEqual(written["local"]["tailscale_ip"], advertised)
+                    self.assertEqual(app.allowed_cidrs, loopback)
+                    remote = hub.remote["desk"]
+                    remote.refresh_adapters()
+                    self.assertTrue(remote.sid)
+                    self.assertIs(remote.capabilities["telemetry"], True)
+
+    def test_transport_classification_and_udp_route_selection(self):
+        for ip, expected in (("127.0.0.2", "loopback"), ("::1", "loopback"), ("100.64.0.2", "tailscale"),
+                             ("fd7a:115c:a1e0::2", "tailscale"), ("fd12::2", "lan"), ("10.0.0.2", "lan")):
+            self.assertEqual(classify_transport(ip), expected)
+        for ip, family in (("192.168.1.2", socket.AF_INET), ("fd12::2", socket.AF_INET6)):
+            with patch("hyperade_hub_gateway.gateway.socket.socket") as factory:
+                with_socket = factory.return_value.__enter__.return_value
+                with_socket.getsockname.return_value = (ip, 54321)
+                self.assertEqual(_lan_source_ip(ip, 18090), ip)
+                factory.assert_called_once_with(family, socket.SOCK_DGRAM)
+                with_socket.connect.assert_called_once_with((ip, 18090))
+                with_socket.send.assert_not_called()
+
+    def test_v1_and_configured_nodes_runtime_fields_and_offline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, key = generate_keypair()
+            peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key), "adapters": ["codex"],
+                    "tailscale_ip": "192.168.1.4", "port": 18090, "drop_enabled": True}
+            endpoint = dict(peer, id="compute", tailscale_ip="100.64.0.3", kind="endpoint", transport="lan",
+                            capabilities={"compute": True, "drop": True})
+            config = self.saved_registry(directory, nodes=[peer, endpoint])
+            with patch.object(RemoteNode, "events", side_effect=self.empty_events):
+                hub = self.gateway(directory, config=config, local_node=UnavailableNode())
+                local, v1, ep = hub.state()["nodes"]
+                self.assertEqual((local["kind"], local["transport"], local["rtt_ms"], local["online"]),
+                                 ("host", "loopback", None, False))
+                self.assertEqual((v1["kind"], v1["transport"], v1["rtt_ms"]), ("host", "lan", None))
+                self.assertEqual(v1["capabilities"], {"compute": False, "agents": False, "drop": False, "telemetry": True})
+                self.assertEqual((ep["kind"], ep["transport"]), ("endpoint", "lan"))
+                self.assertEqual(ep["capabilities"], {"compute": True, "agents": False, "drop": False, "telemetry": False})
+                self.assertNotIn("compute", ep)
+                self.assertEqual(json.loads(config.read_bytes())["nodes"][0], peer)
+                hub.close()
+
+    def test_local_only_and_demo_runtime_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = Mock(node_id="local", drop_enabled=True)
+            app.name = "Embedded"
+            app.health.return_value = {"adapters": {"codex": {"id": "codex"}}, "extensions": {}}
+            hub = self.gateway(directory, local_node=EmbeddedNode(app))
+            local, = hub.state()["nodes"]
+            self.assertEqual((local["kind"], local["transport"], local["rtt_ms"], local["online"]),
+                             ("host", "loopback", 0.0, True))
+            self.assertEqual(local["capabilities"], {"compute": False, "agents": True, "drop": True, "telemetry": True})
+            hub.close()
+        with tempfile.TemporaryDirectory() as directory:
+            demo = self.gateway(directory, demo=True)
+            for row, latency in zip(demo.state()["nodes"], (("workstation-1", "loopback", 0.0),
+                                                           ("laptop-2", "tailscale", 2.4)), strict=True):
+                self.assertEqual((row["id"], row["transport"], row["rtt_ms"]), latency)
+                self.assertEqual(row["kind"], "host")
+                self.assertEqual(row["capabilities"], {"compute": False, "agents": True, "drop": True, "telemetry": True})
+            demo.close()
+
+    def test_remote_rtt_and_safe_status_projection(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(RemoteNode, "events", side_effect=self.empty_events):
+            _, key = generate_keypair()
+            peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key), "adapters": ["codex"],
+                    "tailscale_ip": "100.64.0.2", "port": 18090, "drop_enabled": False}
+            hub = self.gateway(directory, config=self.saved_registry(directory, nodes=[peer]), local_node=UnavailableNode())
+            remote = hub.remote["desk"]
+            compute = {"provider": "local", "gpu_name": "GPU", "vram_used_mb": 20, "vram_total_mb": 24,
+                       "model_id": "model-1", "tok_s": 2.2, "openai_proxy_ready": True, "bound_consumers": ["local"]}
+            status = {"node_id": "desk", "public_key": peer["public_key"], "adapters": {"codex": {}},
+                      "drop_enabled": True, "capabilities": {"compute": True, "agents": False, "telemetry": False,
+                                                            "drop": False, "extra": True},
+                      "compute": dict(compute, extra="not published")}
+            remote._set_connected(True)
+            with (patch.object(remote, "request", return_value=reply(status)),
+                  patch("hyperade_hub_gateway.remote.time.perf_counter", side_effect=(1, 1.00244))):
+                remote.refresh_adapters()
+            row = hub.state()["nodes"][1]
+            self.assertEqual((row["transport"], row["online"], row["rtt_ms"]), ("tailscale", True, 2.4))
+            self.assertEqual(row["capabilities"], {"compute": True, "agents": False, "drop": True, "telemetry": True})
+            self.assertEqual(row["compute"], compute)
+            row["compute"]["bound_consumers"].clear()
+            self.assertEqual(remote.compute, compute)
+            with patch.object(remote, "request", return_value=reply(dict(
+                    status, capabilities={"agents": 0}, compute={"vram_used_mb": True, "tok_s": -1,
+                    "bound_consumers": [{"invalid": True}], "openai_proxy_ready": 1, "provider": "bad\nvalue"}))):
+                remote.refresh_adapters()
+            row = hub.state()["nodes"][1]
+            self.assertNotIn("compute", row)
+            self.assertEqual(row["capabilities"], {"compute": False, "agents": True, "drop": True, "telemetry": True})
+            remote._set_connected(False)
+            self.assertIsNone(remote.rtt_ms)
+            self.assertIsNone(hub.state()["nodes"][1]["rtt_ms"])
+            hub.close()
 
 
 class RemoteTests(unittest.TestCase):

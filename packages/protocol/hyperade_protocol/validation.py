@@ -16,6 +16,7 @@ _KEY = re.compile(r"^ed25519:[A-Za-z0-9+/=]{43,44}$")
 _IP = re.compile(r"[0-9A-Fa-f:.]+")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _CIDR = re.compile(r"^(?:[0-9.]+/(?:[0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$")
+_LAN_PREFIXES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
 _UTC = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z$")
 
 
@@ -114,11 +115,12 @@ def validate_node_id(value: object) -> str:
 def validate_adapter_id(value: object) -> str:
     return _text(value, "adapter ID", _NODE_ID)
 
+
 def validate_nodes_registry(value: object) -> NodesRegistry:
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:
         raise ValueError("schema must be integer 1")
-    hub = _record(registry["hub"], "hub", "ingress_mode", "listen allowed_cidrs cloudflare_access")
+    hub = _record(registry["hub"], "hub", "ingress_mode", "listen allowed_cidrs lan_pair_cidrs cloudflare_access")
     if hub["ingress_mode"] not in ("tailscale-direct", "cloudflare-access"):
         raise ValueError("invalid ingress_mode")
     if "listen" in hub:
@@ -128,6 +130,13 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
             raise ValueError("allowed_cidrs must be an array")
         for cidr in hub["allowed_cidrs"]:
             ipaddress.ip_network(_text(cidr, "CIDR", _CIDR))
+    if "lan_pair_cidrs" in hub:
+        if not isinstance(hub["lan_pair_cidrs"], list):
+            raise ValueError("lan_pair_cidrs must be an array")
+        for cidr in hub["lan_pair_cidrs"]:
+            network = ipaddress.ip_network(_text(cidr, "LAN pairing CIDR", _CIDR))
+            if not any(network.version == lan.version and network.subnet_of(lan) for lan in _LAN_PREFIXES):
+                raise ValueError("lan_pair_cidrs must contain only RFC1918 or ULA networks")
     if "cloudflare_access" in hub:
         access = _record(hub["cloudflare_access"], "cloudflare_access", "enabled issuer aud owner_email")
         if type(access["enabled"]) is not bool:
@@ -139,7 +148,8 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
         raise ValueError("nodes must be an array")
     seen: set[str] = set()
     for raw in registry["nodes"]:
-        node = _record(raw, "node", "id name tailscale_ip port public_key adapters drop_enabled", "icon")
+        node = _record(raw, "node", "id name tailscale_ip port public_key adapters drop_enabled",
+                       "icon kind transport capabilities")
         node_id = validate_node_id(node["id"])
         if node_id in seen:
             raise ValueError("duplicate node ID")
@@ -157,6 +167,14 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
             validate_adapter_id(adapter)
         if type(node["drop_enabled"]) is not bool:
             raise ValueError("drop_enabled must be boolean")
+        if "kind" in node and node["kind"] not in ("host", "endpoint"):
+            raise ValueError("invalid persistent node kind")
+        if "transport" in node and node["transport"] not in ("loopback", "lan", "tailscale"):
+            raise ValueError("invalid persistent node transport")
+        if "capabilities" in node:
+            caps = _record(node["capabilities"], "capabilities", "", "compute agents drop telemetry")
+            if any(type(item) is not bool for item in caps.values()):
+                raise ValueError("node capabilities must be booleans")
     return cast(NodesRegistry, registry)
 
 

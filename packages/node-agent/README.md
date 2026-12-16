@@ -27,6 +27,17 @@ single-node use, construct `NodeApp()` and call it directly; no listener or
 remote handshake is needed. Call `close()` at shutdown. With `NodeServer`,
 call `shutdown()` from outside the serving thread and then `server_close()`.
 
+For direct pairing on a trusted LAN, bind to the Node's LAN IP explicitly and
+add the Hub source network with `--allow-cidr` (repeatable; does not replace the
+default allowlist or change the listener). For example:
+
+```powershell
+python -B scripts/hyperade.py node --node-id desk --host 192.168.1.25 --allow-cidr 192.168.1.0/24 --print-pair-code
+```
+
+The Hub must separately opt in with `hub.lan_pair_cidrs`. Direct HTTP does not
+provide transport encryption.
+
 Use a private, trusted local state directory (`--data-dir`) per process/node.
 Incoming files go to `<data-dir>/drop` (created if missing when Drop is enabled).
 Override with `--drop-dir` only for a dedicated, trusted receive directory.

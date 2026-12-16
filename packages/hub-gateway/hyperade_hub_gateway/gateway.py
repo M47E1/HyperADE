@@ -4,6 +4,7 @@ import http.client
 import ipaddress
 import os
 import re
+import socket
 import tempfile
 from collections import deque
 from contextlib import closing, nullcontext
@@ -45,7 +46,7 @@ from .extensions import HubExtensions
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
 from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
-                     valid_media_mime)
+                     snapshot_capabilities, snapshot_compute, valid_media_mime)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 
@@ -65,6 +66,37 @@ def _drop_enabled(node):
     if isinstance(node, EmbeddedNode):
         return bool(node.app.drop_enabled)
     return bool(getattr(node, "drop_enabled", False))
+
+
+def classify_transport(ip):
+    """Label a literal address; this does not authorize direct pairing."""
+    address = ipaddress.ip_address(ip)
+    if address.is_loopback:
+        return "loopback"
+    return "tailscale" if is_allowed_ip(str(address), TAILNET) else "lan"
+
+
+def _lan_source_ip(ip, port):
+    family = socket.AF_INET6 if ipaddress.ip_address(ip).version == 6 else socket.AF_INET
+    # UDP connect selects the outgoing interface without sending any data.
+    with socket.socket(family, socket.SOCK_DGRAM) as route:
+        route.connect((ip, port))
+        return route.getsockname()[0]
+
+
+def _node_state(row, *, transport, rtt_ms, configured=None, reported=None, compute=None):
+    kind = row.get("kind", "host")
+    caps = {"compute": compute is not None, "agents": bool(row["adapters"]), "drop": row["drop_enabled"],
+            "telemetry": False}
+    caps.update(snapshot_capabilities(configured))
+    caps.update(snapshot_capabilities(reported))
+    caps["drop"] = row["drop_enabled"]
+    if kind == "host":
+        caps["telemetry"] = True
+    row.update(kind=kind, transport=transport, capabilities=caps, rtt_ms=rtt_ms)
+    if compute is not None:
+        row["compute"] = compute
+    return row
 
 
 class EventLog:
@@ -130,7 +162,8 @@ class EventLog:
 
 class Gateway:
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
-                 discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None):
+                 discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None,
+                 lan_source_ip=_lan_source_ip):
         self._started_at = datetime.now(timezone.utc)
         data = Path(os.path.abspath(data_dir))
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -145,12 +178,14 @@ class Gateway:
         self.registry = validate_nodes_registry(registry)
         cfg = registry["hub"]
         self.networks = tuple(map(ipaddress.ip_network, cfg.get("allowed_cidrs", DEFAULT_ALLOWED_CIDRS)))
+        self._lan_networks = tuple(map(ipaddress.ip_network, cfg.get("lan_pair_cidrs", ())))
         self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
         self._closing = False
         self.demo_mode, self.discover, self.pair = demo, discover, pair
+        self._lan_source_ip = lan_source_ip
         self._ext_dirs = tuple(ext_dirs or ())
         self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
         self.local_id = validate_node_id(getattr(local_node, "node_id", "local"))
@@ -268,20 +303,39 @@ class Gateway:
         peers = self._peers()
         remote = self.remote.copy()
         demo = self.demo_mode
-        local_adapters = [] if demo else (list(self.local.adapters.values()) if isinstance(self.local, EmbeddedNode)
-                                          else list(self.local.adapters))
-        local_extensions = {} if demo else getattr(self.local, "extensions", {})
-        nodes = ([{"id": node.node_id, "name": node.name, "adapters": list(node.adapters), "drop_enabled": _drop_enabled(node),
-                   "extensions": {}, "online": True}
-                   for node in self.simulated.values()] if demo else
-                 [{"id": self.local_id, "name": self.local.name, "adapters": local_adapters,
-                   "drop_enabled": _drop_enabled(self.local),
-                   "online": not isinstance(self.local, UnavailableNode),
-                   "extensions": local_extensions if isinstance(local_extensions, dict) else {}},
-                  *(dict(row, adapters=list(remote[row["id"]].adapters.values()),
-                         drop_enabled=_drop_enabled(remote[row["id"]]),
-                         online=remote[row["id"]].connected,
-                         extensions=deepcopy(remote[row["id"]].extensions)) for row in peers if row["id"] in remote)])
+        if demo:
+            nodes = [_node_state(
+                {"id": node.node_id, "name": node.name, "adapters": list(node.adapters),
+                 "drop_enabled": _drop_enabled(node), "extensions": {}, "online": True},
+                transport="loopback" if node.node_id == "workstation-1" else "tailscale",
+                rtt_ms=0.0 if node.node_id == "workstation-1" else 2.4)
+                for node in self.simulated.values()]
+        else:
+            local = self.local
+            local_row = next((row for row in self.registry["nodes"] if row["id"] == self.local_id), {})
+            if isinstance(local, EmbeddedNode):
+                health = local.app.health()
+                adapters, extensions = list(health["adapters"].values()), health.get("extensions", {})
+            else:
+                health = {"capabilities": getattr(local, "capabilities", None), "compute": getattr(local, "compute", None)}
+                adapters, extensions = list(local.adapters), getattr(local, "extensions", {})
+            online = not isinstance(local, UnavailableNode)
+            nodes = [_node_state(
+                {"id": self.local_id, "name": local.name, "adapters": adapters,
+                 "kind": local_row.get("kind", "host"), "drop_enabled": _drop_enabled(local),
+                 "online": online, "extensions": extensions if isinstance(extensions, dict) else {}},
+                transport="loopback", rtt_ms=0.0 if online else None,
+                configured=local_row.get("capabilities"), reported=health.get("capabilities"),
+                compute=snapshot_compute(health.get("compute")))]
+            for row in peers:
+                if (node := remote.get(row["id"])) is None:
+                    continue
+                online = node.connected
+                nodes.append(_node_state(dict(row, adapters=list(node.adapters.values()), drop_enabled=_drop_enabled(node),
+                                              online=online, extensions=deepcopy(node.extensions)),
+                                         transport=row.get("transport") or classify_transport(row["tailscale_ip"]),
+                                         rtt_ms=node.rtt_ms if online else None, configured=row.get("capabilities"),
+                                         reported=node.capabilities, compute=deepcopy(node.compute)))
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
                      "nodes": nodes, "demo_mode": demo, "event_cursor": event_cursor}
@@ -351,32 +405,46 @@ class Gateway:
             if not isinstance(target, dict):
                 raise AdapterError(400, "invalid_request", "Expected a peer object")
             ip, port, code = target.get("tailscale_ip"), target.get("port", 18090), request.get("code")
-            if (not is_allowed_ip(ip, TAILNET) or type(port) is not int or not 1024 <= port <= 65535
+            tailnet = is_allowed_ip(ip, TAILNET)
+            if (not (tailnet or is_allowed_ip(ip, self._lan_networks))
+                    or type(port) is not int or not 1024 <= port <= 65535
                     or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)):
-                raise ValueError("Expected a tailnet IP, node port and six-digit code")
+                raise ValueError("Expected a tailnet or explicitly allowed LAN IP, node port and six-digit code")
             ip = str(ipaddress.ip_address(ip))
             if any(n["tailscale_ip"] == ip and n["port"] == port for n in self.registry["nodes"]):
                 return reply({"error": "node_already_paired"}, 409)
-            status = self.discover_nodes()
-            local = status["self"]
-            if not local:
-                return reply({"error": "tailscale_unavailable"}, 503)
+            if tailnet:
+                transport, options = "tailscale", {}
+                local = self.discover_nodes()["self"]
+                if not local:
+                    return reply({"error": "tailscale_unavailable"}, 503)
+                source_ip = local["tailscale_ip"]
+            else:
+                transport, options = "lan", {"allowed_cidrs": self._lan_networks}
+                try:
+                    source_ip = self._lan_source_ip(ip, port)
+                except OSError as exc:
+                    raise ValueError("No LAN route to the peer") from exc
+                if (not is_allowed_ip(source_ip, self._lan_networks) or classify_transport(source_ip) != "lan"
+                        or ipaddress.ip_address(source_ip).version != ipaddress.ip_address(ip).version):
+                    raise ValueError("Hub source IP must be inside an explicitly allowed LAN network")
+                source_ip = str(ipaddress.ip_address(source_ip))
             try:
                 self.seed = bytes.fromhex(current(self.seed_path))
                 self.public = public_key_from_seed(self.seed)
             except FileNotFoundError:
                 write_private(self.seed_path, self.seed.hex().encode("ascii"))
-            peer = self.pair(ip, port, code, self._self(local["tailscale_ip"]))
+            peer = self.pair(ip, port, code, self._self(source_ip), **options)
             if peer["id"] in {self.local_id, *self.remote}:
                 return reply({"error": "node_id_already_registered"}, 409)
             # The schema's full allowlist permits discovery, not a capability claim.
-            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False)
+            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False, kind="host", transport=transport)
             registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
             self._save_registry(registry)
             with self.lock:
                 self.registry = registry
                 self._connect(row)
-            return reply({"paired": True, "peer": peer}, 201)
+            return reply({"paired": True, "peer": peer, "transport": transport}, 201)
 
     def _save_registry(self, registry):
         self.config.parent.mkdir(parents=True, exist_ok=True)
