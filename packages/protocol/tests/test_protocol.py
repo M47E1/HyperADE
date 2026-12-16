@@ -258,6 +258,8 @@ class ValidationTests(unittest.TestCase):
                 self.assertEqual(p.validate_nodes_registry(value), value)
         node["capabilities"] = {}
         self.assertEqual(p.validate_nodes_registry(value), value)
+        node["hub_id"] = "hub-" + "a" * 24
+        self.assertEqual(p.validate_nodes_registry(value), value)
 
     def test_lan_pair_cidrs_is_independent_and_strict(self):
         value = registry()
@@ -290,7 +292,7 @@ class ValidationTests(unittest.TestCase):
                       {"capabilities": []}, {"capabilities": None}, {"capabilities": {"gpu": True}},
                       {"capabilities": {"compute": 1}}, {"capabilities": {"agents": "false"}},
                       {"capabilities": {"drop": 0}}, {"capabilities": {"telemetry": None}},
-                      {"compute": {}}, {"ephemeral": {}}):
+                      {"compute": {}}, {"ephemeral": {}}, {"hub_id": None}, {"hub_id": "wrong/id"}):
             value = registry()
             value["nodes"][0].update(patch)
             with self.subTest(patch=patch), self.assertRaises(ValueError):

@@ -17,6 +17,8 @@ obj/
 
 # Runtime & secrets (never commit)
 nodes.json
+setup.json
+.hyperade-private/
 notify.json
 *.token
 *.key

@@ -56,7 +56,7 @@ class UnavailableNode:
         pass
 
 
-def create_local_node(data, *, adapters=None, ext_dirs=None):
+def create_local_node(data, *, adapters=None, ext_dirs=None, custom_acp=()):
     try:
         package = import_module("hyperade_node_agent")
     except ModuleNotFoundError as exc:
@@ -68,7 +68,7 @@ def create_local_node(data, *, adapters=None, ext_dirs=None):
     # Embedded startup is synchronous; the standalone listener discovers in the background.
     app = package.NodeApp(name=name, data_dir=data / "local-node", drop_dir=data / "drop",
                           allowed_roots=(data / "artifacts",), adapters={} if adapters is None else adapters,
-                          ext_dirs=ext_dirs)
+                          ext_dirs=ext_dirs, embedded=True)
     if adapters is None:
-        app.discover_adapters(skip_agy_permissions=os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1")
+        app.discover_adapters(custom_acp=custom_acp, skip_agy_permissions=os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1")
     return EmbeddedNode(app)

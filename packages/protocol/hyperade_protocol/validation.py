@@ -149,11 +149,13 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
     seen: set[str] = set()
     for raw in registry["nodes"]:
         node = _record(raw, "node", "id name tailscale_ip port public_key adapters drop_enabled",
-                       "icon kind transport capabilities")
+                       "icon kind transport capabilities hub_id")
         node_id = validate_node_id(node["id"])
         if node_id in seen:
             raise ValueError("duplicate node ID")
         seen.add(node_id)
+        if "hub_id" in node:
+            validate_node_id(node["hub_id"])
         _text(node["name"], "name")
         if "icon" in node:
             _text(node["icon"], "icon")

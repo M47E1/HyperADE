@@ -37,13 +37,14 @@ from hyperade_protocol import (
     validate_nodes_registry,
 )
 from hyperade_protocol.extensions import extension_query, extension_subpath
+from hyperade_protocol.listeners import tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
 
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
 from .ephemeral import EphemeralManager, EphemeralNode
-from .extensions import HubExtensions
+from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
 from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
@@ -161,7 +162,7 @@ class EventLog:
                 yield prefix + data + b"\n\n"
 
 
-class Gateway:
+class Gateway(SetupOnboarding):
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
                  discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None,
                  lan_source_ip=_lan_source_ip, ephemeral_endpoint=None, clock=None,
@@ -199,13 +200,17 @@ class Gateway:
                                           heartbeat_timeout_s=heartbeat_timeout_s, grace_period_s=grace_period_s,
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
+        self._init_setup()
         if not demo:
             self._real()
-        self.extensions = HubExtensions(self, self._ext_dirs)
+        self._reload_extensions()
+        if not demo:
+            self._restore_host()
 
     def _real(self):
+        self._load_setup()
         if self.local is None:
-            self.local = create_local_node(self.data, ext_dirs=self._ext_dirs)
+            self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         peers = self._peers()
         if not self.remote:
             try:
@@ -290,14 +295,17 @@ class Gateway:
                                               "payload": {"node_name": client.peer["name"]}})
 
     def _connect(self, row):
-        client = RemoteNode(row, self.local_id, self.seed, on_connection_change=self._remote_connection_changed)
+        # Registry entries without hub_id were paired with the visible local ID.
+        client = RemoteNode(row, row.get("hub_id", self.local_id), self.seed,
+                            on_connection_change=self._remote_connection_changed)
         self.remote[row["id"]] = client
         client.pump = Thread(target=self._pump, args=(row["id"], client.events, client), daemon=True)
         client.pump.start()
 
-    def _self(self, address="127.0.0.1"):
+    def _self(self, address="127.0.0.1", *, pairing=False):
         name = getattr(self.local, "name", "Local node") if self.local is not None else "Local node"
-        return {"id": self.local_id, "name": name, "port": getattr(self, "port", 18089), "tailscale_ip": address,
+        identity = "hub-" + self.public.hex()[:24] if pairing else self.local_id
+        return {"id": identity, "name": name, "port": getattr(self, "port", 18089), "tailscale_ip": address,
                     "public_key": format_public_key(self.public)}
 
     def _peers(self):
@@ -357,8 +365,17 @@ class Gateway:
         return result
 
     def onboarding_qr(self, host=None):
+        with self._setup_lock:
+            return self._onboarding_qr(host)
+
+    def _onboarding_qr(self, host):
         demo = self.demo_mode
         port, bound = getattr(self, "port", 18089), getattr(self, "bound_host", "127.0.0.1")
+        secondary = self._mobile_server if not demo else None
+        secondary_ip = secondary.server_address[0] if secondary else None
+        primary = self._primary
+        if secondary_ip is not None and host in (None, secondary_ip):
+            bound = secondary_ip
         explicit = host is not None
         try:
             listener = ipaddress.ip_address(bound.strip("[]"))
@@ -367,6 +384,9 @@ class Gateway:
         localhost = bound.lower().rstrip(".") == "localhost"
         loopback = localhost or (listener is not None and listener.is_loopback)
         concrete = listener is not None and not (listener.is_loopback or listener.is_unspecified)
+        tail_ip = secondary_ip
+        if not demo and not tail_ip and not explicit and not concrete:
+            tail_ip = tailnet_ipv4(self.local_ip) or self._tail_ip()
         warnings = []
         if demo:
             warnings.append("Demo mode: this QR does not connect to a live node.")
@@ -376,12 +396,10 @@ class Gateway:
             else:
                 fallback = "127.0.0.1" if localhost else bound
                 if loopback or not bound or listener is not None and listener.is_unspecified:
-                    discovered = self.local_ip
-                    if not is_allowed_ip(discovered, TAILNET):
-                        found = self.discover_nodes().get("self") or {}
-                        discovered = found.get("tailscale_ip")
-                    if is_allowed_ip(discovered, TAILNET):
-                        host = discovered
+                    if tail_ip:
+                        host = tail_ip
+                    elif is_allowed_ip(self.local_ip, TAILNET):
+                        host = self.local_ip
                 if host is None:
                     try:
                         build_mobile_connect_url(fallback, port, ticket=None, scheme="http")
@@ -398,12 +416,20 @@ class Gateway:
             warnings.append("Loopback listener cannot accept connections from a separate phone.")
         if explicit and concrete and listener != address:
             warnings.append(f"The hub is bound specifically to {bound} and will not listen on {host}.")
-        if not any(address in network for network in self.networks):
-            warnings.append("allowed_cidrs does not cover the QR target address; check the phone's source IP is allowed.")
         if self.ingress == "cloudflare-access":
             warnings.append("Cloudflare Access ingress still requires authorization; the direct HTTP QR does not include it.")
+        reachable = (not demo and not (address.is_loopback or address.is_unspecified) and not loopback
+                     and (not concrete or listener == address) and self.ingress == "tailscale-direct")
+        if reachable and tuple(map(str, self.networks)) != DEFAULT_ALLOWED_CIDRS:
+            warnings.append("The phone's source IP must be allowed by hub.allowed_cidrs.")
         return dict(url=rendered["url"], svg=rendered["svg"], host=host, port=port, ingress=self.ingress,
-                    bound_host=bound, demo_mode=demo, warnings=warnings)
+                    bound_host=bound, demo_mode=demo, warnings=warnings, reachable_from_phone=reachable,
+                    tailscale_available=tail_ip is not None, tailscale_ip=tail_ip,
+                    mobile_tailscale_enabled=secondary is not None,
+                    mobile_tailscale_configured=self._setup["mobile_tailscale"]["enabled"],
+                    mobile_tailscale_can_enable=bool(not demo and primary and primary.loopback_only
+                                                     and self.ingress == "tailscale-direct"),
+                    **({"error": self._mobile_error or self._setup_error} if self._mobile_error or self._setup_error else {}))
 
     def pair_node(self, request):
         with self.pair_lock:
@@ -442,13 +468,15 @@ class Gateway:
                 self.public = public_key_from_seed(self.seed)
             except FileNotFoundError:
                 write_private(self.seed_path, self.seed.hex().encode("ascii"))
-            peer = self.pair(ip, port, code, self._self(source_ip), **options)
+            identity = self._self(source_ip, pairing=True)
+            peer = self.pair(ip, port, code, identity, **options)
             # Serialize the ID check and publication with ephemeral connects.
             with self.lock, self.ephemeral.cv:
                 if peer["id"] in {self.local_id, *self.remote} or self.ephemeral.get(peer["id"]) is not None:
                     return reply({"error": "node_id_already_registered"}, 409)
                 # The schema's full allowlist permits discovery, not a capability claim.
-                row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False, kind="host", transport=transport)
+                row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False, kind="host", transport=transport,
+                           hub_id=identity["id"])
                 registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
                 self._save_registry(registry)
                 self.registry = registry
@@ -492,13 +520,19 @@ class Gateway:
             return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
 
     def toggle_demo(self, enabled):
-        with self.pair_lock, self.lock:
+        with self._setup_lock, self.pair_lock, self.lock:
             if enabled != self.demo_mode:
                 if not enabled:
                     self._real()
                 self.demo_mode = enabled
                 if enabled:
+                    self._stop_mobile()
+                    self._stop_host()
                     self.ephemeral.enter_demo()
+                else:
+                    self._reload_extensions()
+                    self._restore_host()
+                    self._restore_mobile()
                 self.log.reset()
 
     def require_live_extensions(self):
@@ -614,11 +648,13 @@ class Gateway:
         return node, PREFIX + suffix + ("?" + query if query else "")
 
     def close(self):
-        with self.lock:
+        with self._setup_lock, self.lock:
             if self._closing:
                 return
             self._closing = True
             self.closed.set()
+            self._stop_mobile()
+            self._stop_host()
         with self.log.ready:
             self.log.ready.notify_all()
         self.ephemeral.close()

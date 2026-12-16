@@ -756,7 +756,7 @@ export default function CommanderView() {
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
         epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         onAddNode={() => setPairOpen(true)}/>
-      : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
+      : <div class="empty panel"><a href="#theme">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
     {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
       onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
     {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}

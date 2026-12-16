@@ -79,6 +79,7 @@ class AcpAdapter:
         self.id, self.display_name = validate_adapter_id(adapter_id), display_name
         if exe is None and Path(cli_name).is_absolute():
             exe = cli_name
+        self._launch = cli_name, exe, cli_suffixes
         self.exe = find_cli(cli_name, exe, windows_suffixes=cli_suffixes)
         self.store = history_store if history_store is not None else LocalThreads(
             data_dir or adapter_data(node_id, self.id), workspace_roots)
@@ -93,13 +94,30 @@ class AcpAdapter:
         self.lock, self.submit_lock, self.closed = RLock(), Lock(), False
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
-        self.model_cache = None
+        self.model_cache, self._needs_login = None, False
+
+    def refresh_executable(self):
+        if not self.client.lock.acquire(blocking=False):
+            return
+        try:
+            if not self.closed and self.client.conn is None:
+                name, explicit, suffixes = self._launch
+                self.exe = find_cli(name, explicit, windows_suffixes=suffixes)
+                self.client.argv[0] = self.exe
+        finally:
+            self.client.lock.release()
 
     def health(self):
         conn = self.client.conn
         return {"adapter_id": self.id, "steer_mode": "restart",
                 "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
-                "connected": bool(not self.closed and conn and conn.ready and conn.alive)}
+                "connected": bool(not self.closed and conn and conn.ready and conn.alive),
+                **({"needs_login": True} if self._needs_login else {})}
+
+    def reset_login_status(self):
+        # Discard the cached observation, not the CLI session. The next real
+        # operation can report auth_required again.
+        self._needs_login = False
 
     def list_workspaces(self):
         return list({row["id"]: row for row in self.store.list_workspaces() + self.workspaces.list()}.values())
@@ -163,9 +181,12 @@ class AcpAdapter:
             try:
                 receipt = self._start(req)
             except AdapterError as exc:
+                if exc.code == "auth_required":
+                    self._needs_login = True
                 if req.request_id and exc.code in UNCERTAIN:
                     self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
                 raise
+            self._needs_login = False
             if req.request_id:
                 self.ledger.put(req.request_id, receipt)
             return dict(receipt)

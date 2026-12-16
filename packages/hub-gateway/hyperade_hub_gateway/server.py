@@ -28,6 +28,7 @@ from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SE
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
+from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
 from . import __version__
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
@@ -35,9 +36,17 @@ from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, W
 from .extensions import node_extension_headers
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
+from .setup import SETUP_LIMIT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
+_SETUP_ROUTES = {
+    "/api/setup/state": "GET", "/api/setup/rescan": "POST",
+    "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
+    "/api/mesh/host-node": "GET", "/api/mesh/host-node/enable": "POST",
+    "/api/mesh/host-node/code": "POST", "/api/mesh/host-node/disable": "POST",
+    "/api/onboarding/mobile-access": "POST",
+}
 
 
 def _request_path(raw):
@@ -56,27 +65,47 @@ def _request_path(raw):
     return "/".join(parts)
 
 
-class GatewayServer(ThreadingHTTPServer):
+class GatewayServer(BorrowedListener, ThreadingHTTPServer):
     request_queue_size = 64
 
-    def __init__(self, address, gateway, *, token=None, isolated_token=False):
-        self.gateway, self.browser = gateway, BrowserSessions()
-        self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
-        self.ephemeral_replies = BoundedSemaphore(4)
+    def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None):
+        self.gateway = gateway
+        if primary is not None:
+            if (not tailnet_ipv4(address[0]) or address[1] != primary.server_port
+                    or gateway is not primary.gateway or not primary.loopback_only):
+                raise ValueError("Invalid secondary Tailscale listener")
+            self.browser, self.token = primary.browser, primary.token
+            self._slots, self.drop_spools = primary._slots, primary.drop_spools
+            self.ephemeral_replies = primary.ephemeral_replies
+        else:
+            self.browser = BrowserSessions()
+            self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
+            self.ephemeral_replies = BoundedSemaphore(4)
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
-        super().__init__(address, Handler)
-        gateway.port, gateway.bound_host = self.server_port, address[0]
-        try:
-            self.token = token if token is not None else create(isolated=isolated_token)
-        except BaseException:
-            self.gateway.close()
-            super().server_close()
-            raise
+        super().__init__(address, Handler, borrowed=primary is not None)
+        if not self.borrowed:
+            gateway.port, gateway.bound_host = self.server_port, address[0]
+            try:
+                self.token = token if token is not None else create(isolated=isolated_token)
+                gateway.attach_primary(self)
+            except BaseException:
+                self.server_close()
+                raise
+
+    @property
+    def loopback_only(self):
+        return ipaddress.ip_address(self.server_address[0]).is_loopback
+
+    def mobile_listener(self, ip):
+        return GatewayServer((ip, self.server_port), self.gateway, primary=self)
 
     def server_close(self):
-        self.gateway.close()
-        super().server_close()
+        try:
+            if not self.borrowed:
+                self.gateway.close()
+        finally:
+            super().server_close()
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -153,6 +182,10 @@ class Handler(BaseHTTPRequestHandler):
         bound = getattr(bound, "ipv4_mapped", None) or bound
         if not any(peer in network for network in gateway.networks):
             return None
+        if getattr(getattr(self, "server", None), "borrowed", False) is True:
+            if (self.server.listener_closed.is_set() or not tailnet_ipv4(str(peer))
+                    or host not in (str(bound), f"{bound}:{self.server.server_port}")):
+                return None
         if self._one("Sec-Fetch-Site") == "cross-site":
             return None
         origin = self._one("Origin")
@@ -165,6 +198,8 @@ class Handler(BaseHTTPRequestHandler):
         return peer
 
     def _ephemeral_ingress(self, gateway):
+        if self.server.borrowed:
+            return self._ingress(gateway) if self._one("Origin") is None else None
         peer = ipaddress.ip_address(self.client_address[0])
         peer = getattr(peer, "ipv4_mapped", None) or peer
         host = self._one("Host", "")
@@ -291,6 +326,8 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
+            if path in _SETUP_ROUTES:
+                return self._setup_route(method, path, url, loop and scoped is None)
             return self._dispatch(method, path, url, scoped=scoped)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
@@ -302,6 +339,41 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except (OSError, http.client.HTTPException):
             self._deny(502, "request_failed")
+
+    def _setup_route(self, method, path, url, owner_on_loopback):
+        hub = self.server.gateway
+        if not owner_on_loopback:
+            return self._deny(403, "local_setup_only")
+        if self.command == "HEAD" or method != _SETUP_ROUTES[path]:
+            return self._deny(405, "method_not_allowed")
+        if url.query or url.path != path:
+            return self._deny(400, "invalid_request")
+        try:
+            if method == "GET":
+                result = hub.setup_state() if path == "/api/setup/state" else hub.host_node_state()
+            else:
+                if self._length():
+                    self._require_json()
+                payload = object_body(self._body(SETUP_LIMIT) or b"{}")
+                if path == "/api/setup/rescan":
+                    if payload:
+                        raise ValueError("Unexpected rescan payload")
+                    result = hub.setup_rescan()
+                elif path == "/api/setup/custom-acp":
+                    result = hub.setup_custom_acp(payload)
+                elif path == "/api/setup/ext-dirs":
+                    result = hub.setup_ext_dirs(payload)
+                elif path == "/api/onboarding/mobile-access":
+                    result = hub.mobile_access(payload)
+                else:
+                    result = hub.host_node_action(path.rsplit("/", 1)[1], payload)
+        except AdapterError as exc:
+            self.close_connection = True
+            return self._send(reply({"error": exc.code, "message": exc.message}, exc.status))
+        except ValueError:
+            self.close_connection = True
+            return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
+        return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None):
         hub = self.server.gateway
@@ -332,7 +404,8 @@ class Handler(BaseHTTPRequestHandler):
                 cursors = seq + ([last] if seq and last else [])
                 if len(seq) > 1 or any(not re.fullmatch(r"[0-9]{1,20}", x) for x in cursors):
                     raise ValueError("Invalid event cursor")
-                stream = hub.log.read(max(map(int, cursors), default=None), hub.closed)
+                stream = hub.log.read(max(map(int, cursors), default=None),
+                                      self.server.listener_closed if self.server.borrowed else hub.closed)
                 self.close_connection = True
                 self.send_response(200)
                 for k, v in {"Content-Type": SSE, "Cache-Control": "no-store", "Connection": "close",

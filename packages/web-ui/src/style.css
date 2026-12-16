@@ -98,12 +98,12 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
  .is-topology .edition{top:50%;transform:translateY(-50%)}
  .is-topology .edition b{font-size:clamp(36px,5.8vh,62px)}
  .is-topology .statusline{flex:none;height:clamp(22px,3vh,30px)}
- .is-topology .topology{flex:1;min-height:0;overflow:hidden;grid-template-rows:minmax(0,1fr);align-items:stretch}
+ .is-topology .topology{flex:1;min-height:min-content;overflow:hidden;grid-template-rows:minmax(min-content,1fr);align-items:stretch}
  .is-topology .device-col{min-height:0;gap:clamp(5px,.75vh,9px)}
  .is-topology .device-col>:not(.unit,.slot-card){flex:none}
  .is-topology .section-label{height:clamp(14px,2vh,21px);margin:0}
  .is-topology .device{padding-bottom:3px}
- .is-topology .unit.strip{flex:1 1 auto}
+ .is-topology .unit.strip{flex:1 1 auto;min-height:max-content}
  .is-topology .unit-code{width:fit-content}
  .is-topology .unit.stage{flex:1.95 1 auto;min-height:max-content}
  .is-topology .strip .unit-copy{padding-block:5px;padding-right:105px}
@@ -411,7 +411,6 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
 @media(min-width:891px) and (max-height:760px){
  .is-topology .device-col{gap:4px}
  .is-topology .device-col .section-label{margin-top:0}
- .is-topology .device-col .unit.strip{min-height:52px}
  .is-topology .device-col .strip .unit-copy{padding-block:3px}
  .is-topology .device-col .slot-card{min-height:44px}
  .is-topology .device-col .slot-bar{min-height:36px;padding-block:4px}

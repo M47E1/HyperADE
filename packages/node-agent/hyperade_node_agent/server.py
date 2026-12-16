@@ -14,6 +14,8 @@ from hyperade_drop import ChunkInput, DropError
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, HEARTBEAT_INTERVAL, encode_json
 
+from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
+
 from .app import MAX_MEDIA
 from .routes import chunk_args, dispatch, json_body, json_reply, number, split_target
 
@@ -21,6 +23,11 @@ from .routes import chunk_args, dispatch, json_body, json_reply, number, split_t
 class _TransportAuthError(AdapterError):
     def __init__(self):
         super().__init__(401, "unauthorized", "Authentication failed")
+
+
+def _node_id(app):
+    return getattr(app, "mesh_node_id", app.node_id)
+
 
 class _HeaderBudget:
     def __init__(self, stream):
@@ -122,7 +129,7 @@ class _Handler(BaseHTTPRequestHandler):
         app = self.server.app
 
         def revoked():
-            return app._sessions.get(session_id) is None
+            return self.server.listener_closed.is_set() or app._sessions.get(session_id) is None
 
         try:
             frames = app.events.frames(since, HEARTBEAT_INTERVAL, stop_when=revoked)
@@ -140,7 +147,7 @@ class _Handler(BaseHTTPRequestHandler):
                     break
                 if frame is None:
                     frame = b"event: heartbeat\ndata: " + encode_json(
-                        {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": app.node_id,
+                        {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": _node_id(app),
                          "adapter_id": "codex", "payload": {}}) + b"\n\n"
                 self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
             if revoked():
@@ -166,7 +173,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(body) != length:
             raise ValueError("Incomplete body")
         if public and not post:
-            return self._json(200, app.public_health())
+            return self._json(200, dict(app.public_health(), node_id=_node_id(app)))
         if public and parts == ["pair"]:
             payload = json_body(body)
             if payload.keys() != {"code", "peer"}:
@@ -186,7 +193,7 @@ class _Handler(BaseHTTPRequestHandler):
         # Only the existing adapter health diagnostic can use legacy signatures.
         peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
         if not post and parts == ["status"] and not query:
-            return self._json(200, app.health())
+            return self._json(200, dict(app.health(), node_id=_node_id(app)))
         session_id = self.headers.get(HEADER_SESSION_ID)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
             return self._stream(number(query["since"], 20) if "since" in query else None, session_id)
@@ -221,12 +228,14 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-class NodeServer(ThreadingHTTPServer):
-    def __init__(self, app, host="127.0.0.1", port=18090):
+class NodeServer(BorrowedListener, ThreadingHTTPServer):
+    def __init__(self, app, host="127.0.0.1", port=18090, *, owns_app=True):
+        if not owns_app and (not tailnet_ipv4(host) or type(port) is not int or not 1024 <= port <= 65535):
+            raise ValueError("Embedded Node requires a Tailscale IPv4 and a valid port")
         self.app, self._slots = app, BoundedSemaphore(64)
         if ":" in host:
             self.address_family = socket.AF_INET6
-        super().__init__((host, port), _Handler)
+        super().__init__((host, port), _Handler, borrowed=not owns_app)
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
@@ -247,4 +256,7 @@ class NodeServer(ThreadingHTTPServer):
         try:
             super().server_close()
         finally:
-            self.app.close()
+            if self.borrowed:
+                self.app.events.wake()
+            else:
+                self.app.close()

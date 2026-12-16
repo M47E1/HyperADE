@@ -243,6 +243,7 @@ export interface ThemeConfig {
   wallpaper_url?: string | null;
   wallpapers?: Partial<Record<Preset, string | null>>;
   node_icons?: Record<string, string>;
+  agent_descriptions?: Record<string, string>;
 }
 export const wallpaperFor = (theme: ThemeConfig, preset = theme.preset) => theme.wallpapers?.[preset] ?? theme.wallpaper_url;
 export type ThemeUploadKind = 'wallpaper' | `wallpaper_${Preset}` | 'node_icon';
@@ -351,4 +352,11 @@ export interface OnboardingQrResponse {
   bound_host: string;
   demo_mode: boolean;
   warnings: string[];
+  reachable_from_phone: boolean;
+  tailscale_available: boolean;
+  tailscale_ip: string | null;
+  mobile_tailscale_enabled: boolean;
+  mobile_tailscale_configured: boolean;
+  mobile_tailscale_can_enable: boolean;
+  error?: string;
 }

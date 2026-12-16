@@ -1,7 +1,8 @@
 import { lazy, Suspense } from 'preact/compat';
-import { useState } from 'preact/hooks';
+import { useEffect, useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
+import { createDesktopShortcut, isNative } from '../native';
 import { getState, mutateTheme, refreshExtensions, useStore } from '../state';
 import { commercial, presets, spriteFamily, spriteModels } from '../types';
 import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
@@ -9,6 +10,7 @@ import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw, Smartphone } from '../IconsExtra';
+import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
 import './theme.css';
 
@@ -16,6 +18,7 @@ const QrModal = lazy(() => import('./QrModal'));
 
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
+const shortcutEvent = 'hyperade:shortcut';
 
 export default function ThemeView() {
   const theme = useStore(state => state.theme);
@@ -33,9 +36,20 @@ export default function ThemeView() {
   const [qrOpen, setQrOpen] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [shortcut, setShortcut] = useState<{ ok: boolean; message: string }>();
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
   const disabled = !ready || busy;
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
+
+  useEffect(() => {
+    if (!isNative()) return;
+    function onShortcut(event: Event) {
+      const detail = (event as CustomEvent).detail;
+      if (typeof detail?.ok === 'boolean' && typeof detail?.message === 'string') setShortcut(detail);
+    }
+    window.addEventListener(shortcutEvent, onShortcut);
+    return () => window.removeEventListener(shortcutEvent, onShortcut);
+  }, []);
 
   async function change(operation: () => Promise<Partial<ThemeConfig>>, message: string) {
     if (disabled) return;
@@ -62,9 +76,18 @@ export default function ThemeView() {
 
   return <section class="theme-page stack">
     <div class="row spread wrap">
-      <PageHeading index="THEME / VISUAL SYSTEM" title="主题外观与系统配置">切换作战室配色、壁纸、多渠道通知、扫码接入与扩展插件。</PageHeading>
-      <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>手机扫码接入</button>
+      <PageHeading index="LOCAL SETUP / SYSTEM" title="本机接入与系统配置">接入本机 Agent、外部插件和手机，再按需调整界面与通知。</PageHeading>
+      <div class="row wrap">
+        <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>手机扫码接入</button>
+        {isNative() && <button type="button" onClick={() => {
+          setShortcut(undefined);
+          try { createDesktopShortcut(); }
+          catch { setShortcut({ ok: false, message: '未能联系桌面端，请重新打开 HyperADE 后再试。' }); }
+        }}>创建桌面快捷方式</button>}
+      </div>
     </div>
+    {shortcut && <Notice error={!shortcut.ok}>{shortcut.message}</Notice>}
+    <SetupPanel ready={ready} demo={demo}/>
     {readError && <Notice error>{readError}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
@@ -151,7 +174,7 @@ export default function ThemeView() {
     <section class="panel stack">
       <header class="row spread wrap"><h2>扩展 API v1</h2>{!demo && <RefreshButton disabled={extensionsLoading || !ready}
         onClick={() => void refreshExtensions()}><RefreshCw size={13}/>{extensionsLoading ? '读取中…' : '重新读取'}</RefreshButton>}</header>
-      {demo ? <Notice>LIVE DEMO 不加载真实扩展。</Notice> : <>
+      {demo ? <Notice>示范会话不加载真实扩展。</Notice> : <>
         {extensionsError && <Notice error>{extensionsError}</Notice>}
         {extensions.length ? <div class="extension-table"><table><thead><tr><th>扩展</th><th>目标 / 插槽</th><th>状态</th></tr></thead>
           <tbody>{extensions.map((ext,index) => <tr key={ext.id + '/' + index}>

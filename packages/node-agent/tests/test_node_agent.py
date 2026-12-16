@@ -11,7 +11,8 @@ from contextlib import redirect_stderr
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
-from threading import Event, Lock, Thread
+from threading import Event, Lock, RLock, Thread
+from types import SimpleNamespace
 from time import monotonic, sleep
 from unittest.mock import Mock, patch
 
@@ -89,6 +90,113 @@ class DummyAdapter:
 
 
 class NodeAgentTest(unittest.TestCase):
+    def test_drop_receipt_projection_preserves_the_internal_receipt(self):
+        from hyperade_node_agent.routes import dispatch
+
+        model = {"node_id": "local", "session_id": "a" * 32, "received": 12}
+        app = Mock(mesh_node_id="host-peer", drop_init=Mock(return_value=(201, model)),
+                   drop_status=Mock(return_value=(200, model)), drop_finish=Mock(return_value=(201, model)))
+        for op in ("init", "status", "finish"):
+            with self.subTest(op=op):
+                body = encode_json({"session_id": model["session_id"]})
+                local = dispatch(app, "POST", ["drop", op], {}, {}, body)
+                remote = dispatch(app, "POST", ["drop", op], {}, {}, body, remote_peer="controller")
+                self.assertEqual(decode_json(local[2]), model)
+                self.assertEqual(decode_json(remote[2]), dict(model, node_id="host-peer"))
+                self.assertEqual(model["node_id"], "local")
+
+    def test_rescan_discards_stale_acp_auth_observation(self):
+        from hyperade_adapter_acp.adapter import AcpAdapter
+
+        adapter = AcpAdapter.__new__(AcpAdapter)
+        adapter.id, adapter.exe, adapter.closed = "agy-acp", sys.executable, False
+        adapter.client = SimpleNamespace(conn=None)
+        adapter._needs_login = True
+        app = NodeApp.__new__(NodeApp)
+        app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+        app._retired = set()
+        app._adapters, app._health = {"agy-acp": adapter}, {"agy-acp": {"online": True}}
+        app._discover_adapters = Mock()
+
+        def status(rows):
+            return next(row["status"] for row in rows if row["id"] == "agy-acp")
+
+        self.assertEqual(status(app.diagnose_adapters()), "needs_login")
+        self.assertEqual(status(app.rescan_adapters()), "ready")
+        self.assertIs(app._adapters["agy-acp"], adapter)
+        self.assertFalse(adapter._needs_login)
+
+    def test_diagnostics_and_serial_rescans_keep_turn_and_workspace_state(self):
+        import builtins
+        import hyperade_adapter_acp.adapter as acp_impl
+        from hyperade_adapter_codex import CodexAdapter
+        from hyperade_node_agent.discovery import diagnostics
+
+        entered, release = Event(), Event()
+
+        class LiveAdapter(DummyAdapter):
+            def start_turn(self, req):
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Test never released turn")
+                return super().start_turn(req)
+
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {
+                "HYPERADE_ENABLE_ADAPTERS": "",
+                "HYPERADE_ACP_CUSTOM": '[{"id":"env-acp","display_name":"Env","command":"missing-env","args":[]}]',
+        }):
+            root = Path(folder).resolve()
+            live = LiveAdapter(root / "example.pdf", "agy-acp")
+            with patch("hyperade_adapter_codex.adapter.find_cli", return_value=None):
+                codex = CodexAdapter(node_id="local")
+            app = NodeApp(data_dir=root, adapters={"agy-acp": live, "codex": codex})
+            self.addCleanup(app.close)
+            app._workspaces["agy-acp"] = [str(root)]
+            stored = app._workspaces
+            custom = [{"id": "my-acp", "display_name": "Mine", "command": "agent-tool", "args": ["--acp"]}]
+            login = Mock(health=Mock(return_value={"online": True, "needs_login": True}))
+            self.assertEqual(diagnostics({"codex": login}, ())[0]["status"], "needs_login")
+            real_open = builtins.open
+            real_os_open = os.open
+
+            def protect(fn):
+                def guarded(file, *args, **kwargs):
+                    if isinstance(file, (str, bytes, os.PathLike)):
+                        name = Path(os.fsdecode(file)).name.lower()
+                        if name in (".claude.json", "auth.json") or name.startswith("state_5.sqlite"):
+                            self.fail("Diagnostics opened a private CLI file")
+                    return fn(file, *args, **kwargs)
+                return guarded
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                turn = pool.submit(app.start_turn, "agy-acp", {"thread_id": "thread/one", "prompt": "hello"})
+                try:
+                    self.assertTrue(entered.wait(2))
+                    with patch("builtins.open", side_effect=protect(real_open)),                             patch("io.open", side_effect=protect(real_open)),                             patch("os.open", side_effect=protect(real_os_open)),                             patch.object(acp_impl, "find_cli", side_effect=lambda name, *a, **k:
+                                         sys.executable if name == "agent-tool" else None),                             patch("hyperade_adapter_codex.adapter.find_cli", return_value=sys.executable):
+                        results = [pool.submit(app.rescan_adapters, custom_acp=custom) for _ in range(2)]
+                        for result in results:
+                            rows = {row["id"]: row for row in result.result(timeout=3)}
+                            self.assertEqual(rows["my-acp"]["status"], "ready")
+                            self.assertEqual(rows["env-acp"]["status"], "not_installed")
+                            self.assertEqual(rows["codex"]["status"], "ready")
+                            self.assertNotIn("internal", rows["agy-acp"])
+                    self.assertIs(app._adapter("agy-acp"), live)
+                    self.assertIs(app._adapter("codex"), codex)
+                    self.assertIs(app._workspaces, stored)
+                    self.assertFalse(turn.done())
+                    original = app._adapter("my-acp")
+                    app.rescan_adapters(custom_acp=[])
+                    self.assertNotIn("my-acp", app.health()["adapters"])
+                    self.assertIs(app._adapter("my-acp"), original)
+                    self.assertFalse(original.closed)
+                    with self.assertRaises(AdapterError):
+                        app.start_turn("my-acp", {"prompt": "blocked"})
+                finally:
+                    release.set()
+                self.assertEqual(turn.result(timeout=3)["thread_id"], "thread/one")
+            app.close()
+
     def test_thread_detail_bounds_encoded_history_without_mutating_adapter(self):
         app = NodeApp.__new__(NodeApp)
         app._turn_lock, app._turns = Lock(), {}
@@ -131,8 +239,8 @@ class NodeAgentTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         return Path(temp.name).resolve()
 
-    def start_server(self, **kwargs):
-        app = NodeApp("desk", "Desk", data_dir=self.root / "state", drop_dir=self.drop,
+    def start_server(self, *, node_id="desk", **kwargs):
+        app = NodeApp(node_id, "Desk", data_dir=self.root / "state", drop_dir=self.drop,
                       allowed_roots=[self.root], adapters={self.adapter.id: self.adapter}, **kwargs)
         server = NodeServer(app, port=0)
         worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
@@ -170,7 +278,7 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(saved["client"], self.peer)
 
     def handshake(self, app):
-        client = ClientHandshake("client", "desk", self.seed, parse_public_key(app.public_key), SessionStore())
+        client = ClientHandshake("client", app.mesh_node_id, self.seed, parse_public_key(app.public_key), SessionStore())
         payload = asdict(client.hello)
         status, response = self.json("POST", BASE + "/handshake", payload)
         self.assertEqual(status, 200)
@@ -527,6 +635,64 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(self.json("POST", base + "/cancel", {"session_id": pending["session_id"]},
                                    session=session), (200, {"ok": True}))
         self.assertFalse(list(self.drop.glob("*.part")))
+
+    def test_embedded_drop_returns_mesh_receipts_over_signed_http(self):
+        app = self.start_server(node_id="local", embedded=True)
+        self.pair(app)
+        session = self.handshake(app)
+        base = BASE + "/drop"
+        data = b"drop over signed HTTP"
+        status, init = self.json("POST", base + "/init", {"name": "remote.txt", "size": len(data)}, session=session)
+        self.assertEqual((status, init["node_id"]), (201, app.mesh_node_id))
+        sid = init["session_id"]
+        path = f"{base}/chunk?session_id={sid}&offset=0&length={len(data)}"
+        digest = hashlib.sha256(data).hexdigest()
+        headers = sign_session_request(session, "POST", path, content_sha256=digest)
+        headers.update({HEADER_SESSION: sid, HEADER_OFFSET: "0", "Content-Type": "application/octet-stream",
+                        "X-HyperADE-Content-SHA256": digest})
+        status, _, raw = self.request("POST", path, data, headers)
+        self.assertEqual((status, decode_json(raw)["received"]), (200, len(data)))
+        status, resume = self.json("POST", base + "/status", {"session_id": sid}, session=session)
+        self.assertEqual((status, resume["node_id"], resume["received"]), (200, app.mesh_node_id, len(data)))
+        status, receipt = self.json("POST", base + "/finish", {"session_id": sid}, session=session)
+        self.assertEqual((status, receipt["node_id"]), (201, app.mesh_node_id))
+        self.assertEqual((self.drop / receipt["name"]).read_bytes(), data)
+        status, _, raw = app.request("POST", base + "/init", {}, encode_json({"name": "local.txt", "size": 1}))
+        local = decode_json(raw)
+        self.assertEqual((status, local["node_id"]), (201, "local"))
+        local_headers = {HEADER_SESSION: local["session_id"], HEADER_OFFSET: "0", "Content-Length": "1",
+                         "Content-Type": "application/octet-stream"}
+        self.assertEqual(app.request("POST", base + "/chunk", local_headers, io.BytesIO(b"L"))[0], 200)
+        status, _, raw = app.request("POST", base + "/finish", {}, encode_json({"session_id": local["session_id"]}))
+        self.assertEqual((status, decode_json(raw)["node_id"]), (201, "local"))
+
+    def test_embedded_artifact_capabilities_are_scoped_to_local_or_mesh(self):
+        app = self.start_server(node_id="local", embedded=True)
+        self.pair(app)
+        session = self.handshake(app)
+        self.adapter.threads["report"] = {"id": "report"}
+        target = "/agents/codex/threads/report"
+        status, remote = self.json("GET", BASE + target, session=session)
+        self.assertEqual(status, 200)
+        local_status, _, local_raw = app.request("GET", BASE + target, {}, None)
+        self.assertEqual(local_status, 200)
+
+        def cap(detail, identity):
+            text = detail["messages"][0]["text"]
+            match = re.search(rf"/api/nodes/{identity}/artifacts/html/({identity}_[0-9a-f]{{32}})", text)
+            self.assertIsNotNone(match, text)
+            return "/artifacts/html/" + match.group(1)
+
+        mesh_path = cap(remote, app.mesh_node_id)
+        local_path = cap(decode_json(local_raw), "local")
+        for path, expected in ((mesh_path, 200), (local_path, 404)):
+            url = BASE + path
+            status, _, raw = self.request("GET", url, headers=sign_session_request(session, "GET", url))
+            self.assertEqual(status, expected)
+            if status == 200:
+                self.assertEqual(raw, self.artifact.read_bytes())
+        self.assertEqual(app.request("GET", BASE + local_path, {}, None)[::2], (200, self.artifact.read_bytes()))
+        self.assertEqual(app.request("GET", BASE + mesh_path, {}, None)[0], 404)
 
     def test_ip_denied_even_with_forwarded_ip(self):
         self.start_server(allowed_cidrs=("100.64.0.0/10",))

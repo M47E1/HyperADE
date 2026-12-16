@@ -312,12 +312,13 @@ test('AgentCard returns its flex card directly for both idle and running agents'
   const { AgentCard } = await import(await moduleUrl('UnitCards.tsx', {
     './Effects': dataModule('export function Card() {}'),
     './types': typesUrl,
+    './agentDescription': await moduleUrl('agentDescription.ts'),
     'preact/jsx-runtime': jsx,
   }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
-    return "import { Card } from './Effects'; import { agentDisplay } from './types';\n"
-      + "const cardId = (node, agent) => node.id + '/' + agent.id, roleHint = {}, openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
+    return "import { Card } from './Effects'; import { agentDisplay } from './types'; import { agentDescription } from './agentDescription';\n"
+      + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
       + agent.getText(tree);
   }));
   for (const active of [false, true]) {
@@ -327,6 +328,7 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     assert.equal(card.type.name, 'Card');
     assert.equal(card.props.id, 'local/codex');
     assert.equal(card.props.active, active);
+    assert.equal(card.props.sub, 'OpenAI · 代码执行终端');
   }
 });
 
@@ -341,6 +343,18 @@ async function layoutDeclarations(files) {
     return declarations;
   };
 }
+
+test('stacked idle remote strips keep intrinsic subtitle height above after-agent slots', async () => {
+  const declarations = await layoutDeclarations(['style.css', 'controls.css', 'board.css']);
+  assert.equal(declarations('.is-topology .unit.strip')['min-height'], 'max-content');
+  assert.equal(declarations('.is-topology .device-col .unit.strip')['min-height'], undefined);
+  assert.equal(declarations('.is-topology .topology')['min-height'], 'min-content');
+  assert.equal(declarations('.is-topology .topology')['grid-template-rows'], 'minmax(min-content,1fr)');
+  assert.equal(declarations('.is-topology main')['overflow-y'], 'auto');
+  const board = await readFile(new URL('../src/DesktopBoard.tsx', import.meta.url), 'utf8');
+  assert.match(board, /\{renderAgents\(node, side[\s\S]+\{afterSlots\.length\s*\?/);
+  assert.match(board, /position="after_agents"/);
+});
 
 test('desktop topology keeps the bottom cartridge compact and Patch Bay rows content-sized', async () => {
   const declarations = await layoutDeclarations(['style.css', 'controls.css']);
@@ -402,7 +416,7 @@ test('short desktop topology reduces the local card stack without changing talle
   assert.equal(declarations('.unit.strip', '(min-width:891px) and (max-height:960px)')['min-height'], '54px');
   assert.equal(declarations(col, short).gap, '4px');
   assert.equal(declarations(col + ' .section-label', short)['margin-top'], '0');
-  assert.equal(declarations(col + ' .unit.strip', short)['min-height'], '52px');
+  assert.equal(declarations(col + ' .unit.strip', short)['min-height'], undefined);
   assert.equal(declarations(col + ' .strip .unit-copy', short)['padding-block'], '3px');
   assert.equal(declarations(col + ' .slot-card', short)['min-height'], '44px');
   assert.deepEqual(declarations(col + ' .slot-bar', short), { 'min-height': '36px', 'padding-block': '4px' });
@@ -586,7 +600,7 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
     ['Desktop Cloud Entry+TopologyView+DesktopCloud+meshGraph', desktopCloud],
     ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobile],
   ]) {
-    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader)-/);
+    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader|setupApi|ThemeView|PairModal|QrModal)-/);
     const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
     t.diagnostic(name + ' gzip (level 6): ' + bytes + ' bytes');
     assert.ok(bytes < 61_440, name + ': ' + bytes + ' >= 61440');

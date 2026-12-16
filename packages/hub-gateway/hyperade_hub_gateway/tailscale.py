@@ -1,6 +1,7 @@
 """Read-only discovery; cached results stay available during refresh."""
 
 import ipaddress
+import os
 import subprocess
 import time
 from copy import deepcopy
@@ -15,10 +16,9 @@ _EMPTY = {"tailscale_available": False, "self": None, "peers": []}
 
 
 def _ip(record):
-    for value in record.get("TailscaleIPs") or ():
-        if is_allowed_ip(value, TAILNET):
-            return str(ipaddress.ip_address(value))
-    return None
+    addresses = [ipaddress.ip_address(value) for value in record.get("TailscaleIPs") or ()
+                 if is_allowed_ip(value, TAILNET)]
+    return str(min(addresses, key=lambda address: address.version)) if addresses else None
 
 
 def _row(record):
@@ -53,8 +53,14 @@ def _refresh(runner, timeout):
             _BUSY.discard(runner)
 
 
+def _run_status(*args, **kwargs):
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return subprocess.run(*args, **kwargs)
+
+
 def discover_peers(paired_nodes, *, runner=None, timeout=3.0, cache_ttl=10.0):
-    runner = runner or subprocess.run
+    runner = runner or _run_status
     with _LOCK:
         stamp, result = _CACHE.get(runner, (float("-inf"), _EMPTY))
         refresh = runner not in _BUSY and time.monotonic() - stamp >= cache_ttl

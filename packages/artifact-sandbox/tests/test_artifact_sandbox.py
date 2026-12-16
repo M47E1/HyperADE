@@ -97,7 +97,7 @@ class ArtifactTests(unittest.TestCase):
         names = (
             "state_5.sqlite", "state_5.sqlite-wal", "state_5.sqlite.report.txt",
             ".env", ".env.local", ".env.runtime.txt", "secret.key", "cert.pem",
-            "loopback.token", "bundle.pfx", "nodes.json", ".git/config", ".GIT/readme.txt",
+            "loopback.token", "bundle.pfx", "nodes.json", "SETUP.json", ".git/config", ".GIT/readme.txt",
             ".ssh/photo.png", ".gnupg/chart.svg", ".scratch/data.pdf",
             "node_modules/index.html", "receipts/report.json", "queue.db/backlog.csv",
             "app.db-wal/file.txt", "cache.db-shm/photo.jpg", "service.lock/index.htm",

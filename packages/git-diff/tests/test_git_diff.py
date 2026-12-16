@@ -363,7 +363,7 @@ class GitDiffTests(unittest.TestCase):
 class SensitivePathsTests(unittest.TestCase):
     def test_sensitive_components(self):
         for name in (".git/config", "nested/.SSH/config", ".gnupg/data", ".env", ".env.local",
-                     "config/nodes.json", "config/NOTIFY.json", "nested/.TOKEN-001", "state_5.sqlite-wal", "nested/data.SQLITE3",
+                     "config/nodes.json", "config/NOTIFY.json", "config/SETUP.json", "nested/.TOKEN-001", "state_5.sqlite-wal", "nested/data.SQLITE3",
                      "x.key", "x.pem", "x.token", "x.pfx", "x.db", "x.db-wal", "x.db-shm", "x.lock",
                      "nested\\id_rsa.pub", "id_ed25519_backup", "node_modules/docs", ".scratch/results",
                      "nested/receipts/data"):

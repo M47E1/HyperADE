@@ -29,21 +29,20 @@ jobs:
         run: |
           $tests = @(Get-ChildItem -LiteralPath packages/web-ui/tests -Filter '*.test.mjs' -File).FullName
           node --test @tests packages/drop-v2/ts/dropClient.test.mjs
-      - name: Build Web UI and Windows portable package
-        run: ./scripts/package-win.ps1
+      - name: Build Lite and Full portable packages
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'python-3.12.10-embed-amd64.zip'
+          Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3') {
+            throw 'Official embedded Python SHA-256 mismatch.'
+          }
+          ./scripts/package-win.ps1
+          ./scripts/package-win.ps1 -Standalone -PythonEmbedZip $zip
       - name: Audit the shipped Web UI bundle
         run: python -B -S -X utf8 scripts/audit_compliance.py --check-bundle
       - name: Verify Windows notices, backend modules and runtime exclusions
         shell: pwsh
         run: |
-          $package = 'dist/HyperADE-win-x64'
-          foreach ($name in 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
-            $file = Join-Path $package $name
-            if (!(Test-Path -LiteralPath $file -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $file).Hash -ne (Get-FileHash -LiteralPath $name).Hash) {
-              throw "Missing or mismatched distribution notice: $name"
-            }
-          }
           $modules = @(
             'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
             'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
@@ -52,28 +51,66 @@ jobs:
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
           )
-          foreach ($module in $modules) {
-            if (!(Test-Path -LiteralPath "$package/hub/$module/__init__.py" -PathType Leaf)) {
-              throw "Missing backend module: $module"
+          $lite = 'dist/HyperADE-win-x64'
+          $full = 'dist/HyperADE-win-x64-full'
+          $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$'
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$lite/hub/adapters.zip").Path)
+          try {
+            if ($archive.Entries | Where-Object Name -Match $excluded) { throw 'Runtime data in Lite adapter archive.' }
+            $adapterEntries = $archive.Entries.FullName
+          } finally { $archive.Dispose() }
+          foreach ($package in $lite, $full) {
+            if ((Get-FileHash -LiteralPath "$package/LICENSE").Hash -ne (Get-FileHash -LiteralPath LICENSE).Hash -or
+                !(Get-Content -LiteralPath "$package/THIRD_PARTY_NOTICES.md" -Raw).StartsWith((Get-Content -LiteralPath THIRD_PARTY_NOTICES.md -Raw))) {
+              throw "Missing or mismatched distribution notice: $package"
+            }
+            foreach ($module in $modules) {
+              if ($package -eq $lite -and $module -clike 'hyperade_adapter_*') {
+                if ($adapterEntries -cnotcontains "$module/__init__.py") { throw "Missing Lite adapter: $module" }
+                continue
+              }
+              if (!(Test-Path -LiteralPath "$package/hub/$module/__init__.py" -PathType Leaf)) {
+                throw "Missing backend module: $module"
+              }
+            }
+            foreach ($module in 'hyperade_hub_gateway', 'hyperade_node_agent') {
+              if (!(Test-Path -LiteralPath "$package/hub/$module/__main__.py" -PathType Leaf)) {
+                throw "Missing backend entry: $module"
+              }
+            }
+            if (!(Test-Path -LiteralPath "$package/Create-DesktopShortcut.ps1" -PathType Leaf)) {
+              throw "Missing shortcut helper: $package"
+            }
+            if (Get-ChildItem -LiteralPath $package -Recurse -Force |
+                Where-Object Name -Match $excluded) {
+              throw "Runtime data in Windows package: $package"
             }
           }
-          foreach ($module in 'hyperade_hub_gateway', 'hyperade_node_agent') {
-            if (!(Test-Path -LiteralPath "$package/hub/$module/__main__.py" -PathType Leaf)) {
-              throw "Missing backend entry: $module"
-            }
+          if ((Test-Path -LiteralPath "$lite/python") -or (Test-Path -LiteralPath "$lite/coreclr.dll")) {
+            throw 'Lite must remain framework-dependent with external Python.'
           }
-          if (Get-ChildItem -LiteralPath $package -Recurse -Force |
-              Where-Object Name -Match '^((nodes|notify|peers|workspaces)\.json|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$') {
-            throw 'Runtime data in Windows package'
-          }
+          if (!(Test-Path -LiteralPath "$full/coreclr.dll" -PathType Leaf) -or
+              !(Test-Path -LiteralPath "$full/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
+          $liteHub = (Resolve-Path -LiteralPath "$lite/hub").Path
+          python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker, hyperade_adapter_codex' $liteHub (Join-Path $liteHub 'adapters.zip')
+          if ($LASTEXITCODE -ne 0) { throw 'Lite backend import smoke failed.' }
+          $hub = (Resolve-Path -LiteralPath "$full/hub").Path
+          & "$full/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker' $hub
+          if ($LASTEXITCODE -ne 0) { throw 'Full backend import smoke failed.' }
       - name: Archive and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $tag = $env:GITHUB_REF_NAME
           if ($tag -cnotmatch '\Av[A-Za-z0-9._+-]*\z' -or $tag.EndsWith('.')) { throw 'Invalid portable release tag' }
-          $zip = "HyperADE-$tag-win-x64.zip"
-          Compress-Archive -LiteralPath dist/HyperADE-win-x64 -DestinationPath $zip
-          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zip" | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
-          gh release create $tag --verify-tag --generate-notes $zip SHA256SUMS.txt
+          $full = "HyperADE-$tag-win-x64-full.zip"
+          $lite = "HyperADE-$tag-win-x64-lite.zip"
+          Compress-Archive -LiteralPath dist/HyperADE-win-x64-full -DestinationPath $full -CompressionLevel Optimal
+          Compress-Archive -LiteralPath dist/HyperADE-win-x64 -DestinationPath $lite -CompressionLevel Optimal
+          if ((Get-Item -LiteralPath $lite).Length -ge 2MB) { throw 'Lite ZIP must be smaller than 2 MiB.' }
+          $sums = foreach ($zip in $full, $lite) {
+            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $zip"
+          }
+          $sums | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
+          gh release create $tag --verify-tag --generate-notes $full $lite SHA256SUMS.txt

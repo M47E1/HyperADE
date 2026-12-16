@@ -1,16 +1,15 @@
 # HyperADE Windows Desktop Shell — Wave 3D
 
-独立的 Windows x64 WPF + WebView2 桌面壳，不含 Electron，也不内置 Python、Hub 或运行时。构建机需要 .NET 8 SDK；运行机需要 **.NET 8 Desktop Runtime x64**、**WebView2 Evergreen Runtime**，以及兼容 Hub 的 Python。Windows 11 支持 DWM 圆角；旧版 Windows 不支持的外观属性会被忽略。
+独立的 Windows x64 WPF + WebView2 桌面壳，不含 Electron。构建机需要 .NET 8 SDK。Full 发行包自带 Python 3.12 和 .NET 8 Desktop Runtime；Lite 使用本机的 Python 3.10+ 和 .NET 8 Desktop Runtime x64。两者都使用 Windows 的 WebView2 Evergreen Runtime。
 
 ## 构建与搬运
 
 ```powershell
-cd packages/desktop-shell-win
-dotnet build -c Release
-& .\bin\Release\net8.0-windows\win-x64\HyperADEShell.exe
+$out = Join-Path $env:TEMP ('HyperADE-build-' + [guid]::NewGuid().ToString('N'))
+dotnet build packages/desktop-shell-win/HyperADEShell.csproj -c Release -o $out
 ```
 
-搬运时复制整个 `bin/Release/net8.0-windows/win-x64/`，不要只复制 exe。可以在仓库内直接运行（从 exe 向上查找 `packages/hub-gateway/hyperade_hub_gateway/`），也可以在 exe 旁放一个 `hub/`，把 Hub 和依赖的 Python 导入目录放进去：
+上面的命令从仓库根目录运行，只验证编译，不覆盖现有桌面壳。需要可搬运的包时，从仓库根目录运行 `scripts/package-win.ps1`（Lite）或 `scripts/package-win.ps1 -Standalone`（Full）。双击包内的 `HyperADEShell.exe` 即可进入真实模式，不要单独搬动 exe：
 
 ```text
 HyperADEShell.exe
@@ -24,11 +23,7 @@ web-dist/
   assets/
 ```
 
-仓库布局只使用显式的 Python 包父目录，前端已构建时将 `packages/web-ui/dist/` 传给 Hub。便携布局只将 `hub/` 本身加入 `PYTHONPATH`，并使用旁边的 `web-dist/`。Python 优先使用 `HYPERADE_PYTHON` 指定的绝对文件路径，否则查找 `PATH` 中的 `python.exe`。无需从某个固定工作目录启动。
-
-```powershell
-.\HyperADEShell.exe --port 18089 --demo
-```
+源码布局从 exe 向上查找仓库。便携布局使用相邻的 `hub/`（Lite 的适配器位于 `hub/adapters.zip`）和 `web-dist/`。桌面壳将导入目录直接加入 Python 的 `sys.path`。查找顺序为 `HYPERADE_PYTHON` 指定的绝对路径、包内的 `python/python.exe`、`PATH`，最后检查当前用户安装的 Python。托管 Hub 数据写入 `%LOCALAPPDATA%\HyperADE\hub-data`，不依赖启动目录，也不写入程序目录。
 
 只接受 `--port <1024-65535>`（默认 `18089`）和 `--demo`。`--demo` 只传给新建的 Hub，不会切换已通过验证的 Hub，也不会改变已运行桌面壳的启动参数。
 
@@ -39,7 +34,7 @@ web-dist/
 - 桌面壳在同一条已验证的 HTTP 连接上换取一次性浏览器票据。WebView2 导航后由 Hub 设置 `HttpOnly; SameSite=Strict` Cookie 并跳回根路径，不注入长期 token。外部资源和导航仍被拒绝；用户直接点击的 HTTPS 外链由默认浏览器打开。持久数据位于 `%LOCALAPPDATA%\HyperADE\WebView2`。
 - 这是启动时的 Hub 身份校验，不是对每条 Chromium 连接做加密绑定。不要把同一端口交给其他服务；Hub 重启或 token 轮换后应重新启动桌面壳。
 
-只有桌面壳内的前端显示拖动把手和窗口按钮。通过 `window.chrome.webview.postMessage` 发送 `drag`、`minimize`、`maximize`、`close` 和 `theme:dark|light`。
+只有桌面壳内的前端显示拖动把手、窗口按钮和**创建桌面快捷方式**。快捷方式由验证过的本机页面请求，保存到当前用户的桌面，可重复创建更新；包内的 `Create-DesktopShortcut.ps1` 也能完成同样的操作。
 
 最小化进入托盘；点击图标或选择 **Show** 恢复。前端关闭、Alt+F4 或托盘 **Exit** 退出。
 

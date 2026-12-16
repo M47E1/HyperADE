@@ -96,6 +96,7 @@ export type HubConfig = {
 
 export type NodeConfig = {
   id: string;
+  hub_id?: string;
   name: string;
   icon?: string;
   tailscale_ip: string;

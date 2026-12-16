@@ -123,9 +123,15 @@ class PiRpcAdapter(LocalAdapter):
     def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None,
                  spawn=None, timeout=15):
         super().__init__(node_id, data_dir, workspace_roots)
+        self._explicit_cli = cli_path
         self.exe = find_cli("pi", cli_path, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
         self.spawn, self.timeout, self.submit = spawn or subprocess.Popen, timeout, Lock()
         self.sessions, self.model_cache = {}, None
+
+    def refresh_executable(self):
+        with self.lock:
+            if not self.closed and not self.sessions:
+                self.exe = find_cli("pi", self._explicit_cli, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
 
     def health(self):
         return {"adapter_id": self.id, "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),

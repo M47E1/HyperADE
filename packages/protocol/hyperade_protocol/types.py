@@ -65,6 +65,7 @@ class NodeEphemeralInfo(TypedDict):
 
 
 class _NodeOptions(TypedDict, total=False):
+    hub_id: str
     icon: str
     kind: Literal["host", "endpoint"]
     transport: Literal["loopback", "lan", "tailscale"]

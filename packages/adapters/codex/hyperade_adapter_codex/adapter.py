@@ -95,6 +95,7 @@ class CodexAdapter:
     }
 
     def __init__(self, node_id="local", *, exe=None, codex_home=None, workspace_roots=None, spawn=None, timeout=15):
+        self._explicit_exe = exe
         self.exe = find_cli("codex", exe)
         self.home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
         self.spawn, self.timeout = spawn or subprocess.Popen, timeout
@@ -110,6 +111,11 @@ class CodexAdapter:
         self.thread_roots, self.model_cache = {}, None
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
+
+    def refresh_executable(self):
+        with self.connect_lock:
+            if not self.closed and self.conn is None:
+                self.exe = find_cli("codex", self._explicit_exe)
 
     def health(self):
         conn = self.conn

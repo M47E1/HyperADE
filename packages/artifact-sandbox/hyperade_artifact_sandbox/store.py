@@ -167,20 +167,21 @@ class ArtifactStore:
         except Exception:
             raise ArtifactMissing() from None
 
-    def rewrite_markdown(self, text, *, extra_roots=None) -> str:
+    def rewrite_markdown(self, text, *, extra_roots=None, url_prefix=None) -> str:
         roots = () if extra_roots is None else _roots(extra_roots)
 
         def replace(path):
             if path is not None:
                 try:
-                    return self._mint(path, roots)[1]
+                    kind, url, cap = self._mint(path, roots)
+                    return url if url_prefix is None else f"{url_prefix}{kind}/{cap}"
                 except ArtifactMissing:
                     pass
             return "[local-path]"
 
         return rewrite_links(text, replace)
 
-    def project_thread(self, thread_dict) -> dict:
+    def project_thread(self, thread_dict, *, url_prefix=None) -> dict:
         """Project flat messages or turns with messages/items, without mutating input."""
         def message(item):
             if not isinstance(item, dict):
@@ -192,10 +193,10 @@ class ArtifactStore:
             for key in ("text", "content"):
                 value = item.get(key)
                 if isinstance(value, str):
-                    projected[key] = self.rewrite_markdown(value)
+                    projected[key] = self.rewrite_markdown(value, url_prefix=url_prefix)
                 elif isinstance(value, list):
                     projected[key] = [
-                        {**block, "text": self.rewrite_markdown(block["text"])}
+                        {**block, "text": self.rewrite_markdown(block["text"], url_prefix=url_prefix)}
                         if isinstance(block, dict) and isinstance(block.get("text"), str)
                         else block for block in value
                     ]

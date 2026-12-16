@@ -24,7 +24,7 @@ TYPES = {
     },
 }
 
-_PRIVATE = frozenset({".git", "node_modules", ".ssh", ".gnupg", ".scratch", "receipts"})
+_PRIVATE = frozenset({".git", "node_modules", ".ssh", ".gnupg", ".scratch", ".hyperade-private", "receipts"})
 _SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f\ud800-\udfff]')
@@ -42,7 +42,7 @@ def plain_segment(name):
 def sensitive_segment(name):
     name = name.casefold()
     return (
-        name in _PRIVATE or name in (".env", "nodes.json")
+        name in _PRIVATE or name in (".env", "nodes.json", "setup.json")
         or name.startswith((".env.", "state_5.sqlite"))
         or ".sqlite" in name or name.endswith(_SECRETS)
     )

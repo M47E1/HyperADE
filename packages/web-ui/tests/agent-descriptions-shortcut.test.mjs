@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import ts from 'typescript';
+import { moduleUrl } from './load.mjs';
+
+const dataModule = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
+const jsx = import.meta.resolve('preact/jsx-runtime');
+const descriptionUrl = await moduleUrl('agentDescription.ts');
+const { agentDescription, defaultAgentDescription, describedAdapters } = await import(descriptionUrl);
+
+test('Agent descriptions prefer node > adapter > built-in role > features > node name', () => {
+  const features = ['模型', '审批', '附件'];
+  const resolve = (overrides, adapter = 'codex', caps = features) => agentDescription(overrides, 'peer', adapter, caps, 'Peer');
+  assert.equal(resolve({ codex: '通用', 'peer:codex': '远端' }), '远端');
+  assert.equal(resolve({ codex: '通用', 'peer:codex': '' }), '通用');
+  assert.equal(resolve({ 'other:codex': '其他', codex: '' }), defaultAgentDescription('codex'));
+  assert.equal(resolve(undefined, 'custom'), '模型 · 审批 · 附件');
+  assert.equal(resolve({}, 'constructor', []), 'Peer');
+  assert.deepEqual(describedAdapters, ['codex', 'agy-acp', 'claude-code', 'dsh', 'opencode', 'gemini-cli', 'kimi-code', 'qwen-code', 'pi-rpc']);
+  assert.equal(resolve(undefined, 'gemini'), '模型 · 审批 · 附件');
+  for (const id of describedAdapters) assert.equal(resolve(undefined, id), defaultAgentDescription(id));
+});
+
+test('Description editor renders fallback, saves one key live and clears that key', async t => {
+  const fixture = {};
+  globalThis.phase2DescriptionTest = fixture;
+  t.after(() => { delete globalThis.phase2DescriptionTest; });
+  const url = await moduleUrl('views/SetupPanel.tsx', {
+    'preact/jsx-runtime': jsx,
+    '../agentDescription': descriptionUrl,
+  }, source => {
+    const ast = ts.createSourceFile('SetupPanel.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    return `import { defaultAgentDescription } from '../agentDescription';
+      const t = globalThis.phase2DescriptionTest, Notice = () => {};
+      const useState = value => [t.values.length ? t.values.shift() : value, () => {}];
+      const mutateTheme = (epoch, write) => { t.epoch = epoch; return write(); };
+      const writeTheme = patch => { t.calls.push(patch); return Promise.resolve(patch); };
+      export ${ast.statements.find(node => node.name?.text === 'DescriptionEditor').getText(ast)}`;
+  });
+  const { DescriptionEditor } = await import(url);
+  const props = { ready: true, epoch: 7, target: 'peer:codex', descriptions: { codex: '通用', 'peer:codex': '已保存' } };
+  fixture.values = ['新的描述']; fixture.calls = [];
+  const [form] = DescriptionEditor(props).props.children;
+  assert.equal(form.props.children[0].props.children[1].props.placeholder, '通用');
+  assert.equal(form.props.children[0].props.children[1].props.value, '新的描述');
+  form.props.onSubmit({ preventDefault() {} });
+  assert.equal(fixture.epoch, 7);
+  assert.deepEqual(fixture.calls, [{ agent_descriptions: { 'peer:codex': '新的描述' } }]);
+  fixture.values = [];
+  const [savedForm] = DescriptionEditor(props).props.children;
+  savedForm.props.children[2].props.onClick();
+  assert.deepEqual(fixture.calls.at(-1), { agent_descriptions: { 'peer:codex': '' } });
+});
+
+test('native shortcut sends only the fixed bridge message; browser exposes no action', async t => {
+  const previous = globalThis.window;
+  t.after(() => { globalThis.window = previous; });
+  const icons = dataModule('export const Minus = null, Square = null, X = null');
+  globalThis.window = {};
+  const source = await moduleUrl('native.tsx', { './icons': icons, 'preact/jsx-runtime': jsx });
+  const browser = await import(source);
+  assert.equal(browser.isNative(), false);
+  assert.doesNotThrow(browser.createDesktopShortcut);
+  const messages = [];
+  globalThis.window = { chrome: { webview: { postMessage: msg => messages.push(msg) } } };
+  const native = await import(source + '#native');
+  assert.equal(native.isNative(), true);
+  native.createDesktopShortcut();
+  assert.deepEqual(messages, ['create_shortcut']);
+  const theme = await readFile(new URL('../src/views/ThemeView.tsx', import.meta.url), 'utf8');
+  assert.match(theme, /手机扫码接入[\s\S]+isNative\(\) && <button[\s\S]+createDesktopShortcut\(\)[\s\S]+创建桌面快捷方式/);
+  assert.match(theme, /hyperade:shortcut/);
+  assert.match(theme, /<Notice error=\{!shortcut.ok\}>\{shortcut.message\}/);
+});

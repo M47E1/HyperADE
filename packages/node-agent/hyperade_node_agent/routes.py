@@ -58,7 +58,7 @@ def chunk_args(headers):
                                   headers.get("Content-Length"), headers.get("Content-Type"), None)
 
 
-def _agent(app, method, parts, query, payload, cached_health):
+def _agent(app, method, parts, query, payload, cached_health, remote=False):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
             limit = number(query.get("limit", "40"), 3)
@@ -79,7 +79,7 @@ def _agent(app, method, parts, query, payload, cached_health):
         case "GET", [aid, "health"] if not query:
             return app.adapter_metadata(aid) if cached_health else app.agent_health(aid)
         case "GET", [aid, "threads", tid] if not query:
-            return app.get_thread(aid, tid)
+            return app.get_thread(aid, tid, remote=True) if remote else app.get_thread(aid, tid)
         case "POST", [aid, "turns"] if not query:
             return app.start_turn(aid, payload)
         case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
@@ -98,22 +98,31 @@ def _agent(app, method, parts, query, payload, cached_health):
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None):
+    remote = remote_peer is not None
+
+    def drop_reply(status, receipt):
+        # Keep one session store. Only the identity on the wire depends on the route.
+        if remote and "node_id" in receipt:
+            receipt = dict(receipt, node_id=app.mesh_node_id)
+        return json_reply(status, receipt)
+
     if method in ("GET", "POST") and len(parts) >= 3 and parts[0] == "ext":
         if body and len(body) > DEFAULT_MAX_JSON_BYTES:
             raise DropError(413, "Body exceeds size limit")
-        if app.extensions is not None:
-            return app.extensions.dispatch(parts[1], method, "/".join(parts[2:]), query, headers, body)
+        extensions = app.extensions
+        if extensions is not None:
+            return extensions.dispatch(parts[1], method, "/".join(parts[2:]), query, headers, body)
         return json_reply(404, {"error": "not_found"})
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
-        value = _agent(app, method, parts[1:], query, json_body(body), cached_health)
+        value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:
         match method, parts:
             case "GET", ["artifacts", kind, cap]:
                 try:
-                    data, out = app.read_artifact(kind, cap)
+                    data, out = app.read_artifact(kind, cap, remote=remote)
                 except ArtifactMissing:
                     return json_reply(404, {"error": "not_found"})
                 return 200, out, data
@@ -127,9 +136,9 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                     return app.drop_handoff(payload["filename"], read=True)
                 return json_reply(201, app.drop_handoff(payload["filename"]))
             case "POST", ["drop", "init"]:
-                return json_reply(*app.drop_init(json_body(body)))
+                return drop_reply(*app.drop_init(json_body(body)))
             case "POST", ["drop", "chunk"]:
-                return json_reply(*app.drop_chunk(*chunk_args(headers), body))
+                return drop_reply(*app.drop_chunk(*chunk_args(headers), body))
             case "POST", ["mesh", "revoke"]:
                 payload = json_body(body)
                 if payload.keys() != {"peer_id"}:
@@ -139,7 +148,7 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                     raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
                 return json_reply(200, app.revoke_peer(peer, session_id=remote_session))
             case "POST", ["drop", ("finish" | "cancel" | "status") as op]:
-                return json_reply(*getattr(app, "drop_" + op)(validate_session_id(json_body(body))))
+                return drop_reply(*getattr(app, "drop_" + op)(validate_session_id(json_body(body))))
             case "POST", ["media"]:
                 if headers.get("Content-Type", "").lower() != "application/octet-stream":
                     raise DropError(415, "Expected application/octet-stream")

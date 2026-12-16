@@ -5,6 +5,8 @@ import { RefreshCw } from '../IconsExtra';
 import { beginWrite, getState, refreshMesh, useStore } from '../state';
 import type { DiscoveredPeer, Discovery } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';
+import { changeHostNode, readHostNode, setupError } from './setupApi';
+import type { HostNode } from './setupApi';
 
 function discoveredPeer(peer: DiscoveredPeer) {
   const current = 'hostname' in peer;
@@ -54,6 +56,72 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
   </Modal>;
 }
 
+function HostNodePanel({ setWorking }: { setWorking: (value: boolean) => void }) {
+  const [host, setHost] = useState<HostNode>();
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState('');
+  const [deadline, setDeadline] = useState(0);
+  const [now, setNow] = useState(0);
+
+  function show(next: HostNode) {
+    const time = Date.now();
+    setHost(next); setNow(time); setDeadline(time + 1000 * (next.active_code?.expires_in ?? 0));
+  }
+
+  useEffect(() => {
+    const abort = new AbortController();
+    void readHostNode(abort.signal).then(next => { if (!abort.signal.aborted) show(next); })
+      .catch(err => { if (!abort.signal.aborted) setError(setupError(errorText(err))); })
+      .finally(() => { if (!abort.signal.aborted) setBusy(false); });
+    return () => abort.abort();
+  }, []);
+
+  const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
+  useEffect(() => {
+    if (!deadline) return;
+    const timer = window.setInterval(() => {
+      const time = Date.now();
+      setNow(time);
+      if (time >= deadline) window.clearInterval(timer);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [deadline]);
+
+  async function update(action: 'enable' | 'code' | 'disable') {
+    if (busy) return;
+    setBusy(true); setWorking(true); setError('');
+    try { show(await changeHostNode(action)); }
+    catch (err) { setError(setupError(errorText(err))); }
+    finally { setBusy(false); setWorking(false); }
+  }
+
+  return <div class="stack peer-row">
+    <p>开启后，获得配对码的同一 Tailscale 私网电脑可以请求配对。</p>
+    {error && <Notice error>{error}</Notice>}
+    {host?.error && !error && <Notice error>{host.error}</Notice>}
+    {!busy && host && !host.tailscale_available && !host.running &&
+      <Notice>未检测到 Tailscale IPv4。请先打开并连接 Tailscale，再试一次。</Notice>}
+    {host?.running && <>
+      <p><strong>{host.name}</strong> ? <code>{host.tailscale_ip}:{host.port}</code></p>
+      <div class="panel stack" style={{ textAlign: 'center', background: 'var(--card)' }}>
+        <strong class="pair-code" style={{ fontSize: 'clamp(28px, 7vw, 44px)' }}>
+          {seconds > 0 ? host.active_code?.code : '无有效配对码'}
+        </strong>
+        <small>{seconds > 0 ? '剩余 ' + seconds + ' 秒 · 单次有效' : '可刷新生成新配对码。'}</small>
+      </div>
+      {host.fingerprint && <div><small>Ed25519 公钥指纹（SHA-256）</small><br/>
+        <code style={{ overflowWrap: 'anywhere', userSelect: 'all' }}>{host.fingerprint}</code></div>}
+    </>}
+    <div class="row wrap">
+      {host?.running
+        ? <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>刷新配对码</button>
+        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>开启被控并生成 6 位配对码</button>}
+      {host && (host.running || host.enabled) &&
+        <button type="button" disabled={busy} onClick={() => void update('disable')}>关闭被控</button>}
+    </div>
+  </div>;
+}
+
 export default function PairModal({ close, onNotice, onOpenColab }: {
   close: () => void;
   onNotice: (msg: string) => void;
@@ -74,18 +142,20 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
   const [revoke, setRevoke] = useState<{ id: string; name: string }>();
   const [revoking, setRevoking] = useState(false);
   const [revokeError, setRevokeError] = useState('');
+  const [hostTab, setHostTab] = useState(false);
+  const [hostWorking, setHostWorking] = useState(false);
   const [lanIp, setLanIp] = useState('');
   const [lanPort, setLanPort] = useState('18090');
 
   useEffect(() => {
-    if (!ready || demo) return;
+    if (!ready || demo || hostTab) return;
     const abort = new AbortController();
     setError(''); setScanning(true);
     void discoverMesh(abort.signal).then(result => { if (!abort.signal.aborted) setDiscovery(result); })
       .catch(err => { if (!abort.signal.aborted) setError(errorText(err)); })
       .finally(() => { if (!abort.signal.aborted) setScanning(false); });
     return () => abort.abort();
-  }, [scan, ready, demo]);
+  }, [scan, ready, demo, hostTab]);
 
   async function unpair() {
     if (revoking || !revoke || getState().demo || getState().mesh?.self?.id === revoke.id ||
@@ -130,8 +200,13 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
     </Modal>;
   }
 
-  return <Modal title="节点发现与配对" close={close}>
+  return <Modal title="节点发现与配对" close={close} busy={hostWorking}>
     <div class="stack">
+      <div class="row wrap" role="group" aria-label="配对方向">
+        <button type="button" disabled={hostWorking} class={!hostTab ? 'primary' : ''} aria-pressed={!hostTab} onClick={() => setHostTab(false)}>连其他电脑</button>
+        <button type="button" disabled={hostWorking} class={hostTab ? 'primary' : ''} aria-pressed={hostTab} onClick={() => setHostTab(true)}>让其他电脑连我</button>
+      </div>
+      {hostTab ? (demo ? <Notice>示范会话不会启动被控监听。</Notice> : <HostNodePanel setWorking={setHostWorking}/>) : <>
       <div class="row spread">
         <span class="eyebrow">PATCH BAY / DISCOVERY</span>
         <RefreshButton disabled={scanning} onClick={() => { setDiscovery(undefined); setScan(v => v + 1); }}>
@@ -153,19 +228,20 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
         const ip = lanIp.trim();
         const port = Number(lanPort);
         if (!ip || !Number.isInteger(port) || port < 1024 || port > 65535) return;
-        setTarget({ key: `${ip}/${port}`, id: null, name: `LAN · ${ip}`, ip, port, online: true, paired: false });
+        setTarget({ key: `${ip}/${port}`, id: null, name: ip, ip, port, online: true, paired: false });
       }}>
-        <small>TIER 2 // 局域网直连配对（需在 nodes.json 配置 hub.lan_pair_cidrs）</small>
+        <small>可填写对端 Tailscale IP；局域网地址仅在网关已授权时可用。</small>
         <div class="row wrap">
-          <input type="text" placeholder="内网 IP，如 192.168.1.20" value={lanIp} onInput={e => setLanIp(e.currentTarget.value)} style={{ flex: 1, minWidth: '140px' }}/>
+          <input type="text" placeholder="对端 IP，如 100.64.0.2" value={lanIp} onInput={e => setLanIp(e.currentTarget.value)} style={{ flex: 1, minWidth: '140px' }}/>
           <input type="number" min={1024} max={65535} value={lanPort} onInput={e => setLanPort(e.currentTarget.value)} style={{ width: '90px' }} aria-label="端口"/>
-          <button type="submit" disabled={!lanIp.trim()}>局域网配对</button>
+          <button type="submit" disabled={!lanIp.trim()}>按地址配对</button>
         </div>
       </form>
       {onOpenColab && <div class="peer-row row spread wrap">
         <div><strong>Colab / 临时云 GPU 算力</strong><br/><small>5 分钟短码 + 3 行 Python 出站连接 · 零公网开端口</small></div>
         <button type="button" class="primary" onClick={onOpenColab}>生成接入短码</button>
       </div>}
+      </>}
     </div>
   </Modal>;
 }

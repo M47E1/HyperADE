@@ -2,7 +2,7 @@
 
 import math
 from copy import deepcopy
-from threading import TIMEOUT_MAX, Lock, Thread
+from threading import TIMEOUT_MAX, Event, Lock, Thread
 
 from hyperade_artifact_sandbox._fs import checked_read, normalize_path
 from hyperade_drop import is_plain_local
@@ -22,7 +22,7 @@ class NodeExtensionContext(ExtensionContext):
     def __init__(self, ext_id, ext_dir, data_dir, app, extensions):
         super().__init__(ext_id, ext_dir, data_dir)
         self.node_id = app.node_id
-        self._closed, self._extensions, self._collector = app._closed, extensions, None
+        self._closed, self._extensions, self._collector = extensions.closed, extensions, None
 
     def register_telemetry(self, collector, interval=5.0):
         self._check_registration()
@@ -53,11 +53,18 @@ class NodeExtensionContext(ExtensionContext):
 
 
 class NodeExtensions(ExtensionRegistry):
-    def __init__(self, app, paths):
+    def __init__(self, app, paths, *, checked=None):
         super().__init__()
-        self._latest, self._lock = {}, Lock()
-        self.load(paths, "node", app.data_dir, is_plain_local=is_plain_local, directory=Directory, read=_read,
-                  context=lambda *args: NodeExtensionContext(*args, app, self))
+        self._latest, self._lock, self.closed = {}, Lock(), Event()
+        groups = ((path,) for path in paths) if checked else (paths,) if paths else ()
+        for group in groups:
+            local, read = checked(group[0], _read) if checked else (is_plain_local, _read)
+            self.load(group, "node", app.data_dir, is_plain_local=local, directory=Directory, read=read,
+                      context=lambda *args: NodeExtensionContext(*args, app, self))
+
+    def close(self):
+        self.closed.set()
+        super().close()
 
     def store(self, ext_id, value):
         with self._lock:

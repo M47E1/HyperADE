@@ -31,15 +31,19 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         ct.ThrowIfCancellationRequested();
         if (ready) return;
         var (root, imports, webDist) = FindHub();
-        var start = new ProcessStartInfo(FindPython())
+        var start = new ProcessStartInfo(FindPython(root))
         {
             WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, StandardInputEncoding = new UTF8Encoding(false)
         };
+        start.Environment["PYTHON_MANAGER_AUTOMATIC_INSTALL"] = "false";
         // Stay inert until assigned to the job. If the shell dies before assignment,
         // closing its end of the stdin pipe exits the bootstrap without starting a Hub.
-        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import runpy; runpy.run_module('hyperade_hub_gateway', run_name='__main__', alter_sys=True)";
-        foreach (string arg in new[] { "-B", "-X", "utf8", "-c", bootstrap, "--listen", Origin.Authority, "--parent-stdin" })
+        // Embeddable Python ignores PYTHONPATH. Pass absolute import roots separately
+        // from Hub arguments; consume the JSON before invoking the Hub entry point.
+        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import json, runpy; sys.path[:0] = json.loads(sys.argv.pop(1)); runpy.run_module('hyperade_hub_gateway', run_name='__main__', alter_sys=True)";
+        foreach (string arg in new[] { "-I", "-S", "-B", "-X", "utf8", "-c", bootstrap, JsonSerializer.Serialize(imports),
+            "--listen", Origin.Authority, "--parent-stdin", "--data-dir", Path.Combine(Program.DataDirectory, "hub-data") })
             start.ArgumentList.Add(arg);
         if (webDist is not null)
         {
@@ -47,7 +51,6 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             start.ArgumentList.Add(webDist);
         }
         if (demo) start.ArgumentList.Add("--demo");
-        start.Environment["PYTHONPATH"] = imports;
         job = new HubJob();
         child = Process.Start(start) ?? throw new InvalidOperationException("Could not start Python.");
         job.Add(child);
@@ -136,21 +139,62 @@ internal sealed class Backend(int port, bool demo) : IDisposable
 
     private static bool IsHexCredential(string value) => value.Length == 64 && value.All(Uri.IsHexDigit);
 
-    private static string FindPython()
+    private static string FindPython(string root)
     {
         string? configured = Environment.GetEnvironmentVariable("HYPERADE_PYTHON");
         if (configured is not null && Path.IsPathFullyQualified(configured) && File.Exists(configured)) return configured;
+        string bundled = Path.Combine(root, "python", "python.exe");
+        if (File.Exists(bundled)) return bundled;
         foreach (var entry in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator))
         {
             string folder = entry.Trim().Trim('"');
             if (!Path.IsPathFullyQualified(folder)) continue;
             string candidate = Path.Combine(folder, "python.exe");
-            if (File.Exists(candidate)) return candidate;
+            if (CanRunPython(candidate)) return candidate;
         }
-        throw new FileNotFoundException("Python was not found. Set HYPERADE_PYTHON to the full path to python.exe.");
+        string installs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "Python");
+        if (Directory.Exists(installs))
+        {
+            string? latest = Directory.EnumerateDirectories(installs, "Python3*")
+                .Select(dir => (Exe: Path.Combine(dir, "python.exe"), Minor: PythonMinor(dir)))
+                .Where(item => item.Minor >= 10 && File.Exists(item.Exe))
+                .OrderByDescending(item => item.Minor).ThenBy(item => item.Exe.Length)
+                .Select(item => item.Exe).FirstOrDefault(CanRunPython);
+            if (latest is not null) return latest;
+        }
+        throw new InvalidOperationException("找不到 Python。请从 GitHub Releases 下载免装 Python 和 .NET 的 Full 完整包，或安装 Python 3.10 及以上版本后重试。");
     }
 
-    private static (string Root, string Imports, string? WebDist) FindHub()
+    internal static bool CanRunPython(string candidate)
+    {
+        if (!File.Exists(candidate)) return false;
+        try
+        {
+            var probe = new ProcessStartInfo(candidate) { UseShellExecute = false, CreateNoWindow = true };
+            probe.Environment["PYTHON_MANAGER_AUTOMATIC_INSTALL"] = "false";
+            // Store aliases and App Installer placeholders can both be zero-byte
+            // entries. With arguments the placeholder exits without opening Store.
+            foreach (string arg in new[] { "-I", "-S", "-B", "-c",
+                "import sys; raise SystemExit(73 if sys.version_info >= (3, 10) else 1)" })
+                probe.ArgumentList.Add(arg);
+            using var process = Process.Start(probe);
+            if (process is null) return false;
+            if (process.WaitForExit(900)) return process.ExitCode == 73;
+            try { process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { } // Exited after the timeout.
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or UnauthorizedAccessException) { }
+        return false;
+    }
+
+    private static int PythonMinor(string folder)
+    {
+        string name = Path.GetFileName(folder);
+        if (!name.StartsWith("Python3", StringComparison.OrdinalIgnoreCase)) return 0;
+        return int.TryParse(new string(name.Skip(7).TakeWhile(char.IsAsciiDigit).ToArray()), out int minor) ? minor : 0;
+    }
+
+    private static (string Root, string[] Imports, string? WebDist) FindHub()
     {
         static bool IsHub(string dir) => Directory.Exists(Path.Combine(dir, "hyperade_hub_gateway"));
         for (var dir = new DirectoryInfo(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
@@ -162,14 +206,15 @@ internal sealed class Backend(int port, bool demo) : IDisposable
                 string webDist = Path.Combine(dir.FullName, "web-dist");
                 if (!File.Exists(Path.Combine(webDist, "index.html")))
                     throw new FileNotFoundException("The portable HyperADE web build is missing.");
-                return (dir.FullName, hub, webDist);
+                string adapters = Path.Combine(hub, "adapters.zip");
+                return (dir.FullName, File.Exists(adapters) ? [hub, adapters] : [hub], webDist);
             }
             if (!IsHub(Path.Combine(packages, "hub-gateway"))) continue;
             string[] roots = ["protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base",
                 "adapters/codex", "adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/pi-rpc",
-                "adapters/dsh", "node-agent", "hub-gateway", "notify", "git-diff", "qr-svg", "ops-dx"];
+                "adapters/dsh", "node-agent", "hub-gateway", "notify", "git-diff", "qr-svg", "ops-dx", "ephemeral-worker"];
             string web = Path.Combine(packages, "web-ui", "dist");
-            return (dir.FullName, string.Join(Path.PathSeparator, roots.Select(name => Path.Combine(packages, name))),
+            return (dir.FullName, roots.Select(name => Path.Combine(packages, name)).ToArray(),
                 File.Exists(Path.Combine(web, "index.html")) ? web : null);
         }
         throw new DirectoryNotFoundException("No packages/hub-gateway or bundled hub directory was found above HyperADEShell.exe.");

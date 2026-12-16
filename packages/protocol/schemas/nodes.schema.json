@@ -48,6 +48,7 @@
       "required": ["id", "name", "tailscale_ip", "port", "public_key", "adapters", "drop_enabled"],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "hub_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$", "description": "Local signing identity negotiated for this peer; omitted for legacy registrations."},
         "name": {"type": "string", "minLength": 1},
         "icon": {"type": "string", "minLength": 1, "default": "chip"},
         "tailscale_ip": {"type": "string", "pattern": "^[0-9A-Fa-f:.]+$", "anyOf": [{"format": "ipv4"}, {"format": "ipv6"}]},

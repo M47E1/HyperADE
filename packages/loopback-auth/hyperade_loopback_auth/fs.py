@@ -71,15 +71,16 @@ def _posix_parent(path, *, create):
         os.close(fd)
 
 
-def _read_fd(fd):
+def _read_fd(fd, *, max_bytes=None):
     with os.fdopen(fd, "rb", buffering=0) as stream:
         # On Windows link count and reparse attributes are checked by Win32.
         info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size != 64:
-            raise ValueError("token file must contain exactly 64 bytes")
-        data = stream.read(64)
-        if len(data) != 64 or os.fstat(stream.fileno()).st_size != 64:
-            raise ValueError("token file changed while reading")
+        size = info.st_size
+        if not stat.S_ISREG(info.st_mode) or (size != 64 if max_bytes is None else size > max_bytes):
+            raise ValueError("Invalid private file size")
+        data = stream.read(size)
+        if len(data) != size or os.fstat(stream.fileno()).st_size != size:
+            raise ValueError("Private file changed while reading")
     return data
 
 
@@ -116,11 +117,24 @@ def write_private(path, data):
         _posix_write(path, data)
 
 
-def read_private(path):
+@contextmanager
+def private_directory(path, *, create=False):
+    """Open a user-only directory, without changing an existing directory's permissions."""
     path = _path(path)
     if os.name == "nt":
         from . import _windows
-        return _windows.read_private(path)
+        with _windows.private_directory(path, create=create):
+            yield
+    else:
+        with _posix_parent(path / ".anchor", create=create):
+            yield
+
+
+def read_private(path, *, max_bytes=None):
+    path = _path(path)
+    if os.name == "nt":
+        from . import _windows
+        return _windows.read_private(path, max_bytes=max_bytes)
     with _posix_parent(path, create=False) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
@@ -131,4 +145,4 @@ def read_private(path):
         except BaseException:
             os.close(fd)
             raise
-        return _read_fd(fd)
+        return _read_fd(fd, max_bytes=max_bytes)

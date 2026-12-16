@@ -13,7 +13,7 @@ from dataclasses import asdict, replace
 from ipaddress import ip_network
 from pathlib import Path
 from secrets import token_bytes
-from threading import TIMEOUT_MAX, Condition, Event, Lock, Thread
+from threading import TIMEOUT_MAX, Condition, Event, Lock, RLock, Thread
 from time import monotonic
 from urllib.parse import quote
 
@@ -208,7 +208,8 @@ class NodeEventBus:
 class NodeApp:
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
                  allowed_roots=None, adapters=None, private_seed=None, public_key=None,
-                 allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None):
+                 allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None,
+                 custom_acp=(), embedded=False):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
@@ -226,8 +227,10 @@ class NodeApp:
         if expected is not None and expected != derived:
             raise ValueError("Node public key does not match the seed")
         self.public_key = mesh.format_public_key(derived)
+        # Keep the in-Hub local ID stable, but advertise a distinct, persistent mesh identity.
+        self.mesh_node_id = "host-" + derived.hex()[:24] if embedded else node_id
         self._pairing = mesh.PairingCodeManager(
-            node_id, name, self.public_key, extra_lan_cidrs=mesh.node_pairing_cidrs(self.allowed_cidrs))
+            self.mesh_node_id, name, self.public_key, extra_lan_cidrs=mesh.node_pairing_cidrs(self.allowed_cidrs))
         self._peer_path = self.data_dir / "peers.json"
         try:
             self._peers = wire.decode_json(_read_state(self._peer_path, wire.DEFAULT_MAX_JSON_BYTES))
@@ -243,11 +246,14 @@ class NodeApp:
         except FileNotFoundError:
             self._workspaces = {}
         self._sessions = sessions = mesh.SessionStore()
-        self._acceptor = mesh.SessionAcceptor(node_id, private_seed, self._keys.get, sessions)
+        self._acceptor = mesh.SessionAcceptor(self.mesh_node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
         if allowed_roots is None:
             allowed_roots = (self.data_dir / "artifacts",)
-        self.artifacts, self.events = ArtifactStore(allowed_roots, node_id=node_id), NodeEventBus(node_id)
+        allowed_roots = (allowed_roots,) if isinstance(allowed_roots, (str, os.PathLike)) else tuple(allowed_roots)
+        self.artifacts, self.events = ArtifactStore(allowed_roots, node_id=node_id), NodeEventBus(self.mesh_node_id)
+        self.mesh_artifacts = (ArtifactStore(allowed_roots, node_id=self.mesh_node_id)
+                               if embedded else self.artifacts)
         self.drop_dir = Path(drop_dir if drop_dir is not None else self.data_dir / "drop").absolute()
         if self.drop_enabled and not self.drop_dir.exists():
             parent = next((p for p in self.drop_dir.parents if p.exists() or p.is_symlink()), None)
@@ -257,11 +263,13 @@ class NodeApp:
         self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
+        self._discovery_lock = RLock()
+        self._managed_custom, self._retired = {}, set()
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
         self.extensions = None
         if adapters is None:
-            Thread(target=self.discover_adapters, daemon=True).start()
+            Thread(target=self.discover_adapters, kwargs={"custom_acp": custom_acp}, daemon=True).start()
         else:
             try:
                 for aid, adapter in adapters.items():
@@ -274,14 +282,23 @@ class NodeApp:
         if ext_dirs:
             self.extensions = NodeExtensions(self, ext_dirs)
 
-    def discover_adapters(self, *, skip_agy_permissions=False):
-        """Register defaults in order; only the embedding Hub opts into permission bypass."""
+    def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=()):
+        """Register defaults once; subsequent rescans never replace an attached adapter."""
+        with self._discovery_lock:
+            self._discover_adapters(skip_agy_permissions, custom_acp)
+
+    def _discover_adapters(self, skip_agy_permissions, custom_acp):
         from importlib import import_module
-        from .discovery import optional_adapters
+        from .discovery import _PROFILES, acp_presets, optional_adapters
 
         defaults = {"codex": "CodexAdapter", "agy-acp": "AgyAcpAdapter", "claude-code": "ClaudeCodeAdapter"}
         factories = {aid: None for aid in defaults} | self.plugins.adapter_factories()
+        with self._lock:
+            occupied = set(self._adapters)
+        custom = {aid: row for aid, row in acp_presets(custom_acp).items() if aid not in _PROFILES}
         for aid, factory in factories.items():
+            if aid in occupied:
+                continue
             if self._closed.is_set():
                 break
             try:
@@ -294,11 +311,55 @@ class NodeApp:
             except Exception:  # noqa: BLE001 - Optional adapters fail independently.
                 _LOG.warning("Adapter discovery failed for %s", aid)
         if not self._closed.is_set():
-            for aid, adapter in optional_adapters(self.node_id, self.data_dir, factories):
+            for aid, adapter in optional_adapters(self.node_id, self.data_dir, occupied | factories.keys(),
+                                                  custom_acp=custom_acp):
                 try:
                     self._attach(aid, adapter)
+                    if aid in custom:
+                        self._managed_custom[aid] = self._custom_key(custom[aid])
                 except Exception:
                     _LOG.warning("Adapter discovery failed for %s", aid)
+        with self._lock:
+            self._retired = {aid for aid, key in self._managed_custom.items()
+                             if aid not in custom or self._custom_key(custom[aid]) != key}
+
+    @staticmethod
+    def _custom_key(row):
+        return row["display_name"], row["command"], tuple(row["args"])
+
+    def diagnose_adapters(self, *, custom_acp=()):
+        from .discovery import diagnostics
+
+        with self._discovery_lock, self._lock:
+            retired = self._retired.copy()
+            adapters = {aid: a for aid, a in self._adapters.items() if aid not in retired}
+        rows = diagnostics(adapters, custom_acp)
+        for row in rows:
+            if row["id"] in retired:
+                row.update(status="unavailable", hint="此 ID 仍为旧会话保留。可查看或停止旧会话；要启用新配置，请另用一个 ID 或稍后重启。")
+        return rows
+
+    def rescan_adapters(self, *, custom_acp=(), skip_agy_permissions=False):
+        with self._discovery_lock:
+            with self._lock:
+                existing = tuple(self._adapters.items())
+            self._discover_adapters(skip_agy_permissions, custom_acp)
+            for aid, adapter in existing:
+                with self._lock:
+                    if aid in self._retired or self._closed.is_set():
+                        continue
+                try:
+                    if reset_login := getattr(adapter, "reset_login_status", None):
+                        reset_login()
+                    health = adapter.health()
+                    if not health.get("online") and hasattr(adapter, "refresh_executable"):
+                        adapter.refresh_executable()
+                        health = adapter.health()
+                    with self._lock:
+                        self._health[aid]["online"] = bool(health.get("online"))
+                except Exception:
+                    _LOG.warning("Adapter health refresh failed for %s", aid)
+            return self.diagnose_adapters(custom_acp=custom_acp)
 
     def _attach(self, aid, adapter):
         try:
@@ -313,7 +374,7 @@ class NodeApp:
                 if is_plain_local(Path(path)):
                     adapter.register_workspace(Path(path), is_plain_local)
             with self._lock:
-                if not self._closed.is_set():
+                if not self._closed.is_set() and aid not in self._adapters:
                     self._adapters[aid], self._health[aid] = adapter, metadata
                     Thread(target=self._relay, args=(aid, adapter), daemon=True).start()
                     return
@@ -340,6 +401,12 @@ class NodeApp:
 
     def issue_pairing_code(self):
         return self._pairing.issue()
+
+    def active_pairing_code(self):
+        return self._pairing.active()
+
+    def cancel_pairing_code(self):
+        self._pairing.cancel()
 
     def redeem_pairing_code(self, code, peer):
         with self._peer_lock:
@@ -385,10 +452,11 @@ class NodeApp:
 
     def health(self):
         """Full snapshot for trusted in-process callers and session-authenticated /status."""
-        extensions = self.extensions.snapshot() if self.extensions is not None else {}
+        registry = self.extensions
+        extensions = registry.snapshot() if registry is not None else {}
         with self._lock:
             return {**self.public_health(), "icon": self.icon,
-                    "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy(self._health),
+                    "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy({aid: row for aid, row in self._health.items() if aid not in self._retired}),
                     "extensions": extensions,
                     "capabilities": {"compute": False, "agents": bool(self._health),
                                      "drop": self.drop_enabled, "telemetry": True}}
@@ -400,6 +468,11 @@ class NodeApp:
             if aid not in self._adapters:
                 raise AdapterError(404, "not_found", "Unknown adapter")
             return self._adapters[aid]
+
+    def _require_configured(self, adapter_id):
+        with self._lock:
+            if adapter_id in self._retired:
+                raise AdapterError(409, "adapter_retired", "Adapter is no longer configured")
 
     def agent_health(self, adapter_id):
         return self._adapter(adapter_id).health()
@@ -448,6 +521,7 @@ class NodeApp:
         return dict(result, workspace_id=workspace_id)
 
     def create_workspace(self, adapter_id, payload):
+        self._require_configured(adapter_id)
         name, parent_id, git_init = workspace_request(payload)
         adapter = self._adapter(adapter_id)
         register = getattr(adapter, "register_workspace", None)
@@ -480,12 +554,13 @@ class NodeApp:
         if adapter_id == "claude-code" and isinstance(cursor, str):
             cursor = int(cursor)
         return self._adapter(adapter_id).list_threads(cursor=cursor, limit=limit)
-    def get_thread(self, adapter_id, thread_id):
+    def get_thread(self, adapter_id, thread_id, *, remote=False):
         adapter = self._adapter(adapter_id)
         # Capture the sequence before the read; a concurrent write must not bless older content.
         with self._turn_lock:
             seq = self._turns.get(self._turn_key(adapter, thread_id), 0)
-        detail = self.artifacts.project_thread(adapter.get_thread(thread_id))
+        thread = adapter.get_thread(thread_id)
+        detail = (self.mesh_artifacts if remote else self.artifacts).project_thread(thread)
         return _bounded_detail(dict(detail, turn_seq=seq))
 
     @staticmethod
@@ -538,6 +613,7 @@ class NodeApp:
             raise
 
     def start_turn(self, adapter_id, payload):
+        self._require_configured(adapter_id)
         adapter = self._adapter(adapter_id)
         expected = None
         if isinstance(payload, Mapping) and "expected_turn_seq" in payload:
@@ -557,6 +633,8 @@ class NodeApp:
         return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
 
     def steer_or_stop(self, adapter_id, thread_id, action, text="", *, expected_turn_seq=None):
+        if action == "steer":
+            self._require_configured(adapter_id)
         adapter = self._adapter(adapter_id)
         if expected_turn_seq is not None:
             expected_turn_seq = wire.validate_turn_seq(expected_turn_seq)
@@ -614,8 +692,8 @@ class NodeApp:
                 raise
         return {"media_id": directory.name, "name": name, "size": len(raw_bytes)}
 
-    def read_artifact(self, kind, cap_id):
-        return self.artifacts.read(kind, cap_id)
+    def read_artifact(self, kind, cap_id, *, remote=False):
+        return (self.mesh_artifacts if remote else self.artifacts).read(kind, cap_id)
 
     def _drop_store(self):
         if self._drops is None:

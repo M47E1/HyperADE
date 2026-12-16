@@ -44,6 +44,7 @@ def _api(dll, name, restype, *argtypes):
 
 _create_file = _api(_K, "CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
                     c.POINTER(_SecurityAttributes), w.DWORD, w.DWORD, w.HANDLE)
+_create_directory = _api(_K, "CreateDirectoryW", w.BOOL, w.LPCWSTR, c.POINTER(_SecurityAttributes))
 _info = _api(_K, "GetFileInformationByHandle", w.BOOL, w.HANDLE, c.POINTER(_FileInfo))
 _volume_info = _api(_K, "GetVolumeInformationByHandleW", w.BOOL, w.HANDLE,
                     w.LPWSTR, w.DWORD, _PTR, _PTR, c.POINTER(w.DWORD), w.LPWSTR, w.DWORD)
@@ -179,7 +180,23 @@ def _parent_handles(path, *, create):
         yield
 
 
-def read_private(path):
+@contextmanager
+def private_directory(path, *, create):
+    with _parent_handles(path, create=False), _security() as security:
+        if create and not _create_directory(str(path), c.byref(security)):
+            error = c.get_last_error()
+            if error != 183:  # ERROR_ALREADY_EXISTS
+                raise c.WinError(error)
+        handle = _open(path, _READ, 3, _OPEN, _REPARSE | _BACKUP)
+        try:
+            _inspect(handle, directory=True)
+            _check_private(handle, security)
+            yield
+        finally:
+            _close(handle)
+
+
+def read_private(path, *, max_bytes=None):
     with _parent_handles(path, create=False):
         handle = _open(path, _READ, 1, _OPEN, _REPARSE)
         try:
@@ -190,7 +207,7 @@ def read_private(path):
         except BaseException:
             _close(handle)
             raise
-        return _read_fd(fd)
+        return _read_fd(fd, max_bytes=max_bytes)
 
 
 def write_private(path, data):

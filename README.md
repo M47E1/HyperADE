@@ -58,14 +58,13 @@ flowchart LR
 
 ## 30-second Quickstart
 
-### Option 1 — Windows portable ZIP (no build)
+### Option 1 — Windows Full ZIP (recommended)
 
-1. Download `HyperADE-*-win-x64.zip` from [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest).
-2. Unzip it and double-click `HyperADEShell.exe`. HyperADE discovers supported local CLIs; sign in to the one you want to use.
+1. Download **`HyperADE-*-win-x64-full.zip`** from [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest). Full includes Python and .NET 8: no Python, .NET, Node.js, or pip to install. If you already have Python 3.10+ and the .NET 8 Desktop Runtime x64, choose **`HyperADE-*-win-x64-lite.zip`** (under 2 MiB).
+2. Unzip it and double-click `HyperADEShell.exe` to open HyperADE in real mode. Both packages use the Windows WebView2 Evergreen Runtime, normally preinstalled on up-to-date Windows.
+3. Open **Local Setup** (`本机接入与系统配置`, `#theme`). Click **创建桌面快捷方式** to create a desktop shortcut. The same page shows Agent diagnostics, lets you rescan without restarting after installing or signing in to an Agent, and lets you customize Agent card descriptions.
 
-Requires **Python 3.10+ on `PATH`**, **.NET 8 Desktop Runtime x64**, and **WebView2 Evergreen Runtime** (typically preinstalled on modern Windows). No Node.js, pip, or AI agent prompt is needed.
-
-To try **LIVE DEMO** without a CLI or account, run `./HyperADEShell.exe --demo` from the extracted folder in PowerShell. This flag applies when the shell starts a new Hub; it does not switch a running Hub.
+**Pair two computers without a terminal:** connect both to the same Tailscale network, unzip and double-click the same HyperADE package on both, and use the two pairing tabs in **Topology**. For a phone on the same Tailscale network, click **手机扫码接入** in Local Setup, enable private access, and scan the QR code.
 
 ### Option 2 — From source (Windows, macOS, Linux)
 
@@ -77,14 +76,13 @@ npm install && npm run build
 cd ../..
 ```
 
-In Windows PowerShell 5.1, run the two npm commands separately. Back at the repository root, pick **one** launch command; both open your browser with a one-use ticket on the default loopback address:
+In Windows PowerShell 5.1, run the two npm commands separately. **From the repository root**, not `C:\Windows\System32`, launch the real Hub. It opens your browser with a one-use ticket on the default loopback address:
 
 ```sh
-python3 scripts/hyperade.py up --open         # Real local node; sign in to your CLI first
-python3 scripts/hyperade.py up --demo --open  # LIVE DEMO; no CLI or account
+python3 scripts/hyperade.py up --open
 ```
 
-Use `python` if that is the command on your `PATH`. Run `python3 scripts/hyperade.py doctor` for a preflight check. For manual startup, the same script offers `hub` (gateway), `node` (standalone Node Agent), and `demo` (simulated Hub).
+Use `python` if that is the command on your `PATH`, and `python3 scripts/hyperade.py doctor` for a preflight check. Hub data defaults to `%LOCALAPPDATA%\HyperADE\hub-data` on Windows and `$XDG_STATE_HOME/hyperade/hub-data` (or `~/.local/state/hyperade/hub-data`) elsewhere. To reuse an existing source installation's data directory, pass `--data-dir` explicitly.
 
 ### Option 3 — Optional AI agent setup
 
@@ -95,7 +93,7 @@ Use `python` if that is the command on your `PATH`. Run `python3 scripts/hyperad
 I'm in a HyperADE source checkout. Run python3 scripts/hyperade.py doctor
 (use python on Windows if needed). Tell me what's ready and what's missing.
 If the Web UI isn't built, ask before installing build dependencies. Then
-build it and run up --open or up --demo --open with the same script, as I choose.
+build it and run python3 scripts/hyperade.py up --open from the repository root.
 
 If I ask to pair a second machine, follow the README's Tailscale steps.
 Confirm the target and network access with me, and have me verify the
@@ -111,7 +109,7 @@ what you actually verified and anything I still need to do.
 ## Tailscale auto-discovery + 6-digit pairing
 
 1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
-2. On the remote machine, start the Node Agent bound to its Tailscale IPv4 address:
+2. On the remote machine, open the pairing dialog, select **让其他电脑连我**, enable Node sharing, and generate a pairing code. For a headless source installation, the equivalent manual launch is:
 
    ```powershell
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code

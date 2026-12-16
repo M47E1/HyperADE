@@ -58,14 +58,13 @@ flowchart LR
 
 ## 30 秒快速上手
 
-### 方式一：Windows 便携绿色包（不用构建）
+### 方式一：Windows Full 完整包（推荐）
 
-1. 从 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 下载 `HyperADE-*-win-x64.zip`。
-2. 解压后双击 `HyperADEShell.exe`。HyperADE 会自动发现受支持的本地 CLI，使用前登录你选的那个即可。
+1. 从 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 下载 **`HyperADE-*-win-x64-full.zip`**。完整包自带 Python 和 .NET 8，不用另装 Python、.NET、Node.js 或 pip。已经有 Python 3.10+ 和 .NET 8 Desktop Runtime x64，可选 **`HyperADE-*-win-x64-lite.zip`**（小于 2 MiB）。
+2. 解压后双击 `HyperADEShell.exe`，直接进入真实模式。两种包都使用 Windows 的 WebView2 Evergreen Runtime，更新过的 Windows 通常已预装。
+3. 在**本机接入与系统配置**（`#theme`）点击**创建桌面快捷方式**。同一页也能看 Agent 诊断，安装或登录 Agent 后不用重启就能重新检测，还能自定义卡片描述。
 
-系统须有 **Python 3.10+（在 `PATH` 上）**、**.NET 8 Desktop Runtime x64** 和 **WebView2 Evergreen Runtime**（新版 Windows 通常已预装）。不需要 Node.js、pip，也不用给 AI Agent 写提示词。
-
-想免 CLI、免账号体验 **LIVE DEMO**，在解压目录的 PowerShell 中运行 `./HyperADEShell.exe --demo`。该参数只对桌面壳新启动的 Hub 生效，不会切换已运行的 Hub。
+**两台电脑不用敲命令就能配对：**让两台都连入同一个 Tailscale 私网，解压同一个包并双击启动，再从**多机拓扑图**打开配对面板。手机也连入同一私网后，在配置页点击**手机扫码接入**，一键开启私网接入，再扫码。
 
 ### 方式二：从源码启动（Windows、macOS、Linux）
 
@@ -77,14 +76,13 @@ npm install && npm run build
 cd ../..
 ```
 
-Windows PowerShell 5.1 请分两行运行 npm 命令。回到仓库根目录，**二选一**；默认在本机回环地址启动，自动换取一次性票据并打开浏览器：
+Windows PowerShell 5.1 请分两行运行 npm 命令。回到**仓库根目录**（不是 `C:\Windows\System32`），启动真实模式。默认在本机回环地址启动，自动换取一次性票据并打开浏览器：
 
 ```sh
-python3 scripts/hyperade.py up --open         # 本机真实节点；先登录要用的 CLI
-python3 scripts/hyperade.py up --demo --open  # LIVE DEMO；不用 CLI 或账号
+python3 scripts/hyperade.py up --open
 ```
 
-如果 `PATH` 上的命令是 `python`，用它替换 `python3`。运行 `python3 scripts/hyperade.py doctor` 可一键自检。需要手动启动时，同一脚本还提供 `hub`（网关）、`node`（独立节点）和 `demo`（模拟 Hub）。
+如果 `PATH` 上的命令是 `python`，用它替换 `python3`。运行 `python3 scripts/hyperade.py doctor` 可一键自检。Hub 数据默认写入 Windows 的 `%LOCALAPPDATA%\HyperADE\hub-data`，或其他系统的 `$XDG_STATE_HOME/hyperade/hub-data`（未设置时用 `~/.local/state/hyperade/hub-data`）。要继续使用旧源码环境的数据，请显式传入原来的 `--data-dir`。
 
 ### 方式三：可选，让 AI Agent 帮你配置
 
@@ -95,7 +93,7 @@ python3 scripts/hyperade.py up --demo --open  # LIVE DEMO；不用 CLI 或账号
 我在 HyperADE 源码仓库里。请运行 python3 scripts/hyperade.py doctor
 （Windows 如只有 python 就用它），告诉我环境哪些已就绪、还缺什么。
 如果前端没构建，请先问我是否同意安装构建依赖；构建完成后，
-按我的选择用同一脚本运行 up --open 或 up --demo --open。
+在仓库根目录执行 python3 scripts/hyperade.py up --open。
 
 如果我要配对第二台电脑，请按 README 的 Tailscale 步骤来。
 先和我确认目标设备和网络范围，由我核对对端公钥并输入一次性配对码。
@@ -109,7 +107,7 @@ python3 scripts/hyperade.py up --demo --open  # LIVE DEMO；不用 CLI 或账号
 ## Tailscale 自动发现 + 6 位码一键配对
 
 1. 让两台电脑登录同一个 Tailscale tailnet，仅允许**受信任的操作者与设备**访问节点的 TCP `18090` 端口。[发现模块](packages/hub-gateway/hyperade_hub_gateway/tailscale.py)直接读取 `tailscale status --json`，不扫端口。
-2. 在远端电脑绑定 Tailscale IPv4 启动节点，并打印 6 位配对码：
+2. 在远端电脑打开配对面板，选择**让其他电脑连我**，开启节点共享并生成配对码。无图形界面的源码环境才需要手动启动节点：
 
    ```powershell
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code

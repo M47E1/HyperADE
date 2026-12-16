@@ -319,7 +319,8 @@ class GatewayRoutes(unittest.TestCase):
         hub.ingress = "cloudflare-access"
         row = decode_json(request(port, "GET", QR)[2])
         self.assertEqual(row["host"], "192.168.1.3")
-        self.assertTrue(any("allowed_cidrs" in warning for warning in row["warnings"]))
+        self.assertFalse(row["reachable_from_phone"])
+        self.assertFalse(any("target address" in warning for warning in row["warnings"]))
         self.assertTrue(any("Cloudflare Access" in warning for warning in row["warnings"]))
         hub.bound_host = "8.8.8.8"
         row = decode_json(request(port, "GET", QR)[2])

@@ -192,9 +192,11 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
 
 
 def main(argv=None) -> int:
+    from hyperade_hub_gateway.paths import default_data_dir
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listen", help=f"IP:port (default: config or {DEFAULT_LISTEN}; 0 picks a free port)")
-    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--data-dir", default=str(default_data_dir()), help="Hub state (default: user-local hub-data)")
     parser.add_argument("--config")
     parser.add_argument("--web-dist")
     parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")

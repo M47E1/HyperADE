@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
@@ -149,7 +150,7 @@ internal sealed class ShellWindow : Window
             e.Handled = true;
             if (e.IsUserInitiated && !Trusted(e.Uri)) OpenHttps(e.Uri);
         };
-        core.WebMessageReceived += (_, e) =>
+        core.WebMessageReceived += async (_, e) =>
         {
             if (!backend.BrowserVerified || !Trusted(e.Source) || !Trusted(core.Source)) return;
             string message;
@@ -159,12 +160,34 @@ internal sealed class ShellWindow : Window
             {
                 case "minimize": WindowState = WindowState.Minimized; break;
                 case "maximize": WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized; break;
-                case "close": Dispatcher.BeginInvoke(Close); break;
+                case "close": _ = Dispatcher.BeginInvoke(Close); break;
                 case "drag": BeginDrag(); break;
                 case "theme:dark": SetTheme(1); break;
                 case "theme:light": SetTheme(0); break;
+                case "create_shortcut": await CreateShortcutAsync(core); break;
             }
         };
+    }
+
+    private async Task CreateShortcutAsync(CoreWebView2 core)
+    {
+        bool ok;
+        string message;
+        try
+        {
+            DesktopShortcut.Create();
+            ok = true;
+            message = "已在桌面创建或更新 HyperADE 快捷方式。";
+        }
+        catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ok = false;
+            message = "未能创建桌面快捷方式，请确认当前用户的桌面目录可写。";
+        }
+        if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+        string detail = JsonSerializer.Serialize(new { ok, message });
+        try { await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent('hyperade:shortcut', {{ detail: {detail} }}));"); }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { /* WebView closed or navigated. */ }
     }
 
     private static void OpenHttps(string url)

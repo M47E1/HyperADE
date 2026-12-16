@@ -2,6 +2,7 @@
 
 import hmac
 import ipaddress
+import math
 import re
 import secrets
 import threading
@@ -110,6 +111,15 @@ class PairingCodeManager:
             self._expires = self._clock() + self._ttl
             self._failures = 0
             return PairingChallenge(self._code, self._ttl)
+
+    def active(self):
+        with self._lock:
+            left = math.ceil(self._expires - self._clock())
+            return PairingChallenge(self._code, left) if self._code is not None and left > 0 else None
+
+    def cancel(self):
+        with self._lock:
+            self._code = None
 
     def redeem(self, code: str, peer: dict) -> dict:
         with self._lock:

@@ -11,7 +11,7 @@ from threading import Lock
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import DropError
 from hyperade_drop.fs import Directory
-from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_node_id
+from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_adapter_id, validate_node_id
 
 from .assets import THEME_LIMIT, THEME_TYPES, safe_read, upload_theme
 
@@ -20,10 +20,11 @@ PRESETS = ("dark", "light", "geek")
 _LEGACY = {"obsidian": "dark", "slate": "geek", "daylight": "light"}
 DEFAULT_THEME = {"preset": "dark", "sprite_enabled": True, "sprite_model": "codex",
                  "sprite_mood": "idle", "wallpaper_url": None,
-                 "wallpapers": dict.fromkeys(PRESETS), "node_icons": {}}
+                 "wallpapers": dict.fromkeys(PRESETS), "node_icons": {}, "agent_descriptions": {}}
 _CONFIG, _CONFIG_LIMIT = "config.json", 64 << 10
 _WALLPAPER_SCHEMA = "_wallpaper_schema"
 THEME_TOTAL, THEME_FILES = 64 << 20, 64
+_DESCRIPTION_LIMIT = 64
 
 
 def _asset_url(value):
@@ -62,6 +63,18 @@ def _normalize(patch):
         validate_node_id(node)
         if not _asset_url(url):
             raise ValueError("Expected a custom node icon URL")
+    descriptions = patch.get("agent_descriptions", {})
+    if not isinstance(descriptions, dict) or len(descriptions) > _DESCRIPTION_LIMIT:
+        raise ValueError("Expected up to 64 agent descriptions")
+    for key, value in descriptions.items():
+        if not isinstance(key, str):
+            raise ValueError("Invalid agent description key")
+        node, sep, adapter = key.rpartition(":")
+        if sep:
+            validate_node_id(node)
+        validate_adapter_id(adapter)
+        if not isinstance(value, str) or len(value) > 60 or (value and not value.isprintable()):
+            raise ValueError("Expected a printable single-line agent description (max 60 characters)")
     return patch
 
 
@@ -119,7 +132,12 @@ class ThemeStore:
 
     @staticmethod
     def _merge(theme, patch):
-        return dict(theme | deepcopy(patch), wallpapers=theme["wallpapers"] | patch.get("wallpapers", {}))
+        descriptions = {key: value for key, value in
+                        (theme["agent_descriptions"] | patch.get("agent_descriptions", {})).items() if value}
+        if len(descriptions) > _DESCRIPTION_LIMIT:
+            raise ValueError("Too many agent descriptions (max 64)")
+        return dict(theme | deepcopy(patch), wallpapers=theme["wallpapers"] | patch.get("wallpapers", {}),
+                    agent_descriptions=descriptions)
 
     def _inventory(self, incoming=None):
         count, size, files, manual = 0, incoming or 0, [], {}

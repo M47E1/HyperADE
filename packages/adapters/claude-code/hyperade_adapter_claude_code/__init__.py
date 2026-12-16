@@ -1,8 +1,8 @@
 from copy import deepcopy
 from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import subprocess as sp
+from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import uuid4
 
@@ -39,22 +39,25 @@ class ClaudeCodeAdapter:
 
     def __init__(self, *, node_id="local", cli_path=None, projects_dir=None, default_cwd=None,
                  spawn=None, permission_mode=None):
-        found = cli_path or find_cli("claude", windows_suffixes=(".exe", ".cmd", ".ps1"))
-        self._cli = os.path.abspath(found) if found else None
-        self._default = os.path.abspath(default_cwd) if default_cwd is not None else os.getcwd()
+        self._explicit_cli, self._fake_spawn = cli_path, spawn is not None
+        self._cli, self._system = self._find_cli(), Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
+        self._default = os.path.abspath(default_cwd or os.getcwd())
         self._disk = Projection(projects_dir if projects_dir is not None else Path.home() / ".claude/projects")
-        self._system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
         self._permission, self._spawn = permission_mode, spawn or sp.Popen
-        self._online = bool(self._cli and (spawn is not None or os.path.isfile(self._cli)))
-        self._wrapper = os.name == "nt" and bool(self._cli) and Path(self._cli).suffix.lower() in (".cmd", ".bat", ".ps1")
         self._hub, self._ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
-        self._recent, self._closed = {}, False
-        self._created = WorkspaceCatalog(workspace)
+        self._recent, self._closed, self._created = {}, False, WorkspaceCatalog(workspace)
         self.register_workspace = self._created.register
-
+    def _find_cli(self):
+        found = self._explicit_cli or find_cli("claude", windows_suffixes=(".exe", ".cmd", ".ps1"))
+        return os.path.abspath(found) if found else None
+    def refresh_executable(self):
+        with self._submit, self._lock:
+            if not self._closed and not self._active:
+                self._cli = self._find_cli()
     def health(self):
-        return {"online": self._online, "adapter_id": self.id, "cli_path": self._cli, "steer_mode": "restart"}
+        online = bool(not self._closed and self._cli and (self._fake_spawn or os.path.isfile(self._cli)))
+        return {"online": online, "adapter_id": self.id, "cli_path": self._cli, "steer_mode": "restart"}
     def list_models(self):
         return curated_models(self.id)
     def _merged(self, disk):
@@ -102,7 +105,7 @@ class ClaudeCodeAdapter:
                 if not isinstance(value, str) or not value.strip() or value.startswith("-") or any(ord(c) < 32 for c in value):
                     raise AdapterError(400, "invalid_request", f"Invalid value for {flag}")
                 argv.extend((flag, value))
-        return _windows_command(argv, self._system) if self._wrapper else argv
+        return _windows_command(argv, self._system) if os.name == "nt" and Path(argv[0]).suffix.lower() in (".cmd", ".bat", ".ps1") else argv
     def start_turn(self, req: TurnRequest):
         if not isinstance(req.prompt, str) or not req.prompt.strip():
             raise AdapterError(400, "invalid_request", "A nonblank prompt is required")
@@ -118,7 +121,7 @@ class ClaudeCodeAdapter:
             cached = self._ledger.get(req.request_id) if req.request_id else None
             if cached is not None:
                 return dict(cached)
-            if self._closed or not self._online:
+            if not self.health()['online']:
                 raise AdapterError(503, "unavailable", "Claude Code CLI is unavailable")
             resume = self._aliases.get(req.thread_id, req.thread_id)
             key = resume if resume is not None else str(uuid4())

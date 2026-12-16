@@ -46,10 +46,16 @@ class DshAdapter(LocalAdapter):
     def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None,
                  spawn=None, timeout=10):
         super().__init__(node_id, data_dir, workspace_roots)
+        self._explicit_cli = cli_path
         self.argv, self.env = _discover(cli_path)
         self.spawn, self.timeout, self.submit = spawn or subprocess.Popen, timeout, Lock()
         self.profile = os.environ.get("HYPERADE_DSH_PROFILE") or "headless"
         self.patch = os.environ.get("HYPERADE_DSH_PATCH")
+
+    def refresh_executable(self):
+        with self.submit, self.lock:
+            if not self.closed and not self.active:
+                self.argv, self.env = _discover(self._explicit_cli)
 
     def health(self):
         return {"adapter_id": self.id, "online": bool(not self.closed and self.argv and os.path.isfile(self.argv[0])),
