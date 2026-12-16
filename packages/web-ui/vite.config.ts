@@ -16,7 +16,7 @@ export default defineConfig({
         // The default route remains addressable by its source path in the manifest.
         onlyExplicitManualChunks: true,
         manualChunks(id) {
-          if (/[/\\]src[/\\](?:Effects\.tsx|UnitCards\.tsx|topologyData\.ts)$/.test(id))
+          if (/[/\\]src[/\\](?:Effects\.tsx|UnitCards\.tsx|topologyData\.ts|fleetSeats\.ts)$/.test(id))
             return 'topology-shared';
         },
       },

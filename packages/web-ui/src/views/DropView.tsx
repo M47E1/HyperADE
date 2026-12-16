@@ -5,11 +5,12 @@ import { errorText, filesFromDrop, handoffDrop, MAX_MEDIA_SIZE, readRecent } fro
 import { queueHandoff } from '../handoff';
 import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';
 import { getState, nodeAvailability, nodeIsOnline, selectCommander, selectDrop, useStore } from '../state';
+import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
 import type { DropRecent } from '../types';
 import { Notice, themeAsset } from '../ui';
 import { useMedia } from '../kit';
 import { Activity, Send, ShieldCheck, X } from '../icons';
-import { Archive, ArrowLeftRight, ArrowUp, CheckCircle2, ChevronRight, Cpu, FileText, Files, Film, FolderOpen, ImageIcon, Monitor, Music, Radio, RefreshCw, Search, UploadCloud } from '../IconsExtra';
+import { Archive, ArrowLeftRight, ArrowUp, CheckCircle2, ChevronRight, Cloud, Cpu, FileText, Files, Film, FolderOpen, ImageIcon, Monitor, Music, Radio, RefreshCw, Search, UploadCloud } from '../IconsExtra';
 import { RefreshButton } from '../RefreshButton';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { nodeRtt } from '../hud';
@@ -33,10 +34,10 @@ function FileMark({ name }: { name: string }) {
   return <span class="f-mark" style={{ '--mark': '#bfb0dc' } as CSSProperties}><Files size={17}/></span>;
 }
 
-function DeviceGlyph({ src, remote }: { src?: string | null; remote?: boolean }) {
+function DeviceGlyph({ src, remote, cloud }: { src?: string | null; remote?: boolean; cloud?: boolean }) {
   const url = themeAsset(src);
   const [failed, setFailed] = useState('');
-  const Glyph = remote ? Monitor : Cpu;
+  const Glyph = cloud ? Cloud : remote ? Monitor : Cpu;
   return <span>{url && failed !== url ? <img class="node-image" src={url} alt="" onError={() => setFailed(url)}/> : <Glyph size={22}/>}</span>;
 }
 
@@ -53,26 +54,28 @@ export function airlockLabel(name?: string) {
   return (compact || chars.slice(0, 13).join('')) + '…';
 }
 
-function AirlockArt({ source, target }: { source?: string; target?: string }) {
+function AirlockArt({ source, target, ephemeral }: { source?: string; target?: string; ephemeral?: boolean }) {
+  const hl = ephemeral ? '#ffba6b' : 'var(--accent)';
+  const out = ephemeral ? '#ffba6b' : 'var(--in)';
   return <svg className="airlock-svg" width={310} height={172} viewBox="0 0 310 172" fill="none" aria-hidden="true">
     <path d="M28 24H268L284 40V148H44L28 132Z" stroke="var(--hair)" strokeWidth="1" opacity=".55"/>
-    <path d="M22 38V20H40M290 134V152H272" stroke="var(--accent)" strokeWidth="1.6" opacity=".85"/>
+    <path d="M22 38V20H40M290 134V152H272" stroke={hl} strokeWidth="1.6" opacity=".85"/>
     <path d="M56 154H254M76 150V158M116 151V157M155 148V160M194 151V157M234 150V158" stroke="var(--cad)" strokeWidth="1.1" opacity=".5"/>
     <g className="al-ring">
       <circle cx="155" cy="86" r="54" stroke="var(--cad)" strokeWidth="1.1" strokeDasharray="18 8 4 8" opacity=".65"/>
-      <circle cx="155" cy="86" r="42" stroke="var(--accent)" strokeWidth="1.4" strokeDasharray="48 18 10 18" opacity=".8"/>
+      <circle cx="155" cy="86" r="42" stroke={hl} strokeWidth="1.4" strokeDasharray="48 18 10 18" opacity=".8"/>
     </g>
-    <path d="M125 56H179L189 66V116H135L125 106Z" fill="color-mix(in srgb,var(--accent) 13%,var(--panel))" stroke="var(--accent)" strokeWidth="1.4"/>
+    <path d="M125 56H179L189 66V116H135L125 106Z" fill={`color-mix(in srgb,${hl} 13%,var(--panel))`} stroke={hl} strokeWidth="1.4"/>
     <path d="M135 64H174L181 71V108H142L135 101Z" stroke="var(--second)" strokeWidth="1" opacity=".65"/>
     <g className="al-pulse">
-      <path d="M155 62L169 76H160V98H150V76H141Z" fill="var(--accent)"/>
-      <path d="M143 105H167" stroke="var(--in)" strokeWidth="2.2"/>
+      <path d="M155 62L169 76H160V98H150V76H141Z" fill={hl}/>
+      <path d="M143 105H167" stroke={out} strokeWidth="2.2"/>
     </g>
-    <path d="M46 86H106M204 86H264" stroke="var(--in)" strokeWidth="1.2" strokeDasharray="3 4" opacity=".72"/>
-    <polygon points="106,82 110,86 106,90 102,86" fill="var(--accent)"/>
-    <polygon points="204,82 208,86 204,90 200,86" fill="var(--in)"/>
+    <path d="M46 86H106M204 86H264" stroke={out} strokeWidth="1.2" strokeDasharray="3 4" opacity=".72"/>
+    <polygon points="106,82 110,86 106,90 102,86" fill={hl}/>
+    <polygon points="204,82 208,86 204,90 200,86" fill={out}/>
     <text x="45" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15">{airlockLabel(source)}</text>
-    <text x="265" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
+    <text x="265" y="78" fill={ephemeral ? '#ffba6b' : 'var(--muted)'} fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
   </svg>;
 }
 
@@ -172,7 +175,11 @@ export default function DropView() {
     try { add(Array.from(files ?? [])); } catch (error) { setError(errorText(error)); }
   }
 
-  const route = demo ? 'P2P · SIM' : source?.id === node?.id && node ? '本机直投'
+  const targetCloud = isEphemeralNode(node);
+  const targetBadge = node ? transportBadge(node, source?.id === node.id) : 'TS';
+  const route = demo ? 'P2P · SIM'
+    : source?.id === node?.id && node ? '本机直投'
+    : targetCloud ? ('COLAB REVERSE' + (node?.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''))
     : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : '等待选定目标';
   const sentTotal = jobs.reduce((sum, job) => sum + job.sent, 0);
   const [sentNum, sentUnit] = splitSize(sentTotal);
@@ -195,11 +202,20 @@ export default function DropView() {
         </div>
       </div>
       <div class="drop-controls">
-        {dropNodes.length > 0 && <SegmentedSwitch kind="host" label="投递目标设备" count={dropNodes.length}
+        {dropNodes.length > 0 && (dropNodes.length <= 2 ? <SegmentedSwitch kind="host" label="投递目标设备" count={dropNodes.length}
           active={Math.max(0, dropNodes.findIndex(r => r.id === selected))}>
           {dropNodes.map(row => <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
             data-online={nodeIsOnline(row)} onClick={() => { selectDrop(row.id); setError(''); }}><i aria-hidden="true"/>{row.name}</button>)}
-        </SegmentedSwitch>}
+        </SegmentedSwitch> : <div class="drop-pill-strip" role="group" aria-label="投递目标设备">
+          {dropNodes.map(row => {
+            const cloud = isEphemeralNode(row);
+            return <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
+              class={cloud ? 'is-cloud' : undefined} data-online={nodeIsOnline(row)}
+              onClick={() => { selectDrop(row.id); setError(''); }}>
+              <i aria-hidden="true"/>{row.name}<small>{transportBadge(row, source?.id === row.id)}</small>
+            </button>;
+          })}
+        </div>)}
         <span class="drop-cap-tag"><ShieldCheck size={12}/> 流式直传 · 100 GiB</span>
       </div>
       <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
@@ -267,13 +283,13 @@ export default function DropView() {
           <div><b>{source?.name ?? '当前终端'}</b><small>本机算力主机</small></div>
         </div>
         <div class="read-route">
-          <b>{source?.id === node?.id && node ? 'LOCAL' : 'Tailscale'}</b>
+          <b>{source?.id === node?.id && node ? 'LOCAL' : targetBadge === 'COLAB' ? 'COLAB' : targetBadge === 'LAN' ? 'LAN Direct' : 'Tailscale'}</b>
           <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div>
-          <small><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{route}</small>
+          <small><i style={{ background: targetCloud ? '#ffba6b' : canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{route}</small>
         </div>
-        <div class="read-device sink">
-          <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote/>
-          <div><b>{node?.name ?? '—'}</b><small>{canSend ? '对端在线' : '目标节点'}</small></div>
+        <div class={'read-device sink' + (targetCloud ? ' is-cloud' : '')}>
+          <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote cloud={targetCloud}/>
+          <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{targetCloud ? 'Colab 临时目录' : canSend ? '对端在线' : '目标节点'}</small></div>
         </div>
       </div>
       <div class="read-meters">
@@ -300,17 +316,37 @@ export default function DropView() {
         <div class="freight-title">
           <h2>发送文件</h2>
           <small>OUTBOX</small>
-          <div class="freight-target-bar" role="group" aria-label="接收节点">
-            {dropNodes.map(row => <button key={row.id} type="button" aria-pressed={row.id === selected}
-              onClick={() => { selectDrop(row.id); setError(''); }}>→ {row.name}{row.online === false ? ' (离线)' : ''}</button>)}
+          {dropNodes.length <= 2 && <div class="freight-target-bar" role="group" aria-label="接收节点">
+            {dropNodes.map(row => {
+              const cloud = isEphemeralNode(row);
+              const badge = transportBadge(row, source?.id === row.id);
+              return <button key={row.id} type="button" class={cloud ? 'is-cloud' : undefined}
+                aria-pressed={row.id === selected}
+                onClick={() => { selectDrop(row.id); setError(''); }}>
+                <i class={'t-dot' + (row.online === false ? ' off' : cloud ? ' cloud' : '')}/>
+                → {row.name}<small>{badge}</small>{row.online === false ? ' (离线)' : ''}
+              </button>;
+            })}
             {!dropNodes.length && <small>暂无可收件节点</small>}
-          </div>
+          </div>}
           <i/>
           <div class="airlock-ops">
             <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? '流式直传就绪' : '待连接'}</span>
             <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>选文件夹</button>
           </div>
         </div>
+        {dropNodes.length >= 3 && <div class="freight-target-bar is-row" role="group" aria-label="接收节点">
+          {dropNodes.map(row => {
+            const cloud = isEphemeralNode(row);
+            const badge = transportBadge(row, source?.id === row.id);
+            return <button key={row.id} type="button" class={cloud ? 'is-cloud' : undefined}
+              aria-pressed={row.id === selected}
+              onClick={() => { selectDrop(row.id); setError(''); }}>
+              <i class={'t-dot' + (row.online === false ? ' off' : cloud ? ' cloud' : '')}/>
+              → {row.name}<small>{badge}</small>{row.online === false ? ' (离线)' : ''}
+            </button>;
+          })}
+        </div>}
 
         {error && <Notice error>{error}</Notice>}
         <div class="send-deck">
@@ -328,9 +364,9 @@ export default function DropView() {
             <svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/>
             </svg>
-            <AirlockArt source={source?.name} target={node?.name}/>
+            <AirlockArt source={source?.name} target={node?.name} ephemeral={targetCloud}/>
             <strong>{!canSend ? '等待流式传输就绪' : drag ? '松手即发至 ' + (node?.name ?? '目标节点') : '拖入文件或文件夹，也可多选文件'}</strong>
-            <span>{drag ? '直落目标接收目录 · 自动防重名覆盖' : `发送至 ${node?.name ?? '目标节点'} · 文件夹按文件平铺`}</span>
+            <span>{drag ? '直落目标接收目录 · 自动防重名覆盖' : targetCloud ? `发送至 ${node?.name ?? 'Colab'} 临时目录 /content/hyperade-drop/ · 8 MiB 分块` : `发送至 ${node?.name ?? '目标节点'} · 文件夹按文件平铺`}</span>
             <span class="drop-cap-pill"><b>流式传输</b> 单文件安全上限 100 GiB · 8 MiB 分块</span>
             <b><FolderOpen size={16}/>选择文件</b>
           </button>
@@ -351,6 +387,7 @@ export default function DropView() {
                   <div class="job-cap">
                     <FileMark name={row.receipt?.name || row.name}/>
                     <strong title={row.receipt?.name || row.name}>{row.receipt?.name || row.name}</strong>
+                    <span class="job-node-tag">→ {row.nodeName}</span>
                     {row.stage === 'failed' && row.resumeSessionId && <button type="button" aria-label="继续传输" title="继续传输"
                       disabled={!dropNodes.some(n => n.id === row.node && n.online !== false)}
                       onClick={() => { try { resume(row, epoch); } catch (err) { setError(errorText(err)); } }}><RefreshCw size={13}/></button>}

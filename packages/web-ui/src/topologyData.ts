@@ -1,4 +1,5 @@
 import { getState, getListRevision, nodeAvailability, nodeIsOnline, observedRunning, selectCommander, threadKey, useStore } from './state';
+import { formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { nodeRtt } from './hud';
 import type { AgentTarget, MeshAdapter } from './types';
 
@@ -60,10 +61,21 @@ export function useTopology(compact = false) {
   const running = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && (working.has(cardId(n, a)) || showcased.has(cardId(n, a)));
   const simulated = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && showcased.has(cardId(n, a));
   const pairedOnline = remotes.filter(nodeIsOnline);
-  const tsLink = demo ? 'P2P · SIM' : pairedOnline.length ? ('P2P · ' + nodeRtt(pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—')?.rtt_ms))
+  const singleNode = !demo && nodes.length === 1;
+  const fleetMode = nodes.length >= 3;
+  const seatLeft = fleetMode ? (nodes.find(n => n.id === state.fleetSeats?.seats[0]) ?? local) : local;
+  const seatRight = fleetMode ? (nodes.find(n => n.id === state.fleetSeats?.seats[1] && n.id !== seatLeft?.id) ?? remotes[0]) : remotes[0];
+  const pairHasEphemeral = isEphemeralNode(seatLeft) || isEphemeralNode(seatRight);
+  const ephemeralPeer = isEphemeralNode(seatRight) ? seatRight : isEphemeralNode(seatLeft) ? seatLeft : undefined;
+  const tsLink = demo ? 'P2P · SIM'
+    : singleNode ? '127.0.0.1 直连 · 免 Tailscale'
+    : pairHasEphemeral ? ('COLAB REVERSE' + (ephemeralPeer?.ephemeral?.expires_at ? ' · ' + formatTtl(ephemeralPeer.ephemeral.expires_at) : ''))
+    : pairedOnline.length ? ((transportBadge(seatRight ?? pairedOnline[0], false) === 'LAN' ? 'LAN · ' : 'P2P · ') + nodeRtt((seatRight && nodeIsOnline(seatRight) ? seatRight : pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—'))?.rtt_ms))
     : remotes.length ? '尚无已确认在线的对端' : '等待配对';
   return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), extensions: state.extensions,
-    icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated, meshOnline: demo ? online > 1 : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };
+    icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated,
+    singleNode, fleetMode, fleetSeats: state.fleetSeats, seatLeft, seatRight, pairHasEphemeral,
+    meshOnline: demo ? online > 1 : singleNode ? Boolean(local && nodeIsOnline(local)) : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };
 }
 export type TopologyProps = { data: ReturnType<typeof useTopology>; onPair: () => void };
 export const availability = (node: TopologyNode) => nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms);

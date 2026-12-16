@@ -22,13 +22,44 @@ export interface MeshPeer {
   public_key: string;
 }
 
+export type NodeKind = 'host' | 'ephemeral' | 'endpoint';
+export type NodeTransport = 'loopback' | 'lan' | 'tailscale' | 'reverse_tunnel';
+export interface NodeCapabilities {
+  compute?: boolean;
+  agents?: boolean;
+  drop?: boolean;
+  telemetry?: boolean;
+}
+export interface NodeComputeInfo {
+  provider?: string;
+  gpu_name?: string;
+  vram_used_mb?: number;
+  vram_total_mb?: number;
+  model_id?: string;
+  tok_s?: number;
+  openai_proxy_ready?: boolean;
+  bound_consumers?: string[];
+}
+export interface NodeEphemeralInfo {
+  session_id: string;
+  joined_at: string;
+  expires_at: string;
+  warning_before_s: number;
+  auto_archive: boolean;
+}
+
 export interface MeshNode extends Pick<MeshPeer, 'id' | 'name'> {
   tailscale_ip?: string;
   icon?: string;
+  kind?: NodeKind;
+  transport?: NodeTransport;
+  capabilities?: NodeCapabilities;
   online?: boolean;
   rtt_ms?: number | null;
   adapters?: AdapterId[] | MeshAdapter[];
   drop_enabled?: boolean;
+  compute?: NodeComputeInfo;
+  ephemeral?: NodeEphemeralInfo;
   extensions?: Record<string, Record<string, unknown>>;
 }
 
@@ -52,7 +83,7 @@ export interface TailnetPeer {
 export type DiscoveredPeer = MeshPeer | TailnetPeer;
 export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null }
 export interface PairRequest { code: string; tailscale_ip: string; port: number }
-export interface PairResponse { paired: boolean; peer?: MeshPeer; error?: string }
+export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
 export interface Workspace { id: string; name: string }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
@@ -162,7 +193,8 @@ export const wallpaperFor = (theme: ThemeConfig, preset = theme.preset) => theme
 export type ThemeUploadKind = 'wallpaper' | `wallpaper_${Preset}` | 'node_icon';
 export interface ThemeUploadResponse { ok: true; url: string; theme: ThemeConfig }
 
-export type SlotKind = 'nav_tab' | 'topology_node_card' | 'topology_header_widget' | 'patch_bay_item';
+export type SlotKind = 'nav_tab' | 'topology_node_card' | 'topology_header_widget' | 'patch_bay_item' | 'commander_hero_widget' | 'fleet_compute_card';
+export type SlotNodeKind = NodeKind | 'all';
 export interface ExtensionSlot {
   kind: SlotKind;
   id?: string;
@@ -170,6 +202,8 @@ export interface ExtensionSlot {
   short_label?: string;
   icon?: string;
   node_scope?: 'local' | 'remote' | 'all';
+  node_kind?: SlotNodeKind;
+  adapter_scope?: AdapterId[];
   position?: 'before_agents' | 'after_agents';
   order?: number;
   badge_endpoint?: string;

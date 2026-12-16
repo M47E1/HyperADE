@@ -5,6 +5,8 @@ import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { Sparkles, Square, X } from '../icons';
 import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Paperclip, Plus, RefreshCw, Search } from '../IconsExtra';
 import { Art } from '../Art';
+import { ExtensionHost } from '../extensions';
+import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
 import '../ops.css';
@@ -19,6 +21,7 @@ import { ReplyReader } from '../ReplyReader';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => import('./GitDiffModal'));
+const PairModal = lazy(() => import('./PairModal'));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -94,15 +97,19 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
   </form>;
 }
 
-function AgentPane({ target, selection, epoch, offline, agent, node, roster }: {
+function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode }: {
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
   node: ReturnType<typeof getState>['nodes'][number];
   roster: ReturnType<typeof getState>['nodes'];
+  computeOnly: ReturnType<typeof getState>['nodes'];
+  onAddNode: () => void;
 }) {
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
   const knownRunning = useStore(state => observedRunning(state, key));
   const demo = useStore(state => state.demo);
+  const extensions = useStore(state => state.extensions);
+  const allThreads = useStore(state => state.threads);
   const pendingCount = useStore(state => state.pendingApprovals);
   const recovery = useStore(state => state.recovery);
   const listRevision = useStore(state => getListRevision(state, target));
@@ -444,29 +451,66 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster }: {
             <strong>{node.name} · {label}</strong>
           </div>
           <div class="cmd-quota">
+            {!demo && <ExtensionHost kind="commander_hero_widget" nodeId={node.id} nodeKind={node.kind ?? 'host'} adapterId={target.adapter} extensions={extensions}/>}
+            {isEphemeralNode(node) && <span class="cmd-ephem-badge">
+              {node.compute?.vram_total_mb ? `${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}% VRAM` : 'GPU'}
+              {node.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''}
+            </span>}
             <RefreshButton className="cmd-icon-btn" aria-label="刷新线程" title="只读刷新，不重发消息"
               onClick={() => setListRefresh(v => v + 1)}><RefreshCw size={15}/></RefreshButton>
           </div>
         </div>
         <header class="cmd-heading">
           <div class="cmd-switches">
-            <SegmentedSwitch kind="engine" label="指挥引擎" accent={accent}
-              active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
-              {node.adapters.map(({ id, display_name }) => <button key={id} type="button" aria-pressed={id === target.adapter}
-                onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
-                {shortAdapter(id, display_name)}
-              </button>)}
-            </SegmentedSwitch>
-            {roster.length > 1 && <SegmentedSwitch kind="host" label="指挥设备"
-              active={Math.max(0, roster.indexOf(node))} count={roster.length}>
-              {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
-                onClick={() => {
-                  if (row.id === node.id) return;
-                  const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
-                    ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
-                  selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
-                }}><i aria-hidden="true"/>{row.name}</button>)}
-            </SegmentedSwitch>}
+            <div class="cmd-switch-group">
+              {node.adapters.length <= 3 ? <SegmentedSwitch kind="engine" label="指挥引擎" accent={accent}
+                active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
+                {node.adapters.map(({ id, display_name }) => <button key={id} type="button" aria-pressed={id === target.adapter}
+                  onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                  {shortAdapter(id, display_name)}
+                </button>)}
+              </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label="指挥引擎">
+                {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
+                  data-online={online !== false} aria-pressed={id === target.adapter}
+                  onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                  <i aria-hidden="true"/>{shortAdapter(id, display_name)}
+                </button>)}
+              </div>}
+              <a href="#theme" class="cmd-slot-add" title="配置扩展与自定义适配器" aria-label="配置扩展与自定义适配器"><Plus size={12}/></a>
+            </div>
+            <div class="cmd-switch-group">
+              {roster.length === 1 ? <span class="cmd-host-single" data-online={nodeIsOnline(node)}>
+                <i aria-hidden="true"/>{node.name}
+              </span> : roster.length === 2 ? <SegmentedSwitch kind="host" label="指挥设备"
+                active={Math.max(0, roster.indexOf(node))} count={roster.length}>
+                {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
+                  onClick={() => {
+                    if (row.id === node.id) return;
+                    const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
+                      ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
+                    selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
+                  }}><i aria-hidden="true"/>{row.name}</button>)}
+              </SegmentedSwitch> : <div class="cmd-pill-strip is-host" role="group" aria-label="指挥设备">
+                {roster.map(row => {
+                  const hasAlert = [...allThreads.entries()].some(([k, t]) => !t.redirect && t.approvals.length > 0 && k.startsWith(`["${row.id}",`));
+                  return <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
+                    onClick={() => {
+                      if (row.id === node.id) return;
+                      const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
+                        ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
+                      selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
+                    }}>
+                    <i aria-hidden="true"/>{row.name}
+                    {hasAlert && <b class="cmd-pill-alert" aria-label="待审批"/>}
+                  </button>;
+                })}
+                {computeOnly.map(row => <span key={row.id} class="cmd-compute-tag" title={`${row.name} 仅提供算力，不支持代理对话`}>
+                  {row.name} · 仅算力
+                </span>)}
+              </div>}
+              <button type="button" class="cmd-slot-add" title="接入新电脑或临时云算力" aria-label="接入新电脑或临时云算力"
+                disabled={demo} onClick={onAddNode}><Plus size={12}/></button>
+            </div>
           </div>
         </header>
         <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
@@ -673,15 +717,28 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster }: {
 export default function CommanderView() {
   const nodes = useStore(state => state.nodes);
   const selection = useStore(state => state.selection);
+  const mru = useStore(state => state.fleetSeats?.mru);
   const epoch = useStore(state => state.epoch);
+  const [pairOpen, setPairOpen] = useState(false);
+  const [pairNotice, setPairNotice] = useState('');
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
-  const roster = nodes.filter(row => row.adapters.length);
+  const rawRoster = nodes.filter(row => row.adapters.length);
+  const roster = rawRoster.length >= 3 && mru?.length
+    ? [...rawRoster].sort((a, b) => {
+        const ia = mru.indexOf(a.id), ib = mru.indexOf(b.id);
+        return (ia < 0 ? 999 : ia) - (ib < 0 ? 999 : ib);
+      })
+    : rawRoster;
+  const computeOnly = nodes.filter(row => !row.adapters.length && (row.capabilities?.compute || Boolean(row.compute) || isEphemeralNode(row)));
   return <section class="page commander-page">
+    {pairNotice && <Notice>{pairNotice}</Notice>}
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
-        epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster}/>
+        epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
+        onAddNode={() => setPairOpen(true)}/>
       : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
+    {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}/></Suspense>}
   </section>;
 }

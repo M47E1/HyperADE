@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
+import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
+import type { FleetSeatsState } from './fleetSeats';
 import { commercial, isAdapterId, tabFromHash } from './types';
 import type {
   AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
@@ -95,6 +97,7 @@ interface State {
   theme: ThemeConfig;
   selection: Selection;
   dropNode: string;
+  fleetSeats: FleetSeatsState;
   threads: ReadonlyMap<string, LiveThread>;
   pendingApprovals: number;
   threadLists: ReadonlyMap<string, number>;
@@ -109,7 +112,7 @@ function locationTab(): Tab {
 let current: State = {
   tab: locationTab(), nodes: [], extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting', demo: false, switching: false,
   epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
-  selection: blankSelection, dropNode: '', threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
+  selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(), threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
@@ -175,6 +178,25 @@ export function controlSelectedTurn(target: AgentTarget, id: string, action: 'st
 }
 export const selectCommander = (selection: Selection) => update({ selection });
 export const selectDrop = (dropNode: string) => update({ dropNode });
+export function focusFleetNode(nodeId: string) {
+  const next = pickFleetSeat(current.fleetSeats, nodeId, current.nodes);
+  saveFleetSeats(next);
+  const source = (current.demo ? current.nodes[0]?.id : current.mesh?.self?.id) ?? current.nodes[0]?.id;
+  const patch: Partial<State> = { fleetSeats: next };
+  const picked = current.nodes.find(r => r.id === nodeId);
+  if (picked && picked.drop_enabled && picked.id !== source) patch.dropNode = picked.id;
+  update(patch);
+}
+export function swapFleetSeats() {
+  const next = swapFleetSeatsState(current.fleetSeats);
+  saveFleetSeats(next);
+  update({ fleetSeats: next });
+}
+export function pinFleetSeat(side: 'left' | 'right') {
+  const next = togglePinSeatState(current.fleetSeats, side);
+  saveFleetSeats(next);
+  update({ fleetSeats: next });
+}
 export function waitingElsewhere(state: State) {
   if (!state.pendingApprovals) return;
   const selected = threadKey(state.selection, state.selection.thread);
@@ -216,12 +238,15 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   const valid = node?.id === selection.node && adapter === selection.adapter;
   const drop = changed ? '' : current.dropNode;
   const source = (demo ? nodes[0]?.id : mesh.self?.id) ?? nodes[0]?.id;
+  const fleetSeats = reconcileFleetSeats(nodes, source ?? '', changed ? loadFleetSeats() : current.fleetSeats);
+  if (nodes.length >= 3) saveFleetSeats(fleetSeats);
   const eligible = nodes.filter(row => row.drop_enabled);
   const remote = eligible.filter(row => row.id !== source);
-  const dropNode = (eligible.find(row => row.id === drop) ?? remote.find(nodeIsOnline)
+  const mruRemote = fleetSeats.seats.filter(id => id !== source).map(id => remote.find(r => r.id === id)).find(Boolean);
+  const dropNode = (eligible.find(row => row.id === drop) ?? mruRemote ?? remote.find(nodeIsOnline)
     ?? remote.find(row => row.online !== false) ?? remote[0] ?? eligible[0])?.id ?? '';
   const removed = new Set(current.nodes.filter(row => !nodes.some(node => node.id === row.id)).map(row => row.id));
-  update({ mesh, nodes, demo, meshError: '', dropNode, hubRtt,
+  update({ mesh, nodes, demo, meshError: '', dropNode, fleetSeats, hubRtt,
     ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
       runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
     selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },

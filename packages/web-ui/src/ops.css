@@ -498,3 +498,38 @@ i.war-watermark{display:block;width:220px;background-size:contain;background-rep
  .cmd-index,.cmd-chat{min-height:0}
  .mobile-drop-deck .drop-zone[data-drag=true]{background:color-mix(in srgb,var(--card) 75%,var(--second))}
 }
+
+/* Wave 4B: Extensible Commander switches, hero widgets, and multi-target Drop v2 strips (zero Left Accent Borders) */
+.cmd-switch-group{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+.cmd-slot-add{flex:none;display:inline-grid;place-items:center;width:26px;height:26px;background:color-mix(in srgb,var(--bg) 66%,var(--panel));color:var(--muted);outline:1px dashed var(--hair);outline-offset:-1px;clip-path:var(--chamfer-6)}
+.cmd-slot-add:hover{color:var(--accent-ink);outline-color:var(--accent-ink)}
+.cmd-host-single{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 10px;background:color-mix(in srgb,var(--bg) 72%,var(--panel));color:var(--ink);font:650 12px/1 var(--ui);clip-path:var(--chamfer-6)}
+.cmd-host-single i{width:6px;height:6px;border-radius:50%;background:var(--subtle)}
+.cmd-host-single[data-online=true] i{background:#34e0b8}
+.cmd-pill-strip,.drop-pill-strip{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:none;white-space:nowrap;padding:3px;background:color-mix(in srgb,var(--bg) 72%,var(--panel));clip-path:var(--chamfer-8)}
+.cmd-pill-strip::-webkit-scrollbar,.drop-pill-strip::-webkit-scrollbar{display:none}
+.cmd-pill-strip button,.drop-pill-strip button{flex:none;display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;background:transparent;color:var(--muted);font:650 11.5px/1 var(--ui);clip-path:var(--chamfer-6)}
+.cmd-pill-strip.is-engine button{font-family:var(--mono);font-weight:750}
+.cmd-pill-strip button i,.drop-pill-strip button i{width:5.5px;height:5.5px;border-radius:50%;background:currentColor;opacity:.45;flex:none}
+.cmd-pill-strip button[data-online=true] i,.drop-pill-strip button[data-online=true] i{background:#34e0b8;opacity:1}
+.cmd-pill-strip button[aria-pressed=true],.drop-pill-strip button[aria-pressed=true]{background:color-mix(in srgb,var(--unit,var(--accent)) 28%,var(--card));color:var(--ink)}
+.cmd-pill-alert{width:6px;height:6px;border-radius:50%;background:#ffba6b;flex:none}
+.cmd-compute-tag{flex:none;display:inline-flex;align-items:center;height:24px;padding:0 7px;background:color-mix(in srgb,#ffba6b 14%,var(--panel));color:#ffba6b;font:650 10px/1 var(--mono);clip-path:var(--chamfer-4)}
+.cmd-ephem-badge{padding:3px 7px;background:color-mix(in srgb,#ffba6b 18%,var(--panel));color:#ffba6b;font:700 9.5px/1 var(--mono);clip-path:var(--chamfer-4);white-space:nowrap}
+.freight-target-bar{min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:none;white-space:nowrap}
+.freight-target-bar.is-row{display:flex;width:100%;margin:-4px 0 8px;padding:3px 4px;gap:4px}
+.freight-target-bar::-webkit-scrollbar{display:none}
+.read-link{overflow:hidden}
+.read-device>div{min-width:0}
+.read-device small{max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.read-route{overflow:hidden}
+.read-route small{max-width:100%;overflow:hidden;text-overflow:ellipsis}
+.freight-target-bar button{flex:none;display:inline-flex;align-items:center;gap:5px}
+.freight-target-bar button small,.drop-pill-strip button small{font:700 8.5px/1 var(--mono);padding:1px 4px;background:color-mix(in srgb,var(--ink) 10%,transparent);clip-path:var(--chamfer-4);color:var(--muted)}
+.freight-target-bar button.is-cloud[aria-pressed=true],.drop-pill-strip button.is-cloud[aria-pressed=true]{background:color-mix(in srgb,#ffba6b 24%,var(--card));color:var(--ink)}
+.t-dot{width:5.5px;height:5.5px;border-radius:50%;background:var(--mint-ink);flex:none}
+.t-dot.off{background:var(--subtle)}
+.t-dot.cloud{background:#ffba6b}
+.read-device.sink.is-cloud>span{background:#ffba6b;color:#211408}
+.job-node-tag{flex:none;padding:2px 6px;background:color-mix(in srgb,var(--accent) 16%,var(--panel));color:var(--muted);font:650 9.5px/1 var(--mono);clip-path:var(--chamfer-4);white-space:nowrap}
+:root[data-theme=light] .cmd-compute-tag,:root[data-theme=light] .cmd-ephem-badge{color:#9a5a08}

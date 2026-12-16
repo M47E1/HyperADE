@@ -111,5 +111,5 @@ body:before{z-index:-1}
 .slot-mini{width:100%;isolation:isolate;overflow:hidden;min-height:38px;padding:6px 8px;gap:5px;background:color-mix(in srgb,var(--panel) 54%,transparent);font:650 11px/1.2 var(--ui);color:var(--muted)}
 .slot-mini .slot-mark{width:14px;height:14px}
 .mobile-patch-grid .slot-patch{background:color-mix(in srgb,var(--card) 58%,transparent);min-height:46px;padding:7px 9px}
-.extension-slot:is([data-slot=topology_node_card],[data-slot=topology_header_widget],[data-slot=patch_bay_item]){display:contents}
+.extension-slot:is([data-slot=topology_node_card],[data-slot=topology_header_widget],[data-slot=patch_bay_item],[data-slot=commander_hero_widget],[data-slot=fleet_compute_card]){display:contents}
 .extension-slot[data-slot=nav_tab]{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}
