@@ -68,7 +68,7 @@ export function useTopology(compact = false) {
   const pairHasEphemeral = isEphemeralNode(seatLeft) || isEphemeralNode(seatRight);
   const ephemeralPeer = isEphemeralNode(seatRight) ? seatRight : isEphemeralNode(seatLeft) ? seatLeft : undefined;
   const tsLink = demo ? 'P2P · SIM'
-    : singleNode ? '127.0.0.1 直连 · 免 Tailscale'
+    : singleNode ? '127.0.0.1 · 直连'
     : pairHasEphemeral ? ('COLAB REVERSE' + (ephemeralPeer?.ephemeral?.expires_at ? ' · ' + formatTtl(ephemeralPeer.ephemeral.expires_at) : ''))
     : pairedOnline.length ? ((transportBadge(seatRight ?? pairedOnline[0], false) === 'LAN' ? 'LAN · ' : 'P2P · ') + nodeRtt((seatRight && nodeIsOnline(seatRight) ? seatRight : pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—'))?.rtt_ms))
     : remotes.length ? '尚无已确认在线的对端' : '等待配对';

@@ -308,6 +308,106 @@ test('empty extension cartridges route to settings and use non-scaling dashed ch
   }
 });
 
+test('AgentCard returns its flex card directly for both idle and running agents', async () => {
+  const { AgentCard } = await import(await moduleUrl('UnitCards.tsx', {
+    './Effects': dataModule('export function Card() {}'),
+    './types': typesUrl,
+    'preact/jsx-runtime': jsx,
+  }, source => {
+    const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
+    return "import { Card } from './Effects'; import { agentDisplay } from './types';\n"
+      + "const cardId = (node, agent) => node.id + '/' + agent.id, roleHint = {}, openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
+      + agent.getText(tree);
+  }));
+  for (const active of [false, true]) {
+    const node = { id: 'local', name: 'Local node', online: true };
+    const agent = { id: 'codex', online: true };
+    const card = AgentCard({ node, agent, active, code: 'A.01', demo: false, simulated: false });
+    assert.equal(card.type.name, 'Card');
+    assert.equal(card.props.id, 'local/codex');
+    assert.equal(card.props.active, active);
+  }
+});
+
+async function layoutDeclarations(files) {
+  const css = postcss.parse((await Promise.all(files.map(f => readFile(new URL('../src/' + f, import.meta.url), 'utf8')))).join('\n'));
+  return (selector, media) => {
+    const declarations = {};
+    css.walkRules(rule => {
+      if (rule.selectors.includes(selector) && (!media || rule.parent.params === media))
+        rule.walkDecls(({ prop, value }) => { declarations[prop] = value; });
+    });
+    return declarations;
+  };
+}
+
+test('desktop topology keeps the bottom cartridge compact and Patch Bay rows content-sized', async () => {
+  const declarations = await layoutDeclarations(['style.css', 'controls.css']);
+  const bar = declarations('.slot-bar');
+  assert.equal(bar.flex, '0 0 auto');
+  assert.equal(bar['min-height'], '40px');
+  assert.equal(bar['max-height'], '48px');
+  assert.equal(declarations('.is-topology .device-col>:not(.unit,.slot-card)').flex, 'none');
+  const stack = declarations('.relay .classic-tools');
+  // Flex boxes follow the flattened layout tree, not the wrapper DOM child count.
+  assert.equal(stack.display, 'flex');
+  assert.equal(stack['flex-direction'], 'column');
+  assert.equal(stack['overflow-y'], 'auto');
+  assert.equal(stack['min-height'], '0');
+  assert.equal(declarations('.app .relay .classic-tools .transit-node').flex, '1 0 auto');
+  assert.equal(declarations('.extension-slot:is([data-slot=topology_node_card],[data-slot=topology_header_widget],[data-slot=patch_bay_item],[data-slot=commander_hero_widget],[data-slot=fleet_compute_card])').display, 'contents');
+  const text = declarations('.relay .classic-tools .transit-node :is(strong,small)');
+  assert.deepEqual(text, { 'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis' });
+});
+
+test('Commander labels engine and machine separately and highlights all three machine controls', async () => {
+  const src = await readFile(new URL('../src/views/CommanderView.tsx', import.meta.url), 'utf8');
+  const declarations = await layoutDeclarations(['ops.css']);
+  assert.match(src, /cmd-switch-label[^>]*>引擎</);
+  assert.match(src, /cmd-switch-label[^>]*>机器</);
+  assert.match(src, /cmd-host-single" aria-current="true" data-online=/);
+  assert.match(src, /roster\.length === 2 \? <SegmentedSwitch kind="host"/);
+  assert.match(src, /cmd-pill-strip is-host[\s\S]*aria-pressed=\{row\.id === node\.id\}/);
+  assert.match(src, /cmd-add-host[\s\S]*?接入设备/);
+  assert.equal(declarations('.cmd-host-switch')['--thumb'], 'var(--host-fill)');
+  assert.equal(declarations('.cmd-host-single').background, 'var(--host-fill)');
+  assert.equal(declarations('.cmd-pill-strip.is-host button[aria-pressed=true]').background, 'var(--host-fill)');
+  assert.equal(declarations('.cmd-hero-copy :is(small,strong)')['text-overflow'], 'ellipsis');
+});
+
+test('narrow Commander keeps the add shortcut outside the shrinkable engine track', async () => {
+  const src = await readFile(new URL('../src/views/CommanderView.tsx', import.meta.url), 'utf8');
+  const declarations = await layoutDeclarations(['ops.css']);
+  assert.equal(declarations('.cmd-switches')['grid-template-columns'], 'minmax(0,1fr)');
+  const engine = declarations('.cmd-engine-switch');
+  assert.equal(engine['min-width'], '0');
+  assert.equal(engine['grid-auto-columns'], 'minmax(0,1fr)');
+  assert.equal(declarations('.cmd-engine-switch button')['min-width'], '0');
+  assert.equal(declarations('.cmd-engine-switch button', '(min-width:891px) and (max-width:1050px)')['padding-inline'], '5px');
+  assert.deepEqual(declarations('.cmd-engine-switch button > span'), {
+    'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis',
+  });
+  assert.match(src, /<SegmentedSwitch kind="engine"[\s\S]*?title=\{name\}[\s\S]*?<span>\{name\}<\/span>[\s\S]*?<\/SegmentedSwitch>/);
+  assert.match(src, /<\/SegmentedSwitch> : <div class="cmd-pill-strip is-engine"[\s\S]*?<\/div>\}\s*<a href="#theme" class="cmd-slot-add"/);
+  assert.equal(declarations('.cmd-slot-add').flex, 'none');
+  assert.equal(declarations('.cmd-slot-add').width, '26px');
+});
+
+test('short desktop topology reduces the local card stack without changing taller layouts', async () => {
+  const declarations = await layoutDeclarations(['style.css', 'controls.css']);
+  const col = '.is-topology .device-col';
+  const short = '(min-width:891px) and (max-height:760px)';
+  assert.equal(declarations(col, '(min-width:891px)').gap, 'clamp(5px,.75vh,9px)');
+  assert.equal(declarations('.unit.strip', '(min-width:891px) and (max-height:960px)')['min-height'], '54px');
+  assert.equal(declarations(col, short).gap, '4px');
+  assert.equal(declarations(col + ' .section-label', short)['margin-top'], '0');
+  assert.equal(declarations(col + ' .unit.strip', short)['min-height'], '52px');
+  assert.equal(declarations(col + ' .strip .unit-copy', short)['padding-block'], '3px');
+  assert.equal(declarations(col + ' .slot-card', short)['min-height'], '44px');
+  assert.deepEqual(declarations(col + ' .slot-bar', short), { 'min-height': '36px', 'padding-block': '4px' });
+});
+
 test('probe state is scoped to node and adapter, aborts on unmount and ignores late results', async t => {
   const calls = [];
   let fiber;

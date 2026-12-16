@@ -25,7 +25,9 @@
 /* Case B: cap stage height on 1-2 agent hosts so flex never stretches into a giant brick */
 .device-col.is-minimal .unit.stage{flex:0 1 auto;max-height:132px}
 
-/* Case D: 5+ agents fold idle cards into 2-column chamfered micro cards */
+.is-topology .is-standby > .peer-pair{min-height:clamp(64px,11vh,108px);margin-block:clamp(8px,1.6vh,18px) auto}
+
+/* Dense seats fold idle cards into two-column micro cards. */
 .idle-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
 .micro-card{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;min-height:42px;background:var(--card);clip-path:var(--chamfer-6);cursor:pointer;transition:background-color .15s}
 .micro-card:hover{background:color-mix(in srgb,var(--card) 86%,var(--accent))}

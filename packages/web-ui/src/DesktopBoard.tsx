@@ -127,8 +127,8 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
       const ring = relay.querySelector('.tickring')?.getBoundingClientRect();
       const stages = [...root.querySelectorAll('.unit.stage,.compute-stage')].map(el => el.getBoundingClientRect());
       const center = stages.length ? stages.reduce((sum, r) => sum + r.top + r.height / 2, 0) / stages.length - bearing.top : 0;
-      const minimum = (phone ? phone.bottom - bearing.top : 80) + (ring?.height ?? 80) / 2 + 26;
-      const cy = Math.max(minimum, bearing.height * .269, Math.min(center, bearing.height * .40));
+      const minimum = (phone ? phone.bottom - bearing.top : 80) + (ring?.height ?? 80) / 2 + 14;
+      const cy = Math.max(minimum, bearing.height * .269, Math.min(center, bearing.height * .31));
       const value = cy.toFixed(2) + 'px';
       if (relay.style.getPropertyValue('--cy') !== value) {
         relay.style.setProperty('--cy', value);
@@ -141,25 +141,24 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
     return () => ro.disconnect();
   }, [leftNode, rightNode, single, busy, data.extensions]);
 
-  const renderAgents = (node: TopologyNode, prefix: string) => {
+  const renderAgents = (node: TopologyNode, prefix: string, compact = false) => {
     const density = agentDensityMode(node);
-    if (density === 'heavy') {
+    if (compact || density === 'heavy') {
       const activeList = node.adapters.filter(a => data.running(node, a));
-      const promoted = activeList.slice(0, 2);
+      const promoted = density === 'heavy' ? activeList.slice(0, 2) : activeList;
       const promotedIds = new Set(promoted.map(a => a.id));
       const rest = node.adapters.filter(a => !promotedIds.has(a.id));
       return <>
         {promoted.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
           active simulated={data.simulated(node, agent)} code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
-        <div class="idle-grid-2">
+        {rest.length > 0 && <div class="idle-grid-2">
           {rest.map(agent => <MicroAgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}/>)}
-        </div>
+        </div>}
       </>;
     }
-    const capped = density === 'minimal';
     return <>
       {node.adapters.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
-        capped={capped} active={data.running(node, agent)} simulated={data.simulated(node, agent)}
+        active={data.running(node, agent)} simulated={data.simulated(node, agent)}
         code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
       {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
     </>;
@@ -171,6 +170,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
     const density = agentDensityMode(node);
     const headerSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_header_widget', local: isLocal, nodeKind: kind }) : [];
     const beforeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, nodeKind: kind, position: 'before_agents' }) : [];
+    const compact = isLocal && beforeSlots.length > 0 && node.adapters.length >= 3;
     const computeSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'fleet_compute_card', local: isLocal, nodeKind: kind }) : [];
     const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: isLocal, nodeKind: kind, position: 'after_agents' }) : [];
     const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/> : undefined;
@@ -204,8 +204,8 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
         </>}
         {!isLocal && beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={false} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
         <Section n={isLocal ? '02' : '01'} name={isLocal ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
-          aside={density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : isLocal ? '本地引擎' : '远端引擎'}/>
-        {renderAgents(node, side === 'left' ? 'A.' : 'B.')}
+          aside={compact || density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : isLocal ? '本地引擎' : '远端引擎'}/>
+        {renderAgents(node, side === 'left' ? 'A.' : 'B.', compact)}
         {density === 'minimal' && <ExtensionPlaceholder variant="card" title="借调算力 / 扩展代理槽" sub="UPSTREAM COMPUTE & AGENT SLOT"/>}
         {!isLocal && density === 'standard' && !beforeSlots.length && node.adapters.length < 4 &&
           <ExtensionPlaceholder variant="card" title="远端引擎扩展槽" sub="REMOTE AGENT SLOT"/>}
@@ -364,7 +364,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
         </div>
       </section>
 
-      {single && local ? singleRight(local) : rightNode ? column(rightNode, 'right') : <section class="device-col peer">
+      {single && local ? singleRight(local) : rightNode ? column(rightNode, 'right') : <section class="device-col peer is-standby">
         <header class="device">
           <span class="device-icon">{standbyIconSrc ? <img src={standbyIconSrc} alt=""/> : <Monitor size={24}/>}</span>
           <div class="device-name"><small>NODE B / FIELD TERMINAL</small><h2>{standbyTitle}</h2></div>

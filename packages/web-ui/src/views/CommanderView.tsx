@@ -150,6 +150,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const projectDialog = useRef<HTMLDialogElement>(null);
   const projectForm = useRef<HTMLFormElement>(null);
   const searchInput = useRef<HTMLInputElement>(null);
+  const switches = useRef<HTMLDivElement>(null);
   const feed = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
@@ -165,6 +166,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const supportsModels = capabilities.models === true;
   const label = agentDisplay(target.adapter, agent?.display_name);
   const accent = spriteFamily(target.adapter)[1];
+  useEffect(() => {
+    // Keep the selection in view when a narrow sidebar has to scroll its pills.
+    switches.current?.querySelectorAll('.cmd-pill-strip').forEach(strip => {
+      const active = strip.querySelector('[aria-pressed=true]');
+      if (!active) return;
+      const item = active.getBoundingClientRect();
+      const track = strip.getBoundingClientRect();
+      strip.scrollLeft += item.left < track.left ? item.left - track.left : Math.max(0, item.right - track.right);
+    });
+  }, [target.node, target.adapter, roster.length, node.adapters.length]);
   const model = supportsModels && catalog?.models.some(row => row.id === choice.model) ? choice.model : '';
   const efforts = supportsModels ? catalog?.models.find(row => row.id === (model || catalog.default_model))?.efforts ?? [] : [];
   const effort = efforts.includes(choice.effort) ? choice.effort : '';
@@ -449,7 +460,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           <Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
           <div class="cmd-hero-copy">
             <small>CMD // {target.adapter.toUpperCase()}</small>
-            <strong>{node.name} · {label}</strong>
+            <strong title={node.name + ' · ' + label}>{node.name} · {shortAdapter(target.adapter, agent?.display_name)}</strong>
           </div>
           <div class="cmd-quota">
             {!demo && <ExtensionHost kind="commander_hero_widget" nodeId={node.id} nodeKind={node.kind ?? 'host'} adapterId={target.adapter} extensions={extensions}/>}
@@ -462,14 +473,18 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>
         </div>
         <header class="cmd-heading">
-          <div class="cmd-switches">
+          <div class="cmd-switches" ref={switches}>
             <div class="cmd-switch-group">
+              <span class="cmd-switch-label" aria-hidden="true">引擎</span>
               {node.adapters.length <= 3 ? <SegmentedSwitch kind="engine" label="指挥引擎" accent={accent}
                 active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
-                {node.adapters.map(({ id, display_name }) => <button key={id} type="button" aria-pressed={id === target.adapter}
-                  onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
-                  {shortAdapter(id, display_name)}
-                </button>)}
+                {node.adapters.map(({ id, display_name }) => {
+                  const name = shortAdapter(id, display_name);
+                  return <button key={id} type="button" aria-pressed={id === target.adapter} title={name}
+                    onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                    <span>{name}</span>
+                  </button>;
+                })}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label="指挥引擎">
                 {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
                   data-online={online !== false} aria-pressed={id === target.adapter}
@@ -479,9 +494,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               </div>}
               <a href="#theme" class="cmd-slot-add" title="配置扩展与自定义适配器" aria-label="配置扩展与自定义适配器"><Plus size={12}/></a>
             </div>
-            <div class="cmd-switch-group">
-              {roster.length === 1 ? <span class="cmd-host-single" data-online={nodeIsOnline(node)}>
-                <i aria-hidden="true"/>{node.name}
+            <div class="cmd-switch-group cmd-host-row">
+              <span class="cmd-switch-label" aria-hidden="true">机器</span>
+              {roster.length === 1 ? <span class="cmd-host-single" aria-current="true" data-online={nodeIsOnline(node)} title={node.name}>
+                <i aria-hidden="true"/><span>{node.name}</span>
               </span> : roster.length === 2 ? <SegmentedSwitch kind="host" label="指挥设备"
                 active={Math.max(0, roster.indexOf(node))} count={roster.length}>
                 {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
@@ -490,7 +506,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                     const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
                       ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
                     selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
-                  }}><i aria-hidden="true"/>{row.name}</button>)}
+                  }} title={row.name}><i aria-hidden="true"/><span>{row.name}</span></button>)}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-host" role="group" aria-label="指挥设备">
                 {roster.map(row => {
                   const hasAlert = [...allThreads.entries()].some(([k, t]) => !t.redirect && t.approvals.length > 0 && k.startsWith(`["${row.id}",`));
@@ -509,8 +525,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   {row.name} · 仅算力
                 </span>)}
               </div>}
-              <button type="button" class="cmd-slot-add" title="接入新电脑或临时云算力" aria-label="接入新电脑或临时云算力"
-                disabled={demo} onClick={onAddNode}><Plus size={12}/></button>
+              <button type="button" class="cmd-slot-add cmd-add-host" title="接入新电脑或临时云算力" aria-label="接入设备：新电脑或临时云算力"
+                disabled={demo} onClick={onAddNode}><Plus size={12}/>{roster.length === 1 ? '接入设备' : '接入'}</button>
             </div>
           </div>
         </header>

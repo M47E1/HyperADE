@@ -67,10 +67,6 @@ body:before{z-index:-1}
  .topology-page .status-center{display:flex}
  .topology-page .mission-pill{font-size:8px;gap:4px;padding-inline:7px}
 }
-@media(min-width:891px){
- .relay .classic-tools:has(> :nth-child(5)) {grid-auto-rows:minmax(25px,auto);overflow:auto}
-}
-
 @media(min-width:891px) and (max-width:1150px){
  .topology-page :is(.status-center,.view-deck){
   --grid-cw:161px;--gutter-width:17px;
@@ -98,7 +94,7 @@ body:before{z-index:-1}
 .slot-patch .slot-caption small{display:block;font:9.5px/1.25 var(--mono);color:var(--muted);margin-top:1px}
 .slot-card,.slot-bar{width:100%;isolation:isolate;overflow:hidden;justify-content:flex-start;gap:11px;padding:8px 13px;background:color-mix(in srgb,var(--panel) 48%,transparent)}
 .slot-card{flex:.95 1 auto;min-height:clamp(50px,6.2vh,64px)}
-.slot-bar{flex:.75 1 auto;min-height:clamp(42px,5vh,52px);padding-block:6px}
+.slot-bar{flex:0 0 auto;min-height:40px;max-height:48px;padding:6px 12px}
 .slot-card>:not(.dot-matrix-field),.slot-bar>:not(.dot-matrix-field),.slot-mini>:not(.dot-matrix-field){position:relative;z-index:1}
 .dot-matrix-field{z-index:0}
 .slot-card .slot-mark,.slot-bar .slot-mark{width:24px;height:24px}
