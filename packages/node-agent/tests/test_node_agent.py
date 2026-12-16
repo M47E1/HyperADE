@@ -91,6 +91,11 @@ class DummyAdapter:
 
 
 class NodeAgentTest(unittest.TestCase):
+    def test_owning_server_rejects_duplicate_bind(self):
+        with NodeServer(Mock(), "127.0.0.1", 0, owns_app=True) as primary:
+            with self.assertRaises(OSError), NodeServer(Mock(), *primary.server_address, owns_app=True):
+                pass
+
     def test_drop_receipt_projection_preserves_the_internal_receipt(self):
         from hyperade_node_agent.routes import dispatch
 

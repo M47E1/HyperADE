@@ -22,7 +22,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
     private static HttpClient LocalClient(SocketsHttpHandler handler)
     {
         handler.UseProxy = handler.AllowAutoRedirect = handler.UseCookies = false;
-        return new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(800), MaxResponseContentBufferSize = 4096 };
+        return new HttpClient(handler) { Timeout = TimeSpan.FromMilliseconds(1500), MaxResponseContentBufferSize = 4096 };
     }
 
     internal async Task StartAsync(CancellationToken ct)
@@ -64,6 +64,12 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             ct.ThrowIfCancellationRequested();
             if (ready && !child.HasExited) return;
             await Task.Delay(150, ct);
+        }
+        if (child.HasExited)
+        {
+            ready = await Healthy(http, ct) is not null;
+            ct.ThrowIfCancellationRequested();
+            if (ready) return;
         }
         throw new InvalidOperationException($"No verified HyperADE hub appeared at {Origin.Authority}. Check the hub and port.");
     }

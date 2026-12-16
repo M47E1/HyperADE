@@ -2,8 +2,10 @@
 
 import json
 import re
+import socket
 import sys
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import get_args
 
@@ -11,6 +13,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
 
 import hyperade_protocol as p
+from hyperade_protocol.listeners import BorrowedListener
 
 
 def schema(name):
@@ -33,6 +36,25 @@ def event():
         "seq": 0, "ts": "2028-02-29T12:00:00.123456789Z", "node_id": "node-a",
         "adapter_id": "codex", "type": "turn.delta", "thread_id": "thread-1", "payload": {"text": "hi"},
     }
+
+
+class ListenerTests(unittest.TestCase):
+    def test_primary_listener_rejects_duplicate_bind_and_releases_port(self):
+        class Listener(BorrowedListener, ThreadingHTTPServer):
+            pass
+
+        with Listener(("127.0.0.1", 0), BaseHTTPRequestHandler, borrowed=False) as primary:
+            address = primary.server_address
+            with self.assertRaises(OSError), Listener(address, BaseHTTPRequestHandler, borrowed=False):
+                pass
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.assertFalse(primary.allow_reuse_address)
+                self.assertEqual(primary.socket.getsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE), 1)
+            else:
+                self.assertEqual(primary.allow_reuse_address, ThreadingHTTPServer.allow_reuse_address)
+
+        with Listener(address, BaseHTTPRequestHandler, borrowed=False) as reopened:
+            self.assertEqual(reopened.server_address, address)
 
 
 class SchemaTests(unittest.TestCase):

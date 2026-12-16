@@ -21,12 +21,13 @@ class BorrowedListener:
     def __init__(self, *args, borrowed=False, **kwargs):
         self.borrowed = borrowed
         self.listener_closed, self._clients_lock, self._clients = Event(), Lock(), set()
-        if borrowed and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        # On Windows, SO_REUSEADDR can let another listener bind the same address.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.allow_reuse_address = False
         super().__init__(*args, **kwargs)
 
     def server_bind(self):
-        if self.borrowed and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 

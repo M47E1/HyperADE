@@ -39,6 +39,7 @@ from hyperade_loopback_auth import (
     HEADER_PROOF,
     HEADER_TOKEN,
     browser_ticket,
+    create,
     proof,
 )
 from hyperade_loopback_auth.fs import write_private
@@ -124,6 +125,23 @@ def read_events(port, path, count, headers=None):
 
 
 class GatewayTests(unittest.TestCase):
+    def test_duplicate_primary_listener_does_not_replace_loopback_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            token_path = Path(directory) / "loopback.token"
+            # Redirect persistence to the fixture without exercising platform ACLs.
+            with (patch("hyperade_hub_gateway.server.create", wraps=create) as create_token,
+                  patch("hyperade_loopback_auth.auth.write_private",
+                        side_effect=lambda _path, data: token_path.write_bytes(data)),
+                  GatewayServer(("127.0.0.1", 0), Mock()) as primary):
+                original = token_path.read_bytes()
+                self.assertEqual(original, primary.token.encode("ascii"))
+                create_token.reset_mock()
+
+                with self.assertRaises(OSError), GatewayServer(primary.server_address, Mock()):
+                    pass
+                create_token.assert_not_called()
+                self.assertEqual(token_path.read_bytes(), original)
+
     @contextmanager
     def hub(self, **kwargs):
         with tempfile.TemporaryDirectory() as directory:
