@@ -172,7 +172,7 @@ export async function uploadMedia(node: string, file: File, signal: AbortSignal)
   return result;
 }
 
-const eventTypes = ['heartbeat', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
+const eventTypes = ['heartbeat', 'mesh.updated', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
   'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */

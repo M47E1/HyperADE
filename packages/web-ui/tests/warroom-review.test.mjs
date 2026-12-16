@@ -317,18 +317,23 @@ test('AgentCard returns its flex card directly for both idle and running agents'
   }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
-    return "import { Card } from './Effects'; import { agentDisplay } from './types'; import { agentDescription } from './agentDescription';\n"
+    return "import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
       + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
       + agent.getText(tree);
   }));
   for (const active of [false, true]) {
     const node = { id: 'local', name: 'Local node', online: true };
-    const agent = { id: 'codex', online: true };
+    const agent = { id: 'codex', online: true, probe_status: 'ready' };
     const card = AgentCard({ node, agent, active, code: 'A.01', demo: false, simulated: false });
     assert.equal(card.type.name, 'Card');
     assert.equal(card.props.id, 'local/codex');
     assert.equal(card.props.active, active);
+    assert.equal(card.props.status, active ? '工作中' : '已连通');
     assert.equal(card.props.sub, 'OpenAI · 代码执行终端');
+    for (const [probe_status, label] of [['needs_login', '待登录'], ['error', '启动异常'],
+      ['not_installed', '未安装'], ['unverified', '检测中']]) {
+      assert.equal(AgentCard({ node, agent: { ...agent, probe_status }, active, code: 'A.01', demo: false }).props.status, label);
+    }
   }
 });
 
@@ -403,9 +408,9 @@ test('narrow Commander keeps the add shortcut outside the shrinkable engine trac
     'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis',
   });
   assert.match(src, /<SegmentedSwitch kind="engine"[\s\S]*?title=\{name\}[\s\S]*?<span>\{name\}<\/span>[\s\S]*?<\/SegmentedSwitch>/);
-  assert.match(src, /<\/SegmentedSwitch> : <div class="cmd-pill-strip is-engine"[\s\S]*?<\/div>\}\s*<a href="#theme" class="cmd-slot-add"/);
+  assert.match(src, /<\/SegmentedSwitch> : <div class="cmd-pill-strip is-engine"[\s\S]*?<\/div>\}\s*<button type="button" class="cmd-slot-add"[^>]+onClick=\{onManage\}/);
   assert.equal(declarations('.cmd-slot-add').flex, 'none');
-  assert.equal(declarations('.cmd-slot-add').width, '26px');
+  assert.equal(declarations('.cmd-slot-add')['min-width'], '26px');
 });
 
 test('short desktop topology reduces the local card stack without changing taller layouts', async () => {
@@ -436,7 +441,7 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
       return fiber.values[i] ??= { current: undefined };
     },
     useLayoutEffect(effect) { fiber.effect ??= effect; },
-    readAgent(target, signal) {
+    probeAgent(target, signal) {
       const call = { ...deferred(), target, signal };
       calls.push(call);
       return call.promise;
@@ -446,10 +451,13 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
   };
   t.after(() => { delete globalThis.__reviewProbe; });
   // Keep the actual keyed component and callbacks; the harness supplies only hooks and the API.
-  const { ProbeButton } = await import(await moduleUrl('UnitCards.tsx', { 'preact/jsx-runtime': jsx }, source => {
+  const probeUrl = dataModule('export const probeAgent = globalThis.__reviewProbe.probeAgent;');
+  const { ProbeButton } = await import(await moduleUrl('UnitCards.tsx', { 'preact/jsx-runtime': jsx, './types': typesUrl }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    return 'const {useState,useRef,useLayoutEffect,readAgent,errorText,ScanLine}=globalThis.__reviewProbe;\n'
-      + tree.statements.filter(node => ['ProbeButton', 'AgentProbe'].includes(node.name?.text)).map(node => node.getText(tree)).join('\n');
+    return "import { probeLabel } from './types';\n"
+      + 'const {useState,useRef,useLayoutEffect,errorText,ScanLine}=globalThis.__reviewProbe;\n'
+      + tree.statements.filter(node => ['ProbeButton', 'AgentProbe'].includes(node.name?.text)).map(node => node.getText(tree)).join('\n')
+        .replace("'./views/setupApi'", JSON.stringify(probeUrl));
   }));
   function render(target) {
     const keyed = ProbeButton({ target });
@@ -467,24 +475,27 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
   const c = { node: 'peer', adapter: 'agy-acp' };
   render(a).click();
   assert.equal(render(a).busy, true);
+  await runEffect();
   const switched = render(b);
   assert.equal(calls[0].signal.aborted, true);
   assert.equal(switched.busy, false);
   switched.click();
-  calls[0].resolve({ online: false }); // Transport may complete despite abort.
+  calls[0].resolve({ probe_status: 'error', message: '启动失败' }); // Transport may complete despite abort.
   await runEffect();
   assert.equal(render(b).busy, true);
   assert.equal(render(b).status, undefined);
-  calls[1].resolve({ online: true });
+  calls[1].resolve({ probe_status: 'ready', latency_ms: 120 });
   await runEffect();
-  assert.equal(render(b).status, '代理在线');
+  assert.equal(render(b).status, '已连通 · 120ms');
   assert.equal(render(c).status, undefined);
   render(c).click();
+  await runEffect();
   calls[2].reject(new DOMException('cancelled', 'AbortError'));
   await runEffect();
   assert.equal(render(c).busy, false);
   assert.equal(render(c).status, undefined);
   render(c).click();
+  await runEffect();
   fiber.cleanup();
   assert.equal(calls[3].signal.aborted, true);
 });

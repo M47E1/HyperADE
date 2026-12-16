@@ -137,14 +137,16 @@ export interface TailnetPeer {
 }
 export type DiscoveredPeer = MeshPeer | TailnetPeer;
 export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null }
-export interface PairRequest { code: string; tailscale_ip: string; port: number }
-export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; error?: string }
+export interface PairRequest { code: string; tailscale_ip: string; port: number; mutual?: boolean }
+export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
 export interface Workspace { id: string; name: string }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
-export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart' }
+export type ProbeStatus = 'ready' | 'needs_login' | 'error' | 'not_installed' | 'unverified';
+export const probeLabel = { ready: '已连通', needs_login: '待登录', error: '启动异常', not_installed: '未安装', unverified: '检测中' };
+export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
   models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];
@@ -197,7 +199,7 @@ export interface TurnRequest {
   expected_turn_seq?: number;
 }
 export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
-export type AgentEventType = 'heartbeat' | 'thread.updated' | 'turn.started' | 'turn.delta' |
+export type AgentEventType = 'heartbeat' | 'mesh.updated' | 'thread.updated' | 'turn.started' | 'turn.delta' |
   'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';
 export interface AgentEvent {
   seq: number;

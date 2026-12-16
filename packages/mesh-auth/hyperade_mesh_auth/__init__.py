@@ -3,7 +3,7 @@
 from .ed25519 import backend_name, format_public_key, generate_keypair, parse_public_key, public_key_from_seed, sign, verify
 from .pairing import (
     TAILNET_CIDRS, PairingChallenge, PairingCodeManager, is_private_lan_network, node_pairing_cidrs,
-    validate_pairing_cidrs,
+    validate_pairing_cidrs, validate_pairing_peer,
 )
 from .session import (
     DEFAULT_TTL_SECONDS, HEADER_MAC, HEADER_SESSION_ID, ClientHandshake, ClientHello,
@@ -21,5 +21,5 @@ __all__ = [
     "SessionMacVerifier", "SessionStore", "VerifyResult", "backend_name", "format_public_key",
     "generate_keypair", "hkdf_sha256", "is_allowed_ip", "is_private_lan_network", "node_pairing_cidrs",
     "parse_public_key", "public_key_from_seed", "sign", "sign_request", "sign_session_request",
-    "validate_pairing_cidrs", "verify",
+    "validate_pairing_cidrs", "validate_pairing_peer", "verify",
 ]

@@ -52,6 +52,37 @@ test('SSE heartbeat formats extend idle time without moving the replay cursor', 
   assert.deepEqual(urls, ['/api/events', '/api/events?since=1']);
 });
 
+test('mesh events add and remove peers from the live snapshot without a reload', async t => {
+  Object.assign(globalThis, { location: { hash: '#topology', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.location; });
+  const state = await loadState('mesh updates');
+  const self = { id: 'local', name: 'Local', online: true, adapters: [] };
+  const peer = { id: 'peer', name: 'Peer', online: true, adapters: [] };
+  let nodes = [self];
+  let reads = 0;
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    if (url.startsWith('/api/events')) return (link = stream(signal)).response;
+    assert.equal(url, '/api/mesh/state');
+    reads++;
+    return Response.json({ self, nodes, demo_mode: false, event_cursor: reads - 1 });
+  });
+  await state.refreshMesh();
+  const close = state.connectEvents(state.getState().epoch);
+  t.after(close);
+  await settle();
+  assert.deepEqual(state.getState().nodes.map(row => row.id), ['local']);
+  nodes = [self, peer];
+  await link.send(frame(1, 'mesh.updated'));
+  await settle();
+  assert.deepEqual(state.getState().nodes.map(row => row.id), ['local', 'peer']);
+  nodes = [self];
+  await link.send(frame(2, 'mesh.updated'));
+  await settle();
+  assert.deepEqual(state.getState().nodes.map(row => row.id), ['local']);
+  assert.equal(reads, 3);
+});
+
 test('visibility and online wake immediately, preserve replay, and remove listeners on close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' });

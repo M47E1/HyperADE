@@ -5,16 +5,15 @@ import subprocess as sp
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import uuid4
-
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest
-from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, prepare_cli_change, require_launch_executable
+from hyperade_adapter_base.probe import probe_auth_status
 from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.process import (bounded_lines, close_process_tree, start_process_group,
                                             terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import LINE_LIMIT, Projection, blocks, frame, obj, offset, stamp, title, workspace
-
 @dataclass
 class _Turn:
     process: object
@@ -33,13 +32,11 @@ class _Turn:
     message_id: str | None = None
 
 class ClaudeCodeAdapter:
-    id = "claude-code"
-    display_name = "Claude Code"
+    id, display_name = "claude-code", "Claude Code"
     capabilities = {"steer": True, "approvals": False, "media": True, "models": True, "workspaces": True}
-
     def __init__(self, *, node_id="local", cli_path=None, projects_dir=None, default_cwd=None,
                  spawn=None, permission_mode=None):
-        self._explicit_cli, self._fake_spawn = cli_path, spawn is not None
+        self._explicit_cli = cli_path
         self._cli, self._system = self._find_cli(), Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
         self._default = os.path.abspath(default_cwd or os.getcwd())
         self._disk = Projection(projects_dir if projects_dir is not None else Path.home() / ".claude/projects")
@@ -48,16 +45,19 @@ class ClaudeCodeAdapter:
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
         self._recent, self._closed, self._created = {}, False, WorkspaceCatalog(workspace)
         self.register_workspace = self._created.register
-    def _find_cli(self):
-        found = self._explicit_cli or find_cli("claude", windows_suffixes=(".exe", ".cmd", ".ps1"))
-        return os.path.abspath(found) if found else None
-    def refresh_executable(self):
+    def _find_cli(self): return find_cli("claude", self._explicit_cli, windows_suffixes=(".exe", ".cmd", ".ps1"))
+    def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self._submit, self._lock:
-            if not self._closed and not self._active:
-                self._cli = self._find_cli()
+            if self._closed or self._active: return False
+            self._cli, self._explicit_cli = prepare_cli_change("claude", self._explicit_cli, explicit, before_apply,
+                                                              windows_suffixes=(".exe", ".cmd", ".ps1"))
+            return True
+    set_executable = commit_executable = refresh_executable
+    def probe(self, timeout=8.0): return probe_auth_status(
+        self.id, [self._cli] if self.health()["online"] else [], timeout, spawn=self._spawn, explicit=self._explicit_cli)
     def health(self):
-        online = bool(not self._closed and self._cli and (self._fake_spawn or os.path.isfile(self._cli)))
-        return {"online": online, "adapter_id": self.id, "cli_path": self._cli, "steer_mode": "restart"}
+        return dict(online=bool(not self._closed and self._cli and os.path.isfile(self._cli)),
+                    adapter_id=self.id, cli_path=self._cli, steer_mode="restart")
     def list_models(self):
         return curated_models(self.id)
     def _merged(self, disk):
@@ -98,7 +98,9 @@ class ClaudeCodeAdapter:
                 view["messages"].append({"role": "assistant", "text": "".join(run.reply)})
             return view
     def _command(self, key, resume, req):
-        argv = [self._cli, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+        exe = require_launch_executable(self._cli if not self._closed else None, self._explicit_cli,
+                                        "Claude Code CLI is unavailable", code="unavailable")
+        argv = [exe, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
         for flag, value in (("--resume" if resume else "--session-id", key), ("--model", req.model), ("--effort", req.effort),
                             ("--permission-mode", self._permission)):
             if value is not None:
@@ -121,8 +123,6 @@ class ClaudeCodeAdapter:
             cached = self._ledger.get(req.request_id) if req.request_id else None
             if cached is not None:
                 return dict(cached)
-            if not self.health()['online']:
-                raise AdapterError(503, "unavailable", "Claude Code CLI is unavailable")
             resume = self._aliases.get(req.thread_id, req.thread_id)
             key = resume if resume is not None else str(uuid4())
             if key in self._active:
@@ -135,11 +135,11 @@ class ClaudeCodeAdapter:
                     cwd = self._workspaces(rows)[req.workspace_id]["path"]
                 except KeyError as exc:
                     raise AdapterError(404, "not_found", "Claude Code workspace not found") from exc
-            argv = self._command(key, resume, req)
             row = {"id": key, "title": previous.get("title") or title(req.prompt), "cwd": cwd,
                    "running": True, "updated_at": stamp(), "messages": previous.get("messages", [])[-127:] +
                    [{"role": "user", "text": req.prompt}]}
         try:
+            argv = self._command(key, resume, req)
             child = start_process_group(self._spawn, argv, cwd=cwd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         except (OSError, ValueError) as exc:
             raise AdapterError(503, "unavailable", "Could not start Claude Code CLI") from exc

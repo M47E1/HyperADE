@@ -23,14 +23,15 @@
         "turn.artifact",
         "turn.completed",
         "turn.failed",
-        "heartbeat"
+        "heartbeat",
+        "mesh.updated"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
     "payload": {"type": "object"}
   },
   "if": {
-    "properties": {"type": {"const": "heartbeat"}}
+    "properties": {"type": {"enum": ["heartbeat", "mesh.updated"]}}
   },
   "else": {"required": ["thread_id"]}
 }

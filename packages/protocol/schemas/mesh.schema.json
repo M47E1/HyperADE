@@ -38,7 +38,8 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["code", "peer"],
-      "properties": {"code": {"type": "string", "pattern": "^[0-9]{6}$"}, "peer": {"$ref": "#/$defs/peer"}}
+      "properties": {"code": {"type": "string", "pattern": "^[0-9]{6}$"}, "peer": {"$ref": "#/$defs/peer"},
+                     "mutual_node": {"$ref": "#/$defs/peer"}}
     },
     "pairLocal": {
       "type": "object",
@@ -59,6 +60,8 @@
         "local": {"$ref": "#/$defs/pairLocal"},
         "peer": {"$ref": "#/$defs/peer"},
         "error": {"type": "string"},
+        "mutual": {"type": "boolean"},
+        "reverse_peer": {"$ref": "#/$defs/peer"},
         "transport": {"type": "string", "enum": ["loopback", "lan", "tailscale"]}
       }
     },

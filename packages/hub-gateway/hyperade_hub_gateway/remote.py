@@ -11,6 +11,7 @@ from dataclasses import asdict
 from threading import Event, Lock, Thread, Timer
 from urllib.parse import quote, unquote
 
+from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
 from hyperade_artifact_sandbox.policy import MAX_BYTES
 from hyperade_mesh_auth import (
@@ -21,6 +22,7 @@ from hyperade_mesh_auth import (
     parse_public_key,
     sign_session_request,
     validate_pairing_cidrs,
+    validate_pairing_peer,
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import (
@@ -45,7 +47,8 @@ JSON_LIMIT = 4 << 20
 MEDIA_LIMIT = 25 << 20
 LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
-                  "thread_busy", "stale_turn_seq", "git_read_failed")
+                  "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
+                  "agent_config_write_failed", "adapter_busy")
 
 
 def reply(data, status=200):
@@ -169,7 +172,8 @@ class RemoteNode:
         self._session_lock, self._pool_lock = Lock(), Lock()
         self._idle, self._active, self.stopped = [], set(), Event()
         self.timeout, self.max_idle = timeout, max_idle
-        self._refresh_lock, self._next_refresh = Lock(), 0
+        self._refresh_lock, self._snapshot_lock, self._next_refresh = Lock(), Lock(), 0
+        self._refresh_running, self._refresh_requested = False, None
 
     @contextmanager
     def _exchange(self, method, target, body=None, headers=None, *, pool=True, timeout=None):
@@ -296,14 +300,18 @@ class RemoteNode:
                 raw = _bounded(response, JSON_LIMIT)
                 status = response.status if 400 <= response.status <= 599 else 502
                 error = "node_request_failed"
+                hint = None
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
                         if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
                             error = value["error"]
+                            if error == "acp_probe_failed":
+                                hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
+                                        "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
                     except ValueError:
                         pass
-                return reply({"error": error}, status)
+                return reply({"error": error, **({"message": hint} if hint else {})}, status)
             if _media(response) != JSON:
                 raise ValueError("Expected node JSON")
             value = decode_json(_bounded(response, JSON_LIMIT), max_bytes=JSON_LIMIT)
@@ -320,6 +328,10 @@ class RemoteNode:
             raise ValueError("Invalid peer adapter snapshot")
 
     def refresh_adapters(self, *, metadata=False):
+        with self._snapshot_lock:
+            self._refresh_adapters(metadata)
+
+    def _refresh_adapters(self, metadata):
         with self._pool_lock:
             epoch = self._connection_epoch
         started = time.perf_counter()
@@ -354,20 +366,31 @@ class RemoteNode:
             if self.connected and self._connection_epoch == epoch:
                 self.rtt_ms = rtt_ms
 
-    def schedule_adapters(self):
-        if self.stopped.is_set() or time.monotonic() < self._next_refresh or not self._refresh_lock.acquire(False):
-            return
-        self._next_refresh = time.monotonic() + 15
+    def schedule_adapters(self, *, force=False, changed=None):
+        with self._refresh_lock:
+            if self.stopped.is_set() or (not force and time.monotonic() < self._next_refresh):
+                return
+            if self._refresh_running:
+                if force:
+                    self._refresh_requested = changed
+                return
+            self._refresh_running, self._next_refresh = True, time.monotonic() + 15
 
-        def refresh():
-            try:
-                self.refresh_adapters(metadata=True)
-            except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
-                pass
-            finally:
-                self._refresh_lock.release()
+        def refresh(callback):
+            while True:
+                try:
+                    self.refresh_adapters(metadata=True)
+                    if callback is not None:
+                        callback()
+                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                    pass
+                with self._refresh_lock:
+                    callback, self._refresh_requested = self._refresh_requested, None
+                    if callback is None or self.stopped.is_set():
+                        self._refresh_running = False
+                        return
 
-        Thread(target=refresh, daemon=True).start()
+        Thread(target=refresh, args=(changed,), daemon=True).start()
 
     def _set_connected(self, connected):
         with self._pool_lock:
@@ -379,6 +402,9 @@ class RemoteNode:
                 self._connection_epoch += 1
             if not connected:
                 self.rtt_ms = None
+                for _, conn in self._idle:
+                    conn.close()
+                self._idle.clear()
         # The gateway takes its own lock; never call it under the pool lock.
         if changed and self._on_connection_change is not None:
             self._on_connection_change(self, connected)
@@ -447,27 +473,51 @@ class CursorReset(Exception):
     pass
 
 
-def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None):
+def validate_reverse_peer(value, address, *identities):
+    peer = validate_pairing_peer(value, (address,))
+    if any(peer["id"] == own["id"] or peer["public_key"] == own["public_key"] for own in identities):
+        raise ValueError("Reverse peer must use a distinct identity")
+    return peer
+
+
+def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None, mutual_node=None):
     """Pair with a tailnet address by default, or an explicitly allowed safe prefix."""
     networks = validate_pairing_cidrs(TAILNET if allowed_cidrs is None else allowed_cidrs)
     if (not is_allowed_ip(tailscale_ip, networks) or type(port) is not int or not 1024 <= port <= 65535
             or not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code)):
         raise ValueError("Expected an allowed pairing IP, node port and six-digit code")
-    conn = http.client.HTTPConnection(tailscale_ip, port, timeout=5)
-    try:
-        conn.request("POST", PREFIX + "/pair", encode_json({"code": code, "peer": local_peer}),
-                     {"Content-Type": JSON})
-        with conn.getresponse() as response:
-            data = decode_json(_bounded(response, 8192))
-            if (response.status not in (200, 201) or data.get("paired") is not True
-                    or ("peer" in data and data["peer"] != local_peer)):
-                raise ValueError("Pairing rejected")
-            node = data["local"]
-            validate_node_id(node["id"])
-            parse_public_key(node["public_key"])
-            if node["id"] == local_peer["id"] or node["public_key"] == local_peer["public_key"]:
-                raise ValueError("Peer must be distinct")
-            return {"id": node["id"], "name": node["name"], "public_key": node["public_key"],
-                    "tailscale_ip": str(ipaddress.ip_address(tailscale_ip)), "port": port}
-    finally:
-        conn.close()
+    basic = {"code": code, "peer": local_peer}
+
+    def exchange(payload):
+        conn = http.client.HTTPConnection(tailscale_ip, port, timeout=5)
+        try:
+            conn.request("POST", PREFIX + "/pair", encode_json(payload), {"Content-Type": JSON})
+            with conn.getresponse() as response:
+                return response.status, decode_json(_bounded(response, 8192))
+        finally:
+            conn.close()
+
+    status, data = exchange(basic if mutual_node is None else dict(basic, mutual_node=mutual_node))
+    if mutual_node is not None and status == 400 and data == {"error": "invalid_request", "message": "Invalid request"}:
+        # The legacy server rejects extra fields before redeeming the code.
+        status, data = exchange(basic)
+    if not isinstance(data, dict):
+        raise ValueError("Pairing rejected")
+    if status in (403, 409) and data.get("error") in ("peer_key_conflict", "node_id_already_registered"):
+        raise AdapterError(409, data["error"], "Peer identity conflicts with a registered node")
+    if (status not in (200, 201) or data.get("paired") is not True
+            or ("peer" in data and data["peer"] != local_peer) or not isinstance(data.get("local"), dict)):
+        raise ValueError("Pairing rejected")
+    node = validate_pairing_peer(dict(data["local"], tailscale_ip=tailscale_ip, port=port), networks)
+    if node["id"] == local_peer["id"] or node["public_key"] == local_peer["public_key"]:
+        raise ValueError("Peer must be distinct")
+    if mutual_node is not None:
+        mutual = data.get("mutual", False)
+        if type(mutual) is not bool or mutual != ("reverse_peer" in data):
+            raise ValueError("Invalid mutual pairing response")
+        if mutual:
+            reverse = validate_reverse_peer(data["reverse_peer"], tailscale_ip, local_peer, mutual_node, node)
+            node.update(mutual=True, reverse_peer=reverse)
+        else:
+            node["mutual"] = False
+    return node

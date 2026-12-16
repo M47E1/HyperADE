@@ -1,15 +1,16 @@
+import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { defaultAgentDescription, describedAdapters } from '../agentDescription';
 import { errorText, writeTheme } from '../api';
 import { RefreshCw } from '../IconsExtra';
 import { RefreshButton } from '../RefreshButton';
 import { mutateTheme, refreshExtensions, refreshMesh, useStore } from '../state';
-import { agentDisplay } from '../types';
+import { agentDisplay, probeLabel } from '../types';
 import { Notice } from '../ui';
 import { changeAcp, changeExtDir, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';
 import type { SetupState } from './setupApi';
 
-const statusLabels = { ready: '已就绪', not_installed: '未安装', needs_login: '待登录', unavailable: '暂不可用' };
+const AgentManagerModal = lazy(() => import('./AgentManagerModal'));
 
 function AgentDescriptions({ ready }: { ready: boolean }) {
   const epoch = useStore(state => state.epoch);
@@ -72,6 +73,8 @@ function DescriptionEditor({ ready, epoch, target, descriptions }: {
 }
 
 export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
+  const [manage, setManage] = useState(false);
+  const local = useStore(s => s.nodes.find(n => n.transport === 'loopback'));
   const [state, setState] = useState<SetupState>();
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -91,7 +94,7 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
       .catch(err => { if (!abort.signal.aborted) setError(setupError(errorText(err))); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [ready, demo]);
+  }, [ready, demo, local]);
 
   async function run(action: () => Promise<void>) {
     if (busy) return;
@@ -120,6 +123,7 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
     <section class="panel stack">
       <header class="row spread wrap">
         <h2>本机 Agent 接入与热重扫</h2>
+        <button type="button" disabled={!ready} onClick={() => setManage(true)}>管理 Agent · 路径与实测</button>
         <RefreshButton disabled={!ready || busy || loading} onClick={() => void run(async () => {
           const next = await rescanSetup();
           if (state) setState({ ...state, diagnostics: next.diagnostics });
@@ -133,7 +137,7 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
       {copy && <p role="status">{copy} {commandHint && <code>{commandHint}</code>}</p>}
       {state?.diagnostics.length === 0 && <p class="muted">本机节点组件不可用。</p>}
       {state?.diagnostics.map(item => <div class="peer-row row spread wrap" key={item.id}>
-        <div><strong>{item.display_name}</strong> <span class={'badge ' + (item.status === 'ready' ? 'good' : '')}>{statusLabels[item.status]}</span><br/>
+        <div><strong>{item.display_name}</strong> <span class={'badge ' + (item.status === 'ready' ? 'good' : '')}>{probeLabel[item.status] ?? '检测中'}</span><br/>
           <small>{item.hint}</small></div>
         <div class="row wrap">
           {item.status === 'not_installed' && item.install_cmd && <button type="button" onClick={() => void copyCommand(item.install_cmd)}>复制安装命令</button>}
@@ -141,6 +145,7 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
         </div>
       </div>)}
     </section>
+    {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} close={() => { setManage(false); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
     <AgentDescriptions ready={ready}/>
     <section class="panel stack">
       <h2>自定义 ACP 与外部插件</h2>

@@ -166,6 +166,9 @@ class LocalAdapter:
     def list_workspaces(self):
         return self.store.list_workspaces()
 
+    def set_executable(self, explicit_path):
+        return self.refresh_executable(explicit=explicit_path)
+
     def get_thread(self, tid):
         if not isinstance(tid, str):
             raise AdapterError(404, "not_found", "Unknown thread")

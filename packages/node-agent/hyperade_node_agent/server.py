@@ -176,12 +176,16 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(200, dict(app.public_health(), node_id=_node_id(app)))
         if public and parts == ["pair"]:
             payload = json_body(body)
-            if payload.keys() != {"code", "peer"}:
+            if payload.keys() not in ({"code", "peer"}, {"code", "peer", "mutual_node"}):
                 raise ValueError("Expected pairing code and peer")
             peer, ip = payload["peer"], ip_address(self.client_address[0])
-            if not ip.is_loopback and (not isinstance(peer, dict) or peer.get("tailscale_ip") != str(ip)):
+            mutual = payload.get("mutual_node")
+            descriptors = (peer, mutual) if "mutual_node" in payload else (peer,)
+            if (not ip.is_loopback and any(not isinstance(row, dict) or row.get("tailscale_ip") != str(ip)
+                                          for row in descriptors)) or ("mutual_node" in payload and mutual is None):
                 peer = None
-            reply = app.redeem_pairing_code(payload["code"], peer)
+            options = {"mutual_node": mutual} if "mutual_node" in payload else {}
+            reply = app.redeem_pairing_code(payload["code"], peer, **options)
             return self._json(200 if reply["paired"] else 403, reply)
         if public and parts == ["handshake"]:
             payload = json_body(body)

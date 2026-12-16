@@ -333,7 +333,8 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         cwd = os.getcwd()
         try:
             os.chdir(self.home)
-            with patch.dict(os.environ, {"PATH": f".;trusted;{self.home}", "PATHEXT": ".EXE"}):
+            with patch.dict(os.environ, {"PATH": f".;trusted;{self.home}", "PATHEXT": ".EXE",
+                                         "LOCALAPPDATA": str(self.home), "APPDATA": str(self.home)}):
                 self.assertIsNone(CodexAdapter().exe)
                 self.assertIsNone(CodexAdapter(exe="codex.exe").exe)
                 self.assertEqual(Path(CodexAdapter(exe=self.home / "codex.exe").exe), self.home / "codex.exe")

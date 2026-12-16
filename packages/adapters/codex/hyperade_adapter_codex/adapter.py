@@ -20,7 +20,9 @@ from hyperade_adapter_base import (
     IdempotencyLedger,
     strict_json_loads,
 )
-from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli
+from hyperade_adapter_base.discovery import launch_executable
+from hyperade_adapter_base.probe import ERROR, LOGIN, READY, acquire_probe_lock, check_probe_cancelled, login_required, missing, receipt
 from hyperade_adapter_base.media import IMAGE_MIMES, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
@@ -112,10 +114,50 @@ class CodexAdapter:
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
 
-    def refresh_executable(self):
-        with self.connect_lock:
-            if not self.closed and self.conn is None:
-                self.exe = find_cli("codex", self._explicit_exe)
+    def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
+        with self.submit_lock, self.connect_lock:
+            with self.state_lock:
+                if self.closed or self.active:
+                    return False
+                value = self._explicit_exe if explicit is UNCHANGED else explicit
+                exe = find_cli("codex", value)
+                if before_apply is not None:
+                    before_apply()
+                conn = None
+                if exe != self.exe:
+                    conn, self.conn = self.conn, None
+                    self.model_cache = None
+                    self._invalidate()
+                self.exe, self._explicit_exe = exe, value
+            if conn:
+                conn.close()
+            return True
+
+    set_executable = refresh_executable
+    commit_executable = refresh_executable
+
+    def probe(self, timeout=8.0):
+        started = monotonic()
+        if not self.health()["online"]:
+            return missing(self.id, started)
+        deadline = started + timeout
+        try:
+            conn = self._connection(deadline=deadline)
+            try:
+                result = conn.call("account/read", {"refreshToken": False}, best_effort=True, deadline=deadline)
+            except AdapterError as exc:
+                if exc.code != "unsupported":
+                    raise
+                result = conn.call("model/list", {"limit": 1}, best_effort=True, deadline=deadline)
+            if not isinstance(result, dict):
+                return receipt(self.id, started, ERROR, "Codex 返回了无效的握手结果")
+            if not (login_required(result) or
+                    (result.get("requiresOpenaiAuth") is True and result.get("account") is None)):
+                return receipt(self.id, started, READY, "Codex app-server 已握手就绪")
+        except Exception as exc:
+            if not login_required(getattr(exc, "message", "")):
+                return receipt(self.id, started, ERROR, "Codex app-server 握手失败或超时")
+        return receipt(self.id, started, LOGIN, "Codex 尚未登录，请运行 codex login")
 
     def health(self):
         conn = self.conn
@@ -123,18 +165,27 @@ class CodexAdapter:
                 "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
                 "connected": bool(not self.closed and conn and conn.ready and conn.alive)}
 
-    def _connection(self):
-        with self.connect_lock:
-            if self.closed or not self.exe:
+    def _connection(self, *, deadline=None):
+        if not (self.connect_lock.acquire() if deadline is None else
+                acquire_probe_lock(self.connect_lock, deadline - monotonic())):
+            raise AdapterError(504, "timed_out", "Codex connection is busy")
+        try:
+            if self.closed or not launch_executable(self.exe, self._explicit_exe):
                 raise AdapterError(503, "offline", "Codex is not available")
             if self.conn and not self.conn.alive:
                 self.conn.close()
                 self.conn = None
             if self.conn is None:
+                exe = launch_executable(self.exe, self._explicit_exe)
+                if not exe:
+                    raise AdapterError(503, "offline", "Codex executable is no longer a plain local file")
+                check_probe_cancelled()
                 self.conn = RpcConnection.connect(
-                    self.exe, self.spawn, self._message, self._lost, self.timeout)
+                    exe, self.spawn, self._message, self._lost, self.timeout, deadline=deadline)
                 Thread(target=self._discover_models, args=(self.conn,), daemon=True).start()
             return self.conn
+        finally:
+            self.connect_lock.release()
 
     def list_models(self):
         with self.state_lock:

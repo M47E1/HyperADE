@@ -5,27 +5,33 @@ from hashlib import sha256
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 
 from hyperade_adapter_base import AdapterError
 from hyperade_mesh_auth import parse_public_key
-from hyperade_protocol import validate_adapter_id
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.listeners import start_listener, stop_listener, tailnet_ipv4
+from hyperade_qr import public_https_qr
 
+from .access import AccessVerifier
+from .cloudflare_tunnel import CloudflareTunnel, validate_token
 from .extensions import HubExtensions, checked_setup_extensions, trusted_ext_path
 from .local import EmbeddedNode
-from .setup import SetupStore, ext_path, merge_dirs, validate_setup
+from .setup import CLOUDFLARE_DEFAULTS, SetupStore, ext_path, merge_dirs, validate_cloudflare, validate_setup
 
 
 class SetupOnboarding:
     def _init_setup(self):
         self._setup_lock = RLock()
+        self._agent_setup_cancel = Event()
         self.setup_store = SetupStore(self.data)
         self._setup = validate_setup({})
         self._setup_loaded = False
         self._setup_error = self._host_error = self._mobile_error = None
         self._primary = self._host_server = self._mobile_server = None
+        self._cloudflare_server = self._cloudflare_error = None
+        self._cloudflare = CloudflareTunnel(self.data)
+        self._host_revision = 0
 
     def _load_setup(self):
         if not self._setup_loaded:
@@ -83,10 +89,7 @@ class SetupOnboarding:
         with self._setup_lock:
             self._live_setup()
             app = self.local.app if isinstance(self.local, EmbeddedNode) else None
-            return {"diagnostics": app.diagnose_adapters(custom_acp=self._setup["custom_acp"]) if app else [],
-                    # Arguments are deliberately write-only (they may contain credentials).
-                    "custom_acp": [{k: row[k] for k in ("id", "display_name", "command")}
-                                   for row in self._setup["custom_acp"]],
+            return {**(app.setup_state() if app else {"diagnostics": [], "custom_acp": [], "adapter_paths": {}}),
                     "ext_dirs": list(self._setup["ext_dirs"]),
                     "fixed_ext_dirs": [path for path in merge_dirs(resolve_ext_dirs(self._ext_dirs))
                                        if Path(path).is_absolute()],
@@ -98,9 +101,7 @@ class SetupOnboarding:
     def _rescan(self):
         if not isinstance(self.local, EmbeddedNode):
             raise AdapterError(503, "node_agent_unavailable", "本机节点组件不可用。")
-        return self.local.app.rescan_adapters(
-            custom_acp=self._setup["custom_acp"],
-            skip_agy_permissions=os.environ.get("HYPERADE_AGY_SKIP_PERMISSIONS") == "1")
+        return self.local.app.rescan_adapters()
 
     def setup_rescan(self):
         with self._setup_lock:
@@ -108,20 +109,17 @@ class SetupOnboarding:
             return {"diagnostics": self._rescan(), "mesh": self.state()}
 
     def setup_custom_acp(self, payload):
-        with self._setup_lock:
-            self._live_setup(write=True)
+        with self.agent_setup_scope(write=True) as cancel:
             if not isinstance(self.local, EmbeddedNode):
                 raise AdapterError(503, "node_agent_unavailable", "本机节点组件不可用。")
-            args = dict(payload)
-            action = args.pop("action", None)
-            rows = self._setup["custom_acp"]
-            if action == "add":
-                self._save_setup(custom_acp=[*rows, args])
-            elif action == "remove" and args.keys() == {"id"}:
-                aid = validate_adapter_id(args["id"])
-                self._save_setup(custom_acp=[row for row in rows if row["id"] != aid])
-            else:
-                raise ValueError("Invalid ACP action")
+            app = self.local.app
+            app.update_custom_acp(payload, legacy=True)
+        with self._setup_lock:
+            self._live_setup(write=True)
+            if cancel.is_set():
+                raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
+            with app._discovery_lock:
+                self._save_setup(custom_acp=app._custom_acp)
             result = self.setup_rescan()
             state = self.setup_state()
             return dict(state, **result)
@@ -174,6 +172,21 @@ class SetupOnboarding:
             server.app.cancel_pairing_code()
             stop_listener(server)
 
+    def _mutual_host(self, ip):
+        """Prepare a tailnet listener; the caller persists it only on mutual commit."""
+        if not tailnet_ipv4(ip) or self._setup_error:
+            return None, False
+        server = self._host_server
+        if server is not None:
+            return (server, False) if server.server_address[0] == ip else (None, False)
+        try:
+            self._start_host(ip, self._setup["host_node"]["port"])
+        except AdapterError as exc:
+            self._host_error = exc.message
+            return None, False
+        self._host_error = None
+        return self._host_server, True
+
     def host_node_state(self, *, ip=None):
         with self._setup_lock:
             self._live_setup()
@@ -190,7 +203,7 @@ class SetupOnboarding:
                     **({"error": self._host_error or self._setup_error} if self._host_error or self._setup_error else {})}
 
     def host_node_action(self, action, payload):
-        with self._setup_lock:
+        with self._setup_lock, self.pair_lock:
             self._live_setup(write=action != "code")
             if action == "enable":
                 port = validate_setup({"host_node": payload})["host_node"]["port"]
@@ -207,6 +220,7 @@ class SetupOnboarding:
                     self._host_error = exc.message
                     raise
                 self._host_error = None
+                self._host_revision += 1
             else:
                 if payload:
                     raise ValueError("Unexpected host node payload")
@@ -214,8 +228,9 @@ class SetupOnboarding:
                     self._save_setup(host_node=dict(self._setup["host_node"], enabled=False))
                     self._stop_host()
                     self._host_error = None
+                    self._host_revision += 1
                     return self.host_node_state()
-                if self._host_server is None:
+                if self._host_server is None or not self._setup["host_node"]["enabled"]:
                     raise AdapterError(409, "host_node_not_running", "请先开启被控。")
             code = self.local.app.issue_pairing_code()
             return dict(self.host_node_state(), **asdict(code))
@@ -233,6 +248,163 @@ class SetupOnboarding:
         with self._setup_lock:
             self._primary = server
             self._restore_mobile()
+            self._restore_cloudflare()
+
+    def _cloudflare_config(self):
+        return self._setup["cloudflare_tunnel"]
+
+    def cloudflare_state(self):
+        with self._setup_lock:
+            config = dict(self._cloudflare_config())
+            error = self._cloudflare_error or self._setup_error
+            try:
+                stored = self._cloudflare.stored_token()
+            except ValueError:
+                stored, error = None, error or "无法读取私有隧道令牌，请检查权限或重新填写。"
+            runtime = self._cloudflare.status()
+            listener = self._cloudflare_server
+            running = not self.demo_mode and listener is not None and not listener.listener_closed.is_set()
+            result = dict(config=config, token_configured=stored is not None,
+                          tunnel_id_prefix=stored[1][:8] if stored else None,
+                          listener_running=running, demo_mode=self.demo_mode, runtime=runtime)
+            if running and config["enabled"] and config["hostname"] == listener.tunnel_host:
+                qr = public_https_qr(config["hostname"])
+                result.update(url=qr["url"], svg=qr["svg"])
+            if error:
+                result["error"] = error
+            return result
+
+    def cloudflare_rescan(self, payload):
+        if payload:
+            raise ValueError("Unexpected rescan payload")
+        with self._setup_lock:
+            self._live_setup()
+            self._cloudflare.scan(force=True)
+            return self.cloudflare_state()
+
+    def _cloudflare_prerequisites(self, config, token):
+        if self._primary is None:
+            raise AdapterError(409, "cloudflare_no_primary", "主网关尚未启动。")
+        if config["port"] == self._primary.server_port:
+            raise AdapterError(409, "cloudflare_port_conflict", "隔离端口不能与主网关端口相同。")
+        if token is None or not all(config[k].strip() for k in ("hostname", "issuer", "aud", "owner_email")):
+            raise AdapterError(409, "cloudflare_incomplete", "请填写完整的域名、Tunnel Token 和 Access 配置。")
+        if not self._cloudflare.scan()["found"]:
+            raise AdapterError(503, "cloudflared_unavailable", "未找到 cloudflared，请安装后重新检测。")
+
+    def _start_cloudflare(self, config):
+        verifier = AccessVerifier(enabled=True, issuer=config["issuer"], aud=config["aud"], owner_email=config["owner_email"])
+        listener = None
+        try:
+            listener = start_listener(self._primary.tunnel_listener(config["port"], config["hostname"], verifier))
+            verifier.prewarm()
+            self._cloudflare.start()
+        except (OSError, RuntimeError, ValueError):
+            self._cloudflare.stop()
+            stop_listener(listener)
+            self._cloudflare_error = "无法启动隧道，请检查隔离端口和私有配置文件权限。"
+            raise AdapterError(503, "cloudflare_start_failed", self._cloudflare_error) from None
+        self._cloudflare_server = listener
+        self._cloudflare_error = None
+
+    def _stop_cloudflare(self):
+        listener, self._cloudflare_server = self._cloudflare_server, None
+        if listener is not None:
+            listener.listener_closed.set()
+        self._cloudflare.stop()
+        stop_listener(listener)
+        if listener is not None:
+            with self.log.ready:
+                self.log.ready.notify_all()
+
+    def _restore_cloudflare(self):
+        config = self._cloudflare_config()
+        if self.demo_mode or self._primary is None or not config["enabled"] or self._cloudflare_server is not None:
+            return
+        try:
+            self._cloudflare_prerequisites(config, self._cloudflare.stored_token())
+            self._start_cloudflare(config)
+        except AdapterError as exc:
+            self._cloudflare_error = exc.message
+        except ValueError:
+            self._cloudflare_error = "无法读取私有隧道令牌，请检查权限或重新填写。"
+
+    def cloudflare_save_config(self, payload):
+        with self._setup_lock:
+            self._live_setup(write=True)
+            fields = CLOUDFLARE_DEFAULTS.keys() - {"enabled"}
+            start, raw = payload.get("start", False), payload.get("token", "")
+            if payload.keys() - fields - {"start", "token"} or type(start) is not bool or not isinstance(raw, str):
+                raise ValueError("Invalid Cloudflare setup fields")
+            old = self._cloudflare_config()
+            updated = validate_cloudflare(dict(old, **{field: payload[field] for field in fields & payload.keys()},
+                                               enabled=start or old["enabled"]))
+            token = validate_token(raw) if raw.strip() else None
+            try:
+                previous = self._cloudflare.stored_token()
+            except ValueError:
+                if token is None:
+                    raise AdapterError(409, "cloudflare_token_unreadable", "请重新填写私有隧道令牌。") from None
+                previous = None
+            restart = updated["enabled"] and (updated != old or token is not None and token != previous
+                                              or start and self._cloudflare_server is None)
+            if restart:
+                self._cloudflare_prerequisites(updated, token or previous)
+                self._stop_cloudflare()
+            token_written = False
+            try:
+                if token is not None and token != previous:
+                    try:
+                        self._cloudflare.save_token(token[0])
+                    except (OSError, ValueError):
+                        raise AdapterError(503, "cloudflare_token_write_failed", "无法保存私有隧道令牌。") from None
+                    token_written = True
+                if restart:
+                    self._start_cloudflare(updated)
+                if updated != old:
+                    self._save_setup(cloudflare_tunnel=updated)
+            except AdapterError as exc:
+                if restart:
+                    self._stop_cloudflare()
+                    if token_written and old["enabled"] and previous is not None:
+                        try:
+                            self._cloudflare.save_token(previous[0])
+                        except (OSError, ValueError):
+                            self._cloudflare_error = "无法恢复旧的私有隧道令牌，隧道已停止。"
+                            raise AdapterError(503, "cloudflare_token_restore_failed", self._cloudflare_error) from None
+                    if not token_written or previous is not None:
+                        self._restore_cloudflare()
+                self._cloudflare_error = exc.message
+                raise
+            self._cloudflare_error = None
+            return self.cloudflare_state()
+
+    def cloudflare_toggle(self, payload):
+        with self._setup_lock:
+            self._live_setup(write=True)
+            if payload.keys() != {"enabled"} or type(payload["enabled"]) is not bool:
+                raise ValueError("Expected enabled boolean")
+            config = dict(self._cloudflare_config(), enabled=payload["enabled"])
+            if config["enabled"]:
+                try:
+                    token = self._cloudflare.stored_token()
+                except ValueError:
+                    raise AdapterError(409, "cloudflare_token_unreadable", "请重新填写私有隧道令牌。") from None
+                self._cloudflare_prerequisites(config, token)
+                started = self._cloudflare_server is None
+                if started:
+                    self._start_cloudflare(config)
+                try:
+                    self._save_setup(cloudflare_tunnel=config)
+                except AdapterError:
+                    if started:
+                        self._stop_cloudflare()
+                    raise
+            else:
+                self._save_setup(cloudflare_tunnel=config)
+                self._stop_cloudflare()
+                self._cloudflare_error = None
+            return self.cloudflare_state()
 
     def _restore_mobile(self):
         if not self.demo_mode and self._primary and self._setup["mobile_tailscale"]["enabled"]:

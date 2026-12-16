@@ -11,7 +11,9 @@ from threading import Lock, Thread
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, normalize_turn_request, strict_json_loads
-from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, launch_executable, prepare_cli_change
+from hyperade_adapter_base.discovery import require_launch_executable
+from hyperade_adapter_base.probe import probe_rpc, wait_probe
 from hyperade_adapter_base.local import LocalAdapter, approval_choice
 from hyperade_adapter_base.media import prompt_images
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
@@ -52,7 +54,7 @@ class _Rpc:
 
     def wait(self, future):
         try:
-            return future.result(self.timeout)
+            return wait_probe(future.result, self.timeout)
         except TimeoutError as exc:
             self.close()
             raise AdapterError(504, "timed_out", "Pi RPC request timed out") from exc
@@ -111,9 +113,8 @@ class _Rpc:
 
 
 def _model_key(model):
-    if isinstance(model, dict) and all(isinstance(model.get(k), str) and model[k] for k in ("provider", "id")):
-        return model["provider"] + "/" + model["id"]
-    return None
+    return (model["provider"] + "/" + model["id"]
+            if isinstance(model, dict) and all(isinstance(model.get(k), str) and model[k] for k in ("provider", "id")) else None)
 
 
 class PiRpcAdapter(LocalAdapter):
@@ -123,15 +124,32 @@ class PiRpcAdapter(LocalAdapter):
     def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None,
                  spawn=None, timeout=15):
         super().__init__(node_id, data_dir, workspace_roots)
-        self._explicit_cli = cli_path
-        self.exe = find_cli("pi", cli_path, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
+        self.exe, self._explicit_cli = find_cli("pi", cli_path, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1")), cli_path
         self.spawn, self.timeout, self.submit = spawn or subprocess.Popen, timeout, Lock()
         self.sessions, self.model_cache = {}, None
 
-    def refresh_executable(self):
-        with self.lock:
-            if not self.closed and not self.sessions:
-                self.exe = find_cli("pi", self._explicit_cli, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
+    def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
+        with self.submit:
+            with self.lock:
+                if self.closed or self.active:
+                    return False
+                exe, value = prepare_cli_change("pi", self._explicit_cli, explicit, before_apply,
+                                                windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
+                stale = ()
+                if exe != self.exe:
+                    stale, self.sessions, self.model_cache = tuple(self.sessions.values()), {}, None
+                self.exe, self._explicit_cli = exe, value
+            for rpc in stale:
+                rpc.close()
+            return True
+
+    commit_executable = refresh_executable
+
+    def probe(self, timeout=8.0):
+        exe = launch_executable(self.exe, self._explicit_cli) if self.health()["online"] else None
+        def connect(path, budget):
+            return _Rpc(windows_command([path, "--mode", "rpc"]), None, self.spawn, lambda *_: None, lambda *_: None, budget)
+        return probe_rpc(self.id, self.display_name, exe, connect, "get_state", timeout)
 
     def health(self):
         return {"adapter_id": self.id, "online": bool(not self.closed and self.exe and os.path.isfile(self.exe)),
@@ -143,13 +161,11 @@ class PiRpcAdapter(LocalAdapter):
 
     def _connect(self, tid, row, cwd):
         with self.lock:
-            if self.closed or not self.exe:
-                raise AdapterError(503, "offline", "Pi CLI is unavailable")
+            exe = require_launch_executable(self.exe if not self.closed else None, self._explicit_cli, "Pi CLI is unavailable")
             if (rpc := self.sessions.get(tid)) and not rpc.dead:
                 return rpc, False
-            argv = windows_command([self.exe, "--mode", "rpc"])
             try:
-                rpc = _Rpc(argv, cwd, self.spawn, lambda r, m: self._event(tid, r, m),
+                rpc = _Rpc(windows_command([exe, "--mode", "rpc"]), cwd, self.spawn, lambda r, m: self._event(tid, r, m),
                            lambda r, e: self._lost(tid, r, e), self.timeout)
             except OSError as exc:
                 raise AdapterError(503, "offline", "Cannot start Pi RPC") from exc

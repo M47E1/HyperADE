@@ -530,6 +530,10 @@ export function connectEvents(epoch: number) {
     ? current.mesh.event_cursor : undefined;
   const close = watchEvents((event, replay) => {
     if (!active()) return;
+    if (event.type === 'mesh.updated') {
+      void refreshMesh(abort.signal);
+      return;
+    }
     applyEvent(event, replay);
     if (replay && event.type === 'turn.approval_required' && event.thread_id && isAdapterId(event.adapter_id)) {
       const target = { node: event.node_id, adapter: event.adapter_id };

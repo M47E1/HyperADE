@@ -512,7 +512,7 @@ i.war-watermark{display:block;width:220px;background-size:contain;background-rep
 /* Wave 4B: Extensible Commander switches, hero widgets, and multi-target Drop v2 strips (zero Left Accent Borders) */
 .cmd-switch-group{display:flex;align-items:center;gap:5px;min-width:0}
 .cmd-switch-label{flex:none;color:var(--muted);font:700 10px/1 var(--mono);padding:4px;background:var(--card);clip-path:var(--chamfer-4)}
-.cmd-slot-add{flex:none;display:inline-grid;place-items:center;width:26px;height:26px;background:color-mix(in srgb,var(--bg) 66%,var(--panel));color:var(--muted);outline:1px dashed var(--hair);outline-offset:-1px;clip-path:var(--chamfer-6)}
+.cmd-slot-add{flex:none;display:inline-grid;place-items:center;min-width:26px;padding:0 6px;white-space:nowrap;height:26px;background:color-mix(in srgb,var(--bg) 66%,var(--panel));color:var(--muted);outline:1px dashed var(--hair);outline-offset:-1px;clip-path:var(--chamfer-6)}
 .cmd-slot-add:hover{color:var(--accent-ink);outline-color:var(--accent-ink)}
 .cmd-add-host{display:inline-flex;width:auto;gap:3px;padding:0 6px;white-space:nowrap;font:650 10px/1 var(--ui)}
 .cmd-host-single{display:inline-flex;align-items:center;gap:6px;min-width:0;height:28px;padding:0 10px;font:650 12px/1 var(--ui);clip-path:var(--chamfer-6)}

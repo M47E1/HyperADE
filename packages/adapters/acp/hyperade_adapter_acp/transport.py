@@ -6,8 +6,11 @@ from concurrent.futures import Future, TimeoutError
 from itertools import count
 from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
+from time import monotonic
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base.discovery import launch_executable
+from hyperade_adapter_base.probe import acquire_probe_lock, check_probe_cancelled, login_required, wait_probe
 from hyperade_adapter_base.process import close_process_tree, start_process_group, terminate_process, windows_command
 
 MAX_LINE = 4 << 20
@@ -70,7 +73,7 @@ class AcpConnection:
 
     def wait(self, future, timeout):
         try:
-            return future.result(timeout)
+            return wait_probe(future.result, timeout)
         except TimeoutError as exc:
             self._fail()
             raise AdapterError(504, "timed_out", "ACP request timed out") from exc
@@ -201,38 +204,54 @@ def _rpc_error(error):
 
 
 class AcpClient:
-    def __init__(self, argv, on_update, *, spawn=None, timeout=15, on_lost=None, on_permission=None):
+    def __init__(self, argv, on_update, *, spawn=None, timeout=15, on_lost=None, on_permission=None, explicit=None):
         self.argv = list(argv)
+        self.explicit = explicit
         self.spawn, self.on_update, self.timeout = spawn or subprocess.Popen, on_update, timeout
         self.on_lost, self.on_permission = on_lost, on_permission
         self.conn, self.closed, self.lock = None, False, Lock()
 
-    def connection(self):
-        with self.lock:
+    def connection(self, timeout=None):
+        deadline = None if timeout is None else monotonic() + timeout
+        if not (self.lock.acquire() if timeout is None else acquire_probe_lock(self.lock, timeout)):
+            raise AdapterError(504, "timed_out", "ACP connection is busy")
+        try:
             if self.closed or not self.argv or not self.argv[0]:
                 raise AdapterError(503, "offline", "ACP is not available")
             if self.conn:
-                if self.conn.alive:
+                if (self.conn.alive and launch_executable(self.argv[0], self.explicit)
+                        and (timeout is None or not getattr(self.conn, "needs_login", False))):
                     return self.conn
                 self.conn.close()
                 self.conn = None
+            if not launch_executable(self.argv[0], self.explicit):
+                raise AdapterError(503, "offline", "ACP executable is no longer a plain local file")
+            check_probe_cancelled()
             conn = AcpConnection(self.argv, self.spawn, self.on_update, self.on_lost, self.on_permission)
             try:
+                remaining = self.timeout if deadline is None else min(self.timeout, deadline - monotonic())
+                if remaining <= 0:
+                    raise AdapterError(504, "timed_out", "ACP connection timed out")
                 result = conn.call("initialize", {
                     "protocolVersion": 1, "clientCapabilities": {},
                     "clientInfo": {"name": "hyperade", "version": "0.4.1"},
-                }, self.timeout)
+                }, remaining)
                 if not isinstance(result, dict) or result.get("protocolVersion") != 1:
                     raise AdapterError(502, "protocol_error", "ACP v1 was not negotiated")
                 caps = result.get("agentCapabilities")
                 prompt = caps.get("promptCapabilities") if isinstance(caps, dict) else None
                 conn.image = isinstance(prompt, dict) and prompt.get("image") is True
+                conn.needs_login = login_required(result)
             except AdapterError:
                 conn.close()
                 raise
             conn.ready = True
             self.conn = conn
             return conn
+        finally:
+            self.lock.release()
+
+    connect = connection
 
     def close(self):
         with self.lock:

@@ -7,9 +7,11 @@ from concurrent.futures import Future, TimeoutError
 from itertools import count
 from queue import Empty, Queue
 from threading import Event, Lock, Thread, current_thread
+from time import monotonic
 
 from hyperade_adapter_base import AdapterError, strict_json_loads
-from hyperade_adapter_base.process import start_process_group, terminate_process
+from hyperade_adapter_base.probe import wait_probe
+from hyperade_adapter_base.process import start_process_group, terminate_process, windows_command
 
 MAX_LINE = 4 << 20
 FLAGS = ("--enable", "default_mode_request_user_input",
@@ -19,7 +21,7 @@ FLAGS = ("--enable", "default_mode_request_user_input",
 class RpcConnection:
     def __init__(self, argv, spawn, on_message, on_lost, timeout):
         try:
-            self.proc = start_process_group(spawn, argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self.proc = start_process_group(spawn, windows_command(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE)
         except OSError as exc:
             raise AdapterError(503, "offline", "Cannot start Codex") from exc
@@ -50,7 +52,7 @@ class RpcConnection:
         return not self.dead.is_set() and self.proc.poll() is None
 
     @classmethod
-    def connect(cls, exe, spawn, on_message, on_lost, timeout):
+    def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None):
         for flags in (FLAGS, ()):
             conn = cls([exe, "app-server", *flags, "--listen", "stdio://"],
                        spawn, on_message, on_lost, timeout)
@@ -58,8 +60,8 @@ class RpcConnection:
                 conn.call("initialize", {
                     "clientInfo": {"name": "hyperade", "version": "0.4.1"},
                     "capabilities": {"experimentalApi": True},
-                })
-                conn.send({"method": "initialized", "params": {}})
+                }, deadline=deadline)
+                conn._submit({"method": "initialized", "params": {}}, deadline=deadline)
                 conn.ready = True
                 return conn
             except AdapterError:
@@ -72,7 +74,12 @@ class RpcConnection:
                 ):
                     raise
 
-    def _submit(self, message, request_id=None, *, best_effort=False):
+    def _submit(self, message, request_id=None, *, best_effort=False, deadline=None):
+        wait = min(2, self.timeout) if best_effort else self.timeout
+        if deadline is not None:
+            wait = min(wait, deadline - monotonic())
+            if wait <= 0:
+                raise AdapterError(504, "timed_out", "Codex RPC timed out")
         try:
             wire = json.dumps(message, allow_nan=False).encode() + b"\n"
         except (ValueError, TypeError, RecursionError) as exc:
@@ -89,7 +96,7 @@ class RpcConnection:
                 self.pending[request_id] = future
             self.outbox.put((wire, future if request_id is None else None))
         try:
-            return future.result(timeout=min(2, self.timeout) if best_effort else self.timeout)
+            return wait_probe(future.result, wait)
         except TimeoutError as exc:
             if best_effort:
                 with self.lock:
@@ -101,11 +108,11 @@ class RpcConnection:
     def send(self, message):
         self._submit(message)
 
-    def call(self, method, params, *, best_effort=False):
+    def call(self, method, params, *, best_effort=False, deadline=None):
         with self.lock:
             request_id = next(self.ids)
         reply = self._submit({"method": method, "id": request_id, "params": params}, request_id,
-                             best_effort=best_effort)
+                             best_effort=best_effort, deadline=deadline)
         if "error" not in reply:
             return reply["result"]
         error = reply["error"]

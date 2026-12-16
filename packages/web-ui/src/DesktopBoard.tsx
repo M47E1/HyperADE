@@ -77,7 +77,8 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
   </>;
 }
 
-export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen }: TopologyProps & {
+export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage, pairOpen }: TopologyProps & {
+  onManage: (id: string) => void;
   pairOpen: boolean; onQr?: () => void; onColab?: () => void; onCompute?: (id: string) => void;
 }) {
   const tone = useThemeTone();
@@ -152,7 +153,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
         {promoted.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
           active simulated={data.simulated(node, agent)} code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
         {rest.length > 0 && <div class="idle-grid-2">
-          {rest.map(agent => <MicroAgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}/>)}
+          {rest.map(agent => <MicroAgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} active={data.running(node, agent)}/>)}
         </div>}
       </>;
     }
@@ -163,6 +164,8 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
       {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
     </>;
   };
+  const manage = (node: TopologyNode) => !data.demo && node.online !== false &&
+    <button class="chip" type="button" onClick={() => onManage(node.id)}>+ Agent</button>;
 
   const column = (node: TopologyNode, side: 'left' | 'right') => {
     const isLocal = node === local;
@@ -205,6 +208,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
         {!isLocal && beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={false} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
         <Section n={isLocal ? '02' : '01'} name={isLocal ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
           aside={compact || density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : isLocal ? '本地引擎' : '远端引擎'}/>
+        {kind === 'host' && manage(node)}
         {renderAgents(node, side === 'left' ? 'A.' : 'B.', compact)}
         {density === 'minimal' && <ExtensionPlaceholder variant="card" title="借调算力 / 扩展代理槽" sub="UPSTREAM COMPUTE & AGENT SLOT"/>}
         {!isLocal && density === 'standard' && !beforeSlots.length && node.adapters.length < 4 &&
@@ -251,9 +255,10 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen 
       <header class="device">
         <span class="device-icon"><Terminal size={22}/></span>
         <div class="device-name"><small>LOCAL HARNESS · 本机代理席</small><h2>Agent 集群</h2></div>
-        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? `${activeNum} 路活跃` : `${node.adapters.length} 代理就绪`}</span></div>
+        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? `${activeNum} 路活跃` : `${node.adapters.length} 个代理`}</span></div>
       </header>
       <Section n="01" name="LOCAL AGENTS" aside={density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : '活跃置顶'}/>
+      {manage(node)}
       {renderAgents(node, 'A.')}
       <Section n="02" name="QUICK CHANNELS" aside="快捷扩展槽"/>
       <ExtensionPlaceholder variant="bar" title="挂载新 Agent / 简报 / 自定义插件" sub="EXTENSION SLOT"/>

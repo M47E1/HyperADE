@@ -33,7 +33,8 @@ export const EVENT_TYPES = [
   "turn.artifact",
   "turn.completed",
   "turn.failed",
-  "heartbeat"
+  "heartbeat",
+  "mesh.updated"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -97,6 +98,7 @@ export type HubConfig = {
 export type NodeConfig = {
   id: string;
   hub_id?: string;
+  reverse_peer_id?: string;
   name: string;
   icon?: string;
   tailscale_ip: string;
@@ -158,12 +160,14 @@ export type MeshPeer = MeshIdentity & {
 };
 export type MeshDiscoverResponse = { peers: MeshPeer[] };
 export type MeshStateResponse = MeshDiscoverResponse & { self: MeshPeer };
-export type PairRequest = { code: string; peer: MeshPeer };
+export type PairRequest = { code: string; peer: MeshPeer; mutual_node?: MeshPeer };
 export type PairResponse = {
   paired: boolean;
   local?: MeshIdentity;
   peer?: MeshPeer;
   error?: string;
+  mutual?: boolean;
+  reverse_peer?: MeshPeer;
   transport?: Exclude<NodeTransport, "reverse_tunnel">;
 };
 

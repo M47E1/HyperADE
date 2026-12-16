@@ -45,8 +45,11 @@ def spawn_kwargs():
     return {"creationflags": 0x00000004} if os.name == "nt" else {"start_new_session": True}
 
 
-def start_process_group(spawn, argv, **kwargs):
-    child = spawn(argv, **kwargs, **spawn_kwargs())
+def start_process_group(spawn, argv, *, hide_window=False, **kwargs):
+    flags = spawn_kwargs()
+    if os.name == "nt" and hide_window:
+        flags["creationflags"] |= subprocess.CREATE_NO_WINDOW
+    child = spawn(argv, **kwargs, **flags)
     try:
         attach_process_tree(child, suspended=os.name == "nt")
     except OSError:

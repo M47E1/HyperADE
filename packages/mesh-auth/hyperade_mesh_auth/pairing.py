@@ -68,7 +68,7 @@ def _name(value):
     return value
 
 
-def _peer(peer, allowed_cidrs):
+def validate_pairing_peer(peer, allowed_cidrs, *, min_port=1024):
     if not isinstance(peer, dict):
         raise ValueError("invalid peer descriptor")
     node = _node(peer.get("id"))
@@ -76,7 +76,7 @@ def _peer(peer, allowed_cidrs):
     public_key = peer.get("public_key")
     parse_public_key(public_key)
     ip, port = peer.get("tailscale_ip"), peer.get("port")
-    if not is_allowed_ip(ip, allowed_cidrs) or type(port) is not int or not 1 <= port <= 65535:
+    if not is_allowed_ip(ip, allowed_cidrs) or type(port) is not int or not min_port <= port <= 65535:
         raise ValueError("invalid peer address or port")
     return {"id": node, "name": name, "public_key": public_key,
             "tailscale_ip": str(ipaddress.ip_address(ip)), "port": port}
@@ -131,7 +131,7 @@ class PairingCodeManager:
                 try:
                     # Keep legacy tailnet descriptors eligible independently of TCP ingress.
                     networks = (*_TAILNET, *self._extra_lan_cidrs) if self._allowed_cidrs is None else self._allowed_cidrs
-                    remote = _peer(peer, networks)
+                    remote = validate_pairing_peer(peer, networks, min_port=1)
                     if remote["id"] == self._local["id"] or remote["public_key"] == self._local["public_key"]:
                         raise ValueError("peer must be distinct from local node")
                 except ValueError:

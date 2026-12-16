@@ -47,3 +47,27 @@ def mobile_connect_qr(host, port, ticket=None, *, scheme="http", allow_public=Fa
     matrix = encode_matrix(url, ec_level=ec_level)
     return dict(url=url, svg=_render(matrix, **kwargs), version=matrix.version,
                 size=matrix.size, ec_level=matrix.ec_level)
+
+
+_DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_LABEL = re.compile(r"(?:[0-9]+|0x[0-9a-f]+)")
+
+
+def build_public_https_url(hostname) -> str:
+    if not isinstance(hostname, str) or not 1 <= len(hostname) <= 253:
+        raise ValueError("Expected a public DNS hostname")
+    labels = hostname.split(".")
+    if (len(labels) < 2 or not all(_DNS_LABEL.fullmatch(label) for label in labels)
+            or labels[-1] in ("localhost", "local", "internal")
+            or _NUMERIC_LABEL.fullmatch(labels[-1])):
+        # Browsers also interpret shortened, octal and hexadecimal IPv4 forms.
+        raise ValueError("Expected a public DNS hostname")
+    return f"https://{hostname}/"
+
+
+def public_https_qr(hostname, *, ec_level="M", **kwargs) -> dict:
+    url = build_public_https_url(hostname)
+    # The longest DNS name needs more than the general-purpose v10 budget.
+    matrix = encode_matrix(url, ec_level=ec_level, max_version=17, _public_url=True)
+    return dict(url=url, svg=_render(matrix, **kwargs), version=matrix.version,
+                size=matrix.size, ec_level=matrix.ec_level)

@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#30-second-quickstart">Quickstart</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/adapter-guide.md">Build an Adapter</a> · <a href="THIRD_PARTY_NOTICES.md">Notices &amp; Credits</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#30-second-quickstart">Quickstart</a> · <a href="docs/mobile-guide.md">Mobile Setup</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/adapter-guide.md">Build an Adapter</a> · <a href="THIRD_PARTY_NOTICES.md">Notices &amp; Credits</a>
 </p>
 
 <p align="center">
@@ -62,9 +62,11 @@ flowchart LR
 
 1. Download **`HyperADE-*-win-x64-full.zip`** from [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest). Full includes Python and .NET 8: no Python, .NET, Node.js, or pip to install. If you already have Python 3.10+ and the .NET 8 Desktop Runtime x64, choose **`HyperADE-*-win-x64-lite.zip`** (under 2 MiB).
 2. Unzip it and double-click `HyperADEShell.exe` to open HyperADE in real mode. Both packages use the Windows WebView2 Evergreen Runtime, normally preinstalled on up-to-date Windows.
-3. Open **Local Setup** (`本机接入与系统配置`, `#theme`). Click **创建桌面快捷方式** to create a desktop shortcut. The same page shows Agent diagnostics, lets you rescan without restarting after installing or signing in to an Agent, and lets you customize Agent card descriptions.
+3. Open **Local Setup** (`本机接入与系统配置`, `#theme`). Click **创建桌面快捷方式** to create a desktop shortcut. HyperADE automatically looks for supported CLIs on the PATH and in common install locations, then quietly probes their real protocol handshakes. Agent diagnostics distinguish a ready Agent from one that is missing, needs login, or failed to start. Rescan after installing or signing in without restarting the Hub.
 
-**Pair two computers without a terminal:** connect both to the same Tailscale network, unzip and double-click the same HyperADE package on both, and use the two pairing tabs in **Topology**. For a phone on the same Tailscale network, click **手机扫码接入** in Local Setup, enable private access, and scan the QR code.
+**Pair two computers without a terminal:** connect them to the same tailnet and use the pairing dialog in **Topology**. One code pairs in both directions by default between compatible Hubs. Use **Agent Management** to select your own or a paired node and inspect, rescan, or update that node's Agent configuration.
+
+**Connect your phone:** click **手机扫码接入** in Local Setup. [Cloudflare Tunnel + Access](docs/mobile-guide.md) is recommended for mobile on Wi-Fi or cellular without replacing your phone's VPN. The same dialog offers a Tailscale-only option for private access.
 
 ### Option 2 — From source (Windows, macOS, Linux)
 
@@ -106,7 +108,7 @@ what you actually verified and anything I still need to do.
 
 </details>
 
-## Tailscale auto-discovery + 6-digit pairing
+## Tailscale auto-discovery + one-code mutual pairing
 
 1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
 2. On the remote machine, open the pairing dialog, select **让其他电脑连我**, enable Node sharing, and generate a pairing code. For a headless source installation, the equivalent manual launch is:
@@ -115,9 +117,11 @@ what you actually verified and anything I still need to do.
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. In the Hub's **Topology** view (`多机拓扑图`), open **Tailscale 发现与配对** from the center Patch Bay, pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`).
+3. In the Hub's **Topology** view (`多机拓扑图`), open **Tailscale 发现与配对** from the center Patch Bay, pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`). Leave **双向互控** checked to pair in both directions with one code when supported. For a headless node without a peer Hub, use one-way pairing.
 4. Confirm the peer's Ed25519 public key out of band. Both Hub (`identity/`) and Node Agent (`node.key`, protected by Windows DACL or POSIX `0600`) persist their identities across restarts automatically.
 5. To end a pairing, use **Revoke & Unpair** (`解除配对`). The Hub always removes its local pairing on success; if the peer is unreachable, remote revocation is not confirmed.
+
+From the desktop Hub, **Agent Management** can inspect real handshake status, rescan CLIs, and configure Agent paths and custom ACP on a paired node. It uses the paired mesh; it is not exposed through the mobile ingress. See [Mobile Setup](docs/mobile-guide.md) for phone access.
 
 ## Standalone zero-dependency packages
 

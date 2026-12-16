@@ -165,8 +165,47 @@ internal sealed class ShellWindow : Window
                 case "theme:dark": SetTheme(1); break;
                 case "theme:light": SetTheme(0); break;
                 case "create_shortcut": await CreateShortcutAsync(core); break;
+                case "pick_executable":
+                    if (pickingExecutable) break;
+                    pickingExecutable = true;
+                    // Open modal UI only after the WebView2 callback returns.
+                    _ = Dispatcher.BeginInvoke(new Func<Task>(() => PickExecutableAsync(core)));
+                    break;
             }
         };
+    }
+
+    private bool pickingExecutable;
+
+    private async Task PickExecutableAsync(CoreWebView2 core)
+    {
+        try
+        {
+            if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+            bool ok = false, cancelled = false;
+            string? path = null;
+            try
+            {
+                var dialog = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "选择 Agent 程序",
+                    Filter = "可执行程序 (*.exe;*.cmd;*.bat;*.ps1)|*.exe;*.cmd;*.bat;*.ps1|所有文件 (*.*)|*.*",
+                    CheckFileExists = true,
+                    DereferenceLinks = true,
+                    Multiselect = false
+                };
+                ok = dialog.ShowDialog(this) == true;
+                cancelled = !ok;
+                if (ok) path = dialog.FileName;
+            }
+            catch (Exception ex) when (ex is COMException or IOException or UnauthorizedAccessException or InvalidOperationException) { }
+
+            if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+            string detail = JsonSerializer.Serialize(new { ok, path, cancelled });
+            await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent('hyperade:picked-file', {{ detail: {detail} }}));");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
+        finally { pickingExecutable = false; }
     }
 
     private async Task CreateShortcutAsync(CoreWebView2 core)

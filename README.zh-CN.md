@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#30-秒快速上手">快速上手</a> · <a href="docs/architecture.md">架构与安全模型</a> · <a href="docs/adapter-guide.md">编写适配器</a> · <a href="THIRD_PARTY_NOTICES.md">第三方声明与立绘署名</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#30-秒快速上手">快速上手</a> · <a href="docs/mobile-guide.zh-CN.md">手机接入指南</a> · <a href="docs/architecture.md">架构与安全模型</a> · <a href="docs/adapter-guide.md">编写适配器</a> · <a href="THIRD_PARTY_NOTICES.md">第三方声明与立绘署名</a>
 </p>
 
 <p align="center">
@@ -62,9 +62,11 @@ flowchart LR
 
 1. 从 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 下载 **`HyperADE-*-win-x64-full.zip`**。完整包自带 Python 和 .NET 8，不用另装 Python、.NET、Node.js 或 pip。已经有 Python 3.10+ 和 .NET 8 Desktop Runtime x64，可选 **`HyperADE-*-win-x64-lite.zip`**（小于 2 MiB）。
 2. 解压后双击 `HyperADEShell.exe`，直接进入真实模式。两种包都使用 Windows 的 WebView2 Evergreen Runtime，更新过的 Windows 通常已预装。
-3. 在**本机接入与系统配置**（`#theme`）点击**创建桌面快捷方式**。同一页也能看 Agent 诊断，安装或登录 Agent 后不用重启就能重新检测，还能自定义卡片描述。
+3. 在**本机接入与系统配置**（`#theme`）点击**创建桌面快捷方式**。HyperADE 会自动从 PATH 和常见安装位置查找受支持的 CLI，并在后台做真实协议握手。Agent 诊断会区分已连通、未安装、待登录和启动异常；安装或登录后不用重启就能重新检测。
 
-**两台电脑不用敲命令就能配对：**让两台都连入同一个 Tailscale 私网，解压同一个包并双击启动，再从**多机拓扑图**打开配对面板。手机也连入同一私网后，在配置页点击**手机扫码接入**，一键开启私网接入，再扫码。
+**两台电脑不用敲命令就能配对：**让两台都连入同一 Tailscale 私网，再从**多机拓扑图**打开配对面板。两端支持时，默认一个配对码就能双向互通。配对后在 **Agent 管理**中选本机或对端，即可查看、重扫和配置目标电脑的 Agent。
+
+**手机扫码：**在配置页点击**手机扫码接入**。推荐按[手机接入指南](docs/mobile-guide.zh-CN.md)配置 Cloudflare Tunnel + Access，手机用 5G 或 Wi-Fi 都能访问，不用切换 VPN；也可在同一弹窗选择 Tailscale 纯内网。
 
 ### 方式二：从源码启动（Windows、macOS、Linux）
 
@@ -104,7 +106,7 @@ python3 scripts/hyperade.py up --open
 
 </details>
 
-## Tailscale 自动发现 + 6 位码一键配对
+## Tailscale 自动发现 + 一个码双向配对
 
 1. 让两台电脑登录同一个 Tailscale tailnet，仅允许**受信任的操作者与设备**访问节点的 TCP `18090` 端口。[发现模块](packages/hub-gateway/hyperade_hub_gateway/tailscale.py)直接读取 `tailscale status --json`，不扫端口。
 2. 在远端电脑打开配对面板，选择**让其他电脑连我**，开启节点共享并生成配对码。无图形界面的源码环境才需要手动启动节点：
@@ -113,9 +115,11 @@ python3 scripts/hyperade.py up --open
    python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. 在 Hub 的**多机拓扑图**中轴点击**Tailscale 发现与配对**，选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。
+3. 在 Hub 的**多机拓扑图**中轴点击**Tailscale 发现与配对**，选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。保留默认勾选的**双向互控**，兼容的两端只用一个码就能互通；没有运行 Hub 的无头节点可改用单向配对。
 4. 通过可信渠道核对双方 Ed25519 公钥。Hub（`identity/`）与 Node Agent（`node.key`，受 Windows DACL 或 POSIX `0600` 保护）都会默认持久化身份密钥，重启无需重新配对。
 5. 用**解除配对（Revoke & Unpair）**移除节点。成功后一定会删除本地配对；对端不可达时，不能确认远端也已撤销。
+
+桌面端的 **Agent 管理**支持查看已配对节点的真实握手状态、重扫 CLI、设置路径和配置自定义 ACP。这些管理动作走已配对的私网，不通过手机入口开放。手机接入步骤见[手机接入指南](docs/mobile-guide.zh-CN.md)。
 
 ## 5 个可单独搬走的零依赖基础包
 

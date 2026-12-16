@@ -3,9 +3,13 @@
 import base64
 import hashlib
 import hmac
+import http.client
 import re
+import ssl
 import time
-from threading import Event, Lock
+from http.cookies import CookieError, SimpleCookie
+from threading import Event, Lock, Thread
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -46,12 +50,36 @@ def _rsa(key, message, signature):
     return hmac.compare_digest(pow(sig, e, n).to_bytes(size, "big"), expected)
 
 
+def extract_access_jwt(header_value, cookie_header):
+    if header_value is not None:
+        return header_value
+    try:
+        morsel = SimpleCookie(cookie_header or "").get("CF_Authorization")
+    except (CookieError, TypeError):
+        return None
+    return morsel.value if morsel is not None else None
+
+
+def _transport_error(error):
+    # urllib wraps handshake/certificate failures in URLError.reason.
+    while isinstance(error, URLError) and not isinstance(error, HTTPError):
+        reason = error.reason
+        if not isinstance(reason, BaseException):
+            return True
+        error = reason
+    return (not isinstance(error, (HTTPError, ssl.SSLError))
+            and isinstance(error, (OSError, http.client.HTTPException)))
+
+
 class AccessVerifier:
     def __init__(self, *, enabled=False, issuer="", aud="", owner_email="", fetcher=None,
-                 clock=time.time, cache_ttl=300):
+                 clock=time.time, cache_ttl=300, grace_ttl=86400):
         self.enabled, self.issuer, self.aud, self.email = enabled, issuer, aud, owner_email
         self.fetch, self.clock, self.ttl = fetcher or _fetch, clock, max(1, min(3600, cache_ttl))
         self.keys, self.expiry, self.refresh, self.lock = {}, 0, float("-inf"), Lock()
+        self.last_success, self.grace_ttl = None, grace_ttl
+        self._transport_failure = self._hard_failure = False
+        self._last_refresh_ok = False
         self.inflight = None
         if enabled:
             url = urlsplit(issuer)
@@ -59,29 +87,52 @@ class AccessVerifier:
                     or url.path not in ("", "/") or url.query or url.fragment or not aud or not owner_email):
                 raise ValueError("Expected an HTTPS issuer, audience and owner email")
 
-    def _key(self, kid):
+    def prewarm(self):
+        if self.enabled:
+            Thread(target=self._refresh_keys, daemon=True).start()
+
+    def _refresh_keys(self):
         with self.lock:
             now = self.clock()
-            if now < self.expiry and kid in self.keys:
-                return self.keys[kid]
             flight = self.inflight
-            leader = flight is None and now >= self.refresh
+            leader = flight is None and (now >= self.refresh or self._last_refresh_ok and now >= self.expiry)
             if leader:
                 self.inflight = flight = Event()
                 self.refresh = now + 5  # Throttle unknown kids even after a failed fetch.
+                self._transport_failure = False
+                self._last_refresh_ok = False
         if leader:
             try:
                 keys = self._fetch_keys()
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError,
+                    AttributeError, RecursionError) as exc:
                 with self.lock:
-                    self.keys, self.expiry = keys, self.clock() + self.ttl
+                    self._transport_failure = _transport_error(exc)
+                    self._hard_failure |= not self._transport_failure
+            else:
+                with self.lock:
+                    self.keys, self.last_success = keys, self.clock()
+                    self.expiry = self.last_success + self.ttl
+                    self._transport_failure = self._hard_failure = False
+                    self._last_refresh_ok = True
             finally:
                 with self.lock:
                     self.inflight = None
                     flight.set()
         elif flight is not None:
             flight.wait(3)
+
+    def _key(self, kid):
         with self.lock:
-            return self.keys.get(kid) if self.clock() < self.expiry else None
+            if self.clock() < self.expiry and kid in self.keys:
+                return self.keys[kid]
+        self._refresh_keys()
+        with self.lock:
+            now = self.clock()
+            if (now < self.expiry or (self._transport_failure and not self._hard_failure
+                    and self.last_success is not None and 0 <= now - self.last_success <= self.grace_ttl)):
+                return self.keys.get(kid)
+            return None
 
     def _fetch_keys(self):
         keys = {}
@@ -89,6 +140,8 @@ class AccessVerifier:
         if not isinstance(records, list) or len(records) > 32:
             raise ValueError("Invalid JWKS")
         for row in records:
+            if not isinstance(row, dict) or not isinstance(row.get("kty"), str):
+                raise ValueError("Invalid JWKS key")
             if (row.get("kty") != "RSA" or row.get("alg", "RS256") != "RS256"
                     or row.get("use", "sig") != "sig"):
                 continue
@@ -96,15 +149,19 @@ class AccessVerifier:
             if not isinstance(name, str) or not 1 <= len(name) <= 128 or name in keys:
                 raise ValueError("Invalid or duplicate key ID")
             if not isinstance(n, str) or len(n) > 1366 or not isinstance(e, str) or len(e) > 6:
-                continue
+                raise ValueError("Invalid RSA key")
             n, e = (int.from_bytes(_b64(part), "big") for part in (n, e))
-            if 2048 <= n.bit_length() <= 8192 and n % 2 and 3 <= e <= 0xffffffff and e % 2:
-                keys[name] = n, e
+            if not (2048 <= n.bit_length() <= 8192 and n % 2 and 3 <= e <= 0xffffffff and e % 2):
+                raise ValueError("Invalid RSA key")
+            keys[name] = n, e
         return keys
 
     def verify(self, token):
+        return self.verify_exp(token) is not None
+
+    def verify_exp(self, token):
         if not self.enabled or not isinstance(token, str) or not 0 < len(token) <= 16384:
-            return False
+            return None
         try:
             head, claims, sig = token.split(".")
             header, payload = (decode_json(_b64(part)) for part in (head, claims))
@@ -117,8 +174,11 @@ class AccessVerifier:
                     or payload.get("iss") != self.issuer or payload.get("email") != self.email
                     or not (audience == self.aud or isinstance(audience, list)
                             and all(isinstance(a, str) for a in audience) and self.aud in audience)):
-                return False
+                return None
             signature, key = _b64(sig), self._key(kid)
-            return key is not None and _rsa(key, (head + "." + claims).encode("ascii"), signature)
+            if (key is not None and _rsa(key, (head + "." + claims).encode("ascii"), signature)
+                    and nbf <= self.clock() < exp):
+                return exp
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            return False
+            pass
+        return None

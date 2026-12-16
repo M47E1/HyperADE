@@ -78,6 +78,8 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
             return app.list_models(aid)
         case "GET", [aid, "health"] if not query:
             return app.adapter_metadata(aid) if cached_health else app.agent_health(aid)
+        case "POST", [aid, "probe"] if not query and not payload:
+            return app.probe_adapter(aid)
         case "GET", [aid, "threads", tid] if not query:
             return app.get_thread(aid, tid, remote=True) if remote else app.get_thread(aid, tid)
         case "POST", [aid, "turns"] if not query:
@@ -120,6 +122,19 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:
         match method, parts:
+            case "GET", ["agents", "setup"]:
+                return json_reply(200, app.setup_state())
+            case "POST", ["agents", "rescan"]:
+                if json_body(body):
+                    raise ValueError("Unexpected rescan payload")
+                return json_reply(200, {"diagnostics": app.rescan_adapters()})
+            case "POST", ["agents", "path"]:
+                payload = json_body(body)
+                if payload.keys() != {"adapter_id", "path"}:
+                    raise ValueError("Expected adapter_id and path")
+                return json_reply(200, app.set_adapter_path(validate_adapter_id(payload["adapter_id"]), payload["path"]))
+            case "POST", ["agents", "custom-acp"]:
+                return json_reply(200, app.update_custom_acp(json_body(body)))
             case "GET", ["artifacts", kind, cap]:
                 try:
                     data, out = app.read_artifact(kind, cap, remote=remote)

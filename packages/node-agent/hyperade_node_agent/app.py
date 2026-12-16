@@ -16,6 +16,7 @@ from secrets import token_bytes
 from threading import TIMEOUT_MAX, Condition, Event, Lock, RLock, Thread
 from time import monotonic
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 import hyperade_git_diff as git_diff
 import hyperade_mesh_auth as mesh
@@ -29,6 +30,7 @@ from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
 
 from . import __version__
+from .agents import AgentManagement, _has_probe, read_agent_config
 from .extensions import NodeExtensions
 from .plugins import PluginRegistry
 from .routes import dispatch, split_target
@@ -205,11 +207,11 @@ class NodeEventBus:
             self._closed = True
             self._condition.notify_all()
 
-class NodeApp:
+class NodeApp(AgentManagement):
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
                  allowed_roots=None, adapters=None, private_seed=None, public_key=None,
                  allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None,
-                 custom_acp=(), embedded=False):
+                 custom_acp=(), embedded=False, auto_probe=True):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
@@ -238,6 +240,8 @@ class NodeApp:
             self._peers = {}
         self._keys = {wire.validate_node_id(k): mesh.parse_public_key(v["public_key"]) for k, v in self._peers.items()}
         self._peer_lock = Lock()
+        self._mesh_lock = RLock()
+        self._on_mutual_pair = self._on_peer_revoked = None
         self._media_lock = Lock()
         self._workspace_lock = Lock()
         self._workspace_path = self.data_dir / "workspaces.json"
@@ -264,12 +268,17 @@ class NodeApp:
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
         self._discovery_lock = RLock()
+        self._agent_config = self.data_dir / "agent-config.json"
+        self._adapter_paths, self._custom_acp = read_agent_config(self._agent_config, custom_acp)
+        self._auto_probe, self._skip_agy_permissions = auto_probe, False
+        self._probe_locks = WeakValueDictionary()
+        self._probe_generation, self._probe_thread = 0, None
         self._managed_custom, self._retired = {}, set()
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
         self.extensions = None
         if adapters is None:
-            Thread(target=self.discover_adapters, kwargs={"custom_acp": custom_acp}, daemon=True).start()
+            Thread(target=self.discover_adapters, daemon=True).start()
         else:
             try:
                 for aid, adapter in adapters.items():
@@ -282,10 +291,14 @@ class NodeApp:
         if ext_dirs:
             self.extensions = NodeExtensions(self, ext_dirs)
 
-    def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=()):
+    def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=None):
         """Register defaults once; subsequent rescans never replace an attached adapter."""
         with self._discovery_lock:
-            self._discover_adapters(skip_agy_permissions, custom_acp)
+            self._skip_agy_permissions = skip_agy_permissions
+            self._discover_adapters(skip_agy_permissions, self._custom_acp if custom_acp is None else custom_acp)
+            if self._auto_probe:
+                self._schedule_probes()
+            self._agents_changed()
 
     def _discover_adapters(self, skip_agy_permissions, custom_acp):
         from importlib import import_module
@@ -307,12 +320,14 @@ class NodeApp:
                     factory = getattr(import_module("hyperade_adapter_" + aid.replace("-", "_")), defaults[aid])
                     if aid == "agy-acp" and skip_agy_permissions:
                         options["skip_permissions"] = True
+                    if (override := self._adapter_paths.get(aid)) is not None:
+                        options["cli_path" if aid == "claude-code" else "exe"] = override
                 self._attach(aid, factory(node_id=self.node_id, **options))
             except Exception:  # noqa: BLE001 - Optional adapters fail independently.
                 _LOG.warning("Adapter discovery failed for %s", aid)
         if not self._closed.is_set():
             for aid, adapter in optional_adapters(self.node_id, self.data_dir, occupied | factories.keys(),
-                                                  custom_acp=custom_acp):
+                                                  custom_acp=custom_acp, adapter_paths=self._adapter_paths):
                 try:
                     self._attach(aid, adapter)
                     if aid in custom:
@@ -327,20 +342,23 @@ class NodeApp:
     def _custom_key(row):
         return row["display_name"], row["command"], tuple(row["args"])
 
-    def diagnose_adapters(self, *, custom_acp=()):
+    def diagnose_adapters(self, *, custom_acp=None):
         from .discovery import diagnostics
 
         with self._discovery_lock, self._lock:
             retired = self._retired.copy()
             adapters = {aid: a for aid, a in self._adapters.items() if aid not in retired}
-        rows = diagnostics(adapters, custom_acp)
+            metadata = deepcopy(self._health)
+        rows = diagnostics(adapters, self._custom_acp if custom_acp is None else custom_acp, metadata)
         for row in rows:
             if row["id"] in retired:
-                row.update(status="unavailable", hint="此 ID 仍为旧会话保留。可查看或停止旧会话；要启用新配置，请另用一个 ID 或稍后重启。")
+                row.update(status="error", hint="此 ID 仍为旧会话保留；请另用一个 ID 或稍后重启。")
         return rows
 
-    def rescan_adapters(self, *, custom_acp=(), skip_agy_permissions=False):
+    def rescan_adapters(self, *, custom_acp=None, skip_agy_permissions=None, run_probes=True):
         with self._discovery_lock:
+            custom_acp = self._custom_acp if custom_acp is None else custom_acp
+            skip_agy_permissions = self._skip_agy_permissions if skip_agy_permissions is None else skip_agy_permissions
             with self._lock:
                 existing = tuple(self._adapters.items())
             self._discover_adapters(skip_agy_permissions, custom_acp)
@@ -359,6 +377,9 @@ class NodeApp:
                         self._health[aid]["online"] = bool(health.get("online"))
                 except Exception:
                     _LOG.warning("Adapter health refresh failed for %s", aid)
+            if run_probes:
+                self._schedule_probes(clear_status=True)
+            self._agents_changed()
             return self.diagnose_adapters(custom_acp=custom_acp)
 
     def _attach(self, aid, adapter):
@@ -368,6 +389,8 @@ class NodeApp:
             health = adapter.health()
             metadata = {"id": aid, "display_name": adapter.display_name,
                         "online": bool(health["online"]), "capabilities": dict(adapter.capabilities)}
+            if _has_probe(adapter):
+                metadata["probe_status"] = "unverified" if metadata["online"] else "not_installed"
             if health.get("steer_mode") in ("native", "restart"):
                 metadata["steer_mode"] = health["steer_mode"]
             for path in self._workspaces.get(aid, ()):
@@ -408,41 +431,101 @@ class NodeApp:
     def cancel_pairing_code(self):
         self._pairing.cancel()
 
-    def redeem_pairing_code(self, code, peer):
-        with self._peer_lock:
+    def set_mesh_callbacks(self, *, on_mutual_pair=None, on_peer_revoked=None, transaction_lock=None):
+        # Wired by the owner before it starts its HTTP listener. The owner lock
+        # serializes both registries, but callbacks never hold the peer lock.
+        self._on_mutual_pair, self._on_peer_revoked = on_mutual_pair, on_peer_revoked
+        if transaction_lock is not None:
+            self._mesh_lock = transaction_lock
+
+    def _pairing_networks(self):
+        return (*mesh.TAILNET_CIDRS, *mesh.node_pairing_cidrs(self.allowed_cidrs), "127.0.0.0/8", "::1/128")
+
+    def _peer_update(self, peer):
+        aid, key = peer["id"], mesh.parse_public_key(peer["public_key"])
+        if self._keys.get(aid, key) != key or any(k == key and n != aid for n, k in self._keys.items()):
+            raise AdapterError(409, "peer_key_conflict", "Peer identity conflicts with a registered key")
+        updated = self._peers | {aid: peer}
+        raw = wire.encode_json(updated)
+        if len(raw) > wire.DEFAULT_MAX_JSON_BYTES:
+            raise AdapterError(409, "peer_registry_full", "Peer registry is full")
+        return updated, raw, key
+
+    def _distinct_peer(self, peer, networks):
+        peer = mesh.validate_pairing_peer(peer, networks)
+        wire.validate_node_id(peer["id"])
+        if peer["id"] == self.mesh_node_id or peer["public_key"] == self.public_key:
+            raise ValueError("Peer must be distinct from the local node")
+        return peer
+
+    def register_peer(self, peer):
+        with self._mesh_lock, self._peer_lock:
+            peer = self._distinct_peer(peer, self._pairing_networks())
+            aid = peer["id"]
+            if self._peers.get(aid, {}).get("public_key") == peer["public_key"]:
+                return False
+            updated, raw, key = self._peer_update(peer)
+            _write_state(self._peer_path, raw)
+            self._peers, self._keys[aid] = updated, key
+            return True
+
+    def redeem_pairing_code(self, code, peer, *, mutual_node=None):
+        with self._mesh_lock:
             result = self._pairing.redeem(code, peer)
-            if result["paired"]:
-                remote = result["peer"]
-                aid, key = remote["id"], mesh.parse_public_key(remote["public_key"])
-                if self._keys.get(aid, key) != key or any(k == key and n != aid for n, k in self._keys.items()):
-                    return {"paired": False, "error": "peer_key_conflict"}
-                updated = self._peers | {aid: remote}
-                raw = wire.encode_json(updated)
-                if len(raw) > wire.DEFAULT_MAX_JSON_BYTES:
-                    return {"paired": False, "error": "peer_registry_full"}
+            if not result["paired"]:
+                return result
+            remote = result["peer"]
+            callback = self._on_mutual_pair if mutual_node is not None else None
+            if callback is not None:
+                try:
+                    mutual_node = self._distinct_peer(mutual_node, (remote["tailscale_ip"],))
+                    if mutual_node["id"] == remote["id"] or mutual_node["public_key"] == remote["public_key"]:
+                        raise ValueError("Node and hub signing identities must be distinct")
+                except ValueError:
+                    return {"paired": False, "error": "invalid_mutual_node"}
+            with self._peer_lock:
+                try:
+                    updated, raw, key = self._peer_update(remote)
+                except AdapterError as exc:
+                    return {"paired": False, "error": exc.code}
                 _write_state(self._peer_path, raw)
-                self._peers, self._keys[aid] = updated, key
-            return result
+                if callback is None:
+                    self._peers, self._keys[remote["id"]] = updated, key
+            if callback is not None:
+                try:
+                    reverse = callback(mutual_node, remote_hub_peer=remote)
+                except Exception:
+                    # No new key becomes usable before the reverse registry commits.
+                    _write_state(self._peer_path, wire.encode_json(self._peers))
+                    raise
+                with self._peer_lock:
+                    self._peers, self._keys[remote["id"]] = updated, key
+                if reverse is not None:
+                    return dict(result, mutual=True, reverse_peer=reverse)
+            return dict(result, mutual=False) if mutual_node is not None else result
 
     def accept_handshake(self, payload):
         with self._peer_lock:
             reply, _ = self._acceptor.accept(mesh.ClientHello(**payload))
             return asdict(reply)
 
-    def revoke_peer(self, peer_id: str, *, session_id=None) -> dict:
+    def revoke_peer(self, peer_id: str, *, session_id=None, notify=True) -> dict:
         peer_id = wire.validate_node_id(peer_id)
-        with self._peer_lock:
-            if session_id is not None:
-                session = self._sessions.get(session_id)
-                if session is None or session.peer_id != peer_id:
-                    raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
-            if peer_id in self._peers:
-                updated = {key: peer for key, peer in self._peers.items() if key != peer_id}
-                _write_state(self._peer_path, wire.encode_json(updated))
-                self._peers = updated
-                self._keys.pop(peer_id, None)
-            count = self._sessions.revoke_peer(peer_id)
-        self.events.wake()
+        with self._mesh_lock:
+            with self._peer_lock:
+                if session_id is not None:
+                    session = self._sessions.get(session_id)
+                    if session is None or session.peer_id != peer_id:
+                        raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
+                if peer_id in self._peers:
+                    updated = {key: peer for key, peer in self._peers.items() if key != peer_id}
+                    _write_state(self._peer_path, wire.encode_json(updated))
+                    self._peers = updated
+                    self._keys.pop(peer_id, None)
+                count = self._sessions.revoke_peer(peer_id)
+            self.events.wake()
+            if notify and self._on_peer_revoked is not None:
+                self._on_peer_revoked(peer_id)
         return {"revoked": True, "peer_id": peer_id, "revoked_sessions": count}
 
     def public_health(self):
@@ -738,6 +821,7 @@ class NodeApp:
                 return
             self._closed.set()
             adapters = tuple(self._adapters.values())
+            worker = self._probe_thread
         self.events.close()
         if self.extensions is not None:
             self.extensions.close()
@@ -748,3 +832,5 @@ class NodeApp:
                 adapter.close()
             except Exception:  # noqa: BLE001 - Always close the remaining adapters.
                 _LOG.warning("Adapter shutdown failed for %s", adapter.id)
+        if worker is not None:
+            worker.join(timeout=4)

@@ -21,9 +21,10 @@ function discoveredPeer(peer: DiscoveredPeer) {
 
 type PairTarget = ReturnType<typeof discoveredPeer>;
 
-function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => void; success: (transport?: string) => void }) {
+function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => void; success: (mutual: boolean) => void }) {
   const epoch = useStore(state => state.epoch);
   const [code, setCode] = useState('');
+  const [mutual, setMutual] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function submit() {
@@ -33,9 +34,9 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
     let end: (() => void) | undefined;
     try {
       end = beginWrite(epoch);
-      const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port });
+      const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port, mutual });
       if (!result?.paired) throw new Error(result?.error || '配对没有成功。请确认对端代码后重试。');
-      success(result.transport);
+      success(result.mutual === true);
       void refreshMesh();
     } catch (err) { setError(errorText(err)); }
     finally { end?.(); setBusy(false); }
@@ -50,6 +51,8 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
           pattern="[0-9]{6}" maxLength={6} required disabled={busy}
           onInput={event => { const input = event.currentTarget; input.value = input.value.replace(/\D/g, ''); setCode(input.value); }}/>
       </label>
+      <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
+        onChange={event => setMutual(event.currentTarget.checked)}/>双向互控（配对后两台电脑自动互通）</label>
       {error && <Notice error>{error}</Notice>}
       <button type="submit" class="primary" disabled={busy || code.length !== 6}>{busy ? '正在配对…' : '确认配对'}</button>
     </form>
@@ -96,13 +99,13 @@ function HostNodePanel({ setWorking }: { setWorking: (value: boolean) => void })
   }
 
   return <div class="stack peer-row">
-    <p>开启后，获得配对码的同一 Tailscale 私网电脑可以请求配对。</p>
+    <p>开启后，同一 Tailscale 私网内的电脑可用 6 位配对码连接你；双方支持时，一次配对即可互控。</p>
     {error && <Notice error>{error}</Notice>}
     {host?.error && !error && <Notice error>{host.error}</Notice>}
     {!busy && host && !host.tailscale_available && !host.running &&
       <Notice>未检测到 Tailscale IPv4。请先打开并连接 Tailscale，再试一次。</Notice>}
     {host?.running && <>
-      <p><strong>{host.name}</strong> ? <code>{host.tailscale_ip}:{host.port}</code></p>
+      <p><strong>{host.name}</strong> · <code>{host.tailscale_ip}:{host.port}</code></p>
       <div class="panel stack" style={{ textAlign: 'center', background: 'var(--card)' }}>
         <strong class="pair-code" style={{ fontSize: 'clamp(28px, 7vw, 44px)' }}>
           {seconds > 0 ? host.active_code?.code : '无有效配对码'}
@@ -115,9 +118,9 @@ function HostNodePanel({ setWorking }: { setWorking: (value: boolean) => void })
     <div class="row wrap">
       {host?.running
         ? <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>刷新配对码</button>
-        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>开启被控并生成 6 位配对码</button>}
+        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>允许配对并生成配对码</button>}
       {host && (host.running || host.enabled) &&
-        <button type="button" disabled={busy} onClick={() => void update('disable')}>关闭被控</button>}
+        <button type="button" disabled={busy} onClick={() => void update('disable')}>关闭配对监听</button>}
     </div>
   </div>;
 }
@@ -182,9 +185,9 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
     !nodes.some(node => node.id === peer.id || node.tailscale_ip === peer.ip));
 
   if (target) {
-    return <PairDialog key={target.key} peer={target} close={() => setTarget(undefined)} success={transport => {
+    return <PairDialog key={target.key} peer={target} close={() => setTarget(undefined)} success={mutual => {
       setPaired(target.key); setTarget(undefined); close();
-      onNotice(transport === 'lan' ? '已确认局域网节点配对（LAN）。' : '已确认节点配对。');
+      onNotice(mutual ? '已完成双向配对，两台电脑现已互相连接。' : '已完成单向配对（对端仅提供被控节点或未启用反向互控）。');
     }}/>;
   }
   if (revoke) {
@@ -203,8 +206,8 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
   return <Modal title="节点发现与配对" close={close} busy={hostWorking}>
     <div class="stack">
       <div class="row wrap" role="group" aria-label="配对方向">
-        <button type="button" disabled={hostWorking} class={!hostTab ? 'primary' : ''} aria-pressed={!hostTab} onClick={() => setHostTab(false)}>连其他电脑</button>
-        <button type="button" disabled={hostWorking} class={hostTab ? 'primary' : ''} aria-pressed={hostTab} onClick={() => setHostTab(true)}>让其他电脑连我</button>
+        <button type="button" disabled={hostWorking} class={!hostTab ? 'primary' : ''} aria-pressed={!hostTab} onClick={() => setHostTab(false)}>连接设备</button>
+        <button type="button" disabled={hostWorking} class={hostTab ? 'primary' : ''} aria-pressed={hostTab} onClick={() => setHostTab(true)}>生成配对码</button>
       </div>
       {hostTab ? (demo ? <Notice>示范会话不会启动被控监听。</Notice> : <HostNodePanel setWorking={setHostWorking}/>) : <>
       <div class="row spread">

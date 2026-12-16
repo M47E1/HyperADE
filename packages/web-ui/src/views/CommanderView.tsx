@@ -23,6 +23,7 @@ const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => 
 const GitDiffModal = lazy(() => import('./GitDiffModal'));
 const PairModal = lazy(() => import('./PairModal'));
 const ColabModal = lazy(() => import('./ColabModal'));
+const AgentManagerModal = lazy(() => import('./AgentManagerModal'));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -98,12 +99,13 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
   </form>;
 }
 
-function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode }: {
+function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode, onManage }: {
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
   node: ReturnType<typeof getState>['nodes'][number];
   roster: ReturnType<typeof getState>['nodes'];
   computeOnly: ReturnType<typeof getState>['nodes'];
   onAddNode: () => void;
+  onManage: () => void;
 }) {
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
@@ -492,7 +494,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <i aria-hidden="true"/>{shortAdapter(id, display_name)}
                 </button>)}
               </div>}
-              <a href="#theme" class="cmd-slot-add" title="配置扩展与自定义适配器" aria-label="配置扩展与自定义适配器"><Plus size={12}/></a>
+              <button type="button" class="cmd-slot-add" disabled={demo || offline} onClick={onManage}>+ Agent</button>
             </div>
             <div class="cmd-switch-group cmd-host-row">
               <span class="cmd-switch-label" aria-hidden="true">机器</span>
@@ -738,6 +740,7 @@ export default function CommanderView() {
   const epoch = useStore(state => state.epoch);
   const [pairOpen, setPairOpen] = useState(false);
   const [colabOpen, setColabOpen] = useState(false);
+  const [agentNode, setAgentNode] = useState('');
   const [pairNotice, setPairNotice] = useState('');
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
@@ -755,10 +758,12 @@ export default function CommanderView() {
     {pairNotice && <Notice>{pairNotice}</Notice>}
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
         epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
-        onAddNode={() => setPairOpen(true)}/>
-      : <div class="empty panel"><a href="#theme">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
+        onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
+      : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>+ Agent</button>
+        ，也可<a href="#theme">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
     {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
       onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
     {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}
+    {agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
   </section>;
 }

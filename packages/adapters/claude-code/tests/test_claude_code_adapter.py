@@ -114,7 +114,10 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
             calls.append((argv, kwargs, process))
             return process
 
-        adapter = ClaudeCodeAdapter(cli_path=root / "mock-claude.exe", projects_dir=root / "projects",
+        executable = root / "mock-claude.exe"
+        executable.touch()
+        executable.chmod(0o700)
+        adapter = ClaudeCodeAdapter(cli_path=executable, projects_dir=root / "projects",
                                     default_cwd=root, spawn=spawn, permission_mode=permission_mode)
         self.addCleanup(adapter.close)
         return adapter, root, calls

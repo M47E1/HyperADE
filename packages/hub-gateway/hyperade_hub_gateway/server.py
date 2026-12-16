@@ -29,11 +29,14 @@ from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, C
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
+from hyperade_qr import build_public_https_url
 
 from . import __version__
+from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
+from .gateway import AGENT_MANAGEMENT
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -46,6 +49,10 @@ _SETUP_ROUTES = {
     "/api/mesh/host-node": "GET", "/api/mesh/host-node/enable": "POST",
     "/api/mesh/host-node/code": "POST", "/api/mesh/host-node/disable": "POST",
     "/api/onboarding/mobile-access": "POST",
+    "/api/onboarding/cloudflare": "GET",
+    "/api/onboarding/cloudflare/config": "POST",
+    "/api/onboarding/cloudflare/toggle": "POST",
+    "/api/onboarding/cloudflare/rescan": "POST",
 }
 
 
@@ -68,9 +75,18 @@ def _request_path(raw):
 class GatewayServer(BorrowedListener, ThreadingHTTPServer):
     request_queue_size = 64
 
-    def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None):
+    def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None, tunnel=None):
         self.gateway = gateway
-        if primary is not None:
+        self.tunnel_mode = tunnel is not None
+        if self.tunnel_mode:
+            hostname, self.tunnel_access = tunnel
+            self.tunnel_host = hostname.lower() if isinstance(hostname, str) else None
+            build_public_https_url(self.tunnel_host)
+            if (primary is None or primary.borrowed or gateway is not primary.gateway
+                    or address[0] != "127.0.0.1" or address[1] == primary.server_port):
+                raise ValueError("Invalid isolated tunnel listener")
+            self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
+        elif primary is not None:
             if (not tailnet_ipv4(address[0]) or address[1] != primary.server_port
                     or gateway is not primary.gateway or not primary.loopback_only):
                 raise ValueError("Invalid secondary Tailscale listener")
@@ -99,6 +115,15 @@ class GatewayServer(BorrowedListener, ThreadingHTTPServer):
 
     def mobile_listener(self, ip):
         return GatewayServer((ip, self.server_port), self.gateway, primary=self)
+
+    def tunnel_listener(self, port, hostname, access_verifier):
+        return GatewayServer(("127.0.0.1", port), self.gateway, primary=self,
+                             tunnel=(hostname, access_verifier))
+
+    def verify_request(self, request, client_address):
+        if self.tunnel_mode:
+            return not self.listener_closed.is_set() and ipaddress.ip_address(client_address[0]).is_loopback
+        return super().verify_request(request, client_address)
 
     def server_close(self):
         try:
@@ -138,6 +163,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, result):
         status, headers, data = result
+        if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
+            headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+            headers["Cache-Control"] = "private, no-store"
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -177,6 +205,19 @@ class Handler(BaseHTTPRequestHandler):
         host = self._one("Host", "")
         if not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
             return None
+        srv = getattr(self, "server", None)
+        if getattr(srv, "tunnel_mode", False) is True:
+            origin = self._one("Origin")
+            if (srv.listener_closed.is_set() or not peer.is_loopback or host.lower() != srv.tunnel_host
+                    or origin not in (None, "https://" + srv.tunnel_host)):
+                return None
+            if self._one("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+                # A provider login redirect may stay cross-site all the way back.
+                if not (self.command == "GET" and self.requestline.split()[1] == "/" and origin is None
+                        and self._one("Sec-Fetch-Mode") == "navigate"
+                        and self._one("Sec-Fetch-Dest") == "document"):
+                    return None
+            return peer
         hostname = urlsplit("//" + host).hostname
         bound = ipaddress.ip_address(self.connection.getsockname()[0])
         bound = getattr(bound, "ipv4_mapped", None) or bound
@@ -212,6 +253,14 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return None
         return peer
+
+    def _tunnel_exp(self, access):
+        try:
+            header = self._one("Cf-Access-Jwt-Assertion")
+            jwt = extract_access_jwt(header, self._one("Cookie", "") if header is None else None)
+        except ValueError:
+            return None
+        return access.verify_exp(jwt)
 
     def _owner(self, peer, token):
         hub, srv = self.server.gateway, self.server
@@ -270,6 +319,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self):
         srv, hub = self.server, self.server.gateway
+        tunnel = getattr(srv, "tunnel_mode", False) is True
         try:
             url = urlsplit(self.path)
             path = _request_path(url.path)
@@ -277,13 +327,27 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
-            if path in REVERSE_ROUTES:
+            if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
             peer = self._ingress(hub)
             if peer is None:
                 return self._deny(403, "ingress_denied")
-            loop = peer.is_loopback
+            loop = peer.is_loopback and not tunnel
+            access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
+            if tunnel:
+                if (path in _SETUP_ROUTES or path.startswith(("/api/setup/", "/api/mesh/host-node/",
+                                                             "/api/onboarding/cloudflare"))):
+                    return self._deny(403, "local_setup_only")
+                if (path == "/api/browser/ticket" or path.startswith("/api/ephemeral/")
+                        or path in REVERSE_ROUTES or path == INVITE):
+                    return self._deny(403, "ingress_denied")
+                access = srv.tunnel_access
+                access_exp = self._tunnel_exp(access)
+                if access_exp is None:
+                    return self._deny(401, "authentication_required")
+                if path == "/" and url.query and "ticket" in parse_qs(url.query, max_num_fields=16, keep_blank_values=True):
+                    return self._deny(403, "ingress_denied")
             if method == "GET" and path == "/api/health":
                 result = reply({"ok": True, "service": "hyperade-hub", "version": __version__,
                                     "shell_protocol": 1, "demo_mode": hub.demo_mode})
@@ -292,7 +356,7 @@ class Handler(BaseHTTPRequestHandler):
                     result[1][HEADER_PROOF] = proof(srv.token, nonce)
                 return self._send(result)
             token = loop and accepts(srv.token, self._one(HEADER_TOKEN))
-            if method == "POST" and path == "/api/browser/ticket":
+            if not tunnel and method == "POST" and path == "/api/browser/ticket":
                 if not token:
                     return self._deny(401, "token_required")
                 if self._length():
@@ -322,13 +386,24 @@ class Handler(BaseHTTPRequestHandler):
                         return self._deny(401, "authentication_required")
                     candidate = bearer
             scoped = None
-            if not self._owner(peer, token):
+            if not tunnel and not loop and hub.ingress == "cloudflare-access":
+                access = hub.access
+                access_exp = access.verify_exp(self._one("Cf-Access-Jwt-Assertion"))
+                if access_exp is None:
+                    return self._deny(401, "authentication_required")
+            elif not tunnel and not self._owner(peer, token):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
-            return self._dispatch(method, path, url, scoped=scoped)
+            if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):
+                if hub.demo_mode and not tunnel:
+                    return self._deny(409, "setup_disabled_in_demo")
+                if not loop or scoped is not None:
+                    return self._deny(403, "local_setup_only")
+            return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
+                                  access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
         except (AdapterError, DropError) as exc:
@@ -350,7 +425,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(400, "invalid_request")
         try:
             if method == "GET":
-                result = hub.setup_state() if path == "/api/setup/state" else hub.host_node_state()
+                if path == "/api/onboarding/cloudflare":
+                    result = hub.cloudflare_state()
+                else:
+                    result = hub.setup_state() if path == "/api/setup/state" else hub.host_node_state()
             else:
                 if self._length():
                     self._require_json()
@@ -365,6 +443,10 @@ class Handler(BaseHTTPRequestHandler):
                     result = hub.setup_ext_dirs(payload)
                 elif path == "/api/onboarding/mobile-access":
                     result = hub.mobile_access(payload)
+                elif path.startswith("/api/onboarding/cloudflare/"):
+                    action = path.rsplit("/", 1)[1]
+                    result = {"config": hub.cloudflare_save_config, "toggle": hub.cloudflare_toggle,
+                              "rescan": hub.cloudflare_rescan}[action](payload)
                 else:
                     result = hub.host_node_action(path.rsplit("/", 1)[1], payload)
         except AdapterError as exc:
@@ -375,7 +457,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
         return self._send(reply(result))
 
-    def _dispatch(self, method, path, url, *, scoped=None):
+    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False,
+                  access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -404,8 +487,9 @@ class Handler(BaseHTTPRequestHandler):
                 cursors = seq + ([last] if seq and last else [])
                 if len(seq) > 1 or any(not re.fullmatch(r"[0-9]{1,20}", x) for x in cursors):
                     raise ValueError("Invalid event cursor")
+                expiry = {} if access_exp is None else {"deadline": access_exp, "clock": access_clock}
                 stream = hub.log.read(max(map(int, cursors), default=None),
-                                      self.server.listener_closed if self.server.borrowed else hub.closed)
+                                      self.server.listener_closed if self.server.borrowed else hub.closed, **expiry)
                 self.close_connection = True
                 self.send_response(200)
                 for k, v in {"Content-Type": SSE, "Cache-Control": "no-store", "Connection": "close",
@@ -414,6 +498,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 try:
                     for frame in stream:
+                        if access_exp is not None:
+                            remaining = access_exp - access_clock()
+                            if remaining <= 0:
+                                break
+                            self.connection.settimeout(min(self.timeout, remaining))
                         self.wfile.write(frame)
                         self.wfile.flush()
                 except OSError:
@@ -493,7 +582,8 @@ class Handler(BaseHTTPRequestHandler):
             hub.toggle_demo(args["enabled"])
             return self._send(reply({"enabled": args["enabled"]}))
         if method == "POST" and path == "/api/mesh/pair":
-            return self._send(hub.pair_node(object_body(self._body(DEFAULT_MAX_JSON_BYTES))))
+            return self._send(hub.pair_node(object_body(self._body(DEFAULT_MAX_JSON_BYTES)),
+                                            owner_on_loopback=owner_on_loopback))
         if method == "POST" and path == "/api/mesh/unpair" and not url.query:
             args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             if args.keys() != {"node_id"}:
@@ -516,6 +606,23 @@ class Handler(BaseHTTPRequestHandler):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if AGENT_MANAGEMENT.fullmatch(path.removeprefix(PREFIX)):
+            if method == "POST" and self._length():
+                self._require_json()
+            body = self._body(SETUP_LIMIT) if method == "POST" else None
+            try:
+                with self.server.gateway.agent_setup_scope():
+                    result = node.request(method, target, headers, body)
+            except AdapterError as exc:
+                return reply({"error": exc.code, "message": exc.message}, exc.status)
+            if method == "POST" and 200 <= result[0] < 300:
+                if isinstance(node, RemoteNode):
+                    try:
+                        node.refresh_adapters()
+                    except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                        node.schedule_adapters(force=True, changed=self.server.gateway._mesh_changed)
+                self.server.gateway._mesh_changed()
+            return result
         if path.startswith(PREFIX + "/ext/"):
             headers = {key: self._one(key) for key in node_extension_headers(self.headers)}
             body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None

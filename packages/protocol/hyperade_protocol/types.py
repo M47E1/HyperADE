@@ -17,7 +17,7 @@ ThreadEventType = Literal[
     "turn.completed",
     "turn.failed",
 ]
-EventType = ThreadEventType | Literal["heartbeat"]
+EventType = ThreadEventType | Literal["heartbeat", "mesh.updated"]
 
 
 class CloudflareAccess(TypedDict):
@@ -66,6 +66,7 @@ class NodeEphemeralInfo(TypedDict):
 
 class _NodeOptions(TypedDict, total=False):
     hub_id: str
+    reverse_peer_id: str
     icon: str
     kind: Literal["host", "endpoint"]
     transport: Literal["loopback", "lan", "tailscale"]
@@ -176,7 +177,11 @@ class MeshStateResponse(MeshDiscoverResponse):
     self: MeshPeer
 
 
-class PairRequest(TypedDict):
+class _PairRequestOptions(TypedDict, total=False):
+    mutual_node: MeshPeer
+
+
+class PairRequest(_PairRequestOptions):
     code: str
     peer: MeshPeer
 
@@ -186,6 +191,8 @@ class _PairResponseOptions(TypedDict, total=False):
     peer: MeshPeer
     error: str
     transport: Literal["loopback", "lan", "tailscale"]
+    mutual: bool
+    reverse_peer: MeshPeer
 
 
 class PairResponse(_PairResponseOptions):

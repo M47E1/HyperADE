@@ -5,12 +5,13 @@ from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from threading import Event, Lock, RLock, Thread
-from time import time
+from time import monotonic, time
 from typing import ClassVar
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
-from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, plain_executable
+from hyperade_adapter_base.probe import ERROR, LOGIN, READY, login_required, missing, receipt, stop_probe_on
 from hyperade_adapter_base.local import LocalThreads, adapter_data, approval_choice, thread_page, thread_summary
 from hyperade_adapter_base.media import IMAGE_BUDGET, prompt_images
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
@@ -20,6 +21,29 @@ from hyperade_protocol import validate_adapter_id
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
+
+
+def _probe_client(aid, client, timeout):
+    started = monotonic()
+    if client.closed or not client.argv or not client.argv[0]:
+        return missing(aid, started)
+    try:
+        if not getattr(client.connect(timeout), "needs_login", False):
+            return receipt(aid, started, READY, "ACP 协议已握手就绪")
+    except Exception as exc:
+        if getattr(exc, "code", "") != "auth_required" and not login_required(getattr(exc, "message", "")):
+            return receipt(aid, started, ERROR, "ACP 握手失败或超时")
+    return receipt(aid, started, LOGIN, "ACP 尚未登录，请先在目标节点登录")
+
+
+def probe_acp_command(command, args, timeout=8.0, *, cancel=None):
+    exe = plain_executable(command)
+    client = AcpClient([exe, *args], lambda *_: None, timeout=timeout, explicit=command)
+    try:
+        with stop_probe_on(cancel):
+            return _probe_client("custom-acp", client, timeout)
+    finally:
+        client.close()
 
 
 def _option(config, category):
@@ -86,7 +110,7 @@ class AcpAdapter:
         self.local_store = self.store if history_store is None else None
         self.capabilities = dict(type(self).capabilities, approvals=skip_permissions is not True)
         self.permissions = {}
-        self.client = AcpClient([self.exe, *cli_args], self._update, spawn=spawn, timeout=timeout,
+        self.client = AcpClient([self.exe, *cli_args], self._update, spawn=spawn, timeout=timeout, explicit=exe,
                                 on_lost=self._lost, on_permission=self._permission)
         self.timeout, self.prompt_timeout = timeout, prompt_timeout
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
@@ -96,16 +120,42 @@ class AcpAdapter:
         self.register_workspace = self.workspaces.register
         self.model_cache, self._needs_login = None, False
 
-    def refresh_executable(self):
+    def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
+        if not self.submit_lock.acquire(blocking=False):
+            return False
         if not self.client.lock.acquire(blocking=False):
-            return
+            self.submit_lock.release()
+            return False
         try:
-            if not self.closed and self.client.conn is None:
-                name, explicit, suffixes = self._launch
-                self.exe = find_cli(name, explicit, windows_suffixes=suffixes)
-                self.client.argv[0] = self.exe
+            with self.lock:
+                if self.closed or self.active:
+                    return False
+                name, old, suffixes = self._launch
+                value = old if explicit is UNCHANGED else explicit
+                exe = find_cli(name, value, windows_suffixes=suffixes)
+                if before_apply is not None:
+                    before_apply()
+                if exe != self.exe:
+                    conn, self.client.conn = self.client.conn, None
+                    self.sessions.clear()
+                    self.model_cache, self._needs_login = None, False
+                else:
+                    conn = None
+                self._launch = name, value, suffixes
+                self.client.explicit = value
+                self.exe = self.client.argv[0] = exe
+            if conn is not None:
+                conn.close()
+            return True
         finally:
             self.client.lock.release()
+            self.submit_lock.release()
+
+    set_executable = refresh_executable
+    commit_executable = refresh_executable
+
+    def probe(self, timeout=8.0):
+        return _probe_client(self.id, self.client, timeout) if self.health()["online"] else missing(self.id, monotonic())
 
     def health(self):
         conn = self.client.conn

@@ -1,11 +1,11 @@
 
 import { useLayoutEffect, useRef, useState } from './kit';
-import { readAgent, errorText } from './api';
+import { errorText } from './api';
 import { Card } from './Effects';
 import { ArrowUpRight, ScanLine } from './IconsExtra';
 import { cardId, openCommander } from './topologyData';
 import type { TopologyNode } from './topologyData';
-import { agentDisplay, spriteFamily } from './types';
+import { agentDisplay, probeLabel, spriteFamily } from './types';
 import type { CSSProperties } from './kit';
 import type { AgentTarget, MeshAdapter } from './types';
 import { agentDescription } from './agentDescription';
@@ -30,9 +30,10 @@ function AgentProbe({ target }: { target: AgentTarget }) {
     const task = active.current = new AbortController();
     setBusy(true); setResult('');
     try {
-      const health = await readAgent(target, task.signal);
+      const health = await (await import('./views/setupApi')).probeAgent(target, task.signal);
       if (active.current === task && !task.signal.aborted)
-        setResult(health.online === true ? '代理在线' : health.online === false ? '代理离线' : '状态未报告');
+        setResult(health.probe_status === 'ready' ? `已连通 · ${health.latency_ms}ms` :
+          health.probe_status === 'error' ? health.message : probeLabel[health.probe_status]);
     } catch (error) {
       if (active.current === task && !task.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
         setResult(errorText(error));
@@ -53,22 +54,23 @@ export function AgentCard({ node, agent, active, simulated, demo, code }: {
   const descriptions = useStore(state => state.theme.agent_descriptions);
   const offline = node.online === false || agent.online === false;
   const running = active && !offline;
-  const state = offline ? '离线' : running ? (simulated ? '演示运行' : '工作中')
-    : demo || (node.online === true && agent.online === true) ? '待命' : '状态未知';
+  const state = node.online === false ? '离线' : demo ? (simulated && running ? '演示运行' : '待命')
+    : running && agent.probe_status === 'ready' ? '工作中' : probeLabel[agent.probe_status ?? 'unverified'];
   const features = [agent.capabilities?.models && '模型', agent.capabilities?.approvals && '审批', agent.capabilities?.media && '附件']
     .filter((feature): feature is string => typeof feature === 'string');
   return <Card id={cardId(node, agent)} family={agent.id} title={agentDisplay(agent.id, agent.display_name)} code={code}
     sub={agentDescription(descriptions, node.id, agent.id, features, node.name)} active={running} status={state} onOpen={() => openCommander(target)}>
     {running && <div class="agent-brief"><i/><span>{simulated ? 'SIM // 跨机协同演示' : 'ACTIVE // 已观测运行'}</span></div>}
-    <div class="chips"><ProbeButton target={target}/>
+    <div class="chips">{!demo && <ProbeButton target={target}/>}
       {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>直达总指挥</button>}</div>
   </Card>;
 }
 
-export function MicroAgentCard({ node, agent, demo }: { node: TopologyNode; agent: MeshAdapter; demo: boolean }) {
+export function MicroAgentCard({ node, agent, demo, active }: { node: TopologyNode; agent: MeshAdapter; demo: boolean; active?: boolean }) {
   const target = { node: node.id, adapter: agent.id };
   const offline = node.online === false || agent.online === false;
-  const state = offline ? '离线' : demo || (node.online === true && agent.online === true) ? '待命' : '未知';
+  const state = node.online === false ? '离线' : demo ? '待命'
+    : active && agent.probe_status === 'ready' ? '工作中' : probeLabel[agent.probe_status ?? 'unverified'];
   const name = agentDisplay(agent.id, agent.display_name);
   const [, color] = spriteFamily(agent.id);
   return <article class="micro-card" data-node={cardId(node, agent)} style={{ '--unit': color } as CSSProperties} onClick={e => {
@@ -79,6 +81,6 @@ export function MicroAgentCard({ node, agent, demo }: { node: TopologyNode; agen
       <strong><i class={'micro-dot' + (offline ? ' off' : '')}/>{name}</strong>
       <small>{state}</small>
     </div>
-    <div class="micro-ops"><ProbeButton target={target}/></div>
+    {!demo && <div class="micro-ops"><ProbeButton target={target}/></div>}
   </article>;
 }

@@ -7,8 +7,10 @@ from hyperade_drop.protocol import plain_segment
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_protocol import decode_json, encode_json
 from hyperade_protocol.acp import validate_custom_acp
+from hyperade_qr import build_public_https_url
 
 SETUP_LIMIT = 64 << 10
+CLOUDFLARE_DEFAULTS = dict(enabled=False, hostname="", port=18091, issuer="", aud="", owner_email="")
 
 
 def ext_path(raw):
@@ -33,8 +35,26 @@ def _fields(value, names):
     return value
 
 
+def validate_cloudflare(value):
+    config = CLOUDFLARE_DEFAULTS | _fields(value, CLOUDFLARE_DEFAULTS.keys())
+    if type(config["enabled"]) is not bool or type(config["port"]) is not int or not 1024 <= config["port"] <= 65535:
+        raise ValueError("Invalid Cloudflare listener settings")
+    hostname, issuer = config["hostname"], config["issuer"]
+    if hostname != "":
+        build_public_https_url(hostname)
+    if issuer != "":
+        if not isinstance(issuer, str) or not issuer.startswith("https://"):
+            raise ValueError("Expected an HTTPS Access issuer")
+        build_public_https_url(issuer[8:])
+    for key, limit in (("aud", 512), ("owner_email", 320)):
+        item = config[key]
+        if not isinstance(item, str) or len(item) > limit or item and not item.isprintable():
+            raise ValueError("Invalid Access settings")
+    return config
+
+
 def validate_setup(value):
-    _fields(value, {"custom_acp", "ext_dirs", "host_node", "mobile_tailscale"})
+    _fields(value, {"custom_acp", "ext_dirs", "host_node", "mobile_tailscale", "cloudflare_tunnel"})
     host = _fields(value.get("host_node", {}), {"enabled", "port"})
     mobile = _fields(value.get("mobile_tailscale", {}), {"enabled"})
     port = host.get("port", 18090)
@@ -47,7 +67,8 @@ def validate_setup(value):
     return {"custom_acp": validate_custom_acp(value.get("custom_acp", [])),
             "ext_dirs": list(merge_dirs(map(ext_path, paths))),
             "host_node": {"enabled": host.get("enabled", False), "port": port},
-            "mobile_tailscale": {"enabled": mobile.get("enabled", False)}}
+            "mobile_tailscale": {"enabled": mobile.get("enabled", False)},
+            "cloudflare_tunnel": validate_cloudflare(value.get("cloudflare_tunnel", {}))}
 
 
 class SetupStore:

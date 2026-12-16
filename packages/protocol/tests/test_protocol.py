@@ -118,6 +118,7 @@ class SchemaTests(unittest.TestCase):
             "paired": {"type": "boolean"}, "local": {"$ref": "#/$defs/pairLocal"},
             "peer": {"$ref": "#/$defs/peer"}, "error": {"type": "string"},
             "transport": {"type": "string", "enum": ["loopback", "lan", "tailscale"]},
+            "mutual": {"type": "boolean"}, "reverse_peer": {"$ref": "#/$defs/peer"},
         })
         self.assertEqual(get_args(p.PairResponse.__annotations__["transport"]),
                          tuple(mesh["pairResponse"]["properties"]["transport"]["enum"]))
@@ -292,7 +293,8 @@ class ValidationTests(unittest.TestCase):
                       {"capabilities": []}, {"capabilities": None}, {"capabilities": {"gpu": True}},
                       {"capabilities": {"compute": 1}}, {"capabilities": {"agents": "false"}},
                       {"capabilities": {"drop": 0}}, {"capabilities": {"telemetry": None}},
-                      {"compute": {}}, {"ephemeral": {}}, {"hub_id": None}, {"hub_id": "wrong/id"}):
+                      {"compute": {}}, {"ephemeral": {}}, {"hub_id": None}, {"hub_id": "wrong/id"},
+                      {"reverse_peer_id": None}, {"reverse_peer_id": "wrong/id"}):
             value = registry()
             value["nodes"][0].update(patch)
             with self.subTest(patch=patch), self.assertRaises(ValueError):
@@ -303,9 +305,10 @@ class ValidationTests(unittest.TestCase):
             value = {**event(), "type": event_type}
             with self.subTest(event_type=event_type):
                 self.assertEqual(p.validate_agent_event(value), value)
-        value = {**event(), "type": "heartbeat"}
-        del value["thread_id"]
-        self.assertEqual(p.validate_agent_event(value), value)
+        for event_type in ("heartbeat", "mesh.updated"):
+            value = {**event(), "type": event_type}
+            del value["thread_id"]
+            self.assertEqual(p.validate_agent_event(value), value)
 
     def test_rejects_malformed_events(self):
         for changes in (

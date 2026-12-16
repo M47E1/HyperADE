@@ -1,18 +1,23 @@
-"""ISO/IEC 18004 QR Code Model 2, Byte mode, versions 1 through 10."""
+"""ISO/IEC 18004 QR Code Model 2, Byte mode."""
 
 from dataclasses import dataclass
 from itertools import groupby, product
 
 # Total codewords, then (number of blocks, ECC codewords per block).
-_TOTAL = (26, 44, 70, 100, 134, 172, 196, 242, 292, 346)
+_TOTAL = (26, 44, 70, 100, 134, 172, 196, 242, 292, 346, 404, 466, 532, 581, 655, 733, 815)
 _BLOCKS = {
-    "L": ((1, 7), (1, 10), (1, 15), (1, 20), (1, 26), (2, 18), (2, 20), (2, 24), (2, 30), (4, 18)),
-    "M": ((1, 10), (1, 16), (1, 26), (2, 18), (2, 24), (4, 16), (4, 18), (4, 22), (5, 22), (5, 26)),
-    "Q": ((1, 13), (1, 22), (2, 18), (2, 26), (4, 18), (4, 24), (6, 18), (6, 22), (8, 20), (8, 24)),
-    "H": ((1, 17), (1, 28), (2, 22), (4, 16), (4, 22), (4, 28), (5, 26), (6, 26), (8, 24), (8, 28)),
+    "L": ((1, 7), (1, 10), (1, 15), (1, 20), (1, 26), (2, 18), (2, 20), (2, 24), (2, 30), (4, 18),
+          (4, 20), (4, 24), (4, 26), (4, 30), (6, 22), (6, 24), (6, 28)),
+    "M": ((1, 10), (1, 16), (1, 26), (2, 18), (2, 24), (4, 16), (4, 18), (4, 22), (5, 22), (5, 26),
+          (5, 30), (8, 22), (9, 22), (9, 24), (10, 24), (10, 28), (11, 28)),
+    "Q": ((1, 13), (1, 22), (2, 18), (2, 26), (4, 18), (4, 24), (6, 18), (6, 22), (8, 20), (8, 24),
+          (8, 28), (10, 26), (12, 24), (16, 20), (12, 30), (17, 24), (16, 28)),
+    "H": ((1, 17), (1, 28), (2, 22), (4, 16), (4, 22), (4, 28), (5, 26), (6, 26), (8, 24), (8, 28),
+          (11, 24), (11, 28), (16, 22), (16, 24), (18, 24), (16, 30), (19, 28)),
 }
 _ALIGN = ((), (6, 18), (6, 22), (6, 26), (6, 30), (6, 34), (6, 22, 38), (6, 24, 42),
-          (6, 26, 46), (6, 28, 50))
+          (6, 26, 46), (6, 28, 50), (6, 30, 54), (6, 32, 58), (6, 34, 62), (6, 26, 46, 66),
+          (6, 26, 48, 70), (6, 26, 50, 74), (6, 30, 54, 78))
 _FORMAT_LEVEL = {"L": 1, "M": 0, "Q": 3, "H": 2}
 _MASKS = (
     lambda x, y: (x + y) % 2 == 0,
@@ -184,13 +189,13 @@ def _penalty(matrix):
 
 
 def encode_matrix(data: str | bytes, *, ec_level: str = "M", min_version: int = 1,
-                  max_version: int = 10) -> QrMatrix:
+                  max_version: int = 10, _public_url=False) -> QrMatrix:
     if not isinstance(data, (str, bytes)):
         raise TypeError("QR data must be str or bytes")
     if not isinstance(ec_level, str) or ec_level not in _BLOCKS:
         raise ValueError("Invalid QR error correction level")
     if (type(min_version) is not int or type(max_version) is not int
-            or not 1 <= min_version <= max_version <= 10):
+            or not 1 <= min_version <= max_version <= (17 if _public_url else 10)):
         raise ValueError("Invalid QR version range")
     data = data.encode("utf-8") if isinstance(data, str) else data
     for version in range(min_version, max_version + 1):

@@ -8,7 +8,9 @@ import subprocess
 from threading import Event, Lock, Thread
 
 from hyperade_adapter_base import AdapterError, TurnRequest, normalize_turn_request, strict_json_loads
-from hyperade_adapter_base.discovery import find_cli
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli
+from hyperade_adapter_base.discovery import launch_executable
+from hyperade_adapter_base.probe import probe_version
 from hyperade_adapter_base.local import LocalAdapter
 from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models
@@ -52,10 +54,22 @@ class DshAdapter(LocalAdapter):
         self.profile = os.environ.get("HYPERADE_DSH_PROFILE") or "headless"
         self.patch = os.environ.get("HYPERADE_DSH_PATCH")
 
-    def refresh_executable(self):
+    def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self.submit, self.lock:
             if not self.closed and not self.active:
-                self.argv, self.env = _discover(self._explicit_cli)
+                value = self._explicit_cli if explicit is UNCHANGED else explicit
+                argv, env = _discover(value)
+                if before_apply is not None:
+                    before_apply()
+                self._explicit_cli, self.argv, self.env = value, argv, env
+                return True
+        return False
+
+    commit_executable = refresh_executable
+
+    def probe(self, timeout=8.0):
+        return probe_version(self.id, self.argv if self.health()["online"] else [],
+                             timeout, spawn=self.spawn, env=self.env, explicit=self._explicit_cli)
 
     def health(self):
         return {"adapter_id": self.id, "online": bool(not self.closed and self.argv and os.path.isfile(self.argv[0])),
@@ -65,7 +79,7 @@ class DshAdapter(LocalAdapter):
         return curated_models(self.id)
 
     def _command(self, native):
-        if not self.argv:
+        if not self.argv or not launch_executable(self.argv[0], self._explicit_cli):
             raise AdapterError(503, "offline", "DSH CLI is unavailable")
         if not TOKEN.fullmatch(self.profile) or (native and not TOKEN.fullmatch(native)):
             raise AdapterError(400, "invalid_request", "Invalid DSH profile or session ID")

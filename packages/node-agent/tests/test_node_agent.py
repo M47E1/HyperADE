@@ -36,6 +36,7 @@ from hyperade_mesh_auth import (
 from hyperade_node_agent import NodeApp, NodeServer, PluginRegistry
 from hyperade_node_agent.app import MAX_EVENT_FRAME, MAX_THREAD_DETAIL
 from hyperade_protocol import DEFAULT_ALLOWED_CIDRS, decode_json, encode_json
+from probe_fixture import cli
 
 BASE = "/node/v1"
 
@@ -108,12 +109,18 @@ class NodeAgentTest(unittest.TestCase):
     def test_rescan_discards_stale_acp_auth_observation(self):
         from hyperade_adapter_acp.adapter import AcpAdapter
 
-        adapter = AcpAdapter.__new__(AcpAdapter)
-        adapter.id, adapter.exe, adapter.closed = "agy-acp", sys.executable, False
-        adapter.client = SimpleNamespace(conn=None)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        exe, trace = cli(Path(folder.name).resolve(), "fake-acp", "ready")
+        adapter = AcpAdapter(adapter_id="agy-acp", display_name="Fixture ACP", cli_name="fixture",
+                             exe=exe, history_store=Mock())
+        self.addCleanup(adapter.close)
         adapter._needs_login = True
         app = NodeApp.__new__(NodeApp)
         app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+        app._probe_locks, app._probe_thread, app._probe_generation = {}, None, 0
+        app._custom_acp, app._skip_agy_permissions = [], False
+        app._agents_changed = Mock()
         app._retired = set()
         app._adapters, app._health = {"agy-acp": adapter}, {"agy-acp": {"online": True}}
         app._discover_adapters = Mock()
@@ -122,7 +129,13 @@ class NodeAgentTest(unittest.TestCase):
             return next(row["status"] for row in rows if row["id"] == "agy-acp")
 
         self.assertEqual(status(app.diagnose_adapters()), "needs_login")
-        self.assertEqual(status(app.rescan_adapters()), "ready")
+        self.assertIn(status(app.rescan_adapters()), ("unverified", "ready"))
+        deadline = monotonic() + 5
+        while app._probe_thread is not None and monotonic() < deadline:
+            sleep(0.02)
+        self.assertIsNone(app._probe_thread)
+        self.assertEqual(status(app.diagnose_adapters()), "ready")
+        self.assertIn('"initialize"', trace.read_text(encoding="utf-8"))
         self.assertIs(app._adapters["agy-acp"], adapter)
         self.assertFalse(adapter._needs_login)
 
@@ -146,56 +159,69 @@ class NodeAgentTest(unittest.TestCase):
                 "HYPERADE_ACP_CUSTOM": '[{"id":"env-acp","display_name":"Env","command":"missing-env","args":[]}]',
         }):
             root = Path(folder).resolve()
+            acp_exe, acp_trace = cli(root, "fixture-acp", "ready")
+            codex_exe, codex_trace = cli(root, "fixture-codex", "ready")
             live = LiveAdapter(root / "example.pdf", "agy-acp")
             with patch("hyperade_adapter_codex.adapter.find_cli", return_value=None):
                 codex = CodexAdapter(node_id="local")
             app = NodeApp(data_dir=root, adapters={"agy-acp": live, "codex": codex})
-            self.addCleanup(app.close)
-            app._workspaces["agy-acp"] = [str(root)]
-            stored = app._workspaces
-            custom = [{"id": "my-acp", "display_name": "Mine", "command": "agent-tool", "args": ["--acp"]}]
-            login = Mock(health=Mock(return_value={"online": True, "needs_login": True}))
-            self.assertEqual(diagnostics({"codex": login}, ())[0]["status"], "needs_login")
-            real_open = builtins.open
-            real_os_open = os.open
+            try:
+                app._workspaces["agy-acp"] = [str(root)]
+                stored = app._workspaces
+                custom = [{"id": "my-acp", "display_name": "Mine", "command": "agent-tool", "args": ["--acp"]}]
+                login = Mock(health=Mock(return_value={"online": True, "needs_login": True}))
+                self.assertEqual(diagnostics({"codex": login}, ())[0]["status"], "needs_login")
+                real_open = builtins.open
+                real_os_open = os.open
 
-            def protect(fn):
-                def guarded(file, *args, **kwargs):
-                    if isinstance(file, (str, bytes, os.PathLike)):
-                        name = Path(os.fsdecode(file)).name.lower()
-                        if name in (".claude.json", "auth.json") or name.startswith("state_5.sqlite"):
-                            self.fail("Diagnostics opened a private CLI file")
-                    return fn(file, *args, **kwargs)
-                return guarded
+                def protect(fn):
+                    def guarded(file, *args, **kwargs):
+                        if isinstance(file, (str, bytes, os.PathLike)):
+                            name = Path(os.fsdecode(file)).name.lower()
+                            if name in (".claude.json", "auth.json") or name.startswith("state_5.sqlite"):
+                                self.fail("Diagnostics opened a private CLI file")
+                        return fn(file, *args, **kwargs)
+                    return guarded
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                turn = pool.submit(app.start_turn, "agy-acp", {"thread_id": "thread/one", "prompt": "hello"})
-                try:
-                    self.assertTrue(entered.wait(2))
-                    with patch("builtins.open", side_effect=protect(real_open)),                             patch("io.open", side_effect=protect(real_open)),                             patch("os.open", side_effect=protect(real_os_open)),                             patch.object(acp_impl, "find_cli", side_effect=lambda name, *a, **k:
-                                         sys.executable if name == "agent-tool" else None),                             patch("hyperade_adapter_codex.adapter.find_cli", return_value=sys.executable):
-                        results = [pool.submit(app.rescan_adapters, custom_acp=custom) for _ in range(2)]
-                        for result in results:
-                            rows = {row["id"]: row for row in result.result(timeout=3)}
-                            self.assertEqual(rows["my-acp"]["status"], "ready")
-                            self.assertEqual(rows["env-acp"]["status"], "not_installed")
-                            self.assertEqual(rows["codex"]["status"], "ready")
-                            self.assertNotIn("internal", rows["agy-acp"])
-                    self.assertIs(app._adapter("agy-acp"), live)
-                    self.assertIs(app._adapter("codex"), codex)
-                    self.assertIs(app._workspaces, stored)
-                    self.assertFalse(turn.done())
-                    original = app._adapter("my-acp")
-                    app.rescan_adapters(custom_acp=[])
-                    self.assertNotIn("my-acp", app.health()["adapters"])
-                    self.assertIs(app._adapter("my-acp"), original)
-                    self.assertFalse(original.closed)
-                    with self.assertRaises(AdapterError):
-                        app.start_turn("my-acp", {"prompt": "blocked"})
-                finally:
-                    release.set()
-                self.assertEqual(turn.result(timeout=3)["thread_id"], "thread/one")
-            app.close()
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    turn = pool.submit(app.start_turn, "agy-acp", {"thread_id": "thread/one", "prompt": "hello"})
+                    try:
+                        self.assertTrue(entered.wait(2))
+                        with (
+                            patch("builtins.open", side_effect=protect(real_open)),
+                            patch("io.open", side_effect=protect(real_open)),
+                            patch("os.open", side_effect=protect(real_os_open)),
+                            patch.object(acp_impl, "find_cli", side_effect=lambda name, *a, **k:
+                                         str(acp_exe) if name == "agent-tool" else None),
+                            patch("hyperade_adapter_codex.adapter.find_cli", return_value=str(codex_exe)),
+                        ):
+                            results = [pool.submit(app.rescan_adapters, custom_acp=custom) for _ in range(2)]
+                            for result in results:
+                                rows = {row["id"]: row for row in result.result(timeout=3)}
+                                self.assertIn(rows["my-acp"]["status"], ("unverified", "ready"))
+                                self.assertEqual(rows["env-acp"]["status"], "not_installed")
+                                self.assertIn(rows["codex"]["status"], ("unverified", "ready"))
+                                self.assertNotIn("internal", rows["agy-acp"])
+                            self.assertEqual(app.probe_adapter("my-acp")["probe_status"], "ready")
+                            self.assertEqual(app.probe_adapter("codex")["probe_status"], "ready")
+                            self.assertIn('"initialize"', acp_trace.read_text(encoding="utf-8"))
+                            self.assertIn('"account/read"', codex_trace.read_text(encoding="utf-8"))
+                        self.assertIs(app._adapter("agy-acp"), live)
+                        self.assertIs(app._adapter("codex"), codex)
+                        self.assertIs(app._workspaces, stored)
+                        self.assertFalse(turn.done())
+                        original = app._adapter("my-acp")
+                        app.rescan_adapters(custom_acp=[])
+                        self.assertNotIn("my-acp", app.health()["adapters"])
+                        self.assertIs(app._adapter("my-acp"), original)
+                        self.assertFalse(original.closed)
+                        with self.assertRaises(AdapterError):
+                            app.start_turn("my-acp", {"prompt": "blocked"})
+                    finally:
+                        release.set()
+                    self.assertEqual(turn.result(timeout=3)["thread_id"], "thread/one")
+            finally:
+                app.close()
 
     def test_thread_detail_bounds_encoded_history_without_mutating_adapter(self):
         app = NodeApp.__new__(NodeApp)

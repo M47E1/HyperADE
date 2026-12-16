@@ -7,7 +7,8 @@ from dataclasses import replace
 from itertools import product
 from unittest.mock import patch
 
-from hyperade_qr import build_mobile_connect_url, encode_matrix, mobile_connect_qr, render_svg
+from hyperade_qr import build_mobile_connect_url, build_public_https_url, encode_matrix, mobile_connect_qr
+from hyperade_qr import public_https_qr, render_svg
 
 # ISO Table 9, expressed as explicit data lengths in individual blocks,
 # followed by ECC words per block. No derivation from encoder metadata.
@@ -22,8 +23,16 @@ _TABLE = (
     (([97, 97], 24), ([38, 38, 39, 39], 22), ([18] * 4 + [19] * 2, 22), ([14] * 4 + [15] * 2, 26)),
     (([116, 116], 30), ([36] * 3 + [37] * 2, 22), ([16] * 4 + [17] * 4, 20), ([12] * 4 + [13] * 4, 24)),
     (([68, 68, 69, 69], 18), ([43] * 4 + [44], 26), ([19] * 6 + [20] * 2, 24), ([15] * 6 + [16] * 2, 28)),
+    (([81] * 4, 20), ([50] + [51] * 4, 30), ([22] * 4 + [23] * 4, 28), ([12] * 3 + [13] * 8, 24)),
+    (([92] * 2 + [93] * 2, 24), ([36] * 6 + [37] * 2, 22), ([20] * 4 + [21] * 6, 26), ([14] * 7 + [15] * 4, 28)),
+    (([107] * 4, 26), ([37] * 8 + [38], 22), ([20] * 8 + [21] * 4, 24), ([11] * 12 + [12] * 4, 22)),
+    (([115] * 3 + [116], 30), ([40] * 4 + [41] * 5, 24), ([16] * 11 + [17] * 5, 20), ([12] * 11 + [13] * 5, 24)),
+    (([87] * 5 + [88], 22), ([41] * 5 + [42] * 5, 24), ([24] * 5 + [25] * 7, 30), ([12] * 11 + [13] * 7, 24)),
+    (([98] * 5 + [99], 24), ([45] * 7 + [46] * 3, 28), ([19] * 15 + [20] * 2, 24), ([15] * 3 + [16] * 13, 30)),
+    (([107] + [108] * 5, 28), ([46] * 10 + [47], 28), ([22] + [23] * 15, 28), ([14] * 2 + [15] * 17, 28)),
 )
-_VERSION_WORDS = (0x07C94, 0x085BC, 0x09A99, 0x0A4D3)
+_VERSION_WORDS = (0x07C94, 0x085BC, 0x09A99, 0x0A4D3, 0x0BBF6, 0x0C762, 0x0D847, 0x0E60D,
+                  0x0F928, 0x10B78, 0x1145D)
 _FINDER = ("1111111", "1000001", "1011101", "1011101", "1011101", "1000001", "1111111")
 _ALIGN = ("11111", "10001", "10101", "10001", "11111")
 _X = "{http://www.w3.org/2000/svg}"
@@ -52,7 +61,7 @@ def verify_symbol(symbol):
     matrix = symbol.modules
     n = len(matrix)
     v = (n - 17) // 4
-    _require(1 <= v <= 10 and 17 + 4 * v == n and all(len(row) == n for row in matrix), "size")
+    _require(1 <= v <= 17 and 17 + 4 * v == n and all(len(row) == n for row in matrix), "size")
     _require(all(type(module) is bool for row in matrix for module in row), "module data type")
 
     # Read both copies in bit order. Validate BCH by dividing the received
@@ -86,6 +95,9 @@ def verify_symbol(symbol):
     if v > 1:
         last = n - 7
         centers = [6, last] if v <= 6 else [6, (last + 6) // 2, last]
+        if v >= 14:
+            spacing = (20, 22, 24, 24)[v - 14]
+            centers = [6, last - 2 * spacing, last - spacing, last]
         for row, col in product(centers, centers):
             if (row, col) not in ((6, 6), (6, last), (last, 6)):
                 for dr, dc in product(range(5), repeat=2):
@@ -116,7 +128,7 @@ def verify_symbol(symbol):
 
     lengths, correction = _TABLE[v - 1]["LMQH".index(level)]
     end = 8 * (sum(lengths) + len(lengths) * correction)
-    _require(len(bitstream) - end == (7 if 2 <= v <= 6 else 0), "remainder count")
+    _require(len(bitstream) - end == (7 if 2 <= v <= 6 else 3 if v >= 14 else 0), "remainder count")
     _require("1" not in bitstream[end:], "nonzero remainder bits")
     words = iter(int("".join(bitstream[i:i + 8]), 2) for i in range(0, end, 8))
     blocks = [[] for _ in lengths]
@@ -289,3 +301,34 @@ class QrTests(unittest.TestCase):
                 bundle = mobile_connect_qr(host, 123, _TICKET, allow_remote_ticket=True)
                 self.assertEqual(bundle["url"], base + "?ticket=" + _TICKET)
                 self.assertEqual(verify_symbol(encode_matrix(bundle["url"]))[3], bundle["url"].encode())
+
+    def test_public_https_qr_contains_only_hostname(self):
+        for host in ("mobile.example.com", "9-a.example", "xn--bcher-kva.example"):
+            expected = f"https://{host}/"
+            self.assertEqual(build_public_https_url(host), expected)
+            qr = public_https_qr(host, ec_level="Q", title="Phone setup")
+            self.assertEqual(qr["url"], expected)
+            self.assertEqual(qr["svg"], render_svg(expected, ec_level="Q", title="Phone setup"))
+            self.assertEqual(verify_symbol(encode_matrix(expected, ec_level="Q"))[3], expected.encode())
+        longest = ".".join(["a" * 63] * 3 + ["b" * 61])
+        self.assertEqual(len(longest), 253)
+        self.assertEqual(build_public_https_url(longest), f"https://{longest}/")
+        expected = f"https://{longest}/"
+        for level, version in zip("LMQH", (10, 12, 15, 17)):
+            matrix = encode_matrix(expected, ec_level=level, max_version=17, _public_url=True)
+            svg = public_https_qr(longest, ec_level=level)
+            self.assertEqual(svg["version"], version)
+            self.assertEqual(verify_symbol(matrix)[3], expected.encode())
+            painted = {(int(x) + dx - 4, int(y) - 4) for x, y, width in
+                       re.findall(r"M(\d+) (\d+)h(\d+)v1h-\3z", svg["svg"]) for dx in range(int(width))}
+            self.assertEqual(painted, {(x, y) for y, row in enumerate(matrix.modules) for x, bit in enumerate(row) if bit})
+
+    def test_public_https_hostname_rejections(self):
+        for host in ("", None, "localhost", "www.localhost", "hub.local", "hub.internal", "x",
+                     "8.8.8.8", "127.1", "0x7f.0x01", "0177.0001", "::1", "[::1]", "xn--é.example",
+                     "Mobile.example", "a.example/hi", "a.example?x=1", "a.example#fragment", "a.example:443",
+                     "a@b.example", "https://b.example", "a.example.", "a..example", "a_.example",
+                     "-a.example", "a-.example", "a.example\n", "a" * 64 + ".example",
+                     ".".join(["a" * 63] * 4)):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                public_https_qr(host)
