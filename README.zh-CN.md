@@ -1,46 +1,50 @@
 <h1 align="center">HyperADE</h1>
 
 <p align="center">
-  <strong>一套控制台，统一调度本地 GPU 和 AI 代理。</strong><br/>桌面 GPU 工作站、便携端和手机端 PWA 都能操作：切换本地模型、调度代理、人工接管客服，并通过私有网络传输单个最高 100 GiB 的文件。
+  <strong>一套本地优先的控制台，统一调度 GPU 和 AI 代理。</strong><br/>电脑和手机 PWA 都能调度代理，也能通过私有网络传输单个最高 100 GiB 的文件。
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/MIT-License-0f766e" alt="MIT License" /></a>
+  <a href="#零遥测与本地优先-zdr"><img src="https://img.shields.io/badge/Zero_Telemetry-Local--First_ZDR-0f766e" alt="零遥测 / 本地优先 ZDR" /></a>
   <a href="#30-秒快速上手"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.95%20MiB-Windows%20Portable-334155" alt="2.95 MiB Windows Portable" /></a>
+  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Windows-Portable-334155" alt="Windows 便携版" /></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="docs/architecture.md">架构与安全模型</a> · <a href="docs/adapter-guide.md">编写适配器</a> · <a href="THIRD_PARTY_NOTICES.md">第三方声明与立绘署名</a>
+  <a href="README.md">English</a> · <strong>简体中文</strong> · <a href="#30-秒快速上手">快速上手</a> · <a href="docs/architecture.md">架构与安全模型</a> · <a href="docs/adapter-guide.md">编写适配器</a> · <a href="THIRD_PARTY_NOTICES.md">第三方声明与立绘署名</a>
 </p>
 
 <p align="center">
-  <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 斜切战情室桌面与移动端界面" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
+    <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 桌面与移动端 LIVE DEMO" width="100%" />
+  </picture>
 </p>
 
 ---
 
 ## 为什么做 HyperADE？
 
-在**完整生产部署**中，HyperADE 把本地 AI 任务和多台设备上的代理放进同一套控制台。换设备也能继续工作，不必把模型搬到云端。
+- **零产品遥测，不依赖 HyperADE 云端：** 在本机运行，配对自己的设备。HyperADE 不做产品分析，不设云端中转或留存服务。
+- **电脑和手机共用一套控制台：** 跟进会话、处理审批，并引导 Codex、Antigravity、Claude Code 等受支持的代理。
+- **私有组网与 100 GiB 互传：** 通过 Tailscale 配对；文件分块传输，会话有效时支持续传，HTML 和图片在沙箱中预览。
+- **轻量原生界面：** Windows WebView2 搭配手机 PWA，无需 Electron、Docker 或必装 pip 包。GPU 调度、人工接管等业务流程可由外部扩展提供。
 
-- **三端共用一个控制面：** 在桌面 GPU 工作站、便携端或手机端 PWA 上都能派发任务、查看进度。手机不仅能看状态，也能直接调度。
-- **本地 GPU 模型槽位热切换：** 支持在本地大语言模型、商业客服 RAG 和本地音视频生成之间切换。互斥锁和切换队列把请求排好序，避免多个任务同时争用同一块 GPU。
-- **实时代理拓扑与遥测：** 跨设备调度 Codex、Antigravity（`agy-acp`）、Claude Code 和 DSH。不到 10 MB 的静默后台哨兵支撑实时监控，包括硬件和音频遥测。
-- **在线客服实时接管：** 同一会话可在 AI 与人工处理模式间切换。两种模式共享持久化防重发写锁；收不到送达回执就保留未确认状态，绝不自动重发。
-- **跨设备简报与 100 GiB 局域网互传：** 简报跨设备同步并去重。Drop v2 单文件最高 **100 GiB**，默认按 8 MiB 分块；会话有效时从接收端确认的位置续传，HTML 与图片产物在沙箱中预览。
-- **轻量原生运行时：** Windows 原生 WebView2 桌面壳搭配手机端 PWA，控制面运行无需 Electron、Docker 或任何必装 pip 包。生产部署热态路径的延迟指标为 **P95 < 0.3 ms**，不是端到端耗时，也不属于下方的 v0.2 实测表。
-- **私有零信任组网：** 节点间通信只走 Tailscale 私有网络。Windows 设备身份使用 Windows CNG 提供的硬件支持 **RSA-3072** 密钥；节点间使用 **1-RTT Ed25519 + X25519** 握手和 **HMAC-SHA256** 请求验签。手机端通过 Cloudflare Access 的一次性验证码（OTP）登录，并校验 JWT。HyperADE 服务端口不对公网开放。
+## 零遥测与本地优先 ZDR
 
-### 本仓库的 MIT 开源核心包含什么？（v0.4.0）
+- **不做产品分析，不集成遥测 SDK。** Hub、Node Agent 和 WebView2 桌面壳不主动回传数据，也不在后台跟踪使用情况。Python 3.10+ 后端可用纯标准库运行（`python -S`，0 个必装 pip 包）；通过审计的 Web UI 首屏构建产物 gzip 后均 **小于 60 KiB**。
+- **只走 CLI 接口，不读代理私有文件。** HyperADE 通过受支持的接口调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），不读取 `~/.claude.json`、`~/.codex/auth.json` 或 `state_5.sqlite*`。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) 拒绝访问敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
+- **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）；SSE 回放仅限有界内存。
+- **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
+
+## 本仓库的 MIT 开源核心包含什么？（v0.4.0）
 
 开源核心包含对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（4 类 UI 扩展槽 + 有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
 
 开源界面支持跟进会话、查看工作区只读 Git Diff、处理审批，以及在适配器支持时引导或停止任务。可以创建项目、发送聊天附件；模型和思考力度选项取决于适配器。每个会话的写租约防止写入冲突。LIVE DEMO 使用模拟节点，不需要登录代理。
-
-下方的架构图、历史实测数据（见 `184a09c`）和快速上手步骤，均对应开源核心。
 
 ```mermaid
 flowchart LR
@@ -52,53 +56,55 @@ flowchart LR
     Remote --> RemoteAgents["远端 CLI 适配器"]
 ```
 
-## 极致轻量：历史实测数据
-
-| 维度 | HyperADE（历史基线） | 重型方案参考 |
-| --- | --- | --- |
-| 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
-| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.19 KiB** · 桌面板状 **54.82 KiB** · 手机拓扑 **55.73 KiB** · 桌面云状 **56.39 KiB**（全线 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需懒加载 |
-| Windows 桌面便携包 | 完整绿色包（桌面壳 + 全部 18 个后端模块 + 前端 + 授权声明）共 **2.95 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
-| 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（v0.2 基线，会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
-| 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（v0.2 基线，**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |
-| Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**（v0.2 基线）；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 恒定缓冲 | Hub 对标准 8 MiB 块走内存快路径不落临时盘；双端原子落盘永不覆盖 |
-
-*以上 Python 指标均在 **Python 3.10.11 零 pip 依赖环境（`python -S`）**下实测。Windows 便携包体积不含系统级 .NET 8 Desktop Runtime、WebView2 Evergreen Runtime 与 Python。桌面壳启动时先完成回环 Nonce/Proof 校验并换取一次性浏览器票据，并将自启 Hub 纳入 Windows Job Object 管理，退出或异常崩溃时由系统干净回收整棵子进程树。*
-
 ## 30 秒快速上手
 
-在仓库根目录运行 `python3 scripts/hyperade.py hub|node|demo`，只需 Python 3.10+。Linux、macOS 和 Windows 都不用手动设置 `PYTHONPATH` 或安装 pip 包；如果 Windows 上的命令是 `python`，用下面的写法即可。
+### 方式一：Windows 便携绿色包（不用构建）
 
-### 方式一：LIVE DEMO（不用代理 CLI、账号或第二台机器）
+1. 从 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 下载 `HyperADE-*-win-x64.zip`。
+2. 解压后双击 `HyperADEShell.exe`。HyperADE 会自动发现受支持的本地 CLI，使用前登录你选的那个即可。
 
-演示需要已构建的前端；如果没有构建产物，先按方式二的命令构建。运行演示本身不需要 Node.js。
+系统须有 **Python 3.10+（在 `PATH` 上）**、**.NET 8 Desktop Runtime x64** 和 **WebView2 Evergreen Runtime**（新版 Windows 通常已预装）。不需要 Node.js、pip，也不用给 AI Agent 写提示词。
 
-```powershell
-python -B scripts/hyperade.py demo --data-dir ./data-demo --web-dist packages/web-ui/dist
+想免 CLI、免账号体验 **LIVE DEMO**，在解压目录的 PowerShell 中运行 `./HyperADEShell.exe --demo`。该参数只对桌面壳新启动的 Hub 生效，不会切换已运行的 Hub。
+
+### 方式二：从源码启动（Windows、macOS、Linux）
+
+准备 Python 3.10+ 和 Node.js，只需构建一次前端：
+
+```sh
+cd packages/web-ui
+npm install && npm run build
+cd ../..
 ```
 
-### 方式二：真实单节点模式（单 Hub 进程内嵌本机节点，无需配对）
+Windows PowerShell 5.1 请分两行运行 npm 命令。回到仓库根目录，**二选一**；默认在本机回环地址启动，自动换取一次性票据并打开浏览器：
 
-先构建一次前端（Node.js 仅用于构建），确保要用的 CLI（`codex`、`claude` 或 `agy`）已登录并在 `PATH` 上，再启动 Hub（不要与演示模式共用默认令牌同时启动）：
-
-```powershell
-Push-Location packages/web-ui
-npm install
-npm run build
-Pop-Location
-python -B scripts/hyperade.py hub --data-dir ./data-local --web-dist packages/web-ui/dist
+```sh
+python3 scripts/hyperade.py up --open         # 本机真实节点；先登录要用的 CLI
+python3 scripts/hyperade.py up --demo --open  # LIVE DEMO；不用 CLI 或账号
 ```
 
-### 在浏览器中安全打开（一次性票据免泄令牌）
+如果 `PATH` 上的命令是 `python`，用它替换 `python3`。运行 `python3 scripts/hyperade.py doctor` 可一键自检。需要手动启动时，同一脚本还提供 `hub`（网关）、`node`（独立节点）和 `demo`（模拟 Hub）。
 
-Hub 在默认回环地址就绪后，另开一个终端，在仓库根目录执行以下命令。工具会先验证 Hub 的 Nonce/Proof，再换取 30 秒有效的一次性浏览器票据：
+### 方式三：可选，让 AI Agent 帮你配置
 
-```powershell
-$ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_package_paths(); from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
-if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
+<details>
+<summary>复制提示词给 Codex、Claude Code 或 Antigravity</summary>
+
+```text
+我在 HyperADE 源码仓库里。请运行 python3 scripts/hyperade.py doctor
+（Windows 如只有 python 就用它），告诉我环境哪些已就绪、还缺什么。
+如果前端没构建，请先问我是否同意安装构建依赖；构建完成后，
+按我的选择用同一脚本运行 up --open 或 up --demo --open。
+
+如果我要配对第二台电脑，请按 README 的 Tailscale 步骤来。
+先和我确认目标设备和网络范围，由我核对对端公钥并输入一次性配对码。
+如果我要做插件，请把 examples/sample-extension/hello-warroom 复制到新目录，
+更新清单，告诉我如何用 --ext-dir 测试。
+不要把服务端口暴露到公网，也不要读取我的 CLI 凭据。最后说明实测结果和待办。
 ```
 
-> 想要无边框原生 Windows 桌面客户端？运行 `scripts/package-win.ps1`（商用零立绘 MIT 版加 `-Commercial`）即可生成仅 **2.95 MiB** 的 `dist/HyperADE-win-x64/` 绿色便携目录，详见 [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md)。
+</details>
 
 ## Tailscale 自动发现 + 6 位码一键配对
 
@@ -136,6 +142,19 @@ if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket
 | 自定义 ACP（`HYPERADE_ACP_CUSTOM`） | 自备兼容 ACP 的 CLI，使用前验证所需能力 |
 
 [适配器指南](docs/adapter-guide.md)介绍预设和自定义配置。HyperADE 面向**个人或受信任的单一操作者**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。演示模式只是模拟，不代表适配器联调结果。
+
+## v0.2 历史实测数据
+
+| 维度 | HyperADE（历史基线） | 测量范围 |
+| --- | --- | --- |
+| 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | 仅 Python 控制面运行时 |
+| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.19 KiB** · 桌面板状 **54.82 KiB** · 手机拓扑 **55.73 KiB** · 桌面云状 **56.39 KiB**（均 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需加载 |
+| Windows 桌面便携包 | 完整绿色包（桌面壳 + Hub 和全部 18 个后端模块 + 前端 + 授权声明）**2.95 MiB**；`HyperADEShell.exe` **148.5 KiB** | 不含系统运行时 |
+| 组网控制面握手 | Ed25519 + X25519 **1-RTT** 前向保密握手 **13.56 ms**（会话默认 **30 分钟**） | 纯标准库；已装 `cryptography` 时可加速 Ed25519 |
+| 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 微基准，不是端到端耗时 |
+| Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 缓冲 | Hub 对标准 8 MiB 块走内存，Windows 和 POSIX 原子落盘不覆盖 |
+
+*基线出自 `184a09c`，不是 v0.4.0 的实测值。Python 测试在 3.10.11、无第三方 pip 包的环境中运行（`python -S`）。*
 
 ## 开源许可与可选立绘说明
 

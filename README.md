@@ -1,46 +1,50 @@
 <h1 align="center">HyperADE</h1>
 
 <p align="center">
-  <strong>One control plane for local GPU workloads and AI agents.</strong><br/>Run it across a GPU workstation, a portable secondary device, and a mobile PWA. Switch local models, coordinate agents, take over customer conversations, and move files up to 100 GiB over your private network.
+  <strong>One local-first control plane for GPU workloads and AI agents.</strong><br/>Coordinate agents from your computer or mobile PWA, and move files up to 100 GiB across your private network.
 </p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/MIT-License-0f766e" alt="MIT License" /></a>
+  <a href="#zero-telemetry--local-first-zdr"><img src="https://img.shields.io/badge/Zero_Telemetry-Local--First_ZDR-0f766e" alt="Zero Telemetry / Local-First ZDR" /></a>
   <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/Python-3.10%2B-3776ab" alt="Python 3.10+" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker-0f766e" alt="Zero Docker" /></a>
   <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/Zero-Electron-0f766e" alt="Zero Electron" /></a>
-  <a href="packages/desktop-shell-win/README.md"><img src="https://img.shields.io/badge/2.95%20MiB-Windows%20Portable-334155" alt="2.95 MiB Windows Portable" /></a>
+  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Windows-Portable-334155" alt="Windows Portable" /></a>
 </p>
 
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/adapter-guide.md">Build an Adapter</a> · <a href="THIRD_PARTY_NOTICES.md">Notices &amp; Credits</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="#30-second-quickstart">Quickstart</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/adapter-guide.md">Build an Adapter</a> · <a href="THIRD_PARTY_NOTICES.md">Notices &amp; Credits</a>
 </p>
 
 <p align="center">
-  <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 War-Room HUD desktop and mobile interface" width="100%" />
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
+    <img src="docs/hero-dark.png" alt="HyperADE v0.4.0 LIVE DEMO on desktop and mobile" width="100%" />
+  </picture>
 </p>
 
 ---
 
 ## Why HyperADE?
 
-In a **full production deployment**, HyperADE gives you one place to run local AI workloads, coordinate agents, and pick up work from another device without moving your models to the cloud.
+- **Zero product telemetry, no HyperADE cloud:** Run locally and pair your own devices. HyperADE has no analytics collector, cloud relay, or cloud retention.
+- **One control plane for desktop and phone:** Follow sessions, handle approvals, and steer supported agents such as Codex, Antigravity, and Claude Code.
+- **Private mesh and 100 GiB Drop:** Pair over Tailscale; transfer files in chunks with resume while the session is active and sandboxed HTML and image previews.
+- **Lightweight native UI:** Windows WebView2 and a mobile PWA, without Electron, Docker, or required pip packages. External extensions can add workflows such as GPU scheduling and human handoff.
 
-- **One control plane across three devices:** Dispatch and monitor work from a GPU workstation, a portable secondary device, or the mobile PWA commander. The phone is a control surface, not just a status display.
-- **Hot-swappable GPU model slots:** Switch between self-hosted LLMs, commercial customer-service RAG, and local audio/video generation. A mutex and a switch queue serialize model changes so competing workloads cannot claim the same GPU at once.
-- **Live agent topology and telemetry:** Coordinate Codex, Antigravity (`agy-acp`), Claude Code, and DSH across devices. A silent background sentinel under 10 MB supports real-time monitoring, including hardware and audio telemetry.
-- **Live customer-service takeover:** Switch an active conversation between AI and human handling. Both modes share persistent anti-resend write locks; a missing delivery receipt leaves the send unconfirmed and never triggers an automatic resend.
-- **Briefings and 100 GiB LAN Drop:** Deduplicated briefings keep devices in sync without repeating the same updates. Drop v2 transfers up to **100 GiB per file** in 8 MiB chunks by default, resumes from the receiver's confirmed offset while the session is active, and sandboxes HTML and image previews.
-- **Lightweight native runtime:** A native Windows WebView2 shell and mobile PWA, with no Electron, no Docker, and zero required pip packages for the control-plane runtime. The production warm-path figure is **P95 < 0.3 ms**; it is not an end-to-end latency measurement or a result from the v0.2 table below.
-- **Private, zero-trust mesh:** Node-to-node traffic stays on Tailscale. Windows device identity uses hardware-backed **RSA-3072** via Windows CNG; mesh peers use a **1-RTT Ed25519 + X25519** handshake and **HMAC-SHA256** request authentication. Cloudflare Access gates mobile sign-in with OTP and JWT validation. No HyperADE service ports are exposed to the public internet.
+## Zero Telemetry & Local-First ZDR
 
-### What this MIT open-core repository ships (v0.4.0)
+- **No product analytics or telemetry SDKs.** The Hub, Node Agent, and WebView2 shell do not phone home or track usage in the background. The Python 3.10+ backend runs on the standard library (`python -S`, zero required pip packages); the audited Web UI landing bundles are **under 60 KiB gzip**.
+- **CLI interfaces, not private agent files.** HyperADE drives local CLIs through their supported interfaces (`codex`, `claude`, ACP, Pi RPC, `dsh`), without reading `~/.claude.json`, `~/.codex/auth.json`, or `state_5.sqlite*`. The [Artifact Sandbox](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) blocks sensitive paths including `state_5.sqlite*`, `.env` and `.env.*`, `.key`/`.pem`/`.pfx` files, `.ssh`, and `nodes.json`.
+- **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default); SSE replay is bounded and in memory only.
+- **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations you configure are separate from this guarantee.
+
+## What this MIT open-core repository ships (v0.4.0)
 
 The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
 
 Use the bundled UI to follow sessions, inspect read-only Git diffs, steer or stop supported runs, and handle approvals. Model and reasoning settings depend on the adapter; project creation and chat attachments are available. Per-thread write leases protect against conflicting writes. LIVE DEMO uses simulated nodes and requires no agent login.
-
-The diagram, historical measurements (reported in `184a09c`), and quickstart below describe the open-core bundle.
 
 ```mermaid
 flowchart LR
@@ -52,53 +56,57 @@ flowchart LR
     Remote --> RemoteAgents["Remote CLI adapters"]
 ```
 
-## Small by design: historical measurements
-
-| Measure | HyperADE (historical baseline) | Heavyweight reference |
-| --- | --- | --- |
-| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | [Docker deployments](https://docs.docker.com/learn/content/what-is-a-container/) require container runtimes and multi-hundred-MB images |
-| Web UI bundle (gzip) | **40.19 KiB** entry JS + CSS · **54.82 KiB** desktop board · **55.73 KiB** mobile topology · **56.39 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
-| Windows desktop package | **2.95 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all 18 modules + Web UI + license notices); `HyperADEShell.exe` **148.5 KiB** | **~150+ MiB** illustrative [Electron](https://www.electronjs.org/docs/latest/) baseline (not a matched build) |
-| Mesh control-plane handshake | **13.56 ms** (v0.2 baseline) stdlib RFC 8032 Ed25519 + RFC 7748 X25519 1-RTT forward-secret exchange (**30 min** session TTL) | Pure Python stdlib; Ed25519 optionally accelerates if `cryptography` is installed |
-| Mesh data-plane auth | **15.5 µs/op** (v0.2 baseline) C-accelerated stdlib [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark comparison against per-request Ed25519 signing |
-| Drop v2 streaming | **2,409 MiB/s** (v0.2 local 64 MiB benchmark); up to **100 GiB/file**, **8 MiB** chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
-
-*Measured on Python 3.10.11 with zero third-party pip packages (`python -S`). Windows portable size excludes system-installed .NET 8 Desktop Runtime, WebView2 Evergreen Runtime, and Python. The shell verifies loopback Nonce/Proof before exchanging a one-use browser ticket and supervises its spawned Hub inside a Windows Job Object for clean child-tree exit.*
-
 ## 30-second Quickstart
 
-From the repository root, run `python3 scripts/hyperade.py hub|node|demo` with Python 3.10+. No `PYTHONPATH` or pip setup is needed on Linux, macOS, or Windows. On Windows use `python` if that is the command on your `PATH`.
+### Option 1 — Windows portable ZIP (no build)
 
-### Option 1: LIVE DEMO (no CLI, account, or second machine required)
+1. Download `HyperADE-*-win-x64.zip` from [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest).
+2. Unzip it and double-click `HyperADEShell.exe`. HyperADE discovers supported local CLIs; sign in to the one you want to use.
 
-Point the demo at an existing Web UI build; if you do not have one yet, run the build steps in Option 2 first. Node.js is not required to run a built demo.
+Requires **Python 3.10+ on `PATH`**, **.NET 8 Desktop Runtime x64**, and **WebView2 Evergreen Runtime** (typically preinstalled on modern Windows). No Node.js, pip, or AI agent prompt is needed.
 
-```powershell
-python -B scripts/hyperade.py demo --data-dir ./data-demo --web-dist packages/web-ui/dist
+To try **LIVE DEMO** without a CLI or account, run `./HyperADEShell.exe --demo` from the extracted folder in PowerShell. This flag applies when the shell starts a new Hub; it does not switch a running Hub.
+
+### Option 2 — From source (Windows, macOS, Linux)
+
+With Python 3.10+ and Node.js, build the UI once:
+
+```sh
+cd packages/web-ui
+npm install && npm run build
+cd ../..
 ```
 
-### Option 2: Real single-node mode (one Hub process, embedded local node)
+In Windows PowerShell 5.1, run the two npm commands separately. Back at the repository root, pick **one** launch command; both open your browser with a one-use ticket on the default loopback address:
 
-Build the Web UI once (Node.js is build-time only), ensure the CLI you want to use (`codex`, `claude`, or `agy`) is on `PATH` and signed in, then start the Hub (do not run simultaneously with the demo on the default token):
-
-```powershell
-Push-Location packages/web-ui
-npm install
-npm run build
-Pop-Location
-python -B scripts/hyperade.py hub --data-dir ./data-local --web-dist packages/web-ui/dist
+```sh
+python3 scripts/hyperade.py up --open         # Real local node; sign in to your CLI first
+python3 scripts/hyperade.py up --demo --open  # LIVE DEMO; no CLI or account
 ```
 
-### Open in your browser (authenticated via one-use ticket)
+Use `python` if that is the command on your `PATH`. Run `python3 scripts/hyperade.py doctor` for a preflight check. For manual startup, the same script offers `hub` (gateway), `node` (standalone Node Agent), and `demo` (simulated Hub).
 
-With the Hub running on the default loopback address, run this from the repository root in a second terminal. The helper verifies the Hub's Nonce/Proof before requesting a 30-second single-use ticket.
+### Option 3 — Optional AI agent setup
 
-```powershell
-$ticket = python -B -c 'from scripts.hyperade import add_package_paths; add_package_paths(); from hyperade_loopback_auth import browser_ticket; print(browser_ticket())'
-if ($LASTEXITCODE -eq 0) { Start-Process "http://127.0.0.1:18089/?ticket=$ticket" }
+<details>
+<summary>Copy a setup prompt for Codex, Claude Code, or Antigravity</summary>
+
+```text
+I'm in a HyperADE source checkout. Run python3 scripts/hyperade.py doctor
+(use python on Windows if needed). Tell me what's ready and what's missing.
+If the Web UI isn't built, ask before installing build dependencies. Then
+build it and run up --open or up --demo --open with the same script, as I choose.
+
+If I ask to pair a second machine, follow the README's Tailscale steps.
+Confirm the target and network access with me, and have me verify the
+peer key and enter the one-time pairing code.
+If I ask for a plugin, copy examples/sample-extension/hello-warroom into
+a new directory, update its manifest, and show how to test with --ext-dir.
+Don't expose service ports publicly or read my CLI credentials. Report
+what you actually verified and anything I still need to do.
 ```
 
-> Want a native frameless Windows app instead? Run `scripts/package-win.ps1` (or `scripts/package-win.ps1 -Commercial` for a zero-sprite MIT commercial build) to assemble the **2.95 MiB** `dist/HyperADE-win-x64/` portable directory, or see [`packages/desktop-shell-win/README.md`](packages/desktop-shell-win/README.md).
+</details>
 
 ## Tailscale auto-discovery + 6-digit pairing
 
@@ -136,6 +144,19 @@ Every core building block lives in its own package and can be vendored or copied
 | Custom ACP (`HYPERADE_ACP_CUSTOM`) | Bring your own ACP CLI; verify its capabilities before use |
 
 The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP configuration and capability gating. HyperADE targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents keep their native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running there. The live demo is simulated, not adapter validation.
+
+## Historical v0.2 measurements
+
+| Measure | HyperADE (historical baseline) | Context |
+| --- | --- | --- |
+| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | Python control-plane runtime only |
+| Web UI bundle (gzip) | **40.19 KiB** entry JS + CSS · **54.82 KiB** desktop board · **55.73 KiB** mobile topology · **56.39 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
+| Windows desktop package | **2.95 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all 18 modules + Web UI + license notices); `HyperADEShell.exe` **148.5 KiB** | Excludes system runtimes |
+| Mesh control-plane handshake | **13.56 ms** for a forward-secret 1-RTT Ed25519 + X25519 exchange (**30 min** session TTL) | Stdlib; Ed25519 optionally accelerates with `cryptography` |
+| Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256 (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark, not end-to-end latency |
+| Drop v2 streaming | **2,409 MiB/s** on a local 64 MiB test; up to **100 GiB/file**, **8 MiB** default chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
+
+*Baselines reported in `184a09c`, not v0.4.0 measurements. Python tests ran on 3.10.11 without third-party pip packages (`python -S`).*
 
 ## License & artwork notice
 
