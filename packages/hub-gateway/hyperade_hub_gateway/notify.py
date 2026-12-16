@@ -21,7 +21,7 @@ NOTIFY_LIMIT = 64 << 10
 _FILENAME = "notify.json"
 _DEFAULT = dict(enabled=False, events=["turn.approval_required", "turn.completed", "turn.failed"],
                 min_interval=2.0, dedup_ttl=30.0, channels=[])
-_EVENTS = frozenset((*_DEFAULT["events"], "node.online", "node.offline"))
+_EVENTS = frozenset((*_DEFAULT["events"], "node.online", "node.offline", "ephemeral.expiring"))
 _CHANNEL_KEYS = frozenset("type channel url webhook_url api_base server_url allow_http secret format bot_token "
                           "chat_id device_key group level topic token priority tags headers".split())
 _SAMPLE = NotifyMessage("turn.completed", "HyperADE notification test", "This is a test notification.")

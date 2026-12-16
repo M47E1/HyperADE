@@ -21,6 +21,12 @@ def event(kind="turn.completed", seq=1, **payload):
 
 
 class EventTests(unittest.TestCase):
+    def test_ephemeral_expiry_is_an_opt_in_warning(self):
+        raw = event("ephemeral.expiring")
+        notice = normalize_agent_event(raw, allowed_types={"ephemeral.expiring"})
+        self.assertEqual((notice.title, notice.severity), ("Ephemeral node expiring", "warning"))
+        self.assertIsNone(normalize_agent_event(raw, allowed_types={"node.offline"}))
+
     def test_protocol_event_and_alias(self):
         raw = event("turn.approval_required", request_id="r1", text="Approve?", secret="not forwarded")
         replay = dict(raw, type="approval.requested", seq=12)

@@ -63,10 +63,65 @@ export interface MeshNode extends Pick<MeshPeer, 'id' | 'name'> {
   extensions?: Record<string, Record<string, unknown>>;
 }
 
+export interface ArchivedEphemeralNode {
+  id: string;
+  name: string;
+  provider?: string | null;
+  gpu_name?: string | null;
+  joined_at: string;
+  archived_at: string;
+  reason: string;
+}
+
+export interface EphemeralInviteRequest {
+  label?: string;
+  ttl_seconds?: number;
+  session_ttl_seconds?: number;
+  warning_before_s?: number;
+  capabilities?: ('compute' | 'drop' | 'telemetry')[];
+  endpoint_url?: string;
+}
+
+export interface EphemeralInviteResponse {
+  invite_token: string;
+  expires_in: number;
+  expires_at: string;
+  session_ttl_seconds: number;
+  warning_before_s: number;
+  hub_node_id: string;
+  hub_public_key: string;
+  endpoint_url: string;
+  endpoint_mode: 'quick-tunnel' | 'loopback' | 'custom' | 'configured' | 'quick-tunnel-required';
+  worker_sha256: string;
+  quick_tunnel_cmd: string;
+  colab_snippet: string;
+  endpoint_hint?: string;
+  demo?: boolean;
+}
+
+export interface ComputeSnippetResponse {
+  node_id: string;
+  node_name: string;
+  base_url: string;
+  compute_token: string | null;
+  model_id?: string | null;
+  bound_consumers: string[];
+  openai_proxy_ready: boolean;
+  env_snippet: string;
+  curl_snippet: string;
+  bind_hint?: string;
+}
+
+export interface ComputeBindResponse {
+  node_id: string;
+  bound_consumers: string[];
+}
+
 export interface MeshState {
   self?: MeshPeer & MeshNode;
   peers?: (MeshPeer & MeshNode)[];
   nodes?: MeshNode[];
+  archived_ephemeral?: ArchivedEphemeralNode[];
   demo?: boolean;
   demo_mode?: boolean;
   event_cursor?: number;
@@ -271,7 +326,7 @@ export interface DropHandoffResponse {
   size: number;
   mime: string;
 }
-export type NotifyEventType = 'turn.approval_required' | 'turn.completed' | 'turn.failed' | 'node.online' | 'node.offline';
+export type NotifyEventType = 'turn.approval_required' | 'turn.completed' | 'turn.failed' | 'node.online' | 'node.offline' | 'ephemeral.expiring';
 export type NotifyChannelType = 'feishu' | 'dingtalk' | 'wecom' | 'telegram' | 'bark' | 'ntfy' | 'webhook';
 export interface NotifyChannelEntry {
   id: string;

@@ -42,6 +42,7 @@ from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
+from .ephemeral import EphemeralManager, EphemeralNode
 from .extensions import HubExtensions
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
@@ -163,7 +164,8 @@ class EventLog:
 class Gateway:
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
                  discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None,
-                 lan_source_ip=_lan_source_ip):
+                 lan_source_ip=_lan_source_ip, ephemeral_endpoint=None, clock=None,
+                 heartbeat_timeout_s=25.0, grace_period_s=120.0):
         self._started_at = datetime.now(timezone.utc)
         data = Path(os.path.abspath(data_dir))
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -193,6 +195,9 @@ class Gateway:
         self.seed, self.public = generate_keypair()
         self.simulated = {node: DemoNode(node, name, self._publish_demo) for node, name in
                           (("workstation-1", "Workstation"), ("laptop-2", "Laptop"))}
+        self.ephemeral = EphemeralManager(self, endpoint=ephemeral_endpoint,
+                                          heartbeat_timeout_s=heartbeat_timeout_s, grace_period_s=grace_period_s,
+                                          **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
         if not demo:
             self._real()
@@ -337,8 +342,10 @@ class Gateway:
                                          rtt_ms=node.rtt_ms if online else None, configured=row.get("capabilities"),
                                          reported=node.capabilities, compute=deepcopy(node.compute)))
         keys = ("id", "name", "tailscale_ip", "port", "public_key")
+        ephemeral, archived = self.ephemeral.snapshot() if not demo else ([], [])
         return {"self": self._self(self.local_ip), "peers": [] if demo else [{k: n[k] for k in keys} for n in peers],
-                     "nodes": nodes, "demo_mode": demo, "event_cursor": event_cursor}
+                     "nodes": nodes + ephemeral, "demo_mode": demo, "event_cursor": event_cursor,
+                     "archived_ephemeral": archived}
 
     def discover_nodes(self):
         if self.demo_mode:
@@ -435,13 +442,14 @@ class Gateway:
             except FileNotFoundError:
                 write_private(self.seed_path, self.seed.hex().encode("ascii"))
             peer = self.pair(ip, port, code, self._self(source_ip), **options)
-            if peer["id"] in {self.local_id, *self.remote}:
-                return reply({"error": "node_id_already_registered"}, 409)
-            # The schema's full allowlist permits discovery, not a capability claim.
-            row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False, kind="host", transport=transport)
-            registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
-            self._save_registry(registry)
-            with self.lock:
+            # Serialize the ID check and publication with ephemeral connects.
+            with self.lock, self.ephemeral.cv:
+                if peer["id"] in {self.local_id, *self.remote} or self.ephemeral.get(peer["id"]) is not None:
+                    return reply({"error": "node_id_already_registered"}, 409)
+                # The schema's full allowlist permits discovery, not a capability claim.
+                row = dict(peer, adapters=list(ADAPTER_IDS), drop_enabled=False, kind="host", transport=transport)
+                registry = validate_nodes_registry(dict(self.registry, nodes=[*self.registry["nodes"], row]))
+                self._save_registry(registry)
                 self.registry = registry
                 self._connect(row)
             return reply({"paired": True, "peer": peer, "transport": transport}, 201)
@@ -488,6 +496,8 @@ class Gateway:
                 if not enabled:
                     self._real()
                 self.demo_mode = enabled
+                if enabled:
+                    self.ephemeral.enter_demo()
                 self.log.reset()
 
     def require_live_extensions(self):
@@ -497,7 +507,7 @@ class Gateway:
     def _node(self, node_id, demo):
         if demo:
             return self.simulated.get(node_id)
-        return self.local if node_id == self.local_id else self.remote.get(node_id)
+        return self.local if node_id == self.local_id else self.remote.get(node_id) or self.ephemeral.get(node_id)
 
     @staticmethod
     def _handoff_request(node, suffix, headers, body, expected):
@@ -523,6 +533,8 @@ class Gateway:
             source, target = self._node(source_id, self.demo_mode), self._node(target_id, self.demo_mode)
         if source is None or target is None:
             raise AdapterError(404, "not_found", "Node not found")
+        if isinstance(target, EphemeralNode):
+            raise AdapterError(404, "not_found", "Drop handoff target must be a host")
         if not _drop_enabled(source):
             raise AdapterError(403, "forbidden", "Source node has Drop disabled")
         headers, body = {"Content-Type": JSON}, encode_json({"filename": filename})
@@ -593,6 +605,8 @@ class Gateway:
         if ext and demo:
             self.require_live_extensions()
         node = self._node(node_id, demo)
+        if isinstance(node, EphemeralNode) and (not suffix.startswith("/drop/") or not node.drop_enabled or query):
+            return None, ""
         if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not _drop_enabled(node)
                 or suffix.startswith("/agents/") and suffix.split("/")[2] not in node.adapters):
             return None, ""
@@ -606,6 +620,7 @@ class Gateway:
             self.closed.set()
         with self.log.ready:
             self.log.ready.notify_all()
+        self.ephemeral.close()
         self.notify_store.close()
         self.extensions.close()
         for client in tuple(self.remote.values()):

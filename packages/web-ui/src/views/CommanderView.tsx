@@ -22,6 +22,7 @@ import { ReplyReader } from '../ReplyReader';
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => import('./GitDiffModal'));
 const PairModal = lazy(() => import('./PairModal'));
+const ColabModal = lazy(() => import('./ColabModal'));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -720,6 +721,7 @@ export default function CommanderView() {
   const mru = useStore(state => state.fleetSeats?.mru);
   const epoch = useStore(state => state.epoch);
   const [pairOpen, setPairOpen] = useState(false);
+  const [colabOpen, setColabOpen] = useState(false);
   const [pairNotice, setPairNotice] = useState('');
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
@@ -739,6 +741,8 @@ export default function CommanderView() {
         epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         onAddNode={() => setPairOpen(true)}/>
       : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
-    {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}/></Suspense>}
+    {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
+      onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
+    {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}
   </section>;
 }

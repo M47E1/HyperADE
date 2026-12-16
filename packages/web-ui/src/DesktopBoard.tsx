@@ -37,7 +37,9 @@ function Device({ node, local, icon, widget, label, children }: {
   </header>;
 }
 
-function ComputeStage({ node, nodes, onPair }: { node: TopologyNode; nodes: readonly TopologyNode[]; onPair: () => void }) {
+function ComputeStage({ node, nodes, onColab, onCompute }: {
+  node: TopologyNode; nodes: readonly TopologyNode[]; onColab: () => void; onCompute?: (id: string) => void;
+}) {
   const c = node.compute;
   const used = c?.vram_used_mb ?? 0;
   const total = c?.vram_total_mb ?? 0;
@@ -64,18 +66,20 @@ function ComputeStage({ node, nodes, onPair }: { node: TopologyNode; nodes: read
       <div>
         <small>BOUND CONSUMERS</small>
         <strong>{consumers.length ? `供血给：${consumers.join(' · ')}` : '尚无绑定消费节点'}</strong>
-        <p>{c?.openai_proxy_ready ? '可在总指挥或推理代理 /api/compute 指向此节点' : '完成代理就绪后可供团队节点调用'}</p>
+        <p>{c?.openai_proxy_ready ? '点击查看 /api/compute 受控代理凭据与消费节点绑定' : '完成代理就绪后可供团队节点调用'}</p>
       </div>
-      <span class="compute-pill">{consumers.length ? '供血中' : '就绪'}</span>
+      <button type="button" class="compute-pill" onClick={() => onCompute?.(node.id)}>代理 / 绑定</button>
     </div>
     <Section n="02" name="KEEPALIVE & REJOIN" aside="生命周期"/>
-    <button type="button" class="peer-pair" onClick={onPair}>
-      <Cloud size={16}/>{node.ephemeral?.auto_archive ? '到期前 15 分钟推送提醒 · 断线自动归档' : '管理临时云节点 / 生成新短码'}<ArrowUpRight size={14}/>
+    <button type="button" class="peer-pair" onClick={onColab}>
+      <Cloud size={16}/>{node.ephemeral?.auto_archive ? '通知设置可开启到期提醒 · 管理 / 重新接入 Colab' : '管理临时云节点 / 生成新短码'}<ArrowUpRight size={14}/>
     </button>
   </>;
 }
 
-export function DesktopBoard({ data, onPair, onQr, pairOpen }: TopologyProps & { pairOpen: boolean; onQr?: () => void }) {
+export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, pairOpen }: TopologyProps & {
+  pairOpen: boolean; onQr?: () => void; onColab?: () => void; onCompute?: (id: string) => void;
+}) {
   const tone = useThemeTone();
   const [extLinks, setExtLinks] = useState(getExtLinks);
   useEffect(() => subscribeExtLinks(() => setExtLinks(getExtLinks())), []);
@@ -184,7 +188,7 @@ export function DesktopBoard({ data, onPair, onQr, pairOpen }: TopologyProps & {
       {density === 'compute-only' ? <>
         <Section n="01" name="CLOUD COMPUTE" aside={badge}/>
         {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
-        <ComputeStage node={node} nodes={data.nodes} onPair={onPair}/>
+        <ComputeStage node={node} nodes={data.nodes} onColab={onColab ?? onPair} onCompute={onCompute}/>
       </> : <>
         {isLocal && <>
           <Section n="01" name={beforeSlots.length ? 'LOCAL MODELS' : 'EXTENSION SLOTS'} aside={beforeSlots.length ? '算力槽位' : '算力 / 扩展槽'}/>

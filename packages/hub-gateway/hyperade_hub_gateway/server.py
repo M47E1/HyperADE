@@ -1,6 +1,7 @@
 """HTTP/1.1, browser tickets, ingress policy, and SSE streaming."""
 
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import re
@@ -23,11 +24,14 @@ from hyperade_loopback_auth import (
     create,
     proof,
 )
+from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
+from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 
 from . import __version__
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
+from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
@@ -58,6 +62,7 @@ class GatewayServer(ThreadingHTTPServer):
     def __init__(self, address, gateway, *, token=None, isolated_token=False):
         self.gateway, self.browser = gateway, BrowserSessions()
         self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
+        self.ephemeral_replies = BoundedSemaphore(4)
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler)
@@ -65,6 +70,7 @@ class GatewayServer(ThreadingHTTPServer):
         try:
             self.token = token if token is not None else create(isolated=isolated_token)
         except BaseException:
+            self.gateway.close()
             super().server_close()
             raise
 
@@ -158,6 +164,75 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return peer
 
+    def _ephemeral_ingress(self, gateway):
+        peer = ipaddress.ip_address(self.client_address[0])
+        peer = getattr(peer, "ipv4_mapped", None) or peer
+        host = self._one("Host", "")
+        if (not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host)
+                or not any(peer in network for network in gateway.networks)
+                or self._one("Sec-Fetch-Site") == "cross-site" or self._one("Origin") is not None):
+            return None
+        try:
+            endpoint_parts("https://" + host)
+        except ValueError:
+            return None
+        return peer
+
+    def _owner(self, peer, token):
+        hub, srv = self.server.gateway, self.server
+        if peer.is_loopback:
+            if token:
+                return True
+            cookie = SimpleCookie(self._one("Cookie", ""))
+            return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
+        return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
+
+    def _ephemeral(self, path, url):
+        hub, srv = self.server.gateway, self.server
+        peer = self._ephemeral_ingress(hub)
+        if peer is None:
+            return self._deny(403, "ingress_denied")
+        if self.command != REVERSE_ROUTES[path]:
+            return self._deny(405, "method_not_allowed")
+        if url.query or url.path != path:
+            raise ValueError("Unexpected ephemeral target")
+        self.close_connection = True
+        if hub.demo_mode:
+            return self._deny(409, "ephemeral_disabled_in_demo")
+        if path == WORKER:
+            invite = self._one("X-HyperADE-Invite")
+            owner = False
+            if invite is None and (normal := self._ingress(hub)) is not None:
+                owner = self._owner(normal, normal.is_loopback and accepts(srv.token, self._one(HEADER_TOKEN)))
+            return self._send(hub.ephemeral.download(invite, str(peer), owner=owner))
+        self._require_json()
+        if path == EPHEMERAL_API + "connect":
+            return self._send(hub.ephemeral.connect(self._body(hub.ephemeral.body_limit(path, None)), str(peer)))
+        fields = (HEADER_SESSION_ID, HEADER_TIMESTAMP, MESH_NONCE, HEADER_MAC)
+        headers = {key: self._one(key) for key in fields}
+        # Only here, normalize the ephemeral API spelling to the mesh verifier's field.
+        nonce = self._one("X-HyperADE-Nonce")
+        if nonce is not None:
+            if headers[MESH_NONCE] is not None:
+                raise ValueError("Duplicate ephemeral nonce")
+            headers[MESH_NONCE] = nonce
+        if any(not value for value in headers.values()):
+            return self._deny(401, "invalid_session")
+        if path != EPHEMERAL_API + "reply":
+            return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
+                path, headers[HEADER_SESSION_ID]))))
+        if not srv.ephemeral_replies.acquire(blocking=False):
+            return self._deny(429, "ephemeral_replies_busy")
+        try:
+            return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
+                path, headers[HEADER_SESSION_ID]))))
+        finally:
+            srv.ephemeral_replies.release()
+
+    def _require_json(self):
+        if self._one("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
+            raise AdapterError(415, "unsupported_media", "Expected application/json")
+
     def _handle(self):
         srv, hub = self.server, self.server.gateway
         try:
@@ -167,6 +242,8 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
+            if path in REVERSE_ROUTES:
+                return self._ephemeral(path, url)
             peer = self._ingress(hub)
             if peer is None:
                 return self._deny(403, "ingress_denied")
@@ -199,14 +276,22 @@ class Handler(BaseHTTPRequestHandler):
                         return self._deny(401, "invalid_ticket")
                     return self._send((302, {"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                              "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
-            cookie = SimpleCookie(self._one("Cookie", ""))
-            if loop:
-                authorized = token or (COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value))
-            else:
-                authorized = hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
-            if not authorized:
-                return self._deny(401, "authentication_required")
-            return self._dispatch(method, path, url)
+            compute = COMPUTE_ROUTE.fullmatch(path)
+            candidate = None
+            if (compute and path == url.path and not url.query
+                    and compute[2].startswith("v1/") and self.command == COMPUTE_METHODS[compute[2]]):
+                auth = self._one("Authorization", "")
+                scheme, _, bearer = auth.partition(" ")
+                if scheme.lower() == "bearer":
+                    if not loop:
+                        return self._deny(401, "authentication_required")
+                    candidate = bearer
+            scoped = None
+            if not self._owner(peer, token):
+                if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
+                    return self._deny(401, "authentication_required")
+                scoped = candidate
+            return self._dispatch(method, path, url, scoped=scoped)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
         except (AdapterError, DropError) as exc:
@@ -218,10 +303,24 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             self._deny(502, "request_failed")
 
-    def _dispatch(self, method, path, url):
+    def _dispatch(self, method, path, url, *, scoped=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
+        if path.startswith("/api/compute/"):
+            match = COMPUTE_ROUTE.fullmatch(path)
+            if not match or method != COMPUTE_METHODS[match[2]] or url.query or url.path != path:
+                return self._deny(404, "not_found")
+            if method == "POST":
+                self._require_json()
+            raw = self._body(CHAT_LIMIT if match[2] == "v1/chat/completions" else 16384) if method == "POST" else b""
+            return self._send(hub.ephemeral.compute(match[1], match[2], raw, bearer=scoped))
+        if path == INVITE and method == "POST":
+            if url.query or url.path != path:
+                return self._deny(400, "invalid_request")
+            if self._length():
+                self._require_json()
+            return self._send(hub.ephemeral.invite(object_body(self._body(16384) or b"{}")))
         parts = path.split("/", 5)
         node_extension = len(parts) >= 5 and parts[1:3] == ["api", "nodes"] and parts[4] == "ext"
         if path.startswith(("/api/ext/", "/api/ext-assets/")) or node_extension:
@@ -358,8 +457,16 @@ class Handler(BaseHTTPRequestHandler):
         if separator:
             raise AdapterError(400, "invalid_request", "Unexpected drop chunk query")
         session_id, offset, length = chunk_args(headers)
+        if isinstance(node, EphemeralNode):
+            if length > CHUNK_LIMIT:
+                raise DropError(413, "Chunk exceeds ephemeral limit")
+            declared = self._one("X-HyperADE-Content-SHA256")
+            if declared is not None:
+                if not re.fullmatch(r"[0-9a-f]{64}", declared):
+                    raise ValueError("Invalid chunk digest")
+                headers["X-HyperADE-Content-SHA256"] = declared
         source = ChunkInput(self.rfile, self.connection, length)
-        if not isinstance(node, RemoteNode):
+        if not isinstance(node, (RemoteNode, EphemeralNode)):
             result = node.request(method, target, headers, source)
             if source.remaining:
                 self.close_connection = True
@@ -380,7 +487,11 @@ class Handler(BaseHTTPRequestHandler):
                 block = source.read()
                 stream.write(block)
                 digest.update(block)
-            content_hash = headers["X-HyperADE-Content-SHA256"] = digest.hexdigest()
+            content_hash = digest.hexdigest()
+            if (isinstance(node, EphemeralNode) and "X-HyperADE-Content-SHA256" in headers
+                    and not hmac.compare_digest(headers["X-HyperADE-Content-SHA256"], content_hash)):
+                raise DropError(400, "Chunk digest does not match")
+            headers["X-HyperADE-Content-SHA256"] = content_hash
             metadata = encode_json({"session_id": session_id, "offset": offset, "length": length,
                                     "content_sha256": content_hash})
             return node.request(method, target, headers, stream,

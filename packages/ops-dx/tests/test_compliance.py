@@ -1,7 +1,9 @@
 """Exercise the release budget using an isolated synthetic Vite build."""
 
+import ast
 import importlib.util
 import json
+import os
 import re
 import unittest
 from contextlib import redirect_stdout
@@ -18,6 +20,22 @@ SPEC.loader.exec_module(audit)
 
 
 class ReleaseMetadataTests(unittest.TestCase):
+    def test_setuptools_search_roots_cover_all_packages(self):
+        project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        section = re.search(r"(?ms)^\[tool\.setuptools\.packages\.find\]$(.*?)(?=^\[|\Z)", project)
+        self.assertIsNotNone(section, "Missing setuptools package discovery")
+        where = re.search(r"(?m)^[ \t]*where[ \t]*=[ \t]*(\[[^\]]*\])", section[1])
+        self.assertIsNotNone(where, "Missing setuptools where list")
+        configured = set(ast.literal_eval(where[1]))
+        discovered = set()
+        for folder, dirs, files in os.walk(ROOT / "packages"):
+            dirs[:] = [name for name in dirs if name not in audit.SKIP]
+            path = Path(folder)
+            if path.name.startswith("hyperade_") and "__init__.py" in files:
+                discovered.add(path.parent.relative_to(ROOT).as_posix())
+                dirs.clear()  # Nested modules already belong to their top-level package.
+        self.assertFalse(discovered - configured, f"Missing setuptools roots: {sorted(discovered - configured)}")
+
     def test_product_versions_match_without_changing_wire_versions(self):
         from hyperade_hub_gateway import __version__ as hub_version
         from hyperade_node_agent import __version__ as node_version

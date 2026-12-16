@@ -26,6 +26,7 @@ where = [
     "packages/adapters/pi-rpc",
     "packages/node-agent",
     "packages/hub-gateway",
+    "packages/ephemeral-worker",
     "packages/notify",
     "packages/git-diff",
     "packages/qr-svg",

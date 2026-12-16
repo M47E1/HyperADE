@@ -8,6 +8,7 @@ _TYPES = {
     "turn.approval_required": ("Approval required", "warning"),
     "node.offline": ("Node offline", "warning"),
     "node.online": ("Node online", "info"),
+    "ephemeral.expiring": ("Ephemeral node expiring", "warning"),
 }
 
 

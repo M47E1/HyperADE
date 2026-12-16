@@ -11,6 +11,8 @@ const DesktopCloud = lazy(() => import('../DesktopCloud').then(m => ({ default: 
 const MobileHome = lazy(() => import('../MobileHome').then(m => ({ default: m.MobileHome })));
 const QrModal = lazy(() => import('./QrModal'));
 const PairModal = lazy(() => import('./PairModal'));
+const ColabModal = lazy(() => import('./ColabModal'));
+const ComputeModal = lazy(() => import('./ComputeModal'));
 
 function LiveClock() {
   const [time, setTime] = useState(() => new Date());
@@ -50,6 +52,8 @@ export default function TopologyView() {
     try { localStorage.setItem('hyperade-topo-view', next); } catch { /* Storage can be unavailable. */ }
   };
   const [discovering, setDiscovering] = useState(false);
+  const [colabOpen, setColabOpen] = useState(false);
+  const [computeNode, setComputeNode] = useState('');
   const [notice, setNotice] = useState('');
   const [qrOpen, setQrOpen] = useState(false);
 
@@ -73,7 +77,7 @@ export default function TopologyView() {
       {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
         {view === 'cloud'
           ? <DesktopCloud {...props} onSelectHost={id => { focusFleetNode(id); setView('board'); }}/>
-          : <DesktopBoard {...props} onQr={() => setQrOpen(true)} pairOpen={discovering}/>}
+          : <DesktopBoard {...props} onQr={() => setQrOpen(true)} onColab={() => setColabOpen(true)} onCompute={setComputeNode} pairOpen={discovering}/>}
         <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label="拓扑视图切换">
           <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>板状</button>
           <button type="button" aria-pressed={view === 'cloud'} onPointerEnter={() => void import('../DesktopCloud').catch(() => {})}
@@ -86,7 +90,10 @@ export default function TopologyView() {
       <span>OPEN CORE // MESH · {data.online}/{data.nodes.length} ONLINE</span>
       <span>Hyper ADE　·　v0.3.6</span>
     </footer>}
-    {discovering && <Suspense fallback={null}><PairModal close={() => setDiscovering(false)} onNotice={setNotice}/></Suspense>}
+    {discovering && <Suspense fallback={null}><PairModal close={() => setDiscovering(false)} onNotice={setNotice}
+      onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/></Suspense>}
+    {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setNotice}/></Suspense>}
+    {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
     {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
   </section>;
 }

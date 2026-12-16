@@ -36,6 +36,7 @@ WAVE1 = {
     "artifact-sandbox": "hyperade_artifact_sandbox",
     "notify": "hyperade_notify", "git-diff": "hyperade_git_diff",
     "qr-svg": "hyperade_qr",
+    "ephemeral-worker": "hyperade_ephemeral_worker",
 }
 OPTIONAL_LOCAL_IMPORTS = {
     Path("packages/mesh-auth/hyperade_mesh_auth/ed25519.py"): {"cryptography"},

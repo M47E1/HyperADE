@@ -9,6 +9,7 @@ const EVENTS: [NotifyEventType, string][] = [
   ['turn.failed', '回合失败'],
   ['node.online', '节点上线'],
   ['node.offline', '节点离线'],
+  ['ephemeral.expiring', '临时云算力即将到期'],
 ];
 const TYPES: [NotifyChannelType, string][] = [
   ['feishu', '飞书机器人'], ['dingtalk', '钉钉机器人'], ['wecom', '企业微信'],

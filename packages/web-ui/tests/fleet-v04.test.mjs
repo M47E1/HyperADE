@@ -131,9 +131,17 @@ test('meshGraph upgrades to 360-degree polar fleet for N>=3 with ephemeral dashe
   assert.ok(g.edges.some(e => e.a === 'host/lan-1' && e.b === 'host/colab-1' && e.arc));
 });
 
-test('all new Wave 4B stylesheets enforce zero Left Accent Borders', async () => {
-  for (const file of ['board.css', 'mobileFleet.css', 'cloud.css', 'ops.css', 'controls.css']) {
+test('all new Wave 4B/4C stylesheets enforce zero Left Accent Borders and Wave 4C modals wire expected routes', async () => {
+  for (const file of ['board.css', 'mobileFleet.css', 'cloud.css', 'ops.css', 'controls.css', 'views/colab.css']) {
     const css = await readFile(new URL('../src/' + file, import.meta.url), 'utf8');
     assert.doesNotMatch(css, /\bborder-(?:left|inline-start)\b/i, file);
   }
+  const notify = await readFile(new URL('../src/views/NotifyPanel.tsx', import.meta.url), 'utf8');
+  assert.match(notify, /'ephemeral\.expiring'/);
+  const colab = await readFile(new URL('../src/views/ColabModal.tsx', import.meta.url), 'utf8');
+  assert.match(colab, /\/api\/mesh\/ephemeral-invite/);
+  assert.match(colab, /archived_ephemeral/);
+  const compute = await readFile(new URL('../src/views/ComputeModal.tsx', import.meta.url), 'utf8');
+  assert.match(compute, /\/api\/compute\/\$\{encodeURIComponent\(nodeId\)\}\/snippet/);
+  assert.match(compute, /\/api\/compute\/\$\{encodeURIComponent\(nodeId\)\}\/bind/);
 });
