@@ -9,8 +9,7 @@ import { Emblem } from './hud';
 import { useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
 import { Activity, ChatIcon, Check, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
-import { PaletteIcon } from './openIcons';
-import { changeDemo, connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
+import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
 import type { CoreTab, Preset, Tab } from './types';
@@ -21,7 +20,7 @@ const routes = {
   topology: { label: '多机拓扑图', short: '拓扑', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
   commander: { label: '总指挥', short: '总指挥', icon: CmdIcon, view: lazy(() => import('./views/CommanderView')) },
   drop: { label: '文件传输口', short: '传文件', icon: Send, view: lazy(() => import('./views/DropView')) },
-  theme: { label: '主题外观', icon: PaletteIcon, view: lazy(() => import('./views/ThemeView')) },
+  theme: { label: '外观与扩展', short: '扩展', icon: Emblem, view: lazy(() => import('./views/ThemeView')) },
 };
 
 class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?: boolean }> {
@@ -71,10 +70,13 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
 }
 
 export function navLayout(slots: readonly NavSlot[], compact: boolean) {
-  const reserved = [...slots, ...Array<null>(Math.max(0, 2 - slots.length)).fill(null)];
-  return compact
-    ? ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)] as const
-    : ['topology', 'commander', ...reserved, 'drop'] as const;
+  if (compact) {
+    const reserved = [...slots, ...Array<null>(Math.max(0, 2 - slots.length)).fill(null)];
+    return ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)] as const;
+  }
+  return slots.length === 0
+    ? ['topology', 'commander', 'drop', null, null] as const
+    : ['topology', 'commander', ...slots, 'drop', null] as const;
 }
 
 export default function App() {
@@ -86,7 +88,6 @@ export default function App() {
   const connection = useStore(state => state.connection);
   const switching = useStore(state => state.switching);
   const epoch = useStore(state => state.epoch);
-  const writes = useStore(state => state.writes);
   const meshError = useStore(state => state.meshError);
   const modeError = useStore(state => state.modeError);
   const pending = useStore(state => state.pendingApprovals);
@@ -155,7 +156,6 @@ export default function App() {
     post(preset === 'light' ? 'theme:light' : 'theme:dark');
   }, [preset]);
 
-
   useEffect(() => {
     const style = document.documentElement.style;
     if (wallpaper) style.setProperty('--art', 'url("' + wallpaper + '")');
@@ -179,10 +179,15 @@ export default function App() {
 
   const nav = (compact = false) => {
     const items = navLayout(navSlots, compact);
+    let activeMarked = false;
     return <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label="主页面">
       {items.map((item, index) => {
-        if (!item) return <ExtensionPlaceholder key={'empty-' + index} variant={compact ? 'mobile' : 'nav'}/>;
+        if (!item) {
+          const isCurrent = tab === 'theme' && !activeMarked;
+          if (isCurrent) activeMarked = true;
+          return <ExtensionPlaceholder key={'empty-' + index} variant={compact ? 'mobile' : 'nav'} active={isCurrent}/>;
+        }
         if (typeof item !== 'string') {
           const { key, ext, slot } = item;
           return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
@@ -206,7 +211,7 @@ export default function App() {
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>跳到正文</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
-      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper<span>ADE</span></b><small>v0.3.5</small></a>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.3.5</small></a>
       {!mobile && nav()}
       <div class="top-right">
         <div class="theme-switch" role="group" aria-label="主题预设">
@@ -214,9 +219,7 @@ export default function App() {
             aria-label={presets[id].label} title={presets[id].label} aria-pressed={id === preset} disabled={!ready || switching || themeBusy}
             onClick={() => void chooseTheme(id)}>{preset === id && <Check size={10}/>}</button>)}
         </div>
-        <a class="appearance-button" href="#theme" title="外观与扩展" aria-label="外观与扩展" aria-current={tab === 'theme' ? 'page' : undefined}><PaletteIcon/></a>
-        <button type="button" class="demo-toggle" aria-pressed={demo} disabled={!ready || switching || writes > 0}
-          onClick={() => void changeDemo()}>LIVE DEMO <b>{switching ? '…' : demo ? 'ON' : 'OFF'}</b></button>
+        {mobile && navSlots.length >= 2 && <ExtensionPlaceholder variant="top" title="外观与扩展设置" active={tab === 'theme'}/>}
       </div>
       <WindowControls/>
     </header>

@@ -2,20 +2,18 @@ import { lazy, memo, Suspense } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
-import { AgentIcon, SendIcon, StopIcon } from '../openIcons';
+import { Sparkles, Square, X } from '../icons';
+import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Paperclip, Plus, RefreshCw, Search } from '../IconsExtra';
 import { Art } from '../Art';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
-import { RefreshCw } from '../IconsExtra';
 import '../ops.css';
 import '../replyReader.css';
-import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
+import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../ui';
-import { SegDigits } from './SegDigits';
-import { nodeIsOnline, observeThreadList, observedRunning, telemetry } from '../state';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { ReplyReader } from '../ReplyReader';
 
@@ -25,7 +23,6 @@ const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.ada
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
 const modelFallback = new Map<string, ModelChoice>();
-const quickPrompts = ['继续', '总结改动', '跑测试', '查原因'];
 
 function readChoice(key: string): ModelChoice {
   try {
@@ -34,6 +31,17 @@ function readChoice(key: string): ModelChoice {
   } catch { /* Storage can be unavailable. */ }
   return modelFallback.get(key) ?? { model: '', effort: '' };
 }
+
+function relativeTime(iso?: string) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const m = Math.max(0, (Date.now() - ts) / 60000);
+  return m < 1 ? '刚刚' : m < 60 ? Math.floor(m) + '分钟前' : m < 1440 ? Math.floor(m / 60) + '小时前' : Math.floor(m / 1440) + '天前';
+}
+
+const shortAdapter = (id: string, displayName?: string) =>
+  id === 'agy-acp' ? 'Agy' : id === 'claude-code' ? 'Claude' : id === 'codex' ? 'Codex' : agentDisplay(id, displayName);
 
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
@@ -86,13 +94,16 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
   </form>;
 }
 
-function AgentPane({ target, selection, epoch, offline, agent }: {
+function AgentPane({ target, selection, epoch, offline, agent, node, roster }: {
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
+  node: ReturnType<typeof getState>['nodes'][number];
+  roster: ReturnType<typeof getState>['nodes'];
 }) {
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
   const knownRunning = useStore(state => observedRunning(state, key));
   const demo = useStore(state => state.demo);
+  const pendingCount = useStore(state => state.pendingApprovals);
   const recovery = useStore(state => state.recovery);
   const listRevision = useStore(state => getListRevision(state, target));
   const [page, setPage] = useState<ThreadsPage>();
@@ -114,6 +125,8 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const [draft, setDraft] = useState('');
   const [showChat, setShowChat] = useState(Boolean(selection.thread));
   const [byProject, setByProject] = useState(false);
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
   const [busy, setBusy] = useState('');
@@ -128,7 +141,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const retryId = useRef<{ context: string; id: string; seq?: number }>();
   const projectDialog = useRef<HTMLDialogElement>(null);
   const projectForm = useRef<HTMLFormElement>(null);
-  const fileInput = useRef<HTMLInputElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
   const feed = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
@@ -143,6 +156,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const capabilities = { ...agent?.capabilities, ...health?.capabilities };
   const supportsModels = capabilities.models === true;
   const label = agentDisplay(target.adapter, agent?.display_name);
+  const accent = spriteFamily(target.adapter)[1];
   const model = supportsModels && catalog?.models.some(row => row.id === choice.model) ? choice.model : '';
   const efforts = supportsModels ? catalog?.models.find(row => row.id === (model || catalog.default_model))?.efforts ?? [] : [];
   const effort = efforts.includes(choice.effort) ? choice.effort : '';
@@ -252,18 +266,19 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     finally { end?.(); lock.current = false; setBusy(''); }
   }
 
+  const wsName = (id?: string | null) => workspaces.find(w => w.id === id)?.name || '';
   const listed = useMemo(() => page?.threads.filter(row => (!selection.workspace || row.workspace_id === selection.workspace) &&
-    `${row.title} ${row.preview ?? ''}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())),
-    [page, selection.workspace, search]);
+    `${row.title} ${row.preview ?? ''} ${wsName(row.workspace_id)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())),
+    [page, selection.workspace, search, workspaces]);
   const groups = useMemo(() => {
-    const rows = new Map<string, NonNullable<typeof listed>>();
+    const map = new Map<string, NonNullable<typeof listed>>();
     for (const row of listed ?? []) {
       const id = byProject ? row.workspace_id ?? '' : '';
-      let group = rows.get(id);
-      if (!group) rows.set(id, group = []);
+      let group = map.get(id);
+      if (!group) map.set(id, group = []);
       group.push(row);
     }
-    return [...rows];
+    return [...map];
   }, [listed, byProject]);
   const listedThread = useMemo(() => page?.threads.find(row => row.id === thread), [page, thread]);
   const running = Boolean(thread && knownRunning);
@@ -272,12 +287,17 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
   const unavailable = offline || (agent?.online ?? health?.online) === false;
   const blocked = Boolean(busy) || unavailable;
   const canControl = running && !blocked && Boolean(live.detail);
-  const choose = (next: string) => { setShowChat(true); if (next !== thread) selectCommander({ ...selection, thread: next }); };
+  const choose = (next: string, ws = selection.workspace) => {
+    setShowChat(true);
+    if (next !== thread || ws !== selection.workspace) selectCommander({ ...selection, workspace: ws, thread: next });
+  };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
   const activeWorkspaceId = thread
     ? (live.detail?.workspace_id || '')
     : (selection.workspace || (workspaces.length === 1 ? workspaces[0].id : ''));
+  const activeWorkspaceName = wsName(activeWorkspaceId);
+
   useEffect(() => {
     const consume = () => {
       const incoming = takeHandoffs(target.node, target.adapter);
@@ -397,148 +417,228 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     });
   }
 
+  const renderThreadRow = (row: NonNullable<typeof listed>[number]) => {
+    const projectTag = !byProject ? wsName(row.workspace_id) : '';
+    return <button key={row.id} type="button" class="cmd-row" disabled={Boolean(busy)}
+      aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
+      <span class="cmd-row-top">
+        <strong>{row.title || '未命名会话'}</strong>
+        {row.running && <small class="cmd-row-running"><i aria-hidden="true"/>运行中</small>}
+        <small>{relativeTime(row.updated_at)}</small>
+      </span>
+      <span class="cmd-row-sub">
+        {projectTag && <em class="cmd-proj-tag">{projectTag}</em>}
+        <span class="cmd-row-preview">{row.preview || '打开查看对话'}</span>
+      </span>
+    </button>;
+  };
+
   return <>
-    <div class={showChat ? 'commander war-deck chat-open' : 'commander war-deck'} data-chat={showChat ? 'true' : 'false'}>
-      <aside class="panel history cmd-index stack">
-        <div class={running ? 'cmd-hero is-active' : 'cmd-hero'}><Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
-          <div class="cmd-hero-copy"><small>/// ACTIVE CHANNEL</small><strong>{label}</strong><span class="muted">{unavailable ? '代理离线' : '会话与项目'}</span></div></div>
-        <div class="field"><label for="commander-workspace">工作区</label>
-          <div class="row workspace-tools">
-            <select id="commander-workspace" value={selection.workspace} disabled={Boolean(busy)} onChange={event => selectCommander({ ...selection, workspace: event.currentTarget.value, thread: '' })}>
-              <option value="">全部 / 默认工作区</option>
-              {workspaces.map(workspace => <option key={workspace.id} value={workspace.id}>{workspace.name}</option>)}
-            </select>
-            {capabilities.workspaces && <button type="button" disabled={blocked} onClick={openProject}>+ 新建项目</button>}
-            {activeWorkspaceId && <button type="button" onClick={() => setDiffOpen(true)}>Git 变更</button>}
+    <div class={showChat ? 'commander war-deck chat-open' : 'commander war-deck'}
+      data-chat={showChat ? 'true' : 'false'} style={{ '--unit': accent }}>
+      <aside class="cmd-index">
+        <div class={'cmd-hero' + (running || thread ? ' is-active' : '')}>
+          <Art family={target.adapter} expression={running ? 'full' : undefined} className="cmd-hero-art"/>
+          <div class="cmd-hero-copy">
+            <small>CMD // {target.adapter.toUpperCase()}</small>
+            <strong>{node.name} · {label}</strong>
+          </div>
+          <div class="cmd-quota">
+            <RefreshButton className="cmd-icon-btn" aria-label="刷新线程" title="只读刷新，不重发消息"
+              onClick={() => setListRefresh(v => v + 1)}><RefreshCw size={15}/></RefreshButton>
           </div>
         </div>
-        {workspaceError && <Notice error>{workspaceError}</Notice>}
-        <div class="thread-group stack">
-          <div class="cmd-viewbar row wrap" role="group" aria-label="会话视图">
-            <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}>最近</button>
-            <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}>按项目</button>
+        <header class="cmd-heading">
+          <div class="cmd-switches">
+            <SegmentedSwitch kind="engine" label="指挥引擎" accent={accent}
+              active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
+              {node.adapters.map(({ id, display_name }) => <button key={id} type="button" aria-pressed={id === target.adapter}
+                onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                {shortAdapter(id, display_name)}
+              </button>)}
+            </SegmentedSwitch>
+            {roster.length > 1 && <SegmentedSwitch kind="host" label="指挥设备"
+              active={Math.max(0, roster.indexOf(node))} count={roster.length}>
+              {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
+                onClick={() => {
+                  if (row.id === node.id) return;
+                  const next = row.adapters.find(entry => entry.id === target.adapter && entry.online !== false)
+                    ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
+                  selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
+                }}><i aria-hidden="true"/>{row.name}</button>)}
+            </SegmentedSwitch>}
           </div>
-          <input type="search" aria-label="筛选会话" placeholder="搜索会话…" value={search}
-            onInput={event => setSearch(event.currentTarget.value)}/>
-          <div class="row spread history-tools">
-            <button type="button" disabled={Boolean(busy)} onClick={() => choose('')} class={!thread ? 'selected' : ''}>新会话</button>
-            <RefreshButton onClick={() => setListRefresh(value => value + 1)}><RefreshCw size={13}/>刷新列表</RefreshButton>
-          </div>
-          {listError ? <Notice error>{listError}</Notice> : !page ? <p class="muted">正在读取会话…</p> : null}
-          <div class="thread-list cmd-threads">
-            {groups.map(([id, group]) => <div class="thread-rows" key={id}>
-              {byProject && <h3>{workspaces.find(workspace => workspace.id === id)?.name || (id ? '其他项目' : '未归档')}</h3>}
-              {group.map(row => <button key={row.id} type="button" disabled={Boolean(busy)} aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
-              <strong>{row.title || '未命名会话'}</strong>
-              {row.preview && <small>{row.preview}</small>}
-            </button>)}</div>)}
-            {listed?.length === 0 && <p class="muted">没有匹配的会话。</p>}
-          </div>
-          {page?.next_cursor != null && <button type="button" disabled={more} onClick={() => void loadMore()}>{more ? '加载中…' : '加载更多'}</button>}
+        </header>
+        <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
+          {!searchOpen
+            ? <button type="button" class="cmd-new" disabled={Boolean(busy)} onClick={() => choose('')}><Plus size={15}/><span>今天你要构筑什么吗</span></button>
+            : <div class="cmd-search-wrap"><Search size={14} aria-hidden="true"/><input ref={searchInput} class="cmd-search" type="search"
+                aria-label="搜索线程" placeholder="搜索标题、项目或内容…" value={search}
+                onInput={e => setSearch(e.currentTarget.value)}
+                onKeyDown={e => { if (e.key === 'Escape') { setSearchOpen(false); setSearch(''); } }}/></div>}
+          <button type="button" class="cmd-find" aria-expanded={searchOpen} aria-label={searchOpen ? '关闭搜索' : '搜索线程'}
+            onClick={() => { const next = !searchOpen; setSearchOpen(next); setSearch(''); if (next) requestAnimationFrame(() => searchInput.current?.focus()); }}>
+            {searchOpen ? <X size={16}/> : <Search size={16}/>}
+          </button>
+        </div>
+        <div class="cmd-viewbar" role="group" aria-label="线程分组方式">
+          <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>最近活跃</button>
+          <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}><FolderKanban size={12}/>按项目</button>
+          {pendingCount > 0 && <span class="cmd-row-alert">待响应 {pendingCount}</span>}
+          <small>{listed?.length ?? 0} 条</small>
+        </div>
+        {workspaceError && <p class="cmd-live-err" role="status">{workspaceError}</p>}
+        {listError && <p class="cmd-live-err" role="status">{listError}</p>}
+        <div class="cmd-threads">
+          {!page && !listError && <p class="cmd-empty-list">正在读取会话…</p>}
+          {page && listed?.length === 0 && <p class="cmd-empty-list">{search ? '没有匹配的线程' : unavailable ? `${node.name} ${label} 当前离线` : '暂无线程，点击上方新建'}</p>}
+          {!byProject ? (listed ?? []).map(renderThreadRow) : groups.map(([gid, group]) => {
+            const title = wsName(gid) || (gid ? '其他项目' : '默认工作区');
+            const isClosed = Boolean(collapsed[gid]);
+            return <div key={gid || '_default'} class="cmd-group">
+              <div class="cmd-group-head">
+                <button type="button" class="cmd-group-toggle" aria-expanded={!isClosed}
+                  onClick={() => setCollapsed(c => ({ ...c, [gid]: !c[gid] }))}>
+                  {isClosed ? <ChevronRight size={13}/> : <ChevronDown size={13}/>}
+                  <strong>{title}</strong>
+                  <span>{group.length}</span>
+                </button>
+                <button type="button" class="cmd-group-new" aria-label={'在 ' + title + ' 新建线程'} title={'在 ' + title + ' 新建线程'}
+                  disabled={Boolean(busy)} onClick={() => choose('', gid)}><Plus size={14}/></button>
+              </div>
+              {!isClosed && <div class="cmd-group-list">{group.map(renderThreadRow)}</div>}
+            </div>;
+          })}
+          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} onClick={openProject}><Plus size={12}/>新建项目</button>}
+          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} onClick={() => void loadMore()}>{more ? '加载中…' : '加载更多线程'}</button>}
         </div>
       </aside>
-      <section class="panel conversation cmd-chat" aria-label="消息区">
-        <header class="row spread conversation-header"><button class="cmd-back" type="button" onClick={() => setShowChat(false)}>‹ 返回</button>
-          <h2 class="cmd-chat-title">{live.detail?.title || listedThread?.title || (thread ? '会话详情' : '新会话')}</h2>
-          {demo && <span class="badge chat-demo">LIVE DEMO</span>}
-          <span class="badge"><i class={running && !unavailable ? 'dot online' : 'dot'}/>{unavailable ? '代理离线' : running ? '运行中' : (health?.online ?? agent?.online) === true ? '在线 · 待命' : '状态未知'}</span>
+      <article class="cmd-chat" aria-label="消息区"
+        onDragOver={event => {
+          if (!event.dataTransfer?.types.includes('Files')) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = canAttach ? 'copy' : 'none';
+        }}
+        onDrop={event => {
+          const files = Array.from(event.dataTransfer?.files ?? []);
+          if (!files.length) return;
+          event.preventDefault();
+          void addFiles(files);
+        }}>
+        <header class="conversation-header">
+          <button class="cmd-back" type="button" aria-label="返回线程列表" onClick={() => setShowChat(false)}><ArrowLeft size={17}/></button>
+          <div class="cmd-chat-title">
+            <h3>{live.detail?.title || listedThread?.title || (thread ? '会话详情' : `新建 ${node.name} ${label} 线程`)}</h3>
+            <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? ' · 模拟' : ''}</small>
+          </div>
+          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>Git 变更</button>}
+          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? '离线' : running ? '运行中' : (health?.online ?? agent?.online) === true ? '在线' : '未确认'}</span>
         </header>
         <div class="cmd-turns" ref={feed} onScroll={event => {
           const box = event.currentTarget;
           pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
         }}>
-          {detailError && <div class="row wrap"><Notice error>{detailError}</Notice>
-            <button type="button" onClick={() => setDetailRefresh(value => value + 1)}>重试读取消息</button>
+          {detailError && <div class="cmd-alert"><span role="alert">{detailError}</span>
+            <button type="button" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
           </div>}
-          {loading && !live.detail && <Notice>正在读取消息…</Notice>}
-          {!rows.length && !loading && !detailError && <div class="empty">{thread ? '还没有消息。' : '输入第一条指令，开启会话。'}</div>}
-          {rows.map((row, index) => <MessageRow key={key + ':' + index} streaming={running && index === rows.length - 1} role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
-          <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
-          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked} confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
-            await answerApproval(target, thread, approval.request_id, decision);
-            dismissApproval(key, approval.request_id, epoch);
-          })}/>)}
-          {live.error && <Notice error>{live.error}</Notice>}
-        </div>
-        <div class="cmd-dock"><form class="composer stack" onSubmit={event => { event.preventDefault(); send(); }}
-          onDragOver={event => {
-            if (!event.dataTransfer?.types.includes('Files')) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = canAttach ? 'copy' : 'none';
-          }}
-          onDrop={event => {
-            const files = Array.from(event.dataTransfer?.files ?? []);
-            if (!files.length) return;
-            event.preventDefault();
-            void addFiles(files);
-          }}>
-          <div class="compose-scroll stack">
-          {actionError && <Notice error>{actionError}</Notice>}
-          {mediaError && <Notice error>{mediaError}</Notice>}
-          <div class="row wrap quick-prompts" role="group" aria-label="快捷短语">
-            {quickPrompts.map(prompt => <button key={prompt} type="button" class="pill" disabled={blocked || (running && !steer)}
-              onClick={() => setDraft(value => value.trim() ? `${value}${/\s$/.test(value) ? '' : '\n'}${prompt}` : prompt)}>{prompt}</button>)}
-          </div>
-          <div class="cmd-input-wrap"><div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div><textarea rows={1} value={draft} aria-label="输入指令" placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : '输入指令…'}
-            aria-describedby={restart ? 'steer-restart-hint' : undefined}
-            disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
-            onPaste={event => {
-              if (!canAttach || !event.clipboardData) return;
-              const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
-              if (!images.length) return;
-              if (!event.clipboardData.getData('text/plain')) event.preventDefault();
-              void addFiles(images);
-            }}
-            onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/></div>
-          {!!attachments.length && <div class="row wrap" role="group" aria-label="已选附件">
-            {attachments.map(row => <button key={row.media_id} type="button" class="pill attachment-pill"
-              disabled={Boolean(busy)} title={row.name} aria-label={`移除附件 ${row.name}（${attachmentSize(row.size)}）`}
-              onClick={() => setMedia(old => old?.scope === scope ? { scope, rows: old.rows.filter(item => item.media_id !== row.media_id) } : old)}>
-              <span>{row.name}</span><small>{attachmentSize(row.size)}</small><span aria-hidden="true">×</span>
-            </button>)}
-          </div>}
-          {modelError && supportsModels && <small class="muted" role="status">未能读取模型列表：{modelError}</small>}
-          </div>
-          <div class="row spread wrap compose-actions">
-            <div class="row wrap composer-tools">
-              {capabilities.media && <>
-                <input ref={fileInput} type="file" multiple hidden onChange={event => {
-                  const files = Array.from(event.currentTarget.files ?? []);
-                  event.currentTarget.value = '';
-                  void addFiles(files);
-                }}/>
-                <button type="button" disabled={!canAttach} onClick={() => fileInput.current?.click()}
-                  title="也可拖放文件或粘贴图片">{uploading ? '上传中…' : '附件'}</button>
-              </>}
-              {supportsModels && catalog && <>
-                <select aria-label="模型" value={model} disabled={blocked || running} onChange={event => {
-                  const next = event.currentTarget.value;
+          {loading && !live.detail && <p class="cmd-caption">正在读取消息…</p>}
+          {!rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
+            <Art family={target.adapter} expression="full" className="war-watermark"/>
+            <Sparkles size={22}/>
+            <h3>今天你要构筑什么吗</h3>
+            <p>直接发给 {node.name} · {label}{capabilities.media ? '，支持拖放或粘贴最多 8 个图片与文件附件。' : '。'}</p>
+            {!thread && <label class="cmd-project">
+              <FolderKanban size={16}/><span>已有项目</span>
+              <select aria-label="选择已有项目" value={selection.workspace} disabled={Boolean(busy)}
+                onChange={e => selectCommander({ ...selection, workspace: e.currentTarget.value, thread: '' })}>
+                <option value="">{workspaces.length ? '默认工作区' : '默认工作区（暂无可选项目）'}</option>
+                {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+              </select>
+              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title="新建项目" aria-label="新建项目"
+                disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
+            </label>}
+            {supportsModels && catalog && !thread && <>
+              {efforts.length > 0 && <div class="cmd-effort" role="group" aria-label="思考深度">
+                {efforts.map(level => <button key={level} type="button" aria-pressed={(effort || catalog.models.find(r => r.id === (model || catalog.default_model))?.default_effort) === level}
+                  disabled={blocked || running} onClick={() => setModelChoice({ model, effort: level })}>{level}</button>)}
+              </div>}
+              {catalog.models.length > 1 && <label class="cmd-project cmd-model-pick">
+                <span>模型</span>
+                <select aria-label="模型" value={model} disabled={blocked || running} onChange={e => {
+                  const next = e.currentTarget.value;
                   const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
                   setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
                 }}>
                   <option value="">默认模型</option>
                   {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
                 </select>
-                <select aria-label="思考力度" value={effort} disabled={blocked || running || !efforts.length}
-                  onChange={event => setModelChoice({ model, effort: event.currentTarget.value })}>
-                  <option value="">默认力度</option>
-                  {efforts.map(level => <option key={level} value={level}>{level}</option>)}
-                </select>
-              </>}
+              </label>}
+            </>}
+          </div>}
+          {rows.map((row, index) => <MessageRow key={key + ':' + index} streaming={running && index === rows.length - 1}
+            role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
+          <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
+          {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
+            confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
+              await answerApproval(target, thread, approval.request_id, decision);
+              dismissApproval(key, approval.request_id, epoch);
+            })}/>)}
+          {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
+        </div>
+        <div class="cmd-dock">
+          {(actionError || mediaError) && <div class="cmd-alert">
+            <span role="alert">{actionError || mediaError}</span>
+            <button type="button" aria-label="关闭提示" onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
+          </div>}
+          {modelError && supportsModels && <small class="cmd-effort-hint" role="status">未能读取模型列表：{modelError}</small>}
+          {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label="已选附件">
+            {attachments.map(row => <span key={row.media_id} class="cmd-staged-chip" title={row.name}>
+              <em>{row.name}</em><small>{attachmentSize(row.size)}</small>
+              <button type="button" disabled={Boolean(busy)} aria-label={`移除附件 ${row.name}`}
+                onClick={() => setMedia(old => old?.scope === scope ? { scope, rows: old.rows.filter(item => item.media_id !== row.media_id) } : old)}>
+                <X size={12}/>
+              </button>
+            </span>)}
+          </div>}
+          <form onSubmit={event => { event.preventDefault(); send(); }}>
+            {capabilities.media && <label class="cmd-attach" title={uploading ? '上传中…' : '添加附件（支持拖放或粘贴图片）'}>
+              <Paperclip size={18}/>
+              <input type="file" multiple disabled={!canAttach} onChange={event => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                void addFiles(files);
+              }}/>
+            </label>}
+            <div class="cmd-input-wrap">
+              <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
+              <textarea rows={1} value={draft} aria-label="输入指令"
+                placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : `发给 ${node.name} · ${label}（Ctrl+Enter 发送）`}
+                aria-describedby={restart ? 'steer-restart-hint' : undefined}
+                disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
+                onPaste={event => {
+                  if (!canAttach || !event.clipboardData) return;
+                  const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
+                  if (!images.length) return;
+                  if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+                  void addFiles(images);
+                }}
+                onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
             </div>
-            <div class="row wrap">
-              {running && <button type="button" disabled={!canControl} onClick={() => {
+            <div class="compose-actions row">
+              {running && <button type="button" class="cmd-stop" aria-label="停止本轮" title="停止" disabled={!canControl} onClick={() => {
                 if (canControl && isCurrent()) void act('stop', async () => {
                   await controlSelectedTurn(target, thread, 'stop');
                   await syncAfterControl();
                 });
-              }}><StopIcon/>停止</button>}
-              <button type="submit" class="primary" disabled={!canSend}><SendIcon/>{busy === 'send' || busy === 'steer' ? '发送中…' : running ? '中途引导' : '发送'}</button>
+              }}><Square size={15}/></button>}
+              <button type="submit" aria-label={running ? '中途引导' : '发送'} title={running ? '中途引导' : '发送'} disabled={!canSend}>
+                <ArrowUp size={18}/>
+              </button>
             </div>
-          </div>
-          {restart ? <small id="steer-restart-hint">将中止本轮并携上下文续发</small> : <small>Ctrl / ⌘ + Enter 发送</small>}
-        </form></div>
-      </section>
+          </form>
+          {restart && <small id="steer-restart-hint" class="cmd-effort-hint">将中止本轮并携上下文续发</small>}
+        </div>
+      </article>
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
       onCancel={event => { if (lock.current) event.preventDefault(); }}>
@@ -564,7 +664,7 @@ function AgentPane({ target, selection, epoch, offline, agent }: {
     </dialog>
     {diffOpen && activeWorkspaceId && <Suspense fallback={null}>
       <GitDiffModal target={target} workspaceId={activeWorkspaceId}
-        workspaceName={workspaces.find(w => w.id === activeWorkspaceId)?.name} close={() => setDiffOpen(false)}/>
+        workspaceName={activeWorkspaceName} close={() => setDiffOpen(false)}/>
     </Suspense>}
     {artifact.modal}
   </>;
@@ -574,40 +674,14 @@ export default function CommanderView() {
   const nodes = useStore(state => state.nodes);
   const selection = useStore(state => state.selection);
   const epoch = useStore(state => state.epoch);
-  const online = useStore(state => telemetry(state).online);
-  const running = useStore(state => telemetry(state).running);
-  const pending = useStore(state => state.pendingApprovals);
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
   const agent = node?.adapters.find(entry => entry.id === adapter);
   const roster = nodes.filter(row => row.adapters.length);
-  return <section class="page commander-page stack">
-    <header class="war-banner">
-      {adapter && <Art family={adapter} className="war-banner-art"/>}
-      <div class="war-banner-copy"><small>/// COMMANDER</small><h2>作战总指挥</h2></div>
-      <div class="war-kpis">{([[online, '在线节点'], [running, '已观测运行'], [pending, '待审批']] as const).map(([value, label]) =>
-        <span key={label} class={label === '待审批' && value > 0 ? 'is-hot' : undefined}><small>{label}</small><SegDigits value={value}/></span>)}</div>
-    </header>
-    <div class="switches stack">
-      {!!roster.length && <div class="switch-row"><span class="eyebrow">节点</span><div class="switch-scroll">
-        <SegmentedSwitch kind="host" label="节点" active={Math.max(0,roster.indexOf(node!))} count={roster.length}>
-        {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node?.id}
-          onClick={() => {
-            if (row.id === node?.id) return;
-            const next = row.adapters.find(entry => entry.id === adapter && entry.online !== false)
-              ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
-            selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
-          }}>
-          <i class={nodeIsOnline(row) ? 'dot online' : 'dot'}/>{row.name}
-        </button>)}
-      </SegmentedSwitch></div></div>}
-      {node && <div class="switch-row"><span class="eyebrow">代理</span><div class="switch-scroll">
-        <SegmentedSwitch kind="engine" label="代理" accent={spriteFamily(adapter)[1]} active={Math.max(0,node.adapters.findIndex(entry => entry.id === adapter))} count={node.adapters.length}>
-        {node.adapters.map(({ id, online, display_name }) => <button key={id} type="button" aria-pressed={id === adapter} onClick={() => { if (id !== adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}><AgentIcon id={id}/>{agentDisplay(id, display_name)}{online === false ? ' · 离线' : ''}</button>)}
-      </SegmentedSwitch></div></div>}
-    </div>
-    {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection} epoch={epoch} offline={node.online === false} agent={agent}/>
+  return <section class="page commander-page">
+    {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
+        epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster}/>
       : <div class="empty panel">请先在 <a href="#topology">拓扑大屏</a> 中配对至少一个启用代理的节点。</div>}
   </section>;
 }

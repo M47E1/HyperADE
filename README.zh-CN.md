@@ -17,10 +17,7 @@
 </p>
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png" />
-    <img src="docs/hero-light.png" alt="HyperADE v0.3.5 斜切战情室桌面与移动端界面" width="100%" />
-  </picture>
+  <img src="docs/hero-dark.png" alt="HyperADE v0.3.5 斜切战情室桌面与移动端界面" width="100%" />
 </p>
 
 ---
@@ -60,7 +57,7 @@ flowchart LR
 | 维度 | HyperADE（v0.3.5 实测） | 重型方案参考 |
 | --- | --- | --- |
 | 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | [Docker 部署](https://docs.docker.com/learn/content/what-is-a-container/)需容器运行时与数百 MB 镜像 |
-| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.24 KiB** · 桌面板状 **55.62 KiB** · 手机拓扑 **56.99 KiB** · 桌面云状 **57.71 KiB**（全线 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需懒加载 |
+| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.13 KiB** · 桌面板状 **55.90 KiB** · 手机拓扑 **56.76 KiB** · 桌面云状 **57.44 KiB**（全线 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需懒加载 |
 | Windows 桌面便携包 | 完整绿色包（桌面壳 + 全部 18 个后端模块 + 前端 + 授权声明）共 **2.95 MiB**；`HyperADEShell.exe` 仅 **148.5 KiB** | [Electron](https://www.electronjs.org/docs/latest/) 常见 **~150+ MiB**（仅作量级参考，非同一应用对照） |
 | 组网控制面握手 | 纯标准库 RFC 8032 Ed25519 + RFC 7748 X25519 **1-RTT** 前向保密握手 **13.56 ms**（v0.2 基线，会话默认 **30 分钟**） | 零依赖纯标准库实现；如环境已装 `cryptography` 会自动加速 Ed25519 |
 | 组网数据面验签 | C 加速标准库 [HMAC-SHA256](https://docs.python.org/3.10/library/hmac.html#hmac.digest) **15.5 µs/次**（v0.2 基线，**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 与逐次 Ed25519 验签微基准对照 |

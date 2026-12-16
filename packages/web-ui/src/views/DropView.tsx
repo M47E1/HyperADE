@@ -1,23 +1,43 @@
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
+import type { CSSProperties } from '../kit';
 import { errorText, filesFromDrop, handoffDrop, MAX_MEDIA_SIZE, readRecent } from '../api';
 import { queueHandoff } from '../handoff';
-import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';import { CheckIcon, CloseIcon, UploadIcon } from '../openIcons';
-import { NodeIcon } from '../ui';
-import { getState, nodeAvailability, selectCommander, selectDrop, useStore } from '../state';
+import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';
+import { getState, nodeAvailability, nodeIsOnline, selectCommander, selectDrop, useStore } from '../state';
 import type { DropRecent } from '../types';
-import { Notice } from '../ui';
+import { Notice, themeAsset } from '../ui';
 import { useMedia } from '../kit';
-import { Activity, Send } from '../icons';
-import { ArrowLeftRight, ArrowUp, FolderOpen, RefreshCw, Files } from '../IconsExtra';
+import { Activity, Send, ShieldCheck, X } from '../icons';
+import { Archive, ArrowLeftRight, ArrowUp, CheckCircle2, ChevronRight, Cpu, FileText, Files, Film, FolderOpen, ImageIcon, Monitor, Music, Radio, RefreshCw, Search, UploadCloud } from '../IconsExtra';
 import { RefreshButton } from '../RefreshButton';
+import { SegmentedSwitch } from '../SegmentedSwitch';
 import { nodeRtt } from '../hud';
 import '../ops.css';
 import '../replyReader.css';
 
-function formatSize(bytes: number) {
-  return bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(2)} GiB` : bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(2)} MiB`
-    : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
+function splitSize(bytes: number): [string, string] {
+  let u = 0, v = Math.max(0, bytes);
+  while (v >= 1024 && u < 4) { v /= 1024; u++; }
+  return [String(+v.toFixed(u > 2 ? 2 : u > 0 ? 1 : 0)), ['B', 'KB', 'MB', 'GB', 'TB'][u]];
+}
+const formatSize = (bytes: number) => splitSize(bytes).join(' ');
+
+function FileMark({ name }: { name: string }) {
+  const ext = (name.includes('.') ? name.split('.').pop() || '' : '').toLowerCase();
+  if (['zip', 'rar', '7z', 'gz', 'tar'].includes(ext)) return <span class="f-mark" style={{ '--mark': '#c593ff' } as CSSProperties}><Archive size={17}/></span>;
+  if (['wav', 'flac', 'mp3', 'm4a', 'ogg'].includes(ext)) return <span class="f-mark" style={{ '--mark': '#ff8ac4' } as CSSProperties}><Music size={17}/></span>;
+  if (['png', 'webp', 'jpg', 'jpeg', 'gif', 'svg', 'psd'].includes(ext)) return <span class="f-mark" style={{ '--mark': '#75d4ff' } as CSSProperties}><ImageIcon size={17}/></span>;
+  if (['mp4', 'mov', 'webm', 'mkv'].includes(ext)) return <span class="f-mark" style={{ '--mark': '#fdaf85' } as CSSProperties}><Film size={17}/></span>;
+  if (['pdf', 'docx', 'doc', 'xlsx', 'csv', 'json', 'md', 'txt'].includes(ext)) return <span class="f-mark" style={{ '--mark': '#88acff' } as CSSProperties}><FileText size={17}/></span>;
+  return <span class="f-mark" style={{ '--mark': '#bfb0dc' } as CSSProperties}><Files size={17}/></span>;
+}
+
+function DeviceGlyph({ src, remote }: { src?: string | null; remote?: boolean }) {
+  const url = themeAsset(src);
+  const [failed, setFailed] = useState('');
+  const Glyph = remote ? Monitor : Cpu;
+  return <span>{url && failed !== url ? <img class="node-image" src={url} alt="" onError={() => setFailed(url)}/> : <Glyph size={22}/>}</span>;
 }
 
 export function airlockLabel(name?: string) {
@@ -33,38 +53,38 @@ export function airlockLabel(name?: string) {
   return (compact || chars.slice(0, 13).join('')) + '…';
 }
 
-function AirlockArt({source,target}:{source?:string;target?:string}){
- return <svg className="airlock-svg" width={310} height={172} viewBox="0 0 310 172" fill="none" aria-hidden="true">
-  <path d="M28 24H268L284 40V148H44L28 132Z" stroke="var(--hair)" strokeWidth="1" opacity=".55"/>
-  <path d="M22 38V20H40M290 134V152H272" stroke="var(--accent)" strokeWidth="1.6" opacity=".85"/>
-  <path d="M56 154H254M76 150V158M116 151V157M155 148V160M194 151V157M234 150V158" stroke="var(--cad)" strokeWidth="1.1" opacity=".5"/>
-  <g className="al-ring">
-   <circle cx="155" cy="86" r="54" stroke="var(--cad)" strokeWidth="1.1" strokeDasharray="18 8 4 8" opacity=".65"/>
-   <circle cx="155" cy="86" r="42" stroke="var(--accent)" strokeWidth="1.4" strokeDasharray="48 18 10 18" opacity=".8"/>
-  </g>
-  <path d="M125 56H179L189 66V116H135L125 106Z" fill="color-mix(in srgb,var(--accent) 13%,var(--panel))" stroke="var(--accent)" strokeWidth="1.4"/>
-  <path d="M135 64H174L181 71V108H142L135 101Z" stroke="var(--second)" strokeWidth="1" opacity=".65"/>
-  <g className="al-pulse">
-   <path d="M155 62L169 76H160V98H150V76H141Z" fill="var(--accent)"/>
-   <path d="M143 105H167" stroke="var(--in)" strokeWidth="2.2"/>
-  </g>
-  <path d="M46 86H106M204 86H264" stroke="var(--in)" strokeWidth="1.2" strokeDasharray="3 4" opacity=".72"/>
-  <polygon points="106,82 110,86 106,90 102,86" fill="var(--accent)"/>
-  <polygon points="204,82 208,86 204,90 200,86" fill="var(--in)"/>
-  <text x="45" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15">{airlockLabel(source)}</text>
-  <text x="265" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
- </svg>
+function AirlockArt({ source, target }: { source?: string; target?: string }) {
+  return <svg className="airlock-svg" width={310} height={172} viewBox="0 0 310 172" fill="none" aria-hidden="true">
+    <path d="M28 24H268L284 40V148H44L28 132Z" stroke="var(--hair)" strokeWidth="1" opacity=".55"/>
+    <path d="M22 38V20H40M290 134V152H272" stroke="var(--accent)" strokeWidth="1.6" opacity=".85"/>
+    <path d="M56 154H254M76 150V158M116 151V157M155 148V160M194 151V157M234 150V158" stroke="var(--cad)" strokeWidth="1.1" opacity=".5"/>
+    <g className="al-ring">
+      <circle cx="155" cy="86" r="54" stroke="var(--cad)" strokeWidth="1.1" strokeDasharray="18 8 4 8" opacity=".65"/>
+      <circle cx="155" cy="86" r="42" stroke="var(--accent)" strokeWidth="1.4" strokeDasharray="48 18 10 18" opacity=".8"/>
+    </g>
+    <path d="M125 56H179L189 66V116H135L125 106Z" fill="color-mix(in srgb,var(--accent) 13%,var(--panel))" stroke="var(--accent)" strokeWidth="1.4"/>
+    <path d="M135 64H174L181 71V108H142L135 101Z" stroke="var(--second)" strokeWidth="1" opacity=".65"/>
+    <g className="al-pulse">
+      <path d="M155 62L169 76H160V98H150V76H141Z" fill="var(--accent)"/>
+      <path d="M143 105H167" stroke="var(--in)" strokeWidth="2.2"/>
+    </g>
+    <path d="M46 86H106M204 86H264" stroke="var(--in)" strokeWidth="1.2" strokeDasharray="3 4" opacity=".72"/>
+    <polygon points="106,82 110,86 106,90 102,86" fill="var(--accent)"/>
+    <polygon points="204,82 208,86 204,90 200,86" fill="var(--in)"/>
+    <text x="45" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15">{airlockLabel(source)}</text>
+    <text x="265" y="78" fill="var(--muted)" fontSize="8.5" fontFamily="var(--mono)" letterSpacing=".15" textAnchor="end">{airlockLabel(target)}</text>
+  </svg>;
 }
 
-function RateSpark({values}:{values:number[]}){
- const max=Math.max(1,...values)
- const step=120/Math.max(1,values.length-1)
- const pts=values.map((v,i)=>`${(i*step).toFixed(1)},${(38-(v/max)*32).toFixed(1)}`).join(' ')
- const area=`0,40 ${pts} 120,40`
- return <svg className="mini-rate" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true">
-  <polygon points={area} fill="color-mix(in srgb,var(--mint-ink) 16%,transparent)"/>
-  <polyline points={pts} fill="none" stroke="var(--mint-ink)" strokeWidth="1.7" strokeLinejoin="round"/>
- </svg>
+function RateSpark({ values }: { values: number[] }) {
+  const max = Math.max(1, ...values);
+  const step = 120 / Math.max(1, values.length - 1);
+  const pts = values.map((v, i) => `${(i * step).toFixed(1)},${(38 - (v / max) * 32).toFixed(1)}`).join(' ');
+  const area = `0,40 ${pts} 120,40`;
+  return <svg className="mini-rate" viewBox="0 0 120 40" preserveAspectRatio="none" aria-hidden="true">
+    <polygon points={area} fill="color-mix(in srgb,var(--mint-ink) 16%,transparent)"/>
+    <polyline points={pts} fill="none" stroke="var(--mint-ink)" strokeWidth="1.7" strokeLinejoin="round"/>
+  </svg>;
 }
 
 type RecordMode = 'sent' | 'directory';
@@ -85,7 +105,8 @@ export default function DropView() {
   const demo = useStore(state => state.demo);
   const jobs = useSyncExternalStore(subscribe, getQueue);
   const source = (demo ? nodes[0] : nodes.find(row => row.id === self)) ?? nodes[0];
-  const node = nodes.find(row => row.id === selected && row.drop_enabled);
+  const dropNodes = nodes.filter(row => row.drop_enabled);
+  const node = dropNodes.find(row => row.id === selected);
   const canSend = Boolean(node && node.online !== false);
   const lastDone = jobs.reduce((max, row) => row.node === selected && row.receipt ? Math.max(max, row.id) : max, 0);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -96,15 +117,17 @@ export default function DropView() {
   const recent = loadedRecent?.node === selected ? loadedRecent?.data : undefined;
   const [recentError, setRecentError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [recordMode, setRecordMode] = useState<RecordMode>('sent');
+  const [recordMode, setRecordMode] = useState<RecordMode>('directory');
   const [query, setQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [openRow, setOpenRow] = useState<string | null>(null);
   const [handoffTarget, setHandoffTarget] = useState('');
   const [handoffBusy, setHandoffBusy] = useState('');
-  const [rates, setRates] = useState<number[]>([]);
+  const [rates, setRates] = useState<number[]>(() => Array(16).fill(0));
   const sending = jobs.find(row => row.stage === 'sending');
   const speed = sending?.speed ?? 0;
-  useEffect(() => { setRates([]); }, [epoch]);
-  useEffect(() => { setRates(rows => [...rows.slice(-23), speed]); }, [sending?.id, sending?.sent, speed]);
+  useEffect(() => { setRates(Array(16).fill(0)); }, [epoch]);
+  useEffect(() => { setRates(rows => [...rows.slice(-15), speed]); }, [sending?.id, sending?.sent, speed]);
 
   const delivered = jobs.flatMap(row => row.receipt ? [{ id: `receipt/${row.id}`, name: row.receipt.name,
     size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName, nodeId: row.node }] : []);
@@ -130,12 +153,12 @@ export default function DropView() {
   useEffect(() => {
     setRecent(undefined);
     setRecentError('');
-    if (!selected || recordMode !== 'directory') return;
+    if (!selected) return;
     const abort = new AbortController();
     void readRecent(selected, abort.signal).then(rows => { if (!abort.signal.aborted) setRecent({ node: selected, data: rows }); })
       .catch(error => { if (!abort.signal.aborted) setRecentError(errorText(error)); });
     return () => abort.abort();
-  }, [recordMode, selected, lastDone, refresh]);
+  }, [selected, lastDone, refresh]);
 
   function add(files: File[]) {
     if (!node || !canSend) throw new Error('请先选择可收件的在线节点。');
@@ -149,113 +172,214 @@ export default function DropView() {
     try { add(Array.from(files ?? [])); } catch (error) { setError(errorText(error)); }
   }
 
-  const route = demo ? 'SIM LINK' : source?.id === node?.id && node ? '本机'
+  const route = demo ? 'P2P · SIM' : source?.id === node?.id && node ? '本机直投'
     : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : '等待选定目标';
-  const historySize = recent?.files.reduce((sum,file) => sum + file.size,0);
-  return <section class={mobile ? 'freight mobile-drop-deck' : 'freight'} aria-label="文件传输口">
-    {mobile && <header class="war-banner"><Send className="war-banner-art" size={32}/><div class="war-banner-copy"><small>DROP V2 / AIRLOCK</small><h2>文件传输口</h2></div></header>}
+  const sentTotal = jobs.reduce((sum, job) => sum + job.sent, 0);
+  const [sentNum, sentUnit] = splitSize(sentTotal);
+  const recvFiles = recent?.files ?? [];
+  const recvBytes = recvFiles.reduce((sum, file) => sum + file.size, 0);
+  const [recvNum, recvUnit] = splitSize(recvBytes);
+
+  if (mobile) {
+    const activeJob = jobs.find(j => j.stage === 'sending' || j.stage === 'queued');
+    const pct = activeJob ? Math.round((activeJob.sent / Math.max(1, activeJob.size)) * 100) : 0;
+    return <section class="desk-surface channel-surface transfer-surface war-deck mobile-drop-deck" aria-label="文件传输口">
+      <div class={'desk-title war-banner' + (activeJob ? ' is-active' : '')} style={{ '--unit': '#5cd2ff' } as CSSProperties}>
+        <Send className="war-banner-art" size={34}/>
+        <div class="war-banner-copy">
+          <small><Radio size={11}/> WRITE-ONLY AIRLOCK // DROP V2</small>
+          <h2><Send size={17}/> 单向投递口</h2>
+        </div>
+      </div>
+      <div class="drop-controls">
+        {dropNodes.length > 0 && <SegmentedSwitch kind="host" label="投递目标设备" count={dropNodes.length}
+          active={Math.max(0, dropNodes.findIndex(r => r.id === selected))}>
+          {dropNodes.map(row => <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
+            data-online={nodeIsOnline(row)} onClick={() => { selectDrop(row.id); setError(''); }}><i aria-hidden="true"/>{row.name}</button>)}
+        </SegmentedSwitch>}
+        <span class="drop-cap-tag"><ShieldCheck size={12}/> 流式直传 · 100 GiB</span>
+      </div>
+      <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
+      <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
+        onClick={() => fileInput.current?.click()}>
+        <UploadCloud size={30}/>
+        <strong>{activeJob ? `正在投递 · ${pct}%` : `轻点选择照片或文件，投递到 ${node?.name ?? '目标节点'}`}</strong>
+        <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : '自动防重名覆盖 · 8 MiB 分块流式落盘'}</small>
+        {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
+      </button>
+      {activeJob && <button type="button" class="war-mini-btn" onClick={() => void cancel(activeJob, epoch).catch(err => setError(errorText(err)))}>取消传输</button>}
+      {error && <p class="drop-err" role="alert">{error}</p>}
+      <div class="drop-receipts">
+        <div class="war-side-head"><div class="section-label"><CheckCircle2 size={13}/> 本次投递回执 ({delivered.length})</div></div>
+        {delivered.length ? <ul class="transfer-files">{delivered.map(r => <li key={r.id}>
+          <FileMark name={r.name}/>
+          <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node} · {new Date(r.time * 1000).toLocaleTimeString('zh-CN')}</small></div>
+        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>支持图片、视频与大文件流式投递至目标节点接收目录。</span></div>}
+      </div>
+    </section>;
+  }
+
+  return <section class="freight" aria-label="文件传输口">
     <section class="readiness">
       <div class="read-link">
-        <div class="read-device"><NodeIcon src={source && (icons?.[source.id] ?? source.icon)}/>
-          <div><b>{source?.name ?? '当前终端'}</b><small>当前终端 / HUB</small></div></div>
-        <div class="read-route"><b>{source?.id === node?.id && node ? 'LOCAL' : 'Tailscale'}</b>
-          <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div><small>{route}</small></div>
-        <div class="read-device sink"><NodeIcon src={node && (icons?.[node.id] ?? node.icon)}/>
-          <div><b>{node?.name ?? '—'}</b><small>目标节点</small></div></div>
+        <div class="read-device">
+          <DeviceGlyph src={source && (icons?.[source.id] ?? source.icon)}/>
+          <div><b>{source?.name ?? '当前终端'}</b><small>本机算力主机</small></div>
+        </div>
+        <div class="read-route">
+          <b>{source?.id === node?.id && node ? 'LOCAL' : 'Tailscale'}</b>
+          <div class="peer-line"><i/><ArrowLeftRight size={16}/><i/></div>
+          <small><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{route}</small>
+        </div>
+        <div class="read-device sink">
+          <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote/>
+          <div><b>{node?.name ?? '—'}</b><small>{canSend ? '对端在线' : '目标节点'}</small></div>
+        </div>
       </div>
       <div class="read-meters">
-        <div class="read-metric out"><small><ArrowUp size={13}/> 本次直投</small><strong>{formatSize(jobs.reduce((sum,job) => sum + job.sent,0))}</strong></div>
-        <div class="read-metric in"><small><FolderOpen size={13}/> 接收目录</small><strong>{historySize === undefined ? '—' : formatSize(historySize)}</strong></div>
-        <div class="read-metric instant"><div><small><Activity size={13}/> 当前速率</small><strong>{speed.toFixed(2)} <em>MiB/s</em></strong></div>
-          <RateSpark values={rates.length ? rates : [0,0]}/></div>
-      </div>
-    </section>
-    <div class="freight-work">
-    <section class="shipment" aria-label="发送文件">
-      <div class="freight-title"><h2>发送文件</h2><small>OUTBOX</small><i/>
-        <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={12}/>选文件夹</button>
-      </div>
-      <div class="send-deck">
-      <div class="freight-target-bar row wrap" role="group" aria-label="接收节点">
-        {nodes.filter(row => row.drop_enabled).map(row => <button key={row.id} type="button" aria-pressed={row.id === selected}
-          onClick={() => { selectDrop(row.id); setError(''); }}>{row.name}{row.online === false ? '（离线）' : ''}</button>)}
-        {!node && <small>暂无启用接收的节点</small>}
-      </div>
-      <input ref={fileInput} type="file" multiple hidden disabled={!canSend} onChange={event => {
-        pickFiles(event.currentTarget.files); event.currentTarget.value = '';
-      }}/>
-      <input ref={folderInput} type="file" {...{ webkitdirectory: '' }} multiple hidden disabled={!canSend} onChange={event => {
-        pickFiles(event.currentTarget.files); event.currentTarget.value = '';
-      }}/>
-      <button class={mobile ? 'drop-zone' : 'drop-pad'} type="button" disabled={!canSend}
-        onClick={() => fileInput.current?.click()} data-drag={drag} onDragOver={event => {
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = canSend ? 'copy' : 'none';
-        if (canSend) setDrag(true);
-      }} onDragLeave={event => {
-        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDrag(false);
-      }} onDrop={event => {
-        event.preventDefault(); setDrag(false); setError('');
-        if (!event.dataTransfer || !canSend) return;
-        void filesFromDrop(event.dataTransfer).then(files => { if (!files.length) throw new Error('未找到可投递的文件。'); add(files); })
-          .catch(error => setError(errorText(error)));
-      }}>
-        {!mobile && <><svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"><rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/></svg><AirlockArt source={source?.name} target={node?.name}/></>}
-        <strong>将文件或文件夹拖到这里</strong>
-        <span class="drop-cap-pill"><b>流式传输</b> 单文件安全上限 100 GiB · 8 MiB 分块</span>
-        <small class="muted">文件夹会递归读取；文件按名称平铺保存。</small>
-        <b><UploadIcon/>选择文件</b>
-      </button>
-      {error && <Notice error>{error}</Notice>}
-      <section class="job-bin stack" data-empty={!jobs.length}>
-        <div class="jobs-head"><Activity size={14}/><strong>当前传输队列</strong><b>{jobs.length}</b>{jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage)) &&
-          <button type="button" onClick={clearFinished}>清除已结束记录</button>}</div>
-        {!jobs.length && <p class="empty">还没有传输任务。</p>}
-        {!!jobs.length && <div class="job-stack stack" role="region" aria-label="传输任务" tabIndex={0}>
-        {jobs.map(row => <article class="transit-job stack" key={row.id}>
-          <div class="row spread"><Files size={15}/><strong class="file-name">{row.receipt?.name || row.name}</strong>
-            <span class={`badge ${row.stage === 'failed' ? 'danger' : row.stage === 'done' ? 'good' : ''}`}>{row.stage === 'done' && <CheckIcon/>}{stageLabel[row.stage]}</span></div>
-          <div class="row spread wrap"><small>{row.nodeName} · {formatSize(row.sent)} / {formatSize(row.size)}</small>
-            {row.stage === 'sending' && <small>{row.speed.toFixed(2)} MiB/s</small>}</div>
-          <progress aria-label={`${row.name} 的传输进度`} max={Math.max(1, row.size)} value={row.sent}/>
-          {row.message && <small class="muted">{row.message}</small>}
-          <div class="row wrap">
-            {row.stage === 'failed' && row.resumeSessionId && <button type="button" class="primary"
-              disabled={!nodes.some(node => node.id === row.node && node.online !== false && node.drop_enabled)} onClick={() => {
-                try { resume(row, epoch); } catch (error) { setError(errorText(error)); }
-              }}>继续传输</button>}
-            {(row.stage === 'sending' || row.stage === 'queued' || (row.stage === 'failed' && row.resumeSessionId)) &&
-              <button type="button" onClick={() => void cancel(row, epoch).catch(error => setError(errorText(error)))}><CloseIcon/>取消传输</button>}
+        <div class="read-metric out">
+          <small><ArrowUp size={13}/> 本次直投</small>
+          <strong>{sentNum} <em>{sentUnit}</em></strong>
+        </div>
+        <div class="read-metric in">
+          <small><FolderOpen size={13}/> 接收目录 ({recvFiles.length})</small>
+          <strong>{recent ? <>{recvNum} <em>{recvUnit}</em></> : '—'}</strong>
+        </div>
+        <div class="read-metric instant">
+          <div>
+            <small><Activity size={13}/> 当前速率</small>
+            <strong>{speed.toFixed(1)} <em>MB/s</em></strong>
           </div>
-        </article>)}
-        </div>}
-      </section></div>
+          <RateSpark values={rates}/>
+        </div>
+      </div>
     </section>
-      <section class="flight-log">
-        <div class="freight-title"><h2>投递记录</h2><small>FLIGHT LOG</small><i/></div>
+
+    <div class="freight-work">
+      <section class="shipment" aria-label="发送文件">
+        <div class="freight-title">
+          <h2>发送文件</h2>
+          <small>OUTBOX</small>
+          <div class="freight-target-bar" role="group" aria-label="接收节点">
+            {dropNodes.map(row => <button key={row.id} type="button" aria-pressed={row.id === selected}
+              onClick={() => { selectDrop(row.id); setError(''); }}>→ {row.name}{row.online === false ? ' (离线)' : ''}</button>)}
+            {!dropNodes.length && <small>暂无可收件节点</small>}
+          </div>
+          <i/>
+          <div class="airlock-ops">
+            <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? '流式直传就绪' : '待连接'}</span>
+            <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>选文件夹</button>
+          </div>
+        </div>
+
+        {error && <Notice error>{error}</Notice>}
+        <div class="send-deck">
+          <input ref={fileInput} type="file" multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
+          <input ref={folderInput} type="file" {...{ webkitdirectory: '' }} multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
+          <button class="drop-pad" type="button" disabled={!canSend} onClick={() => fileInput.current?.click()} data-drag={drag}
+            onDragOver={e => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = canSend ? 'copy' : 'none'; if (canSend) setDrag(true); }}
+            onDragLeave={e => { if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) setDrag(false); }}
+            onDrop={e => {
+              e.preventDefault(); setDrag(false); setError('');
+              if (!e.dataTransfer || !canSend) return;
+              void filesFromDrop(e.dataTransfer).then(files => { if (!files.length) throw new Error('未找到可投递的文件。'); add(files); })
+                .catch(err => setError(errorText(err)));
+            }}>
+            <svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/>
+            </svg>
+            <AirlockArt source={source?.name} target={node?.name}/>
+            <strong>{!canSend ? '等待流式传输就绪' : drag ? '松手即发至 ' + (node?.name ?? '目标节点') : '拖入文件或文件夹，也可多选文件'}</strong>
+            <span>{drag ? '直落目标接收目录 · 自动防重名覆盖' : `发送至 ${node?.name ?? '目标节点'} · 文件夹按文件平铺`}</span>
+            <span class="drop-cap-pill"><b>流式传输</b> 单文件安全上限 100 GiB · 8 MiB 分块</span>
+            <b><FolderOpen size={16}/>选择文件</b>
+          </button>
+
+          <div class="job-bin" data-empty={!jobs.length}>
+            <div class="jobs-head">
+              <Activity size={14}/>
+              <strong>当前传输队列</strong>
+              <b>{jobs.length}</b>
+              {jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage))
+                ? <button type="button" class="airlock-btn" onClick={clearFinished}>清除已完成</button>
+                : <span>{jobs.length ? '流式分块 · 真实进度' : '空闲 · 松手即发'}</span>}
+            </div>
+            {!!jobs.length && <div class="job-stack stack" role="region" aria-label="传输任务" tabIndex={0}>
+              {jobs.map(row => {
+                const pct = Math.min(100, Math.round((row.sent / Math.max(1, row.size)) * 100));
+                return <article class="transit-job" key={row.id}>
+                  <div class="job-cap">
+                    <FileMark name={row.receipt?.name || row.name}/>
+                    <strong title={row.receipt?.name || row.name}>{row.receipt?.name || row.name}</strong>
+                    {row.stage === 'failed' && row.resumeSessionId && <button type="button" aria-label="继续传输" title="继续传输"
+                      disabled={!dropNodes.some(n => n.id === row.node && n.online !== false)}
+                      onClick={() => { try { resume(row, epoch); } catch (err) { setError(errorText(err)); } }}><RefreshCw size={13}/></button>}
+                    {(row.stage === 'sending' || row.stage === 'queued' || (row.stage === 'failed' && row.resumeSessionId)) &&
+                      <button type="button" aria-label={'取消传输 ' + row.name} title="取消"
+                        onClick={() => void cancel(row, epoch).catch(err => setError(errorText(err)))}><X size={13}/></button>}
+                  </div>
+                  <div class="line-meter"><i style={{ width: pct + '%' }}/></div>
+                  <div class="job-status">
+                    <b>{pct}%</b>
+                    <span>{formatSize(row.sent)} / {formatSize(row.size)}</span>
+                    <small>{row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : row.message || stageLabel[row.stage]}</small>
+                  </div>
+                </article>;
+              })}
+            </div>}
+          </div>
+        </div>
+      </section>
+
+      <section class="flight-log" aria-label="传输与接收记录">
+        <div class="freight-title">
+          <h2>历史记录</h2>
+          <small>LOG</small>
+          <i/>
+          <div class="log-tabs" role="group" aria-label="筛选记录来源">
+            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>发送</button>
+            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>接收</button>
+          </div>
+          {searchOpen
+            ? <div class="file-search"><Search size={13}/><input autoFocus value={query} onInput={e => setQuery(e.currentTarget.value)} placeholder="搜索文件名…"/><button type="button" aria-label="关闭搜索" onClick={() => { setQuery(''); setSearchOpen(false); }}><X size={13}/></button></div>
+            : <button type="button" class="query-go" aria-label="搜索记录" onClick={() => setSearchOpen(true)}><Search size={14}/></button>}
+          <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={13}/></RefreshButton>
+        </div>
+
         <div class="log-box">
-        <div class="log-tabs" role="group" aria-label="记录来源">
-          {([['sent', '本次投递记录'], ['directory', '目标接收目录']] as const).map(([id, name]) =>
-            <button type="button" key={id} aria-pressed={recordMode === id} onClick={() => setRecordMode(id)}>{name}</button>)}
-          {recordMode === 'directory' && <RefreshButton disabled={!selected} onClick={() => setRefresh(value => value + 1)}><RefreshCw size={12}/>刷新目录</RefreshButton>}
+          <div class="log-grid log-columns">
+            <span>文件名</span><span>大小</span><span>方向</span><span>状态</span><span>时间</span><span/>
+          </div>
+          <ul class="log-scroll">
+            {receipts.length ? receipts.map(row => {
+              const open = openRow === row.id;
+              const t = new Date(row.time * 1000);
+              const hhmm = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+              const which = recordMode === 'sent' ? 'out' : 'in';
+              return <li key={row.id} class="log-row" data-which={which} data-open={open}>
+                <button type="button" class="log-grid log-target" aria-expanded={open} onClick={() => setOpenRow(open ? null : row.id)}>
+                  <span class="filename"><FileMark name={row.name}/><strong title={row.name}>{row.name}</strong></span>
+                  <span class="f-size">{formatSize(row.size)}</span>
+                  <span class="f-way"><ArrowUp size={13}/>{which === 'out' ? '→ ' + airlockLabel(row.node) : '接收'}</span>
+                  <span class="f-state" data-state="done"><i/>完成</span>
+                  <time>{hhmm}</time>
+                  <ChevronRight size={13}/>
+                </button>
+                {open && <div class="log-more">
+                  <span><strong>节点：</strong>{row.node || node?.name || '—'}</span>
+                  {recordMode === 'directory' && agentNodes.length > 1 && <select aria-label="交接目标节点"
+                    value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
+                    {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                  </select>}
+                  {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={Boolean(handoffBusy)}
+                    onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? '交接中…' : '送进总指挥'}</button>}
+                </div>}
+              </li>;
+            }) : <li class="log-empty"><Files size={18}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? '正在读取目标接收目录…' : '暂无匹配记录'}</span></li>}
+          </ul>
+          {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
         </div>
-        <small>{recordMode === 'sent' ? '仅显示本页发起并收到成功回执的投递。' : `${node?.name ?? '未选择节点'} · 目录中的文件不代表本机接收记录。`}</small>
-        <input type="search" value={query} onInput={event => setQuery(event.currentTarget.value)} aria-label="搜索文件名" placeholder="搜索文件名…"/>
-        {recordMode === 'directory' && agentNodes.length > 1 && <label class="row"><span>交接目标代理节点</span>
-          <select value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
-            {agentNodes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
-          </select></label>}
-        {recordMode === 'directory' && selected && (recentError ? <Notice error>{recentError}</Notice> : !recent && <Notice>正在读取目标接收目录…</Notice>)}
-        {!receipts.length && (recordMode === 'sent' || !selected || recent) && <p class="empty">没有匹配的记录。</p>}
-        <div class="log-scroll">{receipts.map(row => <div class="log-row recent-row" key={row.id}>
-          <span class="badge">{recordMode === 'sent' ? '已送达' : '文件'}</span>
-          <div><strong class="file-name">{row.name}</strong><small>{row.node} · {formatSize(row.size)} · {new Date(row.time * 1000).toLocaleString()}</small></div>
-          {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={Boolean(handoffBusy)}
-            onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? '交接中…' : '送进总指挥'}</button>}
-        </div>)}
-        </div>
-        {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
-      </div></section>
+      </section>
     </div>
   </section>;
 }

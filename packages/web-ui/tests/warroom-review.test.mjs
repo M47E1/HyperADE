@@ -270,11 +270,16 @@ test('ported CSS keeps sprite breakouts, bounded editor, center navigation and n
 
 const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 
-test('desktop reserves two extension positions and mobile keeps Commander in slot three', async () => {
+test('desktop always keeps a trailing extension slot and mobile keeps Commander in slot three', async () => {
   const { navLayout } = await viewFunctions('App.tsx', ['navLayout']);
   const a = { key: 'ext/a/0' }, b = { key: 'ext/b/0' }, c = { key: 'ext/c/0' };
-  for (const [slots, reserved] of [[[], [null, null]], [[a], [a, null]], [[a, b], [a, b]], [[a, b, c], [a, b, c]]]) {
-    assert.deepEqual(navLayout(slots, false), ['topology', 'commander', ...reserved, 'drop']);
+  for (const [slots, desktopExpected, reserved] of [
+    [[], ['topology', 'commander', 'drop', null, null], [null, null]],
+    [[a], ['topology', 'commander', a, 'drop', null], [a, null]],
+    [[a, b], ['topology', 'commander', a, b, 'drop', null], [a, b]],
+    [[a, b, c], ['topology', 'commander', a, b, c, 'drop', null], [a, b, c]],
+  ]) {
+    assert.deepEqual(navLayout(slots, false), desktopExpected);
     const mobile = navLayout(slots, true);
     assert.deepEqual(mobile, ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)]);
     assert.equal(mobile.length, Math.max(5, 3 + slots.length));

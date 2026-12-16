@@ -1,4 +1,3 @@
-
 import { memo, useState } from './kit';
 import { X } from './icons';
 import { ArrowDown, Radio, Terminal } from './IconsExtra';
@@ -8,9 +7,8 @@ import { openCommander, type TopologyProps } from './topologyData';
 import { ProbeButton } from './UnitCards';
 
 const ambientDots:[number,number][]=([
- [18,40],[94,10],[184,10],[272,12],[344,58],[18,108],[342,140],[140,164],[248,162],[24,148]
+ [22,42],[96,14],[184,14],[270,16],[342,64],[20,118],[336,162],[140,180],[262,178],[28,162]
 ])
-
 
 export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:TopologyProps & {onJumpCard:(id:string)=>void}) {
  const reduced=useReducedMotion(),[focus,setFocus]=useState<string|null>(null);
@@ -25,7 +23,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
    <div className="mesh-rings"><small>{data.online}/{data.nodes.length} ONLINE</small></div>
   </div>
   <div className="mesh-canvas" onClick={e=>{if((e.target as Element).closest('[data-mesh-node],.mesh-float-pill')===null)setFocus(null)}}>
-   <svg viewBox="0 0 360 172" role="img" aria-label="多节点点阵拓扑">
+   <svg viewBox="0 0 360 192" role="img" aria-label="多节点点阵拓扑">
     <g className="mesh-ambient">
      {ambientDots.map(([x,y],i)=>{
       const t=nodes[i%nodes.length]
@@ -53,7 +51,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
      {nodes.map(n=>{
       const live=isLiveNode(n.id),sel=focus===n.id,dim=focus&&!linked.has(n.id)
       const r=n.host?3.9:live?3.1:n.slot?2.3:2.5
-      const ly=n.y<28?n.y-7:n.y+11
+      const ly=n.y<22?n.y+11:n.y<28?n.y-7:n.y+11
       return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')+(n.slot?' is-slot':'')}
        opacity={dim?.28:1} role="button" tabIndex={0} aria-label={n.label} onClick={()=>setFocus(sel?null:n.id)}
        onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setFocus(sel?null:n.id)}}}>

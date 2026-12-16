@@ -1,4 +1,3 @@
-
 import { getState, getListRevision, nodeAvailability, nodeIsOnline, observedRunning, selectCommander, threadKey, useStore } from './state';
 import { nodeRtt } from './hud';
 import type { AgentTarget, MeshAdapter } from './types';
@@ -12,7 +11,7 @@ export function openCommander(target: AgentTarget) {
   location.hash = '#commander';
 }
 const canRun = (node: TopologyNode, agent: MeshAdapter) => node.online !== false && agent.online !== false;
-export function useTopology() {
+export function useTopology(compact = false) {
   const state = useStore(s => s);
   const { nodes, demo } = state;
   const local = (demo ? undefined : nodes.find(n => n.id === state.mesh?.self?.id)) ?? nodes[0];
@@ -32,19 +31,36 @@ export function useTopology() {
   }
   const showcased = new Set<string>();
   if (demo && !working.size) {
-    const peer = remotes[0];
-    if (peer) {
-      const claude = peer.adapters.find(a => a.id === 'claude-code' && canRun(peer, a)) ?? peer.adapters.at(-1);
-      if (claude && canRun(peer, claude)) {
-        const id = cardId(peer, claude);
-        if (!observed.has(id) && !getListRevision(state, { node: peer.id, adapter: claude.id })) showcased.add(id);
+    const pick = (node: TopologyNode | undefined, ids: readonly string[], limit: number) => {
+      if (!node) return;
+      let added = 0;
+      const ordered = [
+        ...ids.map(id => node.adapters.find(a => a.id === id)).filter((a): a is MeshAdapter => Boolean(a)),
+        ...node.adapters.filter(a => !ids.includes(a.id)),
+      ];
+      for (const agent of ordered) {
+        if (added >= limit) break;
+        if (!canRun(node, agent)) continue;
+        const id = cardId(node, agent);
+        if (!observed.has(id) && !getListRevision(state, { node: node.id, adapter: agent.id })) {
+          showcased.add(id);
+          added++;
+        }
       }
+    };
+    const peer = remotes[0];
+    if (compact) {
+      pick(local, ['codex', 'agy-acp'], 1);
+      pick(peer, ['agy-acp', 'claude-code'], 1);
+    } else {
+      pick(local, ['codex', 'agy-acp'], 2);
+      pick(peer, ['agy-acp', 'claude-code'], 2);
     }
   }
   const running = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && (working.has(cardId(n, a)) || showcased.has(cardId(n, a)));
   const simulated = (n: TopologyNode, a: MeshAdapter) => canRun(n, a) && showcased.has(cardId(n, a));
   const pairedOnline = remotes.filter(nodeIsOnline);
-  const tsLink = demo ? 'SIM · 模拟路由' : pairedOnline.length ? ('对端在线 · RTT ' + nodeRtt(pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—')?.rtt_ms))
+  const tsLink = demo ? 'P2P · SIM' : pairedOnline.length ? ('P2P · ' + nodeRtt(pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—')?.rtt_ms))
     : remotes.length ? '尚无已确认在线的对端' : '等待配对';
   return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), extensions: state.extensions,
     icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated, meshOnline: demo ? online > 1 : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };
