@@ -3,16 +3,16 @@
   "title": "HyperADE SSE AgentEvent",
   "type": "object",
   "additionalProperties": false,
-  "required": ["seq", "ts", "node_id", "adapter_id", "type", "payload"],
+  "required": ["seq","ts","node_id","adapter_id","type","payload"],
   "properties": {
-    "seq": {"type": "integer", "minimum": 0},
+    "seq": {"type":"integer","minimum":0},
     "ts": {
       "type": "string",
       "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\\.[0-9]+)?Z$",
       "format": "date-time"
     },
-    "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
-    "adapter_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "node_id": {"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$"},
+    "adapter_id": {"type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$"},
     "type": {
       "type": "string",
       "enum": [
@@ -27,16 +27,154 @@
         "mesh.updated",
         "mesh.peer_paired",
         "system.update_available",
-        "system.update_progress"
+        "system.update_progress",
+        "turn.block",
+        "turn.metrics",
+        "turn.checkpoint",
+        "drop.clip_added",
+        "drop.outbox_updated"
       ]
     },
-    "thread_id": {"type": "string", "minLength": 1},
-    "payload": {"type": "object"}
+    "thread_id": {"type":"string","minLength":1},
+    "payload": {"type":"object"}
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress"]}
+      "type": {
+        "enum": [
+          "heartbeat",
+          "mesh.updated",
+          "mesh.peer_paired",
+          "system.update_available",
+          "system.update_progress",
+          "drop.clip_added",
+          "drop.outbox_updated"
+        ]
+      }
     }
   },
-  "else": {"required": ["thread_id"]}
+  "else": {"required":["thread_id"]},
+  "$defs": {
+    "TextBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind","text"],
+      "properties": {"kind":{"const":"text"},"text":{"type":"string"}}
+    },
+    "ThinkingBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind","text"],
+      "properties": {
+        "kind": {"const":"thinking"},
+        "text": {"type":"string"},
+        "duration_ms": {"type":"integer","minimum":0}
+      }
+    },
+    "ToolCallBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind","call_id","name","status"],
+      "properties": {
+        "kind": {"const":"tool_call"},
+        "call_id": {"type":"string","minLength":1},
+        "name": {"type":"string","minLength":1},
+        "status": {"enum":["running","ok","error"]},
+        "summary": {"type":"string"},
+        "duration_ms": {"type":"integer","minimum":0},
+        "output": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "At most 64 KiB in UTF-8; the wire validator enforces the byte limit."
+        },
+        "truncated": {"type":"boolean"}
+      }
+    },
+    "FileChangeBlock": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind","path","status"],
+      "properties": {
+        "kind": {"const":"file_change"},
+        "path": {"type":"string","minLength":1},
+        "status": {"enum":["A","M","D","R"]},
+        "additions": {"type":"integer","minimum":0},
+        "deletions": {"type":"integer","minimum":0}
+      }
+    },
+    "ContentBlock": {
+      "oneOf": [
+        {"$ref":"#/$defs/TextBlock"},
+        {"$ref":"#/$defs/ThinkingBlock"},
+        {"$ref":"#/$defs/ToolCallBlock"},
+        {"$ref":"#/$defs/FileChangeBlock"}
+      ]
+    },
+    "TurnMeta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "model": {"type":"string"},
+        "effort": {"type":"string"},
+        "duration_ms": {"type":"integer","minimum":0},
+        "input_tokens": {"type":"integer","minimum":0},
+        "output_tokens": {"type":"integer","minimum":0},
+        "checkpoint_seq": {"type":"integer","minimum":0},
+        "files_changed": {"type":"integer","minimum":0},
+        "additions": {"type":"integer","minimum":0},
+        "deletions": {"type":"integer","minimum":0}
+      }
+    },
+    "Message": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role","text"],
+      "properties": {
+        "id": {"type":"string"},
+        "role": {"enum":["user","assistant","system"]},
+        "text": {"type":"string"},
+        "blocks": {"type":"array","items":{"$ref":"#/$defs/ContentBlock"}},
+        "meta": {"$ref":"#/$defs/TurnMeta"}
+      }
+    },
+    "TurnBlockPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turn_id","op","block"],
+      "properties": {
+        "turn_id": {"type":"string","minLength":1},
+        "op": {"enum":["append","upsert"]},
+        "block": {"$ref":"#/$defs/ContentBlock"}
+      },
+      "if": {"properties":{"op":{"const":"upsert"}}},
+      "then": {"properties":{"block":{"$ref":"#/$defs/ToolCallBlock"}}}
+    },
+    "TurnMetricsPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turn_id","meta"],
+      "properties": {"turn_id":{"type":"string","minLength":1},"meta":{"$ref":"#/$defs/TurnMeta"}}
+    },
+    "TurnCheckpointPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["turn_id","checkpoint_seq"],
+      "properties": {"turn_id":{"type":"string","minLength":1},"checkpoint_seq":{"type":"integer","minimum":0}}
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties":{"type":{"const":"turn.block"}}},
+      "then": {"properties":{"payload":{"$ref":"#/$defs/TurnBlockPayload"}}}
+    },
+    {
+      "if": {"properties":{"type":{"const":"turn.metrics"}}},
+      "then": {"properties":{"payload":{"$ref":"#/$defs/TurnMetricsPayload"}}}
+    },
+    {
+      "if": {"properties":{"type":{"const":"turn.checkpoint"}}},
+      "then": {"properties":{"payload":{"$ref":"#/$defs/TurnCheckpointPayload"}}}
+    }
+  ]
 }

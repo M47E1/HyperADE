@@ -1,7 +1,8 @@
 import { t } from './i18n';
 import { isAdapterId } from './types';
+import { EVENT_TYPES as eventTypes } from '../../protocol/ts/index';
 import type {
-  AgentEvent, AgentEventType, AgentTarget, ExtensionEntry, MeshState, ThemeConfig, ThreadDetail,
+  AgentEvent, AgentTarget, ExtensionEntry, MeshState, ThemeConfig, ThreadDetail,
 } from './types';
 
 export function errorText(error: unknown) {
@@ -110,9 +111,6 @@ export const readThread = (target: AgentTarget, id: string, signal?: AbortSignal
 export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | 'stop', text?: string, expected_turn_seq?: number) =>
   post<void>(`${threadPath(target, id)}/${action}`, { text, expected_turn_seq });
 export const MAX_MEDIA_SIZE = 25 * 2 ** 20;
-
-const eventTypes = ['heartbeat', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
-  'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */
 

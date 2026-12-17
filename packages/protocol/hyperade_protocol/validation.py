@@ -7,7 +7,7 @@ import re
 from datetime import date
 from typing import cast
 
-from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
+from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, THREAD_OPTIONAL_EVENTS
 from .types import AgentEvent, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -181,6 +181,45 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
     return cast(NodesRegistry, registry)
 
 
+_TURN_META_COUNTS = "duration_ms input_tokens output_tokens checkpoint_seq files_changed additions deletions"
+_BLOCK_FIELDS = {
+    "text": ("text", ""),
+    "thinking": ("text", "duration_ms"),
+    "tool_call": ("call_id name status", "summary duration_ms output truncated"),
+    "file_change": ("path status", "additions deletions"),
+}
+
+
+def _counts(record: dict, keys: str) -> None:
+    for key in keys.split():
+        if key in record and (type(record[key]) is not int or record[key] < 0):
+            raise ValueError(f"{key} must be a non-negative integer")
+
+
+def _validate_block(value: object, op: str) -> None:
+    kind = value.get("kind") if isinstance(value, dict) else None
+    if not isinstance(kind, str) or kind not in _BLOCK_FIELDS:
+        raise ValueError("unknown content block kind")
+    required, optional = _BLOCK_FIELDS[kind]
+    block = _record(value, "block", "kind " + required, optional)
+    if op == "upsert" and kind != "tool_call":
+        raise ValueError("only tool_call blocks have an upsert identity")
+    for key in ("text", "call_id", "name", "summary", "output", "path"):
+        if key in block and (not isinstance(block[key], str) or
+                             (key in ("call_id", "name", "path") and not block[key])):
+            raise ValueError(f"invalid block {key}")
+    _counts(block, "duration_ms additions deletions")
+    if kind == "file_change" and block["status"] not in ("A", "M", "D", "R"):
+        raise ValueError("invalid file change status")
+    if kind == "tool_call":
+        if block["status"] not in ("running", "ok", "error"):
+            raise ValueError("invalid tool call status")
+        if "truncated" in block and type(block["truncated"]) is not bool:
+            raise ValueError("truncated must be boolean")
+        if len(block.get("output", "").encode("utf-8")) > 64 << 10:
+            raise ValueError("tool output exceeds 64 KiB")
+
+
 def validate_agent_event(value: object) -> AgentEvent:
     event = _record(value, "event", "seq ts node_id adapter_id type payload", "thread_id")
     ts = _text(event["ts"], "UTC timestamp", _UTC)
@@ -191,12 +230,29 @@ def validate_agent_event(value: object) -> AgentEvent:
     validate_adapter_id(event["adapter_id"])
     if event["type"] not in EVENT_TYPES:
         raise ValueError("unknown event type")
-    if "thread_id" in event or event["type"] not in (
-        "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-    ):
+    if "thread_id" in event or event["type"] not in THREAD_OPTIONAL_EVENTS:
         _text(event.get("thread_id"), "thread_id")
-    if not isinstance(event["payload"], dict):
+    payload = event["payload"]
+    if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
+    if event["type"] == "turn.block":
+        _record(payload, "turn.block payload", "turn_id op block")
+        _text(payload["turn_id"], "turn_id")
+        if payload["op"] not in ("append", "upsert"):
+            raise ValueError("invalid block operation")
+        _validate_block(payload["block"], payload["op"])
+    elif event["type"] == "turn.metrics":
+        _record(payload, "turn.metrics payload", "turn_id meta")
+        _text(payload["turn_id"], "turn_id")
+        meta = _record(payload["meta"], "turn meta", "", "model effort " + _TURN_META_COUNTS)
+        _counts(meta, _TURN_META_COUNTS)
+        for key in ("model", "effort"):
+            if key in meta and not isinstance(meta[key], str):
+                raise ValueError(f"{key} must be a string")
+    elif event["type"] == "turn.checkpoint":
+        _record(payload, "turn.checkpoint payload", "turn_id checkpoint_seq")
+        _text(payload["turn_id"], "turn_id")
+        _counts(payload, "checkpoint_seq")
     return cast(AgentEvent, event)
 
 

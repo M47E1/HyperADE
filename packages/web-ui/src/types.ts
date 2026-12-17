@@ -1,4 +1,6 @@
 import { t } from './i18n';
+import type { EventType as WireEventType, Message as WireMessage } from '../../protocol/ts/index';
+export type { ContentBlock, TurnMeta } from '../../protocol/ts/index';
 export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
 export type CoreTab = typeof tabs[number];
 export type Tab = CoreTab | `ext/${string}`;
@@ -177,7 +179,7 @@ export interface Thread {
 }
 
 export interface ThreadsPage { threads: Thread[]; next_cursor?: string | number | null; has_more?: boolean }
-export interface Message { id?: string; role: 'user' | 'assistant' | 'system'; text: string }
+export type Message = WireMessage;
 export interface Artifact { url: string; name?: string }
 export interface ApprovalQuestion {
   id: string;
@@ -212,8 +214,7 @@ export interface TurnRequest {
   expected_turn_seq?: number;
 }
 export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
-export type AgentEventType = 'heartbeat' | 'mesh.updated' | 'mesh.peer_paired' | 'system.update_available' | 'system.update_progress' | 'thread.updated' | 'turn.started' | 'turn.delta' |
-  'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';
+export type AgentEventType = WireEventType;
 export interface AgentEvent {
   seq: number;
   ts: string;

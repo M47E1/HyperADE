@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from itertools import islice
+from itertools import islice, takewhile
 from pathlib import Path
 from subprocess import TimeoutExpired
 from threading import Event, Thread
@@ -12,6 +12,7 @@ from time import monotonic, sleep
 from unittest.mock import patch
 
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+from hyperade_adapter_base.protocol import MAX_MESSAGE_BLOCK_BYTES
 from hyperade_adapter_codex import CodexAdapter
 
 
@@ -59,6 +60,8 @@ class FakeCodex:
         self.hold = self.drop = self.reject_flags = False
         self.approvals = ()
         self.delta, self.completion_details, self.reply_override = "Hi", {}, None
+        self.frames, self.history_items, self.completion_items = (), [], []
+        self.history_tail = []
         for tid in ("saved-1", "saved-2"):
             self.threads[tid] = self.thread(tid)
 
@@ -108,7 +111,7 @@ class FakeCodex:
                 elif method == "thread/turns/list":
                     result = {"data": [{"id": "saved-turn", "items": [
                         {"type": "userMessage", "content": [{"type": "text", "text": "Hello"}]},
-                        {"type": "agentMessage", "text": "Hi"},
+                        *self.history_items, {"type": "agentMessage", "text": "Hi"}, *self.history_tail,
                     ]}], "nextCursor": None}
                 elif method == "thread/start":
                     tid = f"thread-{len(self.threads)}"
@@ -124,6 +127,8 @@ class FakeCodex:
                     tid = p["threadId"]
                     turn = {"id": f"turn-{request}", "status": "inProgress"}
                     send(method="turn/started", params={"threadId": tid, "turn": turn})
+                    for name, payload in self.frames:
+                        send(method=name, params={"threadId": tid, "turnId": turn["id"], **payload})
                     send(method="item/agentMessage/delta",
                          params={"threadId": tid, "turnId": turn["id"], "delta": self.delta})
                     for i, (approval, wire_id) in enumerate(zip(self.approvals, (17, "18", 19))):
@@ -133,7 +138,8 @@ class FakeCodex:
                         })
                     if not self.hold:
                         send(method="turn/completed", params={
-                            "threadId": tid, "turn": dict(turn, status="completed"), **self.completion_details,
+                            "threadId": tid, "turn": dict(turn, status="completed", items=self.completion_items),
+                            **self.completion_details,
                         })
                     result = {"turn": turn}
                 elif method == "turn/steer":
@@ -150,6 +156,60 @@ class FakeCodex:
 
 
 class CodexTests(AdapterContractMixin, unittest.TestCase):
+    def test_history_applies_one_budget_to_tools_before_and_after_reply(self):
+        adapter = self._contract_adapter()
+        tools = [{"type": "commandExecution", "id": f"call-{i}", "status": "completed",
+                  "aggregatedOutput": "x" * (64 << 10)} for i in range(8)]
+        self.fake.history_items, self.fake.history_tail = tools[:4], tools[4:]
+        message = adapter.get_thread("saved-1")["messages"][-1]
+        self.assertEqual(message["text"], "Hi")
+        blocks = message["blocks"]
+        self.assertEqual([block["call_id"] for block in blocks if block["kind"] == "tool_call"],
+                         [item["id"] for item in tools])
+        self.assertLessEqual(len(json.dumps(blocks).encode("utf-8")), MAX_MESSAGE_BLOCK_BYTES)
+        self.assertTrue(all(block.get("truncated") for block in blocks[-4:]))
+
+    def test_structured_frames_preserve_text_and_bound_redacted_output(self):
+        adapter = self._contract_adapter()
+        tool = {"type": "commandExecution", "id": "cmd-1"}
+        output = "Authorization: Bearer dummy-codex-credential\nAWS_SECRET_ACCESS_KEY=dummy-codex-aws\n" + "\u754c" * 24000
+        reasoning = {"type": "reasoning", "summary": ["password=dummy-codex-thought"], "content": []}
+        file_change = {"type": "fileChange", "status": "completed",
+                       "changes": [{"path": "demo.py", "kind": {"type": "add"}}]}
+        done_tool = dict(tool, status="completed", aggregatedOutput=output, durationMs=5)
+        self.fake.frames = (
+            ("item/completed", {"item": reasoning}),
+            ("item/started", {"item": dict(tool, status="inProgress")}),
+            ("item/completed", {"item": done_tool}),
+            ("item/completed", {"item": file_change}),
+            ("item/completed", {"item": {"type": "agentMessage", "text": "Hi"}}),
+            ("thread/tokenUsage/updated", {"tokenUsage": {"last": {"inputTokens": 8, "outputTokens": 3}}}),
+        )
+        self.fake.history_items = [reasoning, done_tool, file_change]
+        self.fake.completion_items = [done_tool]
+        receipt = adapter.start_turn(TurnRequest("Test"))
+        end, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        events = list(takewhile(lambda e: e.seq < end.seq, adapter.stream_events()))
+        blocks = [e.payload for e in events if e.type == "turn.block"]
+        self.assertEqual([(p["op"], p["block"]["kind"]) for p in blocks],
+                         [("append", "thinking"), ("append", "tool_call"), ("upsert", "tool_call"),
+                          ("append", "file_change"), ("append", "text")])
+        result = blocks[2]["block"]
+        self.assertEqual((result["call_id"], result["status"], result["duration_ms"]), ("cmd-1", "ok", 5))
+        self.assertTrue(result["truncated"])
+        self.assertIn("[REDACTED]", result["output"])
+        self.assertTrue(result["output"].endswith("\u754c"))
+        self.assertLessEqual(len(result["output"].encode("utf-8")), 64 << 10)
+        self.assertEqual(blocks[3]["block"], {"kind": "file_change", "path": "demo.py", "status": "A"})
+        self.assertNotIn("dummy-codex-", str(blocks))
+        self.assertNotIn("dummy-codex-", str(end.payload))
+        self.assertEqual([e.payload["delta"] for e in events if e.type == "turn.delta"], ["Hi"])
+        self.assertEqual([e.payload["meta"] for e in events if e.type == "turn.metrics"],
+                         [{"input_tokens": 8, "output_tokens": 3}])
+        history = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(history["text"], "Hi")
+        self.assertEqual(history["blocks"][1], result)
+
     def make_adapter(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

@@ -21,6 +21,19 @@ function stream(signal) {
   };
 }
 
+test('SSE accepts all shared structured turn and Drop events but ignores unknown types', async t => {
+  const events = [];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (_, { signal }) => (link = stream(signal)).response);
+  const close = watchEvents(row => events.push(row.type), () => {}, async () => {});
+  t.after(close);
+  await settle();
+  const expected = ['turn.block', 'turn.metrics', 'turn.checkpoint', 'drop.clip_added', 'drop.outbox_updated'];
+  await link.send(frame(99, 'turn.unknown') + expected.map((type, index) => frame(index + 1, type)).join(''));
+  await settle();
+  assert.deepEqual(events, expected);
+});
+
 test('SSE heartbeat formats extend idle time without moving the replay cursor', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const urls = [], live = [], events = [], recovery = [];

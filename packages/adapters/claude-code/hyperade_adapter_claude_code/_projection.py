@@ -1,4 +1,3 @@
-from collections import deque
 from datetime import datetime, timezone
 from hashlib import sha256
 from itertools import chain, islice
@@ -8,6 +7,7 @@ import stat
 from threading import Lock
 from time import monotonic
 from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base.protocol import history_messages, text_output
 LINE_LIMIT = 4 << 20
 
 def offset(cursor, limit):
@@ -62,14 +62,14 @@ def session(path):
         opened = os.fstat(source.fileno())
         if not clean(opened, stat.S_ISREG) or not os.path.samestat(expected, opened):
             return None
-        head = source.read(64 << 10)
+        head = source.read((512 if expected.st_size <= (512 << 10) else 64) << 10)
         lines = head.split(b"\n")
         if expected.st_size > len(head):
             offset = max(len(head), expected.st_size - (448 << 10))
             source.seek(offset - 1)
             tail = source.read((448 << 10) + 1).split(b"\n")
             lines = lines[:-1] + tail[1:]
-    name, cwd, messages = None, None, deque(maxlen=128)
+    name, cwd, history = None, None, []
     for raw in lines:
         row = frame(raw)
         value, role = row.get("cwd"), row.get("type")
@@ -77,12 +77,11 @@ def session(path):
             cwd = os.path.normpath(value)
         if role not in ("user", "assistant") or row.get("isSidechain") is True:
             continue
-        text = "\n".join(text for _, text in blocks(obj(row.get("message")).get("content")))
-        if text.strip():
-            messages.append({"role": role, "text": text})
-            if role == "user" and name is None:
-                name = title(text)
-    return {"id": path.stem, "title": name or title(""), "messages": list(messages),
+        content = obj(row.get("message")).get("content")
+        history.append((role, content))
+        if role == "user" and name is None and isinstance(text := text_output(content), str) and text.strip():
+            name = title(text)
+    return {"id": path.stem, "title": name or title(""), "messages": history_messages(history, limit=128),
             "running": False, "updated_at": stamp(expected.st_mtime), "cwd": cwd}
 
 class Projection:

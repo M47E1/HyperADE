@@ -26,7 +26,8 @@ defaultImports['../i18n'] = i18nUrl;
 export const typesUrl = await moduleUrl('types.ts');
 export const fleetSeatsUrl = await moduleUrl('fleetSeats.ts', { './types': typesUrl });
 defaultImports['./fleetSeats'] = fleetSeatsUrl;
-export const apiUrl = await moduleUrl('api.ts', { './types': typesUrl });
+const protocolUrl = await moduleUrl('../../protocol/ts/index.ts');
+export const apiUrl = await moduleUrl('api.ts', { './types': typesUrl, '../../protocol/ts/index': protocolUrl });
 
 export const scopeUrls = {};
 for (const scope of ['commander', 'drop', 'settings', 'modals']) {

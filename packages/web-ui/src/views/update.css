@@ -1,3 +1,9 @@
+.theme-switch{display:flex;gap:7px;align-items:center}
+.theme-dot{position:relative;width:21px;height:20px;border:2px solid var(--panel);border-radius:0;outline:1px solid color-mix(in srgb,var(--hair) 65%,transparent);color:#211723;transform:skewX(-14deg)}
+.theme-dot::after{content:"";position:absolute;inset:-7px -4px}
+.theme-dot svg{transform:skewX(14deg)}
+.theme-dot[aria-pressed=true],.theme-dot:focus-visible{outline:2px solid var(--accent-ink)}.theme-dot.dark{background:#eb7ad9}.theme-dot.light{background:#f7dce9}.theme-dot.geek{background:#5cd2ff}
+@media(max-width:890px){.app.is-mobile .theme-dot{width:19px;height:18px}}
 .shell-update{position:relative}
 .update-dot{width:6px;height:6px;border-radius:50%;background:var(--ink);opacity:.75}
 .update-versions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}

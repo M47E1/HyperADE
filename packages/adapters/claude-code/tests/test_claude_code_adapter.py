@@ -98,6 +98,52 @@ class MockProcess:
 
 
 class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
+    def test_structured_stream_and_full_message_deduplicate_and_redact(self):
+        def frames(sid):
+            thought = {"type": "thinking", "thinking": "password=dummy-claude-thinking"}
+            tool = {"type": "tool_use", "id": "call", "name": "Read", "input": {"opaque": "dummy-claude-input"}}
+            answer = {"type": "text", "text": "Reply"}
+            full = assistant(sid, "m", "Reply")
+            full["message"]["content"] = [thought, tool, answer]
+            tool_result = {"type": "tool_result", "tool_use_id": "call", "is_error": True,
+                           "content": [{"type": "text",
+                                        "text": "api_key=dummy-claude-output\n" + "\u754c" * 24000}]}
+            return [
+                stream(sid, "message_start", message={"id": "m", "model": "fixture-model"}),
+                stream(sid, "content_block_start", index=0, content_block={"type": "thinking", "thinking": ""}),
+                stream(sid, "content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "password=dummy-"}),
+                stream(sid, "content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "claude-thinking"}),
+                stream(sid, "content_block_stop", index=0),
+                stream(sid, "content_block_start", index=1, content_block=tool),
+                stream(sid, "content_block_start", index=2, content_block={"type": "text", "text": ""}),
+                stream(sid, "content_block_delta", index=2, delta={"type": "text_delta", "text": "Reply"}),
+                full,
+                {"type": "user", "session_id": sid, "message": {"content": [tool_result]}},
+                dict(result(sid), usage={"input_tokens": 12, "output_tokens": 5}, duration_ms=23),
+            ]
+
+        adapter, *_ = self.make_fixture(frames=frames)
+        receipt = adapter.start_turn(TurnRequest("Test", effort="high"))
+        events = self.events_through(adapter, "turn.completed")
+        packets = [e.payload for e in events if e.type == "turn.block"]
+        self.assertEqual([(p["op"], p["block"]["kind"]) for p in packets],
+                         [("append", "thinking"), ("append", "tool_call"),
+                          ("append", "text"), ("upsert", "tool_call")])
+        tool = packets[-1]["block"]
+        self.assertEqual((tool["call_id"], tool["name"], tool["status"]), ("call", "Read", "error"))
+        self.assertTrue(tool["truncated"])
+        self.assertIn("[REDACTED]", tool["output"])
+        self.assertTrue(tool["output"].endswith("\u754c"))
+        self.assertLessEqual(len(tool["output"].encode("utf-8")), 64 << 10)
+        self.assertNotIn("dummy-claude-", str(events))
+        self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["Reply"])
+        detail = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(detail["text"], "Reply")
+        self.assertEqual(detail["blocks"][1], tool)
+        self.assertEqual(detail["meta"], {"model": "fixture-model", "effort": "high",
+                                          "input_tokens": 12, "output_tokens": 5, "duration_ms": 23})
+        self.assertEqual([e.payload["meta"] for e in events if e.type == "turn.metrics"], [detail["meta"]])
+
     def make_adapter(self):
         return self.make_fixture()[0]
 
@@ -285,7 +331,8 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         first_thread = adapter.get_thread("first")
         self.assertEqual(first_thread["workspace_id"], workspaces[str(cwd)]["id"])
         self.assertEqual(len(first_thread["title"]), 80)
-        self.assertEqual(first_thread["messages"][1], {"role": "assistant", "text": "Earlier answer"})
+        self.assertEqual(first_thread["messages"][1], {"role": "assistant", "text": "Earlier answer",
+                                                       "blocks": [{"kind": "text", "text": "Earlier answer"}]})
         self.assertEqual(calls, [])
         adapter.start_turn(TurnRequest(prompt="continue", thread_id="first"))
         self.events_through(adapter, "turn.completed")
@@ -294,6 +341,44 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(after["messages"][:2], first_thread["messages"])
         self.assertEqual([m["text"] for m in after["messages"][-2:]], ["continue", "Hello world"])
         self.assertEqual({p: (p.read_bytes(), p.stat().st_mtime_ns) for p in project.iterdir()}, before)
+
+    def test_reopen_reconstructs_structured_history_with_redacted_linked_tool_results(self):
+        adapter, root, calls = self.make_fixture()
+        project = root / "projects" / "encoded"
+        project.mkdir(parents=True)
+        path = project / "history.jsonl"
+        credential = "fixture@part#other&tail"
+        output = f"token={credential}\n" + "\u754c" * 26000
+        rows = [
+            {"type": "user", "message": {"content": "Check saved turn"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "thinking", "thinking": f"secret={credential}; checking"},
+                {"type": "text", "text": "Previous answer"},
+                {"type": "tool_use", "id": "fixture-call", "name": "Read", "input": {"internal": credential}},
+            ]}},
+            {"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "fixture-call", "is_error": True,
+                 "content": [{"type": "text", "text": output}]},
+            ]}},
+            {"type": "assistant", "isSidechain": True, "message": {"content": "Not part of the thread"}},
+        ]
+        raw = b"".join(map(ndjson, rows))
+        self.assertGreater(len(raw), 64 << 10)  # The result line crosses the former head/tail seam.
+        path.write_bytes(raw)
+        stamp = path.stat().st_mtime_ns
+        user, message = adapter.get_thread("history")["messages"]
+        self.assertEqual(user, {"role": "user", "text": "Check saved turn"})
+        self.assertEqual(message["text"], "Previous answer")
+        thinking, text, tool = message["blocks"]
+        self.assertEqual(thinking, {"kind": "thinking", "text": "secret=[REDACTED]; checking"})
+        self.assertEqual(text, {"kind": "text", "text": "Previous answer"})
+        self.assertEqual((tool["kind"], tool["call_id"], tool["name"], tool["status"]),
+                         ("tool_call", "fixture-call", "Read", "error"))
+        self.assertTrue(tool["truncated"])
+        self.assertIn("token=[REDACTED]\n", tool["output"])
+        self.assertLessEqual(len(tool["output"].encode("utf-8")), 64 << 10)
+        self.assertNotIn(credential, json.dumps(message))
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns, calls), (raw, stamp, []))
 
     def test_projection_rejects_symlink_files_and_directories(self):
         adapter, root, _ = self.make_fixture()

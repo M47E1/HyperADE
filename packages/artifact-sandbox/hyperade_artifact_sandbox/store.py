@@ -190,7 +190,7 @@ class ArtifactStore:
             if role != "assistant" and not (role is None and item.get("type") == "agentMessage"):
                 return item
             projected = dict(item)
-            for key in ("text", "content"):
+            for key in ("text", "content", "blocks"):
                 value = item.get(key)
                 if isinstance(value, str):
                     projected[key] = self.rewrite_markdown(value, url_prefix=url_prefix)

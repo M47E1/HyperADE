@@ -1,4 +1,5 @@
 import json
+from itertools import takewhile
 import os
 from pathlib import Path
 import subprocess
@@ -10,12 +11,14 @@ from unittest.mock import patch
 from adapter_fixtures import PipeProcess, until, write_json
 from hyperade_adapter_acp import ACP_PRESETS, AcpAdapter, load_custom_acp_presets
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+from hyperade_adapter_base.local import LocalThreads
 
 
 class Peer:
     def __init__(self):
         self.args, self.inbox, self.hold, self.ask = [], [], False, False
         self.reject, self.serial, self.image = True, 0, None
+        self.updates, self.prompt_usage = [], {}
 
     def spawn(self, argv, **options):
         self.args.append(argv)
@@ -46,6 +49,8 @@ class Peer:
                     for c, vals in (("model", ("first", "second")), ("thought_level", ("low", "high")))
                 ]}
             elif kind == "session/prompt":
+                for update in self.updates:
+                    send(method="session/update", params={"sessionId": tid, "update": update})
                 send(method="session/update", params={"sessionId": tid, "update": {
                     "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Reply"},
                 }})
@@ -59,7 +64,7 @@ class Peer:
                 if self.hold:
                     sessions[tid] = rid
                     continue
-                data = {"stopReason": "end_turn"}
+                data = {"stopReason": "end_turn", **self.prompt_usage}
             elif kind == "session/cancel":
                 send(id=sessions.pop(tid), result={"stopReason": "cancelled"})
                 continue
@@ -67,6 +72,53 @@ class Peer:
 
 
 class AcpTests(AdapterContractMixin, unittest.TestCase):
+    def test_structured_frames_never_keep_raw_tool_data(self):
+        adapter = self._wire_adapter()
+        self.peer.updates = [
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "password=dummy-"}},
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "acp-thought"}},
+            {"sessionUpdate": "tool_call", "toolCallId": "call", "status": "in_progress", "name": "edit",
+             "rawInput": {"opaque": "dummy-acp-input"}, "title": "token=dummy-acp-title"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "call", "status": "completed",
+             "rawOutput": {"access_token": "dummy-acp-token", "detail": "\u754c" * 24000},
+             "content": [{"type": "diff", "path": "demo.py", "oldText": None, "newText": "dummy-acp-file"}]},
+        ]
+        self.peer.prompt_usage = {"usage": {"inputTokens": 9, "outputTokens": 4}}
+        receipt = adapter.start_turn(TurnRequest("Test"))
+        end, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        events = list(takewhile(lambda e: e.seq < end.seq, adapter.stream_events()))
+        packets = [e.payload for e in events if e.type == "turn.block"]
+        self.assertEqual([(p["op"], p["block"]["kind"]) for p in packets],
+                         [("append", "thinking"), ("append", "tool_call"), ("upsert", "tool_call"),
+                          ("append", "file_change"), ("append", "text")])
+        self.assertEqual(packets[3]["block"], {"kind": "file_change", "path": "demo.py", "status": "A"})
+        block = packets[2]["block"]
+        self.assertEqual((block["call_id"], block["name"], block["status"]), ("call", "edit", "ok"))
+        self.assertTrue(block["truncated"])
+        self.assertIn("[REDACTED]", block["output"])
+        self.assertTrue(block["output"].endswith("\u754c"))
+        self.assertLessEqual(len(block["output"].encode("utf-8")), 64 << 10)
+        deltas = [e.payload for e in events if e.type == "turn.delta"]
+        self.assertNotIn("dummy-acp-", str(packets + deltas))
+        self.assertEqual(deltas[-1]["delta"], "Reply")
+        detail = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(detail["text"], "Reply")
+        self.assertEqual(detail["blocks"][1], block)
+        self.assertEqual(detail["meta"]["input_tokens"], 9)
+        self.assertEqual(detail["meta"]["output_tokens"], 4)
+
+    def test_local_threads_reads_old_and_structured_messages_without_migration(self):
+        with TemporaryDirectory() as folder:
+            store = LocalThreads(Path(folder) / "threads", roots=())
+            old = {"role": "user", "text": "Test"}
+            row = dict(id="session-legacy", messages=[old], stamp=1, workspace="fixture", native=None)
+            self.assertTrue(store.write(row))
+            self.assertEqual(store.read(row["id"]), ([old], 1))
+            structured = {"role": "assistant", "text": "", "blocks": [{"kind": "thinking", "text": "Check"}],
+                          "meta": {"input_tokens": 0}}
+            self.assertTrue(store.write(dict(row, messages=[old, structured], stamp=2)))
+            self.assertEqual(store.read(row["id"]), ([old, structured], 2))
+
     def make_adapter(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
