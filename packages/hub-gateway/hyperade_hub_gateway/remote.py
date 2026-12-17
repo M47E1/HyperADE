@@ -55,6 +55,10 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "git_ops_unavailable", "git_unavailable", "git_failed", "git_timeout", "git_output_limit",
                   "unsafe_git_config", "unsafe_git_command", "unsafe_path", "not_git_repository",
                   "invalid_checkpoint", "checkpoint_not_found", "checkpoint_conflict",
+                  "git_actions_local_only", "git_identity_required", "git_auth_required", "git_filter_required",
+                  "detached_head",
+                  "merge_conflict", "no_merge_in_progress", "merge_not_owned",
+                  "gh_unavailable", "gh_auth_required", "pr_failed",
                   "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
                   "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")
 
@@ -343,6 +347,14 @@ class RemoteNode:
                             seq = value.get("pre_restore_seq")
                             if method == "POST" and target.endswith("/restore") and type(seq) is int and seq > 0:
                                 return reply({"error": error, "pre_restore_seq": seq}, status)
+                            if method == "POST" and status == 409 and target.endswith("/git/merge") and error == "merge_conflict":
+                                paths = value.get("conflicts")
+                                if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:100]):
+                                    return reply({"error": error, "conflicts": paths[:100]}, status)
+                            if method == "POST" and target.endswith("/git/discard") and error == "checkpoint_conflict":
+                                oid = value.get("checkpoint_id")
+                                if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
+                                    return reply({"error": error, "checkpoint_id": oid}, status)
                             if error == "dirty_worktree" and method == "DELETE" and status == 409:
                                 paths = value.get("dirty_paths")
                                 if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:50]):

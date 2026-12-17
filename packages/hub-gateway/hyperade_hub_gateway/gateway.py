@@ -77,6 +77,10 @@ CHECKPOINT_ROUTE = re.compile(
     _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
     r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
 )
+GIT_ACTION_ROUTE = re.compile(
+    _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/git/"
+    r"(?:stage|unstage|discard(?:/undo)?|commit|merge(?:/abort)?|push|pr(?:/status)?))"
+)
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
 
 
@@ -921,10 +925,11 @@ class Gateway(SetupOnboarding):
 
     def route_node(self, method, path, query):
         checkpoint = CHECKPOINT_ROUTE.fullmatch(path)
+        git_action = GIT_ACTION_ROUTE.fullmatch(path)
         if method == "DELETE":
             match = WORKTREE_DELETE.fullmatch(path) or OUTBOX_DELETE.fullmatch(path)
         else:
-            match = checkpoint or _ROUTE.fullmatch(path)
+            match = checkpoint or git_action or _ROUTE.fullmatch(path)
         if not match or (checkpoint and query):
             return None, ""
         node_id, suffix = match.groups()
@@ -979,10 +984,16 @@ class Gateway(SetupOnboarding):
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         if checkpoint:
             post = suffix.endswith("/restore")
+        if git_action:
+            post = not suffix.endswith("/pr/status")
+            if post and query:
+                raise ValueError("Unexpected Git action query")
         if method != "DELETE" and (method not in ("GET", "POST")
                                    or not (workspace or ext) and (method == "POST") != post):
             return None, ""
         demo = self.demo_mode
+        if git_action and demo:
+            raise AdapterError(403, "git_actions_disabled_in_demo", "Demo Git actions are disabled")
         if checkpoint and demo:
             raise AdapterError(403, "checkpoints_disabled_in_demo", "Demo checkpoints are disabled")
         if demo and (method == "DELETE" or method == "POST" and workspace and suffix.endswith("/worktrees")):

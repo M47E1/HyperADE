@@ -37,7 +37,7 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY, WORKTREE_DELETE
+from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY, WORKTREE_DELETE
 from .local import EmbeddedNode, chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -401,6 +401,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
+            # Drain a bounded request even on a denied listener. Closing with
+            # unread POST bytes can reset the socket before the client sees 403.
+            git_action = GIT_ACTION_ROUTE.fullmatch(path)
+            git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
             peer = self._ingress(hub)
             if peer is None:
                 return self._deny(403, "ingress_denied")
@@ -470,6 +474,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)
+            if git_action and hub.demo_mode:
+                return self._deny(403, "git_actions_disabled_in_demo")
+            if git_action and (not loop or scoped is not None or not self._primary_local(peer) or self._mobile()):
+                return self._deny(403, "git_actions_local_only")
+            if git_body is not None:
+                self._require_json()
+                object_body(git_body)
             if restore or (removal and extension_query(url.query).get("force") == "1"):
                 if not loop or (removal and removal[1] != hub.local_id) or not self._primary_local(peer) or self._mobile():
                     return self._deny(403, "checkpoint_restore_local_only" if restore else "worktree_force_local_only")
@@ -494,6 +505,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
+                                  git_body=git_body,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
@@ -549,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
         return self._send(reply(result))
 
-    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False,
+    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
                   access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
@@ -698,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
         if node is None:
             return self._deny(404, "not_found")
         try:
-            result = self._forward(node, method, target, local_desktop=local_desktop)
+            result = self._forward(node, method, target, local_desktop=local_desktop, git_body=git_body)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -710,10 +722,12 @@ class Handler(BaseHTTPRequestHandler):
                          "adapter_id": "system", "payload": {}}, floor=floor)
         return self._send(result)
 
-    def _forward(self, node, method, target, *, local_desktop=False):
+    def _forward(self, node, method, target, *, local_desktop=False, git_body=None):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if git_body is not None:
+            return node.request(method, target, headers, git_body)
         if path.startswith(PREFIX + "/drop/download/") and (byte_range := self._one("Range")) is not None:
             headers["Range"] = byte_range
         if path == PREFIX + "/drop/outbox/share":

@@ -72,6 +72,39 @@ def _git_reply(status, operation, *args, **kwargs):
         return json_reply(500, {"error": "git_failed"})
 
 
+# Only these fields cross the wire. The caller cannot supply a root,
+# a path validator, Git flags, or an arbitrary operation name.
+_GIT_ACTIONS = {
+    "stage": ({"paths"}, set()),
+    "unstage": ({"paths"}, set()),
+    "discard": ({"paths"}, set()),
+    "discard/undo": (set(), {"checkpoint_id"}),
+    "commit": ({"message"}, set()),
+    "merge": (set(), {"target_branch"}),
+    "merge/abort": (set(), set()),
+    "push": (set(), {"remote", "set_upstream"}),
+    "pr": ({"title", "body"}, {"base", "draft"}),
+}
+
+
+def _git_action(app, method, aid, action, query, body, borrowed):
+    if borrowed:
+        raise AdapterError(403, "git_actions_local_only", "Git actions require the desktop owner")
+    if action == "pr/status" and method == "GET":
+        if body or query.keys() - {"workspace_id"}:
+            raise ValueError("Unexpected PR status parameters")
+        return _git_reply(200, app.git_action, aid, query.get("workspace_id"), action)
+    if method != "POST" or action not in _GIT_ACTIONS:
+        raise AdapterError(404, "not_found", "Unknown Git action")
+    args = json_body(body)
+    required, optional = _GIT_ACTIONS[action]
+    workspace_id = args.pop("workspace_id", None)
+    if (query or not isinstance(workspace_id, str) or not workspace_id or not required <= args.keys()
+            or args.keys() - required - optional or None in args.values()):
+        raise ValueError("Invalid Git action parameters")
+    return _git_reply(200, app.git_action, aid, workspace_id, action, **args)
+
+
 def _worktrees(app, method, aid, tail, query, body, remote):
     if method == "GET" and not tail and not body and query.keys() == {"workspace_id"}:
         action, args = "list", query
@@ -149,7 +182,7 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
-             allow_drop_share=False):
+             allow_drop_share=False, borrowed=False):
     remote = remote_peer is not None
 
     def drop_reply(status, receipt):
@@ -168,6 +201,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
+        if parts[2] == "git" and parts[3:] not in (["summary"], ["diff"]):
+            return _git_action(app, method, parts[1], "/".join(parts[3:]), query, body, borrowed)
         if parts[2] == "worktrees":
             return _worktrees(app, method, parts[1], parts[3:], query, body, remote)
         if len(parts) >= 5 and parts[2] == "threads" and parts[4] == "checkpoints":

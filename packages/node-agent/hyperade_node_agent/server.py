@@ -221,7 +221,7 @@ class _Handler(BaseHTTPRequestHandler):
         if not post and parts == ["events"] and not query.keys() - {"since"}:
             return self._stream(number(query["since"], 20) if "since" in query else None, session_id)
         return self._send(*dispatch(app, self.command, parts, query, self.headers, body,
-                                    remote_peer=peer, remote_session=session_id))
+                                    remote_peer=peer, remote_session=session_id, borrowed=self.server.borrowed))
 
     def do_GET(self):
         try:

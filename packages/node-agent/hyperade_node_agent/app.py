@@ -63,6 +63,14 @@ def _checkpoint_id(key):
     return "\0".join(key)
 
 
+def _git_file(root, name):
+    policy = git_diff.policy
+    if (policy.relative_path(name) != name or policy.is_sensitive_path(name)
+            or any(map(sensitive_segment, name.split("/")))):
+        raise ValueError("Unsafe Git file")
+    return policy.target_info(root, name)
+
+
 def _bounded_detail(detail):
     if len(wire.encode_json(detail)) <= MAX_THREAD_DETAIL:
         return detail
@@ -304,6 +312,7 @@ class NodeApp(AgentManagement):
         self._receipts, self._pending = {}, {}
         self._checkpoint_lock = Lock()
         self._checkpoint_turns, self._checkpoint_writes = set(), set()
+        self._unbound_starts = 0
         self._checkpoint_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint")
         self.extensions = None
         if adapters is None:
@@ -683,6 +692,31 @@ class NodeApp(AgentManagement):
             raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
         return dict(result, workspace_id=workspace_id)
 
+    def git_action(self, adapter_id, workspace_id, action, **options):
+        import hyperade_git_ops as ops
+
+        self._require_configured(adapter_id)
+        if action == "pr/status":
+            if workspace_id is not None:
+                _, root = self._git_workspace(adapter_id, workspace_id)
+                return ops.pr_status(root)
+            return ops.pr_status(*(r["path"] for r in self.list_workspaces(adapter_id) if r.get("path")))
+        _, root = self._git_workspace(adapter_id, workspace_id)
+        if action in ("merge", "merge/abort"):
+            main, task, branch = ops.merge_target(root, self.data_dir, abort=action == "merge/abort", **options)
+            with self._exclusive_workspaces((root, main, task)):
+                if action == "merge/abort":
+                    return ops.abort_merge(main, branch)
+                return ops.merge(main, branch, check=_git_file)
+        with self._exclusive_workspace(root):
+            if action == "push":
+                return ops.push(root, **options)
+            if action == "pr":
+                return ops.create_pr(root, **options)
+            operation = {"stage": ops.stage, "unstage": ops.unstage, "discard": ops.discard,
+                         "discard/undo": ops.undo_discard, "commit": ops.commit}[action]
+            return operation(root, check=_git_file, **options)
+
     def _workspace_state(self, adapter_id, path, *, remove=False):
         if remove:
             updated = {aid: [p for p in paths if not Path(p).is_relative_to(path)]
@@ -788,14 +822,17 @@ class NodeApp(AgentManagement):
             return None
         return self._git_workspace(adapter.id, saved, by_path=True)
 
-    def _claim_workspace(self, root, turn=None):
+    def _claim_workspaces(self, roots, turn=None):
         def overlaps(path):
-            return root.is_relative_to(path) or path.is_relative_to(root)
+            return any(root.is_relative_to(path) or path.is_relative_to(root) for root in roots)
 
         busy = AdapterError(409, "thread_busy", "Workspace has an active turn")
+        roots = set(roots) - {None}
         while True:
             with self._checkpoint_lock:
-                if any(map(overlaps, self._checkpoint_writes)):
+                # A primary checkout can contain the node's entire worktree directory.
+                roots = {root for root in roots if roots.isdisjoint(root.parents)}
+                if (not turn and self._unbound_starts) or any(map(overlaps, self._checkpoint_writes)):
                     raise busy
                 for active in self._checkpoint_turns:
                     if overlaps(active.root) or turn and turn.key and turn.key == active.key:
@@ -804,8 +841,8 @@ class NodeApp(AgentManagement):
                     if turn:
                         self._checkpoint_turns.add(turn)
                     else:
-                        self._checkpoint_writes.add(root)
-                    return
+                        self._checkpoint_writes.update(roots)
+                    return roots
                 pending = active.finishing
                 check = not pending or pending.done()
                 if check:
@@ -820,13 +857,16 @@ class NodeApp(AgentManagement):
                     raise busy
 
     @contextmanager
-    def _exclusive_workspace(self, root):
-        self._claim_workspace(root)
+    def _exclusive_workspaces(self, roots):
+        held = self._claim_workspaces(roots)
         try:
             yield
         finally:
             with self._checkpoint_lock:
-                self._checkpoint_writes.remove(root)
+                self._checkpoint_writes.difference_update(held)
+
+    def _exclusive_workspace(self, root):
+        return self._exclusive_workspaces((root,))
 
     def checkpoints(self, aid, tid, action, seq=None):
         import hyperade_git_ops as ops
@@ -875,9 +915,18 @@ class NodeApp(AgentManagement):
         except (AdapterError, OSError, ValueError):
             workspace = None
         if not workspace:
-            # Codex chooses its own cwd when omitted. Do not snapshot a guess.
-            result = adapter.start_turn(req)
-            if adapter.id == "codex" and (tid := result.get("thread_id")):
+            if adapter.id != "codex":
+                return adapter.start_turn(req)
+            # Codex chooses the cwd. Exclude writes until the actual binding is
+            # visible, without holding the shared lock across adapter calls.
+            with self._checkpoint_lock:
+                if self._checkpoint_writes:
+                    raise AdapterError(409, "thread_busy", "A workspace write is in progress")
+                self._unbound_starts += 1
+            try:
+                result = adapter.start_turn(req)
+                if not (tid := result.get("thread_id")):
+                    return result
                 try:
                     thread = adapter.get_thread(tid)
                     if thread.get("running") and thread.get("workspace_id"):
@@ -887,12 +936,15 @@ class NodeApp(AgentManagement):
                             self._checkpoint_turns.add(run)
                 except (AdapterError, OSError, ValueError):
                     pass
-            return result
+                return result
+            finally:
+                with self._checkpoint_lock:
+                    self._unbound_starts -= 1
 
         _, root = workspace
         run = _CheckpointTurn(adapter, root, self._turn_key(adapter, req.thread_id))
         with run.lock:
-            self._claim_workspace(root, run)
+            self._claim_workspaces((root,), run)
             try:
                 if (root / ".git").exists():
                     try:

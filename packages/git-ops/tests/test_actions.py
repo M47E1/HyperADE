@@ -1,0 +1,513 @@
+"""Real disposable clone and bare origin. No credentials, network, or live gh."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import hyperade_git_ops as ops
+from hyperade_git_ops import actions
+
+
+def git(root, *args, data=None):
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    command = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Test",
+               "-c", "user.email=test@example.invalid", *args]
+    return subprocess.run(command, cwd=root, env=env, check=True, capture_output=True, input=data,
+                          timeout=10, encoding="utf-8").stdout.strip()
+
+
+def link_directory(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required")
+class GitActions(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo, self.bare = self.root / "clone space", self.root / "remote.git"
+        self.config = self.root / "test-config"
+        self.config.write_bytes(b"[user]\n\tname = Test\n\temail = test@example.invalid\n")
+        env = patch.dict(os.environ, GIT_CONFIG_GLOBAL=str(self.config), GIT_CONFIG_NOSYSTEM="1")
+        env.start()
+        self.addCleanup(env.stop)
+        git(self.root, "init", "--bare", "--template=", "-b", "main", str(self.bare))
+        git(self.root, "clone", "--template=", str(self.bare), str(self.repo))
+        self.file = self.repo / "tracked"
+
+    def save(self, content=b"first\n"):
+        self.file.write_bytes(content)
+        git(self.repo, "add", "tracked")
+        git(self.repo, "commit", "-m", "fixture")
+
+    def error(self, code, fn, *args, **kwargs):
+        with self.assertRaises(ops.GitOpError) as caught:
+            fn(*args, **kwargs)
+        self.assertEqual(caught.exception.code, code)
+        return caught.exception
+
+    def test_stage_all_unborn_reset_literal_filenames_and_secrets(self):
+        public = ["-n", "[abc]", "a", "file #1"]
+        secrets = [".env", ".env.prod", "server.KEY", "sub/credentials.json", "auth.json", "store.sqlite",
+                   "nodes.json", *(f".{agent}.json" for agent in ("claude", "codex"))]
+        for name in public + secrets:
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"fixture")
+        ops.stage(self.repo, ["-n", "[abc]"])
+        self.assertEqual(git(self.repo, "ls-files").splitlines(), ["-n", "[abc]"])
+        ops.unstage(self.repo, ["-n"])
+        self.assertEqual(git(self.repo, "ls-files"), "[abc]")
+        ops.stage(self.repo, "*")
+        self.assertCountEqual(git(self.repo, "ls-files").splitlines(), public)
+        ops.unstage(self.repo, "*")
+        self.assertEqual(git(self.repo, "ls-files"), "")
+        for name in secrets:
+            self.error("unsafe_path", ops.stage, self.repo, ["a", name])
+        self.assertEqual(git(self.repo, "ls-files"), "")
+        self.assertTrue(all((self.repo / name).exists() for name in public + secrets))
+
+    def test_already_tracked_secret_is_not_staged_committed_or_discarded(self):
+        secret = self.repo / ".env"
+        secret.write_bytes(b"placeholder")
+        git(self.repo, "add", ".env")
+        self.error("unsafe_path", ops.commit, self.repo, "blocked")
+        self.save()
+        secret.write_bytes(b"private")
+        self.file.write_bytes(b"public")
+        ops.stage(self.repo, "*")
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "tracked")
+        self.error("unsafe_path", ops.discard, self.repo, ["tracked", ".env"])
+        self.assertEqual(secret.read_bytes(), b"private")
+
+    def test_no_directory_expansion_aliases_links_or_options(self):
+        self.save()
+        other = self.root / "outside"
+        other.mkdir()
+        (other / "key").touch()
+        link_directory(self.repo / "link", other)
+        (self.repo / "alias").hardlink_to(other / "key")
+        for bad in ("", ".", "..", "../outside/key", "/abs", str(self.file), "a\0b", ".git/config",
+                    "link/key", "alias", "dir/../tracked", ":(glob)**", "*"):
+            for fn in (ops.stage, ops.unstage, ops.discard):
+                self.error("unsafe_path", fn, self.repo, [bad])
+        for paths in ("*", [], ["tracked", 3]):
+            self.error("invalid_request", ops.discard, self.repo, paths)
+        ops.stage(self.repo, "*")
+        self.assertEqual(git(self.repo, "ls-files"), "tracked")
+        self.assertTrue((other / "key").exists())
+
+    def test_custom_excludes_apply_to_explicit_and_all_paths(self):
+        excludes = self.root / "ignore rules"
+        excludes.write_bytes(b"local-only\n")
+        git(self.repo, "config", "core.excludesFile", str(excludes))
+        private = self.repo / "local-only"
+        private.write_bytes(b"keep")
+        self.file.write_bytes(b"public")
+        ops.stage(self.repo, "*")
+        self.assertEqual(git(self.repo, "ls-files"), "tracked")
+        for fn in (ops.stage, ops.discard):
+            self.error("invalid_request", fn, self.repo, [private.name])
+        self.assertEqual(private.read_bytes(), b"keep")
+        git(self.repo, "config", "core.excludesFile", str(self.root / ".env"))
+        self.error("unsafe_path", ops.stage, self.repo, "*")
+
+    def test_autocrlf_and_skip_worktree(self):
+        self.save()
+        git(self.repo, "config", "core.autocrlf", "true")
+        git(self.repo, "update-index", "--skip-worktree", "tracked")
+        self.file.unlink()
+        new = self.repo / "new"
+        new.write_bytes(b"one\r\ntwo\r\n")
+        ops.stage(self.repo, "*")
+        self.assertEqual(git(self.repo, "ls-files", "-t", "--", "tracked"), "S tracked")
+        self.assertEqual(git(self.repo, "cat-file", "-s", ":new"), "8")
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "new")
+        ops.unstage(self.repo, "*")
+        self.assertFalse(self.file.exists())
+        self.assertEqual(git(self.repo, "ls-files", "-t"), "S tracked")
+
+    def test_explicit_selection_does_not_enumerate_large_index(self):
+        self.save()
+        oid = git(self.repo, "rev-parse", "HEAD:tracked")
+        prefix = "bulk/" + "long-directory-name/" * 3
+        entries = "".join(f"100644 {oid}\t{prefix}file-{i:05}.txt\0" for i in range(50000))
+        git(self.repo, "update-index", "-z", "--index-info", data=entries)
+        self.assertGreater(len(git(self.repo, "ls-files", "-t", "--stage", "--abbrev=8", "-z")), 4 << 20)
+        self.file.write_bytes(b"test")
+        ops.stage(self.repo, ["tracked"])
+        self.assertEqual(git(self.repo, "show", ":tracked"), "test")
+        ops.unstage(self.repo, ["tracked"])
+        self.assertEqual(git(self.repo, "show", ":tracked"), "first")
+        ops.discard(self.repo, ["tracked"])
+        self.assertEqual(self.file.read_bytes(), b"first\n")
+
+    def test_all_conflict_modes_and_commit_index_are_checked(self):
+        self.save()
+        oid = git(self.repo, "rev-parse", "HEAD:tracked")
+        modes = ("0", "120000", "100644", "100644")
+        entries = "".join(f"{mode} {oid} {stage}\ttracked\0" for stage, mode in enumerate(modes))
+        git(self.repo, "update-index", "-z", "--index-info", data=entries)
+        for fn in (ops.stage, ops.unstage, ops.discard):
+            self.error("unsafe_path", fn, self.repo, ["tracked"])
+        self.assertEqual(len(git(self.repo, "ls-files", "-u").splitlines()), 3)
+        git(self.repo, "update-index", "--add", "--cacheinfo", "120000", oid, "tracked")
+        self.assertTrue(self.file.is_file())
+        self.error("unsafe_path", ops.commit, self.repo, "do not include a link")
+        git(self.repo, "config", "diff.ignoreSubmodules", "all")
+        git(self.repo, "update-index", "--add", "--cacheinfo", "160000", git(self.repo, "rev-parse", "HEAD"), "tracked")
+        self.error("unsafe_path", ops.commit, self.repo, "do not include an ignored gitlink")
+
+    def test_stage_tracked_deletion_and_discard_preserves_index_and_other_files(self):
+        self.save()
+        self.file.unlink()
+        ops.stage(self.repo, "*")
+        self.assertEqual(git(self.repo, "ls-files"), "")
+        ops.unstage(self.repo, ["tracked"])
+        self.assertFalse(self.file.exists())
+        deleted = ops.discard(self.repo, ["tracked"])
+        self.assertEqual(self.file.read_bytes(), b"first\n")
+        ops.undo_discard(self.repo)
+        self.assertFalse(self.file.exists())
+        self.file.write_bytes(b"staged\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.write_bytes(b"unsaved\r\nraw\0")
+        new = self.repo / "-draft"
+        new.write_bytes(b"new")
+        result = ops.discard(self.repo, ["tracked", "-draft"])
+        oid = result["checkpoint_id"]
+        self.assertEqual(result["pre_discard"]["commit"], oid)
+        self.assertEqual(json.loads(git(self.repo, "show", "-s", "--format=%s", oid))["kind"], "pre_discard")
+        self.assertEqual(self.file.read_bytes(), b"staged\n")
+        self.assertFalse(new.exists())
+        self.error("checkpoint_not_found", ops.undo_discard, self.repo, deleted["checkpoint_id"])
+        untouched = self.repo / "another"
+        untouched.write_bytes(b"keep")
+        ops.undo_discard(self.repo, oid)
+        self.assertEqual(self.file.read_bytes(), b"unsaved\r\nraw\0")
+        self.assertEqual(git(self.repo, "show", ":tracked"), "staged")
+        self.assertEqual(new.read_bytes(), b"new")
+        self.assertEqual(untouched.read_bytes(), b"keep")
+        self.error("checkpoint_not_found", ops.undo_discard, self.repo)
+
+    def test_protection_is_mandatory_and_undo_refuses_new_changes(self):
+        self.save()
+        self.file.write_bytes(b"local")
+        with patch.object(actions, "_protect", side_effect=OSError("full")), self.assertRaises(OSError):
+            ops.discard(self.repo, ["tracked"])
+        self.assertEqual(self.file.read_bytes(), b"local")
+        ops.discard(self.repo, ["tracked"])
+        self.file.write_bytes(b"later")
+        self.error("checkpoint_conflict", ops.undo_discard, self.repo)
+        self.assertEqual(self.file.read_bytes(), b"later")
+
+    def test_undo_uses_checkout_bytes_not_index_modes_or_normalized_text(self):
+        self.save()
+        git(self.repo, "config", "core.filemode", "false")
+        git(self.repo, "update-index", "--chmod=+x", "tracked")
+        (self.repo / ".gitattributes").write_bytes(b"tracked text eol=lf\n")
+        self.file.write_bytes(b"my edits\r\n")
+        ops.discard(self.repo, ["tracked"])
+        self.assertEqual(self.file.read_bytes(), b"first\n")
+        ops.undo_discard(self.repo)
+        self.assertEqual(self.file.read_bytes(), b"my edits\r\n")
+        self.assertTrue(git(self.repo, "ls-files", "-s").startswith("100755 "))
+        git(self.repo, "update-index", "--chmod=-x", "tracked")
+        ops.discard(self.repo, ["tracked"])
+        self.file.write_bytes(b"first\r\n")
+        self.error("checkpoint_conflict", ops.undo_discard, self.repo)
+        self.assertEqual(self.file.read_bytes(), b"first\r\n")
+
+    def test_partial_unlink_returns_working_undo_for_completed_files_only(self):
+        self.save()
+        self.file.write_bytes(b"edited")
+        first, locked = self.repo / "draft", self.repo / "locked"
+        first.write_bytes(b"draft")
+        locked.write_bytes(b"locked")
+        unlink = Path.unlink
+
+        def blocked(path, *args, **kwargs):
+            if path == locked:
+                raise PermissionError("locked")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", blocked):
+            error = self.error("checkpoint_conflict", ops.discard, self.repo, ["tracked", "draft", "locked"])
+        self.assertFalse(first.exists())
+        self.assertEqual(self.file.read_bytes(), b"first\n")
+        locked.write_bytes(b"newer")
+        ops.undo_discard(self.repo, error.details["checkpoint_id"])
+        self.assertEqual((self.file.read_bytes(), first.read_bytes(), locked.read_bytes()),
+                         (b"edited", b"draft", b"newer"))
+
+    def test_discard_refuses_lfs_and_required_filters_before_checkpoint(self):
+        self.save(b"pointer\n")
+        self.file.write_bytes(b"local edits")
+        git(self.repo, "config", "filter.fixture.required", "true")
+        for driver in ("lfs", "fixture"):
+            with self.subTest(driver=driver):
+                (self.repo / ".gitattributes").write_bytes(f"tracked filter={driver}\n".encode())
+                self.error("git_filter_required", ops.discard, self.repo, ["tracked"])
+                self.assertEqual(self.file.read_bytes(), b"local edits")
+                self.assertEqual(git(self.repo, "for-each-ref", "refs/hyperade"), "")
+
+    def test_no_external_filters_or_hooks(self):
+        self.save()
+        marker = self.repo / "ran"
+        hooks = self.root / "custom"
+        hooks.mkdir()
+        for name in ("pre-commit", "pre-push", "post-checkout", "reference-transaction", "pre-receive"):
+            path = hooks / name
+            path.write_bytes(b"#!/bin/sh\necho hook >> ran\nexit 1\n")
+            path.chmod(0o755)
+        attrs = self.repo / ".gitattributes"
+        attrs.write_bytes(b"tracked filter=lfs text eol=crlf\n")
+        git(self.repo, "config", "core.hooksPath", str(hooks))
+        git(self.bare, "config", "core.hooksPath", str(hooks))
+        for option in ("smudge", "clean", "process"):
+            git(self.repo, "config", "filter.fixture." + option, "echo ran >> ran; exit 1")
+        self.file.write_bytes(b"work\r\n")
+        self.error("git_filter_required", ops.stage, self.repo, ["tracked"])
+        attrs.write_bytes(b"tracked filter=fixture text eol=crlf\n")
+        git(self.repo, "config", "filter.fixture.required", "true")
+        self.error("git_filter_required", ops.stage, self.repo, "*")
+        self.assertEqual(git(self.repo, "show", ":tracked"), "first")
+        git(self.repo, "config", "filter.fixture.required", "false")
+        ops.stage(self.repo, ["tracked"])
+        ops.commit(self.repo, "Next")
+        self.file.write_bytes(b"edited\n")
+        ops.discard(self.repo, ["tracked"])
+        self.assertEqual(self.file.read_bytes(), b"work\r\n")
+        ops.undo_discard(self.repo)
+        self.assertEqual(self.file.read_bytes(), b"edited\n")
+        ops.push(self.repo)
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.bare / "ran").exists())
+
+    def test_private_common_dir_blocks_actions_even_from_linked_workspace(self):
+        self.save()
+        task = self.root / "task"
+        git(self.repo, "worktree", "add", "-b", "hyperade/task", str(task))
+        home = self.root / "home"
+        home.mkdir()
+        agent = "codex"
+        link_directory(home / f".{agent}", self.repo)
+        with patch.object(Path, "home", return_value=home):
+            for fn, args in ((ops.stage, ("*",)), (ops.discard, (["tracked"],)), (ops.undo_discard, ()),
+                             (ops.commit, ("message",)),
+                             (ops.push, ()), (ops.create_pr, ("title", "body"))):
+                self.error("unsafe_path", fn, task, *args)
+
+    def test_commit_stdin_byte_budget_and_read_only_identity_probe(self):
+        self.file.write_bytes(b"one")
+        ops.stage(self.repo, ["tracked"])
+        for message in (None, "", "\t\n", "坏" * 2731, "abc\0def"):
+            self.error("invalid_request", ops.commit, self.repo, message)
+        original = self.config.read_bytes()
+        self.config.write_bytes(b"[user]\n\tname = Test\n")
+        self.error("git_identity_required", ops.commit, self.repo, "msg")
+        self.config.write_bytes(original)
+        message = "--amend\n\n# a line\n"
+        result = ops.commit(self.repo, message)
+        self.assertEqual(result["head"], git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%B"), message.strip())
+        self.assertEqual(git(self.repo, "log", "-1", "--format=%ae"), "test@example.invalid")
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertNotIn("user.email", (self.repo / ".git" / "config").read_text())
+
+    def diverge(self):
+        self.save()
+        git(self.repo, "switch", "-c", "hyperade/test")
+        self.save(b"task\n")
+        git(self.repo, "switch", "main")
+        self.save(b"main\n")
+
+    def test_merge_conflict_abort_and_resolve_with_merge_commit(self):
+        self.diverge()
+        branch = "hyperade/test"
+        self.error("invalid_request", ops.merge, self.repo, "main")
+        self.error("no_merge_in_progress", ops.abort_merge, self.repo)
+        error = self.error("merge_conflict", ops.merge, self.repo, branch)
+        self.assertEqual((error.status, error.details["conflicts"]), (409, ["tracked"]))
+        ops.abort_merge(self.repo)
+        self.assertEqual(self.file.read_bytes(), b"main\n")
+        self.error("merge_conflict", ops.merge, self.repo, branch)
+        self.file.write_bytes(b"resolved\n")
+        ops.stage(self.repo, ["tracked"])
+        ops.commit(self.repo, "resolve")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), git(self.repo, "rev-parse", branch))
+        self.error("no_merge_in_progress", ops.abort_merge, self.repo)
+
+    def test_manual_merge_cannot_be_aborted(self):
+        self.diverge()
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.repo, "merge", "--no-ff", "--no-edit", "hyperade/test")
+        self.error("merge_not_owned", ops.abort_merge, self.repo)
+        self.assertTrue((self.repo / ".git" / "MERGE_HEAD").is_file())
+
+    def test_merge_does_not_overwrite_ignored_or_untracked_file(self):
+        self.save()
+        git(self.repo, "switch", "-c", "hyperade/test")
+        extra = self.repo / "local.txt"
+        extra.write_bytes(b"task")
+        git(self.repo, "add", extra.name)
+        git(self.repo, "commit", "-m", "add file")
+        git(self.repo, "switch", "main")
+        extra.write_bytes(b"local")
+        for ignore in (b"", b"local.txt\n"):
+            (self.repo / ".gitignore").write_bytes(ignore)
+            self.error("dirty_worktree", ops.merge, self.repo, "hyperade/test")
+            self.assertEqual(extra.read_bytes(), b"local")
+            self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+
+    def test_merge_checks_renamed_destination_on_primary(self):
+        self.save()
+        git(self.repo, "switch", "-c", "hyperade/test")
+        self.save(b"task\n")
+        git(self.repo, "switch", "main")
+        git(self.repo, "mv", "tracked", ".env")
+        git(self.repo, "commit", "-m", "rename on main")
+        self.error("unsafe_path", ops.merge, self.repo, "hyperade/test")
+        self.assertEqual((self.repo / ".env").read_bytes(), b"first\n")
+        self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+
+    def test_abort_protects_unrelated_newly_staged_file(self):
+        self.diverge()
+        extra = self.repo / "local"
+        extra.write_bytes(b"keep me")
+        self.error("merge_conflict", ops.merge, self.repo, "hyperade/test")
+        ops.stage(self.repo, "*")
+        self.error("dirty_worktree", ops.abort_merge, self.repo)
+        self.assertEqual(git(self.repo, "show", ":local"), "keep me")
+        self.assertTrue((self.repo / ".git" / "MERGE_HEAD").exists())
+        ops.unstage(self.repo, ["local"])
+        ops.abort_merge(self.repo)
+        self.assertEqual(extra.read_bytes(), b"keep me")
+
+    def test_merge_refuses_incoming_symlink_before_checkout(self):
+        self.save()
+        git(self.repo, "switch", "-c", "hyperade/test")
+        blob = git(self.repo, "rev-parse", "HEAD:tracked")
+        git(self.repo, "update-index", "--add", "--cacheinfo", "120000", blob, "indirect")
+        git(self.repo, "commit", "-m", "synthetic link")
+        git(self.repo, "switch", "main")
+        head = git(self.repo, "rev-parse", "HEAD")
+        self.error("unsafe_path", ops.merge, self.repo, "hyperade/test")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertFalse(os.path.lexists(self.repo / "indirect"))
+
+    def test_clean_merge_is_no_ff_and_does_not_switch_branches(self):
+        self.save()
+        task = Path(ops.create_worktree(self.repo, self.root, "test")["path"])
+        (task / "tracked").write_bytes(b"task\n")
+        ops.stage(task, "*")
+        result = ops.commit(task, "task")
+        main, linked, branch = ops.merge_target(task, self.root)
+        self.assertEqual((main, linked, branch), (self.repo, task, "hyperade/test"))
+        ops.merge(main, branch)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), result["head"])
+        self.assertEqual(git(self.repo, "branch", "--show-current"), "main")
+        self.assertEqual(self.file.read_bytes(), b"task\n")
+
+    def test_push_explicit_branch_and_upstream_never_force(self):
+        self.save()
+        git(self.repo, "branch", "private")
+        git(self.repo, "config", "remote.origin.mirror", "true")
+        git(self.repo, "config", "remote.origin.push", "+refs/heads/*:refs/heads/*")
+        ops.push(self.repo, set_upstream=True)
+        self.assertEqual(git(self.bare, "for-each-ref", "--format=%(refname)"), "refs/heads/main")
+        self.assertEqual(git(self.repo, "rev-parse", "@{upstream}"), git(self.repo, "rev-parse", "HEAD"))
+        before = git(self.bare, "rev-parse", "main")
+        git(self.repo, "commit", "--amend", "-m", "different")
+        self.error("git_failed", ops.push, self.repo)
+        self.assertEqual(git(self.bare, "rev-parse", "main"), before)
+        for remote in ("--force", "--force-with-lease", "+main", "https://example.invalid", "x:main", "a b", "none"):
+            self.error("invalid_request", ops.push, self.repo, remote)
+        self.error("invalid_request", ops.push, self.repo, set_upstream=1)
+
+    def test_push_auth_failure_is_redacted_and_noninteractive(self):
+        self.save()
+        git(self.repo, "config", "credential.helper", "!echo ran > helper-ran")
+
+        def denied(args, **kwargs):
+            self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+            self.assertIn(("-c", "credential.helper="), list(zip(args, args[1:])))
+            self.assertIn("core.askPass=", args)
+            self.assertEqual(args[-3:], ["--", "origin", "refs/heads/main:refs/heads/main"])
+            kwargs["stderr"].write(b"fatal: Authentication failed for secret")
+            return subprocess.CompletedProcess(args, 128)
+
+        with patch("subprocess.run", denied):
+            error = self.error("git_auth_required", ops.push, self.repo)
+        self.assertNotIn("secret", str(error))
+
+    def test_push_refuses_url_scoped_helpers_direct_and_included(self):
+        self.save()
+        git(self.repo, "remote", "set-url", "origin", "https://example.invalid/repo.git")
+        included = self.root / "extra-config"
+        git(self.repo, "config", "include.path", str(included))
+        key = "credential.https://example.invalid.helper"
+        for source in ((), ("--file", str(included))):
+            with self.subTest(included=bool(source)):
+                git(self.repo, "config", *source, key, "!echo ran > helper-ran")
+                with patch("subprocess.run") as run:
+                    self.assertEqual(self.error("unsafe_git_config", ops.push, self.repo).status, 403)
+                    run.assert_not_called()
+                git(self.repo, "config", *source, "--unset", key)
+
+    def test_push_refuses_global_push_instead_of_mismatch(self):
+        self.save()
+        origin = git(self.repo, "remote", "get-url", "origin")
+        self.config.write_text('[url "https://example.invalid/elsewhere"]\n\tpushInsteadOf = '
+                               + json.dumps(origin) + "\n", encoding="utf-8")
+        with patch("subprocess.run") as run:
+            self.error("unsafe_git_config", ops.push, self.repo)
+            run.assert_not_called()
+        self.assertEqual(git(self.bare, "for-each-ref"), "")
+
+    def test_untrusted_gh_is_never_started(self):
+        which = shutil.which
+        tools = self.root / "tools"
+        tools.mkdir()
+        link_directory(self.repo / "bin", tools)
+        for fake in ("gh.exe", str(Path.cwd() / "gh.exe"), str(self.repo / "gh.exe"), str(self.repo / "bin" / "gh.exe")):
+            with patch("shutil.which", side_effect=lambda name: fake if name == "gh" else which(name)), \
+                    patch("subprocess.run") as run:
+                self.assertFalse(ops.pr_status(self.repo)["available"])
+                self.error("gh_unavailable", ops.create_pr, self.repo, "Title", "text")
+                run.assert_not_called()
+
+    def test_gh_probe_and_pr_stdin_only(self):
+        self.save()
+        gh = str(self.root / "gh.exe")
+        which = shutil.which
+        url = "https://github.com/example/project/pull/72"
+        ok = subprocess.CompletedProcess([], 0, stdout=(url + "\n").encode())
+        failed = subprocess.CompletedProcess([], 1)
+        with patch("shutil.which", side_effect=lambda name: gh if name == "gh" else which(name)), \
+                patch("subprocess.run", return_value=failed) as run:
+            self.assertEqual(ops.pr_status(), {"available": True, "authenticated": False})
+            self.error("gh_auth_required", ops.create_pr, self.repo, "test", "body")
+            run.return_value = ok
+            result = ops.create_pr(self.repo, "Title", "内容", base="main", draft=True)
+            self.assertEqual(result, dict(url=url, number=72))
+            self.assertEqual(run.call_args_list[-2].args[0][1:], ["auth", "status", "--active"])
+            self.assertEqual(run.call_args.args[0][1:], ["pr", "create", "--head", "main", "--title", "Title",
+                                                       "--body-file", "-", "--base", "main", "--draft"])
+            self.assertEqual(run.call_args.kwargs["input"], "内容".encode())
+            self.assertEqual(run.call_args.kwargs["env"]["GH_PROMPT_DISABLED"], "1")
+            self.error("invalid_request", ops.create_pr, self.repo, "test", "body", base="--head")
+        with patch("shutil.which", side_effect=lambda name: None if name == "gh" else which(name)):
+            self.assertFalse(ops.pr_status()["available"])
+            self.error("gh_unavailable", ops.create_pr, self.repo, "test", "body")
