@@ -74,15 +74,19 @@ flowchart LR
 
 ```sh
 cd packages/web-ui
-npm install && npm run build
+npm install
+npm run build
 cd ../..
 ```
 
-Windows PowerShell 5.1 请分两行运行 npm 命令。回到**仓库根目录**（不是 `C:\Windows\System32`），启动真实模式。默认在本机回环地址启动，自动换取一次性票据并打开浏览器：
+启动真实模式。默认在本机回环地址启动，自动换取一次性票据并打开浏览器：
 
 ```sh
 python3 scripts/hyperade.py up --open
 ```
+
+也可用 `python3 scripts/hyperade.py --build-ui up --open` 一次完成构建和启动。
+从其他目录调用时，传入 `scripts/hyperade.py` 的绝对路径即可。脚本会定位仓库；显式传入的相对数据或配置路径仍以当前目录为准。
 
 如果 `PATH` 上的命令是 `python`，用它替换 `python3`。运行 `python3 scripts/hyperade.py doctor` 可一键自检。Hub 数据默认写入 Windows 的 `%LOCALAPPDATA%\HyperADE\hub-data`，或其他系统的 `$XDG_STATE_HOME/hyperade/hub-data`（未设置时用 `~/.local/state/hyperade/hub-data`）。要继续使用旧源码环境的数据，请显式传入原来的 `--data-dir`。
 
@@ -94,8 +98,8 @@ python3 scripts/hyperade.py up --open
 ```text
 我在 HyperADE 源码仓库里。请运行 python3 scripts/hyperade.py doctor
 （Windows 如只有 python 就用它），告诉我环境哪些已就绪、还缺什么。
-如果前端没构建，请先问我是否同意安装构建依赖；构建完成后，
-在仓库根目录执行 python3 scripts/hyperade.py up --open。
+如果前端没构建，请先问我是否同意安装构建依赖；同意后执行
+python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对路径。
 
 如果我要配对第二台电脑，请按 README 的 Tailscale 步骤来。
 先和我确认目标设备和网络范围，由我核对对端公钥并输入一次性配对码。
@@ -109,10 +113,10 @@ python3 scripts/hyperade.py up --open
 ## Tailscale 自动发现 + 一个码双向配对
 
 1. 让两台电脑登录同一个 Tailscale tailnet，仅允许**受信任的操作者与设备**访问节点的 TCP `18090` 端口。[发现模块](packages/hub-gateway/hyperade_hub_gateway/tailscale.py)直接读取 `tailscale status --json`，不扫端口。
-2. 在远端电脑打开配对面板，选择**让其他电脑连我**，开启节点共享并生成配对码。无图形界面的源码环境才需要手动启动节点：
+2. 在远端电脑打开配对面板，选择**被连接 · 生成配对码**，开启节点共享。无图形界面时，先运行 `tailscale ip -4`，用实际地址替换示例中的 `100.64.0.2`：
 
-   ```powershell
-   python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
+   ```sh
+   python -B scripts/hyperade.py node --host 100.64.0.2 --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
 3. 在 Hub 的**多机拓扑图**中轴点击**Tailscale 发现与配对**，选中发现的设备，点击**输入配对码**，在 **60 秒**内输入 6 位码（含前导 `0`；单次有效、错 5 次作废、默认连接 `18090` 端口）。保留默认勾选的**双向互控**，兼容的两端只用一个码就能互通；没有运行 Hub 的无头节点可改用单向配对。

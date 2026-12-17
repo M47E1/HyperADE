@@ -25,18 +25,26 @@ web-dist/
 
 源码布局从 exe 向上查找仓库。便携布局使用相邻的 `hub/`（Lite 的适配器位于 `hub/adapters.zip`）和 `web-dist/`。桌面壳将导入目录直接加入 Python 的 `sys.path`。查找顺序为 `HYPERADE_PYTHON` 指定的绝对路径、包内的 `python/python.exe`、`PATH`，最后检查当前用户安装的 Python。托管 Hub 数据写入 `%LOCALAPPDATA%\HyperADE\hub-data`，不依赖启动目录，也不写入程序目录。
 
-只接受 `--port <1024-65535>`（默认 `18089`）和 `--demo`。`--demo` 只传给新建的 Hub，不会切换已通过验证的 Hub，也不会改变已运行桌面壳的启动参数。
+支持 `--port <1024-65535>`（默认 `18089`）、`--demo` 和 `--silent`。`--demo` 只传给新建的 Hub；`--silent` 在托盘可用时不弹出窗口，也不会激活已有窗口。
+
+生成标准安装器时，先按上文构建对应的便携目录，再用 Inno Setup 6.3+ 运行 `iscc --define=Variant=Full scripts/installer.iss` 或 `iscc --define=Variant=Lite scripts/installer.iss`。产物在 `dist/installer`。同类型升级沿用原卸载记录；Full 与 Lite 不允许直接覆盖彼此，换类型请先卸载旧版。
+
+安装器仅在当前用户没有现成启动项时创建默认入口。桌面壳中打开自启会记录当前端口；同机器上先前保留的其他安装或其他端口入口，不会被关闭当前端口的自启操作误删。
 
 ## Hub 与前端接入
 
 - 自启 Hub 进入桌面壳专属的 Job Object 后才真正开始运行。正常退出时先关 stdin，让 Hub 有约 1.8 秒主动关闭；随后关闭 Job 句柄，系统回收剩余子孙进程。崩溃时也会关闭句柄，复用的外部 Hub 不受影响。
 - Hub 发布 `%LOCALAPPDATA%\HyperADE\loopback.token`，文件仅含 64 个 ASCII 十六进制字符，无 BOM、无换行。健康接口返回 HTTP 200、`{"ok":true,"service":"hyperade-hub","shell_protocol":1}` 和单个 `X-HyperADE-Proof`。Proof 用 **ASCII token 原文**作为 HMAC-SHA256 的密钥，消息为 `hyperade-health:` 加请求的 `X-HyperADE-Nonce`，结果用 64 个十六进制字符表示。
-- 桌面壳在同一条已验证的 HTTP 连接上换取一次性浏览器票据。WebView2 导航后由 Hub 设置 `HttpOnly; SameSite=Strict` Cookie 并跳回根路径，不注入长期 token。外部资源和导航仍被拒绝；用户直接点击的 HTTPS 外链由默认浏览器打开。持久数据位于 `%LOCALAPPDATA%\HyperADE\WebView2`。
-- 这是启动时的 Hub 身份校验，不是对每条 Chromium 连接做加密绑定。不要把同一端口交给其他服务；Hub 重启或 token 轮换后应重新启动桌面壳。
+- 桌面壳在同一条已验证的 HTTP 连接上领取并兑换一次性票据，把 `HttpOnly; SameSite=Strict` 会话 Cookie 写入 WebView2，不向页面脚本暴露 token。外部资源和导航仍被拒绝；用户直接点击的 HTTPS 外链由默认浏览器打开。持久数据位于 `%LOCALAPPDATA%\HyperADE\WebView2`。
+- 连接中断时，桌面壳会重新读取本地凭据并重新验证。只允许从顶部横幅重启本桌面壳拉起的 Hub；复用的外部 Hub 只能重试连接。这不是对每条 Chromium 连接做加密绑定，不要把同一端口交给其他服务。
 
-只有桌面壳内的前端显示拖动把手、窗口按钮和**创建桌面快捷方式**。快捷方式由验证过的本机页面请求，保存到当前用户的桌面，可重复创建更新；包内的 `Create-DesktopShortcut.ps1` 也能完成同样的操作。
+桌面壳的「设置 → 常规与系统」可切换桌面快捷方式、静默自启和关闭行为。默认关闭按钮与 Alt+F4 隐藏到托盘，首次隐藏会提示；可改为直接退出。托盘的「彻底退出」不受此偏好影响。
 
-最小化进入托盘；点击图标或选择 **Show** 恢复。前端关闭、Alt+F4 或托盘 **Exit** 退出。
+## 检查更新
+
+- 顶栏「更新」仅对经过认证的本机回环会话开放。启动时自动检查默认关闭；启用后只匿名读取 GitHub Releases 的公开元数据。源码工作区只提供更新指引，不自动执行 Git 写操作。
+- 一键更新仅用于桌面壳自己启动的 Hub。Hub 下载匹配版本及 Full/Lite 类型的资产，核对 `SHA256SUMS.txt` 后暂存在 `%LOCALAPPDATA%\HyperADE\updates`。桌面壳从已验证的 Hub 获取回执，不接受页面提供的路径和哈希；本地更新程序再次校验，然后等原桌面壳正常退出。
+- 便携版换入整个程序目录，旧目录以 `.previous-*` 保留以便回退；安装版只接受匹配的安装器。更新程序不修改 `hub-data`。如果资产不齐、校验失败，或 GitHub 将下载重定向到下载白名单以外的域名，本次一键更新会停止。
 
 ## 主机验收
 

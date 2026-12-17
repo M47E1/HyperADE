@@ -7,16 +7,43 @@ namespace HyperADE.DesktopShell;
 
 internal static class DesktopShortcut
 {
+    private static Guid LinkClass => new("00021401-0000-0000-C000-000000000046");
+    private static string ShortcutPath()
+    {
+        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+        if (!Path.IsPathFullyQualified(desktop))
+            throw new DirectoryNotFoundException("找不到当前用户的桌面目录。");
+        return Path.Combine(desktop, "HyperADE.lnk");
+    }
+
+    internal static bool Exists()
+    {
+        string path = ShortcutPath();
+        if (!File.Exists(path)) return false;
+        object link = Activator.CreateInstance(Type.GetTypeFromCLSID(LinkClass, throwOnError: true)!)!;
+        try
+        {
+            ((IPersistFile)link).Load(path, 0);
+            var target = new StringBuilder(32768);
+            ((IShellLinkW)link).GetPath(target, target.Capacity, 0, 4); // SLGP_RAWPATH; do not resolve it.
+            return string.Equals(target.ToString(), Environment.ProcessPath, StringComparison.OrdinalIgnoreCase);
+        }
+        finally { Marshal.FinalReleaseComObject(link); }
+    }
+
+    internal static void Remove()
+    {
+        if (Exists()) File.Delete(ShortcutPath());
+    }
+
     internal static void Create()
     {
         string exe = Environment.ProcessPath ?? throw new InvalidOperationException("无法识别桌面端程序路径。");
         string folder = Path.GetDirectoryName(exe)!;
-        string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-        if (!Path.IsPathFullyQualified(desktop))
-            throw new DirectoryNotFoundException("找不到当前用户的桌面目录。");
+        string path = ShortcutPath();
+        if (File.Exists(path) && !Exists()) throw new InvalidOperationException("桌面上已有指向其他安装位置的 HyperADE 快捷方式。");
         string icon = Path.Combine(folder, "hyperade.ico");
-        var clsid = new Guid("00021401-0000-0000-C000-000000000046");
-        object link = Activator.CreateInstance(Type.GetTypeFromCLSID(clsid, throwOnError: true)!)!;
+        object link = Activator.CreateInstance(Type.GetTypeFromCLSID(LinkClass, throwOnError: true)!)!;
         try
         {
             var shellLink = (IShellLinkW)link;
@@ -24,7 +51,7 @@ internal static class DesktopShortcut
             shellLink.SetWorkingDirectory(folder);
             shellLink.SetDescription("HyperADE");
             shellLink.SetIconLocation(File.Exists(icon) ? icon : exe, 0);
-            ((IPersistFile)link).Save(Path.Combine(desktop, "HyperADE.lnk"), true);
+            ((IPersistFile)link).Save(path, true);
         }
         finally { Marshal.FinalReleaseComObject(link); }
     }

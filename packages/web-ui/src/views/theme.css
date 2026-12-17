@@ -33,3 +33,17 @@
 .extension-table :is(th,td){padding:8px 12px;border-bottom:1px solid var(--hair)}
 .extension-table td code{margin-inline-start:8px;color:var(--accent-ink);overflow-wrap:anywhere}
 @media(max-width:890px){.theme-page{padding:14px}.theme-page .split-grid{grid-template-columns:1fr}}
+.settings-shell{display:grid;grid-template-columns:minmax(160px,208px) minmax(0,1fr);gap:18px;align-items:start}
+.settings-sidebar{display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:10px;background:var(--panel)}
+.settings-sidebar>a{padding:8px 10px;border-radius:7px;color:var(--muted);white-space:nowrap}
+.settings-sidebar>a:is(:hover,:focus-visible){background:var(--card);color:var(--ink)}
+.settings-sidebar>a[aria-current=page]{background:color-mix(in srgb,var(--ink) 14%,var(--panel));color:var(--ink);font-weight:700}
+.settings-content{min-width:0}
+.setup-agent-row{padding:4px 8px;border-radius:6px;background:var(--card)}
+.setup-other-agents{padding:7px 9px;border:1px solid var(--hair);border-radius:8px}
+.setup-other-agents summary{cursor:pointer}
+.setup-other-agents .setup-agent-row{margin-top:5px}
+@media(max-width:640px){
+  .settings-shell{grid-template-columns:minmax(0,1fr);gap:10px}
+  .settings-sidebar{flex-direction:row;flex-wrap:wrap}
+}

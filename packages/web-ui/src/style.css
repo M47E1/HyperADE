@@ -100,7 +100,7 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
  .is-topology .statusline{flex:none;height:clamp(22px,3vh,30px)}
  .is-topology .topology{flex:1;min-height:min-content;overflow:hidden;grid-template-rows:minmax(min-content,1fr);align-items:stretch}
  .is-topology .device-col{min-height:0;gap:clamp(5px,.75vh,9px)}
- .is-topology .device-col>:not(.unit,.slot-card){flex:none}
+ .is-topology .device-col>:not(.unit){flex:none}
  .is-topology .section-label{height:clamp(14px,2vh,21px);margin:0}
  .is-topology .device{padding-bottom:3px}
  .is-topology .unit.strip{flex:1 1 auto;min-height:max-content}
@@ -134,8 +134,6 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
 .mesh-node{cursor:pointer;transition:opacity .18s}
 .mesh-halo{fill:none;stroke-width:1.1;opacity:.34;transition:opacity .18s,stroke-width .18s}
 .mesh-dot{stroke-width:1.6}
-.mesh-node.is-slot .mesh-dot{stroke-dasharray:2.4 1.8;opacity:.84}
-.mesh-node.is-slot text{opacity:.78}
 .mesh-hit{fill:transparent;pointer-events:all}
 
 /* v7.5 Dual-Theme Activity Rings (Agy + Codex), Decentralized Dot-Matrix & WeChat Mobile Shell */
@@ -179,7 +177,7 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
 
  /* Extreme-bottom 5-tab bar with raised center Commander icon (same label size!) */
  .mobile-tabs{flex:none;display:grid;grid-template-columns:repeat(var(--tab-count,5),minmax(0,1fr));width:100%;overflow:visible;padding:3px env(safe-area-inset-right) max(2px,calc(env(safe-area-inset-bottom) - 28px)) env(safe-area-inset-left);border-top:0;background:linear-gradient(180deg,color-mix(in srgb,var(--panel) 92%,transparent),var(--panel));z-index:10}
- .mobile-tabs :is(button,.slot-mobile){clip-path:none;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:1px;min-width:0;min-height:42px;padding:3px 0 1px;border:0;background:transparent;color:var(--muted);font-size:10px;font-weight:500;white-space:nowrap;overflow:visible}
+ .mobile-tabs button{clip-path:none;position:relative;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:1px;min-width:0;min-height:42px;padding:3px 0 1px;border:0;background:transparent;color:var(--muted);font-size:10px;font-weight:500;white-space:nowrap;overflow:visible}
  .mobile-tabs .nav-ico{width:22px;height:20px}
  .mobile-tabs svg{display:block;width:19px;height:19px}
  .mobile-tabs button.is-center-cmd{filter:drop-shadow(0 4px 9px rgba(14,8,28,.38))}
@@ -412,8 +410,6 @@ main{width:min(1660px,100%);margin:auto;padding:16px clamp(16px,3.3vw,56px) 12px
  .is-topology .device-col{gap:4px}
  .is-topology .device-col .section-label{margin-top:0}
  .is-topology .device-col .strip .unit-copy{padding-block:3px}
- .is-topology .device-col .slot-card{min-height:44px}
- .is-topology .device-col .slot-bar{min-height:36px;padding-block:4px}
 }
 .unit.strip[data-family=gpt] .character{top:-4px;height:calc(100% + 5px);object-position:center 66%;transform:scale(1.03)}
 .unit.strip.is-hovered[data-family=gpt] .character{transform:translateY(-2px) scale(1.07)}

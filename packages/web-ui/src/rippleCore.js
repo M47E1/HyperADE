@@ -32,13 +32,10 @@ const rippleCore = (function () {
   const PI2 = Math.PI * 2;
   const CARD_SELECTOR = [
     '.device-col .unit',
-    '.device-col .slot-card',
-    '.device-col .slot-bar',
     '.device-col .peer-pair',
     '.device-col .ext-monitor',
     '.device-col .ext-owner-entry',
     '.mobile-section .unit',
-    '.mobile-section .slot-mini',
     '.mobile-section .ext-monitor',
     '.mobile-section .ext-owner-entry',
   ].join(', ');

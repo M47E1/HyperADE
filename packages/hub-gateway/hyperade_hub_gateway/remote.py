@@ -518,6 +518,9 @@ def pair_remote_node(tailscale_ip, port, code, local_peer, *, allowed_cidrs=None
         if mutual:
             reverse = validate_reverse_peer(data["reverse_peer"], tailscale_ip, local_peer, mutual_node, node)
             node.update(mutual=True, reverse_peer=reverse)
+            confirmation = data.get("confirmation_id")
+            if isinstance(confirmation, str) and re.fullmatch(r"[0-9a-f]{32}", confirmation):
+                node["confirmation_id"] = confirmation
         else:
             node["mutual"] = False
     return node

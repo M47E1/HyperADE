@@ -5,7 +5,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hyperade_adapter_base.discovery import cli_fallbacks, find_cli, plain_executable
+from hyperade_adapter_base.discovery import cli_fallbacks, find_cli, launch_executable, plain_executable
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -28,6 +28,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIsNotNone(short_path)
             self.assertTrue(os.path.samefile(long_path, short_path))
 
+    @unittest.skipUnless(os.name == "nt", "Windows reparse point policy")
     def test_reparse_ancestor_is_rejected_without_creating_links(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -72,6 +73,7 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertIsNone(find_cli("codex", candidate.name, fallback_paths=fallback))
                 self.assertIsNone(find_cli("codex", candidate.parent / ".." / candidate.name))
 
+    @unittest.skipUnless(os.name == "nt", "Windows reparse point policy")
     def test_link_and_reparse_paths_are_rejected(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
@@ -86,3 +88,34 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIsNone(find_cli("tool", link))
             with patch.dict(os.environ, PATH=str(root / "empty")):
                 self.assertIsNone(find_cli("tool", fallback_paths=[link]))
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable permissions and links")
+    def test_posix_links_validate_the_final_target(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            exe = root / "tool"
+            exe.touch()
+            exe.chmod(0o700)
+            first = root / "first"
+            first.symlink_to(exe.name)
+            link = root / "link"
+            link.symlink_to(first.name)
+            self.assertEqual(plain_executable(link, allow_links=True), str(link))
+            self.assertIsNone(find_cli("tool", link))
+            self.assertIsNone(launch_executable(str(link), str(link)))
+            with patch.dict(os.environ, PATH=str(root / "empty")):
+                self.assertEqual(find_cli("tool", fallback_paths=[link]), str(link))
+            with patch.dict(os.environ, PATH=str(root)):
+                self.assertEqual(find_cli(link.name), str(link))
+            root.chmod(0o777)
+            self.assertIsNone(plain_executable(link, allow_links=True))
+            root.chmod(0o1777)
+            self.assertEqual(plain_executable(link, allow_links=True), str(link))
+            for mode in (0o777, 0o600):
+                with self.subTest(mode=oct(mode)):
+                    exe.chmod(mode)
+                    self.assertIsNone(plain_executable(link, allow_links=True))
+            exe.unlink()
+            self.assertIsNone(plain_executable(link, allow_links=True))
+            exe.mkdir()
+            self.assertIsNone(plain_executable(link, allow_links=True))

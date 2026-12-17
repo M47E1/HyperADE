@@ -2,6 +2,7 @@
 
 import http.client
 import ipaddress
+import logging
 import os
 import re
 import socket
@@ -53,6 +54,9 @@ from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_me
                      snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
+from .updater import UpdateManager
+
+logger = logging.getLogger(__name__)
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
@@ -114,7 +118,7 @@ class EventLog:
         with self.ready:
             return self.seq
 
-    def add(self, event, *, floor=None):
+    def add(self, event, *, floor=None, local_only=False):
         data = encode_json({key: value for key, value in event.items() if key != "seq"})[1:]
         with self.ready:
             if floor is not None and floor != self.floor:
@@ -127,17 +131,17 @@ class EventLog:
             while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
                 self.bytes -= self.rows.popleft()[3]
             self.seq = seq
-            self.rows.append((seq, prefix, data, size))
+            self.rows.append((seq, prefix, data, size, local_only))
             self.bytes += size
             self.ready.notify_all()
 
-    def read(self, since, stop, *, deadline=None, clock=time):
+    def read(self, since, stop, *, deadline=None, clock=time, allow_local=False):
         with self.ready:
             first = self.rows[0][0] - 1 if self.rows else self.floor
             since = self.seq if since is None else since
             if not first <= since <= self.seq:
                 raise CursorReset()
-            return self._stream(since, stop, self.floor, deadline, clock)
+            return self._stream(since, stop, self.floor, deadline, clock, allow_local)
 
     def reset(self):
         with self.ready:
@@ -147,7 +151,7 @@ class EventLog:
             self.bytes = 0
             self.ready.notify_all()
 
-    def _stream(self, since, stop, floor, deadline, clock):
+    def _stream(self, since, stop, floor, deadline, clock, allow_local):
         def stopped():
             return stop.is_set() or (deadline is not None and clock() >= deadline)
 
@@ -163,11 +167,12 @@ class EventLog:
                 yield b"event: heartbeat\ndata: " + encode_json(
                     {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": "hub",
                      "adapter_id": "codex", "payload": {}}) + b"\n\n"
-            for seq, prefix, data, _ in rows:
+            for seq, prefix, data, _, local_only in rows:
                 if stopped() or self.floor != floor:
                     return
                 since = seq
-                yield prefix + data + b"\n\n"
+                if not local_only or allow_local:
+                    yield prefix + data + b"\n\n"
 
 
 class Gateway(SetupOnboarding):
@@ -201,6 +206,7 @@ class Gateway(SetupOnboarding):
         self._lan_source_ip = lan_source_ip
         self._ext_dirs = tuple(ext_dirs or ())
         self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
+        self.updater = UpdateManager(data)
         self.local_id = validate_node_id(getattr(local_node, "node_id", "local"))
         self.local_ip = "127.0.0.1"
         self.seed, self.public = generate_keypair()
@@ -223,6 +229,7 @@ class Gateway(SetupOnboarding):
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         if isinstance(self.local, EmbeddedNode):
             self.local.app.set_mesh_callbacks(on_mutual_pair=self.on_mutual_pair, on_peer_revoked=self.on_peer_revoked,
+                                              on_pair_confirmed=self.on_pair_confirmed,
                                               transaction_lock=self.pair_lock)
         peers = self._peers()
         if not self.remote:
@@ -525,7 +532,7 @@ class Gateway(SetupOnboarding):
         reverse = None
         try:
             result = self.pair(ip, port, code, identity, **options)
-            peer = {k: v for k, v in result.items() if k not in ("mutual", "reverse_peer")}
+            peer = {k: v for k, v in result.items() if k not in ("mutual", "reverse_peer", "confirmation_id")}
             if "mutual_node" in options and result.get("mutual") is True:
                 reverse = validate_reverse_peer(result.get("reverse_peer"), ip, identity, options["mutual_node"], peer)
                 row = self._mesh_row(peer, transport, identity["id"], reverse["id"])
@@ -563,6 +570,10 @@ class Gateway(SetupOnboarding):
                 if reverse:
                     self._mesh_changed()
             response = {"paired": True, "peer": peer, "transport": transport}
+            confirmation = result.get("confirmation_id")
+            if reverse and confirmation:
+                # Do not notify the receiving side until our trust and registry writes succeed.
+                response["host_confirmed"] = self._confirm_remote_pair(row["id"], confirmation)
             if "mutual" in request:
                 response["mutual"] = reverse is not None
             return reply(response, 201)
@@ -589,6 +600,19 @@ class Gateway(SetupOnboarding):
         if reverse_id is not None:
             row["reverse_peer_id"] = reverse_id
         return row
+
+    def _confirm_remote_pair(self, node_id, challenge_id):
+        client = self.remote.get(node_id)
+        if client is None:
+            return False
+        for _ in range(2):
+            try:
+                status, _, body = client.request("POST", PREFIX + "/pair/confirm", {"Content-Type": JSON},
+                                                 encode_json({"challenge_id": challenge_id}))
+                return status == 200 and decode_json(body) == {"confirmed": True}
+            except (OSError, http.client.HTTPException, ValueError, AdapterError):
+                pass
+        return False
 
     def _check_mesh_id(self, peer, reverse_id):
         def conflict():
@@ -651,8 +675,19 @@ class Gateway(SetupOnboarding):
                        hub_id=reverse["id"], reverse_peer_id=reverse_id)
             if old != row:
                 self._install_mesh_row(row, self._registry_with_peer(row))
+            if old != row:
                 self._mesh_changed()
             return reverse
+
+    def on_pair_confirmed(self, receipt):
+        with self.lock:
+            if self.demo_mode or self.closed.is_set():
+                return
+            try:
+                self.log.add({"type": "mesh.peer_paired", "node_id": "hub", "adapter_id": "system",
+                              "ts": utc_now(), "payload": receipt})
+            except Exception:
+                logger.warning("Could not publish host pairing updates", exc_info=True)
 
     def _save_registry(self, registry):
         self.config.parent.mkdir(parents=True, exist_ok=True)

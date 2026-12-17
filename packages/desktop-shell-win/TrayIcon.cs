@@ -6,7 +6,7 @@ namespace HyperADE.DesktopShell;
 internal sealed class TrayIcon : IDisposable
 {
     private const int Callback = 0x8001; // WM_APP + 1
-    private const int Add = 0, Delete = 2, SetVersion = 4;
+    private const int Add = 0, Modify = 1, Delete = 2, SetVersion = 4;
     private readonly HwndSource source;
     private readonly Action show, exit;
     private readonly int taskbarCreated = RegisterWindowMessage("TaskbarCreated");
@@ -49,6 +49,17 @@ internal sealed class TrayIcon : IDisposable
             ShellNotify(SetVersion, ref data);
         }
         else source.Dispatcher.BeginInvoke(show);
+    }
+
+    internal bool ShowBackgroundTip()
+    {
+        if (!Available) return false;
+        var tip = data;
+        tip.Flags = 0x10; // NIF_INFO
+        tip.InfoTitle = "HyperADE";
+        tip.Info = "HyperADE 已转入后台运行。点击系统托盘图标可恢复窗口。";
+        tip.InfoFlags = 1; // NIIF_INFO
+        return ShellNotify(Modify, ref tip);
     }
 
     private nint OnMessage(nint hwnd, int message, nint wp, nint lp, ref bool handled)

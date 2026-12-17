@@ -42,11 +42,11 @@ class AgentTurnRoutesTest(unittest.TestCase):
             return child
 
         adapters = {
-            "codex": CodexAdapter(exe=sys.executable, codex_home=self.root, workspace_roots=(self.parent,),
+            "codex": CodexAdapter(exe=str(Path(sys.executable).resolve()), codex_home=self.root, workspace_roots=(self.parent,),
                                   spawn=self.codex_peer.spawn, timeout=2),
-            "agy-acp": AgyAcpAdapter(exe=sys.executable, app_data_dir=self.root, workspace_roots=(self.parent,),
+            "agy-acp": AgyAcpAdapter(exe=str(Path(sys.executable).resolve()), app_data_dir=self.root, workspace_roots=(self.parent,),
                                      spawn=self.acp_peer.spawn, timeout=2, prompt_timeout=2),
-            "claude-code": ClaudeCodeAdapter(cli_path=sys.executable, projects_dir=self.root / "claude",
+            "claude-code": ClaudeCodeAdapter(cli_path=str(Path(sys.executable).resolve()), projects_dir=self.root / "claude",
                                              default_cwd=self.parent, spawn=spawn),
         }
         app = NodeApp(data_dir=self.root / "state", adapters=adapters, private_seed=b"x" * 32, drop_enabled=False)

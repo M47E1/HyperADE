@@ -97,20 +97,78 @@ jobs:
           $hub = (Resolve-Path -LiteralPath "$full/hub").Path
           & "$full/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker' $hub
           if ($LASTEXITCODE -ne 0) { throw 'Full backend import smoke failed.' }
-      - name: Archive and publish
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build Windows installers and verify release assets
+        shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          if ($tag -cnotmatch '\Av[A-Za-z0-9._+-]*\z' -or $tag.EndsWith('.')) { throw 'Invalid portable release tag' }
+          if ($tag -cnotmatch '\Av[A-Za-z0-9._+-]+\z' -or $tag.EndsWith('.')) { throw 'Invalid release tag.' }
+          $version = $tag.Substring(1)
+          $stable = [regex]::Match($version, '\A(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')
+          $iscc = (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          if (!$iscc) {
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+          }
+          if (!$iscc) { throw 'Inno Setup ISCC.exe is missing from the runner.' }
+
+          $installers = foreach ($variant in 'Full', 'Lite') {
+            $package = if ($variant -eq 'Full') { 'dist/HyperADE-win-x64-full' } else { 'dist/HyperADE-win-x64' }
+            if ($stable.Success) {
+              # An updater-visible release must not install binaries that still report the previous version.
+              $shell = (Resolve-Path -LiteralPath "$package/HyperADEShell.dll").Path
+              $hub = (Resolve-Path -LiteralPath "$package/hub").Path
+              $shellVersion = [Reflection.AssemblyName]::GetAssemblyName($shell).Version.ToString(3)
+              $hubVersion = python -I -S -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import hyperade_hub_gateway as hub; print(hub.__version__)' $hub
+              if ($LASTEXITCODE -ne 0 -or $shellVersion -cne $stable.Groups['core'].Value -or $hubVersion -cne $version) {
+                throw "$variant package versions do not match ${tag}: shell=$shellVersion hub=$hubVersion"
+              }
+            }
+            & $iscc "--define=Variant=$variant" "--define=AppVersion=$version" scripts/installer.iss | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "$variant installer compilation failed." }
+            $name = "HyperADE-$version-win-x64-$variant-Setup.exe"
+            $built = Get-Item -LiteralPath "dist/installer/$name"
+            if ($built.PSIsContainer -or ($built.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $built.Length -le 2) {
+              throw "Invalid installer output: $name"
+            }
+            $stream = [IO.File]::OpenRead($built.FullName)
+            try {
+              if ($stream.ReadByte() -ne 0x4D -or $stream.ReadByte() -ne 0x5A) { throw "Not a Windows executable: $name" }
+            } finally { $stream.Dispose() }
+            Copy-Item -LiteralPath $built.FullName -Destination $name
+            $name
+          }
+
           $full = "HyperADE-$tag-win-x64-full.zip"
           $lite = "HyperADE-$tag-win-x64-lite.zip"
           Compress-Archive -LiteralPath dist/HyperADE-win-x64-full -DestinationPath $full -CompressionLevel Optimal
           Compress-Archive -LiteralPath dist/HyperADE-win-x64 -DestinationPath $lite -CompressionLevel Optimal
           if ((Get-Item -LiteralPath $lite).Length -ge 2MB) { throw 'Lite ZIP must be smaller than 2 MiB.' }
-          $sums = foreach ($zip in $full, $lite) {
-            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $zip"
+          $assets = @($full, $lite) + @($installers)
+          $sums = foreach ($asset in $assets) {
+            $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $asset"
           }
           $sums | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
-          gh release create $tag --verify-tag --generate-notes $full $lite SHA256SUMS.txt
+      - name: Publish both installers and portable packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag.Substring(1)
+          $assets = @(
+            "HyperADE-$tag-win-x64-full.zip"
+            "HyperADE-$tag-win-x64-lite.zip"
+            "HyperADE-$version-win-x64-Full-Setup.exe"
+            "HyperADE-$version-win-x64-Lite-Setup.exe"
+          )
+          $expected = foreach ($asset in $assets) {
+            "$((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant())  $asset"
+          }
+          if (((Get-Content -LiteralPath SHA256SUMS.txt) -join "`n") -cne ($expected -join "`n")) {
+            throw 'Release assets no longer match SHA256SUMS.txt.'
+          }
+          gh release create $tag --verify-tag --generate-notes @assets SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release upload failed.' }

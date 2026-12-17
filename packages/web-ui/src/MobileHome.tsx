@@ -6,7 +6,6 @@ import { Cable, Network, Radio, Smartphone, Terminal } from './IconsExtra';
 import { Section, useDotMatrixHost } from './Effects';
 import { MobileMesh } from './MobileMesh';
 import { ExtensionHost, extensionSlots } from './extensions';
-import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { agentDensityMode, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { nodeIsOnline } from './state';
 import { cardId, type TopologyProps } from './topologyData';
@@ -29,6 +28,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
     ? orderedRoster.filter(n => n.id === focusedId)
     : orderedRoster;
   const localBefore = !data.demo && data.local ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: true, nodeKind: data.local.kind ?? 'host', position: 'before_agents' }) : [];
+  const showLocalExt = localBefore.length > 0 && (!focusedId || focusedId === data.local?.id);
   const hasPatchExt = !data.demo && extensionSlots(data.extensions, { kind: 'patch_bay_item' }).length > 0;
   const jumpMobileCard = (id: string) => {
     const el = [...document.querySelectorAll<HTMLElement>('.mobile-topology [data-node]')].find(row => row.dataset.node === id);
@@ -53,17 +53,15 @@ export function MobileHome({ data, onPair }: TopologyProps) {
         </button>;
       })}
     </div>}
-    {data.local && (!focusedId || focusedId === data.local.id) && <section className="mobile-section mobile-slots">
-      <Section n="01" name="EXTENSION SLOTS" aside="算力 / 扩展槽"/>
-      {localBefore.length
-        ? <ExtensionHost kind="topology_node_card" nodeId={data.local.id} local nodeKind={data.local.kind ?? 'host'} position="before_agents" extensions={data.extensions}/>
-        : <div className="mobile-slot-row">{['01', '02', '03'].map(n => <ExtensionPlaceholder key={n} variant="mini" title={'槽位 ' + n}/>)}</div>}
+    {showLocalExt && data.local && <section className="mobile-section mobile-slots">
+      <Section n="01" name="LOCAL COMPUTE" aside="算力 / 扩展"/>
+      <ExtensionHost kind="topology_node_card" nodeId={data.local.id} local nodeKind={data.local.kind ?? 'host'} position="before_agents" extensions={data.extensions}/>
     </section>}
     {visibleRoster.map((node, i) => {
       const local = node === data.local;
       const kind = node.kind ?? 'host';
       const density = agentDensityMode(node);
-      const secNo = String(i + (data.local ? 2 : 1)).padStart(2, '0');
+      const secNo = String(i + (showLocalExt ? 2 : 1)).padStart(2, '0');
       return <section key={node.id} className="mobile-section">
         <Section n={secNo} name={density === 'compute-only' ? 'CLOUD COMPUTE' : local ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
           aside={`${node.name} · ${transportBadge(node, local)}`}/>
@@ -83,7 +81,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
         <ExtensionHost kind="topology_node_card" nodeId={node.id} local={local} nodeKind={kind} position="after_agents" extensions={data.extensions}/>
       </section>;
     })}
-    <section className="mobile-section"><Section n={String(visibleRoster.length + (data.local ? 2 : 1)).padStart(2, '0')} name="PATCH BAY" aside="私网通道"/>
+    <section className="mobile-section"><Section n={String(visibleRoster.length + (showLocalExt ? 2 : 1)).padStart(2, '0')} name="PATCH BAY" aside="私网通道"/>
       <div className="mobile-patch" data-node="ts">
         <div className="mobile-patch-head">
           <div className="mobile-patch-title"><Network size={16}/><div><strong>{data.singleNode ? 'LOCAL CORE' : 'Tailscale'}</strong><small>{data.tsLink}</small></div></div>
@@ -93,8 +91,7 @@ export function MobileHome({ data, onPair }: TopologyProps) {
           <button type="button" className="mobile-transit" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={15}/><div><strong>发现与配对</strong><small>DISCOVERY</small></div></button>
           <a className="mobile-transit" href="#commander"><Terminal size={15}/><div><strong>总指挥</strong><small>COMMANDER</small></div></a>
           <a className="mobile-transit" href="#drop"><Send size={15}/><div><strong>文件传输口</strong><small>流式投递</small></div></a>
-          {hasPatchExt ? <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
-            : <ExtensionPlaceholder variant="patch" title="扩展通道槽" sub="EXT SLOT"/>}
+          {hasPatchExt && <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>}
         </div>
       </div>
       <section className="ios-node mobile-ios-card" data-node="mobile-ingress">

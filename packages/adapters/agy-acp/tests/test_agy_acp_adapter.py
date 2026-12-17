@@ -146,7 +146,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         for tid in ("saved-1", "saved-2"):
             self._write(tid, b'{"type":"USER_INPUT","text":"Hello"}\n'
                             b'{"type":"PLANNER_RESPONSE","text":"Hi"}\n')
-        adapter = AgyAcpAdapter(exe=sys.executable, app_data_dir=self.root, brain_dir=self.brain,
+        adapter = AgyAcpAdapter(exe=str(Path(sys.executable).resolve()), app_data_dir=self.root, brain_dir=self.brain,
                                 workspace_roots=(self.root,), spawn=self.fake.spawn,
                                 timeout=2, prompt_timeout=2)
         self.addCleanup(adapter.close)
@@ -273,7 +273,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
 
     def test_permission_bypass_requires_explicit_opt_in(self):
         adapter = self.make_adapter()
-        opted_in = AgyAcpAdapter(exe=sys.executable, app_data_dir=self.root, spawn=self.fake.spawn,
+        opted_in = AgyAcpAdapter(exe=str(Path(sys.executable).resolve()), app_data_dir=self.root, spawn=self.fake.spawn,
                                  skip_permissions=True)
         self.addCleanup(opted_in.close)
         self.assertNotIn("--dangerously-skip-permissions", adapter.client.argv)

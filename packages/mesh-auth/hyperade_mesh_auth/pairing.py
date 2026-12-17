@@ -59,6 +59,7 @@ def node_pairing_cidrs(allowed_cidrs):
 class PairingChallenge:
     code: str = field(repr=False)
     expires_in: int
+    challenge_id: str
 
 
 def _name(value):
@@ -99,6 +100,7 @@ class PairingCodeManager:
         self._ttl, self._attempts, self._clock = ttl_seconds, max_attempts, clock
         self._lock = threading.Lock()
         self._code = self._last_code = None
+        self._challenge_id = None
         self._expires = 0
         self._failures = 0
 
@@ -108,14 +110,15 @@ class PairingCodeManager:
             if self._last_code is not None and number >= int(self._last_code):
                 number += 1
             self._code = self._last_code = f"{number:06d}"
+            self._challenge_id = secrets.token_hex(16)
             self._expires = self._clock() + self._ttl
             self._failures = 0
-            return PairingChallenge(self._code, self._ttl)
+            return PairingChallenge(self._code, self._ttl, self._challenge_id)
 
     def active(self):
         with self._lock:
             left = math.ceil(self._expires - self._clock())
-            return PairingChallenge(self._code, left) if self._code is not None and left > 0 else None
+            return PairingChallenge(self._code, left, self._challenge_id) if self._code is not None and left > 0 else None
 
     def cancel(self):
         with self._lock:

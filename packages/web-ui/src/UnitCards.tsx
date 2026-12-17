@@ -1,4 +1,5 @@
 
+import { lazy, Suspense } from 'preact/compat';
 import { useLayoutEffect, useRef, useState } from './kit';
 import { errorText } from './api';
 import { Card } from './Effects';
@@ -10,6 +11,8 @@ import type { CSSProperties } from './kit';
 import type { AgentTarget, MeshAdapter } from './types';
 import { agentDescription } from './agentDescription';
 import { useStore } from './state';
+
+const InlineDescription = lazy(() => import('./views/InlineDescription'));
 
 export function ProbeButton({ target }: { target: AgentTarget }) {
   // Each node/adapter pair owns its result and request lifetime, including in popovers.
@@ -52,14 +55,20 @@ export function AgentCard({ node, agent, active, simulated, demo, code }: {
 }) {
   const target = { node: node.id, adapter: agent.id };
   const descriptions = useStore(state => state.theme.agent_descriptions);
+  const [editing, setEditing] = useState(false);
   const offline = node.online === false || agent.online === false;
   const running = active && !offline;
   const state = node.online === false ? '离线' : demo ? (simulated && running ? '演示运行' : '待命')
     : running && agent.probe_status === 'ready' ? '工作中' : probeLabel[agent.probe_status ?? 'unverified'];
   const features = [agent.capabilities?.models && '模型', agent.capabilities?.approvals && '审批', agent.capabilities?.media && '附件']
     .filter((feature): feature is string => typeof feature === 'string');
+  const sub = agentDescription(descriptions, node.id, agent.id, features, node.name);
   return <Card id={cardId(node, agent)} family={agent.id} title={agentDisplay(agent.id, agent.display_name)} code={code}
-    sub={agentDescription(descriptions, node.id, agent.id, features, node.name)} active={running} status={state} onOpen={() => openCommander(target)}>
+    sub={sub} active={running} status={state} onOpen={() => openCommander(target)}
+    extra={!demo && <button type="button" class="chip" title="编辑描述" aria-label="编辑描述" disabled={editing} onClick={() => setEditing(true)}>✎</button>}
+    subEditor={!demo && editing ? <Suspense fallback={<p>{sub}</p>}>
+      <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
+    </Suspense> : undefined}>
     {running && <div class="agent-brief"><i/><span>{simulated ? 'SIM // 跨机协同演示' : 'ACTIVE // 已观测运行'}</span></div>}
     <div class="chips">{!demo && <ProbeButton target={target}/>}
       {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>直达总指挥</button>}</div>

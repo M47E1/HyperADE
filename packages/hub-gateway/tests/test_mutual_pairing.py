@@ -9,14 +9,14 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Barrier
-from time import monotonic, sleep
+from threading import Barrier, Event, RLock
+from time import monotonic, sleep, time
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from hyperade_adapter_base import AdapterError, EventHub
 from hyperade_adapter_base.discovery import find_cli
-from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.gateway import EventLog, Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
 from hyperade_hub_gateway.remote import PREFIX
 from hyperade_hub_gateway.server import GatewayServer
@@ -48,6 +48,61 @@ class LegacyPairHandler(_Handler):
             raise ValueError("Expected pairing code and peer")
         result = self.server.app.redeem_pairing_code(**payload)
         self._json(200 if result["paired"] else 403, result)
+
+
+class HostPairEventTests(unittest.TestCase):
+    def test_prepare_is_not_confirmation_and_only_current_signed_peer_can_confirm(self):
+        hub = Gateway.__new__(Gateway)
+        hub.log, hub.closed = EventLog(), Event()
+        hub.lock = hub.pair_lock = RLock()
+        hub.ephemeral = SimpleNamespace(cv=RLock())
+        hub.demo_mode = False
+        hub._host_server = SimpleNamespace(server_address=("100.64.0.1", 18090))
+
+        def peer(node_id, name, ip):
+            return dict(id=node_id, name=name, tailscale_ip=ip, port=18090,
+                        public_key=format_public_key(generate_keypair()[1]))
+
+        node = peer("remote-node", "Remote Desktop", "100.64.0.2")
+        remote_hub = peer("remote-hub", "Remote Hub", node["tailscale_ip"])
+        reverse = peer("local-hub", "Local Hub", "100.64.0.1")
+        with patch.object(hub, "_ensure_pairing_identity"), patch.object(hub, "_self", return_value=reverse), \
+             patch.object(hub, "_check_mesh_id", return_value=None), patch.object(hub, "_registry_with_peer"), \
+             patch.object(hub, "_install_mesh_row") as install:
+            install.side_effect = OSError("disk failure")
+            with self.assertRaises(OSError):
+                hub.on_mutual_pair(node, remote_hub)
+            self.assertEqual(hub.log.cursor(), 0)
+
+            install.side_effect = lambda *_: self.assertEqual(hub.log.cursor(), 0)
+            self.assertEqual(hub.on_mutual_pair(node, remote_hub), reverse)
+        self.assertEqual(hub.log.cursor(), 1)  # Mesh update only.
+        app = NodeApp.__new__(NodeApp)
+        app._mesh_lock = app._peer_lock = RLock()
+        app._peers = {remote_hub["id"]: remote_hub, "other": {}}
+        app._on_pair_confirmed = hub.on_pair_confirmed
+        app._pair_receipt = None
+        key = "1" * 32
+        app._pending_pair = (key, remote_hub["id"], monotonic() + 60, node["id"], node["name"])
+        for sender, attempt in (("other", key), (remote_hub["id"], "2" * 32)):
+            with self.assertRaises(AdapterError):
+                app.confirm_pairing(sender, attempt)
+        self.assertIsNone(app._pair_receipt)
+        for _ in range(2):  # Idempotent if the first HTTP reply was lost.
+            self.assertEqual(app.confirm_pairing(remote_hub["id"], key), {"confirmed": True})
+        self.assertEqual(hub.log.cursor(), 2)
+        frame = next(hub.log.read(1, hub.closed, deadline=time() + 1))
+        event = json.loads(frame.split(b"data: ", 1)[1])
+        self.assertEqual(event["type"], "mesh.peer_paired")
+        self.assertEqual(event["payload"], {"challenge_id": key, "node_id": node["id"], "name": node["name"]})
+
+        # The same already-known node can confirm a later code, even if the SSE sink fails.
+        app._pair_receipt = None
+        app._pending_pair = ("3" * 32, *app._pending_pair[1:])
+        with patch.object(hub.log, "add", side_effect=RuntimeError("event sink error")), \
+             self.assertLogs("hyperade_hub_gateway.gateway", level="WARNING"):
+            self.assertEqual(app.confirm_pairing(remote_hub["id"], "3" * 32), {"confirmed": True})
+        self.assertEqual(app._pair_receipt["challenge_id"], "3" * 32)
 
 
 class MutualPairTests(unittest.TestCase):
@@ -189,12 +244,23 @@ class MutualPairTests(unittest.TestCase):
         status, result = self.pair(a, b_code["port"], b_code["code"])
         self.assertEqual(status, 201, result)
         self.assertIs(result["mutual"], True)
+        self.assertIs(result["host_confirmed"], True)
         self.assertNotIn("reverse_peer", result["peer"])
         self.assertIsNone(b.local.app.active_pairing_code())
         self.assertIsNone(a.local.app.active_pairing_code())
         self.assertEqual(self.event(b, b_cursor)["type"], "mesh.updated")
         a_id, b_id = a.local.app.mesh_node_id, b.local.app.mesh_node_id
         a_peer, b_peer = a._self(pairing=True)["id"], b._self(pairing=True)["id"]
+        end = b.log.cursor()
+        events = b.log.read(b_cursor, b.closed, deadline=time() + 1)
+        paired = []
+        for _ in range(end - b_cursor):
+            event = json.loads(next(events).split(b"data: ", 1)[1])
+            if event["type"] == "mesh.peer_paired":
+                paired.append(event["payload"])
+        receipt = {"challenge_id": b_code["challenge_id"], "node_id": a_id, "name": a.local.app.name}
+        self.assertEqual(paired, [receipt])
+        self.assertEqual(b.host_node_state()["pair_receipt"], receipt)
         for hub, other_id, own, reverse in ((a, b_id, a_peer, b_peer), (b, a_id, b_peer, a_peer)):
             row, = json.loads(hub.config.read_bytes())["nodes"]
             self.assertEqual((row["id"], row["hub_id"], row["reverse_peer_id"]), (other_id, own, reverse))
@@ -274,9 +340,12 @@ class MutualPairTests(unittest.TestCase):
     def test_local_commit_failure_cleans_up_both_sides(self):
         a, b = self.hub("A", port=unused_port()), self.hub("B")
         challenge = b.host_node_action("enable", {"port": unused_port()})
-        with patch.object(a, "_save_registry", side_effect=OSError("test write failure")):
+        with patch.object(a, "_save_registry", side_effect=OSError("test write failure")), \
+             patch.object(a, "_confirm_remote_pair") as confirm:
             with self.assertRaisesRegex(OSError, "test write failure"):
                 self.pair(a, challenge["port"], challenge["code"])
+            confirm.assert_not_called()
+        self.assertNotIn("pair_receipt", b.host_node_state())
         self.assertIsNone(a._host_server)
         self.assertFalse(SetupStore(a.data).load()["host_node"]["enabled"])
         self.assertFalse(a.config.exists())

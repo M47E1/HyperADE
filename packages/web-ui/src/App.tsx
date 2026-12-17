@@ -1,27 +1,41 @@
 import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, requestExtension, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
-import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { Emblem } from './hud';
 import { useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
-import { Activity, ChatIcon, Check, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
+import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
 import type { CoreTab, Preset, Tab } from './types';
 import { Notice, themeAsset } from './ui';
+import { hasCompletedOnboarding, markOnboardingCompleted } from './onboarding';
+import './shellActions.css';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
 const routes = {
   topology: { label: '多机拓扑图', short: '拓扑', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
   commander: { label: '总指挥', short: '总指挥', icon: CmdIcon, view: lazy(() => import('./views/CommanderView')) },
   drop: { label: '文件传输口', short: '传文件', icon: Send, view: lazy(() => import('./views/DropView')) },
-  theme: { label: '外观与扩展', short: '扩展', icon: Emblem, view: lazy(() => import('./views/ThemeView')) },
+  theme: { label: '设置', short: '设置', icon: Emblem, view: lazy(() => import('./views/ThemeView')) },
 };
+const OnboardingModal = lazy(() => import('./views/OnboardingModal'));
+const AddComputeModal = lazy(() => import('./views/AddComputeModal'));
+const ColabModal = lazy(() => import('./views/ColabModal'));
+const PairModal = lazy(() => import('./views/PairModal'));
+const HubConnection = lazy(() => import('./views/HubConnection'));
+const TopbarTools = lazy(() => import('./views/TopbarTools'));
+
+export interface SetupActions {
+  onAddCompute: () => void;
+  onAddPeripheral: () => void;
+  onOpenColab: () => void;
+  onOpenPair: () => void;
+}
 
 class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?: boolean }> {
   static getDerivedStateFromError() { return { failed: true }; }
@@ -70,13 +84,9 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
 }
 
 export function navLayout(slots: readonly NavSlot[], compact: boolean) {
-  if (compact) {
-    const reserved = [...slots, ...Array<null>(Math.max(0, 2 - slots.length)).fill(null)];
-    return ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)] as const;
-  }
-  return slots.length === 0
-    ? ['topology', 'commander', 'drop', null, null] as const
-    : ['topology', 'commander', ...slots, 'drop', null] as const;
+  return compact
+    ? ['topology', ...slots.slice(0, 1), 'commander', ...slots.slice(1, 2), 'drop', ...slots.slice(2)] as const
+    : ['topology', 'commander', ...slots, 'drop'] as const;
 }
 
 export default function App() {
@@ -84,6 +94,7 @@ export default function App() {
   const tab = useStore(state => state.tab);
   const theme = useStore(state => state.theme);
   const ready = useStore(state => Boolean(state.mesh));
+  const localSetup = useStore(state => state.mesh?.local_setup === true);
   const demo = useStore(state => state.demo);
   const connection = useStore(state => state.connection);
   const switching = useStore(state => state.switching);
@@ -95,10 +106,56 @@ export default function App() {
   const waiting = useStore(waitingElsewhere);
   const [themeBusy, setThemeBusy] = useState(false);
   const [themeError, setThemeError] = useState('');
+  const [addMenu, setAddMenu] = useState(false);
+  const addMenuRef = useRef<HTMLDivElement>(null);
+  const addTrigger = useRef<HTMLButtonElement>(null);
+  const [dialog, setDialog] = useState<'compute' | 'colab' | 'pair'>();
+  const [notice, setNotice] = useState('');
+  const [onboarded, setOnboarded] = useState(hasCompletedOnboarding);
+  const finishOnboarding = () => { markOnboardingCompleted(); setOnboarded(true); };
+  const canAdd = ready && localSetup && !demo && !switching;
+  const openSettings = () => { setAddMenu(false); location.hash = '#settings'; };
+  const openExtensionSetup = () => {
+    setDialog(undefined);
+    location.hash = '#settings/extensions';
+  };
+  const setupActions: SetupActions = {
+    onAddCompute: () => setDialog('compute'),
+    onAddPeripheral: openExtensionSetup,
+    onOpenColab: () => setDialog('colab'),
+    onOpenPair: () => setDialog('pair'),
+  };
+  const closeDialog = () => setDialog(undefined);
   const preset = Object.hasOwn(presets, theme.preset) ? theme.preset : 'dark';
   const wallpaper = themeAsset(wallpaperFor(theme, preset));
   const Active = Object.hasOwn(routes, tab) ? routes[tab as CoreTab].view : undefined;
   const navSlots = !demo && !switching && extensions.length ? extensionSlots(extensions, { kind: 'nav_tab' }) : [];
+
+  useEffect(() => {
+    const onClickAway = (event: PointerEvent) => {
+      if (event.target instanceof Node && !addMenuRef.current?.contains(event.target)) setAddMenu(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ',') {
+        event.preventDefault();
+        openSettings();
+      } else if (event.key === 'Escape' && addMenu) {
+        setAddMenu(false);
+        addTrigger.current?.focus();
+      }
+    };
+    if (addMenu) document.addEventListener('pointerdown', onClickAway);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onClickAway);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [addMenu]);
+
+  useEffect(() => {
+    if (!canAdd) { setAddMenu(false); setDialog(undefined); }
+  }, [canAdd, epoch]);
 
   async function chooseTheme(next: Preset) {
     if (themeBusy || switching || !ready) return;
@@ -179,15 +236,9 @@ export default function App() {
 
   const nav = (compact = false) => {
     const items = navLayout(navSlots, compact);
-    let activeMarked = false;
     return <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label="主页面">
-      {items.map((item, index) => {
-        if (!item) {
-          const isCurrent = tab === 'theme' && !activeMarked;
-          if (isCurrent) activeMarked = true;
-          return <ExtensionPlaceholder key={'empty-' + index} variant={compact ? 'mobile' : 'nav'} active={isCurrent}/>;
-        }
+      {items.map(item => {
         if (typeof item !== 'string') {
           const { key, ext, slot } = item;
           return <button type="button" key={key} aria-current={key === tab ? 'page' : undefined}
@@ -214,25 +265,48 @@ export default function App() {
       <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.4.1</small></a>
       {!mobile && nav()}
       <div class="top-right">
-        <div class="theme-switch" role="group" aria-label="主题预设">
-          {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
-            aria-label={presets[id].label} title={presets[id].label} aria-pressed={id === preset} disabled={!ready || switching || themeBusy}
-            onClick={() => void chooseTheme(id)}>{preset === id && <Check size={10}/>}</button>)}
-        </div>
-        {mobile && navSlots.length >= 2 && <ExtensionPlaceholder variant="top" title="外观与扩展设置" active={tab === 'theme'}/>}
+        {canAdd && <div class="add-menu-wrap" ref={addMenuRef}>
+          <button ref={addTrigger} type="button" class="primary"
+            aria-expanded={addMenu} aria-controls={addMenu ? 'shell-add-menu' : undefined}
+            onClick={() => setAddMenu(value => !value)}>+ 添加</button>
+          {addMenu && <div class="shell-add-menu" id="shell-add-menu" role="group" aria-label="添加设备或扩展">
+            {([
+              ['添加算力槽位', setupActions.onAddCompute],
+              ['接入 Colab 临时算力', setupActions.onOpenColab],
+              ['添加外设或插件', setupActions.onAddPeripheral],
+              ['跨机配对', setupActions.onOpenPair],
+            ] as const).map(([label, action]) => <button key={label} type="button" onClick={() => {
+              setAddMenu(false); addTrigger.current?.focus(); action();
+            }}>{label}</button>)}
+          </div>}
+        </div>}
+        <Suspense fallback={<button type="button" onClick={openSettings}>设置</button>}>
+          <TopbarTools preset={preset} mobile={mobile} disabled={!ready || switching || themeBusy}
+            inSettings={tab === 'theme'} openSettings={openSettings} chooseTheme={chooseTheme}/>
+        </Suspense>
       </div>
       <WindowControls/>
     </header>
+    {native && <Suspense fallback={null}><HubConnection/></Suspense>}
     <main id="main" tabIndex={-1}>
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>另有会话待审批 · 前往查看</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
+        {notice && !demo && <Notice>{notice}</Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>重新连接</button></div>}
         {switching ? <Notice>正在切换模式…</Notice> : <ViewBoundary key={`${tab}:${epoch}`}>
-          {Active ? <Suspense fallback={<Notice>正在加载 {routes[tab as CoreTab].label}…</Notice>}><Active/></Suspense>
+          {Active ? <Suspense fallback={<Notice>正在加载 {routes[tab as CoreTab].label}…</Notice>}><Active {...setupActions}/></Suspense>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
             : <Notice>扩展标签页暂不可用。<a href="#topology">返回拓扑</a></Notice>}
         </ViewBoundary>}
     </main>
     {mobile && nav(true)}
+    {canAdd && <Suspense fallback={null}>
+      {!onboarded && <OnboardingModal open={!dialog} onComplete={finishOnboarding}
+        onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
+      {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
+        onLoadPlugin={() => { if (!onboarded) finishOnboarding(); openExtensionSetup(); }}/>}
+      {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}
+      {dialog === 'colab' && <ColabModal close={closeDialog} onNotice={setNotice}/>}
+    </Suspense>}
   </div>;
 }

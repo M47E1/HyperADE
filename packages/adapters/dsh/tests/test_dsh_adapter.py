@@ -51,7 +51,7 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
 
     def adapter(self):
         with patch.dict(os.environ, {"HYPERADE_DSH_PROFILE": "", "HYPERADE_DSH_PATCH": ""}):
-            return dsh.DshAdapter(cli_path=sys.executable, data_dir=self.root / "threads",
+            return dsh.DshAdapter(cli_path=str(Path(sys.executable).resolve()), data_dir=self.root / "threads",
                                   workspace_roots=[self.root], spawn=self.peer.spawn, timeout=2)
 
     def test_output_resume_and_stdin_safety(self):

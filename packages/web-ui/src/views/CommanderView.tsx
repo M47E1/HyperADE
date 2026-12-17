@@ -760,7 +760,7 @@ export default function CommanderView() {
         epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
       : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>+ Agent</button>
-        ，也可<a href="#theme">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
+        ，也可<a href="#settings/agents">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
     {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
       onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
     {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}

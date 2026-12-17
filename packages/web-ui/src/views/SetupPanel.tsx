@@ -8,7 +8,7 @@ import { mutateTheme, refreshExtensions, refreshMesh, useStore } from '../state'
 import { agentDisplay, probeLabel } from '../types';
 import { Notice } from '../ui';
 import { changeAcp, changeExtDir, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';
-import type { SetupState } from './setupApi';
+import type { Diagnostic, SetupState } from './setupApi';
 
 const AgentManagerModal = lazy(() => import('./AgentManagerModal'));
 
@@ -72,7 +72,7 @@ function DescriptionEditor({ ready, epoch, target, descriptions }: {
   </>;
 }
 
-export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
+export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boolean; section: 'agents' | 'extensions' }) {
   const [manage, setManage] = useState(false);
   const local = useStore(s => s.nodes.find(n => n.transport === 'loopback'));
   const [state, setState] = useState<SetupState>();
@@ -119,7 +119,19 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
 
   if (demo) return <Notice>当前为示范会话，不提供本机接入设置。</Notice>;
   const disabled = !state || busy || !!state.error;
+  const installed = (state?.diagnostics ?? []).filter(item => item.executable_found || item.status === 'ready');
+  const others = (state?.diagnostics ?? []).filter(item => !item.executable_found && item.status !== 'ready');
+  const renderDiagnostic = (item: Diagnostic) => <div class="setup-agent-row row spread wrap" key={item.id}>
+    <div><strong>{item.display_name}</strong> <span class={'badge ' + (item.status === 'ready' ? 'good' : '')}>{probeLabel[item.status] ?? '检测中'}</span>
+      {item.status !== 'ready' && <small class="muted"> · {item.hint}</small>}</div>
+    <div class="row wrap">
+      {item.status === 'not_installed' && item.install_cmd && <button type="button" onClick={() => void copyCommand(item.install_cmd)}>复制安装命令</button>}
+      {item.login_cmd && item.executable_found && <button type="button" onClick={() => void copyCommand(item.login_cmd)}>复制登录命令</button>}
+    </div>
+  </div>;
   return <>
+    {section === 'extensions' && error && <Notice error>{error}</Notice>}
+    {section === 'agents' && <>
     <section class="panel stack">
       <header class="row spread wrap">
         <h2>本机 Agent 接入与热重扫</h2>
@@ -136,19 +148,16 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
       {error && <Notice error>{error}</Notice>}
       {copy && <p role="status">{copy} {commandHint && <code>{commandHint}</code>}</p>}
       {state?.diagnostics.length === 0 && <p class="muted">本机节点组件不可用。</p>}
-      {state?.diagnostics.map(item => <div class="peer-row row spread wrap" key={item.id}>
-        <div><strong>{item.display_name}</strong> <span class={'badge ' + (item.status === 'ready' ? 'good' : '')}>{probeLabel[item.status] ?? '检测中'}</span><br/>
-          <small>{item.hint}</small></div>
-        <div class="row wrap">
-          {item.status === 'not_installed' && item.install_cmd && <button type="button" onClick={() => void copyCommand(item.install_cmd)}>复制安装命令</button>}
-          {item.login_cmd && item.executable_found && <button type="button" onClick={() => void copyCommand(item.login_cmd)}>复制登录命令</button>}
-        </div>
-      </div>)}
+      {installed.map(renderDiagnostic)}
+      {others.length > 0 && <details class="setup-other-agents">
+        <summary>其他支持的 Agent（{others.length}）</summary>
+        {others.map(renderDiagnostic)}
+      </details>}
     </section>
     {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} close={() => { setManage(false); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
     <AgentDescriptions ready={ready}/>
     <section class="panel stack">
-      <h2>自定义 ACP 与外部插件</h2>
+      <h2>自定义 ACP</h2>
       <form class="row wrap" onSubmit={event => {
         event.preventDefault();
         void run(async () => {
@@ -169,6 +178,11 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
           await refreshMesh();
         })}>移除</button>
       </div>)}
+    </section>
+    </>}
+    {section === 'extensions' && <section class="panel stack">
+      <h2>外设与插件目录</h2>
+      {state?.error && <Notice error>{state.error}</Notice>}
       <form class="row wrap" onSubmit={event => { event.preventDefault(); updateDir('add', path.trim()); }}>
         <label class="field"><span>外部插件目录</span><input required placeholder="本机绝对路径" value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
         <button class="primary" type="submit" disabled={disabled}>添加目录</button>
@@ -184,6 +198,6 @@ export function SetupPanel({ ready, demo }: { ready: boolean; demo: boolean }) {
       {state && ['hub', 'node'].flatMap(role => state.extensions[role as 'hub' | 'node']
         .filter(ext => ext.status === 'error').map((ext, index) =>
           <Notice key={role + index} error>{role === 'hub' ? '网关' : '本机节点'}：{ext.name} 加载失败（{ext.error}）</Notice>))}
-    </section>
+    </section>}
   </>;
 }

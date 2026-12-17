@@ -5,7 +5,6 @@ import { Send, ShieldCheck } from './icons';
 import { ArrowLeftRight, ArrowUpRight, Cable, ChevronDown, Cloud, Cpu, Monitor, Plus, Radio, Route, Smartphone, Terminal } from './IconsExtra';
 import { OrbitRipple, Section, Topology, useThemeTone } from './Effects';
 import { ExtensionHost, extensionSlots, getExtLinks, subscribeExtLinks } from './extensions';
-import { ExtensionPlaceholder } from './ExtensionPlaceholder';
 import { agentDensityMode, fleetNodeSummary, formatTtl, isEphemeralNode, transportBadge } from './fleetSeats';
 import { focusFleetNode, nodeIsOnline, pinFleetSeat, swapFleetSeats } from './state';
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
@@ -68,7 +67,8 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
         <strong>{consumers.length ? `供血给：${consumers.join(' · ')}` : '尚无绑定消费节点'}</strong>
         <p>{c?.openai_proxy_ready ? '点击查看 /api/compute 受控代理凭据与消费节点绑定' : '完成代理就绪后可供团队节点调用'}</p>
       </div>
-      <button type="button" class="compute-pill" onClick={() => onCompute?.(node.id)}>代理 / 绑定</button>
+      {node.kind === 'ephemeral' && node.capabilities?.compute && <button type="button" class="compute-pill"
+        onClick={() => onCompute?.(node.id)}>代理 / 绑定</button>}
     </div>
     <Section n="02" name="KEEPALIVE & REJOIN" aside="生命周期"/>
     <button type="button" class="peer-pair" onClick={onColab}>
@@ -199,30 +199,19 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
         {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
         <ComputeStage node={node} nodes={data.nodes} onColab={onColab ?? onPair} onCompute={onCompute}/>
       </> : <>
-        {isLocal && <>
-          <Section n="01" name={beforeSlots.length ? 'LOCAL MODELS' : 'EXTENSION SLOTS'} aside={beforeSlots.length ? '算力槽位' : '算力 / 扩展槽'}/>
-          {beforeSlots.length
-            ? <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>
-            : ['01', '02', '03'].map(n => <ExtensionPlaceholder key={n} variant="card" title={'算力槽位 ' + n} sub={'MODEL / COMPUTE SLOT ' + n}/>)}
+        {(beforeSlots.length > 0 || computeSlots.length > 0) && <>
+          <Section n="01" name={isLocal ? 'LOCAL COMPUTE' : 'REMOTE COMPUTE'} aside="算力槽位"/>
+          {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
+          {beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
         </>}
-        {!isLocal && beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={false} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
-        <Section n={isLocal ? '02' : '01'} name={isLocal ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
+        <Section n={beforeSlots.length || computeSlots.length ? '02' : '01'} name={isLocal ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
           aside={compact || density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : isLocal ? '本地引擎' : '远端引擎'}/>
         {kind === 'host' && manage(node)}
         {renderAgents(node, side === 'left' ? 'A.' : 'B.', compact)}
-        {density === 'minimal' && <ExtensionPlaceholder variant="card" title="借调算力 / 扩展代理槽" sub="UPSTREAM COMPUTE & AGENT SLOT"/>}
-        {!isLocal && density === 'standard' && !beforeSlots.length && node.adapters.length < 4 &&
-          <ExtensionPlaceholder variant="card" title="远端引擎扩展槽" sub="REMOTE AGENT SLOT"/>}
-        <Section n={isLocal ? '03' : '02'} name={isLocal ? (afterSlots.length ? 'LOCAL MONITOR' : 'DEVICE EXTENSIONS') : (afterSlots.length ? 'REMOTE MONITOR' : 'REMOTE EXTENSIONS')}
-          aside={afterSlots.length ? undefined : (isLocal ? '外设 / 遥测槽' : '扩展频道槽')}/>
-        {afterSlots.length
-          ? <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
-          : isLocal
-            ? <ExtensionPlaceholder variant="bar" title="外设 / 遥测扩展槽" sub="MONITOR / TELEMETRY SLOT"/>
-            : <>
-                <ExtensionPlaceholder variant="bar" title="远端外设扩展槽" sub="REMOTE MONITOR SLOT"/>
-                <ExtensionPlaceholder variant="bar" title="快捷频道扩展槽" sub="QUICK CHANNEL SLOT"/>
-              </>}
+        {afterSlots.length > 0 && <>
+          <Section n={beforeSlots.length || computeSlots.length ? '03' : '02'} name={isLocal ? 'LOCAL MONITOR' : 'REMOTE MONITOR'}/>
+          <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
+        </>}
       </>}
     </section>;
   };
@@ -235,16 +224,18 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: true, nodeKind: kind, position: 'after_agents' }) : [];
     const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/> : undefined;
     return <section class="device-col host">
-      <Device node={node} local icon={data.icons?.[node.id]} widget={widget} label="LOCAL COMPUTE & IO"/>
-      <Section n="01" name={beforeSlots.length || computeSlots.length ? 'LOCAL COMPUTE' : 'COMPUTE SLOTS'} aside="本地算力槽"/>
-      {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
-      {beforeSlots.length
-        ? <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>
-        : !computeSlots.length && ['01', '02', '03'].map(n => <ExtensionPlaceholder key={n} variant="card" title={'本地算力槽 ' + n} sub={'LOCAL COMPUTE SLOT ' + n}/>)}
-      <Section n="02" name={afterSlots.length ? 'LOCAL MONITOR' : 'DEVICE EXTENSIONS'} aside="本机外设与遥测"/>
-      {afterSlots.length
-        ? <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
-        : <ExtensionPlaceholder variant="bar" title="外设 / 遥测扩展槽" sub="MONITOR / TELEMETRY SLOT"/>}
+      <Device node={node} local icon={data.icons?.[node.id]} widget={widget} label="LOCAL HOST">
+        <small>{node.adapters.length} 个 Agent</small>
+      </Device>
+      {(computeSlots.length > 0 || beforeSlots.length > 0) && <>
+        <Section n="01" name="LOCAL COMPUTE" aside="本地算力槽"/>
+        {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
+        {beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
+      </>}
+      {afterSlots.length > 0 && <>
+        <Section n={computeSlots.length || beforeSlots.length ? '02' : '01'} name="LOCAL MONITOR" aside="本机外设与遥测"/>
+        <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
+      </>}
     </section>;
   };
 
@@ -260,8 +251,6 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
       <Section n="01" name="LOCAL AGENTS" aside={density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : '活跃置顶'}/>
       {manage(node)}
       {renderAgents(node, 'A.')}
-      <Section n="02" name="QUICK CHANNELS" aside="快捷扩展槽"/>
-      <ExtensionPlaceholder variant="bar" title="挂载新 Agent / 简报 / 自定义插件" sub="EXTENSION SLOT"/>
     </section>;
   };
 
@@ -358,7 +347,6 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
                 </button>
                 <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? `总指挥 (${data.nodes.length} 节点)` : '总指挥'}</strong><small>COMMANDER</small></div><ArrowUpRight size={14}/></a>
                 <a className="transit-node" href="#drop"><Send/><div><strong>文件传输口</strong><small>{single ? '本机 / 手机直投' : data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : '双机流式直传'}</small></div><ArrowUpRight size={14}/></a>
-                <ExtensionPlaceholder variant="patch"/>
               </>}
             </div>
             <div className="module-foot">
@@ -379,11 +367,10 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
         </header>
         <Section n="01" name="REMOTE HARNESS" aside="远端引擎"/>
         <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点 / 接入 Colab<ArrowUpRight size={14}/></button>
-        <Section n="02" name={remoteAfterExt.length > 0 ? 'REMOTE MONITOR' : 'REMOTE EXTENSIONS'}
-          aside={remoteAfterExt.length > 0 ? undefined : '远端外设 / 频道'}/>
-        {remoteAfterExt.length > 0
-          ? <ExtensionHost kind="topology_node_card" local={false} position="after_agents" extensions={data.extensions}/>
-          : <ExtensionPlaceholder variant="bar" title="远端外设扩展槽" sub="REMOTE MONITOR SLOT"/>}
+        {remoteAfterExt.length > 0 && <>
+          <Section n="02" name="REMOTE MONITOR"/>
+          <ExtensionHost kind="topology_node_card" local={false} position="after_agents" extensions={data.extensions}/>
+        </>}
       </section>}
     </Topology>
   </>;

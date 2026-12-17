@@ -50,9 +50,9 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
     <g className="mesh-nodes">
      {nodes.map(n=>{
       const live=isLiveNode(n.id),sel=focus===n.id,dim=focus&&!linked.has(n.id)
-      const r=n.host?3.9:live?3.1:n.slot?2.3:2.5
+      const r=n.host?3.9:live?3.1:2.5
       const ly=n.y<22?n.y+11:n.y<28?n.y-7:n.y+11
-      return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')+(n.slot?' is-slot':'')}
+      return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')}
        opacity={dim?.28:1} role="button" tabIndex={0} aria-label={n.label} onClick={()=>setFocus(sel?null:n.id)}
        onKeyDown={e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();setFocus(sel?null:n.id)}}}>
        {(live||sel||n.host)&&<circle className="mesh-halo" cx={n.x} cy={n.y} r={n.host?7.4:sel?6.8:5.8} stroke={n.color}/>}
@@ -71,7 +71,6 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
     <div className="mesh-insp-act">
      {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>总指挥</button>
        <ProbeButton target={focusedNode.agent}/></>}
-     {focusedNode.slot&&<a className="chip" href="#theme">配置扩展</a>}
      {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
      {focusedNode.cardId&&onJumpCard&&
       <button type="button" aria-label="定位卡片" onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>卡片</button>}

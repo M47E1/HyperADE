@@ -95,7 +95,7 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
         </label>
         {error && <Notice error>{error}</Notice>}
         <div class="row spread wrap">
-          <small class="muted">如需在到期前 15 分钟收手机推送，请在「主题与设置」开启「临时云算力即将到期」。</small>
+          <small class="muted">如需在到期前 15 分钟收手机推送，请在「设置 → 常规与系统」开启「临时云算力即将到期」。</small>
           <button type="submit" class="primary ephem-submit" disabled={busy}>{busy ? '生成中…' : invite ? '重新生成短码' : '生成接入短码'}</button>
         </div>
       </form>

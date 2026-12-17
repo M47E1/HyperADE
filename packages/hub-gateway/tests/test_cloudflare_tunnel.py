@@ -250,6 +250,42 @@ class IsolatedIngressTests(unittest.TestCase):
         self.assertIsNone(self.hub._host_server)
         self.assertEqual(self.hub._setup["host_node"], host_setup)
 
+    def test_mesh_local_setup_capability_uses_authorized_ingress_not_socket_address(self):
+        with patch.object(self.hub, "demo_mode", False), patch.object(self.hub, "state", return_value={"nodes": []}):
+            status, _, body = request(self.tunnel, "/api/mesh/state", headers=self.headers)
+            self.assertEqual((status, json.loads(body)["local_setup"]), (200, False))
+            status, _, body = request(self.primary, "/api/mesh/state", host="127.0.0.1",
+                                      headers={HEADER_TOKEN: _LOCAL_TOKEN})
+            self.assertEqual((status, json.loads(body)["local_setup"]), (200, True))
+
+    def test_update_routes_require_primary_loopback_and_native_stage_token(self):
+        check, apply = "/api/system/update/check", "/api/system/update/apply"
+        local = {"host": f"127.0.0.1:{self.primary.server_port}"}
+        token = {HEADER_TOKEN: _LOCAL_TOKEN}
+        body = {"target_version": "1.2.3"}
+        with patch.object(self.hub, "demo_mode", False), patch.object(self.hub, "state", return_value={"nodes": []}), \
+                patch.object(self.hub.updater, "check", return_value={"status": "ok"}) as metadata, \
+                patch.object(self.hub.updater, "prepare", return_value={"status": "ready_for_shell"}) as prepare:
+            for path, method, payload in ((check, "GET", None), (apply, "POST", body)):
+                self.assertEqual(request(self.tunnel, path, method=method, headers=self.headers, body=payload)[0], 403)
+                for headers in ({"CF-Connecting-IP": "192.0.2.1"}, {"X-Forwarded-Proto": "https"},
+                                {"Origin": "https://example.test"}):
+                    self.assertEqual(request(self.primary, path, method=method, body=payload,
+                                             headers=token | headers, **local)[0], 403)
+            metadata.assert_not_called()
+            prepare.assert_not_called()
+            self.assertEqual(request(self.primary, check, **local)[0], 401)
+            session = self.primary.browser.claim(self.primary.browser.issue())
+            browser = {"Cookie": f"hyperade_session={session}"}
+            self.assertEqual(request(self.primary, check + "?force=1", headers=browser, **local)[0], 200)
+            self.assertTrue(metadata.call_args.kwargs["force"])
+            self.assertEqual(request(self.primary, apply, method="POST", headers=browser, body=body, **local)[0], 403)
+            self.assertEqual(request(self.primary, apply, method="POST", headers=token, body=body, **local)[0], 200)
+            prepare.assert_called_once()
+            self.assertTrue(json.loads(request(self.primary, "/api/mesh/state", headers=browser, **local)[2])["can_check_update"])
+            self.assertFalse(json.loads(request(self.tunnel, "/api/mesh/state", headers=self.headers)[2])["can_check_update"])
+        self.assertEqual(request(self.primary, check, headers=token, **local)[0], 403)  # Demo.
+
     def test_tunnel_event_stream_expires_without_emitting_queued_events_or_heartbeat(self):
         access = self.tunnel.tunnel_access
         exp = access.verify_exp(_JWT)

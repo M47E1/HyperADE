@@ -83,6 +83,91 @@ test('mesh events add and remove peers from the live snapshot without a reload',
   assert.equal(reads, 3);
 });
 
+test('only valid Hub pairing SSE frames reach subscribers, without a separate event connection', async t => {
+  Object.assign(globalThis, { location: { hash: '#topology', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.location; });
+  const state = await loadState('pairing updates');
+  let link, connections = 0;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    if (url.startsWith('/api/events')) { connections++; return (link = stream(signal)).response; }
+    return Response.json({ nodes: [], demo_mode: false, event_cursor: 1 });
+  });
+  await state.refreshMesh();
+  const close = state.connectEvents(state.getState().epoch);
+  t.after(close);
+  const seen = [];
+  const unsubscribe = state.subscribePeerPaired((peer, seq) => seen.push([peer, seq]));
+  t.after(unsubscribe);
+  await settle();
+  const frameFromHub = (seq, payload) => 'data: ' + JSON.stringify({
+    type: 'mesh.peer_paired', seq, node_id: 'hub', adapter_id: 'system', payload,
+  }) + '\n\n';
+  const paired = { challenge_id: '1'.repeat(32), node_id: 'desktop', name: '配对电脑' };
+  await link.send(frame(2, 'mesh.peer_paired', paired));
+  await link.send(frameFromHub(3, { node_id: 'desktop', name: 1 }));
+  await link.send(frameFromHub(4, paired));
+  await settle();
+  assert.deepEqual(seen, [[paired, 4]]);
+  assert.equal(connections, 1);
+  unsubscribe();
+  await link.send(frameFromHub(5, paired));
+  await settle();
+  assert.equal(seen.length, 1);
+});
+
+test('auth recovery retries a pre-dispatch 401 once, never a 403 or generic server failure', async t => {
+  const { apiFetch, installSessionRecovery } = await import(apiUrl);
+  Object.assign(globalThis, { location: { hash: '#topology', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.location; });
+  let calls = 0, recovered = 0, status = 401;
+  const remove = installSessionRecovery(async () => { recovered++; return true; });
+  t.after(remove);
+  const body = '{"x":1}';
+  t.mock.method(globalThis, 'fetch', async (path, init) => {
+    calls++;
+    assert.equal(path, '/api/test');
+    assert.equal(init.body, body);
+    return Response.json({ error: 'authentication_required' }, { status });
+  });
+  await assert.rejects(apiFetch('/api/test', { method: 'POST', body }), /authentication_required/);
+  assert.equal(calls, 2);
+  for (const code of [403, 500]) {
+    status = code;
+    await assert.rejects(apiFetch('/api/test', { method: 'POST', body }));
+  }
+  assert.equal(calls, 4);
+  assert.equal(recovered, 1);
+});
+
+test('update push is dispatched only for the local-capable session and Hub envelope', async t => {
+  const win = new EventTarget();
+  Object.assign(globalThis, { window: win, location: { hash: '#topology', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.location; delete globalThis.window; });
+  const state = await loadState('update push');
+  let link, local = false;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    if (url.startsWith('/api/events')) return (link = stream(signal)).response;
+    return Response.json({ nodes: [], demo_mode: false, can_check_update: local });
+  });
+  await state.refreshMesh();
+  const close = state.connectEvents(state.getState().epoch);
+  t.after(close);
+  const seen = [];
+  win.addEventListener('system.update_available', event => seen.push(event.detail.latest_version));
+  const hubFrame = seq => 'data: ' + JSON.stringify({
+    seq, type: 'system.update_available', node_id: 'hub', adapter_id: 'system', payload: { latest_version: '1.2.3' },
+  }) + '\n\n';
+  await settle();
+  await link.send(hubFrame(1));
+  await settle();
+  assert.deepEqual(seen, []);
+  local = true;
+  await state.refreshMesh();
+  await link.send(frame(2, 'system.update_available', { latest_version: '9.9.9' }));
+  await link.send(hubFrame(3));
+  await settle();
+  assert.deepEqual(seen, ['1.2.3']);
+});
 test('visibility and online wake immediately, preserve replay, and remove listeners on close', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const doc = Object.assign(new EventTarget(), { visibilityState: 'hidden' });

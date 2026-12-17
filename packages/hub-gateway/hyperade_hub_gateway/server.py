@@ -13,7 +13,7 @@ from threading import BoundedSemaphore
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree.ElementTree import ParseError
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
 from hyperade_loopback_auth import (
     HEADER_NONCE,
@@ -43,6 +43,7 @@ from .setup import SETUP_LIMIT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
+UPDATE = "/api/system/update/"
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
@@ -271,6 +272,63 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
+    def _update_local(self, peer):
+        srv = self.server
+        if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode:
+            return False
+        if any(key.lower().startswith(("cf-", "x-forwarded-", "x-tailscale-", "tailscale-user"))
+               or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers):
+            return False
+        host = self._one("Host", "").lower()
+        bound = srv.server_address[0]
+        address = f"[{bound}]" if ":" in bound else bound
+        if host not in {f"{address}:{srv.server_port}", f"localhost:{srv.server_port}"}:
+            return False
+        return self._one("Origin") in (None, "http://" + host) and self._one("Sec-Fetch-Site") in (None, "none", "same-origin")
+
+    def _update_route(self, path, url, peer):
+        srv, hub = self.server, self.server.gateway
+        if not self._update_local(peer):
+            return self._deny(403, "local_update_only")
+        token = accepts(srv.token, self._one(HEADER_TOKEN))
+        if not self._owner(peer, token):
+            return self._deny(401, "authentication_required")
+        if url.path != path:
+            return self._deny(400, "invalid_request")
+        floor = hub.log.floor
+
+        def publish(kind, payload):
+            if not hub.demo_mode and not hub.closed.is_set():
+                hub.log.add({"type": kind, "ts": utc_now(), "node_id": "hub", "adapter_id": "system",
+                             "payload": payload}, floor=floor, local_only=True)
+
+        if path == UPDATE + "check" and self.command == "GET":
+            if url.query not in ("", "force=0", "force=1"):
+                return self._deny(400, "invalid_request")
+            return self._send(reply(hub.updater.check(force=url.query == "force=1", announce=publish)))
+        if path == UPDATE + "apply" and self.command == "POST":
+            # Only the native shell (or explicit primary-token client) may stage a binary.
+            if not token or self._one("Origin") is not None:
+                return self._deny(403, "desktop_update_only")
+            if url.query:
+                return self._deny(400, "invalid_request")
+            self._require_json()
+            data = object_body(self._body(1024))
+            if data.keys() != {"target_version"} or not isinstance(data["target_version"], str):
+                return self._deny(400, "invalid_request")
+            try:
+                result = hub.updater.prepare(data["target_version"], progress=lambda stage, percent:
+                                             publish("system.update_progress", {"stage": stage, "percent": percent}))
+            except ValueError as exc:
+                error = str(exc)
+                if not re.fullmatch(r"[a-z_]+", error):
+                    error = "invalid_update_artifact"
+                return self._deny(409, error)
+            if hub.demo_mode or hub.closed.is_set() or hub.log.floor != floor:
+                return self._deny(409, "update_interrupted")
+            return self._send(reply(result))
+        return self._deny(405, "method_not_allowed")
+
     def _ephemeral(self, path, url):
         hub, srv = self.server.gateway, self.server
         peer = self._ephemeral_ingress(hub)
@@ -332,6 +390,8 @@ class Handler(BaseHTTPRequestHandler):
             peer = self._ingress(hub)
             if peer is None:
                 return self._deny(403, "ingress_denied")
+            if path.startswith(UPDATE):
+                return self._update_route(path, url, peer)
             loop = peer.is_loopback and not tunnel
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
@@ -403,6 +463,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
+                                  local_update=path in ("/api/events", "/api/mesh/state") and loop
+                                  and scoped is None and self._update_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
@@ -457,7 +519,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
         return self._send(reply(result))
 
-    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False,
+    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_update=False,
                   access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
@@ -489,7 +551,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Invalid event cursor")
                 expiry = {} if access_exp is None else {"deadline": access_exp, "clock": access_clock}
                 stream = hub.log.read(max(map(int, cursors), default=None),
-                                      self.server.listener_closed if self.server.borrowed else hub.closed, **expiry)
+                                      self.server.listener_closed if self.server.borrowed else hub.closed,
+                                      allow_local=local_update, **expiry)
                 self.close_connection = True
                 self.send_response(200)
                 for k, v in {"Content-Type": SSE, "Cache-Control": "no-store", "Connection": "close",
@@ -509,7 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                     pass
                 return
             if path == "/api/mesh/state":
-                return self._send(reply(hub.state()))
+                return self._send(reply(dict(hub.state(), local_setup=owner_on_loopback and not hub.demo_mode,
+                                             can_check_update=local_update)))
             if path == "/api/extensions":
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):

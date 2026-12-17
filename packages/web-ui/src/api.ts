@@ -14,6 +14,13 @@ class ApiError extends Error {
   constructor(readonly status: number, message: string, readonly code?: unknown) { super(message); }
 }
 
+let restoreSession: (() => Promise<boolean>) | undefined;
+export function installSessionRecovery(recover: () => Promise<boolean>) {
+  restoreSession = recover;
+  return () => { if (restoreSession === recover) restoreSession = undefined; };
+}
+export const recoverSession = () => restoreSession?.();
+
 export function turnConflict(error: unknown) {
   if (!(error instanceof ApiError) || error.status !== 409) return '';
   return error.code === 'thread_busy' ? '另一客户端正在操作此会话，请稍后再试。'
@@ -25,7 +32,7 @@ function segment(value: string) {
   return encodeURIComponent(value);
 }
 
-async function fetchApiResponse(path: string, init: RequestInit = {}, accept = 'application/json') {
+async function fetchApiResponse(path: string, init: RequestInit = {}, accept = 'application/json', retry = true): Promise<Response> {
   const url = new URL(path, location.origin);
   if (url.origin !== location.origin || !url.pathname.startsWith('/api/') || url.hash) {
     throw new Error('只允许访问同源 API。');
@@ -38,6 +45,12 @@ async function fetchApiResponse(path: string, init: RequestInit = {}, accept = '
   if (!response.ok) {
     const body = await response.json().catch(() => null) as { message?: unknown; error?: unknown } | null;
     const message = body?.message ?? body?.error;
+    // Only retry the Hub's pre-dispatch auth denial, not an ambiguous failure or a consumed stream.
+    if (retry && response.status === 401 && body?.error === 'authentication_required' &&
+        !(init.body instanceof ReadableStream) && !init.signal?.aborted && await recoverSession()) {
+      init.signal?.throwIfAborted();
+      return fetchApiResponse(path, init, accept, false);
+    }
     throw new ApiError(response.status, typeof message === 'string' ? message : `请求失败（HTTP ${response.status}）`, body?.error);
   }
   return response;
@@ -172,7 +185,7 @@ export async function uploadMedia(node: string, file: File, signal: AbortSignal)
   return result;
 }
 
-const eventTypes = ['heartbeat', 'mesh.updated', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
+const eventTypes = ['heartbeat', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
   'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */

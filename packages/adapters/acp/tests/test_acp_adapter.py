@@ -77,7 +77,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
     def adapter(self, **kwargs):
         return AcpAdapter(adapter_id="opencode", display_name="Fixture ACP", cli_name="fixture",
                           data_dir=self.root / "threads", workspace_roots=[self.root],
-                          timeout=2, prompt_timeout=4, **({"exe": sys.executable, "spawn": self.peer.spawn} | kwargs))
+                          timeout=2, prompt_timeout=4, **({"exe": str(Path(sys.executable).resolve()), "spawn": self.peer.spawn} | kwargs))
 
     def _wire_adapter(self):
         adapter = self._contract_adapter()

@@ -270,41 +270,30 @@ test('ported CSS keeps sprite breakouts, bounded editor, center navigation and n
 
 const dataModule = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 
-test('desktop always keeps a trailing extension slot and mobile keeps Commander in slot three', async () => {
+test('desktop and mobile keep all core and installed tabs without reserving empty slots', async () => {
   const { navLayout } = await viewFunctions('App.tsx', ['navLayout']);
   const a = { key: 'ext/a/0' }, b = { key: 'ext/b/0' }, c = { key: 'ext/c/0' };
-  for (const [slots, desktopExpected, reserved] of [
-    [[], ['topology', 'commander', 'drop', null, null], [null, null]],
-    [[a], ['topology', 'commander', a, 'drop', null], [a, null]],
-    [[a, b], ['topology', 'commander', a, b, 'drop', null], [a, b]],
-    [[a, b, c], ['topology', 'commander', a, b, c, 'drop', null], [a, b, c]],
+  for (const [slots, desktopExpected, mobileExpected] of [
+    [[], ['topology', 'commander', 'drop'], ['topology', 'commander', 'drop']],
+    [[a], ['topology', 'commander', a, 'drop'], ['topology', a, 'commander', 'drop']],
+    [[a, b], ['topology', 'commander', a, b, 'drop'], ['topology', a, 'commander', b, 'drop']],
+    [[a, b, c], ['topology', 'commander', a, b, c, 'drop'], ['topology', a, 'commander', b, 'drop', c]],
   ]) {
     assert.deepEqual(navLayout(slots, false), desktopExpected);
     const mobile = navLayout(slots, true);
-    assert.deepEqual(mobile, ['topology', reserved[0], 'commander', reserved[1], 'drop', ...reserved.slice(2)]);
-    assert.equal(mobile.length, Math.max(5, 3 + slots.length));
+    assert.deepEqual(mobile, mobileExpected);
+    assert.equal(mobile.length, 3 + slots.length);
   }
 });
 
-test('empty extension cartridges route to settings and use non-scaling dashed chamfers', async () => {
-  const { ExtensionPlaceholder } = await import(await moduleUrl('ExtensionPlaceholder.tsx', {
-    './IconsExtra': dataModule('export const Plus = () => null;'),
-    'preact/jsx-runtime': jsx,
-  }));
-  for (const variant of ['nav', 'mobile', 'patch']) {
-    const link = ExtensionPlaceholder({ variant });
-    assert.equal(link.type, 'a');
-    assert.equal(link.props.href, '#theme');
-    assert.equal(link.props['aria-label'], link.props.title);
-    const [mark] = link.props.children;
-    const [outline] = mark.props.children;
-    assert.equal(outline.props.class, 'slot-dash');
-    assert.equal(outline.props['aria-hidden'], 'true');
-    const polygon = outline.props.children;
-    assert.equal(polygon.type, 'polygon');
-    assert.equal(polygon.props.points.split(' ').length, 6);
-    assert.equal(polygon.props['stroke-dasharray'], '4 3');
-    assert.equal(polygon.props['vector-effect'], 'non-scaling-stroke');
+test('the shell and every topology view omit default empty cartridges', async () => {
+  for (const file of ['App.tsx', 'DesktopBoard.tsx', 'DesktopCloud.tsx', 'MobileHome.tsx', 'MobileMesh.tsx', 'meshGraph.ts']) {
+    const src = await readFile(new URL('../src/' + file, import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /ExtensionPlaceholder|\baddSlot\(|算力槽位 0\d|扩展频道 0\d/, file);
+  }
+  for (const file of ['style.css', 'controls.css', 'cloud.css']) {
+    const css = await readFile(new URL('../src/' + file, import.meta.url), 'utf8');
+    assert.doesNotMatch(css, /\.extension-placeholder|\.slot-(?:card|bar|patch|mobile|mini|dash)\b|\.cloud-slot\b/, file);
   }
 });
 
@@ -318,7 +307,7 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
     return "import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
-      + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
+      + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), useState = value => [value, () => {}], openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
       + agent.getText(tree);
   }));
   for (const active of [false, true]) {
@@ -330,6 +319,7 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     assert.equal(card.props.active, active);
     assert.equal(card.props.status, active ? '工作中' : '已连通');
     assert.equal(card.props.sub, 'OpenAI · 代码执行终端');
+    assert.equal(card.props.extra.props['aria-label'], '编辑描述');
     for (const [probe_status, label] of [['needs_login', '待登录'], ['error', '启动异常'],
       ['not_installed', '未安装'], ['unverified', '检测中']]) {
       assert.equal(AgentCard({ node, agent: { ...agent, probe_status }, active, code: 'A.01', demo: false }).props.status, label);
@@ -357,17 +347,13 @@ test('stacked idle remote strips keep intrinsic subtitle height above after-agen
   assert.equal(declarations('.is-topology .topology')['grid-template-rows'], 'minmax(min-content,1fr)');
   assert.equal(declarations('.is-topology main')['overflow-y'], 'auto');
   const board = await readFile(new URL('../src/DesktopBoard.tsx', import.meta.url), 'utf8');
-  assert.match(board, /\{renderAgents\(node, side[\s\S]+\{afterSlots\.length\s*\?/);
+  assert.match(board, /\{renderAgents\(node, side[\s\S]+\{afterSlots\.length > 0 && <>[\s\S]+position="after_agents"/);
   assert.match(board, /position="after_agents"/);
 });
 
-test('desktop topology keeps the bottom cartridge compact and Patch Bay rows content-sized', async () => {
+test('desktop topology keeps the remaining Patch Bay rows content-sized', async () => {
   const declarations = await layoutDeclarations(['style.css', 'controls.css']);
-  const bar = declarations('.slot-bar');
-  assert.equal(bar.flex, '0 0 auto');
-  assert.equal(bar['min-height'], '40px');
-  assert.equal(bar['max-height'], '48px');
-  assert.equal(declarations('.is-topology .device-col>:not(.unit,.slot-card)').flex, 'none');
+  assert.equal(declarations('.is-topology .device-col>:not(.unit)').flex, 'none');
   const stack = declarations('.relay .classic-tools');
   // Flex boxes follow the flattened layout tree, not the wrapper DOM child count.
   assert.equal(stack.display, 'flex');
@@ -423,8 +409,6 @@ test('short desktop topology reduces the local card stack without changing talle
   assert.equal(declarations(col + ' .section-label', short)['margin-top'], '0');
   assert.equal(declarations(col + ' .unit.strip', short)['min-height'], undefined);
   assert.equal(declarations(col + ' .strip .unit-copy', short)['padding-block'], '3px');
-  assert.equal(declarations(col + ' .slot-card', short)['min-height'], '44px');
-  assert.deepEqual(declarations(col + ' .slot-bar', short), { 'min-height': '36px', 'padding-block': '4px' });
 });
 
 test('probe state is scoped to node and adapter, aborts on unmount and ignores late results', async t => {

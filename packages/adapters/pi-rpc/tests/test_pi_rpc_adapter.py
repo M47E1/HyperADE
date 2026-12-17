@@ -61,7 +61,7 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         return self.adapter()
 
     def adapter(self):
-        return PiRpcAdapter(cli_path=sys.executable, spawn=self.peer.spawn, data_dir=self.root / "threads",
+        return PiRpcAdapter(cli_path=str(Path(sys.executable).resolve()), spawn=self.peer.spawn, data_dir=self.root / "threads",
                             workspace_roots=[self.root], timeout=2)
 
     def _wire_adapter(self):

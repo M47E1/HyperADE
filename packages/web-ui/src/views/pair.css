@@ -1,0 +1,6 @@
+.pair-tabs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;padding:4px;border:1px solid var(--hair);border-radius:9px;background:var(--panel)}
+.pair-tabs button{border:1px solid transparent;border-radius:6px;background:transparent;clip-path:none}
+.pair-tabs [aria-selected=true]{background:var(--card);border-color:var(--hair);font-weight:700}
+.host-code{min-height:90px;text-align:center;justify-items:center;align-content:center;background:var(--card)}
+.host-code[data-expired=true]{background:var(--panel);color:var(--muted)}
+.host-code .pair-code{font-size:clamp(28px,7vw,44px)}

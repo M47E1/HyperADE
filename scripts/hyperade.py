@@ -2,20 +2,40 @@
 
 import argparse
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WEB_UI = REPO_ROOT / "packages" / "web-ui"
+
+
+def build_ui():
+    npm = shutil.which("npm.cmd" if sys.platform == "win32" else "npm")
+    if not npm:
+        raise RuntimeError("npm not found. Install Node.js, then try again.")
+    if not (WEB_UI / "node_modules").is_dir():
+        subprocess.run([npm, "install"], cwd=WEB_UI, check=True)
+    subprocess.run([npm, "run", "build"], cwd=WEB_UI, check=True)
 
 
 def add_package_paths():
-    packages = Path(__file__).resolve().parents[1] / "packages"
+    packages = REPO_ROOT / "packages"
     sys.path[:0] = [str(path) for root in (packages, packages / "adapters")
                     for path in sorted(root.iterdir()) if path.is_dir()]
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s {hub,node,demo,up,doctor} [args...]")
-    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor"))
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [--build-ui] [{hub,node,demo,up,doctor}] [args...]")
+    parser.add_argument("--build-ui", action="store_true", help="build the Web UI before launching")
+    parser.add_argument("mode", nargs="?", default="up", choices=("hub", "node", "demo", "up", "doctor"))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments forwarded to the selected command")
     args = parser.parse_args()
+    if args.build_ui:
+        try:
+            build_ui()
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            parser.exit(1, f"Web UI build failed: {exc}\n")
     if args.mode == "doctor":
         sys.dont_write_bytecode = True
     add_package_paths()
@@ -27,7 +47,12 @@ def main():
         from hyperade_ops_dx.doctor import main as run
     else:
         from hyperade_hub_gateway.__main__ import main as run
-    sys.argv = [f"{parser.prog} {args.mode}", *(["--demo"] if args.mode == "demo" else []), *args.args]
+    forwarded = args.args
+    if args.build_ui and args.mode in ("up", "hub", "demo") and not any(
+        arg == "--web-dist" or arg.startswith("--web-dist=") for arg in forwarded
+    ):
+        forwarded = ["--web-dist", str(WEB_UI / "dist"), *forwarded]
+    sys.argv = [f"{parser.prog} {args.mode}", *(["--demo"] if args.mode == "demo" else []), *forwarded]
     return run()
 
 

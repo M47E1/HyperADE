@@ -196,6 +196,13 @@ class _Handler(BaseHTTPRequestHandler):
         diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
         # Only the existing adapter health diagnostic can use legacy signatures.
         peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
+        if post and parts == ["pair", "confirm"] and not query:
+            payload = json_body(body)
+            challenge_id = payload.get("challenge_id")
+            if (payload.keys() != {"challenge_id"} or not isinstance(challenge_id, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", challenge_id)):
+                raise ValueError("Invalid pairing confirmation")
+            return self._json(200, app.confirm_pairing(peer, challenge_id))
         if not post and parts == ["status"] and not query:
             return self._json(200, dict(app.health(), node_id=_node_id(app)))
         session_id = self.headers.get(HEADER_SESSION_ID)

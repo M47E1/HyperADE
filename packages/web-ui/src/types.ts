@@ -1,10 +1,18 @@
 export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
 export type CoreTab = typeof tabs[number];
 export type Tab = CoreTab | `ext/${string}`;
+const settingsSections = ['general', 'agents', 'compute', 'extensions', 'appearance'] as const;
+export type SettingsSection = typeof settingsSections[number];
 export function tabFromHash(hash: string): Tab {
   const name = hash.slice(1);
   if (/^ext\/[a-z0-9][a-z0-9_-]{0,31}\/\d+$/.test(name)) return name as Tab;
+  if (/^#\/?settings(?:\/.*)?$/i.test(hash)) return 'theme';
   return tabs.find(tab => tab === name) ?? 'topology';
+}
+export function settingsSectionFromHash(hash: string): SettingsSection {
+  const name = hash.replace(/^#\/?/, '').toLowerCase();
+  if (name === 'theme') return 'appearance';
+  return settingsSections.find(section => name === 'settings/' + section) ?? 'general';
 }
 export type AdapterId = string;
 export const isAdapterId = (id: unknown): id is AdapterId => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/.test(id);
@@ -118,6 +126,8 @@ export interface ComputeBindResponse {
 }
 
 export interface MeshState {
+  can_check_update?: boolean;
+  local_setup?: boolean;
   self?: MeshPeer & MeshNode;
   peers?: (MeshPeer & MeshNode)[];
   nodes?: MeshNode[];
@@ -138,7 +148,7 @@ export interface TailnetPeer {
 export type DiscoveredPeer = MeshPeer | TailnetPeer;
 export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: string } | null }
 export interface PairRequest { code: string; tailscale_ip: string; port: number; mutual?: boolean }
-export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; error?: string }
+export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; host_confirmed?: boolean; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
 export interface Workspace { id: string; name: string }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
@@ -199,7 +209,7 @@ export interface TurnRequest {
   expected_turn_seq?: number;
 }
 export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
-export type AgentEventType = 'heartbeat' | 'mesh.updated' | 'thread.updated' | 'turn.started' | 'turn.delta' |
+export type AgentEventType = 'heartbeat' | 'mesh.updated' | 'mesh.peer_paired' | 'system.update_available' | 'system.update_progress' | 'thread.updated' | 'turn.started' | 'turn.delta' |
   'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';
 export interface AgentEvent {
   seq: number;

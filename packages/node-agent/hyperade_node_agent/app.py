@@ -242,6 +242,8 @@ class NodeApp(AgentManagement):
         self._peer_lock = Lock()
         self._mesh_lock = RLock()
         self._on_mutual_pair = self._on_peer_revoked = None
+        self._on_pair_confirmed = None
+        self._pending_pair = self._pair_receipt = None
         self._media_lock = Lock()
         self._workspace_lock = Lock()
         self._workspace_path = self.data_dir / "workspaces.json"
@@ -423,18 +425,30 @@ class NodeApp(AgentManagement):
             self._drops.reap()
 
     def issue_pairing_code(self):
-        return self._pairing.issue()
+        with self._mesh_lock:
+            self._pending_pair = self._pair_receipt = None
+            return self._pairing.issue()
 
     def active_pairing_code(self):
         return self._pairing.active()
 
     def cancel_pairing_code(self):
-        self._pairing.cancel()
+        with self._mesh_lock:
+            self._pending_pair = self._pair_receipt = None
+            self._pairing.cancel()
 
-    def set_mesh_callbacks(self, *, on_mutual_pair=None, on_peer_revoked=None, transaction_lock=None):
+    def pairing_observation(self):
+        with self._mesh_lock:
+            code = self._pairing.active()
+            pending = self._pending_pair
+            return code, pending[0] if pending and monotonic() < pending[2] and not self._pair_receipt else None, (
+                self._pair_receipt.copy() if self._pair_receipt else None)
+
+    def set_mesh_callbacks(self, *, on_mutual_pair=None, on_peer_revoked=None, on_pair_confirmed=None, transaction_lock=None):
         # Wired by the owner before it starts its HTTP listener. The owner lock
         # serializes both registries, but callbacks never hold the peer lock.
         self._on_mutual_pair, self._on_peer_revoked = on_mutual_pair, on_peer_revoked
+        self._on_pair_confirmed = on_pair_confirmed
         if transaction_lock is not None:
             self._mesh_lock = transaction_lock
 
@@ -471,6 +485,7 @@ class NodeApp(AgentManagement):
 
     def redeem_pairing_code(self, code, peer, *, mutual_node=None):
         with self._mesh_lock:
+            challenge = self._pairing.active()
             result = self._pairing.redeem(code, peer)
             if not result["paired"]:
                 return result
@@ -501,8 +516,25 @@ class NodeApp(AgentManagement):
                 with self._peer_lock:
                     self._peers, self._keys[remote["id"]] = updated, key
                 if reverse is not None:
-                    return dict(result, mutual=True, reverse_peer=reverse)
+                    assert challenge is not None
+                    self._pending_pair = (challenge.challenge_id, remote["id"], monotonic() + 120,
+                                          mutual_node["id"], mutual_node["name"])
+                    return dict(result, mutual=True, reverse_peer=reverse, confirmation_id=challenge.challenge_id)
             return dict(result, mutual=False) if mutual_node is not None else result
+
+    def confirm_pairing(self, peer_id, challenge_id):
+        with self._mesh_lock:
+            pending = self._pending_pair
+            if not pending or pending[:2] != (challenge_id, peer_id) or monotonic() >= pending[2]:
+                raise AdapterError(409, "pairing_confirmation_expired", "No matching pending pairing")
+            with self._peer_lock:
+                if peer_id not in self._peers:
+                    raise AdapterError(409, "pairing_confirmation_expired", "Pairing was revoked")
+            if self._pair_receipt is None:
+                self._pair_receipt = {"challenge_id": challenge_id, "node_id": pending[3], "name": pending[4]}
+                if self._on_pair_confirmed is not None:
+                    self._on_pair_confirmed(self._pair_receipt.copy())
+            return {"confirmed": True}
 
     def accept_handshake(self, payload):
         with self._peer_lock:
@@ -524,6 +556,8 @@ class NodeApp(AgentManagement):
                     self._keys.pop(peer_id, None)
                 count = self._sessions.revoke_peer(peer_id)
             self.events.wake()
+            if self._pending_pair and self._pending_pair[1] == peer_id:
+                self._pending_pair = self._pair_receipt = None
             if notify and self._on_peer_revoked is not None:
                 self._on_peer_revoked(peer_id)
         return {"revoked": True, "peer_id": peer_id, "revoked_sessions": count}

@@ -13,11 +13,16 @@ namespace HyperADE.DesktopShell;
 internal sealed class Backend(int port, bool demo) : IDisposable
 {
     internal const string TokenHeader = "X-HyperADE-Token";
+    internal const string SessionCookie = "hyperade_session";
     internal Uri Origin { get; } = new($"http://127.0.0.1:{port}/");
     private readonly HttpClient http = LocalClient(new SocketsHttpHandler());
     private Process? child;
     private HubJob? job;
+    private bool ownsHub;
     internal bool BrowserVerified { get; private set; }
+    internal bool OwnsHub => ownsHub;
+    internal bool OwnedHubExited => ownsHub && child?.HasExited != false;
+    internal event Action? HubExited;
 
     private static HttpClient LocalClient(SocketsHttpHandler handler)
     {
@@ -29,7 +34,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
     {
         bool ready = await Healthy(http, ct) is not null;
         ct.ThrowIfCancellationRequested();
-        if (ready) return;
+        if (ready) { ownsHub = false; return; }
         var (root, imports, webDist) = FindHub();
         var start = new ProcessStartInfo(FindPython(root))
         {
@@ -54,6 +59,9 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         job = new HubJob();
         child = Process.Start(start) ?? throw new InvalidOperationException("Could not start Python.");
         job.Add(child);
+        ownsHub = true;
+        child.EnableRaisingEvents = true;
+        child.Exited += OnChildExited;
         child.StandardInput.Write("go\n");
         child.StandardInput.Flush();
 
@@ -69,17 +77,35 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         {
             ready = await Healthy(http, ct) is not null;
             ct.ThrowIfCancellationRequested();
-            if (ready) return;
+            if (ready)
+            {
+                await StopOwnedHubAsync();
+                ownsHub = false; // A healthy external Hub won the port.
+                return;
+            }
         }
         throw new InvalidOperationException($"No verified HyperADE hub appeared at {Origin.Authority}. Check the hub and port.");
     }
 
-    internal async Task<Uri> BrowserUriAsync(CancellationToken ct)
+    private void OnChildExited(object? sender, EventArgs args)
+    {
+        if (ReferenceEquals(child, sender)) HubExited?.Invoke();
+    }
+
+    internal async Task RestartAsync(CancellationToken ct)
+    {
+        if (!OwnsHub) throw new InvalidOperationException("An external Hub cannot be restarted by the shell.");
+        await StopOwnedHubAsync();
+        ct.ThrowIfCancellationRequested();
+        await StartAsync(ct);
+    }
+
+    private HttpClient PinnedClient()
     {
         int opened = 0;
         // One HTTP/1.1 transport for proof and ticket. A dropped connection must
         // fail closed; an unverified replacement must never receive the token.
-        using var client = LocalClient(new SocketsHttpHandler
+        return LocalClient(new SocketsHttpHandler
         {
             ConnectCallback = async (_, cancel) =>
             {
@@ -94,6 +120,41 @@ internal sealed class Backend(int port, bool demo) : IDisposable
                 catch { socket.Dispose(); throw; }
             }
         });
+    }
+
+    internal async Task<UpdateOffer> PrepareUpdateAsync(string version, CancellationToken ct)
+    {
+        if (!OwnsHub || OwnedHubExited || demo) throw new InvalidOperationException("只有本窗口托管的真实 Hub 可以执行更新。");
+        using var client = PinnedClient();
+        client.Timeout = TimeSpan.FromSeconds(150);
+        using var proofTimeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        proofTimeout.CancelAfter(5000);
+        string token = await Healthy(client, proofTimeout.Token) ?? throw new InvalidOperationException("无法验证本机 Hub。");
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(Origin, "/api/system/update/apply"));
+        request.Headers.Add(TokenHeader, token);
+        request.Content = new StringContent(JsonSerializer.Serialize(new { target_version = version }), Encoding.UTF8, "application/json");
+        using var response = await client.SendAsync(request, ct);
+        if (response.StatusCode != HttpStatusCode.OK)
+        {
+            using var problem = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct));
+            string code = problem.RootElement.TryGetProperty("error", out var value) ? value.GetString() ?? "" : "";
+            throw new InvalidOperationException(code switch
+            {
+                "update_origin_denied" => "GitHub 下载跳转不在允许的域名内，已停止。",
+                "update_checksum_mismatch" => "SHA-256 校验不通过，已停止。",
+                "check_update_first" => "更新信息已过期，请重新检查。",
+                "source_update_manual_only" => "源码工作区不支持自动覆盖。",
+                _ => "更新文件未完成下载或校验，当前版本未改变。",
+            });
+        }
+        var result = UpdateCoordinator.DecodeOffer(await response.Content.ReadAsByteArrayAsync(ct));
+        if (result?.Version != version || result.Status != "ready_for_shell") throw new InvalidDataException("更新回执无效。");
+        return result;
+    }
+
+    internal async Task<string> BrowserSessionAsync(CancellationToken ct)
+    {
+        using var client = PinnedClient();
         string token = await Healthy(client, ct) ?? throw new InvalidOperationException("The Hub could not be verified for browser sign-in.");
         using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(Origin, "/api/browser/ticket"));
         request.Headers.Add(TokenHeader, token);
@@ -101,8 +162,20 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         string ticket = await response.Content.ReadAsStringAsync(ct);
         if (response.StatusCode != HttpStatusCode.OK || !IsHexCredential(ticket))
             throw new InvalidOperationException("The Hub did not issue a valid browser ticket.");
+        // Claim on the same pinned, verified socket, not from page JavaScript.
+        using var claim = await client.GetAsync(new Uri(Origin, "/?ticket=" + ticket), ct);
+        if (claim.StatusCode != HttpStatusCode.Found || !claim.Headers.TryGetValues("Set-Cookie", out var cookies) ||
+            cookies.ToArray() is not [var raw] || !raw.StartsWith(SessionCookie + "=", StringComparison.Ordinal))
+            throw new InvalidOperationException("The Hub did not confirm browser sign-in.");
+        string session = raw[(SessionCookie.Length + 1)..].Split(';', 2)[0];
+        if (!IsHexCredential(session)) throw new InvalidOperationException("Invalid Hub session receipt.");
+        if (OwnedHubExited)
+        {
+            await StopOwnedHubAsync();
+            ownsHub = false;
+        }
         BrowserVerified = true;
-        return new Uri(Origin, "/?ticket=" + ticket);
+        return session;
     }
 
     private async Task<string?> Healthy(HttpClient client, CancellationToken ct)
@@ -226,20 +299,33 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         throw new DirectoryNotFoundException("No packages/hub-gateway or bundled hub directory was found above HyperADEShell.exe.");
     }
 
+    private async Task StopOwnedHubAsync()
+    {
+        var owned = child;
+        var ownedJob = job;
+        child = null;
+        job = null;
+        try
+        {
+            if (owned is null) return;
+            using (owned)
+            {
+                owned.Exited -= OnChildExited;
+                try { owned.StandardInput.Close(); }
+                catch (IOException) { }
+                await Task.Run(() => owned.WaitForExit(1800)).ConfigureAwait(false);
+                // The job only contains our own process tree. Never locate or stop a Hub by port.
+                ownedJob?.Dispose();
+                await Task.Run(() => owned.WaitForExit(1800)).ConfigureAwait(false);
+            }
+        }
+        finally { ownedJob?.Dispose(); }
+    }
+
     public void Dispose()
     {
         BrowserVerified = false;
         http.Dispose();
-        try
-        {
-            if (child is not { } owned) return;
-            using (owned)
-            {
-                try { owned.StandardInput.Close(); }
-                catch (IOException) { }
-                owned.WaitForExit(1800);
-            }
-        }
-        finally { job?.Dispose(); }
+        StopOwnedHubAsync().GetAwaiter().GetResult();
     }
 }

@@ -37,16 +37,21 @@ def local_executable_path(raw):
         return None
 
 
-def plain_executable(raw):
-    """Validate without resolving links or searching relative directories."""
+def plain_executable(raw, *, allow_links=False):
+    """Check a local executable. Only automatic discovery opts into POSIX links."""
     if (path := local_executable_path(raw)) is None:
         return None
     try:
-        for item in (*reversed(path.parents), path):
+        target = Path(os.path.realpath(path, strict=True)) if allow_links and os.name != "nt" else path
+        for item in (*reversed(target.parents), target):
             info = item.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 return None
-        return str(path) if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK) else None
+            if os.name != "nt" and info.st_mode & stat.S_IWOTH and (
+                item == target or not info.st_mode & stat.S_ISVTX
+            ):
+                return None
+        return str(path) if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) else None
     except OSError:
         return None
 
@@ -95,7 +100,11 @@ def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=()):
     if explicit is not None:
         return plain_executable(explicit)
     if os.name != "nt":
-        return shutil.which(name) or next((p for item in fallback_paths if (p := plain_executable(item))), None)
+        for entry in os.get_exec_path():
+            if os.path.isabs(entry) and (candidate := shutil.which(name, path=entry)):
+                if executable := plain_executable(candidate, allow_links=True):
+                    return executable
+        return next((p for item in fallback_paths if (p := plain_executable(item, allow_links=True))), None)
     extensions = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
     suffixes = windows_suffixes or [ext for ext in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", ext)]
     suffix = Path(name).suffix

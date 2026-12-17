@@ -130,7 +130,7 @@ export const OrbitRipple=memo(function OrbitRipple({tone}:{tone:ThemeTone}){
  return <canvas className="activity-field" aria-hidden="true" ref={ref}/>
 })
 
-export const Card=memo(function Card({id,family,title,code,sub,active,status,phase,children,extra,meta,onOpen}:{id:string;family:string;title:string;code:string;sub:string;active:boolean;status:string;phase?:string;children?:ReactNode;extra?:ReactNode;meta?:ReactNode;onOpen?:()=>void}){
+export const Card=memo(function Card({id,family,title,code,sub,subEditor,active,status,phase,children,extra,meta,onOpen}:{id:string;family:string;title:string;code:string;sub:string;subEditor?:ReactNode;active:boolean;status:string;phase?:string;children?:ReactNode;extra?:ReactNode;meta?:ReactNode;onOpen?:()=>void}){
  const reduce=useReducedMotion(),isMobile=useMedia('(max-width: 890px)')
  const rect=useRef<DOMRect|null>(null),raf=useRef(0),pos=useRef<{x:number;y:number;w:number;h:number}|null>(null)
  const [hovered,setHovered]=useState(false)
@@ -177,7 +177,7 @@ export const Card=memo(function Card({id,family,title,code,sub,active,status,pha
    </svg>}
   </div>
   <Art family={family} expression={expr} className={'character'+(hovered?' is-happy':'')}/>
-  <div className="unit-copy"><div className="unit-meta"><div className="unit-code"><i/>{code}</div>{meta}</div><div className="name-line"><h3>{title}</h3>{extra}</div><p title={sub}>{sub}</p>
+  <div className="unit-copy"><div className="unit-meta"><div className="unit-code"><i/>{code}</div>{meta}</div><div className="name-line"><h3>{title}</h3>{extra}</div>{subEditor ?? <p title={sub}>{sub}</p>}
   {children}</div><span className={'unit-status '+(active?'is-on':'')}><i/>{status}</span>
  </article>
 })

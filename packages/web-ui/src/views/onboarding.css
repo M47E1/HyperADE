@@ -1,0 +1,6 @@
+.onboarding-steps,.onboarding-agents{list-style:none;margin:0;padding:0;display:flex;gap:6px}
+.onboarding-steps{flex-wrap:wrap}
+.onboarding-steps li,.onboarding-agents li{padding:6px 8px;border-radius:7px;background:var(--card)}
+.onboarding-steps li{color:var(--muted);font-size:12px}
+.onboarding-steps [aria-current]{background:color-mix(in srgb,var(--ink) 14%,var(--panel));color:var(--ink);font-weight:700}
+.onboarding-agents{flex-direction:column}

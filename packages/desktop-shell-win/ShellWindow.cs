@@ -24,14 +24,20 @@ internal sealed class ShellWindow : Window
     private TrayIcon? tray;
     private nint hwnd;
     private bool allowExit;
+    private readonly ShellPrefs prefs = ShellPrefs.Load();
+    private bool hubOperation;
+    private bool updateOperation;
+    private string hubStatus = "connected";
 
-    internal ShellWindow(Backend backend)
+    internal ShellWindow(Backend backend, bool silent)
     {
         this.backend = backend;
         Title = "HyperADE";
         Width = 1420; Height = 900; MinWidth = 700; MinHeight = 480;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         WindowStyle = WindowStyle.None;
+        ShowActivated = ShowInTaskbar = !silent;
+        Opacity = silent ? 0 : 1;
         Background = new SolidColorBrush(Color.FromRgb(35, 28, 51));
         Content = content;
         content.Children.Add(new TextBlock
@@ -61,18 +67,27 @@ internal sealed class ShellWindow : Window
         DpiChanged += (_, _) => UpdateFrame();
         Closing += (_, e) =>
         {
-            if (!allowExit && tray?.Available == true)
+            if (!allowExit && prefs.CloseToTray && tray?.Available == true)
             {
                 e.Cancel = true;
                 Hide();
                 ShowInTaskbar = false;
+                if (!prefs.TrayTipShown && tray.ShowBackgroundTip())
+                {
+                    prefs.TrayTipShown = true;
+                    try { prefs.Save(); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                }
                 return;
             }
             stopping.Cancel();
+            backend.HubExited -= OnHubExited;
             tray?.Dispose();
             web.Dispose();
         };
         Loaded += Start;
+        backend.HubExited += OnHubExited;
+        if (silent) Loaded += (_, _) => { if (tray?.Available == true) Hide(); else ActivateShell(); };
     }
 
     internal void ExitShell()
@@ -85,6 +100,7 @@ internal sealed class ShellWindow : Window
     {
         if (stopping.IsCancellationRequested) return;
         ShowInTaskbar = true;
+        Opacity = 1;
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = restore;
         Activate();
@@ -100,10 +116,11 @@ internal sealed class ShellWindow : Window
             var browserReady = InitializeBrowserAsync();
             await Task.WhenAll(backendReady, browserReady);
             if (stopping.IsCancellationRequested) return;
-            var browserUri = await backend.BrowserUriAsync(stopping.Token);
+            var session = await backend.BrowserSessionAsync(stopping.Token);
             if (stopping.IsCancellationRequested) return;
             content.Children.RemoveAt(0);
-            web.CoreWebView2.Navigate(browserUri.AbsoluteUri);
+            SetSession(web.CoreWebView2, session);
+            web.CoreWebView2.Navigate(backend.Origin.AbsoluteUri);
         }
         catch (Exception ex)
         {
@@ -156,6 +173,18 @@ internal sealed class ShellWindow : Window
             string message;
             try { message = e.TryGetWebMessageAsString(); }
             catch (ArgumentException) { return; }
+            const string update = "apply_update:";
+            if (message.StartsWith(update, StringComparison.Ordinal))
+            {
+                string version = message[update.Length..];
+                if (!updateOperation && !hubOperation && UpdateCoordinator.ValidVersion(version))
+                {
+                    updateOperation = true;
+                    _ = Dispatcher.BeginInvoke(new Func<Task>(() => ApplyUpdateAsync(core, version)));
+                }
+                else await Publish(core, "hyperade:update-status", new { status = "error", message = "桌面端正忙，或目标版本不受支持。" });
+                return;
+            }
             switch (message)
             {
                 case "minimize": WindowState = WindowState.Minimized; break;
@@ -165,6 +194,14 @@ internal sealed class ShellWindow : Window
                 case "theme:dark": SetTheme(1); break;
                 case "theme:light": SetTheme(0); break;
                 case "create_shortcut": await CreateShortcutAsync(core); break;
+                case "get_shell_prefs": await PublishPrefs(core); break;
+                case "set_autostart:on": case "set_autostart:off":
+                case "set_shortcut:on": case "set_shortcut:off":
+                case "set_close_action:tray": case "set_close_action:exit":
+                    await SetPreference(core, message); break;
+                case "get_hub_status": await PublishHubStatus(core, hubStatus); break;
+                case "reconnect_hub": case "restart_hub":
+                    await RecoverHubAsync(core, message == "restart_hub"); break;
                 case "pick_executable":
                     if (pickingExecutable) break;
                     pickingExecutable = true;
@@ -176,6 +213,132 @@ internal sealed class ShellWindow : Window
     }
 
     private bool pickingExecutable;
+
+    private async Task ApplyUpdateAsync(CoreWebView2 core, string version)
+    {
+        const string channel = "hyperade:update-status";
+        try
+        {
+            if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+            if (!backend.OwnsHub || backend.OwnedHubExited)
+            {
+                await Publish(core, channel, new { status = "error", message = "请使用本窗口托管的 Hub 安装更新；不会操作外部 Hub。" });
+                return;
+            }
+            if (MessageBox.Show(this, $"下载并安装 HyperADE {version}？校验完成后将退出并重新打开桌面端。请先保存当前工作。",
+                "确认更新", MessageBoxButton.OKCancel, MessageBoxImage.Information, MessageBoxResult.Cancel) != MessageBoxResult.OK)
+            {
+                await Publish(core, channel, new { status = "cancelled" });
+                return;
+            }
+            await Publish(core, channel, new { status = "working" });
+            var offer = await backend.PrepareUpdateAsync(version, stopping.Token);
+            if (stopping.IsCancellationRequested || !Trusted(core.Source) || backend.OwnedHubExited)
+                throw new InvalidOperationException("本机 Hub 已改变，更新已取消。");
+            await UpdateCoordinator.StartAsync(offer, backend.Origin.Port, stopping.Token);
+            ExitShell();
+        }
+        catch (Exception ex)
+        {
+            if (!stopping.IsCancellationRequested)
+                await Publish(core, channel, new { status = "error", message = ex is InvalidOperationException
+                    ? ex.Message : "更新文件未能安全暂存或通过复核，当前版本未改变。" });
+        }
+        finally { updateOperation = false; }
+    }
+
+    private void SetSession(CoreWebView2 core, string session)
+    {
+        var cookie = core.CookieManager.CreateCookie(Backend.SessionCookie, session, backend.Origin.Host, "/");
+        cookie.IsHttpOnly = true;
+        cookie.SameSite = CoreWebView2CookieSameSiteKind.Strict;
+        core.CookieManager.AddOrUpdateCookie(cookie);
+    }
+
+    private async Task Publish(CoreWebView2 core, string name, object payload)
+    {
+        if (stopping.IsCancellationRequested || !Trusted(core.Source)) return;
+        try
+        {
+            await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent({JsonSerializer.Serialize(name)}, {{ detail: {JsonSerializer.Serialize(payload)} }}));");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { }
+    }
+
+    private Task PublishHubStatus(CoreWebView2 core, string status)
+    {
+        hubStatus = status;
+        return Publish(core, "hyperade:hub-status", new { status, managed = backend.OwnsHub });
+    }
+
+    private void OnHubExited()
+    {
+        _ = Dispatcher.BeginInvoke(new Func<Task>(async () =>
+        {
+            if (stopping.IsCancellationRequested || hubOperation || !backend.OwnedHubExited) return;
+            hubStatus = "exited";
+            if (web.CoreWebView2 is { } core) await PublishHubStatus(core, "exited");
+        }));
+    }
+
+    private async Task RecoverHubAsync(CoreWebView2 core, bool restart)
+    {
+        if (hubOperation || updateOperation || stopping.IsCancellationRequested) return;
+        if (restart && !backend.OwnsHub) return;
+        hubOperation = true;
+        try
+        {
+            await PublishHubStatus(core, restart ? "restarting" : "reconnecting");
+            if (restart) await backend.RestartAsync(stopping.Token);
+            var session = await backend.BrowserSessionAsync(stopping.Token);
+            if (!stopping.IsCancellationRequested && Trusted(core.Source))
+            {
+                SetSession(core, session);
+                await PublishHubStatus(core, "connected");
+            }
+        }
+        catch (Exception)
+        {
+            if (!stopping.IsCancellationRequested)
+                await PublishHubStatus(core, backend.OwnedHubExited || restart ? "exited" : "error");
+        }
+        finally { hubOperation = false; }
+    }
+
+    private static bool PrefError(Exception ex) =>
+        ex is IOException or UnauthorizedAccessException or InvalidOperationException or COMException or System.Security.SecurityException;
+
+    private async Task PublishPrefs(CoreWebView2 core, string? error = null)
+    {
+        bool? shortcut = null, autostart = null;
+        try { shortcut = DesktopShortcut.Exists(); }
+        catch (Exception ex) when (PrefError(ex)) { }
+        try { autostart = ShellPrefs.Autostart(backend.Origin.Port); }
+        catch (Exception ex) when (PrefError(ex)) { }
+        await Publish(core, "hyperade:shell-prefs", new { autostart, shortcut, close_to_tray = prefs.CloseToTray, error });
+    }
+
+    private async Task SetPreference(CoreWebView2 core, string message)
+    {
+        string? error = null;
+        try
+        {
+            if (message.StartsWith("set_autostart:", StringComparison.Ordinal))
+                ShellPrefs.SetAutostart(message.EndsWith(":on", StringComparison.Ordinal), backend.Origin.Port);
+            else if (message == "set_shortcut:on") DesktopShortcut.Create();
+            else if (message == "set_shortcut:off") DesktopShortcut.Remove();
+            else
+            {
+                bool previous = prefs.CloseToTray;
+                prefs.CloseToTray = message == "set_close_action:tray";
+                try { prefs.Save(); }
+                catch { prefs.CloseToTray = previous; throw; }
+            }
+        }
+        catch (Exception ex) when (PrefError(ex))
+        { error = "未能修改桌面设置，请检查当前用户权限或其他 HyperADE 安装。"; }
+        await PublishPrefs(core, error);
+    }
 
     private async Task PickExecutableAsync(CoreWebView2 core)
     {
@@ -227,6 +390,7 @@ internal sealed class ShellWindow : Window
         string detail = JsonSerializer.Serialize(new { ok, message });
         try { await core.ExecuteScriptAsync($"window.dispatchEvent(new CustomEvent('hyperade:shortcut', {{ detail: {detail} }}));"); }
         catch (Exception ex) when (ex is InvalidOperationException or COMException) { /* WebView closed or navigated. */ }
+        await PublishPrefs(core);
     }
 
     private static void OpenHttps(string url)

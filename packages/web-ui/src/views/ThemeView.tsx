@@ -2,25 +2,32 @@ import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { errorText, uploadTheme, writeTheme } from '../api';
 import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
-import { createDesktopShortcut, isNative } from '../native';
+import { isNative } from '../native';
 import { getState, mutateTheme, refreshExtensions, useStore } from '../state';
-import { commercial, presets, spriteFamily, spriteModels } from '../types';
-import type { Preset, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
+import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteModels } from '../types';
+import type { Preset, SettingsSection, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
+import type { SetupActions } from '../App';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw, Smartphone } from '../IconsExtra';
 import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
+import { DesktopPreferences } from './DesktopPreferences';
+import { autoCheckUpdates, saveAutoCheckUpdates } from '../updatePreferences';
 import './theme.css';
 
 const QrModal = lazy(() => import('./QrModal'));
+const ComputeModal = lazy(() => import('./ComputeModal'));
+const settingsNav: ReadonlyArray<readonly [SettingsSection, string]> = [
+  ['general', '常规与系统'], ['agents', 'Agent 与 ACP'], ['compute', '算力与外设'],
+  ['extensions', '扩展与插件'], ['appearance', '外观与主题'],
+];
 
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
-const shortcutEvent = 'hyperade:shortcut';
 
-export default function ThemeView() {
+export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair }: Partial<SetupActions>) {
   const theme = useStore(state => state.theme);
   const nodes = useStore(state => state.nodes);
   const extensions = useStore(state => state.extensions);
@@ -28,27 +35,30 @@ export default function ThemeView() {
   const extensionsLoading = useStore(state => state.extensionsLoading);
   const demo = useStore(state => state.demo);
   const ready = useStore(state => Boolean(state.mesh));
+  const localSetup = useStore(state => state.mesh?.local_setup === true);
+  const canCheckUpdate = useStore(state => state.mesh?.can_check_update === true);
   const readError = useStore(state => state.themeError);
   const epoch = useStore(state => state.epoch);
   const [selected, setSelected] = useState('');
   const [wall, setWall] = useState<Preset | 'global'>('global');
   const [busy, setBusy] = useState(false);
   const [qrOpen, setQrOpen] = useState(false);
+  const [computeNode, setComputeNode] = useState('');
+  const [section, setSection] = useState(() => settingsSectionFromHash(location.hash));
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
-  const [shortcut, setShortcut] = useState<{ ok: boolean; message: string }>();
+  const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
+  const [updatePreferenceError, setUpdatePreferenceError] = useState(false);
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
   const disabled = !ready || busy;
+  const canAdd = ready && localSetup && !demo;
+  const computeNodes = nodes.filter(node => node.compute || (node.kind === 'ephemeral' && node.capabilities?.compute));
   const wallpaper = themeAsset(wall === 'global' ? theme.wallpaper_url : theme.wallpapers?.[wall]);
 
   useEffect(() => {
-    if (!isNative()) return;
-    function onShortcut(event: Event) {
-      const detail = (event as CustomEvent).detail;
-      if (typeof detail?.ok === 'boolean' && typeof detail?.message === 'string') setShortcut(detail);
-    }
-    window.addEventListener(shortcutEvent, onShortcut);
-    return () => window.removeEventListener(shortcutEvent, onShortcut);
+    const sync = () => setSection(settingsSectionFromHash(location.hash));
+    window.addEventListener('hashchange', sync);
+    return () => window.removeEventListener('hashchange', sync);
   }, []);
 
   async function change(operation: () => Promise<Partial<ThemeConfig>>, message: string) {
@@ -74,20 +84,56 @@ export default function ThemeView() {
     }, '自定义图片已上传。');
   }
 
-  return <section class="theme-page stack">
-    <div class="row spread wrap">
-      <PageHeading index="LOCAL SETUP / SYSTEM" title="本机接入与系统配置">接入本机 Agent、外部插件和手机，再按需调整界面与通知。</PageHeading>
-      <div class="row wrap">
+  return <section class="theme-page stack" aria-label="设置中心">
+    <PageHeading index="LOCAL SETUP / SYSTEM" title="设置">管理本机接入、设备和外观。</PageHeading>
+    <div class="settings-shell">
+      <nav class="settings-sidebar" aria-label="设置分区">
+        {settingsNav.map(([id, label]) => <a key={id} href={`#settings/${id}`} aria-current={section === id ? 'page' : undefined}>{label}</a>)}
+      </nav>
+      <div class="settings-content stack">
+    {section === 'general' && <>
+      <section class="panel stack">
+        <h2>常规与系统</h2>
+        <p class="muted">{demo ? '当前为示范会话。' : ready ? '已连接本机网关。' : '正在等待本机网关连接。'}</p>
+        <div class="row wrap">
         <button type="button" onClick={() => setQrOpen(true)}><Smartphone size={14}/>手机扫码接入</button>
-        {isNative() && <button type="button" onClick={() => {
-          setShortcut(undefined);
-          try { createDesktopShortcut(); }
-          catch { setShortcut({ ok: false, message: '未能联系桌面端，请重新打开 HyperADE 后再试。' }); }
-        }}>创建桌面快捷方式</button>}
+          {canAdd && onOpenPair && <button type="button" onClick={onOpenPair}>跨机配对</button>}
+        </div>
+      </section>
+      {isNative() && <DesktopPreferences/>}
+      {canCheckUpdate && <section class="panel stack">
+        <h2>版本更新</h2>
+        <label class="row toggle-label"><input type="checkbox" checked={autoUpdate} onChange={event => {
+          const next = event.currentTarget.checked;
+          const saved = saveAutoCheckUpdates(next);
+          if (saved) setAutoUpdate(next);
+          else event.currentTarget.checked = autoUpdate;
+          setUpdatePreferenceError(!saved);
+        }}/>启动后自动检查新版本</label>
+        <small class="muted">默认关闭。只请求 GitHub 的公开版本信息，不发送账号、设备指纹或使用统计。</small>
+        {updatePreferenceError && <Notice error>当前浏览器无法保存此设置。</Notice>}
+      </section>}
+      <NotifyPanel demo={demo} ready={ready}/>
+    </>}
+    {section === 'agents' && (localSetup || demo
+      ? <SetupPanel key="agents" section="agents" ready={ready} demo={demo}/>
+      : <Notice>请在网关所在电脑上打开 HyperADE 管理本机 Agent。</Notice>)}
+    {section === 'compute' && <section class="panel stack">
+      <h2>算力与外设</h2>
+      <p class="muted">不需要先添加电脑。可直接接入 Colab，或通过可信插件添加算力与外设。</p>
+      <div class="row wrap">
+        {canAdd && onAddCompute && <button type="button" class="primary" onClick={onAddCompute}>添加算力槽位</button>}
+        {canAdd && onOpenColab && <button type="button" onClick={onOpenColab}>接入 Colab 临时算力</button>}
+        {canAdd && onAddPeripheral && <button type="button" onClick={onAddPeripheral}>添加外设或插件</button>}
       </div>
-    </div>
-    {shortcut && <Notice error={!shortcut.ok}>{shortcut.message}</Notice>}
-    <SetupPanel ready={ready} demo={demo}/>
+      {!computeNodes.length && <p class="muted">暂无已连接的算力节点。</p>}
+      {computeNodes.map(item => <div class="peer-row row spread wrap" key={item.id}>
+        <div><strong>{item.name}</strong><br/><small>{item.compute?.model_id ?? '算力节点'}</small></div>
+        {item.kind === 'ephemeral' && item.capabilities?.compute === true &&
+          <button type="button" onClick={() => setComputeNode(item.id)}>代理 / 绑定</button>}
+      </div>)}
+    </section>}
+    {section === 'appearance' && <>
     {readError && <Notice error>{readError}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
@@ -170,7 +216,9 @@ export default function ThemeView() {
         </div>
       </section>
     </div>
-    <NotifyPanel demo={demo} ready={ready}/>
+    </>}
+    {section === 'extensions' && <>
+    {(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}
     <section class="panel stack">
       <header class="row spread wrap"><h2>扩展 API v1</h2>{!demo && <RefreshButton disabled={extensionsLoading || !ready}
         onClick={() => void refreshExtensions()}><RefreshCw size={13}/>{extensionsLoading ? '读取中…' : '重新读取'}</RefreshButton>}</header>
@@ -185,6 +233,10 @@ export default function ThemeView() {
           </tr>)}</tbody></table></div> : !extensionsLoading && !extensionsError && <p class="muted">未加载外部扩展 — 零额外开销</p>}
       </>}
     </section>
+    </>}
+      </div>
+    </div>
     {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
+    {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
   </section>;
 }

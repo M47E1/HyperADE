@@ -74,38 +74,6 @@ body:before{z-index:-1}
  }
 }
 
-/* Empty extension cartridges: the SVG keeps the diagonal strokes intact. */
-.extension-placeholder{position:relative;display:inline-flex;align-items:center;justify-content:center;color:var(--muted);transition:color .16s ease,background-color .16s ease}
-.extension-placeholder .slot-mark{display:grid;place-items:center;flex:none}
-.extension-placeholder .slot-dash{position:absolute;inset:0;width:100%;height:100%;color:color-mix(in srgb,var(--hair) 88%,var(--muted));pointer-events:none}
-.slot-mark>svg:not(.slot-dash){width:14px;height:14px}
-.extension-placeholder:is(:hover,:focus-visible,[aria-current=page]){color:var(--accent-ink)}
-.extension-placeholder:is(:hover,:focus-visible,[aria-current=page]) .slot-dash{color:var(--accent-ink)}
-.extension-placeholder:is(:hover,:focus-visible,[aria-current=page]) polygon{fill:color-mix(in srgb,var(--accent) 14%,transparent)}
-.top nav .slot-nav{height:26px;min-width:46px;align-self:center;border-bottom:0;flex:none;opacity:.84}
-.top nav .slot-nav:hover,.top nav .slot-nav[aria-current=page]{opacity:1}
-.top-right .slot-top{width:24px;height:20px;flex:none;opacity:.88}
-.top-right .slot-top .slot-mark{position:relative;width:100%;height:100%}
-.mobile-tabs .slot-mobile .slot-mark{position:relative;width:22px;height:20px}
-.app .relay .classic-tools .slot-patch{clip-path:none;background:transparent;justify-content:flex-start;padding:4px 7px;gap:7px}
-.slot-patch .slot-mark{width:17px;height:17px}
-.slot-patch .slot-caption{min-width:0;text-align:left}
-.slot-patch .slot-caption strong{display:block;font-size:12px;line-height:1.2}
-.slot-patch .slot-caption small{display:block;font:9.5px/1.25 var(--mono);color:var(--muted);margin-top:1px}
-.slot-card,.slot-bar{width:100%;isolation:isolate;overflow:hidden;justify-content:flex-start;gap:11px;padding:8px 13px;background:color-mix(in srgb,var(--panel) 48%,transparent)}
-.slot-card{flex:.95 1 auto;min-height:clamp(50px,6.2vh,64px)}
-.slot-bar{flex:0 0 auto;min-height:40px;max-height:48px;padding:6px 12px}
-.slot-card>:not(.dot-matrix-field),.slot-bar>:not(.dot-matrix-field),.slot-mini>:not(.dot-matrix-field){position:relative;z-index:1}
 .dot-matrix-field{z-index:0}
-.slot-card .slot-mark,.slot-bar .slot-mark{width:24px;height:24px}
-.slot-bar .slot-mark{width:20px;height:20px}
-.slot-card .slot-caption,.slot-bar .slot-caption{display:flex;flex-direction:column;gap:1px;min-width:0;text-align:left}
-.slot-card .slot-caption strong,.slot-bar .slot-caption strong{font:650 12.5px/1.2 var(--ui);color:var(--ink);opacity:.86}
-.slot-bar .slot-caption strong{font-size:12px}
-.slot-card .slot-caption small,.slot-bar .slot-caption small{font:9px/1.2 var(--mono);letter-spacing:.9px;color:var(--muted);opacity:.78}
-.mobile-slot-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px}
-.slot-mini{width:100%;isolation:isolate;overflow:hidden;min-height:38px;padding:6px 8px;gap:5px;background:color-mix(in srgb,var(--panel) 54%,transparent);font:650 11px/1.2 var(--ui);color:var(--muted)}
-.slot-mini .slot-mark{width:14px;height:14px}
-.mobile-patch-grid .slot-patch{background:color-mix(in srgb,var(--card) 58%,transparent);min-height:46px;padding:7px 9px}
 .extension-slot:is([data-slot=topology_node_card],[data-slot=topology_header_widget],[data-slot=patch_bay_item],[data-slot=commander_hero_widget],[data-slot=fleet_compute_card]){display:contents}
 .extension-slot[data-slot=nav_tab]{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}

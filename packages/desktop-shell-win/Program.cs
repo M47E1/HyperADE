@@ -8,7 +8,8 @@ namespace HyperADE.DesktopShell;
 
 internal static class Program
 {
-    private const string MainInstance = @"Local\HyperADE.DesktopShell.Main";
+    internal const int DefaultPort = 18089;
+    internal const string MainInstance = @"Local\HyperADE.DesktopShell.Main";
     private const string Activation = MainInstance + ".Activation", Owner = MainInstance + ".Owner";
     internal static string DataDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "HyperADE");
@@ -16,27 +17,29 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--update-worker"]) return UpdateCoordinator.RunWorker();
         try
         {
-            int port = 18089;
-            bool demo = false, portSet = false;
+            int port = DefaultPort;
+            bool demo = false, portSet = false, silent = false;
             for (int i = 0; i < args.Length; i++)
             {
                 if (args[i] == "--demo" && !demo) demo = true;
+                else if (args[i] == "--silent" && !silent) silent = true;
                 else if (args[i] == "--port" && !portSet && ++i < args.Length &&
                     int.TryParse(args[i], NumberStyles.None, CultureInfo.InvariantCulture, out port) &&
                     port is >= 1024 and <= 65535) portSet = true;
-                else throw new ArgumentException("Usage: HyperADEShell.exe [--port <1024-65535>] [--demo]");
+                else throw new ArgumentException("Usage: HyperADEShell.exe [--port <1024-65535>] [--demo] [--silent]");
             }
             using var mutex = new Mutex(false, MainInstance);
             for (int attempt = 0; attempt < 40; attempt++)
             {
                 if (Take(mutex))
                 {
-                    try { return Run(port, demo); }
+                    try { return Run(port, demo, silent); }
                     finally { mutex.ReleaseMutex(); }
                 }
-                if (Forward()) return 0;
+                if (silent || Forward()) return 0;
                 Thread.Sleep(50);
             }
             throw new InvalidOperationException("The running HyperADE window did not accept activation.");
@@ -69,7 +72,7 @@ internal static class Program
         catch (Exception ex) when (ex is WaitHandleCannotBeOpenedException or FileNotFoundException) { return false; }
     }
 
-    private static int Run(int port, bool demo)
+    private static int Run(int port, bool demo, bool silent)
     {
         Environment.SetEnvironmentVariable("WEBVIEW2_DEFAULT_BACKGROUND_COLOR", "FF231C33");
         using var signal = new EventWaitHandle(false, EventResetMode.AutoReset, Activation);
@@ -78,7 +81,7 @@ internal static class Program
         view.Write(0, Environment.ProcessId);
         using var backend = new Backend(port, demo);
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
-        var window = new ShellWindow(backend);
+        var window = new ShellWindow(backend, silent);
         var wait = ThreadPool.RegisterWaitForSingleObject(signal,
             (_, _) => window.Dispatcher.BeginInvoke(window.ActivateShell), null, Timeout.Infinite, false);
         try { return app.Run(window); }

@@ -157,7 +157,7 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.fake = FakeCodex(str(self.home))
         (self.home / ".codex-global-state.json").write_text(
             json.dumps({"local-projects": [str(self.home)]}), encoding="utf-8")
-        adapter = CodexAdapter(exe=sys.executable, codex_home=self.home, spawn=self.fake.spawn, timeout=2)
+        adapter = CodexAdapter(exe=str(Path(sys.executable).resolve()), codex_home=self.home, spawn=self.fake.spawn, timeout=2)
         self.addCleanup(adapter.close)
         return adapter
 

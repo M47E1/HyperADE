@@ -192,7 +192,7 @@ class SetupOnboarding:
             self._live_setup()
             server = self._host_server
             app = self.local.app if isinstance(self.local, EmbeddedNode) else None
-            code = app.active_pairing_code() if app and server else None
+            code, pending, receipt = app.pairing_observation() if app and server else (None, None, None)
             ip = server.server_address[0] if server else ip or self._tail_ip()
             return {**self._setup["host_node"], "port": server.server_address[1] if server else self._setup["host_node"]["port"],
                     "running": server is not None, "tailscale_available": ip is not None, "tailscale_ip": ip,
@@ -200,6 +200,8 @@ class SetupOnboarding:
                     "name": app.name if app else None,
                     "fingerprint": sha256(parse_public_key(app.public_key)).hexdigest() if app else None,
                     **({"active_code": asdict(code)} if code else {}),
+                    **({"pending_challenge_id": pending} if pending else {}),
+                    **({"pair_receipt": receipt} if receipt else {}),
                     **({"error": self._host_error or self._setup_error} if self._host_error or self._setup_error else {})}
 
     def host_node_action(self, action, payload):

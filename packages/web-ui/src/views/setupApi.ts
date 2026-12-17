@@ -1,5 +1,6 @@
 import { apiFetch } from '../api';
 import type { AgentTarget, ExtensionEntry, MeshState, OnboardingQrResponse, ProbeStatus } from '../types';
+import type { PairedPeer } from '../state';
 
 export type Diagnostic = {
   id: string; display_name: string; group: 'core' | 'optional' | 'custom';
@@ -16,7 +17,8 @@ export type SetupState = AgentSetup & {
 export type HostNode = {
   enabled: boolean; running: boolean; tailscale_available: boolean; tailscale_ip: string | null; port: number;
   public_key: string | null; fingerprint: string | null; node_id: string | null; name: string | null;
-  active_code?: { code: string; expires_in: number }; error?: string;
+  active_code?: { code: string; expires_in: number; challenge_id: string }; error?: string;
+  pending_challenge_id?: string; pair_receipt?: PairedPeer;
 };
 
 function post<T>(path: string, payload: object, signal?: AbortSignal) {

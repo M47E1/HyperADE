@@ -74,15 +74,20 @@ With Python 3.10+ and Node.js, build the UI once:
 
 ```sh
 cd packages/web-ui
-npm install && npm run build
+npm install
+npm run build
 cd ../..
 ```
 
-In Windows PowerShell 5.1, run the two npm commands separately. **From the repository root**, not `C:\Windows\System32`, launch the real Hub. It opens your browser with a one-use ticket on the default loopback address:
+Launch the real Hub with a one-use browser ticket on the default loopback address:
 
 ```sh
 python3 scripts/hyperade.py up --open
 ```
+
+To build and launch in one command, run `python3 scripts/hyperade.py --build-ui up --open`.
+From another working directory, pass the absolute path to `scripts/hyperade.py`.
+The script finds the checkout from that path; explicitly supplied relative data or config paths still use your working directory.
 
 Use `python` if that is the command on your `PATH`, and `python3 scripts/hyperade.py doctor` for a preflight check. Hub data defaults to `%LOCALAPPDATA%\HyperADE\hub-data` on Windows and `$XDG_STATE_HOME/hyperade/hub-data` (or `~/.local/state/hyperade/hub-data`) elsewhere. To reuse an existing source installation's data directory, pass `--data-dir` explicitly.
 
@@ -95,7 +100,8 @@ Use `python` if that is the command on your `PATH`, and `python3 scripts/hyperad
 I'm in a HyperADE source checkout. Run python3 scripts/hyperade.py doctor
 (use python on Windows if needed). Tell me what's ready and what's missing.
 If the Web UI isn't built, ask before installing build dependencies. Then
-build it and run python3 scripts/hyperade.py up --open from the repository root.
+run python3 scripts/hyperade.py --build-ui up --open; use the absolute
+path to the script if needed.
 
 If I ask to pair a second machine, follow the README's Tailscale steps.
 Confirm the target and network access with me, and have me verify the
@@ -111,10 +117,10 @@ what you actually verified and anything I still need to do.
 ## Tailscale auto-discovery + one-code mutual pairing
 
 1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
-2. On the remote machine, open the pairing dialog, select **让其他电脑连我**, enable Node sharing, and generate a pairing code. For a headless source installation, the equivalent manual launch is:
+2. On the remote machine, open the pairing dialog, select **被连接 · 生成配对码**, and enable Node sharing. For a headless installation, run `tailscale ip -4` and use the reported address instead of the example `100.64.0.2`:
 
-   ```powershell
-   python -B scripts/hyperade.py node --host (tailscale ip -4) --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
+   ```sh
+   python -B scripts/hyperade.py node --host 100.64.0.2 --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
 3. In the Hub's **Topology** view (`多机拓扑图`), open **Tailscale 发现与配对** from the center Patch Bay, pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`). Leave **双向互控** checked to pair in both directions with one code when supported. For a headless node without a peer Hub, use one-way pairing.

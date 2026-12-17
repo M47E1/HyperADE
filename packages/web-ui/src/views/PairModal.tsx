@@ -1,12 +1,14 @@
-import { useEffect, useState } from '../kit';
+import { useId } from 'preact/hooks';
+import { useEffect, useRef, useState } from '../kit';
 import { discoverMesh, errorText, pairPeer, unpairPeer } from '../api';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw } from '../IconsExtra';
-import { beginWrite, getState, refreshMesh, useStore } from '../state';
-import type { DiscoveredPeer, Discovery } from '../types';
+import { beginWrite, getState, refreshMesh, subscribePeerPaired, useStore, type PairedPeer } from '../state';
+import type { DiscoveredPeer, Discovery, PairResponse } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';
 import { changeHostNode, readHostNode, setupError } from './setupApi';
 import type { HostNode } from './setupApi';
+import './pair.css';
 
 function discoveredPeer(peer: DiscoveredPeer) {
   const current = 'hostname' in peer;
@@ -21,7 +23,9 @@ function discoveredPeer(peer: DiscoveredPeer) {
 
 type PairTarget = ReturnType<typeof discoveredPeer>;
 
-function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => void; success: (mutual: boolean) => void }) {
+function PairDialog({ peer, close, success, localSetup }: {
+  peer: PairTarget; close: () => void; success: (receipt: PairResponse) => void; localSetup: boolean;
+}) {
   const epoch = useStore(state => state.epoch);
   const [code, setCode] = useState('');
   const [mutual, setMutual] = useState(true);
@@ -34,9 +38,9 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
     let end: (() => void) | undefined;
     try {
       end = beginWrite(epoch);
-      const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port, mutual });
+      const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port, mutual: localSetup && mutual });
       if (!result?.paired) throw new Error(result?.error || '配对没有成功。请确认对端代码后重试。');
-      success(result.mutual === true);
+      success(result);
       void refreshMesh();
     } catch (err) { setError(errorText(err)); }
     finally { end?.(); setBusy(false); }
@@ -51,52 +55,103 @@ function PairDialog({ peer, close, success }: { peer: PairTarget; close: () => v
           pattern="[0-9]{6}" maxLength={6} required disabled={busy}
           onInput={event => { const input = event.currentTarget; input.value = input.value.replace(/\D/g, ''); setCode(input.value); }}/>
       </label>
-      <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
-        onChange={event => setMutual(event.currentTarget.checked)}/>双向互控（配对后两台电脑自动互通）</label>
+      {localSetup && <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
+        onChange={event => setMutual(event.currentTarget.checked)}/>双向互控（配对后两台电脑自动互通）</label>}
       {error && <Notice error>{error}</Notice>}
       <button type="submit" class="primary" disabled={busy || code.length !== 6}>{busy ? '正在配对…' : '确认配对'}</button>
     </form>
   </Modal>;
 }
 
-function HostNodePanel({ setWorking }: { setWorking: (value: boolean) => void }) {
+function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => void; close: () => void }) {
   const [host, setHost] = useState<HostNode>();
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
   const [deadline, setDeadline] = useState(0);
   const [now, setNow] = useState(0);
+  const attempt = useRef<string>();
+  const mutation = useRef(0);
+  const updating = useRef(false);
+  const [paired, setPaired] = useState<PairedPeer>();
+  const closeRef = useRef(close);
+  closeRef.current = close;
+
+  useEffect(() => {
+    if (paired) return;
+    return subscribePeerPaired(peer => {
+      if (!updating.current && peer.challenge_id === attempt.current) setPaired(current => current ?? peer);
+    });
+  }, [paired]);
+
+  useEffect(() => {
+    if (paired) return;
+    const abort = new AbortController();
+    let timer: number;
+    const read = async () => {
+      const version = mutation.current;
+      if (!updating.current) {
+        try {
+          const next = await readHostNode(abort.signal);
+          if (!abort.signal.aborted && version === mutation.current) show(next);
+        } catch (err) {
+          if (!abort.signal.aborted && version === mutation.current) setError(setupError(errorText(err)));
+        } finally {
+          if (!abort.signal.aborted && version === mutation.current) setBusy(false);
+        }
+      }
+      if (!abort.signal.aborted) timer = window.setTimeout(() => void read(), 2000);
+    };
+    void read();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [paired]);
+
+  useEffect(() => {
+    if (!paired) return;
+    const timer = window.setTimeout(() => {
+      void refreshMesh();
+      closeRef.current();
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [paired]);
 
   function show(next: HostNode) {
     const time = Date.now();
-    setHost(next); setNow(time); setDeadline(time + 1000 * (next.active_code?.expires_in ?? 0));
+    const id = next.active_code?.challenge_id ?? next.pending_challenge_id;
+    const receipt = next.pair_receipt;
+    if (receipt?.challenge_id && receipt.challenge_id === attempt.current) setPaired(current => current ?? receipt);
+    const unchanged = id === attempt.current;
+    attempt.current = id;
+    setHost(next); setNow(time); setError('');
+    const expires = time + 1000 * (next.active_code?.expires_in ?? 0);
+    setDeadline(previous => unchanged && previous ? Math.min(previous, expires) : expires);
   }
-
-  useEffect(() => {
-    const abort = new AbortController();
-    void readHostNode(abort.signal).then(next => { if (!abort.signal.aborted) show(next); })
-      .catch(err => { if (!abort.signal.aborted) setError(setupError(errorText(err))); })
-      .finally(() => { if (!abort.signal.aborted) setBusy(false); });
-    return () => abort.abort();
-  }, []);
 
   const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
   useEffect(() => {
-    if (!deadline) return;
+    if (!deadline || paired) return;
     const timer = window.setInterval(() => {
       const time = Date.now();
       setNow(time);
       if (time >= deadline) window.clearInterval(timer);
     }, 250);
     return () => window.clearInterval(timer);
-  }, [deadline]);
+  }, [deadline, paired]);
 
   async function update(action: 'enable' | 'code' | 'disable') {
-    if (busy) return;
+    if (busy || updating.current) return;
+    updating.current = true;
+    mutation.current++;
+    attempt.current = undefined;
     setBusy(true); setWorking(true); setError('');
     try { show(await changeHostNode(action)); }
     catch (err) { setError(setupError(errorText(err))); }
-    finally { setBusy(false); setWorking(false); }
+    finally { updating.current = false; setBusy(false); setWorking(false); }
   }
+
+  if (paired) return <div class="panel stack" role="status">
+    <strong>已与 {paired.name} 配对成功</strong>
+    <p class="muted">即将刷新节点拓扑并关闭窗口。</p>
+  </div>;
 
   return <div class="stack peer-row">
     <p>开启后，同一 Tailscale 私网内的电脑可用 6 位配对码连接你；双方支持时，一次配对即可互控。</p>
@@ -106,18 +161,19 @@ function HostNodePanel({ setWorking }: { setWorking: (value: boolean) => void })
       <Notice>未检测到 Tailscale IPv4。请先打开并连接 Tailscale，再试一次。</Notice>}
     {host?.running && <>
       <p><strong>{host.name}</strong> · <code>{host.tailscale_ip}:{host.port}</code></p>
-      <div class="panel stack" style={{ textAlign: 'center', background: 'var(--card)' }}>
-        <strong class="pair-code" style={{ fontSize: 'clamp(28px, 7vw, 44px)' }}>
-          {seconds > 0 ? host.active_code?.code : '无有效配对码'}
-        </strong>
-        <small>{seconds > 0 ? '剩余 ' + seconds + ' 秒 · 单次有效' : '可刷新生成新配对码。'}</small>
+      <div class="panel stack host-code" data-expired={!seconds || !host.active_code}>
+        {seconds > 0 && host.active_code ? <>
+          <strong class="pair-code">{host.active_code.code}</strong>
+          <small>剩余 {seconds} 秒 · 单次有效</small>
+        </> : host.pending_challenge_id ? <span role="status">配对码已使用，正在等待对端确认…</span>
+          : <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>已过期 · 重新生成</button>}
       </div>
       {host.fingerprint && <div><small>Ed25519 公钥指纹（SHA-256）</small><br/>
         <code style={{ overflowWrap: 'anywhere', userSelect: 'all' }}>{host.fingerprint}</code></div>}
     </>}
     <div class="row wrap">
-      {host?.running
-        ? <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>刷新配对码</button>
+      {host?.running ? (seconds > 0 || host.pending_challenge_id) &&
+        <button type="button" disabled={busy} onClick={() => void update('code')}>刷新配对码</button>
         : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>允许配对并生成配对码</button>}
       {host && (host.running || host.enabled) &&
         <button type="button" disabled={busy} onClick={() => void update('disable')}>关闭配对监听</button>}
@@ -136,6 +192,8 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
   const demo = useStore(state => state.demo);
   const epoch = useStore(state => state.epoch);
   const ready = useStore(state => Boolean(state.mesh));
+  const localSetup = useStore(state => state.mesh?.local_setup === true) && !demo;
+  const tabId = useId();
   const [discovery, setDiscovery] = useState<Discovery>();
   const [scan, setScan] = useState(0);
   const [scanning, setScanning] = useState(false);
@@ -185,9 +243,10 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
     !nodes.some(node => node.id === peer.id || node.tailscale_ip === peer.ip));
 
   if (target) {
-    return <PairDialog key={target.key} peer={target} close={() => setTarget(undefined)} success={mutual => {
+    return <PairDialog key={target.key} peer={target} localSetup={localSetup} close={() => setTarget(undefined)} success={receipt => {
       setPaired(target.key); setTarget(undefined); close();
-      onNotice(mutual ? '已完成双向配对，两台电脑现已互相连接。' : '已完成单向配对（对端仅提供被控节点或未启用反向互控）。');
+      onNotice(receipt.host_confirmed === false ? '本机已保存双向配对，但未收到被控端的最终确认回执。'
+        : receipt.mutual ? '已完成双向配对，两台电脑现已互相连接。' : '已完成单向配对。');
     }}/>;
   }
   if (revoke) {
@@ -205,11 +264,22 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
 
   return <Modal title="节点发现与配对" close={close} busy={hostWorking}>
     <div class="stack">
-      <div class="row wrap" role="group" aria-label="配对方向">
-        <button type="button" disabled={hostWorking} class={!hostTab ? 'primary' : ''} aria-pressed={!hostTab} onClick={() => setHostTab(false)}>连接设备</button>
-        <button type="button" disabled={hostWorking} class={hostTab ? 'primary' : ''} aria-pressed={hostTab} onClick={() => setHostTab(true)}>生成配对码</button>
-      </div>
-      {hostTab ? (demo ? <Notice>示范会话不会启动被控监听。</Notice> : <HostNodePanel setWorking={setHostWorking}/>) : <>
+      {localSetup && <div class="pair-tabs" role="tablist" aria-label="配对方向" onKeyDown={event => {
+        if (hostWorking || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === 'Home' ? false : event.key === 'End' ? true : !hostTab;
+        setHostTab(next);
+        document.getElementById(tabId + (next ? '-host' : '-join'))?.focus();
+      }}>
+        {[false, true].map(host => <button key={String(host)} type="button" role="tab" disabled={hostWorking}
+          id={tabId + (host ? '-host' : '-join')} aria-controls={tabId + '-panel'} tabIndex={hostTab === host ? 0 : -1}
+          aria-selected={hostTab === host} onClick={() => setHostTab(host)}>
+          {host ? '被连接 · 生成配对码' : '连接设备 · 输入配对码'}
+        </button>)}
+      </div>}
+      <div class="stack" id={tabId + '-panel'} role={localSetup ? 'tabpanel' : undefined}
+        aria-labelledby={localSetup ? tabId + (hostTab ? '-host' : '-join') : undefined}>
+      {hostTab && localSetup ? <HostNodePanel setWorking={setHostWorking} close={close}/> : <>
       <div class="row spread">
         <span class="eyebrow">PATCH BAY / DISCOVERY</span>
         <RefreshButton disabled={scanning} onClick={() => { setDiscovery(undefined); setScan(v => v + 1); }}>
@@ -240,11 +310,12 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
           <button type="submit" disabled={!lanIp.trim()}>按地址配对</button>
         </div>
       </form>
-      {onOpenColab && <div class="peer-row row spread wrap">
+      {localSetup && onOpenColab && <div class="peer-row row spread wrap">
         <div><strong>Colab / 临时云 GPU 算力</strong><br/><small>5 分钟短码 + 3 行 Python 出站连接 · 零公网开端口</small></div>
         <button type="button" class="primary" onClick={onOpenColab}>生成接入短码</button>
       </div>}
       </>}
+      </div>
     </div>
   </Modal>;
 }

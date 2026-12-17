@@ -5,7 +5,7 @@ import { availability, cardId, type TopologyProps } from './topologyData';
 
 export type GraphNode = {
   id: string; x: number; y: number; label: string; sub: string; color: string; live: boolean;
-  host?: boolean; hostId?: string; ephemeral?: boolean; slot?: boolean; agent?: AgentTarget; info?: string; cardId?: string;
+  host?: boolean; hostId?: string; ephemeral?: boolean; agent?: AgentTarget; info?: string; cardId?: string;
 };
 export type GraphEdge = { a: string; b: string; live: boolean; color: string; dashed?: boolean; arc?: boolean };
 const compactNames = new Map([['agy-acp', 'Agy'], ['claude-code', 'Claude'], ['codex', 'Codex']]);
@@ -13,7 +13,6 @@ const pts = {
   ml: [[306, 38], [246, 70], [46, 88]], mp: [[56, 134], [224, 154], [302, 136], [96, 170]],
   dl: [[108, 280], [246, 308], [336, 266]], dp: [[682, 84], [826, 108], [670, 304], [836, 290]],
 } as const;
-const SLOT_C = 'var(--mesh-node-stroke)', SLOT_SUB = '未接入 · 点击配置扩展';
 
 export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
   const roster = [...(data.local ? [data.local] : []), ...data.remotes];
@@ -28,10 +27,6 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
     },
   ];
   const edges: GraphEdge[] = [];
-  const addSlot = (id: string, x: number, y: number, label: string, parent: string) => {
-    nodes.push({ id, x, y, label, sub: SLOT_SUB, color: SLOT_C, live: false, slot: true });
-    edges.push({ a: parent, b: id, live: false, color: SLOT_C });
-  };
   const trim = (title: string, n: number) => [...title].length > n ? [...title].slice(0, n - 1).join('') + '…' : title;
 
   if (polar) {
@@ -90,7 +85,6 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
         }
       }
     }
-    addSlot('ext-slot-polar', cx, 96, '+ 接入新节点 / 扩展槽', 'ts');
     return { nodes, edges, by: Object.fromEntries(nodes.map(n => [n.id, n])), polar };
   }
 
@@ -102,13 +96,9 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
     { a: 'ingress', b: 'ts', live: false, color: 'var(--accent)' },
     { a: 'ts', b: 'drop', live: meshLive, color: 'var(--agy-inner)' },
   );
-  if (mobile) {
-    addSlot('ext-a', 316, 94, '扩展槽', 'ts');
-  } else {
+  if (!mobile) {
     nodes.push({ id: 'cmd', x: 408, y: 310, label: '总指挥', sub: 'COMMANDER', color: 'var(--codex-inner)', live: meshLive });
     edges.push({ a: 'ts', b: 'cmd', live: meshLive, color: 'var(--codex-inner)' });
-    addSlot('ext-tab-1', 434, 96, '扩展频道 01', 'ts');
-    addSlot('ext-tab-2', 544, 108, '扩展频道 02', 'ts');
   }
   for (const node of roster) {
     const local = node === data.local, peerIndex = data.remotes.indexOf(node);
@@ -140,17 +130,6 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
       });
       edges.push({ a: id, b: card, live, color: agentColor });
       if (live) edges.push({ a: card, b: 'ts', live: true, color: agentColor });
-    }
-    if (local) {
-      for (const [sid, sx, sy, slabel] of (mobile
-        ? [['slot-1', 54, 26, '槽位 01'], ['slot-2', 144, 20, '槽位 02'], ['slot-3', 232, 24, '槽位 03']]
-        : [['slot-1', 132, 78, '算力槽位 01'], ['slot-2', 246, 58, '算力槽位 02'], ['slot-3', 338, 82, '算力槽位 03'], ['ext-dev-a', 166, 376, '外设 / 遥测槽']]) as [string, number, number, string][]) {
-        addSlot(sid, sx, sy, slabel, id);
-      }
-      edges.push({ a: 'slot-1', b: 'ts', live: false, color: SLOT_C });
-    } else if (peerIndex === 0) {
-      if (node.adapters.length < 4) addSlot('ext-b', mobile ? 96 : 836, mobile ? 170 : 290, mobile ? '远端槽' : '远端引擎槽', id);
-      if (!mobile) addSlot('ext-dev-b', 770, 376, '远端外设槽', id);
     }
   }
   return { nodes, edges, by: Object.fromEntries(nodes.map(n => [n.id, n])), polar };

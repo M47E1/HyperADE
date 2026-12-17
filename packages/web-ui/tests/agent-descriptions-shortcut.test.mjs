@@ -69,7 +69,41 @@ test('native shortcut sends only the fixed bridge message; browser exposes no ac
   native.createDesktopShortcut();
   assert.deepEqual(messages, ['create_shortcut']);
   const theme = await readFile(new URL('../src/views/ThemeView.tsx', import.meta.url), 'utf8');
-  assert.match(theme, /手机扫码接入[\s\S]+isNative\(\) && <button[\s\S]+createDesktopShortcut\(\)[\s\S]+创建桌面快捷方式/);
-  assert.match(theme, /hyperade:shortcut/);
-  assert.match(theme, /<Notice error=\{!shortcut.ok\}>\{shortcut.message\}/);
+  assert.match(theme, /手机扫码接入[\s\S]+isNative\(\) && <DesktopPreferences\/>/);
+  const prefs = await readFile(new URL('../src/views/DesktopPreferences.tsx', import.meta.url), 'utf8');
+  for (const action of ['get_shell_prefs', 'set_shortcut:on', 'set_shortcut:off', 'set_autostart:on', 'set_autostart:off',
+    'set_close_action:tray', 'set_close_action:exit']) assert.ok(prefs.includes("'" + action + "'"));
+  const onboarding = await readFile(new URL('../src/views/OnboardingModal.tsx', import.meta.url), 'utf8');
+  assert.match(onboarding, /hyperade:shortcut[\s\S]+createDesktopShortcut\(\)/);
+  assert.match(onboarding, /<Notice error=\{!shortcut.ok\}>\{shortcut.message\}/);
+});
+
+test('inline description saves only the node override and Escape cancels a subsequent blur', async t => {
+  const fixture = { writes: [], epoch: 0, closes: 0, draft: '新的描述' };
+  globalThis.inlineDescTest = fixture;
+  t.after(() => { delete globalThis.inlineDescTest; });
+  const { default: Editor } = await import(await moduleUrl('views/InlineDescription.tsx', {
+    'preact/jsx-runtime': jsx,
+    'preact/hooks': dataModule(`const t = globalThis.inlineDescTest;
+      export const useRef = v => ({current:v}), useEffect = () => {};
+      export const useState = v => [typeof v === 'function' ? t.draft : v, () => {}];`),
+    '../state': dataModule(`const t = globalThis.inlineDescTest;
+      export const getState = () => ({epoch: 7, theme: {agent_descriptions: {'local:codex': '已保存'}}});
+      export const useStore = select => select(getState());
+      export const mutateTheme = (epoch, op) => { t.epoch = epoch; return op(); };`),
+    '../api': dataModule(`export const errorText = error => error.message;
+      export const writeTheme = patch => { globalThis.inlineDescTest.writes.push(patch); };`),
+  }));
+  const props = { descKey: 'local:codex', fallback: '通用', close: () => fixture.closes++ };
+  const input = Editor(props).props.children[0];
+  input.props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  input.props.onBlur();
+  await Promise.resolve();
+  assert.equal(fixture.epoch, 7);
+  assert.deepEqual(fixture.writes, [{ agent_descriptions: { 'local:codex': '新的描述' } }]);
+  const cancelled = Editor(props).props.children[0];
+  cancelled.props.onKeyDown({ key: 'Escape', preventDefault() {} });
+  cancelled.props.onBlur();
+  assert.equal(fixture.writes.length, 1);
+  assert.equal(fixture.closes, 2);
 });

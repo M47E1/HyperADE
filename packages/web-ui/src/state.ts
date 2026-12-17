@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'preact/compat';
-import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, toggleDemo, watchEvents } from './api';
+import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import type { FleetSeatsState } from './fleetSeats';
 import { commercial, isAdapterId, tabFromHash } from './types';
@@ -521,15 +521,38 @@ async function recoverThreads(signal: AbortSignal) {
   }));
 }
 
+export type PairedPeer = { challenge_id: string; node_id: string; name: string };
+const pairedListeners = new Set<(peer: PairedPeer, seq: number) => void>();
+
+export function subscribePeerPaired(listener: (peer: PairedPeer, seq: number) => void) {
+  pairedListeners.add(listener);
+  return () => { pairedListeners.delete(listener); };
+}
+
 export function connectEvents(epoch: number) {
   const active = () => current.epoch === epoch && !current.switching;
   const abort = new AbortController();
   const replayReads = new Map<string, Promise<void>>();
+  let disconnects = 0;
   const initialCursor = typeof current.mesh?.event_cursor === 'number'
     && Number.isSafeInteger(current.mesh.event_cursor) && current.mesh.event_cursor >= 0
     ? current.mesh.event_cursor : undefined;
   const close = watchEvents((event, replay) => {
     if (!active()) return;
+    if (event.type.startsWith('system.update_')) {
+      if (current.mesh?.can_check_update && event.node_id === 'hub' && event.adapter_id === 'system')
+        window.dispatchEvent(new CustomEvent(event.type, { detail: event.payload }));
+      return;
+    }
+    if (event.type === 'mesh.peer_paired') {
+      const { challenge_id, node_id, name } = event.payload;
+      if (!current.demo && event.node_id === 'hub' && event.adapter_id === 'system'
+          && typeof challenge_id === 'string' && /^[0-9a-f]{32}$/.test(challenge_id)
+          && typeof node_id === 'string' && node_id && typeof name === 'string' && name) {
+        for (const listener of pairedListeners) listener({ challenge_id, node_id, name }, event.seq);
+      }
+      return;
+    }
     if (event.type === 'mesh.updated') {
       void refreshMesh(abort.signal);
       return;
@@ -546,6 +569,8 @@ export function connectEvents(epoch: number) {
   }, live => {
     if (!active()) return;
     if (!live) flushDeltas();
+    if (live) disconnects = 0;
+    else if (++disconnects === 3) void recoverSession();
     update({ connection: live ? 'live' : 'offline' });
   }, async signal => {
     if (!active()) return undefined;
