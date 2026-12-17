@@ -26,7 +26,7 @@ from probe_fixture import cli
 class AgentProbeTests(unittest.TestCase):
     def management_fixture(self, adapters=()):
         app = NodeApp.__new__(NodeApp)
-        app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+        app._lock, app._discovery_lock, app._workspace_lock, app._closed = Lock(), RLock(), Lock(), Event()
         app._probe_locks, app._probe_thread = WeakValueDictionary(), None
         app._adapters = {adapter.id: adapter for adapter in adapters}
         app._health = {aid: {"online": True} for aid in app._adapters}
@@ -51,7 +51,7 @@ class AgentProbeTests(unittest.TestCase):
         adapter = Mock(id="codex", display_name="Fixture", capabilities=metadata["capabilities"])
         adapter.health.return_value = {"online": True}
         app = NodeApp.__new__(NodeApp)
-        app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+        app._lock, app._discovery_lock, app._workspace_lock, app._closed = Lock(), RLock(), Lock(), Event()
         app._probe_locks, app._probe_generation, app._probe_thread = WeakValueDictionary(), 0, None
         app._adapters, app._health, app._retired, app._workspaces = {}, {}, set(), {}
         app._custom_acp, app._skip_agy_permissions = [], False
@@ -249,7 +249,7 @@ class AgentProbeTests(unittest.TestCase):
                     probe=Mock(side_effect=lambda timeout: receipt("opencode", monotonic(), READY, "fixture ready")))
         app = NodeApp.__new__(NodeApp)
         app.node_id = "fixture"
-        app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+        app._lock, app._discovery_lock, app._workspace_lock, app._closed = Lock(), RLock(), Lock(), Event()
         app._probe_locks, app._probe_generation, app._probe_thread = WeakValueDictionary(), 0, None
         app._adapters = {"agy-acp": slow, "opencode": fast}
         app._health = {aid: {"online": True} for aid in app._adapters}
@@ -292,7 +292,7 @@ class AgentProbeTests(unittest.TestCase):
                                  exe=exe, history_store=Mock())
             adapter.probe = Mock(wraps=adapter.probe)
             app = NodeApp.__new__(NodeApp)
-            app._lock, app._discovery_lock, app._closed = Lock(), RLock(), Event()
+            app._lock, app._discovery_lock, app._workspace_lock, app._closed = Lock(), RLock(), Lock(), Event()
             app._probe_locks, app._probe_generation, app._probe_thread = WeakValueDictionary(), 0, None
             app._adapters, app._health, app._retired = {adapter.id: adapter}, {adapter.id: {"online": True}}, set()
             app.events, app.extensions, app._drops = Mock(), None, None
