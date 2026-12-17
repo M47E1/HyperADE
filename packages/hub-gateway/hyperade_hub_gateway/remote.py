@@ -55,6 +55,8 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
 _WORKTREE_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
                     "worktree_exists", "workspace_registry_full", "adapter_retired", "git_ops_unavailable",
                     "worktree_baseline_unavailable")
+_CHECKPOINT_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
+                      "git_ops_unavailable", "invalid_checkpoint", "restore_incomplete", "adapter_retired")
 
 
 def reply(data, status=200):
@@ -363,12 +365,19 @@ class RemoteNode:
                 error = "node_request_failed"
                 hint = None
                 worktree = re.fullmatch(PREFIX + r"/agents/[^/]+/worktrees(?:/[^/]+)?", target.partition("?")[0])
+                checkpoint = re.fullmatch(PREFIX + r"/agents/[^/]+/threads/[^/]+/checkpoints(?:/[^/]+/(?:diff|restore))?",
+                                          target.partition("?")[0])
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
                         if isinstance(value, dict) and (value.get("error") in _PUBLIC_ERRORS
-                                or worktree and value.get("error") in _WORKTREE_ERRORS):
+                                or worktree and value.get("error") in _WORKTREE_ERRORS
+                                or checkpoint and value.get("error") in _CHECKPOINT_ERRORS):
                             error = value["error"]
+                            if checkpoint and error == "restore_incomplete":
+                                seq = value.get("pre_restore_seq")
+                                if type(seq) is int and 0 < seq < 10**10:
+                                    return reply({"error": error, "pre_restore_seq": seq}, status)
                             if error == "acp_probe_failed":
                                 hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
                                         "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hyperade_git_diff import GitReadError, is_sensitive_path, workspace_diff, workspace_summary
+from hyperade_git_diff import GitReadError, checkpoint_tree_diff, is_sensitive_path, workspace_diff, workspace_summary
 from hyperade_git_diff.policy import FILE_ATTRIBUTE_REPARSE_POINT
 from hyperade_git_diff.reader import _Git
 
@@ -65,6 +65,67 @@ class GitDiffTests(unittest.TestCase):
         self.init()
         (self.root / "nested").mkdir()
         self.assertFalse(workspace_summary(self.root / "nested")["is_git_repo"])
+
+    def test_checkpoint_diff_uses_historical_blobs_and_fails_closed(self):
+        self.init()
+        self.write(".gitattributes", "*.bin diff\n")
+        self.write("public.txt", "base\n")
+        before = self.snapshot()
+        self.write("public.txt", "visible historical change\n")
+        self.write(".env", "private-path-fixture\n")
+        self.write("settings.txt", "AUTH_TOKEN=private-content-fixture\n")
+        self.write("image.bin", b"\0private-binary-fixture")
+        self.write("huge.txt", b"x" * 300000)
+        after = self.snapshot()
+        self.write("public.txt", "different live content\n")
+        self.write("settings.txt", "clean live content\n")
+        git = _Git(self.root, 15)
+        self.assertTrue(git.prepare())
+        diff = checkpoint_tree_diff(self.root, lambda args: git.run(*args)[:2],
+                                    self.git("rev-parse", before + "^{tree}"),
+                                    self.git("rev-parse", after + "^{tree}"))
+        self.assertIn("+visible historical change", diff["diff"])
+        self.assertNotIn("different live content", str(diff))
+        self.assertNotIn("private-", str(diff))
+        rows = {row["path"]: row for row in diff["files"]}
+        self.assertTrue(rows[None]["redacted"])
+        self.assertTrue(rows["settings.txt"]["redacted"])
+        self.assertTrue(rows["image.bin"]["binary"])
+        self.assertTrue(rows["huge.txt"]["truncated"])
+
+    def test_checkpoint_diff_preserves_file_to_directory_transition(self):
+        self.init()
+        self.write("slot", "historical file\n")
+        before = self.snapshot()
+        (self.root / "slot").unlink()
+        self.write("slot/nested.txt", "new child\n")
+        after = self.snapshot()
+        git = _Git(self.root, 15)
+        self.assertTrue(git.prepare())
+        base, target = (self.git("rev-parse", commit + "^{tree}") for commit in (before, after))
+        forward = checkpoint_tree_diff(self.root, lambda args: git.run(*args)[:2], base, target)
+        self.assertIn("-historical file", forward["diff"])
+        self.assertIn("+new child", forward["diff"])
+        (self.root / "slot/nested.txt").unlink()
+        (self.root / "slot").rmdir()
+        self.write("slot", "now a regular file\n")
+        reverse = checkpoint_tree_diff(self.root, lambda args: git.run(*args)[:2], target, base)
+        self.assertIn("-new child", reverse["diff"])
+        self.assertIn("+historical file", reverse["diff"])
+
+    def test_checkpoint_diff_keeps_mode_only_patch(self):
+        self.init()
+        self.write("script.txt", "same text\n")
+        before = self.snapshot()
+        self.git("update-index", "--chmod=+x", "--", "script.txt")
+        after = self.git("write-tree")
+        git = _Git(self.root, 15)
+        self.assertTrue(git.prepare())
+        diff = checkpoint_tree_diff(self.root, lambda args: git.run(*args)[:2],
+                                    self.git("rev-parse", before + "^{tree}"), after)
+        self.assertEqual(diff["files_changed"], 1)
+        self.assertEqual((diff["additions"], diff["deletions"]), (0, 0))
+        self.assertIn("old mode 100644\nnew mode 100755\n", diff["diff"])
 
     def test_unborn_all_reads_final_view_once(self):
         self.init()

@@ -16,7 +16,7 @@ _FILTER_QUERY = r"^filter\..*\.(clean|smudge|process|required)$"
 _BAD = re.compile(r'[<>:"|?*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
 _DENIED_NAMES = {".ssh", ".git", ".gitconfig", ".gitmodules", ".gnupg", ".aws", ".config",
-                 ".codex", ".claude", ".gemini", ".agents", ".hyperade-private",
+                 ".codex", ".claude", ".claude.json", ".gemini", ".agents", ".hyperade-private",
                  ".scratch", "receipts", "nodes.json", "notify.json", "peers.json", "workspaces.json", "setup.json"}
 _DENIED_ENV = ("GIT_", "LD_PRELOAD", "DYLD_")
 
@@ -47,7 +47,12 @@ def _plain(name):
 def _private(name):
     return (name in _DENIED_NAMES or ".sqlite" in name or "~" in name  # no Windows short-name aliases
             or name.endswith((".key", ".pem", ".pfx", ".token", ".db", ".db-wal", ".db-shm", ".lock"))
-            or name.startswith(("id_rsa", "id_ed25519", ".token-")))
+            or name.startswith((".claude.json", "id_rsa", "id_ed25519", ".token-")))
+
+
+def sensitive_segment(name):
+    name = name.casefold().rstrip(" .")
+    return _private(name) or name.startswith(".env") or name == "node_modules"
 
 
 def relative(value, *, allow_env=False):
@@ -149,10 +154,14 @@ class Git:
                 or args[0] == "config" and args != ("config", "--null", "--name-only", "--get-regexp", _FILTER_QUERY)
                 or any("\0" in arg for arg in args)):
             raise forbidden()
+        return self._execute(args, codes=codes)
+
+    def _execute(self, args, *, codes=(0,), env=None, stdin=subprocess.DEVNULL):
+        """Bounded transport for internal, fixed Git operations only."""
         self.remaining()
         try:
-            child = subprocess.Popen([*self.command, *args], cwd=self.root, env=self.env, shell=False,
-                                     stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            child = subprocess.Popen([*self.command, *args], cwd=self.root, env=self.env if env is None else env,
+                                     shell=False, stdin=stdin, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE)
         except OSError:
             raise GitOpError(500, "git_failed", "Could not run Git") from None
         out, failed = bytearray(), []

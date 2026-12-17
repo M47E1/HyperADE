@@ -28,8 +28,9 @@ def split_target(target):
     parts = [unquote(p, errors="strict") for p in path[len(PREFIX):].split("/")]
     if any(not p or re.search(r"[%\\\x00-\x1f\x7f]", p) for p in parts):
         raise ValueError("Invalid request target")
-    thread_route = (len(parts) in (4, 5) and parts[0] == "agents" and parts[2] == "threads"
-                    and (len(parts) == 4 or parts[4] in ("steer", "stop", "approve")))
+    thread_route = (len(parts) >= 4 and parts[0] == "agents" and parts[2] == "threads"
+                    and (parts[4:] in ([], ["steer"], ["stop"], ["approve"], ["checkpoints"])
+                         or len(parts) == 7 and parts[4] == "checkpoints" and parts[6] in ("diff", "restore")))
     for i, p in enumerate(parts):
         if ("/" in p and not (thread_route and i == 3)) or any(s in ("", ".", "..") for s in p.split("/")):
             raise ValueError("Invalid request target")
@@ -66,6 +67,35 @@ def worktree_backend():
             raise
         raise AdapterError(503, "git_ops_unavailable", "Worktree support is not installed") from None
     return hyperade_git_ops
+
+
+def checkpoint_backend():
+    backend = worktree_backend()
+    if not hasattr(backend, "snapshot_tree"):
+        raise AdapterError(503, "git_ops_unavailable", "Checkpoint support is not installed")
+    return backend
+
+
+def _checkpoints(app, method, aid, tid, tail, query, body):
+    match method, tail:
+        case "GET", []:
+            operation, seq = "list", None
+        case ("GET", [raw, "diff"]) | ("POST", [raw, "restore"]):
+            seq = number(raw)
+            if not seq:
+                raise ValueError("Expected a positive checkpoint sequence")
+            operation = tail[1]
+        case _:
+            raise AdapterError(404, "not_found", "Unknown checkpoint route")
+    if query or body and (method != "POST" or json_body(body)):
+        raise ValueError("Unexpected checkpoint query or body")
+    backend = checkpoint_backend()
+    try:
+        return json_reply(200, app.checkpoints(backend, aid, tid, operation, seq))
+    except backend.GitOpError as exc:
+        return json_reply(exc.status, {"error": exc.code, "message": str(exc), **exc.details})
+    except OSError:
+        raise AdapterError(409, "git_failed", "Checkpoint operation could not access the workspace") from None
 
 
 def _worktrees(app, method, aid, tail, query, body):
@@ -154,6 +184,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents" and parts[2] == "worktrees":
         return _worktrees(app, method, parts[1], parts[3:], query, body)
+    if len(parts) >= 5 and parts[0] == "agents" and parts[2] == "threads" and parts[4] == "checkpoints":
+        return _checkpoints(app, method, parts[1], parts[3], parts[5:], query, body)
     if len(parts) >= 3 and parts[0] == "agents":
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)

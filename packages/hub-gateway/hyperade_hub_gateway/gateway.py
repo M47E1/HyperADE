@@ -62,7 +62,8 @@ logger = logging.getLogger(__name__)
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
-    r"(?:health|probe|workspaces|worktrees(?:/[^/]+)?|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
+    r"(?:health|probe|workspaces|worktrees(?:/[^/]+)?|models|"
+    r"threads(?:/[^/]+(?:/(?:steer|stop|approve|checkpoints(?:/[^/]+/(?:diff|restore))?))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status|"
     r"outbox(?:/(?:share|[a-f0-9]{32}))?|download/[a-f0-9]{32})|"
@@ -72,6 +73,7 @@ AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9]
 WORKTREE_ROUTE = re.compile(r"/agents/[^/]+/worktrees(?:/([^/]+))?")
 CLIP_LIMIT = 64 << 10
 CLIP_TTL = 86400
+CHECKPOINT_ROUTE = re.compile(r"/agents/[^/]+/threads/[^/]+/checkpoints(?:/[^/]+/(diff|restore))?")
 
 
 def _drop_enabled(node):
@@ -943,7 +945,14 @@ class Gateway(SetupOnboarding):
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         worktrees = WORKTREE_ROUTE.fullmatch(suffix)
-        if worktrees:
+        if checkpoints := CHECKPOINT_ROUTE.fullmatch(suffix):
+            if method != ("POST" if checkpoints[1] == "restore" else "GET"):
+                return None, ""
+            if self.demo_mode:
+                if method == "POST":
+                    raise AdapterError(403, "checkpoints_disabled_in_demo", "Checkpoint restore is disabled in demo mode")
+                return None, ""
+        elif worktrees:
             if method not in (("DELETE",) if worktrees[1] else ("GET", "POST")):
                 return None, ""
         elif outbox:

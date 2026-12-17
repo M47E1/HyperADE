@@ -64,7 +64,7 @@ def workspace_path(value):
     return root
 
 
-def target_info(root, relative):
+def target_info(root, relative, *, historical=False):
     parts = relative_path(relative).split("/")
     path = root
     for i, part in enumerate(parts):
@@ -75,5 +75,9 @@ def target_info(root, relative):
             return None
         if (stat.S_ISDIR if i < len(parts) - 1 else stat.S_ISREG)(info.st_mode):
             continue
+        if historical and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            # Git supplies historical bytes. A plain file/directory conversion
+            # does not make that path indirect, even if it blocks descendants.
+            return None
         raise ValueError("Path must identify a regular file")
     return info

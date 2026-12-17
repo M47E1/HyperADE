@@ -68,7 +68,8 @@ def _request_path(raw):
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
                     and parts[6] == "threads"
-                    and parts[8:] in ([], ["steer"], ["stop"], ["approve"])
+                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"], ["checkpoints"])
+                         or len(parts) == 11 and parts[8] == "checkpoints" and parts[10] in ("diff", "restore"))
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])

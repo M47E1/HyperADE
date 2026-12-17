@@ -25,6 +25,18 @@ _DIFF = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-relative"
          "--src-prefix=a/", "--dst-prefix=b/")
 _FILTER = r"^filter\..*\.(clean|smudge|process|required)$"
 _PATCH_HEADER = re.compile(rb"(?m)^(?:diff --|\* Unmerged path )[^\n]*")
+# Check complete blobs, not just displayed hunks or already-truncated output.
+# If a credential pattern is present, suppress the entire file's patch.
+_CREDENTIAL = re.compile(
+    r"""(?ix) -----BEGIN[\ \w]*PRIVATE\ KEY----- |
+    \b(?:authorization|x-api-key|cookie|set-cookie)\s*: |
+    \b[\w.-]{0,128}(?:password|passwd|secret|credential|token|api[-_]?key|access[-_]?key)[\w-]{0,128}["']?\s*[:=] |
+    --(?:password|passwd|secret|credential|[\w-]*token|api[-_]?key)(?:\s|=) |
+    \b(?:bearer|basic)\s+[\w.+/=-]{8,} |
+    \b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|hf_)[\w-]{8,} |
+    \beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,} |
+    [a-z][a-z0-9+.-]*://[^/\s@]+:[^/\s@]+@"""
+)
 
 
 class GitReadError(RuntimeError):
@@ -418,4 +430,97 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
     result.update(diff="".join(f["diff"] for f in files),
                   **{k: sum(f[k] for f in files) for k in ("additions", "deletions")},
                   **{k: result[k] or any(f[k] for f in files) for k in ("redacted", "binary", "truncated")})
+    return result
+
+
+def checkpoint_tree_diff(root, run, before, after, *, path_allowed=None):
+    """Diff two resolved trees through the caller's bounded, read-only Git transport."""
+    if any(not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", oid) for oid in (before, after)):
+        raise ValueError("Expected resolved Git trees")
+    options = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-relative")
+    raw = _fields(run((*options, "--raw", "--no-abbrev", "-z", before, after, "--"))[1])
+    stats = {}
+    for record in _fields(run((*options, "--numstat", "-z", before, after, "--"))[1]):
+        a, d, name = record.split(b"\t", 2)
+        stats[name] = (int(a), int(d)) if a != b"-" and d != b"-" else None
+    result = dict(files=[], diff="", files_changed=len(raw) // 2, additions=0, deletions=0,
+                  redacted=False, truncated=False, binary=False)
+    budget, remaining = 262144, _JSON_LIMIT - _json_size(result) - 128
+    reviewed = 0
+
+    def safe(path):
+        try:
+            if (path != relative_path(path) or is_sensitive_path(path) or _CREDENTIAL.search(path)
+                    or path_allowed is not None and not path_allowed(path)):
+                return False
+            target_info(root, path, historical=True)
+            return True
+        except (ValueError, OSError):
+            return False
+
+    for header, name in zip(raw[::2], raw[1::2]):
+        old_mode, new_mode, old_oid, new_oid, status = header[1:].split()
+        path = os.fsdecode(name)
+        allowed = safe(path) and all(m in (b"000000", b"100644", b"100755") for m in (old_mode, new_mode))
+        entry = dict(path=path if allowed else None, status=status.decode("ascii"), additions=0, deletions=0,
+                     redacted=not allowed, binary=False, truncated=False, diff="")
+        counts = stats.get(name)
+        if allowed and counts is None:
+            entry["binary"] = True
+        elif allowed:
+            entry.update(additions=counts[0], deletions=counts[1])
+        remaining -= _json_size(entry) + 1
+        if remaining <= 0 or len(result["files"]) >= 200:
+            result["truncated"] = True
+            break
+        if allowed and not entry["binary"]:
+            if not budget or reviewed >= 40:
+                entry["truncated"] = True
+            else:
+                reviewed += 1
+                texts = []
+                for oid in (old_oid, new_oid):
+                    if not oid.strip(b"0"):
+                        texts.append([])
+                        continue
+                    oid = oid.decode("ascii")
+                    if int(run(("cat-file", "-s", oid))[1]) > 262144:
+                        entry["truncated"] = True
+                        break
+                    data = run(("cat-file", "blob", oid))[1]
+                    try:
+                        content = data.decode("utf-8")
+                    except UnicodeError:
+                        entry["binary"] = True
+                        break
+                    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", content):
+                        entry["binary"] = True
+                        break
+                    if _CREDENTIAL.search(content):
+                        entry["redacted"] = True
+                        break
+                    lines = [line + "\n" for line in content.split("\n")[:-1]]
+                    if content and not content.endswith("\n"):
+                        lines.append(content.rsplit("\n", 1)[-1])
+                    if len(lines) > 2000:
+                        entry["truncated"] = True
+                        break
+                    texts.append(lines)
+                if len(texts) == 2:
+                    patch = difflib.unified_diff(*texts, "/dev/null" if old_mode == b"000000" else "a/" + path,
+                                                 "/dev/null" if new_mode == b"000000" else "b/" + path)
+                    data = "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                                   for line in patch).encode("utf-8")
+                    if old_mode != new_mode and b"000000" not in (old_mode, new_mode):
+                        data = b"old mode " + old_mode + b"\nnew mode " + new_mode + b"\n" + data
+                    text, truncated = _clip(data, min(budget, remaining // 12))
+                    entry.update(diff=text, truncated=truncated)
+                    budget -= len(text.encode("utf-8"))
+                    remaining -= 2 * (_json_size(text) - 2)
+        result["files"].append(entry)
+        for key in ("additions", "deletions"):
+            result[key] += entry[key]
+        for key in ("redacted", "truncated", "binary"):
+            result[key] |= entry[key]
+    result["diff"] = "".join(entry["diff"] for entry in result["files"])
     return result
