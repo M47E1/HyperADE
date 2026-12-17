@@ -33,7 +33,7 @@ from . import __version__
 from .agents import AgentManagement, _has_probe, read_agent_config
 from .extensions import NodeExtensions
 from .plugins import PluginRegistry
-from .routes import dispatch, split_target
+from .routes import dispatch, split_target, worktree_backend
 from .storage import create_workspace, resolve_media
 
 MAX_MEDIA = 25 << 20
@@ -397,7 +397,7 @@ class NodeApp(AgentManagement):
                 metadata["steer_mode"] = health["steer_mode"]
             for path in self._workspaces.get(aid, ()):
                 if is_plain_local(Path(path)):
-                    adapter.register_workspace(Path(path), is_plain_local)
+                    adapter.register_workspace(Path(path), self._workspace_verifier(aid))
             with self._lock:
                 if not self._closed.is_set() and aid not in self._adapters:
                     self._adapters[aid], self._health[aid] = adapter, metadata
@@ -660,6 +660,69 @@ class NodeApp(AgentManagement):
             _write_state(self._workspace_path, data)
             self._workspaces = updated
             return dict(register(path, is_plain_local), git_initialized=initialized)
+
+    def _workspace_verifier(self, adapter_id):
+        # Adapters expose registration, not unregister. Revocation is checked even
+        # if a removed directory is later recreated at the same path by another app.
+        def verify(path):
+            return str(path) in self._workspaces.get(adapter_id, ()) and is_plain_local(path)
+        return verify
+
+    def _worktree_registry(self, updated):
+        data = wire.encode_json(updated)
+        if len(data) > wire.DEFAULT_MAX_JSON_BYTES:
+            raise AdapterError(409, "workspace_registry_full", "Workspace registry is full")
+        return data
+
+    def list_worktrees(self, adapter_id, workspace_id):
+        git_ops = worktree_backend()
+        with self._workspace_lock:
+            _, path = self._git_workspace(adapter_id, workspace_id)
+            registered = {os.path.normcase(row["path"]): row["id"] for row in self.list_workspaces(adapter_id)
+                          if isinstance(row.get("path"), str) and "id" in row}
+            rows = git_ops.Worktrees(path, self.data_dir).list()
+            for row in rows:
+                if (identity := registered.get(os.path.normcase(row["path"]))) is not None:
+                    row["workspace_id"] = identity
+            if len(wire.encode_json({"worktrees": rows})) > wire.DEFAULT_MAX_JSON_BYTES:
+                raise AdapterError(409, "git_output_limit", "Worktree list exceeds the response limit")
+            return {"worktrees": rows}
+
+    def create_worktree(self, adapter_id, payload):
+        git_ops = worktree_backend()
+        self._require_configured(adapter_id)
+        register = getattr(self._adapter(adapter_id), "register_workspace", None)
+        if not callable(register):
+            raise AdapterError(400, "unsupported", "Adapter does not support workspace registration")
+        with self._workspace_lock:
+            _, path = self._git_workspace(adapter_id, payload["workspace_id"])
+            updated = self._workspaces.copy()
+
+            def prepare(dest):
+                updated[adapter_id] = list(dict.fromkeys([*updated.get(adapter_id, ()), str(dest)]))
+                self._worktree_registry(updated)
+
+            result = git_ops.Worktrees(path, self.data_dir).create(
+                payload.get("task_id"), payload.get("base_ref", "HEAD"),
+                allow_env_include=payload.get("allow_env_include", False), prepare=prepare,
+            )
+            _write_state(self._workspace_path, self._worktree_registry(updated))
+            self._workspaces = updated
+            workspace = register(Path(result["path"]), self._workspace_verifier(adapter_id))
+            return dict(result, workspace_id=workspace["id"])
+
+    def delete_worktree(self, adapter_id, workspace_id, name, *, force, delete_branch):
+        git_ops = worktree_backend()
+        self._require_configured(adapter_id)
+        with self._workspace_lock:
+            _, path = self._git_workspace(adapter_id, workspace_id)
+            result = git_ops.Worktrees(path, self.data_dir).delete(name, force=force, delete_branch=delete_branch)
+            key = os.path.normcase(result["path"])
+            updated = {aid: [p for p in paths if os.path.normcase(p) != key] for aid, paths in self._workspaces.items()}
+            if updated != self._workspaces:
+                self._workspaces = updated
+                _write_state(self._workspace_path, self._worktree_registry(updated))
+            return result
 
     def list_models(self, adapter_id):
         adapter = self._adapter(adapter_id)

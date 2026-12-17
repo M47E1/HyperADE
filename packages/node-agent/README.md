@@ -11,12 +11,15 @@ python -B -X utf8 -S scripts/run_all_tests.py
 # Optional: only for direct module invocation instead of the shared launcher.
 $env:PYTHONPATH = (@(
   "packages/node-agent", "packages/protocol", "packages/mesh-auth", "packages/loopback-auth",
-  "packages/drop-v2", "packages/artifact-sandbox", "packages/git-diff", "packages/ops-dx",
+  "packages/drop-v2", "packages/artifact-sandbox", "packages/git-diff", "packages/git-ops", "packages/ops-dx",
   "packages/adapters/base", "packages/adapters/acp", "packages/adapters/agy-acp",
   "packages/adapters/codex", "packages/adapters/claude-code", "packages/adapters/dsh", "packages/adapters/pi-rpc"
 ) | ForEach-Object { Join-Path $PWD $_ }) -join [IO.Path]::PathSeparator
 python -B -m hyperade_node_agent --help
 ```
+
+Minimal standalone deployments can omit `packages/git-ops`; only the worktree
+endpoints are then unavailable (`503 git_ops_unavailable`).
 
 The default listener is `127.0.0.1:18090`. For mesh use, give each node a
 distinct ID and set `--host` to its Tailscale IPv4 address. The default IP

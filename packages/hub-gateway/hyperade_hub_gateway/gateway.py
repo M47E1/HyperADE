@@ -60,12 +60,13 @@ logger = logging.getLogger(__name__)
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
-    r"(?:health|probe|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
+    r"(?:health|probe|workspaces|worktrees(?:/[^/]+)?|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
     r"ext/[^/]+/[^?]+))"
 )
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
+WORKTREE_ROUTE = re.compile(r"/agents/[^/]+/worktrees(?:/([^/]+))?")
 
 
 def _drop_enabled(node):
@@ -883,9 +884,16 @@ class Gateway(SetupOnboarding):
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
-        if (method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post)):
+        if worktrees := WORKTREE_ROUTE.fullmatch(suffix):
+            if method not in (("DELETE",) if worktrees[1] else ("GET", "POST")):
+                return None, ""
+        elif method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post):
             return None, ""
         demo = self.demo_mode
+        if worktrees and demo:
+            if method != "GET":
+                raise AdapterError(409, "worktrees_disabled_in_demo", "Worktree writes are disabled in demo mode")
+            return None, ""
         if ext and demo:
             self.require_live_extensions()
         node = self._node(node_id, demo)

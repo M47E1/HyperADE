@@ -616,7 +616,8 @@ class RuntimeWiringTests(unittest.TestCase):
         def read(path):
             return (ROOT / path).read_text(encoding="utf-8-sig")
 
-        all_dx, node_dx = {"notify", "git-diff", "qr-svg", "ops-dx"}, {"git-diff", "ops-dx"}
+        node_dx = {"git-diff", "git-ops", "ops-dx"}
+        all_dx = node_dx | {"notify", "qr-svg"}
         quoted = r"[\"']([a-z0-9/-]+)[\"']"
         desktop = "packages/desktop-shell-win/Backend.cs"
         ps = "examples/quickstart-single-node/start-demo.ps1"
@@ -632,6 +633,34 @@ class RuntimeWiringTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertFalse(required - set(roots), f"Missing runtime roots: {required - set(roots)}")
+
+    def test_minimal_node_can_start_and_dispatch_without_git_ops(self):
+        manual = (ROOT / "packages/node-agent/README.md").read_text(encoding="utf-8-sig").split("```", 2)[1]
+        paths = re.findall(r'"(packages/[a-z0-9/-]+)"', manual)
+        env = {k: v for k, v in os.environ.items() if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}}
+        env["PYTHONPATH"] = os.pathsep.join(str(ROOT / p) for p in paths if p != "packages/git-ops")
+        python = [sys.executable, "-B", "-S"]
+        help_run = subprocess.run([*python, "-m", "hyperade_node_agent", "--help"], env=env, cwd=ROOT,
+                                  capture_output=True, timeout=10)
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        smoke = """
+from types import SimpleNamespace
+from hyperade_adapter_base import AdapterError
+from hyperade_node_agent.routes import dispatch
+from hyperade_protocol import decode_json
+
+app = SimpleNamespace(list_workspaces=lambda aid: [aid])
+status, _, body = dispatch(app, 'GET', ['agents', 'codex', 'workspaces'], {}, {}, None)
+assert (status, decode_json(body)) == (200, ['codex'])
+try:
+    dispatch(app, 'GET', ['agents', 'codex', 'worktrees'], {'workspace_id': 'repo'}, {}, None)
+except AdapterError as exc:
+    assert (exc.status, exc.code) == (503, 'git_ops_unavailable')
+else:
+    raise AssertionError('missing worktree package was not reported')
+"""
+        result = subprocess.run([*python, "-c", smoke], env=env, cwd=ROOT, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_readme_runtime_directories_are_ignored_only_at_repo_root(self):
         git = shutil.which("git")

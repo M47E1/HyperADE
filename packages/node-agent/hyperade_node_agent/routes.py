@@ -58,6 +58,41 @@ def chunk_args(headers):
                                   headers.get("Content-Length"), headers.get("Content-Type"), None)
 
 
+def worktree_backend():
+    try:
+        import hyperade_git_ops
+    except ModuleNotFoundError as exc:
+        if exc.name != "hyperade_git_ops":
+            raise
+        raise AdapterError(503, "git_ops_unavailable", "Worktree support is not installed") from None
+    return hyperade_git_ops
+
+
+def _worktrees(app, method, aid, tail, query, body):
+    git_ops = worktree_backend()
+    try:
+        if method == "POST" and not tail and not query:
+            payload = json_body(body)
+            if (payload.keys() - {"workspace_id", "task_id", "base_ref", "allow_env_include"}
+                    or not isinstance(payload.get("workspace_id"), str) or not payload["workspace_id"]):
+                raise ValueError("Invalid worktree request")
+            if "task_id" in payload:
+                git_ops.task_id(payload["task_id"])
+            return json_reply(201, app.create_worktree(aid, payload))
+        if method == "GET" and not tail and not body and query.keys() == {"workspace_id"}:
+            return json_reply(200, app.list_worktrees(aid, query["workspace_id"]))
+        if (method == "DELETE" and len(tail) == 1 and not body and "workspace_id" in query
+                and query.keys() <= {"workspace_id", "force", "delete_branch"}):
+            force, branch = query.get("force", "0"), query.get("delete_branch", "0")
+            if force not in ("0", "1") or branch not in ("0", "1"):
+                raise ValueError("Invalid worktree delete options")
+            return json_reply(200, app.delete_worktree(aid, query["workspace_id"], git_ops.task_id(tail[0]),
+                                                       force=force == "1", delete_branch=branch == "1"))
+    except git_ops.GitOpError as exc:
+        return json_reply(exc.status, {"error": exc.code, "message": str(exc), **exc.details})
+    raise AdapterError(400, "invalid_request", "Invalid worktree request")
+
+
 def _agent(app, method, parts, query, payload, cached_health, remote=False):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
@@ -117,6 +152,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
         return json_reply(404, {"error": "not_found"})
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
+    if len(parts) >= 3 and parts[0] == "agents" and parts[2] == "worktrees":
+        return _worktrees(app, method, parts[1], parts[3:], query, body)
     if len(parts) >= 3 and parts[0] == "agents":
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)

@@ -49,6 +49,9 @@ LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
                   "agent_config_write_failed", "adapter_busy")
+_WORKTREE_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
+                    "worktree_exists", "workspace_registry_full", "adapter_retired", "git_ops_unavailable",
+                    "worktree_baseline_unavailable")
 
 
 def reply(data, status=200):
@@ -301,14 +304,23 @@ class RemoteNode:
                 status = response.status if 400 <= response.status <= 599 else 502
                 error = "node_request_failed"
                 hint = None
+                worktree = re.fullmatch(PREFIX + r"/agents/[^/]+/worktrees(?:/[^/]+)?", target.partition("?")[0])
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
-                        if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
+                        if isinstance(value, dict) and (value.get("error") in _PUBLIC_ERRORS
+                                or worktree and value.get("error") in _WORKTREE_ERRORS):
                             error = value["error"]
                             if error == "acp_probe_failed":
                                 hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
                                         "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
+                        if worktree and method == "DELETE" and status == 409 and isinstance(value, dict):
+                            paths = value.get("dirty_paths")
+                            if (value.get("error") == "dirty_worktree" and isinstance(paths, list) and 0 < len(paths) <= 50
+                                    and all(isinstance(p, str) and 0 < len(p) <= 4096 and "\0" not in p
+                                            and not re.match(r"[/\\]|[A-Za-z]:", p)
+                                            and all(part not in ("", ".", "..") for part in p.split("/")) for p in paths)):
+                                return reply({"error": "dirty_worktree", "dirty_paths": paths}, status)
                     except ValueError:
                         pass
                 return reply({"error": error, **({"message": hint} if hint else {})}, status)

@@ -43,7 +43,7 @@ WAVE1 = {
     "protocol": "hyperade_protocol", "loopback-auth": "hyperade_loopback_auth",
     "mesh-auth": "hyperade_mesh_auth", "drop-v2": "hyperade_drop",
     "artifact-sandbox": "hyperade_artifact_sandbox",
-    "notify": "hyperade_notify", "git-diff": "hyperade_git_diff",
+    "notify": "hyperade_notify", "git-diff": "hyperade_git_diff", "git-ops": "hyperade_git_ops",
     "qr-svg": "hyperade_qr",
     "ephemeral-worker": "hyperade_ephemeral_worker",
 }
@@ -97,6 +97,8 @@ ZI_POLICY_AND_TEST_GLOBS = (
     "packages/artifact-sandbox/*/*/*",
     "packages/adapters/base/hyperade_adapter_base/workspaces.py",
     "packages/git-diff/tests/test_git_diff.py",
+    "packages/git-ops/hyperade_git_ops/runner.py",
+    "packages/git-ops/tests/test_worktree.py",
     "packages/node-agent/tests/test_node_agent.py",
     "packages/ops-dx/tests/test_compliance.py",
     ".github/workflows/release.yml",

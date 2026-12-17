@@ -36,7 +36,7 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT
+from .gateway import AGENT_MANAGEMENT, WORKTREE_ROUTE
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -385,6 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
+            if self.command == "DELETE" and not re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}"
+                                                              r"/agents/[^/]+/worktrees/[^/]+", path):
+                return self._deny(404, "not_found")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
             peer = self._ingress(hub)
@@ -653,6 +656,15 @@ class Handler(BaseHTTPRequestHandler):
             if args.keys() != {"node_id"}:
                 raise ValueError("Expected node_id")
             return self._send(hub.unpair_node(args["node_id"]))
+        if method == "DELETE" and path.startswith("/api/nodes/"):
+            suffix = "/" + path.split("/", 4)[-1]
+            if WORKTREE_ROUTE.fullmatch(suffix) and extension_query(url.query).get("force") == "1":
+                # A paired Hub can forward trusted desktop requests. Phone and
+                # Access ingress may use clean delete but never force removal.
+                proxied = any(key.lower().startswith(("cf-", "x-forwarded-"))
+                              or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers)
+                if not owner_on_loopback or self.server.borrowed or proxied or self._one("Sec-CH-UA-Mobile") == "?1":
+                    return self._deny(403, "worktree_force_local_only")
         node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
@@ -741,4 +753,4 @@ class Handler(BaseHTTPRequestHandler):
             return node.request(method, target, headers, stream,
                                 binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
 
-    do_GET = do_HEAD = do_POST = _handle
+    do_GET = do_HEAD = do_POST = do_DELETE = _handle
