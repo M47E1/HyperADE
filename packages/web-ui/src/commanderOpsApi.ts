@@ -64,3 +64,22 @@ export const readCheckpointDiff = (target: AgentTarget, thread: string, seq: num
   apiFetch<GitDiffResponse>(`${checkpointPath(target, thread)}/${segment(String(seq))}/diff`, { signal });
 export const restoreCheckpoint = (target: AgentTarget, thread: string, seq: number) =>
   post<{ restored_seq: number; pre_restore_seq: number; files_restored?: number }>(`${checkpointPath(target, thread)}/${segment(String(seq))}/restore`, {});
+
+type GitAction = {
+  stage: [{ paths: string[] | '*' }, { staged: boolean; paths: string[] | '*' }];
+  unstage: [{ paths: string[] | '*' }, unknown];
+  discard: [{ paths: string[]; thread_id?: string }, { discarded: boolean; pre_discard_seq?: number | null }];
+  commit: [{ message: string }, { commit: string; branch: string; summary: string }];
+  merge: [{ target_branch?: string }, unknown];
+  'merge/abort': [Record<string, never>, unknown];
+  push: [{ remote?: string; set_upstream?: boolean }, { remote: string; branch: string; pushed: boolean }];
+  pr: [{ title: string; body: string; base?: string; draft?: boolean }, { url: string; number?: number }];
+};
+
+export function writeGit<K extends keyof GitAction>(target: AgentTarget, workspace_id: string, action: K, body: GitAction[K][0]) {
+  return post<GitAction[K][1]>(`${agentPath(target)}/git/${action}`, { ...body, workspace_id });
+}
+
+export const readGitPrStatus = (target: AgentTarget, workspaceId: string, signal?: AbortSignal) =>
+  apiFetch<{ available: boolean; authenticated: boolean; reason?: string }>(
+    `${agentPath(target)}/git/pr/status?${workspaceQuery(workspaceId)}`, { signal });

@@ -428,6 +428,43 @@ test('existing threads switch model and effort for next turn only; checkpoint di
   assert.equal(all(f.render(), v => v.type === 'label' && text(v.props.children[0]) === 'Model').length, 0);
 });
 
+test('diff review appends to the draft; direct send and Git writes stay bound to the selected live workspace', async t => {
+  const f = await commanderFixture(t, request => request.path.endsWith('/turns')
+    ? { thread_id: 'review-thread' } : commanderResponse(request));
+  const oldFrame = Object.getOwnPropertyDescriptor(globalThis, 'requestAnimationFrame');
+  Object.defineProperty(globalThis, 'requestAnimationFrame', { configurable: true, value: () => 1 });
+  t.after(() => oldFrame ? Object.defineProperty(globalThis, 'requestAnimationFrame', oldFrame) : delete globalThis.requestAnimationFrame);
+  f.props.selection = f.state.selection = { ...target, workspace: 'repo', thread: 'review-thread' };
+  f.live.detail = { workspace_id: 'repo', messages: [], turn_seq: 7 };
+  const pane = () => one(f.render(), v => v.type?.name === 'GitDiffModal').props;
+  const root = await f.update();
+  one(root, v => v.props['aria-pressed'] === false && v.type === 'button' && /Git/.test(text(v))).props.onClick();
+  f.enter('Existing draft');
+  const markdown = '### Diff Review\n- `a.ts#L1`: check';
+  assert.equal(pane().insert(markdown, false), true);
+  const input = () => one(f.render(), v => v.type === 'textarea').props.value;
+  assert.equal(input(), 'Existing draft\n\n' + markdown);
+  const stale = pane();
+  let writes = 0;
+  f.live.running = true;
+  assert.equal(await stale.send(markdown), false);
+  assert.equal(await stale.runWrite(async () => { writes++; }), false);
+  f.live.running = false; f.state.demo = true;
+  assert.equal(await stale.send(markdown), false);
+  assert.equal(await stale.runWrite(async () => { writes++; }), false);
+  f.state.demo = false;
+  assert.equal(await pane().send(markdown), true);
+  const sent = f.requests.filter(r => r.path.endsWith('/turns'));
+  assert.equal(sent.length, 1);
+  assert.deepEqual({ ...sent[0].body, request_id: undefined },
+    { workspace_id: 'repo', thread_id: 'review-thread', expected_turn_seq: 7, prompt: markdown, request_id: undefined });
+  assert.equal(input(), 'Existing draft\n\n' + markdown);
+  f.live.detail = { ...f.live.detail, workspace_id: 'other' };
+  f.render();
+  assert.equal(await stale.runWrite(async () => { writes++; }), false);
+  assert.equal(writes, 0);
+});
+
 test('500-turn VNode smoke keeps canonical rows stable and collapsed bodies unmounted', t => {
   const started = performance.now();
   const history = Array.from({ length: 500 }, (_, i) => ({ role: 'assistant', text: 'Reply ' + i, blocks: [

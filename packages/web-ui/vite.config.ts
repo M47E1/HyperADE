@@ -8,10 +8,13 @@ export default defineConfig({
     target: 'es2022',
     modulePreload: {
       polyfill: false,
-      resolveDependencies(_filename, deps, { hostType }) {
-        // index.html already preloads the static icons chunk. Do not repeat
-        // it in lazy imports' dependency arrays; keep the HTML preload.
-        return hostType === 'js' ? deps.filter(dep => !/^assets\/icons-[\w-]+\.js$/.test(dep)) : deps;
+      resolveDependencies(_filename, deps, { hostId, hostType }) {
+        // index.html already loads the entry and preloads icons. Topology's
+        // static dependencies are also loaded before any of its lazy views.
+        if (hostType !== 'js') return deps;
+        const fromTopology = /^assets\/TopologyView-[\w-]+\.js$/.test(hostId);
+        return deps.filter(dep => !/^assets\/(?:index|icons)-[\w-]+\.js$/.test(dep) &&
+          !(fromTopology && /^assets\/(?:topology-shared|Art|IconsExtra)-[\w-]+\.js$/.test(dep)));
       },
     },
     outDir: 'dist',
