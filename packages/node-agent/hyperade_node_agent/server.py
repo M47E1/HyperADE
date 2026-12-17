@@ -18,7 +18,7 @@ from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, HEARTBEAT_INTERVAL, encode
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
 from .app import MAX_MEDIA
-from .routes import chunk_args, dispatch, json_body, json_reply, number, split_target
+from .routes import GIT_REMOTE_WRITES, chunk_args, dispatch, json_body, json_reply, number, split_target
 
 
 class _TransportAuthError(AdapterError):
@@ -191,6 +191,10 @@ class _Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
             raise ValueError("Incomplete body")
+        # Drain the bounded frame before rejecting. Peer authentication cannot
+        # grant local-desktop trust, even on loopback.
+        if post and len(parts) == 4 and parts[0] == "agents" and parts[2] == "git" and parts[3] in GIT_REMOTE_WRITES:
+            raise AdapterError(403, "git_remote_local_only", "Requires an authenticated local desktop session")
         if public and not post:
             return self._json(200, dict(app.public_health(), node_id=_node_id(app)))
         if public and parts == ["pair"]:

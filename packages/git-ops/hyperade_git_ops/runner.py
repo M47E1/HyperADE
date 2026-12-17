@@ -156,42 +156,54 @@ class Git:
             raise forbidden()
         return self._execute(args, codes=codes)
 
-    def _execute(self, args, *, codes=(0,), env=None, stdin=subprocess.DEVNULL):
+    def _execute(self, args, *, codes=(0,), env=None, stdin=subprocess.DEVNULL, classify_error=None):
         """Bounded transport for internal, fixed Git operations only."""
-        self.remaining()
+        return run_cli([*self.command, *args], self.root, self.env if env is None else env,
+                       self.remaining, codes=codes, stdin=stdin, classify_error=classify_error)
+
+
+def run_cli(command, root, env, remaining, *, codes=(0,), stdin=subprocess.DEVNULL, classify_error=None):
+    remaining()
+    try:
+        child = subprocess.Popen(command, cwd=root, env=env,
+                                 shell=False, stdin=stdin, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE if classify_error else subprocess.DEVNULL)
+    except OSError:
+        raise GitOpError(500, "git_failed", "Could not run Git") from None
+    out, err, failed = bytearray(), bytearray(), []
+
+    def drain(stream, buffer):
         try:
-            child = subprocess.Popen([*self.command, *args], cwd=self.root, env=self.env if env is None else env,
-                                     shell=False, stdin=stdin, stderr=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            with stream:
+                while chunk := stream.read1(65536):
+                    if len(buffer) + len(chunk) > _LIMIT:
+                        failed.append("git_output_limit")
+                        return
+                    buffer.extend(chunk)
         except OSError:
-            raise GitOpError(500, "git_failed", "Could not run Git") from None
-        out, failed = bytearray(), []
+            failed.append("git_failed")
 
-        def drain():
-            try:
-                with child.stdout:
-                    while chunk := child.stdout.read1(65536):
-                        if len(out) + len(chunk) > _LIMIT:
-                            failed.append("git_output_limit")
-                            return
-                        out.extend(chunk)
-            except OSError:
-                failed.append("git_failed")
-
-        reader = Thread(target=drain, daemon=True)
+    readers = [Thread(target=drain, args=(child.stdout, out), daemon=True)]
+    if child.stderr is not None:
+        readers.append(Thread(target=drain, args=(child.stderr, err), daemon=True))
+    for reader in readers:
         reader.start()
-        try:
-            reader.join(self.remaining())
+    try:
+        for reader in readers:
+            reader.join(remaining())
             if reader.is_alive():
                 raise GitOpError(504, "git_timeout", "Git operation timed out")
-            if failed:
-                raise GitOpError(500, failed[0], "Git output could not be read within safety limits")
-            code = child.wait(timeout=self.remaining())
-            if code not in codes:
-                raise GitOpError(409, "git_failed", "Git rejected the operation", returncode=code)
-            return code, bytes(out)
-        except subprocess.TimeoutExpired:
-            raise GitOpError(504, "git_timeout", "Git operation timed out") from None
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=2)
+        if failed:
+            raise GitOpError(500, failed[0], "Git output could not be read within safety limits")
+        code = child.wait(timeout=remaining())
+        if code not in codes:
+            if classify_error and (error := classify_error(bytes(err))) is not None:
+                raise error
+            raise GitOpError(409, "git_failed", "Git rejected the operation", returncode=code)
+        return code, bytes(out)
+    except subprocess.TimeoutExpired:
+        raise GitOpError(504, "git_timeout", "Git operation timed out") from None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=2)

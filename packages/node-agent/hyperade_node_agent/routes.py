@@ -13,6 +13,18 @@ from hyperade_protocol.extensions import extension_query, extension_subpath
 
 PREFIX = "/node/v1/"
 JSON_HEADERS = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+GIT_REMOTE_WRITES = {"push", "pr"}
+_GIT_ACTIONS = {
+    "stage": ("stage_paths", {"paths"}, set()),
+    "unstage": ("unstage_paths", {"paths"}, set()),
+    "discard": ("discard_paths", {"paths"}, {"thread_id"}),
+    "discard/undo": ("undo_discard", {"seq"}, set()),
+    "commit": ("commit_changes", {"message"}, set()),
+    "merge": ("merge_worktree", set(), {"target_branch"}),
+    "merge/abort": ("abort_merge", set(), set()),
+    "push": ("push_branch", set(), {"remote", "set_upstream"}),
+    "pr": ("create_pr", {"title", "body"}, {"base", "draft"}),
+}
 
 
 def number(value, digits=10):
@@ -123,6 +135,34 @@ def _worktrees(app, method, aid, tail, query, body):
     raise AdapterError(400, "invalid_request", "Invalid worktree request")
 
 
+def _git_action(app, method, aid, action, query, body, trusted_remote):
+    if action == "pr/status" and method == "GET":
+        if query.keys() != {"workspace_id"} or body:
+            raise ValueError("Expected workspace_id")
+        name, payload = "pr_status", dict(query)
+    elif action in _GIT_ACTIONS and method == "POST":
+        if action in GIT_REMOTE_WRITES and not trusted_remote:
+            raise AdapterError(403, "git_remote_local_only", "Requires an authenticated local desktop session")
+        name, required, optional = _GIT_ACTIONS[action]
+        payload = json_body(body)
+        required = required | {"workspace_id"}
+        if query or not required <= payload.keys() <= required | optional:
+            raise ValueError("Invalid Git action fields")
+    else:
+        raise AdapterError(404, "not_found", "Unknown Git action")
+    backend = worktree_backend()
+    if not callable(function := getattr(backend, name, None)):
+        raise AdapterError(503, "git_ops_unavailable", "Git write support is not installed")
+    workspace = payload.pop("workspace_id")
+    try:
+        return json_reply(200, app.git_action(backend, aid, workspace, action, function, payload))
+    except backend.GitOpError as exc:
+        code = "git_ops_unavailable" if exc.code == "git_unavailable" else exc.code
+        return json_reply(exc.status, {"error": code, "message": str(exc), **exc.details})
+    except OSError:
+        raise AdapterError(409, "git_failed", "Git operation could not access the workspace") from None
+
+
 def _agent(app, method, parts, query, payload, cached_health, remote=False):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
@@ -164,7 +204,8 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
     raise AdapterError(404, "not_found", "Unknown route")
 
 
-def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None):
+def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
+             trusted_git_remote=False):
     remote = remote_peer is not None
 
     def drop_reply(status, receipt):
@@ -186,6 +227,10 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
         return _worktrees(app, method, parts[1], parts[3:], query, body)
     if len(parts) >= 5 and parts[0] == "agents" and parts[2] == "threads" and parts[4] == "checkpoints":
         return _checkpoints(app, method, parts[1], parts[3], parts[5:], query, body)
+    if len(parts) >= 4 and parts[0] == "agents" and parts[2] == "git":
+        action = "/".join(parts[3:])
+        if action in _GIT_ACTIONS or action == "pr/status":
+            return _git_action(app, method, parts[1], action, query, body, trusted_git_remote and not remote)
     if len(parts) >= 3 and parts[0] == "agents":
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)

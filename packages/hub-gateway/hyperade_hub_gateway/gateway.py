@@ -52,7 +52,7 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
-from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
+from .remote import (GIT_ACTION_ROUTE, JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
                      snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
@@ -63,7 +63,8 @@ logger = logging.getLogger(__name__)
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
     r"(?:health|probe|workspaces|worktrees(?:/[^/]+)?|models|"
-    r"threads(?:/[^/]+(?:/(?:steer|stop|approve|checkpoints(?:/[^/]+/(?:diff|restore))?))?)?|turns|git/(?:summary|diff))|"
+    r"threads(?:/[^/]+(?:/(?:steer|stop|approve|checkpoints(?:/[^/]+/(?:diff|restore))?))?)?|turns|"
+    r"git/(?:summary|diff|stage|unstage|discard(?:/undo)?|commit|merge(?:/abort)?|push|pr(?:/status)?))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status|"
     r"outbox(?:/(?:share|[a-f0-9]{32}))?|download/[a-f0-9]{32})|"
@@ -945,7 +946,14 @@ class Gateway(SetupOnboarding):
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
         worktrees = WORKTREE_ROUTE.fullmatch(suffix)
-        if checkpoints := CHECKPOINT_ROUTE.fullmatch(suffix):
+        if git_action := GIT_ACTION_ROUTE.fullmatch(suffix):
+            if method != ("GET" if git_action[1] == "pr/status" else "POST"):
+                return None, ""
+            if self.demo_mode:
+                if method == "POST":
+                    raise AdapterError(403, "git_actions_disabled_in_demo", "Git writes are disabled in demo mode")
+                return None, ""
+        elif checkpoints := CHECKPOINT_ROUTE.fullmatch(suffix):
             if method != ("POST" if checkpoints[1] == "restore" else "GET"):
                 return None, ""
             if self.demo_mode:

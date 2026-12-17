@@ -8,7 +8,7 @@ import tempfile
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from ipaddress import ip_network
@@ -650,6 +650,30 @@ class NodeApp(AgentManagement):
             raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
         return dict(result, workspace_id=workspace_id)
 
+    def git_action(self, backend, aid, workspace_id, action, function, options):
+        _, root = self._git_workspace(aid, workspace_id)
+        if action == "pr/status":
+            return function(root)
+        self._require_configured(aid)
+        with ExitStack() as gates:
+            gates.enter_context(self._checkpoint_workspace(root))
+            self._require_idle_workspaces(root)
+            # Merge (and its abort) can modify the primary worktree, not just
+            # the selected task worktree. Lock/check both with no blocking.
+            if action in ("merge", "merge/abort"):
+                main = backend.main_worktree(root)
+                if os.path.normcase(main) != os.path.normcase(root):
+                    gates.enter_context(self._checkpoint_workspace(main))
+                    self._require_idle_workspaces(root, main)
+            if action == "discard" and (tid := options.get("thread_id")) is not None:
+                if not isinstance(tid, str) or not tid.strip() or len(tid) > 4096:
+                    raise AdapterError(400, "invalid_request", "Invalid thread ID")
+                adapter = self._adapter(aid)
+                if adapter.get_thread(tid).get("workspace_id") != workspace_id:
+                    raise AdapterError(409, "conflict", "Thread belongs to another workspace")
+                options["thread_id"] = self._turn_key(adapter, tid)[1]
+            return function(root, **options)
+
     def create_workspace(self, adapter_id, payload):
         self._require_configured(adapter_id)
         name, parent_id, git_init = workspace_request(payload)
@@ -787,6 +811,13 @@ class NodeApp(AgentManagement):
         except (AdapterError, OSError, ValueError, AttributeError, KeyError, TypeError):
             return None
 
+    def _require_idle_workspaces(self, *roots):
+        keys = {os.path.normcase(root) for root in roots}
+        with self._checkpoint_lock:
+            if (self._checkpoint_overloaded or self._checkpoint_pending_starts
+                    or any(os.path.normcase(run[1]) in keys for run in self._checkpoint_runs.values())):
+                raise AdapterError(409, "thread_busy", "A workspace turn is active or could not be ruled out")
+
     def _checkpoint_register(self, adapter, tid, turn, root, backend=None, before=None):
         key = (*self._turn_key(adapter, tid), turn)
         with self._checkpoint_lock:
@@ -806,14 +837,9 @@ class NodeApp(AgentManagement):
             return backend.checkpoint_diff(root, tid, seq, render=git_diff.checkpoint_tree_diff)
         self._require_configured(aid)
         with self._checkpoint_workspace(root):
-            with self._checkpoint_lock:
-                if self._checkpoint_overloaded:
-                    raise AdapterError(409, "thread_busy", "Checkpoint activity overflowed; restart the node before restoring")
-                active = (self._checkpoint_pending_starts
-                          or any(os.path.normcase(run[1]) == os.path.normcase(root)
-                                 for run in self._checkpoint_runs.values()))
+            self._require_idle_workspaces(root)
             current = adapter.get_thread(tid)
-            if active or current.get("running"):
+            if current.get("running"):
                 raise AdapterError(409, "thread_busy", "Cannot restore while a workspace turn is running")
             if workspace != current.get("workspace_id"):
                 raise AdapterError(409, "conflict", "Thread workspace changed")
@@ -1044,9 +1070,10 @@ class NodeApp(AgentManagement):
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
-    def request(self, method, target, headers, body):
+    def request(self, method, target, headers, body, *, trusted_git_remote=False):
         """Dispatch a trusted in-process request without HTTP transport authentication."""
-        return dispatch(self, method, *split_target(target), headers, body, cached_health=True)
+        return dispatch(self, method, *split_target(target), headers, body, cached_health=True,
+                        trusted_git_remote=trusted_git_remote)
 
     def _check_media_quota(self, incoming):
         if not is_plain_local(self._media):

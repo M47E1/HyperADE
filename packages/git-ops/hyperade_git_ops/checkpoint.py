@@ -110,6 +110,13 @@ def _protected(name):
     return any(map(sensitive_segment, os.fsdecode(name).replace("\\", "/").split("/")))
 
 
+def _exact_pathspec(raw):
+    # Even a literal directory pathspec matches descendants. Escaping the last
+    # character in a glob pathspec makes Git match just this full name.
+    name = os.fsdecode(raw)
+    return b":(top,glob)" + os.fsencode(name[:-1].replace("[", "\\[") + "\\" + name[-1])
+
+
 def _path(git, name):
     path = git.root
     parts = _parts(name)
@@ -166,11 +173,7 @@ def _capture(git, head):
         exact = []
         for raw in paths:
             _path(git, raw)
-            # A literal Git pathspec for a directory still matches descendants.
-            # Force a glob escape at the end so this matches only the full file name.
-            name = os.fsdecode(raw)
-            escaped = name[:-1].replace("[", "\\[") + "\\" + name[-1]
-            exact.append(b":(top,glob)" + os.fsencode(escaped))
+            exact.append(_exact_pathspec(raw))
         if exact:
             args = folder / "add-paths"
             args.write_bytes(b"\0".join(exact) + b"\0")
@@ -426,11 +429,13 @@ def _apply(git, folder, env, tree, plan):
             temporary.unlink(missing_ok=True)
 
 
-def restore_checkpoint(workspace, thread_id, seq):
+def restore_checkpoint(workspace, thread_id, seq, *, required_kind=None):
     with _LOCK:
         git, head = _open(workspace)
         rows = _rows(git, thread_id) if head else []
         _, target = _find(rows, seq)
+        if required_kind is not None and target["kind"] != required_kind:
+            raise GitOpError(404, "not_found", "Checkpoint not found")
         tree = target["tree"]
         # If capture or persistence fails, never enter the working-tree writer.
         current = _capture(git, head)

@@ -57,6 +57,23 @@ _WORKTREE_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable",
                     "worktree_baseline_unavailable")
 _CHECKPOINT_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
                       "git_ops_unavailable", "invalid_checkpoint", "restore_incomplete", "adapter_retired")
+GIT_ACTION_SUFFIX = r"/agents/[^/]+/git/(stage|unstage|discard(?:/undo)?|commit|merge(?:/abort)?|push|pr(?:/status)?)"
+GIT_ACTION_ROUTE = re.compile(GIT_ACTION_SUFFIX)
+GIT_REMOTE_WRITES = {"push", "pr"}
+_GIT_ACTION_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_output_limit", "git_ops_unavailable",
+                      "dirty_worktree", "target_branch_mismatch", "nothing_to_commit", "merge_conflict",
+                      "no_merge_in_progress", "discard_incomplete", "git_remote_local_only",
+                      "git_actions_disabled_in_demo", "detached_head", "gh_unavailable", "invalid_pr_response",
+                      "adapter_retired", "git_filter_unsupported", "git_auth_required", "merge_owner_mismatch",
+                      "invalid_checkpoint", "invalid_git_output", "restore_incomplete")
+
+
+def _conflict_paths(paths):
+    try:
+        from hyperade_git_ops import action_path_allowed
+    except ImportError:
+        return []  # Keep the error code even without the local projection policy.
+    return [p for p in paths if action_path_allowed(p)]
 
 
 def reply(data, status=200):
@@ -367,17 +384,28 @@ class RemoteNode:
                 worktree = re.fullmatch(PREFIX + r"/agents/[^/]+/worktrees(?:/[^/]+)?", target.partition("?")[0])
                 checkpoint = re.fullmatch(PREFIX + r"/agents/[^/]+/threads/[^/]+/checkpoints(?:/[^/]+/(?:diff|restore))?",
                                           target.partition("?")[0])
+                git_action = GIT_ACTION_ROUTE.fullmatch(target.partition("?")[0].removeprefix(PREFIX))
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
                         if isinstance(value, dict) and (value.get("error") in _PUBLIC_ERRORS
                                 or worktree and value.get("error") in _WORKTREE_ERRORS
-                                or checkpoint and value.get("error") in _CHECKPOINT_ERRORS):
+                                or checkpoint and value.get("error") in _CHECKPOINT_ERRORS
+                                or git_action and value.get("error") in _GIT_ACTION_ERRORS):
                             error = value["error"]
-                            if checkpoint and error == "restore_incomplete":
+                            if (checkpoint or git_action and git_action[1] == "discard/undo") and error == "restore_incomplete":
                                 seq = value.get("pre_restore_seq")
                                 if type(seq) is int and 0 < seq < 10**10:
                                     return reply({"error": error, "pre_restore_seq": seq}, status)
+                            if git_action and status == 409:
+                                if git_action[1] == "merge" and error == "merge_conflict":
+                                    paths = value.get("conflicts")
+                                    if isinstance(paths, list) and len(paths) <= 50:
+                                        return reply({"error": error, "conflicts": _conflict_paths(paths)}, status)
+                                if git_action[1] == "discard" and error == "discard_incomplete":
+                                    seq = value.get("pre_discard_seq")
+                                    if type(seq) is int and 0 < seq < 10**10:
+                                        return reply({"error": error, "pre_discard_seq": seq}, status)
                             if error == "acp_probe_failed":
                                 hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
                                         "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
