@@ -1163,10 +1163,13 @@ class NodeApp(AgentManagement):
             self._closed.set()
             adapters = tuple(self._adapters.values())
             worker = self._probe_thread
-        with self._checkpoint_ready:
-            self._checkpoint_queue.clear()
-            self._checkpoint_ready.notify_all()
-            checkpoint_worker = self._checkpoint_worker
+        checkpoint_worker = None
+        ready = getattr(self, "_checkpoint_ready", None)
+        if ready is not None:
+            with ready:
+                self._checkpoint_queue.clear()
+                ready.notify_all()
+                checkpoint_worker = getattr(self, "_checkpoint_worker", None)
         self.events.close()
         if self.extensions is not None:
             self.extensions.close()
