@@ -1,5 +1,6 @@
 """Node-scoped, expiring read capabilities for existing local artifacts."""
 
+import json
 import os
 import re
 import secrets
@@ -15,6 +16,7 @@ from .policy import MAX_BYTES, TYPES, attachment, response_headers
 
 _NODE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _PREFIX = re.compile(r"/(?:[a-zA-Z0-9_-]+/)+")
+_BLOCKS_BYTES = 256 << 10
 
 
 class ArtifactMissing(Exception):
@@ -190,16 +192,24 @@ class ArtifactStore:
             if role != "assistant" and not (role is None and item.get("type") == "agentMessage"):
                 return item
             projected = dict(item)
-            for key in ("text", "content"):
+            for key in ("text", "content", "blocks"):
                 value = item.get(key)
                 if isinstance(value, str):
                     projected[key] = self.rewrite_markdown(value, url_prefix=url_prefix)
                 elif isinstance(value, list):
-                    projected[key] = [
-                        {**block, "text": self.rewrite_markdown(block["text"], url_prefix=url_prefix)}
-                        if isinstance(block, dict) and isinstance(block.get("text"), str)
-                        else block for block in value
-                    ]
+                    parts = []
+                    remaining = _BLOCKS_BYTES - 2
+                    for block in value:
+                        if isinstance(block, dict) and isinstance(block.get("text"), str):
+                            block = dict(block, text=self.rewrite_markdown(block["text"], url_prefix=url_prefix))
+                        if key == "blocks":
+                            # A capability URL can grow. Keep whole blocks, never half a link.
+                            data = json.dumps(block, ensure_ascii=False, separators=(",", ":")).encode()
+                            remaining -= len(data) + (1 if parts else 0)
+                            if remaining < 0:
+                                break
+                        parts.append(block)
+                    projected[key] = parts
             return projected
 
         def container(value):

@@ -1,15 +1,14 @@
 import { t } from './i18n';
 import { useSyncExternalStore } from 'preact/compat';
-import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
+import { controlTurn, deferredEvents, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import type { FleetSeatsState } from './fleetSeats';
 import type { StreamMessage } from './replyText';
 import { commercial, isAdapterId, tabFromHash } from './types';
 import type {
-  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Tab, ThemeConfig,
+  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
   Thread, ThreadDetail, TurnReceipt,
 } from './types';
-export { visibleMessages } from './replyText';
 
 export const defaultTheme: ThemeConfig = { preset: 'dark', locale: 'auto', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
 
@@ -30,6 +29,47 @@ export interface LiveThread {
   approvals: Approval[];
   dismissed: string[];
   artifacts: Artifact[];
+}
+
+function overlap(snapshot: string, replay: string) {
+  if (snapshot.includes(replay)) return replay.length;
+  // Find the longest overlapping suffix in linear time, even for repeated text.
+  const count = Math.min(snapshot.length, replay.length);
+  const prefix = new Uint32Array(count);
+  for (let i = 1, j = 0; i < count; i++) {
+    while (j && replay[i] !== replay[j]) j = prefix[j - 1];
+    prefix[i] = replay[i] === replay[j] ? ++j : j;
+  }
+  let matched = 0;
+  for (let i = snapshot.length - count; i < snapshot.length; i++) {
+    while (matched && snapshot[i] !== replay[matched]) matched = prefix[matched - 1];
+    if (snapshot[i] === replay[matched]) matched++;
+  }
+  return matched;
+}
+
+export function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: StreamMessage[]) {
+  const rows = history?.filter(row => row.text.trim()) ?? [];
+  if (!prompt && !messages.length) return rows;
+  let lastUser = rows.length - 1;
+  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
+  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
+  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
+  let from = needsPrompt ? rows.length : lastUser + 1;
+  for (const { id, text, replay } of messages) {
+    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === id ||
+      (row.text && (replay ? !row.id && overlap(row.text, replay) > 0 :
+        row.text.startsWith(text) || text.startsWith(row.text)))));
+    if (index < 0) { rows.push({ id, role: 'assistant', text: (replay ?? '') + text }); from = rows.length; }
+    else {
+      const snapshot = rows[index].text;
+      const merged = replay ? snapshot + replay.slice(overlap(snapshot, replay)) + text :
+        text.length > snapshot.length ? text : snapshot;
+      if (merged !== snapshot) rows[index] = { ...rows[index], text: merged };
+      from = index + 1;
+    }
+  }
+  return rows;
 }
 
 const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
@@ -501,11 +541,8 @@ export function connectEvents(epoch: number) {
   const abort = new AbortController();
   const replayReads = new Map<string, Promise<void>>();
   let disconnects = 0;
-  const initialCursor = typeof current.mesh?.event_cursor === 'number'
-    && Number.isSafeInteger(current.mesh.event_cursor) && current.mesh.event_cursor >= 0
-    ? current.mesh.event_cursor : undefined;
   const close = watchEvents((event, replay) => {
-    if (!active()) return;
+    if (!active() || deferredEvents.includes(event.type)) return;
     if (event.type.startsWith('system.update_')) {
       if (current.mesh?.can_check_update && event.node_id === 'hub' && event.adapter_id === 'system')
         window.dispatchEvent(new CustomEvent(event.type, { detail: event.payload }));
@@ -548,7 +585,7 @@ export function connectEvents(epoch: number) {
     }
     if (active()) await recoverThreads(signal);
     return mesh.event_cursor;
-  }, initialCursor);
+  }, current.mesh?.event_cursor);
   return () => { close(); abort.abort(); clearDeltas(); };
 }
 

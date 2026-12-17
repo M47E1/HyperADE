@@ -10,6 +10,7 @@ export const HEADERS = {
   "signature": "X-HyperADE-Signature",
   "session_id": "X-HyperADE-Session-Id",
   "mac": "X-HyperADE-MAC",
+  "event_version": "X-HyperADE-Event-Version",
   "drop_session": "X-HyperADE-Drop-Session",
   "drop_offset": "X-HyperADE-Drop-Offset"
 } as const;
@@ -25,6 +26,7 @@ export const ADAPTER_IDS = ["codex", "agy-acp", "claude-code", "opencode", "gemi
 export const NODE_KINDS = ["host", "ephemeral", "endpoint"] as const;
 export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel"] as const;
 export const SLOT_NODE_KINDS = ["host", "ephemeral", "endpoint", "all"] as const;
+export const EVENT_VERSION = "1b" as const;
 export const EVENT_TYPES = [
   "thread.updated",
   "turn.started",
@@ -37,7 +39,12 @@ export const EVENT_TYPES = [
   "mesh.updated",
   "mesh.peer_paired",
   "system.update_available",
-  "system.update_progress"
+  "system.update_progress",
+  "turn.block",
+  "turn.metrics",
+  "turn.checkpoint",
+  "drop.clip_added",
+  "drop.outbox_updated"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -48,6 +55,8 @@ export const MAX_CHUNK = 16_777_216;
 export const MAX_FILE = 107_374_182_400;
 export const HEARTBEAT_INTERVAL = 15;
 export const DEFAULT_MAX_JSON_BYTES = 1_048_576;
+export const MAX_TOOL_OUTPUT_BYTES = 65_536;
+export const MAX_BLOCKS_BYTES = 262_144;
 
 export type BuiltinAdapterId = typeof ADAPTER_IDS[number];
 export type AdapterId = string;
@@ -127,8 +136,39 @@ export type TurnRequest = {
 };
 export type AdapterCapabilities = { supports_approvals: boolean; supports_artifacts: boolean };
 
+export type ContentBlock =
+  | { kind: "text"; text: string }
+  | { kind: "thinking"; text: string; duration_ms?: number }
+  | { kind: "tool_call"; call_id: string; name: string; summary?: string; status: "running" | "ok" | "error";
+      duration_ms?: number; output?: string; truncated?: boolean }
+  | { kind: "file_change"; path: string; status: "A" | "M" | "D" | "R"; additions?: number; deletions?: number };
+
+export type TurnMeta = {
+  model?: string;
+  effort?: string;
+  duration_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  checkpoint_seq?: number;
+  files_changed?: number;
+  additions?: number;
+  deletions?: number;
+};
+
+export type Message = {
+  id?: string;
+  role: "user" | "assistant" | "system";
+  text: string;
+  blocks?: ContentBlock[];
+  meta?: TurnMeta;
+};
+export type TurnBlock = { turn_id: string } & (
+  | { op: "append"; block: ContentBlock }
+  | { op: "upsert"; block: Extract<ContentBlock, { kind: "tool_call" }> }
+);
+
 type ThreadOptionalEventType = "heartbeat" | "mesh.updated" | "mesh.peer_paired"
-  | "system.update_available" | "system.update_progress";
+  | "system.update_available" | "system.update_progress" | "drop.clip_added" | "drop.outbox_updated";
 
 export type AgentEvent = {
   seq: number;
@@ -138,7 +178,8 @@ export type AgentEvent = {
   payload: Record<string, unknown>;
 } & (
   | { type: ThreadOptionalEventType; thread_id?: string }
-  | { type: Exclude<EventType, ThreadOptionalEventType>; thread_id: string }
+  | { type: "turn.block"; thread_id: string; payload: TurnBlock }
+  | { type: Exclude<EventType, ThreadOptionalEventType | "turn.block">; thread_id: string }
 );
 
 export type DropInitRequest = { name: string; size: number };

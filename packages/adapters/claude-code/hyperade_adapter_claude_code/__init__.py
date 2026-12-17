@@ -10,24 +10,24 @@ from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli,
 from hyperade_adapter_base.probe import probe_auth_status
 from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models
-from hyperade_adapter_base.process import (bounded_lines, close_process_tree, start_process_group,
+from hyperade_adapter_base.process import (stream_prompt, close_process_tree, start_process_group,
                                             terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
-from ._projection import LINE_LIMIT, Projection, blocks, frame, obj, offset, stamp, title, workspace
+from ._projection import LINE_LIMIT, Projection, Reply, frame, obj, offset, parts, stamp, title, workspace
 @dataclass
 class _Turn:
     process: object
     thread: dict
     initial: str
     request_id: str | None
-    turn_id: str
     model: str | None
     effort: str | None
+    blocks: Reply
     cancelled: bool = False
     done: Event = field(default_factory=Event)
     ready: Event = field(default_factory=Event)
     reply: list[str] = field(default_factory=list)
-    partial: dict[int, list[str]] = field(default_factory=dict)
+    partial: dict[tuple[int, str], list[str]] = field(default_factory=dict)
     block: int | None = None
     message_id: str | None = None
 
@@ -89,14 +89,14 @@ class ClaudeCodeAdapter:
             sid = self._aliases.get(thread_id, thread_id)
             return next((alias for alias, target in self._aliases.items() if target == sid), sid)
     def get_thread(self, thread_id):
-        disk = self._disk.read()
+        disk = self._disk.read(self._aliases.get(thread_id, thread_id))
         with self._lock:
             row = self._merged(disk).get(self._aliases.get(thread_id, thread_id))
             if row is None:
                 raise AdapterError(404, "not_found", "Claude Code session not found")
             view = dict(self._view(row), messages=deepcopy(row["messages"]))
-            if (run := self._active.get(row["id"])) and run.reply:
-                view["messages"].append({"role": "assistant", "text": "".join(run.reply)})
+            if (run := self._active.get(row["id"])) and (run.reply or run.blocks):
+                view["messages"].append(run.blocks.message("".join(run.reply), model=run.model, effort=run.effort))
             return view
     def _command(self, key, resume, req):
         exe = require_launch_executable(self._cli if not self._closed else None, self._explicit_cli,
@@ -116,7 +116,7 @@ class ClaudeCodeAdapter:
             raise AdapterError(400, "invalid_request", "Too many attachments")
         paths = [media_descriptor(part)["path"] for part in req.attachments]
         prompt = encode_prompt(prompt_with_files(req.prompt, paths))
-        disk = self._disk.read()
+        disk = self._disk.read(self._aliases.get(req.thread_id, req.thread_id))
         with self._submit:
             return self._start(req, disk, prompt)
     def _start(self, req, disk, prompt):
@@ -147,10 +147,11 @@ class ClaudeCodeAdapter:
         with self._lock:
             closed = self._closed
             if not closed and key not in self._active and key not in self._aliases:
-                run = self._active[key] = _Turn(child, row, key, req.request_id, uuid4().hex, req.model, req.effort)
+                blocks = Reply(self._hub, key, uuid4().hex)
+                run = self._active[key] = _Turn(child, row, key, req.request_id, req.model, req.effort, blocks)
                 self._recent[key] = row
                 reply = {"accepted": True, "status": "running", "thread_id": key,
-                         "turn_id": run.turn_id, "request_id": req.request_id}
+                         "turn_id": blocks.turn_id, "request_id": req.request_id}
                 if req.request_id:
                     self._ledger.put(req.request_id, reply)
                 self._emit(run, "turn.started")
@@ -167,7 +168,7 @@ class ClaudeCodeAdapter:
         raise AdapterError(409, "conflict", "A turn is already running on this session")
     def _emit(self, run, kind, **payload):
         self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial,
-                                 "turn_id": run.turn_id, **payload},
+                                 "turn_id": run.blocks.turn_id, **payload},
                           thread_id=run.thread["id"])
     def _identify(self, run, key):
         old = run.thread["id"]
@@ -179,10 +180,11 @@ class ClaudeCodeAdapter:
         self._aliases[old] = key
         self._active[key] = self._active.pop(old)
         self._recent[key] = self._recent.pop(old)
-        run.thread["id"] = key
+        run.thread["id"] = run.blocks.thread_id = key
         self._emit(run, "thread.updated")
-    def _delta(self, run, text):
-        if isinstance(text, str) and text:
+    def _delta(self, run, kind, text):
+        run.blocks.text(text, kind)
+        if kind == "text" and text:
             run.reply.append(text)
             run.thread["updated_at"] = stamp()
             self._emit(run, "turn.delta", text=text)
@@ -194,64 +196,58 @@ class ClaudeCodeAdapter:
                 run.model = row["model"]
             if isinstance(row.get("session_id"), str) and row["session_id"]:
                 run.ready.set()
+        event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
-            event = obj(row.get("event"))
-            subtype, index = event.get("type"), event.get("index", 0)
+            subtype = event.get("type")
             if subtype == "message_start":
                 run.partial.clear()
-                run.block = None
-                run.message_id = obj(event.get("message")).get("id")
-            elif type(index) is int and subtype in ("content_block_start", "content_block_delta"):
-                part = obj(event.get("content_block" if subtype.endswith("start") else "delta"))
-                if part.get("type") in ("text", "text_delta") and isinstance(text := part.get("text"), str):
-                    run.block = index
-                    run.partial.setdefault(index, []).append(text)
-                    self._delta(run, text)
-        elif kind == "assistant":
-            message = obj(row.get("message"))
-            match = not row.get("parent_tool_use_id") and (not run.message_id or message.get("id") in (run.message_id, None))
-            content = message.get("content")
-            for index, text in blocks(content):
-                if isinstance(content, list) and len(content) == 1 and run.block is not None:
-                    index = run.block
-                prefix = "".join(run.partial.get(index, ())) if match else ""
-                if text.startswith(prefix):
-                    self._delta(run, text[len(prefix):])
-                    if prefix:
-                        run.partial[index] = [text]
+                run.block, run.message_id = None, obj(event.get("message")).get("id")
+            if subtype not in ("content_block_start", "content_block_delta"):
+                return
+            run.block = event.get("index", 0)
+            content = [obj(event.get("content_block") or event.get("delta"))]
+        elif kind in ("assistant", "user"):
+            content = parts(message.get("content"))
         elif kind == "result" and not row.get("is_error") and not run.reply:
-            self._delta(run, row.get("result"))
+            content = parts(row.get("result"))
+        else:
+            content = [row]
+        match = not row.get("parent_tool_use_id") and (not run.message_id or message.get("id") in (run.message_id, None))
+        separator = ""
+        start = run.block if len(content) == 1 and type(run.block) is int else 0
+        for index, part in enumerate(content, start):
+            name = part.get("type")
+            if name not in ("text", "text_delta", "thinking", "thinking_delta"):
+                run.blocks.tool_part(part, row)
+                continue
+            name = name.removesuffix("_delta")
+            if kind == "user" or not isinstance(text := part.get(name), str) or not text:
+                continue
+            chunks = run.partial.setdefault((index, name), [])
+            prefix = "".join(chunks) if kind == "assistant" and match else ""
+            if text.startswith(prefix):
+                suffix = text[len(prefix):]
+                if kind == "stream_event" or prefix:
+                    chunks.append(suffix)
+                elif name == "text":
+                    suffix = separator + suffix
+                self._delta(run, name, suffix)
+                if name == "text":
+                    separator = "\n"
     def _read(self, run, prompt):
-        child, error, input_failed = run.process, None, Event()
-        def write():
-            try:
-                with child.stdin:
-                    child.stdin.write(prompt)
-            except (OSError, ValueError):
-                input_failed.set()
-        def drain():
-            try:
-                with child.stderr:
-                    while child.stderr.read(4096):
-                        pass
-            except OSError:
-                pass
-        writer = Thread(target=write, daemon=True)
-        writer.start()
-        Thread(target=drain, daemon=True).start()
+        child, error = run.process, None
+        def receive(raw):
+            nonlocal error
+            row = frame(raw)
+            with self._lock:
+                if not run.cancelled:
+                    self._frame(run, row)
+            if row.get("type") == "result" and row.get("is_error"):
+                error = "Claude Code reported a turn error"
         try:
-            with child.stdout:
-                for raw in bounded_lines(child.stdout, LINE_LIMIT):
-                    row = frame(raw)
-                    with self._lock:
-                        if not run.cancelled:
-                            self._frame(run, row)
-                    if row.get("type") == "result" and row.get("is_error"):
-                        error = "Claude Code reported a turn error"
-            code = child.wait()
-            writer.join(0.2)
+            code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive)
             error = error or (f"Claude Code exited with status {code}" if code else None)
-            if input_failed.is_set():
+            if failed:
                 error = error or "Could not send prompt to Claude Code"
         except (OSError, ValueError):
             error = "Claude Code stream interrupted"
@@ -268,9 +264,10 @@ class ClaudeCodeAdapter:
             if self._active.get(key) is not run or run.cancelled != cancelled:
                 return
             self._active.pop(key)
+            run.blocks.finish()
             text = "".join(run.reply)
-            if text:
-                run.thread["messages"].append({"role": "assistant", "text": text})
+            if text or run.blocks:
+                run.thread["messages"].append(run.blocks.message(text, model=run.model, effort=run.effort))
             run.thread.update(running=False, updated_at=stamp())
             self._recent[key] = self._recent.pop(key)
             for old in list(self._recent)[:-128]:
@@ -313,7 +310,7 @@ class ClaudeCodeAdapter:
             if not restart:
                 return {"ok": True, "thread_id": run.thread["id"]}
             req = TurnRequest(text, thread_id=run.thread["id"], model=run.model, effort=run.effort)
-            result = self._start(req, self._disk.read(), prompt)
+            result = self._start(req, self._disk.read(req.thread_id), prompt)
             return {"ok": True, "mode": "restart", "thread_id": thread_id, "turn_id": result["turn_id"]}
     def answer_approval(self, *args, **kwargs):
         raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")

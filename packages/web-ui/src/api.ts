@@ -107,8 +107,16 @@ export const readThread = (target: AgentTarget, id: string, signal?: AbortSignal
 export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | 'stop', text?: string, expected_turn_seq?: number) =>
   post<void>(`${threadPath(target, id)}/${action}`, { text, expected_turn_seq });
 
-const eventTypes = ['heartbeat', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress', 'thread.updated', 'turn.started', 'turn.delta', 'turn.approval_required',
-  'turn.artifact', 'turn.completed', 'turn.failed'] as const satisfies readonly AgentEventType[];
+// Consume the cursor for these, but leave the plain-text thread state alone.
+export const deferredEvents: readonly AgentEventType[] = [
+  'turn.block', 'turn.metrics', 'turn.checkpoint', 'drop.clip_added', 'drop.outbox_updated',
+];
+const eventTypes = [
+  ...deferredEvents, 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
+  'thread.updated', 'turn.started', 'turn.delta',
+  'turn.approval_required', 'turn.artifact', 'turn.completed', 'turn.failed',
+] as const satisfies readonly AgentEventType[];
+const cursorOf = (n?: number | void) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 
 /** Read the SSE stream directly: native EventSource does not expose the Hub's comment heartbeats. */
 async function streamEvents(
@@ -167,7 +175,7 @@ export function watchEvents(
   let retry: ReturnType<typeof setTimeout> | undefined;
   let delay = 500;
   let closed = false;
-  let cursor = typeof since === 'number' && Number.isSafeInteger(since) && since >= 0 ? since : undefined;
+  let cursor = cursorOf(since);
   let wakeQueued = false;
 
   async function open(reconnecting: boolean) {
@@ -181,9 +189,7 @@ export function watchEvents(
     try {
       if (reconnecting) {
         const recovered = await recover(attempt.signal);
-        if (cursor === undefined && typeof recovered === 'number' && Number.isSafeInteger(recovered) && recovered >= 0) {
-          cursor = recovered;
-        }
+        cursor ??= cursorOf(recovered);
       }
       attempt.signal.throwIfAborted();
       let replay = reconnecting && cursor !== undefined;

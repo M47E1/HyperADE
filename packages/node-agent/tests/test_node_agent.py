@@ -762,6 +762,31 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual(app.public_key, self.peer["public_key"])
         self.assertEqual(read_private(key), self.seed.hex().encode("ascii"))
 
+    def test_sse_wave_1b_requires_opt_in_and_preserves_replay_cursors(self):
+        app = self.start_server()
+        self.pair(app)
+        session = self.handshake(app)
+        source = EventHub("desk", "codex")
+        types = ["turn.started", "turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added",
+                 "drop.outbox_updated", "turn.delta", "turn.completed"]
+        for kind in types:
+            payload = {"turn_id": "t", "op": "append", "block": {"kind": "text", "text": "ok"}} if kind == "turn.block" else {}
+            app.events.publish("codex", source.publish(kind, payload, thread_id="fixture"))
+        for version, since, expected in [(None, 0, [1, 7, 8]), ("unknown", 1, [7, 8]), ("1b", 1, range(2, 9))]:
+            target = BASE + f"/events?since={since}"
+            headers = sign_session_request(session, "GET", target)
+            if version:
+                headers["X-HyperADE-Event-Version"] = version
+            self.conn.request("GET", target, headers=headers)
+            with self.conn.getresponse() as res:
+                self.assertEqual(res.status, 200)
+                for seq in expected:
+                    self.assertEqual(res.readline(), f"id: {seq}\n".encode())
+                    event = decode_json(res.readline()[6:])
+                    self.assertEqual((event["seq"], event["type"]), (seq, types[seq - 1]))
+                    self.assertEqual(res.readline(), b"\n")
+            self.conn.close()
+
     def test_sse_live_recovery_heartbeat_and_utf8_frame_cap(self):
         app = self.start_server()
         self.pair(app)

@@ -335,6 +335,16 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
             clock.return_value = 13
             self.assertEqual(adapter.get_thread("long")["messages"][-1]["text"], "Appended")
 
+    def test_sampling_gap_never_joins_unrelated_replies(self):
+        adapter, root, _ = self.make_fixture()
+        path = root / "projects" / "sample" / "gap.jsonl"
+        path.parent.mkdir(parents=True)
+        head = {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": "before gap"}]}}
+        path.write_bytes(ndjson(head) + b"x" * (600 << 10) + b"\n" + ndjson(assistant("gap", "m", "Tail")))
+        first, last = adapter.get_thread("gap")["messages"]
+        self.assertEqual(first["blocks"][0]["text"], "before gap")
+        self.assertEqual(last, {"role": "assistant", "text": "Tail"})
+
     def test_malformed_and_oversized_ndjson_then_healthy_result(self):
         def frames(sid):
             return [b"{oops\n", b"\xff\n", b"[]\n", b'{' + b'x' * ((4 << 20) + 10) + b"\n",
@@ -346,6 +356,116 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["Fallback"])
         self.assertNotEqual(initial, events[-1].thread_id)
         self.assertEqual(adapter.get_thread(initial)["id"], events[-1].thread_id)
+
+    def test_thinking_tools_and_read_only_transcript_agree(self):
+        thought = {"type": "thinking", "thinking": "checking", "signature": "hidden-signature"}
+        use = {"type": "tool_use", "id": "u", "name": "Edit",
+               "input": {"file_path": "app.py", "new_string": "hidden-args"}}
+        output = {"type": "tool_result", "tool_use_id": "u", "content": [
+            {"type": "text", "text": '{"access_token":"hidden-output"}\n' + "雪" * 30000},
+        ]}
+        rows = [
+            {"type": "assistant", "message": {"content": [thought, use]}},
+            {"type": "user", "message": {"content": [output]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}},
+        ]
+
+        def frames(sid):
+            return [stream(sid, "content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "check"}),
+                    stream(sid, "content_block_delta", index=0, delta={"type": "thinking_delta", "thinking": "ing"}),
+                    stream(sid, "content_block_start", index=1, content_block=use), *rows, result(sid)]
+
+        adapter, root, _ = self.make_fixture(frames=frames)
+        receipt = adapter.start_turn(TurnRequest(prompt="go"))
+        events = self.events_through(adapter, "turn.completed")
+        payloads = [e.payload for e in events if e.type == "turn.block"]
+        self.assertTrue(all(p["turn_id"] == receipt["turn_id"] for p in payloads))
+        self.assertEqual([p["block"]["status"] for p in payloads if p["op"] == "upsert"], ["running", "ok"])
+        self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["done"])
+        self.assertNotIn("hidden-", str(events))
+        message = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(message["text"], "done")
+        thinking, tool, change, text = message["blocks"]
+        self.assertEqual(thinking, {"kind": "thinking", "text": "checking"})
+        self.assertEqual((tool["call_id"], tool["name"], tool["status"]), ("u", "Edit", "ok"))
+        self.assertTrue(tool["truncated"])
+        self.assertLessEqual(len(tool["output"].encode()), 64 << 10)
+        self.assertIn("[REDACTED]", tool["output"])
+        self.assertEqual(change, {"kind": "file_change", "path": "app.py", "status": "M"})
+        self.assertEqual(text, {"kind": "text", "text": "done"})
+        path = root / "projects" / "sample" / "stored.jsonl"
+        path.parent.mkdir(parents=True)
+        original = b"".join(map(ndjson, rows))
+        path.write_bytes(original)
+        with patch("hyperade_adapter_claude_code._projection.monotonic", return_value=float("inf")):
+            self.assertEqual(adapter.get_thread("stored")["messages"], [message])
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_write_result_and_complete_text_boundaries_in_live_and_disk_messages(self):
+        rows = []
+        for key, info in [("new", {"type": "create"}), ("existing", {"type": "update"}), ("unknown", {})]:
+            use = {"type": "tool_use", "id": key, "name": "Write", "input": {"file_path": key}}
+            output = {"type": "tool_result", "tool_use_id": key, "content": "ok"}
+            rows.extend([{"type": "assistant", "message": {"content": [use]}},
+                         {"type": "user", "message": {"content": [output]}, "toolUseResult": info}])
+        content = [{"type": "text", "text": text} for text in ("", "A", "", "B", "")]
+        rows.append({"type": "assistant", "message": {"content": content}})
+        adapter, root, _ = self.make_fixture(frames=lambda sid: rows + [result(sid)])
+        tid = adapter.start_turn(TurnRequest(prompt="go"))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["A", "\nB"])
+        message = adapter.get_thread(tid)["messages"][-1]
+        self.assertEqual(message["text"], "A\nB")
+        self.assertEqual(message["blocks"][-1], {"kind": "text", "text": "A\nB"})
+        self.assertEqual([b["status"] for b in message["blocks"] if b["kind"] == "file_change"], ["A", "M", "M"])
+        path = root / "projects" / "sample" / "saved.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"".join(map(ndjson, rows)))
+        with patch("hyperade_adapter_claude_code._projection.monotonic", return_value=float("inf")):
+            with patch("hyperade_adapter_base.blocks.redact", side_effect=AssertionError("listing projected a tool")):
+                self.assertIn("saved", [r["id"] for r in adapter.list_threads()["threads"]])
+            self.assertEqual(adapter.get_thread("saved")["messages"], [message])
+
+    def test_empty_text_keeps_streamed_block_indices(self):
+        def frames(sid):
+            content = [{"type": "text", "text": text} for text in ("", "Alpha", "Beta")]
+            return [stream(sid, "content_block_delta", index=1, delta={"type": "text_delta", "text": "Al"}),
+                    {"type": "assistant", "message": {"content": content}}, result(sid)]
+
+        adapter, _, _ = self.make_fixture(frames=frames)
+        adapter.start_turn(TurnRequest(prompt="go"))
+        events = self.events_through(adapter, "turn.completed")
+        self.assertEqual(events[-1].payload["text"], "Alpha\nBeta")
+
+    def test_cancellation_publishes_final_tool_status_before_terminal_event(self):
+        use = {"type": "tool_use", "id": "pending", "name": "Write", "input": {"file_path": "unknown"}}
+        adapter, _, _ = self.make_fixture(hold=True, frames=lambda sid: [
+            {"type": "assistant", "message": {"content": [use]}}, result(sid)])
+        tid = adapter.start_turn(TurnRequest(prompt="go"))["thread_id"]
+        self.events_through(adapter, "turn.block")
+        adapter.steer_or_stop(tid, "stop")
+        events = self.events_through(adapter, "turn.failed")
+        tools = [e.payload["block"] for e in events if e.type == "turn.block"]
+        self.assertEqual([t["status"] for t in tools], ["running", "error"])
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["blocks"], [tools[-1]])
+
+    def test_tool_failure_and_blocks_budget_keep_plain_reply(self):
+        def frames(sid):
+            rows = []
+            for index in range(6):
+                rows.extend([{"type": "tool_use", "id": str(index), "name": "Write", "input": {"file_path": "bad"}},
+                             {"type": "tool_result", "tool_use_id": str(index), "is_error": True,
+                              "content": "x" * 70000}])
+            return [*rows, result(sid)]
+
+        adapter, _, _ = self.make_fixture(frames=frames)
+        tid = adapter.start_turn(TurnRequest(prompt="go"))["thread_id"]
+        self.events_through(adapter, "turn.completed")
+        message = adapter.get_thread(tid)["messages"][-1]
+        self.assertEqual(message["text"], "Hello world")
+        self.assertLessEqual(len(json.dumps(message["blocks"]).encode()), 256 << 10)
+        self.assertEqual(message["blocks"][0]["status"], "error")
+        self.assertNotIn("file_change", [b["kind"] for b in message["blocks"]])
 
     def test_multiple_assistant_blocks_and_unstreamed_message(self):
         def frames(sid):

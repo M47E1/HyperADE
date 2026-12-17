@@ -157,7 +157,7 @@ class NodeEventBus:
                 return
             while len(self._events) == self._events.maxlen or self._bytes + size > 16 << 20:
                 self._bytes -= self._events.popleft()[2]
-            self._events.append((prefix, data, size))
+            self._events.append((prefix, data, size, event.type))
             self._seq, self._bytes = seq, self._bytes + size
             self._condition.notify_all()
 
@@ -165,7 +165,7 @@ class NodeEventBus:
         return (AgentEvent(**wire.decode_json(frame.partition(b"\ndata: ")[2])) if frame else None
                 for frame in self.frames(since_seq, heartbeat_seconds, stop_event))
 
-    def frames(self, since_seq, heartbeat_seconds, stop_event=None, *, stop_when=None):
+    def frames(self, since_seq, heartbeat_seconds, stop_event=None, *, stop_when=None, event_types=None):
         if not 0 < heartbeat_seconds <= TIMEOUT_MAX:
             raise ValueError("Invalid heartbeat interval")
         with self._condition:
@@ -173,15 +173,15 @@ class NodeEventBus:
                 since_seq = self._seq
             if type(since_seq) is not int or not self._seq - len(self._events) <= since_seq <= self._seq:
                 raise AdapterError(409, "event_cursor_out_of_window", "Event cursor is outside the replay window")
-        return self._stream(since_seq, heartbeat_seconds, stop_event, stop_when)
+        return self._stream(since_seq, heartbeat_seconds, stop_event, stop_when, event_types)
 
-    def _stream(self, since_seq, heartbeat_seconds, stop_event, stop_when):
+    def _stream(self, since_seq, heartbeat_seconds, stop_event, stop_when, event_types):
         def stopped():
             return (self._closed or (stop_event is not None and stop_event.is_set())
                     or (stop_when is not None and stop_when()))
 
+        deadline = monotonic() + heartbeat_seconds
         while True:
-            deadline = monotonic() + heartbeat_seconds
             with self._condition:
                 while not stopped() and self._seq <= since_seq:
                     remaining = deadline - monotonic()
@@ -192,11 +192,14 @@ class NodeEventBus:
                 if stopped() or unseen > len(self._events):
                     return
                 event = self._events[-unseen] if unseen else None
-            if event is None:
-                yield None
-            else:
+            if event is not None:
                 since_seq += 1
-                yield event[0] + event[1] + b"\n\n"
+                if event_types is not None and event[3] not in event_types:
+                    if monotonic() < deadline:
+                        continue
+                    event = None
+            yield event[0] + event[1] + b"\n\n" if event else None
+            deadline = monotonic() + heartbeat_seconds
 
     def wake(self):
         with self._condition:

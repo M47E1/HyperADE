@@ -12,7 +12,9 @@ from threading import BoundedSemaphore
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
-from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, HEARTBEAT_INTERVAL, encode_json
+from hyperade_protocol import (
+    DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, encode_json,
+)
 
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
@@ -132,7 +134,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self.server.listener_closed.is_set() or app._sessions.get(session_id) is None
 
         try:
-            frames = app.events.frames(since, HEARTBEAT_INTERVAL, stop_when=revoked)
+            supported = self.headers.get(HEADERS["event_version"]) == EVENT_VERSION
+            frames = app.events.frames(since, HEARTBEAT_INTERVAL, stop_when=revoked,
+                                       event_types=EVENT_TYPES if supported else LEGACY_EVENT_TYPES)
         except AdapterError as exc:
             self.close_connection = True
             return self._json(exc.status, {"error": exc.code})

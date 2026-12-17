@@ -1041,6 +1041,21 @@ class Wave4ATests(unittest.TestCase):
 
 
 class RemoteTests(unittest.TestCase):
+    def test_event_stream_opts_into_wave_1b_and_accepts_legacy_nodes(self):
+        seed, key = generate_keypair()
+        client = RemoteNode({"id": "desk", "public_key": format_public_key(key), "adapters": ["codex"]}, "local", seed)
+        self.addCleanup(client.close)
+        stream = Mock(status=200)
+        stream.headers.get_content_type.return_value = "text/event-stream"
+        source = EventHub("desk", "codex")
+        block = {"turn_id": "t", "op": "append", "block": {"kind": "text", "text": "ok"}}
+        for kind, payload in [("turn.delta", {"delta": "ok"}), ("turn.block", block)]:
+            event = source.publish(kind, payload, thread_id="fixture").to_dict()
+            stream.readline.side_effect = [b"data: " + json.dumps(event).encode() + b"\n", b"\n", b""]
+            with patch.object(client, "_signed", return_value=nullcontext(stream)) as request, patch.object(client, "schedule_adapters"):
+                self.assertEqual(list(client.events(0)), [event])
+                self.assertEqual(request.call_args.args[2]["X-HyperADE-Event-Version"], "1b")
+
     def test_unpair_real_node_drop_status_and_rotate_remote_key(self):
         loopback = ("127.0.0.0/8",)
         local = UnavailableNode()

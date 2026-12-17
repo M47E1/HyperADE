@@ -1,4 +1,5 @@
 import ctypes
+import json
 import os
 import stat
 import subprocess
@@ -232,12 +233,44 @@ class ArtifactTests(unittest.TestCase):
         raw = f"[source]({path.as_posix()}#L2 \"source\")"
         self.assertIn("/artifacts/img/", self.store.rewrite_markdown(raw))
         thread = {"messages": [{"role": "assistant", "content": original}, {"role": "user", "content": original}],
-                  "turns": [{"items": [{"type": "agentMessage", "text": original}]}]}
+                  "turns": [{"items": [{"type": "agentMessage", "text": original,
+                                        "blocks": [{"kind": "text", "text": original}]}]}]}
         projection = self.store.project_thread(thread)
         self.assertEqual(thread["messages"][0]["content"], original)
         self.assertEqual(projection["messages"][1], thread["messages"][1])
         self.assertIn("/artifacts/img/", projection["messages"][0]["content"])
         self.assertIn("/artifacts/img/", projection["turns"][0]["items"][0]["text"])
+        self.assertEqual(projection["turns"][0]["items"][0]["blocks"][0]["text"], active)
+
+    def test_projects_block_links_with_the_same_scope_as_assistant_text(self):
+        original = f"![report](<{self.write('chart.png').as_uri()}>)"
+        blocks = [{"kind": "text", "text": original}, {"kind": "thinking", "text": original},
+                  {"kind": "tool_call", "output": original}]
+        row = {"role": "assistant", "text": original, "blocks": blocks}
+        thread = {"messages": [row, dict(row, role="user")]}
+        projected, user = self.store.project_thread(thread, url_prefix="/preview/")["messages"]
+        self.assertIn("/preview/img/node-a_", projected["text"])
+        self.assertEqual([b["text"] for b in projected["blocks"][:2]], [projected["text"]] * 2)
+        self.assertEqual(projected["blocks"][2]["output"], original)
+        self.assertEqual(user, thread["messages"][1])
+        self.assertEqual(row["blocks"][0]["text"], original)
+        denied = ArtifactStore([]).project_thread(thread)["messages"][0]
+        self.assertIn("[local-path]", denied["blocks"][0]["text"])
+
+    def test_projected_blocks_fit_the_wire_budget_after_link_expansion(self):
+        link = f"![report](<{self.write('report.png').as_uri()}>)"
+        blocks = [{"kind": "thinking", "text": "界" * 87100}, {"kind": "text", "text": link}]
+        row = {"role": "assistant", "text": link, "blocks": blocks}
+
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+        self.assertLessEqual(size(blocks), 256 << 10)
+        prefix = "/" + "preview/" * 150
+        projected = self.store.project_thread({"messages": [row]}, url_prefix=prefix)["messages"][0]
+        self.assertIn(prefix, projected["text"])
+        self.assertEqual(projected["blocks"], blocks[:1])
+        self.assertLessEqual(size(projected["blocks"]), 256 << 10)
 
     def test_redact_mixed_local_paths(self):
         source = (

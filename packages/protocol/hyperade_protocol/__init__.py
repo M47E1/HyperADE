@@ -2,8 +2,8 @@
 
 from .constants import (
     ADAPTER_IDS, CHUNK_SIZE, DEFAULT_ALLOWED_CIDRS, DEFAULT_ICON, DEFAULT_LISTEN,
-    DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, HEADERS, HEARTBEAT_INTERVAL, MAX_CHUNK,
-    MAX_FILE, NODE_KINDS, NODE_TRANSPORTS, ROUTE_PREFIXES, SLOT_NODE_KINDS,
+    DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, MAX_CHUNK,
+    MAX_BLOCKS_BYTES, MAX_FILE, MAX_TOOL_OUTPUT_BYTES, NODE_KINDS, NODE_TRANSPORTS, ROUTE_PREFIXES, SLOT_NODE_KINDS,
 )
 from .extensions import (
     EXT_ID_PATTERN, EXTENSION_TARGETS, MAX_EXT_TELEMETRY_BYTES, MAX_EXT_TELEMETRY_DEPTH, UI_SLOT_KINDS,
@@ -12,12 +12,12 @@ from .extensions import (
 from .types import (
     AdapterCapabilities, AdapterId, AgentEvent, BuiltinAdapterId, CloudflareAccess, DropCancelRequest,
     DropCancelResponse, DropFinishRequest, DropInitRequest, DropInitResponse, DropReceipt,
-    EventType, HandshakeRequest, HandshakeResponse, HubConfig, IngressMode, MeshDiscoverResponse,
+    ContentBlock, EventType, HandshakeRequest, HandshakeResponse, HubConfig, IngressMode, MeshDiscoverResponse, Message,
     MeshPeer, MeshStateResponse, NodeCapabilities, NodeComputeInfo, NodeConfig, NodeEphemeralInfo,
-    NodeKind, NodeTransport, NodesRegistry, PairRequest, PairResponse, ProtocolError, SlotNodeKind, TurnRequest,
+    NodeKind, NodeTransport, NodesRegistry, PairRequest, PairResponse, ProtocolError, SlotNodeKind, TurnBlock, TurnMeta, TurnRequest,
 )
 from .validation import (
-    decode_json, encode_json, validate_adapter_id, validate_agent_event, validate_node_id,
+    decode_json, encode_json, validate_adapter_id, validate_agent_event, validate_content_block, validate_message, validate_node_id,
     validate_nodes_registry, validate_turn_request, validate_turn_seq,
 )
 
@@ -25,8 +25,9 @@ __all__ = [
     "EXT_ID_PATTERN", "EXTENSION_TARGETS", "MAX_EXT_TELEMETRY_BYTES", "MAX_EXT_TELEMETRY_DEPTH", "UI_SLOT_KINDS",
     "ExtensionTelemetryOversized", "validate_ext_id", "validate_ext_telemetry", "validate_extension_manifest",
     "ADAPTER_IDS", "CHUNK_SIZE", "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "DEFAULT_LISTEN",
-    "DEFAULT_MAX_JSON_BYTES", "EVENT_TYPES", "HEADERS", "HEARTBEAT_INTERVAL", "MAX_CHUNK",
-    "MAX_FILE", "NODE_KINDS", "NODE_TRANSPORTS", "ROUTE_PREFIXES", "SLOT_NODE_KINDS",
+    "DEFAULT_MAX_JSON_BYTES", "EVENT_TYPES", "EVENT_VERSION", "HEADERS", "HEARTBEAT_INTERVAL", "LEGACY_EVENT_TYPES", "MAX_CHUNK",
+    "MAX_BLOCKS_BYTES", "MAX_FILE", "MAX_TOOL_OUTPUT_BYTES", "NODE_KINDS", "NODE_TRANSPORTS", "ROUTE_PREFIXES", "SLOT_NODE_KINDS",
+    "ContentBlock", "Message", "TurnBlock", "TurnMeta",
     "AdapterCapabilities", "AdapterId", "AgentEvent",
     "BuiltinAdapterId", "CloudflareAccess", "DropCancelRequest", "DropCancelResponse", "DropFinishRequest",
     "DropInitRequest", "DropInitResponse", "DropReceipt", "EventType", "HandshakeRequest",
@@ -34,5 +35,5 @@ __all__ = [
     "MeshStateResponse", "NodeCapabilities", "NodeComputeInfo", "NodeConfig", "NodeEphemeralInfo",
     "NodeKind", "NodeTransport", "NodesRegistry", "PairRequest", "PairResponse", "ProtocolError", "SlotNodeKind",
     "TurnRequest", "decode_json", "encode_json", "validate_adapter_id", "validate_agent_event", "validate_node_id",
-    "validate_nodes_registry", "validate_turn_request", "validate_turn_seq",
+    "validate_content_block", "validate_message", "validate_nodes_registry", "validate_turn_request", "validate_turn_seq",
 ]

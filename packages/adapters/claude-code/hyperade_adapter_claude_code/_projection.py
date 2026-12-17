@@ -1,13 +1,12 @@
 from collections import deque
 from datetime import datetime, timezone
 from hashlib import sha256
-from itertools import chain, islice
 import os
 from pathlib import Path
-import stat
-from threading import Lock
 from time import monotonic
 from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base.blocks import TurnBlocks, output_text
+from hyperade_adapter_base.transcript import TranscriptIndex, clean, sample_lines
 LINE_LIMIT = 4 << 20
 
 def offset(cursor, limit):
@@ -24,13 +23,38 @@ def frame(raw):
         return {}
 def obj(value):
     return value if isinstance(value, dict) else {}
-def blocks(content):
+def parts(content):
     if isinstance(content, str):
-        yield 0, content
-    elif isinstance(content, list):
-        for index, item in enumerate(map(obj, content)):
-            if item.get("type") == "text" and isinstance(item.get("text"), str):
-                yield index, item["text"]
+        return [{"type": "text", "text": content}]
+    return list(map(obj, content)) if isinstance(content, list) else []
+
+class Reply(TurnBlocks):
+    def __init__(self, *stream):
+        super().__init__(*stream)
+        self.changes = {}
+    def tool_part(self, part, row=None):
+        if part.get("type") == "tool_use":
+            key, name, args = part.get("id"), part.get("name"), obj(part.get("input"))
+            if not isinstance(key, str) or not key or not isinstance(name, str):
+                return
+            path = args.get("file_path") or args.get("notebook_path")
+            self.tool(key, name, summary=args.get("command") or path)
+            if path and name in ("Edit", "MultiEdit", "Write", "NotebookEdit"):
+                self.changes[key] = path, name
+        elif part.get("type") == "tool_result" and isinstance(key := part.get("tool_use_id"), str):
+            failed = part.get("is_error")
+            output = output_text(part.get("content"))
+            self.tool(key, status="error" if failed else "ok", output=output)
+            change = self.changes.pop(key, None)
+            if change and not failed:
+                path, name = change
+                row = row or part
+                result = obj(row.get("toolUseResult") or row.get("tool_use_result"))
+                created = result.get("type") == "create"
+                if "type" not in result:
+                    created = (result["originalFile"] is None if "originalFile" in result
+                               else (output or "").startswith("File created successfully"))
+                self.file(path, "A" if name == "Write" and created else "M")
 def stamp(seconds=None):
     return (datetime.now(timezone.utc) if seconds is None else
             datetime.fromtimestamp(seconds, timezone.utc)).isoformat(timespec="microseconds")
@@ -41,76 +65,52 @@ def workspace(path):
         return None
     key = sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()[:16]
     return {"id": key, "name": Path(path).name or path, "path": path}
-def clean(info, kind):
-    return kind(info.st_mode) and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
-def entries(path, limit):
-    try:
-        if not all(clean(p.lstat(), stat.S_ISDIR) for p in (*reversed(path.parents), path)):
-            return
-        with os.scandir(path) as found:
-            yield from islice(found, limit)
-    except OSError:
-        return
-def session(path):
-    if not all(clean(p.lstat(), stat.S_ISDIR) for p in reversed(path.parents)):
-        return None
-    expected = path.lstat()  # DirEntry.stat has no file identity on Windows.
-    if not clean(expected, stat.S_ISREG):
-        return None
-    with os.fdopen(os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) |
-                          getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as source:
-        opened = os.fstat(source.fileno())
-        if not clean(opened, stat.S_ISREG) or not os.path.samestat(expected, opened):
-            return None
-        head = source.read(64 << 10)
-        lines = head.split(b"\n")
-        if expected.st_size > len(head):
-            offset = max(len(head), expected.st_size - (448 << 10))
-            source.seek(offset - 1)
-            tail = source.read((448 << 10) + 1).split(b"\n")
-            lines = lines[:-1] + tail[1:]
+def session(path, *, detail=True):
+    modified, lines = sample_lines(path, 64 << 10, 448 << 10)
     name, cwd, messages = None, None, deque(maxlen=128)
+    reply, answer = Reply(), ""
     for raw in lines:
+        if not detail and name and cwd:
+            break
+        if raw is None:
+            if reply:
+                messages.append(reply.message(answer))
+            reply, answer = Reply(), ""
+            continue
         row = frame(raw)
         value, role = row.get("cwd"), row.get("type")
         if not cwd and isinstance(value, str) and "\0" not in value and os.path.isabs(value):
             cwd = os.path.normpath(value)
         if role not in ("user", "assistant") or row.get("isSidechain") is True:
             continue
-        text = "\n".join(text for _, text in blocks(obj(row.get("message")).get("content")))
-        if text.strip():
+        if not detail and (name or role != "user"):
+            continue
+        content = parts(obj(row.get("message")).get("content"))
+        text = output_text([p for p in content if p.get("type") == "text" and p.get("text")]) or ""
+        if role == "user" and text.strip():
+            name = name or title(text)
+        if not detail:
+            continue
+        if text.strip() and (role == "user" or answer) and reply:
+            messages.append(reply.message(answer))
+            reply, answer = Reply(), ""
+        if role == "user" and text.strip():
             messages.append({"role": role, "text": text})
-            if role == "user" and name is None:
-                name = title(text)
-    return {"id": path.stem, "title": name or title(""), "messages": list(messages),
-            "running": False, "updated_at": stamp(expected.st_mtime), "cwd": cwd}
+        separator = ""
+        for part in content:
+            kind = part.get("type")
+            if role == "assistant" and kind == "text" and isinstance(piece := part.get("text"), str) and piece:
+                reply.text(separator + piece)
+                separator, answer = "\n", text
+            elif role == "assistant" and kind == "thinking":
+                reply.text(part.get(kind), kind)
+            else:
+                reply.tool_part(part, row)
+    if reply:
+        messages.append(reply.message(answer))
+    item = dict(id=path.stem, title=name or title(""), running=False, updated_at=stamp(modified), cwd=cwd)
+    return dict(item, messages=list(messages)) if detail else item
 
-class Projection:
-    def __init__(self, root):
-        self.root = Path(os.path.abspath(root))
-        self.lock, self.cached, self.expires = Lock(), {}, 0
-    def read(self):
-        with self.lock:
-            if monotonic() < self.expires:
-                return self.cached
-            candidates = []
-            folders = (entries(Path(folder.path), 256) for folder in entries(self.root, 128))
-            for entry in islice(chain.from_iterable(folders), 4096):
-                if not entry.name.endswith(".jsonl"):
-                    continue
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                    if clean(info, stat.S_ISREG):
-                        candidates.append((info.st_mtime_ns, entry.path))
-                except OSError:
-                    continue
-            found = {}
-            for _, path in sorted(candidates, reverse=True)[:96]:
-                try:
-                    item = session(Path(path))
-                    if item is not None:
-                        found.setdefault(item["id"], item)
-                except (OSError, ValueError, OverflowError):
-                    continue
-            self.cached, self.expires = found, monotonic() + 2
-            return found
+class Projection(TranscriptIndex):
+    def read(self, thread_id=None):
+        return self.snapshot(monotonic(), session, thread_id)

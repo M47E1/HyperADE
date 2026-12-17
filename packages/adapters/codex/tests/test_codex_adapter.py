@@ -58,6 +58,7 @@ class FakeCodex:
         self.workspace = workspace
         self.hold = self.drop = self.reject_flags = False
         self.approvals = ()
+        self.notifications, self.history = [], []
         self.delta, self.completion_details, self.reply_override = "Hi", {}, None
         for tid in ("saved-1", "saved-2"):
             self.threads[tid] = self.thread(tid)
@@ -108,7 +109,7 @@ class FakeCodex:
                 elif method == "thread/turns/list":
                     result = {"data": [{"id": "saved-turn", "items": [
                         {"type": "userMessage", "content": [{"type": "text", "text": "Hello"}]},
-                        {"type": "agentMessage", "text": "Hi"},
+                        *self.history, {"type": "agentMessage", "text": "Hi"},
                     ]}], "nextCursor": None}
                 elif method == "thread/start":
                     tid = f"thread-{len(self.threads)}"
@@ -124,6 +125,8 @@ class FakeCodex:
                     tid = p["threadId"]
                     turn = {"id": f"turn-{request}", "status": "inProgress"}
                     send(method="turn/started", params={"threadId": tid, "turn": turn})
+                    for name, fields in self.notifications:
+                        send(method=name, params={"threadId": tid, "turnId": turn["id"], **fields})
                     send(method="item/agentMessage/delta",
                          params={"threadId": tid, "turnId": turn["id"], "delta": self.delta})
                     for i, (approval, wire_id) in enumerate(zip(self.approvals, (17, "18", 19))):
@@ -133,7 +136,8 @@ class FakeCodex:
                         })
                     if not self.hold:
                         send(method="turn/completed", params={
-                            "threadId": tid, "turn": dict(turn, status="completed"), **self.completion_details,
+                            "threadId": tid, "turn": dict(turn, status="completed", items=self.history),
+                            **self.completion_details,
                         })
                     result = {"turn": turn}
                 elif method == "turn/steer":
@@ -304,6 +308,121 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
                 release.set()
             self.assertEqual(adapter.start_turn(req), task.result(timeout=5))
         self.assertEqual(sum(m.get("method") == "turn/start" for m in self.fake.received), 1)
+
+    def test_structured_items_and_thread_history(self):
+        adapter = self.make_adapter()
+        reasoning = {"id": "r", "type": "reasoning", "summary": ["checking"]}
+        command = {"id": "c", "type": "commandExecution", "command": "test --token hidden-input"}
+        done = dict(command, status="completed", exitCode=0, durationMs=25,
+                    aggregatedOutput="Authorization: Bearer hidden-output\n" + "雪" * 30000)
+        patch = {"id": "p", "type": "fileChange", "status": "completed", "changes": [
+            {"path": "old.py", "kind": {"type": "update", "move_path": "new.py"}},
+        ]}
+        self.fake.history = [reasoning, done, patch]
+        self.fake.notifications = [
+            ("item/reasoning/summaryTextDelta", {"itemId": "r", "delta": "checking"}),
+            ("item/completed", {"item": reasoning}),
+            ("item/started", {"item": command}), ("item/completed", {"item": done}),
+            ("item/completed", {"item": patch}),
+        ]
+        receipt = adapter.start_turn(TurnRequest("report"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        payloads = [e.payload for e in events if e.type == "turn.block"]
+        self.assertTrue(all(p["turn_id"] == receipt["turn_id"] for p in payloads))
+        self.assertEqual([p["op"] for p in payloads], ["append", "upsert", "upsert", "append", "append"])
+        thought, start, tool, change, answer = [p["block"] for p in payloads]
+        self.assertEqual(thought, {"kind": "thinking", "text": "checking"})
+        self.assertEqual((start["call_id"], start["status"]), ("c", "running"))
+        self.assertEqual((tool["call_id"], tool["status"], tool["duration_ms"]), ("c", "ok", 25))
+        self.assertEqual(change, {"kind": "file_change", "path": "new.py", "status": "R"})
+        self.assertTrue(tool["truncated"])
+        self.assertIn("[REDACTED]", tool["output"])
+        self.assertLessEqual(len(tool["output"].encode()), 64 << 10)
+        self.assertNotIn("hidden-", str(events))
+        message = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(message["text"], "Hi")
+        self.assertEqual(message["blocks"], [thought, tool, change, answer])
+
+    def test_redaction_precedes_the_output_delta_byte_cap(self):
+        adapter = self.make_adapter()
+        prefix = "x" * (65536 - len("https://user:hidden"))
+        self.fake.notifications = [
+            ("item/commandExecution/outputDelta", {"itemId": "c", "delta": prefix + "https://user:hidden"}),
+            ("item/commandExecution/outputDelta", {"itemId": "c", "delta": "-password@example.test/path\n"}),
+            ("item/completed", {"item": {"id": "c", "type": "commandExecution"}}),
+            ("item/commandExecution/outputDelta", {"itemId": "d", "delta": "ok\nhttps://user:hidden" + "x" * (256 << 10)}),
+            ("item/commandExecution/outputDelta", {"itemId": "d", "delta": "@example.test/"}),
+            ("item/completed", {"item": {"id": "d", "type": "commandExecution"}}),
+        ]
+        adapter.start_turn(TurnRequest("report"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        self.assertNotIn("hidden", str(events))
+        first, second = [e.payload["block"] for e in events if e.type == "turn.block" and e.payload["op"] == "upsert"]
+        self.assertEqual(len(first["output"].encode()), 65536)
+        self.assertTrue(first["truncated"] and second["truncated"])
+        self.assertEqual(second["output"], "ok")
+
+    def test_malformed_terminal_items_do_not_strand_the_turn(self):
+        adapter = self.make_adapter()
+        self.fake.history = [
+            {"id": "bad", "type": "fileChange", "status": "completed", "changes": [None]},
+            {"id": [], "type": "commandExecution", "aggregatedOutput": "hidden-output"},
+            {"id": "ok", "type": "reasoning", "summary": ["checked"]},
+        ]
+        receipt = adapter.start_turn(TurnRequest("check"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        self.assertEqual([e.payload["turn_id"] for e in events if e.type == "turn.completed"], [receipt["turn_id"]])
+        self.assertNotIn("hidden-output", str(events))
+        self.assertIn("checked", str(events))
+        self.assertNotIn(receipt["thread_id"], adapter.active)
+        self.assertEqual(adapter.get_thread(receipt["thread_id"])["messages"][-1]["text"], "Hi")
+
+    def test_tool_only_reply_has_a_plain_summary_not_an_empty_bubble(self):
+        adapter = self.make_adapter()
+        self.fake.history = [{"id": "tool", "type": "commandExecution", "aggregatedOutput": "internal"},
+                             {"id": "next", "type": "userMessage", "content": [{"type": "text", "text": "again"}]},
+                             {"id": "empty", "type": "agentMessage", "text": ""}]
+        rows = adapter.get_thread("saved-1")["messages"]
+        self.assertEqual([row["text"] for row in rows], ["Hello", "tool call × 1", "again", "Hi"])
+        self.assertEqual(rows[1]["blocks"][0]["output"], "internal")
+
+    def test_final_projection_failure_still_completes_once(self):
+        adapter = self.make_adapter()
+        self.fake.history = [{"id": "bad", "type": "reasoning"}]
+        with patch("hyperade_adapter_codex._projection.Items.item", side_effect=RuntimeError("bad item")):
+            receipt = adapter.start_turn(TurnRequest("check"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        terminals = [e for e in events if e.type in ("turn.completed", "turn.failed")]
+        self.assertEqual([(e.type, e.payload["turn_id"]) for e in terminals], [("turn.completed", receipt["turn_id"])])
+
+    def test_file_changes_need_confirmed_success(self):
+        adapter = self.make_adapter()
+        self.fake.history = [{"id": state, "type": "fileChange", "status": state,
+                              "changes": [{"path": state, "kind": "add"}]}
+                             for state in ("inProgress", "failed", "declined", "cancelled", "completed")]
+        receipt = adapter.start_turn(TurnRequest("edit"))
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        changes = [e.payload["block"] for e in events if e.type == "turn.block" and e.payload["block"]["kind"] == "file_change"]
+        self.assertEqual(changes, [{"kind": "file_change", "path": "completed", "status": "A"}])
+        self.assertEqual(adapter.get_thread(receipt["thread_id"])["messages"][-1]["blocks"][0], changes[0])
+
+    def test_split_tool_output_and_message_budget(self):
+        adapter = self.make_adapter()
+        self.fake.notifications = [
+            ("item/commandExecution/outputDelta", {"itemId": "c", "delta": "pass"}),
+            ("item/commandExecution/outputDelta", {"itemId": "c", "delta": "word=hidden-output\nok"}),
+            ("item/completed", {"item": {"id": "c", "type": "commandExecution", "exitCode": 1}}),
+        ]
+        self.fake.history = [{"id": str(n), "type": "mcpToolCall", "tool": "read",
+                              "result": {"content": [{"type": "text", "text": "x" * 65537}]}} for n in range(6)]
+        receipt = adapter.start_turn(TurnRequest("large tools"))
+        event, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.block")
+        self.assertEqual(event.payload["block"]["status"], "error")
+        self.assertEqual(event.payload["block"]["output"], "[REDACTED]\nok")
+        message = adapter.get_thread(receipt["thread_id"])["messages"][-1]
+        self.assertEqual(message["text"], "Hi")
+        self.assertLessEqual(len(json.dumps(message["blocks"]).encode()), 256 << 10)
+        self.assertTrue(message["blocks"][0]["truncated"])
 
     def test_sse_budget_preserves_unicode_delta_and_summarizes_large_completion(self):
         adapter = self.make_adapter()

@@ -7,8 +7,8 @@ import re
 from datetime import date
 from typing import cast
 
-from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES
-from .types import AgentEvent, NodesRegistry, TurnRequest
+from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, MAX_BLOCKS_BYTES, MAX_TOOL_OUTPUT_BYTES
+from .types import AgentEvent, ContentBlock, Message, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _MEDIA_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
@@ -181,6 +181,67 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
     return cast(NodesRegistry, registry)
 
 
+def _counts(row: dict, fields: str) -> None:
+    for key in fields.split():
+        if key not in row:
+            continue
+        value = row[key]
+        if key == "duration_ms" and type(value) is float and math.isfinite(value) and value >= 0:
+            continue
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid {key}")
+
+
+def validate_content_block(value: object) -> ContentBlock:
+    kind = value.get("kind") if isinstance(value, dict) else None
+    if kind in ("text", "thinking"):
+        block = _record(value, kind, "kind text", "duration_ms" if kind == "thinking" else "")
+        if not isinstance(block["text"], str):
+            raise ValueError("invalid block text")
+    elif kind == "tool_call":
+        block = _record(value, kind, "kind call_id name status", "summary duration_ms output truncated")
+        _text(block["call_id"], "call_id")
+        _text(block["name"], "name")
+        if block["status"] not in ("running", "ok", "error"):
+            raise ValueError("invalid tool status")
+        if not isinstance(block.get("summary", ""), str) or type(block.get("truncated", False)) is not bool:
+            raise ValueError("invalid tool summary or truncation flag")
+        output = block.get("output", "")
+        if not isinstance(output, str) or len(output.encode()) > MAX_TOOL_OUTPUT_BYTES:
+            raise ValueError("invalid tool output")
+    elif kind == "file_change":
+        block = _record(value, kind, "kind path status", "additions deletions")
+        _text(block["path"], "path")
+        if block["status"] not in ("A", "M", "D", "R"):
+            raise ValueError("invalid file status")
+    else:
+        raise ValueError("unknown content block")
+    _counts(block, "duration_ms additions deletions")
+    return cast(ContentBlock, block)
+
+
+def validate_message(value: object) -> Message:
+    message = _record(value, "message", "role text", "id blocks meta")
+    if message["role"] not in ("user", "assistant", "system") or not isinstance(message["text"], str):
+        raise ValueError("invalid message")
+    if "id" in message:
+        _text(message["id"], "message ID")
+    if "blocks" in message:
+        blocks = message["blocks"]
+        if not isinstance(blocks, list) or len(encode_json(blocks)) > MAX_BLOCKS_BYTES:
+            raise ValueError("invalid message blocks")
+        for block in blocks:
+            validate_content_block(block)
+    if "meta" in message:
+        counts = "duration_ms input_tokens output_tokens checkpoint_seq files_changed additions deletions"
+        meta = _record(message["meta"], "meta", "", "model effort " + counts)
+        _counts(meta, counts)
+        for key in ("model", "effort"):
+            if key in meta:
+                _text(meta[key], key)
+    return cast(Message, message)
+
+
 def validate_agent_event(value: object) -> AgentEvent:
     event = _record(value, "event", "seq ts node_id adapter_id type payload", "thread_id")
     ts = _text(event["ts"], "UTC timestamp", _UTC)
@@ -193,10 +254,19 @@ def validate_agent_event(value: object) -> AgentEvent:
         raise ValueError("unknown event type")
     if "thread_id" in event or event["type"] not in (
         "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
+        "drop.clip_added", "drop.outbox_updated",
     ):
         _text(event.get("thread_id"), "thread_id")
     if not isinstance(event["payload"], dict):
         raise ValueError("payload must be an object")
+    if event["type"] == "turn.block":
+        payload = _record(event["payload"], "turn.block", "turn_id op block")
+        _text(payload["turn_id"], "turn_id")
+        if payload["op"] not in ("append", "upsert") or len(encode_json([payload["block"]])) > MAX_BLOCKS_BYTES:
+            raise ValueError("invalid turn.block operation or size")
+        block = validate_content_block(payload["block"])
+        if payload["op"] == "upsert" and block["kind"] != "tool_call":
+            raise ValueError("Only tool calls can be upserted")
     return cast(AgentEvent, event)
 
 

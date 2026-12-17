@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
-from threading import Lock
+from threading import Event, Lock, Thread
 
 from .protocol import AdapterError
 
@@ -38,6 +38,36 @@ def bounded_lines(pipe, limit):
         elif not raw.endswith(b"\n"):
             while (raw := pipe.readline(65536)) and not raw.endswith(b"\n"):
                 pass
+
+
+def stream_prompt(child, prompt, limit, receive):
+    """Pump all three pipes concurrently so a CLI can stream before it finishes reading."""
+    input_failed = Event()
+
+    def write():
+        try:
+            with child.stdin:
+                child.stdin.write(prompt)
+        except (OSError, ValueError):
+            input_failed.set()
+
+    def drain():
+        try:
+            with child.stderr:
+                while child.stderr.read(4096):
+                    pass
+        except OSError:
+            pass
+
+    writer = Thread(target=write, daemon=True)
+    writer.start()
+    Thread(target=drain, daemon=True).start()
+    with child.stdout:
+        for raw in bounded_lines(child.stdout, limit):
+            receive(raw)
+    code = child.wait()
+    writer.join(0.2)
+    return code, input_failed.is_set()
 
 
 def spawn_kwargs():

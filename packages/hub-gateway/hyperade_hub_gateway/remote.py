@@ -27,6 +27,8 @@ from hyperade_mesh_auth import (
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_protocol import (
     ADAPTER_IDS,
+    EVENT_VERSION,
+    HEADERS,
     NodeCapabilities,
     NodeComputeInfo,
     decode_json,
@@ -421,7 +423,8 @@ class RemoteNode:
     def events(self, since):
         target = PREFIX + "/events" + (f"?since={since}" if since is not None else "")
         try:
-            with self._signed("GET", target, {"Accept": SSE}, None, pool=False) as response:
+            headers = {"Accept": SSE, HEADERS["event_version"]: EVENT_VERSION}
+            with self._signed("GET", target, headers, None, pool=False) as response:
                 if response.status == 409:
                     raise CursorReset()
                 if response.status != 200 or _media(response) != SSE:

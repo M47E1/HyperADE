@@ -5,17 +5,20 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from adapter_fixtures import PipeProcess, until, write_json
 from hyperade_adapter_acp import ACP_PRESETS, AcpAdapter, load_custom_acp_presets
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+from hyperade_protocol import validate_agent_event, validate_message
 
 
 class Peer:
     def __init__(self):
         self.args, self.inbox, self.hold, self.ask = [], [], False, False
         self.reject, self.serial, self.image = True, 0, None
+        self.updates = []
+        self.reply = "Reply"
 
     def spawn(self, argv, **options):
         self.args.append(argv)
@@ -46,9 +49,12 @@ class Peer:
                     for c, vals in (("model", ("first", "second")), ("thought_level", ("low", "high")))
                 ]}
             elif kind == "session/prompt":
-                send(method="session/update", params={"sessionId": tid, "update": {
-                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Reply"},
-                }})
+                for update in self.updates:
+                    send(method="session/update", params={"sessionId": tid, "update": update})
+                if self.reply:
+                    send(method="session/update", params={"sessionId": tid, "update": {
+                        "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": self.reply},
+                    }})
                 if self.ask:
                     options = [{"kind": "allow_once", "optionId": "yes", "name": "Yes"}]
                     if self.reject:
@@ -67,12 +73,12 @@ class Peer:
 
 
 class AcpTests(AdapterContractMixin, unittest.TestCase):
-    def make_adapter(self):
+    def make_adapter(self, **kwargs):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.peer = Peer()
-        return self.adapter()
+        return self.adapter(**kwargs)
 
     def adapter(self, **kwargs):
         return AcpAdapter(adapter_id="opencode", display_name="Fixture ACP", cli_name="fixture",
@@ -168,6 +174,100 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                     self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported"))
                     self.assertEqual(sum(row.get("method") == "session/prompt" for row in self.peer.inbox), 1)
                 adapter.close()
+
+    def test_structured_updates_and_live_message(self):
+        adapter = self._wire_adapter()
+        self.peer.hold = True
+        self.peer.updates = [
+            {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "checking"}},
+            {"sessionUpdate": "tool_call", "toolCallId": "abc", "kind": "edit", "title": "edit api_key=hidden-input"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "abc", "status": "completed", "content": [
+                {"type": "content", "content": {"type": "text", "text": "password=hidden-output\n" + "界" * 30000}},
+                {"type": "diff", "path": "test.py", "oldText": "before", "newText": "after"},
+            ]},
+        ]
+        receipt = adapter.start_turn(TurnRequest("work"))
+        events = self._contract_events(adapter, 0, 5, lambda e: e.type == "turn.block")
+        for event in events:
+            validate_agent_event(event.to_dict())
+        self.assertTrue(all(e.payload["turn_id"] == receipt["turn_id"] for e in events))
+        self.assertEqual([e.payload["op"] for e in events], ["append", "upsert", "upsert", "append", "append"])
+        thought, start, tool, change, reply = [e.payload["block"] for e in events]
+        self.assertEqual(thought, {"kind": "thinking", "text": "checking"})
+        self.assertEqual(start["status"], "running")
+        self.assertEqual((tool["name"], tool["call_id"], tool["status"]), ("edit", "abc", "ok"))
+        self.assertTrue(tool["truncated"])
+        self.assertLessEqual(len(tool["output"].encode()), 65536)
+        self.assertIn("[REDACTED]", tool["output"])
+        self.assertEqual(change, {"kind": "file_change", "path": "test.py", "status": "M"})
+        tid = receipt["thread_id"]
+        message = validate_message(adapter.get_thread(tid)["messages"][-1])
+        self.assertEqual(message["text"], "Reply")
+        self.assertEqual(message["blocks"], [thought, tool, change, reply])
+        self.assertNotIn("hidden-", str(self._contract_events(adapter, 0, events[-1].seq)))
+        adapter.steer_or_stop(tid, "stop")
+        self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1], message)
+        reopened = self.adapter()
+        self.addCleanup(reopened.close)
+        with patch("hyperade_adapter_base.blocks.redact", side_effect=AssertionError("listing projected a tool")):
+            self.assertIn(tid, reopened.store.timestamps())
+            self.assertEqual(reopened.list_threads()["threads"][0]["preview"], "Reply")
+        self.assertEqual(reopened.get_thread(tid)["messages"][-1], message)
+
+    def test_late_locations_reuse_kind_and_cancel_closes_pending_tools(self):
+        adapter = self._wire_adapter()
+        self.peer.hold = True
+        self.peer.updates = [
+            {"sessionUpdate": "tool_call", "toolCallId": "remove", "kind": "delete"},
+            {"sessionUpdate": "tool_call", "toolCallId": "edit", "kind": "edit"},
+            {"sessionUpdate": "tool_call_update", "toolCallId": "remove", "status": "completed",
+             "locations": [{"path": "gone.py"}]},
+        ]
+        tid = adapter.start_turn(TurnRequest("work"))["thread_id"]
+        self._contract_events(adapter, 0, 5, lambda e: e.type == "turn.block")
+        adapter.steer_or_stop(tid, "stop")
+        done, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        events = self._contract_events(adapter, 0, done.seq)
+        last = [e.payload["block"] for e in events if e.type == "turn.block"][-1]
+        self.assertEqual((last["call_id"], last["status"]), ("edit", "error"))
+        removed, pending, change, _ = adapter.get_thread(tid)["messages"][-1]["blocks"]
+        self.assertEqual(removed["status"], "ok")
+        self.assertEqual(pending, last)
+        self.assertEqual(change, {"kind": "file_change", "path": "gone.py", "status": "D"})
+
+    def test_native_history_without_tool_only_reply_stays_aligned(self):
+        store = Mock()
+        adapter = self.make_adapter(history_store=store)
+        self.addCleanup(adapter.close)
+        store.list_workspaces.return_value = [{"id": "fixture", "path": str(self.root)}]
+        store.read.return_value = ([], 0)
+        self.peer.reply = ""
+        self.peer.updates = [{"sessionUpdate": "agent_thought_chunk", "content": {"text": "checking"}}]
+        tid = adapter.start_turn(TurnRequest("first"))["thread_id"]
+        done, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        first = {"role": "user", "text": "first"}
+        store.read.return_value = ([first], 1)
+        self.peer.reply, self.peer.updates = "Reply", []
+        adapter.start_turn(TurnRequest("second", thread_id=tid))
+        self._contract_events(adapter, done.seq, 1, lambda e: e.type == "turn.completed")
+        store.read.return_value = ([first, {"role": "user", "text": "second"},
+                                   {"role": "assistant", "text": "Reply"}], 2)
+        rows = adapter.get_thread(tid)["messages"]
+        self.assertEqual([m["text"] for m in rows], ["first", "", "second", "Reply"])
+        self.assertEqual(rows[1]["blocks"], [{"kind": "thinking", "text": "checking"}])
+
+    def test_tool_updates_respect_message_budget(self):
+        adapter = self._wire_adapter()
+        self.peer.updates = [{"sessionUpdate": "tool_call", "toolCallId": str(n), "title": "run",
+                              "status": "failed", "rawOutput": "x" * 70000} for n in range(6)]
+        tid = adapter.start_turn(TurnRequest("work"))["thread_id"]
+        self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.completed")
+        row = adapter.get_thread(tid)["messages"][-1]
+        self.assertEqual(row["text"], "Reply")
+        self.assertLessEqual(len(json.dumps(row["blocks"]).encode()), 256 << 10)
+        self.assertEqual(row["blocks"][0]["status"], "error")
+        self.assertTrue(row["blocks"][0]["truncated"])
 
     def test_models_restart_and_persistence(self):
         adapter = self._contract_adapter()

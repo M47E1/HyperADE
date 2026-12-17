@@ -27,7 +27,12 @@
         "mesh.updated",
         "mesh.peer_paired",
         "system.update_available",
-        "system.update_progress"
+        "system.update_progress",
+        "turn.block",
+        "turn.metrics",
+        "turn.checkpoint",
+        "drop.clip_added",
+        "drop.outbox_updated"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
@@ -35,8 +40,74 @@
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress"]}
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated"]}
     }
   },
-  "else": {"required": ["thread_id"]}
+  "else": {"required": ["thread_id"]},
+  "allOf": [{
+    "if": {"properties": {"type": {"const": "turn.block"}}},
+    "then": {"properties": {"payload": {"$ref": "#/$defs/turnBlock"}}}
+  }],
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "name": {"type": "string", "minLength": 1},
+    "contentBlock": {
+      "oneOf": [
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "text"],
+          "properties": {"kind": {"const": "text"}, "text": {"type": "string"}}
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "text"],
+          "properties": {
+            "kind": {"const": "thinking"}, "text": {"type": "string"}, "duration_ms": {"type": "number", "minimum": 0}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "call_id", "name", "status"],
+          "properties": {
+            "kind": {"const": "tool_call"}, "call_id": {"$ref": "#/$defs/name"}, "name": {"$ref": "#/$defs/name"},
+            "summary": {"type": "string"}, "status": {"enum": ["running", "ok", "error"]},
+            "duration_ms": {"type": "number", "minimum": 0}, "truncated": {"type": "boolean"},
+            "output": {"type": "string", "maxLength": 65536, "description": "Redacted, at most 64 KiB UTF-8."}
+          }
+        },
+        {
+          "type": "object", "additionalProperties": false, "required": ["kind", "path", "status"],
+          "properties": {
+            "kind": {"const": "file_change"}, "path": {"$ref": "#/$defs/name"},
+            "status": {"enum": ["A", "M", "D", "R"]},
+            "additions": {"$ref": "#/$defs/count"}, "deletions": {"$ref": "#/$defs/count"}
+          }
+        }
+      ]
+    },
+    "turnBlock": {
+      "type": "object", "additionalProperties": false, "required": ["turn_id", "op", "block"],
+      "properties": {
+        "turn_id": {"$ref": "#/$defs/name"}, "op": {"enum": ["append", "upsert"]},
+        "block": {"$ref": "#/$defs/contentBlock"}
+      },
+      "if": {"properties": {"op": {"const": "upsert"}}},
+      "then": {"properties": {"block": {"properties": {"kind": {"const": "tool_call"}}}}}
+    },
+    "turnMeta": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "model": {"$ref": "#/$defs/name"}, "effort": {"$ref": "#/$defs/name"},
+        "duration_ms": {"type": "number", "minimum": 0}, "input_tokens": {"$ref": "#/$defs/count"},
+        "output_tokens": {"$ref": "#/$defs/count"}, "checkpoint_seq": {"$ref": "#/$defs/count"},
+        "files_changed": {"$ref": "#/$defs/count"}, "additions": {"$ref": "#/$defs/count"},
+        "deletions": {"$ref": "#/$defs/count"}
+      }
+    },
+    "message": {
+      "type": "object", "additionalProperties": false, "required": ["role", "text"],
+      "properties": {
+        "id": {"$ref": "#/$defs/name"}, "role": {"enum": ["user", "assistant", "system"]}, "text": {"type": "string"},
+        "blocks": {"type": "array", "items": {"$ref": "#/$defs/contentBlock"}, "description": "At most 256 KiB serialized UTF-8."},
+        "meta": {"$ref": "#/$defs/turnMeta"}
+      }
+    }
+  }
 }

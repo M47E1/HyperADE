@@ -10,6 +10,7 @@ from typing import ClassVar
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
+from hyperade_adapter_base.blocks import TurnBlocks, output_text
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, plain_executable
 from hyperade_adapter_base.probe import ERROR, LOGIN, READY, login_required, missing, receipt, stop_probe_on
 from hyperade_adapter_base.local import LocalThreads, adapter_data, approval_choice, thread_page, thread_summary
@@ -85,10 +86,45 @@ class _ActiveTurn:
     id: str
     model: str | None
     effort: str | None
+    blocks: TurnBlocks
     parts: list[str] = field(default_factory=list)
+    kinds: dict[str, str] = field(default_factory=dict)
+    changes: dict[str, dict[str, str]] = field(default_factory=dict)
     done: Event = field(default_factory=Event)
     stopping: bool = False
     error: AdapterError | None = None
+
+    def message(self, *, final=False):
+        text = "".join(self.parts)
+        return self.blocks.message(text.strip() if final else text, model=self.model, effort=self.effort)
+
+    def tool(self, update):
+        key = update.get("toolCallId")
+        if not isinstance(key, str) or not key:
+            return
+        content = update.get("content")
+        if update.get("kind"):
+            self.kinds[key] = update["kind"]
+        kind, title = self.kinds.get(key), update.get("title")
+        status = {"completed": "ok", "failed": "error"}.get(update.get("status"), "running")
+        self.blocks.tool(key, kind or title, status, summary=title,
+                         output=output_text(content) or output_text(update.get("rawOutput")),
+                         duration_ms=update.get("durationMs"))
+        changes = self.changes.setdefault(key, {})
+        action = {"edit": "M", "delete": "D", "move": "R"}.get(kind)
+        if action:
+            for location in update.get("locations") or ():
+                if isinstance(location, dict) and isinstance(path := location.get("path"), str):
+                    changes[path] = action
+        for part in content if isinstance(content, list) else ():
+            if isinstance(part, dict) and part.get("type") == "diff" and isinstance(path := part.get("path"), str):
+                changes[path] = "D" if part.get("newText", "") is None else "A" if part.get("oldText", "") is None else "M"
+        if status == "ok":
+            for path, action in changes.items():
+                self.blocks.file(path, action)
+        if status != "running":
+            del self.changes[key]
+            self.kinds.pop(key, None)
 
 
 class AcpAdapter:
@@ -183,24 +219,34 @@ class AcpAdapter:
         if catalog := _catalog(config):
             self.model_cache = catalog
 
-    def _detail(self, tid, rows, stamp):
+    def _detail(self, tid, *, summary=False):
         with self.lock:
+            record = self.local_store.record(tid, summary=summary) if self.local_store else None
+            if self.local_store:
+                rows, stamp = (record["messages"], record["stamp"]) if record else (None, 0)
+            else:
+                rows, stamp = self.store.read(tid)
             session, active = self.sessions.get(tid), self.active.get(tid)
             if session is None and rows is None:
                 raise AdapterError(404, "not_found", "Unknown ACP session")
-            rows = rows or []
+            rows = list(rows or ())
             if session:
-                live = list(session["messages"])
-                if active and active.parts:
-                    live.append({"role": "assistant", "text": "".join(active.parts)})
-                overlap = 0
-                for disk, local in zip(rows[session["anchor"]:], live):
-                    if disk != local:
+                live = list(session["messages"]) if summary else deepcopy(session["messages"])
+                if active and (active.parts or active.blocks):
+                    live.append(active.message())
+                # Native text histories may omit an entire tool-only reply.
+                pos = session["anchor"]
+                merged = []
+                for local in live:
+                    if pos < len(rows) and (rows[pos]["role"], rows[pos]["text"]) == (local["role"], local["text"]):
+                        merged.append(rows[pos] | local)
+                        pos += 1
+                    elif local["role"] == "assistant" and not local["text"] and local.get("blocks"):
+                        merged.append(local)
+                    else:
                         break
-                    overlap += 1
-                rows.extend(dict(row) for row in live[overlap:])
+                rows = rows[:session["anchor"]] + merged + rows[pos:] + live[len(merged):]
                 stamp = max(stamp, session["stamp"])
-            record = self.local_store.record(tid) if self.local_store and not session else None
             workspace = session["workspace"] if session else record["workspace"] if record else None
             result = thread_summary(tid, rows, stamp, workspace, bool(active and active.conn.alive))
             result["pending_approvals"] = [deepcopy(payload) for thread, _, _, payload in self.permissions.values()
@@ -212,14 +258,12 @@ class AcpAdapter:
         with self.lock:
             for tid, session in self.sessions.items():
                 stamps[tid] = max(stamps.get(tid, 0), session["stamp"])
-        return thread_page(stamps, self.get_thread, cursor, limit)
+        return thread_page(stamps, lambda tid: self._detail(tid, summary=True), cursor, limit)
 
     def get_thread(self, thread_id):
         if not isinstance(thread_id, str):
             raise AdapterError(404, "not_found", "Unknown ACP session")
-        with self.lock:
-            rows, stamp = self.store.read(thread_id)
-            return self._detail(thread_id, rows, stamp)
+        return self._detail(thread_id)
 
     def start_turn(self, req):
         req = normalize_turn_request(req)
@@ -308,7 +352,8 @@ class AcpAdapter:
             model = (_option(config, "model").get("currentValue")
                      or (models.get("currentModelId") if isinstance(models, dict) else None))
             effort = _option(config, "thought_level").get("currentValue")
-            run = self.active[tid] = _ActiveTurn(conn, turn, req.model or model, req.effort or effort)
+            run = self.active[tid] = _ActiveTurn(conn, turn, req.model or model, req.effort or effort,
+                                                TurnBlocks(self.events, tid, turn))
             session["messages"].append({"role": "user", "text": req.prompt.strip()})
             session["stamp"] = time()
             self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
@@ -327,10 +372,19 @@ class AcpAdapter:
             active = self.active.get(tid)
             if self.closed or not active or active.conn is not conn or kind not in UPDATES:
                 return
-            delta = (update.get("content") or {}).get("text")
-            if kind == "agent_message_chunk" and isinstance(delta, str):
-                active.parts.append(delta)
-            self.events.publish("turn.delta", dict(update, delta=delta, turn_id=active.id), thread_id=tid)
+            if kind in ("agent_message_chunk", "agent_thought_chunk"):
+                content = update.get("content")
+                delta = content.get("text") if isinstance(content, dict) else None
+                if kind == "agent_message_chunk" and isinstance(delta, str):
+                    active.parts.append(delta)
+                active.blocks.text(delta, "text" if kind == "agent_message_chunk" else "thinking")
+                payload = dict(update, delta=delta)
+            else:
+                active.tool(update)
+                # Keep the legacy update signal, not native inputs or unredacted results.
+                payload = {"sessionUpdate": kind, "toolCallId": update.get("toolCallId"),
+                           "status": update.get("status"), "delta": None}
+            self.events.publish("turn.delta", dict(payload, turn_id=active.id), thread_id=tid)
 
     def _lost(self, conn):
         with self.lock:
@@ -361,8 +415,12 @@ class AcpAdapter:
             self._cancel_permissions(tid)
             self.active.pop(tid)
             session = self.sessions[tid]
-            if text := "".join(run.parts).strip():
-                session["messages"].append({"role": "assistant", "text": text})
+            if self.closed:
+                run.blocks.hub = None
+            run.blocks.finish()
+            message = run.message(final=True)
+            if message["text"] or "blocks" in message:
+                session["messages"].append(message)
             session["stamp"] = time()
             if self.local_store:
                 base, _ = self.local_store.read(tid)

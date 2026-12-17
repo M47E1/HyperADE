@@ -18,6 +18,7 @@ from hyperade_protocol.listeners import BorrowedListener
 
 THREAD_OPTIONAL_EVENTS = (
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
+    "drop.clip_added", "drop.outbox_updated",
 )
 
 
@@ -176,9 +177,9 @@ class SchemaTests(unittest.TestCase):
     def test_python_and_typescript_constants_agree(self):
         source = (PACKAGE / "ts" / "index.ts").read_text(encoding="utf-8")
         for name in (
-            "HEADERS", "ROUTE_PREFIXES", "ADAPTER_IDS", "EVENT_TYPES", "DEFAULT_LISTEN",
+            "HEADERS", "ROUTE_PREFIXES", "ADAPTER_IDS", "EVENT_TYPES", "EVENT_VERSION", "DEFAULT_LISTEN",
             "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "CHUNK_SIZE", "MAX_CHUNK",
-            "MAX_FILE", "HEARTBEAT_INTERVAL", "DEFAULT_MAX_JSON_BYTES",
+            "MAX_FILE", "HEARTBEAT_INTERVAL", "DEFAULT_MAX_JSON_BYTES", "MAX_TOOL_OUTPUT_BYTES", "MAX_BLOCKS_BYTES",
             "NODE_KINDS", "NODE_TRANSPORTS", "SLOT_NODE_KINDS",
         ):
             with self.subTest(constant=name):
@@ -331,6 +332,8 @@ class ValidationTests(unittest.TestCase):
     def test_valid_agent_events(self):
         for event_type in p.EVENT_TYPES:
             value = {**event(), "type": event_type}
+            if event_type == "turn.block":
+                value["payload"] = {"turn_id": "t", "op": "append", "block": {"kind": "text", "text": "hi"}}
             with self.subTest(event_type=event_type):
                 self.assertEqual(p.validate_agent_event(value), value)
         for event_type in THREAD_OPTIONAL_EVENTS:
@@ -341,6 +344,38 @@ class ValidationTests(unittest.TestCase):
             for thread_id in (None, ""):
                 with self.subTest(event_type=event_type, thread_id=thread_id), self.assertRaises(ValueError):
                     p.validate_agent_event(dict(value, thread_id=thread_id))
+
+    def test_wave_1b_blocks_and_optional_meta(self):
+        self.assertTrue({"turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added", "drop.outbox_updated"}
+                        <= set(p.EVENT_TYPES))
+        message = {"role": "assistant", "text": "ok"}
+        self.assertEqual(p.validate_message(message), message)
+        blocks = [
+            {"kind": "thinking", "text": "checking", "duration_ms": 5},
+            {"kind": "tool_call", "call_id": "c", "name": "run", "status": "ok", "output": "x" * 65536},
+            {"kind": "file_change", "status": "R", "path": "new.txt", "additions": 0},
+            {"kind": "text", "text": "ok"},
+        ]
+        meta = {"model": "test", "effort": "high", "duration_ms": 10, "input_tokens": 1, "output_tokens": 2,
+                "checkpoint_seq": 3, "files_changed": 1, "additions": 0, "deletions": 1}
+        rich = dict(message, blocks=blocks, meta=meta)
+        self.assertEqual(p.validate_message(rich), rich)
+        self.assertEqual(set(meta), p.TurnMeta.__optional_keys__)
+        self.assertEqual(p.Message.__required_keys__, {"role", "text"})
+        for block in blocks:
+            payload = {"turn_id": "t", "op": "upsert" if "call_id" in block else "append", "block": block}
+            value = dict(event(), type="turn.block", payload=payload)
+            self.assertEqual(p.validate_agent_event(value), value)
+        for patch in ({"op": "replace"}, {"op": "upsert"}, {"turn_id": ""}, {"block": {"kind": "unknown"}},
+                      {"op": "upsert", "block": blocks[0]}, {"op": "upsert", "block": blocks[2]},
+                      {"op": "upsert", "block": dict(blocks[1], call_id="")},
+                      {"block": dict(blocks[0], duration_ms=True)}, {"block": dict(blocks[1], status="finished")},
+                      {"block": dict(blocks[1], output="界" * 21846)}, {"block": dict(blocks[2], status="U")}):
+            with self.assertRaises(ValueError):
+                p.validate_agent_event(dict(value, payload=payload | patch))
+        for patch in ({"text": None}, {"meta": {"files_changed": -1}}, {"blocks": blocks * 4}):
+            with self.assertRaises(ValueError):
+                p.validate_message(rich | patch)
 
     def test_rejects_malformed_events(self):
         for changes in (

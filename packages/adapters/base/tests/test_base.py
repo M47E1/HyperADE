@@ -1,3 +1,4 @@
+import json
 import threading
 import unittest
 from concurrent.futures import Future
@@ -9,6 +10,53 @@ from hyperade_adapter_base import (
     CAPABILITY_KEYS, AdapterContractMixin, AdapterError, EventHub,
     IdempotencyLedger, TurnRequest, normalize_turn_request, strict_json_loads,
 )
+from hyperade_adapter_base.blocks import TurnBlocks, redact
+
+
+class BlockTests(unittest.TestCase):
+    def test_credentials_and_independent_tool_updates(self):
+        text = ('KEY=value\nAuthorization: Bearer hidden-1\n{"api_key": "hidden-2"}\n'
+                'AUTHORIZATION: ApiKey hidden-7\r\nAuthorization: Token hidden-8\n'
+                'Authorization: Digest username="hidden", nonce="hidden", response="hidden"\n'
+                'secret="hidden 3" password=hidden-4 --token hidden-5 AWS_SECRET_ACCESS_KEY=hidden-6\n'
+                'Cookie: session=hidden; another=hidden\n'
+                'sk-hidden-token-123 ghp_hiddenToken https://user:hidden@example.test https://:hidden@example.test')
+        safe = redact(text)
+        self.assertNotIn("hidden", safe)
+        self.assertIn("KEY=value", safe)
+        blocks = TurnBlocks()
+        blocks.tool("first", "run", summary=text)
+        blocks.tool("second", "read")
+        blocks.tool("second", status="ok", output=text)
+        blocks.tool("first", status="error", output="界" * 30000)
+        first, second = blocks.message("")["blocks"]
+        self.assertEqual(first["status"], "error")
+        self.assertEqual(first["summary"], safe)
+        self.assertEqual(first["output"], "界" * (65536 // 3))
+        self.assertTrue(first["truncated"])
+        self.assertEqual(second, {"kind": "tool_call", "call_id": "second", "name": "read",
+                                  "status": "ok", "output": safe})
+
+    def test_single_character_chunks_share_one_json_wrapper(self):
+        stream = TurnBlocks()
+        text = '雪"\\\n' * 8000
+        for char in text:
+            stream.text(char, "thinking")
+        stream.text("ok")
+        self.assertEqual(stream.items, [{"kind": "thinking", "text": text}, {"kind": "text", "text": "ok"}])
+        stream.text("x" * (256 << 10))
+        self.assertEqual(len(json.dumps(stream.items, ensure_ascii=False).encode()), 256 << 10)
+
+    def test_utf8_and_json_escape_budget_is_per_message(self):
+        blocks = TurnBlocks()
+        blocks.text("![report](")
+        blocks.text("file)")
+        blocks.text('雪"\\\n' * 70000, "thinking")
+        message = blocks.message("![report](file)")
+        self.assertEqual(message["blocks"][0]["text"], message["text"])
+        self.assertLessEqual(len(json.dumps(message["blocks"], ensure_ascii=False).encode()), 256 << 10)
+        self.assertGreater(len(message["blocks"][1]["text"]), 10000)
+        self.assertEqual(TurnBlocks().message("plain"), {"role": "assistant", "text": "plain"})
 
 
 class DummyAdapter:

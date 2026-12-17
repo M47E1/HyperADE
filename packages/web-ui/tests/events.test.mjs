@@ -52,6 +52,22 @@ test('SSE heartbeat formats extend idle time without moving the replay cursor', 
   assert.deepEqual(urls, ['/api/events', '/api/events?since=1']);
 });
 
+test('Wave 1B turn and threadless Drop events pass the SSE allowlist without admitting unknown types', async t => {
+  const seen = [];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => (link = stream(signal)).response);
+  t.after(watchEvents(e => seen.push(e), () => {}, async () => {}));
+  await settle();
+  const payload = { turn_id: 't', op: 'append', block: { kind: 'thinking', text: 'check' } };
+  const types = ['turn.block', 'turn.metrics', 'turn.checkpoint', 'drop.clip_added', 'drop.outbox_updated'];
+  const rows = types.map((type, i) => ({ ...event(i + 1, type, i ? {} : payload),
+    ...(type.startsWith('drop.') && { thread_id: undefined }) }));
+  await link.send(frame(100, 'turn.unknown') + rows.map(row => 'data: ' + JSON.stringify(row) + '\n\n').join(''));
+  await settle();
+  assert.deepEqual(seen.map(row => row.type), types);
+  assert.deepEqual(seen[0].payload, payload);
+});
+
 test('mesh events add and remove peers from the live snapshot without a reload', async t => {
   Object.assign(globalThis, { location: { hash: '#topology', origin: 'http://example.test' } });
   t.after(() => { delete globalThis.location; });
@@ -237,6 +253,60 @@ test('a rejected cursor resumes from the snapshot event_cursor returned by recov
   await link.send(frame(951, 'turn.approval_required', { request_id: 'ap-951' }));
   await settle();
   assert.deepEqual(replays, [[951, 'turn.approval_required', true]]);
+});
+
+test('structured events advance the cursor without splitting frames or expiring pending approvals', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let link, paint;
+  const urls = [];
+  Object.assign(globalThis, {
+    location: { hash: '', origin: 'http://example.test' },
+    requestAnimationFrame: fn => { paint = fn; return 1; },
+    cancelAnimationFrame: () => {},
+  });
+  t.after(() => {
+    for (const name of ['location', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
+  });
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    if (url.startsWith('/api/events')) {
+      urls.push(url);
+      return (link = stream(signal)).response;
+    }
+    if (url === '/api/mesh/state') return Response.json({ nodes: [{ id: 'local', adapters: ['codex'] }] });
+    return Response.json({ id: 'thread', messages: [] });
+  });
+  const state = await loadState('wave 1b');
+  await state.refreshMesh();
+  const key = state.threadKey({ node: 'local', adapter: 'codex' }, 'thread');
+  const current = () => state.getThreadState(state.getState(), key);
+  const epoch = state.getState().epoch;
+  t.after(state.connectEvents(epoch));
+  await settle();
+  let writes = 0;
+  t.after(state.subscribeState(() => writes++));
+  const block = { turn_id: 't', op: 'append', block: { kind: 'text', text: 'x' } };
+  await link.send(Array.from({ length: 200 }, (_, i) =>
+    frame(2 * i + 1, 'turn.delta', { delta: 'x' }) + frame(2 * i + 2, 'turn.block', block)).join(''));
+  await settle();
+  assert.equal(writes, 0);
+  paint();
+  assert.equal(writes, 1);
+  assert.equal(current().messages[0].text, 'x'.repeat(200));
+  const readAt = state.eventVersion();
+  await link.send(frame(401, 'turn.block', block) + frame(402, 'turn.metrics') + frame(403, 'turn.checkpoint') +
+    frame(404, 'drop.clip_added') + frame(405, 'drop.outbox_updated'));
+  await settle();
+  assert.equal(writes, 1);
+  state.saveDetail(key, { messages: [], pending_approvals: [{ request_id: 'pending' }] }, readAt, epoch);
+  assert.equal(current().approvals[0].request_id, 'pending');
+  await link.end();
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(urls.at(-1), '/api/events?since=405');
+  const toolOnly = { role: 'assistant', text: '', blocks: [{ kind: 'thinking', text: 'check' }] };
+  const answer = { role: 'assistant', text: 'answer' };
+  assert.deepEqual(state.visibleMessages([toolOnly, answer], undefined, []), [answer]);
 });
 
 test('tokens share one frame update, flush before approvals, and reconnect refreshes mesh and detail', async t => {

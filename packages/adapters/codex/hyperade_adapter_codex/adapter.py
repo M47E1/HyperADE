@@ -27,6 +27,7 @@ from hyperade_adapter_base.media import IMAGE_MIMES, media_descriptor, prompt_wi
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 
+from ._projection import Items, messages
 from .rpc import MAX_LINE, RpcConnection
 
 APPROVALS = {
@@ -107,6 +108,7 @@ class CodexAdapter:
         self.connect_lock, self.state_lock, self.submit_lock = Lock(), Lock(), Lock()
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self.active, self.approvals, self.finished = {}, {}, OrderedDict()
+        self.turn_items = {}
         self.pages, self.generation, self.workspace_ids = {}, 0, {}
         roots = workspace_roots if workspace_roots is not None else os.environ.get("CODEX_WORKSPACE_ROOTS", "").split(os.pathsep)
         self.roots = tuple(os.path.abspath(p) for p in roots if p)
@@ -323,16 +325,9 @@ class CodexAdapter:
             if exc.code != "unsupported":
                 raise
             turns = conn.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
-        messages = []
-        for turn in turns:
-            for item in turn.get("items", []):
-                if item["type"] == "userMessage":
-                    text = "\n".join(part["text"] for part in item["content"] if part["type"] == "text")
-                    messages.append({"role": "user", "text": text})
-                elif item["type"] == "agentMessage":
-                    messages.append({"role": "assistant", "text": item["text"]})
+        rows = [message for turn in turns for message in messages(turn)]
         with self.state_lock:
-            return dict(self._summary(thread), messages=messages, pending_approvals=deepcopy([
+            return dict(self._summary(thread), messages=rows, pending_approvals=deepcopy([
                 row[3] for row in self.approvals.values() if row[1] == thread_id and row[0].alive
             ]))
 
@@ -453,6 +448,7 @@ class CodexAdapter:
     def _started(self, conn, tid, turn):
         if (conn.identity, tid, turn) not in self.finished and self.active.get(tid) != (conn, turn):
             self.active[tid] = (conn, turn)
+            self.turn_items[tid] = Items(self.events, tid, turn)
             self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
             self._updated(tid)
 
@@ -463,8 +459,20 @@ class CodexAdapter:
         self.finished[key] = None
         if len(self.finished) > 512:
             self.finished.popitem(last=False)
+        # Project any final-only items; don't relay raw tool inputs or outputs.
+        native = payload.get("turn")
+        remaining = None
+        if isinstance(native, dict) and "items" in native:
+            native = dict(native)
+            remaining = native.pop("items")
+            payload = dict(payload, turn=native)
         if self.active.get(tid) == (conn, turn):
             del self.active[tid]
+            items = self.turn_items.pop(tid)
+            if isinstance(remaining, list):
+                for item in remaining:
+                    items.project(item)
+            items.blocks.finish()
         for req, entry in list(self.approvals.items()):
             if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
                 del self.approvals[req]
@@ -485,6 +493,8 @@ class CodexAdapter:
                 with self.state_lock:
                     if self.closed or not conn.alive:
                         return
+                    if self.active.get(tid) == (conn, p.get("turnId")):
+                        self.turn_items[tid].delta("text", p.get("itemId"), payload["delta"])
                     self.events.publish("turn.delta", payload, thread_id=tid)
             return
         with self.state_lock:
@@ -503,6 +513,14 @@ class CodexAdapter:
                         self._updated(tid)
             elif method == "turn/started" and tid:
                 self._started(conn, tid, _receipt_field(p, "turn", "id"))
+            elif method.startswith("item/") and self.active.get(tid) == (conn, p.get("turnId")):
+                items = self.turn_items[tid]
+                if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                    items.delta("thinking", p.get("itemId"), p.get("delta"))
+                elif method == "item/commandExecution/outputDelta":
+                    items.output(p.get("itemId"), p.get("delta"))
+                elif method in ("item/started", "item/completed"):
+                    items.project(p.get("item"), started=method == "item/started")
             elif method == "turn/completed" and tid:
                 turn = _receipt_field(p, "turn", "id")
                 status = _receipt_field(p, "turn", "status")
@@ -539,6 +557,7 @@ class CodexAdapter:
                     return
                 self.closed = True
                 self.active.clear()
+                self.turn_items.clear()
                 self.approvals.clear()
             if self.conn:
                 self.conn.close()

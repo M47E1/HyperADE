@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 from tempfile import NamedTemporaryFile
 from threading import Event, RLock
@@ -13,13 +14,25 @@ from time import time
 from uuid import uuid4
 
 from hyperade_drop import is_plain_local
-from hyperade_protocol import validate_adapter_id, validate_node_id
+from hyperade_protocol import validate_adapter_id, validate_message, validate_node_id
 
+from .blocks import TurnBlocks
 from .events import EventHub, IdempotencyLedger, strict_json_loads
 from .protocol import AdapterError
 from .workspaces import WorkspaceCatalog
 
 MAX_RECORD = 8 << 20
+
+
+def _local_message(message):
+    if "blocks" not in message:
+        return message
+    if not isinstance(message["blocks"], list):
+        raise ValueError("Message blocks must be a list")
+    blocks = TurnBlocks()
+    for block in message["blocks"]:
+        blocks.add(block)
+    return validate_message(dict(message, blocks=blocks.items))
 
 
 class LocalThreads:
@@ -35,7 +48,7 @@ class LocalThreads:
     def _file(self, tid):
         return self.path / (hashlib.sha256(tid.encode()).hexdigest() + ".json")
 
-    def _read(self, path):
+    def _read(self, path, *, summary=False):
         try:
             info = path.lstat()
             if info.st_nlink != 1 or not is_plain_local(path, file=True):
@@ -51,21 +64,26 @@ class LocalThreads:
                     and isinstance(row["messages"], list)
                     and all(m["role"] in ("user", "assistant") and isinstance(m["text"], str)
                             for m in row["messages"])):
+                if summary:
+                    row["messages"] = [{"role": m["role"], "text": m["text"]} for m in row["messages"]]
+                else:
+                    row["messages"] = [_local_message(m) for m in row["messages"]]
                 return row
         except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
             pass
         return None
 
-    def record(self, tid):
+    def record(self, tid, *, summary=False):
         try:
-            return self._read(self._file(tid)) if isinstance(tid, str) else None
+            return self._read(self._file(tid), summary=summary) if isinstance(tid, str) else None
         except ValueError:
             return None
 
     def timestamps(self):
         if not is_plain_local(self.path):
             return {}
-        return {row["id"]: row["stamp"] for p in self.path.glob("*.json") if (row := self._read(p))}
+        return {row["id"]: row["stamp"] for p in self.path.glob("*.json")
+                if re.fullmatch("[0-9a-f]{64}", p.stem) and (row := self._read(p, summary=True))}
 
     def read(self, tid):
         row = self.record(tid)
@@ -84,7 +102,8 @@ class LocalThreads:
             if os.path.lexists(target) and (not is_plain_local(target, file=True) or target.lstat().st_nlink != 1):
                 return False
             # Keep recent history when the projection reaches its disk budget.
-            messages = row["messages"]
+            messages = [_local_message(m) for m in row["messages"]]
+            row = dict(row, messages=messages)
             data = json.dumps(row, ensure_ascii=False).encode()
             while len(data) > MAX_RECORD and messages:
                 messages = messages[max(1, len(messages) // 2):]
@@ -96,7 +115,7 @@ class LocalThreads:
                 stream.write(data)
             os.replace(staged, target)
             return True
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, KeyError):
             return False
         finally:
             if staged is not None:
@@ -171,10 +190,13 @@ class LocalAdapter:
         return self.refresh_executable(explicit=explicit_path)
 
     def get_thread(self, tid):
+        return self._detail(tid)
+
+    def _detail(self, tid, *, summary=False):
         if not isinstance(tid, str):
             raise AdapterError(404, "not_found", "Unknown thread")
         with self.lock:
-            row = self.rows.get(tid) or self.store.record(tid)
+            row = self.rows.get(tid) or self.store.record(tid, summary=summary)
             if row is None:
                 raise AdapterError(404, "not_found", "Unknown thread")
             messages = list(row["messages"])
@@ -183,9 +205,12 @@ class LocalAdapter:
             return thread_summary(tid, messages, row["stamp"], row["workspace"], bool(run))
 
     def list_threads(self, *, cursor=None, limit=40):
+        def summary(tid):
+            return self.get_thread(tid) if tid in self.rows else self._detail(tid, summary=True)
+
         with self.lock:
             stamps = self.store.timestamps() | {tid: row["stamp"] for tid, row in self.rows.items()}
-            return thread_page(stamps, self.get_thread, cursor, limit)
+            return thread_page(stamps, summary, cursor, limit)
 
     def _prepare(self, req):
         tid = req.thread_id or uuid4().hex

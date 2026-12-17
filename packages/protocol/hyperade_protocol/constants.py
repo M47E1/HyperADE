@@ -10,6 +10,7 @@ HEADERS = {
     "signature": "X-HyperADE-Signature",
     "session_id": "X-HyperADE-Session-Id",
     "mac": "X-HyperADE-MAC",
+    "event_version": "X-HyperADE-Event-Version",
     "drop_session": "X-HyperADE-Drop-Session",
     "drop_offset": "X-HyperADE-Drop-Offset"
 }
@@ -25,7 +26,8 @@ ADAPTER_IDS = ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kim
 NODE_KINDS = ("host", "ephemeral", "endpoint")
 NODE_TRANSPORTS = ("loopback", "lan", "tailscale", "reverse_tunnel")
 SLOT_NODE_KINDS = ("host", "ephemeral", "endpoint", "all")
-EVENT_TYPES = (
+EVENT_VERSION = "1b"
+LEGACY_EVENT_TYPES = (
     "thread.updated",
     "turn.started",
     "turn.delta",
@@ -39,6 +41,16 @@ EVENT_TYPES = (
     "system.update_available",
     "system.update_progress",
 )
+EVENT_TYPES = LEGACY_EVENT_TYPES + (
+    "turn.block",
+    "turn.metrics",
+    "turn.checkpoint",
+    "drop.clip_added",
+    "drop.outbox_updated",
+)
+
+MAX_TOOL_OUTPUT_BYTES = 64 << 10
+MAX_BLOCKS_BYTES = 256 << 10
 
 DEFAULT_LISTEN = "0.0.0.0:18089"
 DEFAULT_ALLOWED_CIDRS = ("127.0.0.0/8", "100.64.0.0/10")
