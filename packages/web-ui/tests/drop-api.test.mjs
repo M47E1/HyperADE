@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiUrl } from './load.mjs';
+import { apiUrl, i18n, moduleUrl, routeApiUrl } from './load.mjs';
 
-const { uploadInChunks, DropInterrupted, DROP_CANCEL } = await import(apiUrl);
+const { uploadInChunks, DropInterrupted, DROP_CANCEL } = await import(routeApiUrl);
 const file = new File(['abcdef'], 'sample.txt');
 const id = 'ab'.repeat(16);
 const node = 'desk';
@@ -101,4 +101,46 @@ test('terminal chunk 4xx cancels once and does not offer a dead session', async 
   const calls = mock(t, action => action === 'init' ? session : action === 'cancel' ? { ok: true } : new Response(null, { status: 413 }));
   await assert.rejects(uploadInChunks(node, file, new AbortController().signal, () => {}), /413/);
   assert.deepEqual(calls, ['init', 'chunk', 'cancel']);
+});
+
+test('both queue views translate stored statuses at render time and keep server messages verbatim', async t => {
+  const queue = await import(await moduleUrl('drop.ts', {
+    './api': apiUrl, './routeApi': routeApiUrl,
+    './state': 'data:text/javascript,export const getState=()=>({epoch:0}),beginWrite=()=>()=>{},subscribeState=()=>{};',
+  }));
+  const raw = 'Receiver: {error} $&';
+  let starts = 0, cancels = 0;
+  mock(t, (action, init) => {
+    if (action === 'init') {
+      switch (++starts) {
+        case 1: return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+        case 2: return session;
+        case 3: return Response.json({ message: raw }, { status: 403 });
+        case 4: throw new DropInterrupted(id);
+      }
+    }
+    if (action === 'chunk') return { ...session, ok: true, received: Number(init.headers.get('X-HyperADE-Drop-Offset')) + init.body.size };
+    if (action === 'finish') throw new TypeError('finish reply lost');
+    if (action === 'cancel') return ++cancels === 1 ? Response.json({ message: raw }, { status: 409 }) : { ok: true };
+    assert.fail(action);
+  });
+  queue.enqueue(node, node, [file, file, file, file, file], 0);
+  await queue.cancel(queue.getQueue()[1], 0);
+  await queue.cancel(queue.getQueue()[0], 0);
+  await new Promise(resolve => setImmediate(resolve));
+  const rows = queue.getQueue();
+  assert.deepEqual(rows.map(row => row.message), [
+    { key: 'localStop' }, { key: 'notStarted' }, { key: 'uncertain' }, raw, { key: 'interrupted' },
+  ]);
+  await queue.cancel(rows[4], 0);
+  const failedCancel = queue.getQueue()[4];
+  assert.deepEqual(failedCancel.message, { key: 'cancelUnknown', params: { error: raw } });
+  await queue.cancel(failedCancel, 0);
+  const cancelled = queue.getQueue()[4];
+  for (const locale of ['en', 'zh-CN']) {
+    await i18n.setLocale(locale);
+    assert.deepEqual(rows.map(queue.jobMessage), [i18n.t('localStop'), i18n.t('notStarted'), i18n.t('uncertain'), raw, i18n.t('interrupted')]);
+    assert.equal(queue.jobMessage(failedCancel), i18n.t('cancelUnknown', { error: raw }));
+    assert.equal(queue.jobMessage(cancelled), i18n.t('cancelAck'));
+  }
 });

@@ -74,11 +74,16 @@ class BundleBudgetTests(unittest.TestCase):
             "shared": {"file": "shared.js"},
             "src/views/TopologyView.tsx": {"file": "TopologyView.js", "imports": ["shared", "index.html"],
                                           "dynamicImports": ["unrelated"]},
+            "src/DesktopBoard.tsx": {"file": "DesktopBoard.js", "css": ["board.css"]},
             "src/MobileHome.tsx": {"file": "MobileHome.js", "imports": [graph, "index.html"]},
             "src/DesktopCloud.tsx": {"file": "DesktopCloud.js", "css": ["cloud.css"], "imports": [graph]},
+            "src/i18n/zh-CN.ts": {"file": "zh-CN.js"},
             graph: {"name": "meshGraph", "file": "meshGraph-hash.js", "imports": ["shared"]},
             "unrelated": {"file": "unrelated.js"},
         }
+        for locale in ("en", "zh-CN"):
+            for scope in ("shell", "board", "mesh"):
+                self.manifest[f"src/i18n/{scope}/{locale}.ts"] = {"file": f"{scope}-{locale}.js"}
         for chunk in self.manifest.values():
             for name in [chunk["file"], *chunk.get("css", [])]:
                 (self.dist / name).write_text("90000" if name == "unrelated.js" else "1000", encoding="ascii")
@@ -95,17 +100,21 @@ class BundleBudgetTests(unittest.TestCase):
     def test_static_imports_and_shared_css_count_once_per_layout(self):
         findings, output = self.check()
         self.assertEqual(findings, [])
-        for total in ("3,000", "4,000", "6,000", "7,000"):
+        for total in ("3,000", "4,000", "8,000", "9,000", "10,000"):
             self.assertIn(f"(gzip): {total} bytes", output)
         self.assertNotIn("unrelated.js", output)
 
     def test_each_layout_enforces_strict_budget_including_css_and_shared_graph(self):
+        views = [f"{locale} {view}" for locale in ("en", "zh-CN")
+                 for view in ("DesktopBoard", "MobileHome", "DesktopCloud")]
         for name, size, labels in (
-                ("MobileHome.js", 56439, []),
-                ("MobileHome.js", 56440, ["MobileHome"]),
-                ("cloud.css", 55440, ["DesktopCloud"]),
-                ("meshGraph-hash.js", 56440, ["MobileHome", "DesktopCloud"]),
-                ("TopologyView.js", 58440, ["Default-route", "MobileHome", "DesktopCloud"])):
+                ("MobileHome.js", 53439, []),
+                ("MobileHome.js", 53440, ["zh-CN MobileHome"]),
+                ("cloud.css", 52440, ["zh-CN DesktopCloud"]),
+                ("board-en.js", 54440, ["en DesktopBoard"]),
+                ("zh-CN.js", 53440, views[3:]),
+                ("meshGraph-hash.js", 54440, ["en MobileHome", "en DesktopCloud", "zh-CN MobileHome", "zh-CN DesktopCloud"]),
+                ("TopologyView.js", 58440, ["Default-route", *views])):
             with self.subTest(name=name, size=size):
                 path = self.dist / name
                 path.write_text(str(size), encoding="ascii")
@@ -118,6 +127,11 @@ class BundleBudgetTests(unittest.TestCase):
     def test_missing_graph_is_not_a_smaller_budget(self):
         del self.manifest["_meshGraph-hash.js"]
         with self.assertRaisesRegex(ValueError, "meshGraph"):
+            self.check()
+
+    def test_missing_chinese_core_is_not_a_smaller_budget(self):
+        del self.manifest["src/i18n/zh-CN.ts"]
+        with self.assertRaisesRegex(ValueError, "zh-CN"):
             self.check()
 
 

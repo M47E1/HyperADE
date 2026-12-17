@@ -1,5 +1,5 @@
+import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
-import { errorText } from '../api';
 import { isNative, pickExecutable } from '../native';
 import { refreshMesh, useStore } from '../state';
 import { probeLabel } from '../types';
@@ -13,16 +13,16 @@ export default function AgentManagerModal({ nodeId, close }: { nodeId: string; c
   const [selected, setSelected] = useState(nodeId);
   const node = nodes.find(n => n.id === selected) ?? nodes[0];
   const [tab, setTab] = useState<'builtin' | 'custom'>('builtin');
-  return <Modal title="管理 Agent" close={close}>
-    <label class="field"><span>目标节点</span><select value={node?.id ?? ''} onChange={e => setSelected(e.currentTarget.value)}>
+  return <Modal title={t('manageAgents')} close={close}>
+    <label class="field"><span>{t('targetNode')}</span><select value={node?.id ?? ''} onChange={e => setSelected(e.currentTarget.value)}>
       {nodes.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
     </select></label>
-    <div class="row wrap" role="group" aria-label="Agent 类型">
-      <button type="button" aria-pressed={tab === 'builtin'} onClick={() => setTab('builtin')}>内置 Agent</button>
-      <button type="button" aria-pressed={tab === 'custom'} onClick={() => setTab('custom')}>自定义 ACP</button>
+    <div class="row wrap" role="group" aria-label={t('agentType')}>
+      <button type="button" aria-pressed={tab === 'builtin'} onClick={() => setTab('builtin')}>{t('builtin')}</button>
+      <button type="button" aria-pressed={tab === 'custom'} onClick={() => setTab('custom')}>{t('customAcp')}</button>
     </div>
     {node ? <NodeAgents key={node.id} id={node.id} tab={tab} browse={node.transport === 'loopback' && isNative()}/>
-      : <Notice>没有在线的主机节点。</Notice>}
+      : <Notice>{t('noOnlineHost')}</Notice>}
   </Modal>;
 }
 
@@ -46,7 +46,7 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
     void readAgentSetup(id, abort.signal).then(result => {
       if (!abort.signal.aborted) setState(result);
     }).catch(e => {
-      if (!abort.signal.aborted) setError(setupError(errorText(e)));
+      if (!abort.signal.aborted) setError(setupError(e));
     });
     return () => abort.abort();
   }, [id]);
@@ -71,15 +71,15 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
     try {
       await task();
       await Promise.all([readAgentSetup(id).then(setState), refreshMesh()]);
-    } catch (e) { setError(setupError(errorText(e))); }
+    } catch (e) { setError(setupError(e)); }
     finally { setBusy(false); }
   }
   const probe = (adapter: string) => run(async () => {
     const result = await probeAgent({ node: id, adapter });
-    setNotice(`${probeLabel[result.probe_status]} · ${result.latency_ms}ms · ${result.message}`);
+    setNotice(`${t(probeLabel[result.probe_status])} · ${result.latency_ms}ms · ${result.message}`);
   });
   async function copy(text: string) {
-    try { await navigator.clipboard.writeText(text); setNotice('已复制命令'); }
+    try { await navigator.clipboard.writeText(text); setNotice(t('commandCopied')); }
     catch { setNotice(text); }
   }
   async function pick(update: (path: string) => void) {
@@ -88,32 +88,32 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
   }
 
   return <div class="stack">
-    <div class="row spread"><button type="button" disabled={busy} onClick={() => void run(async () => { await rescanNode(id); })}>重新检测</button></div>
+    <div class="row spread"><button type="button" disabled={busy} onClick={() => void run(async () => { await rescanNode(id); })}>{t('rescan')}</button></div>
     {error && <Notice error>{error}</Notice>}
     {notice && <p role="status">{notice}</p>}
-    {!state && !error && <Notice>正在读取节点 Agent…</Notice>}
+    {!state && !error && <Notice>{t('loadingAgents')}</Notice>}
     {tab === 'builtin' ? state?.diagnostics.filter(row => row.group !== 'custom').map(row =>
       <div key={row.id} class="peer-row stack">
         <div class="row wrap"><strong>{row.display_name}</strong>
-          <span class={'badge ' + (row.status === 'ready' ? 'good' : '')}>{probeLabel[row.status] ?? '检测中'}</span>
+          <span class={'badge ' + (row.status === 'ready' ? 'good' : '')}>{t(probeLabel[row.status] ?? 'checking')}</span>
           {row.probe_latency_ms !== undefined && <small>{row.probe_latency_ms}ms</small>}
         </div>
         <small>{row.hint} {row.executable_path}</small>
         <div class="row wrap">
-          <button type="button" disabled={busy} onClick={() => void probe(row.id)}>实测</button>
-          {row.install_cmd && <button type="button" onClick={() => void copy(row.install_cmd)}>复制安装命令</button>}
-          {row.login_cmd && <button type="button" onClick={() => void copy(row.login_cmd)}>复制登录命令</button>}
+          <button type="button" disabled={busy} onClick={() => void probe(row.id)}>{t('probe')}</button>
+          {row.install_cmd && <button type="button" onClick={() => void copy(row.install_cmd)}>{t('copyInstall')}</button>}
+          {row.login_cmd && <button type="button" onClick={() => void copy(row.login_cmd)}>{t('copyLogin')}</button>}
           <button type="button" aria-expanded={edit === row.id} disabled={busy}
-            onClick={() => { setEdit(edit === row.id ? '' : row.id); setPath(state.adapter_paths?.[row.id] ?? ''); }}>指定程序路径</button>
+            onClick={() => { setEdit(edit === row.id ? '' : row.id); setPath(state.adapter_paths?.[row.id] ?? ''); }}>{t('setPath')}</button>
         </div>
         {edit === row.id && <form class="row wrap" onSubmit={e => {
           e.preventDefault(); void run(async () => { const result = await changeAgentPath(id, row.id, path.trim()); setNotice(result.message); });
         }}>
-          <label class="field"><span>目标机上的绝对路径</span><input required value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
-          {browse && <button type="button" disabled={busy} onClick={() => void pick(setPath)}>浏览</button>}
-          <button type="submit" disabled={busy || !path.trim()}>保存</button>
+          <label class="field"><span>{t('targetPath')}</span><input required value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
+          {browse && <button type="button" disabled={busy} onClick={() => void pick(setPath)}>{t('browse')}</button>}
+          <button type="submit" disabled={busy || !path.trim()}>{t('save')}</button>
           <button type="button" disabled={busy || !state.adapter_paths?.[row.id]}
-            onClick={() => void run(async () => { await changeAgentPath(id, row.id, null); setPath(''); })}>清除</button>
+            onClick={() => void run(async () => { await changeAgentPath(id, row.id, null); setPath(''); })}>{t('clear')}</button>
         </form>}
       </div>) : <>
         <form class="stack" onSubmit={e => {
@@ -124,19 +124,19 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
             setName(''); setCustomId(''); setCommand(''); setArgs('');
           });
         }}>
-          <label class="field"><span>显示名称</span><input required maxLength={100} value={name} onInput={e => setName(e.currentTarget.value)}/></label>
-          <label class="field"><span>ID（自动生成，可编辑）</span><input value={customId || derived} maxLength={32}
+          <label class="field"><span>{t('displayName')}</span><input required maxLength={100} value={name} onInput={e => setName(e.currentTarget.value)}/></label>
+          <label class="field"><span>{t('generatedId')}</span><input value={customId || derived} maxLength={32}
             pattern="[a-z0-9][a-z0-9_\-]{0,31}" onInput={e => setCustomId(e.currentTarget.value)}/></label>
-          <div class="row wrap"><label class="field"><span>程序绝对路径</span>
+          <div class="row wrap"><label class="field"><span>{t('absolutePath')}</span>
             <input required value={command} onInput={e => setCommand(e.currentTarget.value)}/></label>
-            {browse && <button type="button" disabled={busy} onClick={() => void pick(setCommand)}>浏览</button>}</div>
-          <label class="field"><span>启动参数（用空格分隔）</span><input value={args} placeholder="--acp" onInput={e => setArgs(e.currentTarget.value)}/></label>
-          <button type="submit" class="primary" disabled={busy || !state}>测试并添加</button>
+            {browse && <button type="button" disabled={busy} onClick={() => void pick(setCommand)}>{t('browse')}</button>}</div>
+          <label class="field"><span>{t('args')}</span><input value={args} placeholder="--acp" onInput={e => setArgs(e.currentTarget.value)}/></label>
+          <button type="submit" class="primary" disabled={busy || !state}>{t('testAdd')}</button>
         </form>
         {state?.custom_acp.map(row => <div key={row.id} class="peer-row row spread wrap">
-          <strong>{row.display_name} · {probeLabel[state.diagnostics.find(d => d.id === row.id)?.status ?? 'unverified']}</strong>
-          <div class="row wrap"><button type="button" disabled={busy} onClick={() => void probe(row.id)}>实测</button>
-            <button type="button" disabled={busy} onClick={() => void run(async () => { await changeNodeAcp(id, { action: 'remove', id: row.id }); })}>移除</button></div>
+          <strong>{row.display_name} · {t(probeLabel[state.diagnostics.find(d => d.id === row.id)?.status ?? 'unverified'])}</strong>
+          <div class="row wrap"><button type="button" disabled={busy} onClick={() => void probe(row.id)}>{t('probe')}</button>
+            <button type="button" disabled={busy} onClick={() => void run(async () => { await changeNodeAcp(id, { action: 'remove', id: row.id }); })}>{t('remove')}</button></div>
         </div>)}
       </>}
   </div>;

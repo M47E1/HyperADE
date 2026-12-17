@@ -1,7 +1,6 @@
 import { render } from 'preact';
 import App from './App';
-import './style.css';
-import './controls.css';
+import { setLocale } from './i18n';
 
 const root = document.getElementById('app');
-if (root) render(<App/>, root);
+if (root) void setLocale('auto').then(() => render(<App/>, root));

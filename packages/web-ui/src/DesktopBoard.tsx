@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import './board.css';
 
 import { useEffect, useRef, useState, type ReactNode } from './kit';
@@ -10,7 +11,7 @@ import { focusFleetNode, nodeIsOnline, pinFleetSeat, swapFleetSeats } from './st
 import { availability, cardId, type TopologyNode, type TopologyProps } from './topologyData';
 import { AgentCard, MicroAgentCard } from './UnitCards';
 import { spriteFamily } from './types';
-import { themeAsset } from './ui';
+import { themeAsset } from './uiCore';
 
 function HardwareTag({ node }: { node: TopologyNode }) {
   const ttl = formatTtl(node.ephemeral?.expires_at);
@@ -26,7 +27,7 @@ function Device({ node, local, icon, widget, label, children }: {
   const Glyph = cloud ? Cloud : local ? Cpu : Monitor;
   const src = themeAsset(icon ?? node.icon);
   const [failed, setFailed] = useState('');
-  const tag = label ?? (cloud ? 'EPHEMERAL CLOUD' : local ? 'NODE A / COMPUTE HOST' : 'NODE B / FIELD TERMINAL');
+  const tag = label ?? (cloud ? t('ephemeral') : local ? t('computeHost') : t('fieldNode'));
   return <header class="device">
     <span class={'device-icon' + (cloud ? ' is-cloud' : '')}>
       {src && failed !== src ? <img src={src} alt="" onError={() => setFailed(src)}/> : <Glyph size={24}/>}
@@ -49,30 +50,30 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
     <article class="compute-stage" data-node={'compute/' + node.id}>
       <div class="compute-head">
         <div>
-          <small>{isEphemeralNode(node) ? 'REVERSE TUNNEL' : 'COMPUTE ENDPOINT'} // {c?.gpu_name ?? 'GPU RUNTIME'}</small>
-          <strong>{c?.model_id ?? 'OpenAI-Compatible Runtime'}</strong>
+          <small>{isEphemeralNode(node) ? t('tunnelTag') : t('endpointTag')} // {c?.gpu_name ?? t('gpuRuntime')}</small>
+          <strong>{c?.model_id ?? t('runtime')}</strong>
         </div>
         {ttl && <span class="compute-ttl">{ttl}</span>}
       </div>
-      {total > 0 && <div class="compute-bar" aria-label={`显存 ${pct}%`}><i style={{ width: pct + '%' }}/></div>}
+      {total > 0 && <div class="compute-bar" aria-label={t('vram', { pct })}><i style={{ width: pct + '%' }}/></div>}
       <div class="compute-meta">
         {total > 0 && <span>VRAM {(used / 1024).toFixed(1)} / {(total / 1024).toFixed(0)} GiB ({pct}%)</span>}
         {c?.tok_s != null && <span>{c.tok_s.toFixed(1)} tok/s</span>}
-        <span>{c?.openai_proxy_ready ? '受控代理就绪' : '仅遥测'}</span>
+        <span>{c?.openai_proxy_ready ? t('proxyReady') : t('telemetryOnly')}</span>
       </div>
     </article>
     <div class="compute-sub">
       <div>
-        <small>BOUND CONSUMERS</small>
-        <strong>{consumers.length ? `供血给：${consumers.join(' · ')}` : '尚无绑定消费节点'}</strong>
-        <p>{c?.openai_proxy_ready ? '点击查看 /api/compute 受控代理凭据与消费节点绑定' : '完成代理就绪后可供团队节点调用'}</p>
+        <small>{t('consumers')}</small>
+        <strong>{consumers.length ? t('serving', { names: consumers.join(' · ') }) : t('noConsumers')}</strong>
+        <p>{c?.openai_proxy_ready ? t('proxyHint') : t('proxyWait')}</p>
       </div>
       {node.kind === 'ephemeral' && node.capabilities?.compute && <button type="button" class="compute-pill"
-        onClick={() => onCompute?.(node.id)}>代理 / 绑定</button>}
+        onClick={() => onCompute?.(node.id)}>{t('bind')}</button>}
     </div>
-    <Section n="02" name="KEEPALIVE & REJOIN" aside="生命周期"/>
+    <Section n="02" name={t('keepalive')} aside={t('lifetime')}/>
     <button type="button" class="peer-pair" onClick={onColab}>
-      <Cloud size={16}/>{node.ephemeral?.auto_archive ? '通知设置可开启到期提醒 · 管理 / 重新接入 Colab' : '管理临时云节点 / 生成新短码'}<ArrowUpRight size={14}/>
+      <Cloud size={16}/>{node.ephemeral?.auto_archive ? t('expiryHint') : t('manageCloud')}<ArrowUpRight size={14}/>
     </button>
   </>;
 }
@@ -97,7 +98,7 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
   const single = data.singleNode && Boolean(local) && !hasRemoteExt;
   const standbyIconEntry = Object.entries(data.icons ?? {}).find(([k, v]) => k !== local?.id && Boolean(v));
   const standbyIconSrc = themeAsset(standbyIconEntry?.[1]);
-  const standbyTitle = standbyIconEntry?.[0] ? standbyIconEntry[0].replace(/^[a-z]/, c => c.toUpperCase()) : '待配对远端';
+  const standbyTitle = standbyIconEntry?.[0] ? standbyIconEntry[0].replace(/^[a-z]/, c => c.toUpperCase()) : t('noPeer');
 
   const links = single && local ? [
     ...local.adapters.map((agent, idx) => ({
@@ -161,11 +162,11 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
       {node.adapters.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
         active={data.running(node, agent)} simulated={data.simulated(node, agent)}
         code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
-      {!node.adapters.length && <p class="empty-note">节点尚未报告代理。</p>}
+      {!node.adapters.length && <p class="empty-note">{t('noAgents')}</p>}
     </>;
   };
   const manage = (node: TopologyNode) => !data.demo && node.online !== false &&
-    <button class="chip" type="button" onClick={() => onManage(node.id)}>+ Agent</button>;
+    <button class="chip" type="button" onClick={() => onManage(node.id)}>{t('addAgent')}</button>;
 
   const column = (node: TopologyNode, side: 'left' | 'right') => {
     const isLocal = node === local;
@@ -180,36 +181,36 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     const badge = transportBadge(node, isLocal);
     const seatPinned = data.fleetMode ? Boolean(data.fleetSeats?.pinned[side]) : false;
     const seatLabel = data.fleetMode
-      ? `${side === 'left' ? 'LEFT SEAT' : 'RIGHT SEAT'}${seatPinned ? ' (PINNED)' : ''} · ${badge}`
-      : isLocal ? 'NODE A / COMPUTE HOST' : isEphemeralNode(node) ? 'EPHEMERAL CLOUD' : 'NODE B / FIELD TERMINAL';
+      ? `${side === 'left' ? t('leftSeat') : t('rightSeat')}${seatPinned ? t('seatPin') : ''} · ${badge}`
+      : isLocal ? t('computeHost') : isEphemeralNode(node) ? t('ephemeral') : t('fieldNode');
 
     return <section class={'device-col ' + (side === 'left' ? 'host' : 'peer') + (density === 'minimal' ? ' is-minimal' : '')}>
       <Device node={node} local={isLocal} icon={data.icons?.[node.id]} widget={widget} label={seatLabel}>
         {data.fleetMode && <div class="seat-tools">
           <button type="button" class="seat-btn" aria-pressed={seatPinned} onClick={() => pinFleetSeat(side)}>
-            {seatPinned ? '已钉选' : '钉选'}
+            {seatPinned ? t('pinned') : t('pin')}
           </button>
-          <button type="button" class="seat-btn" title="互换左右席" aria-label="互换左右席" onClick={swapFleetSeats}>
+          <button type="button" class="seat-btn" title={t('swap')} aria-label={t('swap')} onClick={swapFleetSeats}>
             <ArrowLeftRight size={11}/>
           </button>
         </div>}
       </Device>
       {density === 'compute-only' ? <>
-        <Section n="01" name="CLOUD COMPUTE" aside={badge}/>
+        <Section n="01" name={t('cloudCompute')} aside={badge}/>
         {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
         <ComputeStage node={node} nodes={data.nodes} onColab={onColab ?? onPair} onCompute={onCompute}/>
       </> : <>
         {(beforeSlots.length > 0 || computeSlots.length > 0) && <>
-          <Section n="01" name={isLocal ? 'LOCAL COMPUTE' : 'REMOTE COMPUTE'} aside="算力槽位"/>
+          <Section n="01" name={isLocal ? t('localCompute') : t('remoteCompute')} aside={t('computeSlots')}/>
           {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local={isLocal} nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
           {beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
         </>}
-        <Section n={beforeSlots.length || computeSlots.length ? '02' : '01'} name={isLocal ? 'LOCAL HARNESS' : 'REMOTE HARNESS'}
-          aside={compact || density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : isLocal ? '本地引擎' : '远端引擎'}/>
+        <Section n={beforeSlots.length || computeSlots.length ? '02' : '01'} name={isLocal ? t('localHarness') : t('remoteHarness')}
+          aside={compact || density === 'heavy' ? t('autoGrid', { count: node.adapters.length }) : isLocal ? t('localEngines') : t('remoteEngines')}/>
         {kind === 'host' && manage(node)}
         {renderAgents(node, side === 'left' ? 'A.' : 'B.', compact)}
         {afterSlots.length > 0 && <>
-          <Section n={beforeSlots.length || computeSlots.length ? '03' : '02'} name={isLocal ? 'LOCAL MONITOR' : 'REMOTE MONITOR'}/>
+          <Section n={beforeSlots.length || computeSlots.length ? '03' : '02'} name={isLocal ? t('localMonitor') : t('remoteMonitor')}/>
           <ExtensionHost kind="topology_node_card" local={isLocal} nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
         </>}
       </>}
@@ -224,16 +225,16 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     const afterSlots = !data.demo ? extensionSlots(data.extensions, { kind: 'topology_node_card', local: true, nodeKind: kind, position: 'after_agents' }) : [];
     const widget = headerSlots.length ? <ExtensionHost kind="topology_header_widget" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/> : undefined;
     return <section class="device-col host">
-      <Device node={node} local icon={data.icons?.[node.id]} widget={widget} label="LOCAL HOST">
-        <small>{node.adapters.length} 个 Agent</small>
+      <Device node={node} local icon={data.icons?.[node.id]} widget={widget} label={t('localHost')}>
+        <small>{t('agentTotal', { count: node.adapters.length })}</small>
       </Device>
       {(computeSlots.length > 0 || beforeSlots.length > 0) && <>
-        <Section n="01" name="LOCAL COMPUTE" aside="本地算力槽"/>
+        <Section n="01" name={t('localCompute')} aside={t('localSlot')}/>
         {computeSlots.length > 0 && <ExtensionHost kind="fleet_compute_card" local nodeKind={kind} nodeId={node.id} extensions={data.extensions}/>}
         {beforeSlots.length > 0 && <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="before_agents" extensions={data.extensions}/>}
       </>}
       {afterSlots.length > 0 && <>
-        <Section n={computeSlots.length || beforeSlots.length ? '02' : '01'} name="LOCAL MONITOR" aside="本机外设与遥测"/>
+        <Section n={computeSlots.length || beforeSlots.length ? '02' : '01'} name={t('localMonitor')} aside={t('peripherals')}/>
         <ExtensionHost kind="topology_node_card" local nodeKind={kind} nodeId={node.id} position="after_agents" extensions={data.extensions}/>
       </>}
     </section>;
@@ -245,23 +246,23 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
     return <section class={'device-col peer' + (density === 'minimal' ? ' is-minimal' : '')}>
       <header class="device">
         <span class="device-icon"><Terminal size={22}/></span>
-        <div class="device-name"><small>LOCAL HARNESS · 本机代理席</small><h2>Agent 集群</h2></div>
-        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? `${activeNum} 路活跃` : `${node.adapters.length} 个代理`}</span></div>
+        <div class="device-name"><small>{t('agentSeat')}</small><h2>{t('cluster')}</h2></div>
+        <div class="device-telemetry"><span class="hw-tag"><i class={'hw-dot' + (activeNum ? '' : ' idle')}/>{activeNum ? t('activeCount', { count: activeNum }) : t('agentCount', { count: node.adapters.length })}</span></div>
       </header>
-      <Section n="01" name="LOCAL AGENTS" aside={density === 'heavy' ? `${node.adapters.length} 代理 · 自动双列` : '活跃置顶'}/>
+      <Section n="01" name={t('agents')} aside={density === 'heavy' ? t('autoGrid', { count: node.adapters.length }) : t('activeFirst')}/>
       {manage(node)}
       {renderAgents(node, 'A.')}
     </section>;
   };
 
-  const orbTitle = single ? 'LOCAL CORE'
-    : data.pairHasEphemeral ? 'COLAB LINK'
-    : rightNode && transportBadge(rightNode, false) === 'LAN' ? 'LAN Direct'
+  const orbTitle = single ? t('coreTag')
+    : data.pairHasEphemeral ? t('colabLink')
+    : rightNode && transportBadge(rightNode, false) === 'LAN' ? t('lanDirect')
     : 'Tailscale';
 
   return <>
-    {data.fleetMode && <div class="fleet-strip" role="region" aria-label="多机舰队条">
-      <span class="fleet-label">FLEET // {data.online}/{data.nodes.length} ONLINE</span>
+    {data.fleetMode && <div class="fleet-strip" role="region" aria-label={t('fleet')}>
+      <span class="fleet-label">{t('fleetLabel')} {data.online}/{data.nodes.length} {t('onlineTag')}</span>
       {data.nodes.map(node => {
         const isLeft = leftNode?.id === node.id;
         const isRight = rightNode?.id === node.id;
@@ -274,35 +275,35 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
           onClick={() => focusFleetNode(node.id)}>
           <i class={'f-dot' + (!online ? ' off' : cloud ? ' cloud' : '')}/>
           <strong>{node.name}</strong>
-          {isLeft && <span class="f-tag f-seat">左席</span>}
-          {isRight && <span class="f-tag f-seat">右席</span>}
+          {isLeft && <span class="f-tag f-seat">{t('left')}</span>}
+          {isRight && <span class="f-tag f-seat">{t('right')}</span>}
           <span class="f-tag">{tag}</span>
           <small>{fleetNodeSummary(node)}</small>
         </button>;
       })}
-      <button type="button" class="fleet-add" disabled={pairDisabled} onClick={onPair}><Plus size={11}/> 添加电脑 / Colab</button>
+      <button type="button" class="fleet-add" disabled={pairDisabled} onClick={onPair}><Plus size={11}/> {t('addHost')}</button>
     </div>}
 
     <Topology links={links}>
       {single && local ? singleLeft(local)
         : leftNode ? column(leftNode, 'left')
-        : <section class="device-col host"><p class="empty-note">等待本机节点接入</p></section>}
+        : <section class="device-col host"><p class="empty-note">{t('waitLocal')}</p></section>}
 
-      <section ref={relayRef} className="relay lift-relay scheme-C" aria-label="PATCH BAY 中轴接驳">
+      <section ref={relayRef} className="relay lift-relay scheme-C" aria-label={t('patchRelay')}>
         <div className="module-heading" data-open={pairOpen || undefined}>
-          <div className="patch-caption"><Route size={16}/><span>{single ? 'LOCAL HUB' : 'PATCH BAY'}</span></div>
+          <div className="patch-caption"><Route size={16}/><span>{single ? t('hubTag') : t('patchBay')}</span></div>
           <button type="button" className="signature" aria-haspopup="dialog" aria-expanded={pairOpen} disabled={pairDisabled} onClick={onPair}>
-            <ShieldCheck size={14}/><span>{data.demo ? 'SIM · 已就绪' : single ? '单机模式' : data.remotes.length ? '签名已核验' : '配对节点'}</span>
-            {pairOpen && <span className="port-rail">{data.online}/{data.nodes.length} ONLINE</span>}<ChevronDown size={13}/>
+            <ShieldCheck size={14}/><span>{data.demo ? t('simReady') : single ? t('solo') : data.remotes.length ? t('verified') : t('pairNode')}</span>
+            {pairOpen && <span className="port-rail">{data.online}/{data.nodes.length} {t('onlineTag')}</span>}<ChevronDown size={13}/>
           </button>
         </div>
 
         <div className="lift">
-          <button type="button" className={'leaf phone-hop' + (data.meshOnline ? ' on' : '')} data-node="mobile-ingress" title="点击生成移动端扫码接入二维码" onClick={onQr}>
+          <button type="button" className={'leaf phone-hop' + (data.meshOnline ? ' on' : '')} data-node="mobile-ingress" title={t('createQr')} onClick={onQr}>
             <span className="tile-glyph"><Smartphone size={22}/></span>
             <div className="leaf-text">
-              <strong>移动端</strong>
-              <span><i/>{data.meshOnline ? '就绪' : '待连'}</span>
+              <strong>{t('mobile')}</strong>
+              <span><i/>{data.meshOnline ? t('ready') : t('standbyLink')}</span>
             </div>
           </button>
           <div className="thin-stem" aria-hidden="true"/>
@@ -330,28 +331,28 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
             <div className={'route-note power-hop' + (busy ? ' on' : '')}>
               <Cable size={14}/>
               <div>
-                <small>{single ? 'LOCAL CORE' : data.fleetMode ? 'SEAT LINK' : 'MESH RELAY'}</small>
-                <b>{busy ? '活跃路由' : single ? '本机直连就绪' : data.meshOnline ? '空闲默认路由' : '等待链路'}</b>
-                <em>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : `${data.online}/${data.nodes.length} 节点在线`}</em>
+                <small>{single ? t('coreTag') : data.fleetMode ? t('seatLink') : t('relay')}</small>
+                <b>{busy ? t('liveRoute') : single ? t('directReady') : data.meshOnline ? t('idleRoute') : t('waitLink')}</b>
+                <em>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('nodesOnline', { online: data.online, total: data.nodes.length })}</em>
               </div>
               <span className="chan-leds" aria-hidden="true"><i className={data.ready ? '' : 'off'}/><i className={data.meshOnline ? '' : 'off'}/><i className={busy ? '' : 'off'}/></span>
             </div>
             <div className="rail-tools classic-tools">
               {patchExtSlots.length > 0 ? <>
                 <ExtensionHost kind="patch_bay_item" extensions={data.extensions}/>
-                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? `总指挥 (${data.nodes.length} 节点)` : '总指挥'}</strong><small>COMMANDER</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>文件传输口</strong><small>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : '流式直传'}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('stream')}</small></div><ArrowUpRight size={14}/></a>
               </> : <>
                 <button type="button" className="transit-node" disabled={pairDisabled} onClick={onPair}>
-                  <Radio/><div><strong>{single ? '+ 接入第 2 台电脑 / Colab' : '节点发现与短码配对'}</strong><small>{single ? 'TAILSCALE · LAN · COLAB' : 'DISCOVER / PAIR'}</small></div><ArrowUpRight size={14}/>
+                  <Radio/><div><strong>{single ? t('addSecond') : t('discoveryHint')}</strong><small>{single ? t('channels') : t('pairTag')}</small></div><ArrowUpRight size={14}/>
                 </button>
-                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? `总指挥 (${data.nodes.length} 节点)` : '总指挥'}</strong><small>COMMANDER</small></div><ArrowUpRight size={14}/></a>
-                <a className="transit-node" href="#drop"><Send/><div><strong>文件传输口</strong><small>{single ? '本机 / 手机直投' : data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : '双机流式直传'}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#commander"><Terminal/><div><strong>{data.fleetMode ? t('cmdNodes', { count: data.nodes.length }) : t('commander')}</strong><small>{t('commanderTag')}</small></div><ArrowUpRight size={14}/></a>
+                <a className="transit-node" href="#drop"><Send/><div><strong>{t('drop')}</strong><small>{single ? t('localDrop') : data.fleetMode && leftNode && rightNode ? `${leftNode.name} ⇄ ${rightNode.name}` : t('peerDrop')}</small></div><ArrowUpRight size={14}/></a>
               </>}
             </div>
             <div className="module-foot">
               <div className="barcode"/>
-              <small>BUS // 001 · {patchExtSlots.length ? 'PRIVATE' : 'OPEN CORE'}</small>
+              <small>{t('bus')} {patchExtSlots.length ? t('privateTag') : t('openCore')}</small>
             </div>
           </div>
         </div>
@@ -360,15 +361,15 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
       {single && local ? singleRight(local) : rightNode ? column(rightNode, 'right') : <section class="device-col peer is-standby">
         <header class="device">
           <span class="device-icon">{standbyIconSrc ? <img src={standbyIconSrc} alt=""/> : <Monitor size={24}/>}</span>
-          <div class="device-name"><small>NODE B / FIELD TERMINAL</small><h2>{standbyTitle}</h2></div>
+          <div class="device-name"><small>{t('fieldNode')}</small><h2>{standbyTitle}</h2></div>
           {remoteHeaderExt.length > 0
             ? <ExtensionHost kind="topology_header_widget" local={false} extensions={data.extensions}/>
-            : <div class="device-telemetry"><span class="hw-tag"><i class="hw-dot idle"/>等待配对</span></div>}
+            : <div class="device-telemetry"><span class="hw-tag"><i class="hw-dot idle"/>{t('waitPair')}</span></div>}
         </header>
-        <Section n="01" name="REMOTE HARNESS" aside="远端引擎"/>
-        <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>配对远端节点 / 接入 Colab<ArrowUpRight size={14}/></button>
+        <Section n="01" name={t('remoteHarness')} aside={t('remoteEngines')}/>
+        <button type="button" class="peer-pair" disabled={pairDisabled} onClick={onPair}><Monitor size={20}/>{t('pairCloud')}<ArrowUpRight size={14}/></button>
         {remoteAfterExt.length > 0 && <>
-          <Section n="02" name="REMOTE MONITOR"/>
+          <Section n="02" name={t('remoteMonitor')}/>
           <ExtensionHost kind="topology_node_card" local={false} position="after_agents" extensions={data.extensions}/>
         </>}
       </section>}

@@ -15,6 +15,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
+I18N = Path("packages/web-ui/src/i18n")
+CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef\U00020000-\U000323af]")
 SKIP = {".git", "node_modules", "dist", "bin", "obj", "__pycache__", ".venv"}
 PRIVATE = re.compile(
     r"signal" r"[-_ ]?link|nappa" r"[-_ ]?bags|(?<!\d)40" r"90(?!\d)|tab" r"let|strata" r"[-_ ]?qwen"
@@ -120,7 +122,10 @@ def copyright_assets():
 
 
 def check_text(path, text, findings):
+    ui_source = path.is_relative_to(I18N.parent) and path.suffix.lower() in {".ts", ".tsx"}
     for i, line in enumerate(text.splitlines(), 1):
+        if ui_source and not path.is_relative_to(I18N) and CJK.search(line):
+            findings.append(f"{path}:{i}: hardcoded CJK outside i18n")
         if PRIVATE.search(line):
             findings.append(f"{path}:{i}: forbidden legacy/private reference")
         if FORBIDDEN_WORD.search(line):
@@ -139,6 +144,38 @@ def check_text(path, text, findings):
         )):
             hits.add(code.count("\n", 0, block.start(1)) + 1)
     findings.extend(f"{path}:{line}: left accent border/bar" for line in sorted(hits))
+
+
+def check_dictionaries(sources, findings):
+    # Dictionaries are flat JSON objects exported as TypeScript modules.
+    names = ("shell", "board", "mesh", "shared", "commander", "drop", "settings", "modals")
+    scopes = {I18N, *(I18N / name for name in names)}
+    for scope in sorted(scopes | {path.parent for path in sources}):
+        pair = []
+        for locale in ("en", "zh-CN"):
+            path = scope / f"{locale}.ts"
+            source = sources.get(path, "")
+            match = re.fullmatch(r"\s*export default (\{.*\});?\s*", source, re.S)
+            if not match:
+                findings.append(f"{path}: missing or invalid i18n dictionary")
+                continue
+            try:
+                rows = json.loads(match[1], object_pairs_hook=list)
+            except json.JSONDecodeError as exc:
+                findings.append(f"{path}: invalid i18n dictionary: {exc}")
+                continue
+            messages = dict(rows)
+            if not messages or len(messages) != len(rows) or not all(isinstance(v, str) for v in messages.values()):
+                findings.append(f"{path}: expected unique i18n keys with string values")
+                continue
+            pair.append({key: sorted(re.findall(r"\{(\w+)\}", value)) for key, value in messages.items()})
+        if len(pair) == 2:
+            en, zh = pair
+            for key in sorted(en.keys() ^ zh.keys()):
+                findings.append(f"{scope}: i18n key mismatch: {key}")
+            for key in sorted(en.keys() & zh.keys()):
+                if en[key] != zh[key]:
+                    findings.append(f"{scope}: i18n placeholder mismatch: {key} {en[key]} != {zh[key]}")
 
 
 def check_dependencies(path, text, findings):
@@ -378,14 +415,20 @@ def check_bundle(findings):
     entry = paths | assets_for("index.html")
     default = entry | assets_for(route_key("TopologyView"))
     graph = assets_for(route_key("meshGraph"))
-    layouts = (
+    layouts = [
         ("Entry-only", entry),
         ("Entry+Default-route (TopologyView)", default),
-        ("Mobile topology (Entry + TopologyView + MobileHome + meshGraph)",
-         default | graph | assets_for(route_key("MobileHome"))),
-        ("Desktop cloud (Entry + TopologyView + DesktopCloud + meshGraph)",
-         default | graph | assets_for(route_key("DesktopCloud"))),
-    )
+    ]
+    for locale in ("en", "zh-CN"):
+        shell = default | assets_for(f"src/i18n/shell/{locale}.ts")
+        if locale == "zh-CN":
+            shell |= assets_for("src/i18n/zh-CN.ts")
+        mesh = shell | graph | assets_for(f"src/i18n/mesh/{locale}.ts")
+        layouts.extend([
+            (f"{locale} DesktopBoard", shell | assets_for(route_key("DesktopBoard"), f"src/i18n/board/{locale}.ts")),
+            (f"{locale} MobileHome + meshGraph", mesh | assets_for(route_key("MobileHome"))),
+            (f"{locale} DesktopCloud + meshGraph", mesh | assets_for(route_key("DesktopCloud"))),
+        ])
     for disk in sorted(dist.rglob("*")):
         if disk.is_file() and disk.suffix in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
             check_text(disk.relative_to(ROOT), disk.read_text(encoding="utf-8-sig"), findings)
@@ -404,6 +447,7 @@ def main():
     parser.add_argument("--check-bundle", action="store_true")
     args = parser.parse_args()
     findings = []
+    dictionaries = {}
     try:
         tracked = git_files("--cached")
         paths = tracked | git_files("--others", "--exclude-standard")
@@ -429,12 +473,15 @@ def main():
                 encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
                 if encoding == "utf-16" or b"\0" not in raw:
                     code = raw.decode(encoding, errors="replace")
+                    if path.is_relative_to(I18N) and path.name in {"en.ts", "zh-CN.ts"}:
+                        dictionaries[path] = code
                     check_text(path, code, findings)
                     check_dependencies(path, code, findings)
                     check_zero_intrusion(path, code, findings)
                     continue
             if path == metadata:
                 findings.append("pyproject.toml: missing or unreadable project metadata")
+        check_dictionaries(dictionaries, findings)
         if args.check_bundle:
             check_bundle(findings)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

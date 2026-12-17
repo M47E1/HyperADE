@@ -1,22 +1,23 @@
+import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
-import { errorText, readNotifyConfig, testNotify, writeNotifyConfig } from '../api';
+import { errorText } from '../api';
+import { readNotifyConfig, testNotify, writeNotifyConfig } from '../routeApi';
 import type { NotifyChannelType, NotifyConfig, NotifyEventType } from '../types';
 import { Notice } from '../ui';
 
-const EVENTS: [NotifyEventType, string][] = [
-  ['turn.approval_required', '等待审批'],
-  ['turn.completed', '回合完成'],
-  ['turn.failed', '回合失败'],
-  ['node.online', '节点上线'],
-  ['node.offline', '节点离线'],
-  ['ephemeral.expiring', '临时云算力即将到期'],
-];
-const TYPES: [NotifyChannelType, string][] = [
-  ['feishu', '飞书机器人'], ['dingtalk', '钉钉机器人'], ['wecom', '企业微信'],
-  ['telegram', 'Telegram'], ['bark', 'Bark (iOS)'], ['ntfy', 'ntfy'], ['webhook', '自定义 Webhook'],
-];
-
 export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) {
+  const EVENTS: [NotifyEventType, string][] = [
+    ['turn.approval_required', t('waitApproval')],
+    ['turn.completed', t('turnDone')],
+    ['turn.failed', t('turnError')],
+    ['node.online', t('nodeOnline')],
+    ['node.offline', t('nodeOffline')],
+    ['ephemeral.expiring', t('expiring')],
+  ];
+  const TYPES: [NotifyChannelType, string][] = [
+    ['feishu', t('feishu')], ['dingtalk', t('dingtalk')], ['wecom', t('wecom')],
+    ['telegram', 'Telegram'], ['bark', 'Bark (iOS)'], ['ntfy', 'ntfy'], ['webhook', t('webhook')],
+  ];
   const [cfg, setCfg] = useState<NotifyConfig>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -54,7 +55,7 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
     setBusy(true); setError(''); setNotice('');
     try {
       const res = await testNotify(channelId);
-      setNotice(res.ok ? `测试推送已发送（成功 ${res.sent}）。` : `推送未全部成功（成功 ${res.sent} / 失败 ${res.failed}）。`);
+      setNotice(res.ok ? t('testSent', { sent: res.sent }) : t('testPartial', { sent: res.sent, failed: res.failed }));
     } catch (err) { setError(errorText(err)); }
     finally { setBusy(false); }
   }
@@ -81,65 +82,65 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
       config.url = endpoint.trim();
       if (secret.trim()) config.secret = secret.trim();
     }
-    void save({ add_channel: { label: label.trim() || type, config } }, '已添加推送渠道（凭据保存于本地受限配置文件，接口读取自动脱敏）。')
+    void save({ add_channel: { label: label.trim() || type, config } }, t('addedChannel'))
       .then(ok => { if (ok) { setLabel(''); setEndpoint(''); setSecret(''); setExtra(''); setAllowHttp(false); } });
   }
 
   return <section class="panel stack">
     <div class="row spread wrap">
-      <h2>多渠道推送通知</h2>
+      <h2>{t('notifications')}</h2>
       {cfg && <label class="row"><input type="checkbox" checked={cfg.enabled} disabled={disabled}
-        onChange={e => void save({ enabled: e.currentTarget.checked }, e.currentTarget.checked ? '已启用推送通知。' : '已暂停推送通知。')}/>启用通知</label>}
+        onChange={e => void save({ enabled: e.currentTarget.checked }, e.currentTarget.checked ? t('enabledNotify') : t('pausedNotify'))}/>{t('enableNotify')}</label>}
     </div>
-    <p class="muted">支持飞书、钉钉、企业微信、Telegram、Bark、ntfy 与自定义 Webhook；读取接口自动脱敏，不回显令牌或完整地址。</p>
-    {demo && <Notice>LIVE DEMO 下禁止修改或发送真实推送通知。</Notice>}
+    <p class="muted">{t('notifyHint')}</p>
+    {demo && <Notice>{t('notifyDemo')}</Notice>}
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
     {cfg && <>
-      <div class="row wrap" role="group" aria-label="触发事件">
+      <div class="row wrap" role="group" aria-label={t('events')}>
         {EVENTS.map(([id, name]) => {
           const on = cfg.events.includes(id);
           return <button key={id} type="button" class="pill" aria-pressed={on} disabled={disabled}
-            onClick={() => void save({ events: on ? cfg.events.filter(x => x !== id) : [...cfg.events, id] }, '已更新触发事件。')}>{name}</button>;
+            onClick={() => void save({ events: on ? cfg.events.filter(x => x !== id) : [...cfg.events, id] }, t('updatedEvents'))}>{name}</button>;
         })}
       </div>
       {cfg.channels.length ? <div class="stack">
         {cfg.channels.map(ch => <div key={ch.id} class="peer-row row spread wrap">
           <div><strong>{ch.label || ch.id}</strong><br/>
-            <small>{String(ch.config.type || ch.config.channel || 'channel')} · 凭据与地址已脱敏</small></div>
+            <small>{String(ch.config.type || ch.config.channel || 'channel')} {t('hidden')}</small></div>
           <div class="row wrap">
-            <button type="button" disabled={disabled} onClick={() => void runTest(ch.id)}>发送测试</button>
-            <button type="button" disabled={disabled} onClick={() => void save({ remove_channel_id: ch.id }, '已移除渠道。')}>移除</button>
+            <button type="button" disabled={disabled} onClick={() => void runTest(ch.id)}>{t('sendTest')}</button>
+            <button type="button" disabled={disabled} onClick={() => void save({ remove_channel_id: ch.id }, t('channelRemoved'))}>{t('remove')}</button>
           </div>
         </div>)}
-      </div> : <p class="muted">尚未添加推送渠道。</p>}
+      </div> : <p class="muted">{t('noChannels')}</p>}
       <form class="stack" onSubmit={addChannel}>
         <div class="split-grid">
-          <label class="field"><span>渠道类型</span><select value={type} disabled={disabled}
+          <label class="field"><span>{t('channelType')}</span><select value={type} disabled={disabled}
             onChange={e => {
               setType(e.currentTarget.value as NotifyChannelType);
               setEndpoint(''); setSecret(''); setExtra(''); setAllowHttp(false);
             }}>
             {TYPES.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
           </select></label>
-          <label class="field"><span>备注名</span><input type="text" value={label} disabled={disabled} placeholder="如：我的手机 Bark"
+          <label class="field"><span>{t('alias')}</span><input type="text" value={label} disabled={disabled} placeholder={t('aliasHint')}
             onInput={e => setLabel(e.currentTarget.value)}/></label>
         </div>
-        <label class="field"><span>{type === 'telegram' ? 'API Base（可选，默认官方）' : type === 'bark' || type === 'ntfy' ? 'Server URL' : 'Webhook URL'}</span>
+        <label class="field"><span>{type === 'telegram' ? t('apiBase') : type === 'bark' || type === 'ntfy' ? t('serverUrl') : t('hookUrl')}</span>
           <input type="url" required={type !== 'telegram'} value={endpoint} disabled={disabled}
             placeholder={type === 'ntfy' ? 'https://ntfy.sh' : 'https://...'}
             onInput={e => setEndpoint(e.currentTarget.value)}/></label>
         <div class="split-grid">
-          {type !== 'wecom' && <label class="field"><span>{type === 'telegram' ? 'Bot Token' : type === 'bark' ? 'Device Key' : type === 'ntfy' ? 'Bearer Token（可选）' : '签名 Secret（可选）'}</span>
+          {type !== 'wecom' && <label class="field"><span>{type === 'telegram' ? t('botToken') : type === 'bark' ? t('deviceKey') : type === 'ntfy' ? t('bearer') : t('secret')}</span>
             <input type="password" required={type === 'telegram' || type === 'bark'} value={secret} disabled={disabled}
               autoComplete="off" onInput={e => setSecret(e.currentTarget.value)}/></label>}
-          {(type === 'telegram' || type === 'ntfy') && <label class="field"><span>{type === 'telegram' ? 'Chat ID' : 'Topic'}</span>
+          {(type === 'telegram' || type === 'ntfy') && <label class="field"><span>{type === 'telegram' ? t('chatId') : t('topic')}</span>
             <input type="text" required value={extra} disabled={disabled} onInput={e => setExtra(e.currentTarget.value)}/></label>}
         </div>
         <div class="row spread wrap">
           <label class="row"><input type="checkbox" checked={allowHttp} disabled={disabled}
-            onChange={e => setAllowHttp(e.currentTarget.checked)}/>允许私网 HTTP（自建局域网服务）</label>
-          <button type="submit" class="primary" disabled={disabled}>添加推送渠道</button>
+            onChange={e => setAllowHttp(e.currentTarget.checked)}/>{t('privateHttp')}</label>
+          <button type="submit" class="primary" disabled={disabled}>{t('addChannel')}</button>
         </div>
       </form>
     </>}

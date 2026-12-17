@@ -12,12 +12,11 @@ export default defineConfig({
     manifest: true,
     rollupOptions: {
       output: {
-        // Keep lazy Cloud/Mobile dependencies out of the TopologyView façade.
-        // The default route remains addressable by its source path in the manifest.
-        onlyExplicitManualChunks: true,
+        // The top bar and unit cards ship on every topology layout. Compress their
+        // static dependencies together, excluding the reply helpers re-exported by state.
         manualChunks(id) {
-          if (/[/\\]src[/\\](?:Effects\.tsx|UnitCards\.tsx|topologyData\.ts|agentDescription\.ts)$/.test(id))
-            return 'topology-shared';
+          if (id.endsWith('/src/replyText.ts')) return 'replyText';
+          if (/\/src\/(App|UnitCards)\.tsx$/.test(id)) return 'shell';
         },
       },
     },

@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import { memo, useState } from './kit';
 import { X } from './icons';
 import { ArrowDown, Radio, Terminal } from './IconsExtra';
@@ -17,13 +18,13 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
  if(focus)for(const e of edges)if(e.a===focus||e.b===focus){linked.add(e.a);linked.add(e.b)}
  const focusedNode=focus?by[focus]:null;
  const isLiveNode=(id:string)=>by[id]?.live;
- return <section className="mobile-mesh" aria-label="NODE MATRIX">
+ return <section className="mobile-mesh" aria-label={t('matrix')}>
   <div className="mesh-head">
-   <h2>NODE MATRIX</h2>
-   <div className="mesh-rings"><small>{data.online}/{data.nodes.length} ONLINE</small></div>
+   <h2>{t('matrix')}</h2>
+   <div className="mesh-rings"><small>{data.online}/{data.nodes.length} {t('onlineTag')}</small></div>
   </div>
   <div className="mesh-canvas" onClick={e=>{if((e.target as Element).closest('[data-mesh-node],.mesh-float-pill')===null)setFocus(null)}}>
-   <svg viewBox="0 0 360 192" role="img" aria-label="多节点点阵拓扑">
+   <svg viewBox="0 0 360 192" role="img" aria-label={t('constellation')}>
     <g className="mesh-ambient">
      {ambientDots.map(([x,y],i)=>{
       const t=nodes[i%nodes.length]
@@ -63,18 +64,18 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
      })}
     </g>
    </svg>
-   {focusedNode&&<div className="mesh-float-pill" role="region" aria-label="节点快捷操作">
+   {focusedNode&&<div className="mesh-float-pill" role="region" aria-label={t('nodeActions')}>
     <div className="mesh-insp-copy">
      <strong>{focusedNode.label}</strong>
      <span>{focusedNode.sub}</span>
     </div>
     <div className="mesh-insp-act">
-     {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>总指挥</button>
+     {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>{t('commander')}</button>
        <ProbeButton target={focusedNode.agent}/></>}
-     {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
+     {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
      {focusedNode.cardId&&onJumpCard&&
-      <button type="button" aria-label="定位卡片" onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>卡片</button>}
-     <button type="button" className="mesh-pill-close" aria-label="关闭节点浮层" onClick={()=>setFocus(null)}><X size={13}/></button>
+      <button type="button" aria-label={t('locate')} onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>{t('card')}</button>}
+     <button type="button" className="mesh-pill-close" aria-label={t('closePopover')} onClick={()=>setFocus(null)}><X size={13}/></button>
     </div>
    </div>}
   </div>

@@ -1,14 +1,17 @@
+import { t } from './i18n';
 import { useSyncExternalStore } from 'preact/compat';
 import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import type { FleetSeatsState } from './fleetSeats';
+import type { StreamMessage } from './replyText';
 import { commercial, isAdapterId, tabFromHash } from './types';
 import type {
-  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
+  AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Tab, ThemeConfig,
   Thread, ThreadDetail, TurnReceipt,
 } from './types';
+export { visibleMessages } from './replyText';
 
-export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
+export const defaultTheme: ThemeConfig = { preset: 'dark', locale: 'auto', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
 
 export interface LiveThread {
   detail?: ThreadDetail;
@@ -27,49 +30,6 @@ export interface LiveThread {
   approvals: Approval[];
   dismissed: string[];
   artifacts: Artifact[];
-}
-
-type StreamMessage = { id: string; text: string; replay?: string };
-
-function overlap(snapshot: string, replay: string) {
-  if (snapshot.includes(replay)) return replay.length;
-  // Find the longest overlapping suffix in linear time, even for repeated text.
-  const count = Math.min(snapshot.length, replay.length);
-  const prefix = new Uint32Array(count);
-  for (let i = 1, j = 0; i < count; i++) {
-    while (j && replay[i] !== replay[j]) j = prefix[j - 1];
-    prefix[i] = replay[i] === replay[j] ? ++j : j;
-  }
-  let matched = 0;
-  for (let i = snapshot.length - count; i < snapshot.length; i++) {
-    while (matched && snapshot[i] !== replay[matched]) matched = prefix[matched - 1];
-    if (snapshot[i] === replay[matched]) matched++;
-  }
-  return matched;
-}
-
-export function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: StreamMessage[]) {
-  if (!prompt && !messages.length) return history ?? [];
-  const rows = [...(history ?? [])];
-  let lastUser = rows.length - 1;
-  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
-  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
-  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
-  let from = needsPrompt ? rows.length : lastUser + 1;
-  for (const { id, text, replay } of messages) {
-    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === id ||
-      (row.text && (replay ? !row.id && overlap(row.text, replay) > 0 :
-        row.text.startsWith(text) || text.startsWith(row.text)))));
-    if (index < 0) { rows.push({ id, role: 'assistant', text: (replay ?? '') + text }); from = rows.length; }
-    else {
-      const snapshot = rows[index].text;
-      const merged = replay ? snapshot + replay.slice(overlap(snapshot, replay)) + text :
-        text.length > snapshot.length ? text : snapshot;
-      if (merged !== snapshot) rows[index] = { ...rows[index], text: merged };
-      from = index + 1;
-    }
-  }
-  return rows;
 }
 
 const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
@@ -119,7 +79,7 @@ export const subscribeState = (listener: () => void) => { listeners.add(listener
 export const getState = () => current;
 export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
 export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
-  node.online === true ? '在线' : node.online === false ? '离线' : '状态未知';
+  node.online === true ? t('online') : node.online === false ? t('offline') : t('unknown');
 export function observedRunning(state: State, key: string) {
   const live = state.threads.get(key);
   if (live?.redirect) return false;
@@ -173,7 +133,7 @@ export function observeThreadList(target: AgentTarget, rows: Thread[], readAt: n
 }
 export function controlSelectedTurn(target: AgentTarget, id: string, action: 'stop' | 'steer', text?: string) {
   const { detail, turnSeq } = getThreadState(current, threadKey(target, id));
-  if (!detail) throw new Error('请先读取会话详情。');
+  if (!detail) throw new Error(t('readFirst'));
   return controlTurn(target, id, action, text, detail.turn_seq ?? turnSeq);
 }
 export const selectCommander = (selection: Selection) => update({ selection });
@@ -257,6 +217,7 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
 }
 
 let meshRead = 0;
+let themeRead = 0;
 let themeWrite = 0;
 let themePending = 0;
 let themeQueue: Promise<unknown> = Promise.resolve();
@@ -286,7 +247,7 @@ export async function refreshExtensions(signal?: AbortSignal) {
   update({ extensionsLoading: true });
   try {
     const extensions = await readExtensions(signal);
-    if (!Array.isArray(extensions)) throw new Error('网关未返回有效的扩展列表。');
+    if (!Array.isArray(extensions)) throw new Error(t('badList'));
     if (live()) update({ extensions, extensionsError: '' });
   } catch (error) {
     if (live()) update({ extensionsError: errorText(error) });
@@ -298,13 +259,19 @@ export async function refreshExtensions(signal?: AbortSignal) {
 export async function refreshTheme(signal?: AbortSignal) {
   const epoch = current.epoch;
   const revision = themeWrite;
-  if (themePending) return;
-  const active = () => epoch === current.epoch && revision === themeWrite && !themePending && !signal?.aborted;
-  try {
-    const theme = await readTheme(signal);
-    if (active()) setTheme(theme);
-  } catch (error) {
-    if (active()) update({ themeError: errorText(error) });
+  if (themePending || current.switching) return;
+  const read = ++themeRead;
+  const active = () => read === themeRead && epoch === current.epoch && revision === themeWrite && !current.switching && !signal?.aborted;
+  for (let attempt = 0; attempt < 2 && active(); attempt++) {
+    try {
+      const theme = await readTheme(signal);
+      if (active()) setTheme(theme);
+      return;
+    } catch (error) {
+      if (!active()) return;
+      if (attempt) update({ themeError: errorText(error) });
+      else await new Promise(resolve => setTimeout(resolve, 500));
+    }
   }
 }
 
@@ -317,7 +284,7 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
   themePending++;
   themeWrite++;
   const next = themeQueue.then(async () => {
-    if (current.epoch !== epoch || current.switching) throw new Error('主题上下文已切换。');
+    if (current.epoch !== epoch || current.switching) throw new Error(t('themeChanged'));
     const result = await operation();
     if (current.epoch === epoch && !current.switching) setTheme(result);
   });
@@ -328,7 +295,7 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
 
 /** A pending write and a requested mode switch cannot run at the same time. */
 export function beginWrite(epoch = current.epoch) {
-  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error('当前模式不可写，请刷新后再试。');
+  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error(t('readOnly'));
   update({ writes: current.writes + 1 });
   return () => update({ writes: Math.max(0, current.writes - 1) });
 }
@@ -342,7 +309,7 @@ export async function changeDemo() {
   try {
     const result = await toggleDemo(enabled);
     applyMesh(await readMesh(), result.enabled);
-    if (current.demo !== enabled) throw new Error('网关未切换到请求的模式。');
+    if (current.demo !== enabled) throw new Error(t('modeFailed'));
   } catch (error) {
     try { applyMesh(await readMesh()); }
     catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(),
@@ -410,7 +377,7 @@ const isText = (value: unknown): value is string => typeof value === 'string';
 function statusError(payload: AgentEvent['payload']) {
   if (payload.cancelled || ['interrupted', 'cancelled', 'canceled'].includes(String(payload.status))) return '';
   const value = payload.message ?? payload.error ?? payload.code;
-  return isText(value) ? value : '代理回报本轮失败。';
+  return isText(value) ? value : t('turnFailed');
 }
 
 function applyEvent(event: AgentEvent, replay: boolean) {
@@ -576,7 +543,7 @@ export function connectEvents(epoch: number) {
     if (!active()) return undefined;
     const mesh = await refreshMesh(signal);
     if (!mesh) {
-      if (active() && !signal.aborted) throw new Error('网格快照刷新失败，等待重连。');
+      if (active() && !signal.aborted) throw new Error(t('meshFailed'));
       return undefined;
     }
     if (active()) await recoverThreads(signal);

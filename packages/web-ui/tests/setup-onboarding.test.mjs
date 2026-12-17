@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
+import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
 
 const setupApi = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
 const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf8');
@@ -9,16 +9,21 @@ const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf
 test('settings split setup and visuals without losing diagnostics, rescans, or mutations', async () => {
   const theme = await source('views/ThemeView.tsx');
   const setup = await source('views/SetupPanel.tsx');
-  for (const title of ['常规与系统', 'Agent 与 ACP', '算力与外设', '扩展与插件', '外观与主题']) assert.ok(theme.includes(title));
+  for (const [key, title] of Object.entries({ general: '常规与系统', agentSettings: 'Agent 与 ACP', computeSettings: '算力与外设',
+    extensionSettings: '扩展与插件', appearance: '外观与主题' })) {
+    assert.ok(theme.includes("t('" + key + "')"));
+    assert.equal(i18n.t(key), title);
+  }
   assert.match(theme, /section === 'agents' && \(localSetup \|\| demo\s*\? <SetupPanel[^>]*section="agents"/);
   assert.match(theme, /section === 'appearance'[\s\S]+preset-grid/);
   assert.match(theme, /section === 'extensions' && <>\s*\{\(localSetup \|\| demo\) && <SetupPanel[^>]*section="extensions"/);
   assert.match(theme, /section === 'compute'[\s\S]+onClick=\{onAddCompute\}[\s\S]+onClick=\{onAddPeripheral\}[\s\S]+!computeNodes.length/);
-  assert.match(setup, /本机 Agent 接入与热重扫[\s\S]+await rescanSetup\(\)[\s\S]+await refreshMesh\(\)/);
-  assert.match(setup, /自定义 ACP[\s\S]+changeAcp\([\s\S]+外设与插件目录[\s\S]+updateDir\('add', path.trim\(\)\)/);
-  assert.match(setup, /installed\.map\(renderDiagnostic\)[\s\S]+<details class="setup-other-agents">[\s\S]+其他支持的 Agent[\s\S]+others\.map\(renderDiagnostic\)/);
-  assert.match(theme, /item\.kind === 'ephemeral' && item\.capabilities\?\.compute === true &&[\s\S]+代理 \/ 绑定/);
-  assert.match(await source('views/CommanderView.tsx'), /href="#settings\/agents">前往接入本机 Agent/);
+  assert.match(setup, /t\('setupAgents'\)[\s\S]+await rescanSetup\(\)[\s\S]+await refreshMesh\(\)/);
+  assert.match(setup, /t\('customAcp'\)[\s\S]+changeAcp\([\s\S]+t\('pluginDirs'\)[\s\S]+updateDir\('add', path.trim\(\)\)/);
+  assert.match(setup, /installed\.map\(renderDiagnostic\)[\s\S]+<details class="setup-other-agents">[\s\S]+t\('otherAgents', \{ count: others.length \}\)[\s\S]+others\.map\(renderDiagnostic\)/);
+  assert.match(theme, /item\.kind === 'ephemeral' && item\.capabilities\?\.compute === true &&[\s\S]+t\('bind'\)/);
+  assert.match(await source('views/CommanderView.tsx'), /href="#settings\/agents">\{t\('setupLocal'\)\}/);
+  assert.equal(i18n.t('setupLocal'), '前往接入本机 Agent');
   assert.deepEqual(setupApi.parseAcpCommand('"C:\\Program Files\\Agent\\app.exe" --acp --mode=test'), {
     command: 'C:\\Program Files\\Agent\\app.exe', args: ['--acp', '--mode=test'],
   });
@@ -57,7 +62,7 @@ test('new and legacy hash routes open the right settings section; first-run pers
   assert.match(app, /\{canAdd && <div class="add-menu-wrap"/);
   assert.match(app, /canAdd && <Suspense fallback=\{null\}>\s*\{!onboarded && <OnboardingModal/);
   assert.match(app, /\(event.ctrlKey \|\| event.metaKey\)[\s\S]+event.key === ','[\s\S]+openSettings\(\)/);
-  assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+\['添加外设或插件', setupActions.onAddPeripheral\]/);
+  assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+\[t\('addPlugin'\), setupActions.onAddPeripheral\]/);
 });
 
 test('setup, host pairing and mobile toggles call the local API with the correct verbs and bodies', async t => {
@@ -92,19 +97,22 @@ test('setup, host pairing and mobile toggles call the local API with the correct
 
 test('PairModal keeps both directions and countdown; QrModal only renders an actually reachable QR', async () => {
   const pair = await source('views/PairModal.tsx');
-  assert.match(pair, /role="tablist"[\s\S]+role="tab"[\s\S]+连接设备 · 输入配对码[\s\S]+role=\{localSetup \? 'tabpanel'/);
+  assert.match(pair, /role="tablist"[\s\S]+role="tab"[\s\S]+t\('joinPeer'\)[\s\S]+role=\{localSetup \? 'tabpanel'/);
   assert.match(pair, /\[mutual, setMutual\] = useState\(true\)/);
   assert.match(pair, /pairPeer\(\{ code, tailscale_ip: peer\.ip, port: peer\.port, mutual: localSetup && mutual \}\)/);
-  assert.match(pair, /checked=\{mutual\}[^>]*[\s\S]+双向互控（配对后两台电脑自动互通）/);
-  assert.match(pair, /expires_in[\s\S]+setInterval[\s\S]+已过期 · 重新生成[\s\S]+Ed25519 公钥指纹/);
+  assert.match(pair, /checked=\{mutual\}[^>]*[\s\S]+t\('mutual'\)/);
+  assert.match(pair, /expires_in[\s\S]+setInterval[\s\S]+t\('codeExpired'\)[\s\S]+t\('fingerprint'\)/);
+  assert.equal(i18n.t('mutual'), '双向互控（配对后两台电脑自动互通）');
+  assert.match(i18n.t('fingerprint'), /Ed25519 公钥指纹/);
   assert.match(pair, /peer\.challenge_id === attempt\.current/);
   assert.match(pair, /receipt\.challenge_id === attempt\.current/);
   assert.doesNotMatch(pair, /baseline\.ids/);
   assert.match(pair, /update\('code'\)[\s\S]+update\('enable'\)[\s\S]+update\('disable'\)/);
   const qr = await source('views/QrModal.tsx');
-  assert.match(qr, /mobileAccess\(true\)[\s\S]+一键开启手机 Tailscale 私网接入/);
-  assert.match(qr, /mobileAccess\(false\)[\s\S]+关闭手机私网监听/);
-  assert.match(qr, /!qr\.reachable_from_phone[\s\S]+连接同一 Tailscale 私网/);
+  assert.match(qr, /mobileAccess\(true\)[\s\S]+t\('mobileOn'\)/);
+  assert.match(qr, /mobileAccess\(false\)[\s\S]+t\('mobileOff'\)/);
+  assert.match(qr, /!qr\.reachable_from_phone[\s\S]+t\('unreachable'\)/);
+  assert.match(i18n.t('unreachable'), /连接同一 Tailscale 私网/);
   assert.match(qr, /qr\.reachable_from_phone && <div[\s\S]+<img src=/);
   for (const s of [pair, qr, await source('views/SetupPanel.tsx'), await source('views/theme.css'),
     await source('views/OnboardingModal.tsx'), await source('views/onboarding.css'), await source('views/ThemeView.tsx'),
@@ -196,5 +204,5 @@ test('QR modal defaults to Cloudflare, switches tabs, and opens the offline five
   assert.equal(cloudflareQr({ ...configured, config: { enabled: false } }), undefined);
   assert.equal(cloudflareQr({ ...configured, demo_mode: true }), undefined);
   assert.equal(cloudflareQr({ ...configured, svg: undefined }), undefined);
-  assert.match(await source('views/TopologyView.tsx'), /lazy\(\(\) => import\('\.\/QrModal'\)\)/);
+  assert.match(await source('views/TopologyView.tsx'), /lazy\(\(\) => withScope\('modals', import\('\.\/QrModal'\)\)\)/);
 });

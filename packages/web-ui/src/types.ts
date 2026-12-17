@@ -1,3 +1,4 @@
+import { type Locale } from './i18n';
 export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
 export type CoreTab = typeof tabs[number];
 export type Tab = CoreTab | `ext/${string}`;
@@ -155,7 +156,7 @@ export interface WorkspaceRequest { name: string; parent_id?: string; git_init: 
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
 export type ProbeStatus = 'ready' | 'needs_login' | 'error' | 'not_installed' | 'unverified';
-export const probeLabel = { ready: '已连通', needs_login: '待登录', error: '启动异常', not_installed: '未安装', unverified: '检测中' };
+export const probeLabel = { ready: 'connected', needs_login: 'login', error: 'startError', not_installed: 'missing', unverified: 'checking' } as const;
 export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
@@ -229,9 +230,9 @@ export interface DropStatus extends DropSession { ok: boolean; received: number;
 export interface DropReceipt { ok: boolean; node_id: string; name: string; size: number; saved_at: number }
 
 export const presets = {
-  dark: { label: '暗夜紫韵', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
-  light: { label: '奶油浅粉', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
-  geek: { label: '极客青蓝', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
+  dark: { label: 'dark', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
+  light: { label: 'light', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
+  geek: { label: 'geek', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
 } as const;
 export type Preset = keyof typeof presets;
 export const commercial = typeof __COMMERCIAL__ !== 'undefined' && __COMMERCIAL__;
@@ -249,6 +250,7 @@ export const spriteUrl = (enabled: boolean, adapter: string, expression: Express
   enabled && !commercial ? `/theme/sprites/${spriteFamily(adapter)[0]}_${expression}.webp` : undefined;
 export interface ThemeConfig {
   preset: Preset;
+  locale: Locale;
   sprite_enabled: boolean;
   sprite_model: SpriteModel;
   sprite_mood: SpriteMood;

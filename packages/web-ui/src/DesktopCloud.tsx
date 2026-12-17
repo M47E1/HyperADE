@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import './cloud.css';
 
 import { memo, useState } from './kit';
@@ -31,20 +32,20 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
   if (activeFocus) for (const e of edges) if (e.a === activeFocus || e.b === activeFocus) { linked.add(e.a); linked.add(e.b); }
   const selectedNode = selected ? by[selected] : null;
   const clickNode = (n: GraphNode) => setSelected(prev => prev === n.id ? null : n.id);
-  return <section className="desktop-cloud" aria-label="云状点阵拓扑图">
+  return <section className="desktop-cloud" aria-label={t('cloudMap')}>
     <div className="cloud-stage" onClick={e => { if ((e.target as Element).closest('[data-cloud-node],.cloud-popover') === null) setSelected(null); }}>
-      <svg viewBox="0 0 960 432" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Hyper ADE 多节点点阵星云拓扑">
+      <svg viewBox="0 0 960 432" preserveAspectRatio="xMidYMid meet" role="img" aria-label={t('cloudTitle')}>
         <g className="cloud-frame" aria-hidden="true">
           {polar ? <>
             <circle className="cloud-sector-rule" cx="480" cy="212" r="96" fill="none"/>
             <circle className="cloud-sector-rule" cx="480" cy="212" r="188" fill="none"/>
-            <text className="cloud-sector-lbl" x="480" y="24" textAnchor="middle">360° POLAR FLEET // {data.online}/{data.nodes.length} ONLINE</text>
+            <text className="cloud-sector-lbl" x="480" y="24" textAnchor="middle">{t('polar')} {data.online}/{data.nodes.length} {t('onlineTag')}</text>
           </> : <>
             <line className="cloud-sector-rule" x1="352" y1="24" x2="352" y2="408"/>
             <line className="cloud-sector-rule" x1="608" y1="24" x2="608" y2="408"/>
-            <text className="cloud-sector-lbl" x="24" y="416">SECTOR A // {data.local?.name ?? 'LOCAL'}</text>
-            <text className="cloud-sector-lbl" x="480" y="28" textAnchor="middle">BACKBONE // {data.singleNode ? 'LOCAL CORE' : 'TAILSCALE'}</text>
-            <text className="cloud-sector-lbl" x="936" y="416" textAnchor="end">SECTOR B // {data.remotes[0]?.name ?? 'REMOTE'}</text>
+            <text className="cloud-sector-lbl" x="24" y="416">{t('sectorA')} {data.local?.name ?? t('localTag')}</text>
+            <text className="cloud-sector-lbl" x="480" y="28" textAnchor="middle">{t('backbone')} {data.singleNode ? t('coreTag') : 'TAILSCALE'}</text>
+            <text className="cloud-sector-lbl" x="936" y="416" textAnchor="end">{t('sectorB')} {data.remotes[0]?.name ?? t('remoteTag')}</text>
           </>}
         </g>
         <g className="mesh-ambient">
@@ -96,25 +97,25 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
         </g>
       </svg>
       <div className="net-cue">
-        <span className="net-label"><i/><strong>{polar ? 'Fleet Mesh' : data.singleNode ? 'Local Core' : 'Tailscale'}</strong> {tsLink}</span>
-        <span>{polar ? '点击节点送入板状席位 · 点击代理直达总指挥' : '选择代理节点进行实测或进入总指挥'}</span>
+        <span className="net-label"><i/><strong>{polar ? t('fleetMesh') : data.singleNode ? t('localCore') : 'Tailscale'}</strong> {tsLink}</span>
+        <span>{polar ? t('cloudHint') : t('selectAgent')}</span>
       </div>
-      {selectedNode && <div className="cloud-popover" role="region" aria-label="节点详情">
+      {selectedNode && <div className="cloud-popover" role="region" aria-label={t('nodeInfo')}>
         <div><strong>{selectedNode.label}</strong><span>{selectedNode.sub}</span></div>
         <div className="cloud-pop-act">
-          {selectedNode.hostId && onSelectHost && <button type="button" onClick={() => onSelectHost(selectedNode.hostId!)}>送入板状席位</button>}
-          {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>总指挥</button></>}
-          {selectedNode.id === 'ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
-          <button type="button" aria-label="关闭节点详情" onClick={() => setSelected(null)}><X size={13}/></button>
+          {selectedNode.hostId && onSelectHost && <button type="button" onClick={() => onSelectHost(selectedNode.hostId!)}>{t('seatNode')}</button>}
+          {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>{t('commander')}</button></>}
+          {selectedNode.id === 'ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
+          <button type="button" aria-label={t('closeNode')} onClick={() => setSelected(null)}><X size={13}/></button>
         </div>
       </div>}
     </div>
 
-    <footer className="cloud-dock" aria-label="PATCH BAY 快捷操作">
+    <footer className="cloud-dock" aria-label={t('patchActions')}>
       <div className="cloud-dock-right">
-        <button type="button" className="chip" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>发现与配对</button>
-        <a className="chip" href="#commander"><Terminal size={12}/>总指挥</a>
-        <a className="chip" href="#drop"><Send size={12}/>文件传输口</a>
+        <button type="button" className="chip" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>{t('discover')}</button>
+        <a className="chip" href="#commander"><Terminal size={12}/>{t('commander')}</a>
+        <a className="chip" href="#drop"><Send size={12}/>{t('drop')}</a>
       </div>
     </footer>
   </section>;

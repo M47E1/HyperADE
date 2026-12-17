@@ -1,19 +1,20 @@
-const roleHint: Record<string, string> = {
-  codex: 'OpenAI · 代码执行终端',
-  'agy-acp': 'Antigravity · 多端指挥席',
-  'claude-code': 'Claude Code · 协作代理',
-  dsh: 'DeepSeek · 推理代理',
-  opencode: 'OpenCode · 多模型编程代理',
-  'gemini-cli': 'Gemini · 编程与多模态助手',
-  'kimi-code': 'Kimi · 代码助手',
-  'qwen-code': '通义千问 · 代码助手',
-  'pi-rpc': 'Pi · 终端编程代理',
+import { t, type Key } from './i18n';
+const roleHint: Record<string, Key> = {
+  codex: 'codexRole',
+  'agy-acp': 'agyRole',
+  'claude-code': 'claudeRole',
+  dsh: 'dshRole',
+  opencode: 'openRole',
+  'gemini-cli': 'geminiRole',
+  'kimi-code': 'kimiRole',
+  'qwen-code': 'qwenRole',
+  'pi-rpc': 'piRole',
 };
 
 export const describedAdapters = Object.keys(roleHint);
 const own = (map: Record<string, string> | undefined, key: string) =>
   map && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
-export const defaultAgentDescription = (adapter: string) => own(roleHint, adapter);
+export const defaultAgentDescription = (adapter: string) => Object.hasOwn(roleHint, adapter) ? t(roleHint[adapter]) : undefined;
 
 export function agentDescription(
   descriptions: Record<string, string> | undefined, node: string, adapter: string, features: string[], name: string,

@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import test from 'node:test';
 import ts from 'typescript';
 import postcss from 'postcss';
-import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
+import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
 
 const { requestExtension, writeTheme } = await import(apiUrl);
 const preact = import.meta.resolve('preact');
@@ -306,7 +306,7 @@ test('AgentCard returns its flex card directly for both idle and running agents'
   }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
-    return "import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
+    return "import { t } from './i18n'; import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
       + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), useState = value => [value, () => {}], openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
       + agent.getText(tree);
   }));
@@ -369,12 +369,15 @@ test('desktop topology keeps the remaining Patch Bay rows content-sized', async 
 test('Commander labels engine and machine separately and highlights all three machine controls', async () => {
   const src = await readFile(new URL('../src/views/CommanderView.tsx', import.meta.url), 'utf8');
   const declarations = await layoutDeclarations(['ops.css']);
-  assert.match(src, /cmd-switch-label[^>]*>引擎</);
-  assert.match(src, /cmd-switch-label[^>]*>机器</);
+  assert.match(src, /cmd-switch-label[^>]*>\{t\('engine'\)\}</);
+  assert.match(src, /cmd-switch-label[^>]*>\{t\('machine'\)\}</);
+  assert.equal(i18n.t('engine'), '引擎');
+  assert.equal(i18n.t('machine'), '机器');
   assert.match(src, /cmd-host-single" aria-current="true" data-online=/);
   assert.match(src, /roster\.length === 2 \? <SegmentedSwitch kind="host"/);
   assert.match(src, /cmd-pill-strip is-host[\s\S]*aria-pressed=\{row\.id === node\.id\}/);
-  assert.match(src, /cmd-add-host[\s\S]*?接入设备/);
+  assert.match(src, /cmd-add-host[\s\S]*?roster\.length === 1 \? t\('connectDevice'\)/);
+  assert.equal(i18n.t('connectDevice'), '接入设备');
   assert.equal(declarations('.cmd-host-switch')['--thumb'], 'var(--host-fill)');
   assert.equal(declarations('.cmd-host-single').background, 'var(--host-fill)');
   assert.equal(declarations('.cmd-pill-strip.is-host button[aria-pressed=true]').background, 'var(--host-fill)');
@@ -438,7 +441,7 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
   const probeUrl = dataModule('export const probeAgent = globalThis.__reviewProbe.probeAgent;');
   const { ProbeButton } = await import(await moduleUrl('UnitCards.tsx', { 'preact/jsx-runtime': jsx, './types': typesUrl }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    return "import { probeLabel } from './types';\n"
+    return "import { t } from './i18n'; import { probeLabel } from './types';\n"
       + 'const {useState,useRef,useLayoutEffect,errorText,ScanLine}=globalThis.__reviewProbe;\n'
       + tree.statements.filter(node => ['ProbeButton', 'AgentProbe'].includes(node.name?.text)).map(node => node.getText(tree)).join('\n')
         .replace("'./views/setupApi'", JSON.stringify(probeUrl));
@@ -583,21 +586,38 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
       for (const file of [chunk.file, ...(chunk.css ?? [])]) files.add(file);
       for (const key of chunk.imports ?? []) visit(key);
     }
+    visit('index.html');
+    visit(topology);
     routes.forEach(visit);
     return files;
   }
-  const desktop = landing([topology, board]);
-  const desktopCloud = landing([topology, cloud]);
-  const mobile = landing([topology, mobileHome]);
-  assert.ok([...mobile].some(file => /^assets\/meshGraph[-.]/.test(file)), 'count the shared graph dependency');
-  for (const [name, files] of [
-    ['Desktop Entry+TopologyView+DesktopBoard', desktop],
-    ['Desktop Cloud Entry+TopologyView+DesktopCloud+meshGraph', desktopCloud],
-    ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobile],
-  ]) {
-    for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader|setupApi|ThemeView|PairModal|QrModal)-/);
-    const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
-    t.diagnostic(name + ' gzip (level 6): ' + bytes + ' bytes');
-    assert.ok(bytes < 61_440, name + ': ' + bytes + ' >= 61440');
+  const topbar = result.output.find(chunk => chunk.type === 'chunk' &&
+    Object.keys(chunk.modules).some(id => id.endsWith('/src/views/TopbarTools.tsx')));
+  assert.ok(topbar && landing([]).has(topbar.fileName), 'count the always-mounted top bar');
+  const dictionaries = Object.keys(manifest).filter(key => key.startsWith('src/i18n/'));
+  for (const scope of ['shell', 'board', 'mesh', 'shared', 'commander', 'drop', 'settings', 'modals']) {
+    for (const locale of ['en', 'zh-CN']) {
+      const key = `src/i18n/${scope}/${locale}.ts`;
+      assert.ok(manifest[key]?.isDynamicEntry, key + ' must stay lazy');
+    }
+  }
+  const zh = 'src/i18n/zh-CN.ts';
+  assert.ok(manifest[zh]?.isDynamicEntry, 'Chinese core must stay lazy');
+  for (const locale of ['en', 'zh-CN']) {
+    for (const [name, view, scope] of [
+      ['Desktop Entry+TopologyView+DesktopBoard', board, 'board'],
+      ['Desktop Cloud Entry+TopologyView+DesktopCloud+meshGraph', cloud, 'mesh'],
+      ['Mobile Entry+TopologyView+MobileHome+meshGraph', mobileHome, 'mesh'],
+    ]) {
+      const strings = [`src/i18n/shell/${locale}.ts`, `src/i18n/${scope}/${locale}.ts`];
+      if (locale === 'zh-CN') strings.push(zh);
+      const files = landing([view, ...strings]);
+      for (const key of dictionaries) assert.equal(files.has(manifest[key].file), strings.includes(key), key);
+      if (scope === 'mesh') assert.ok([...files].some(file => /^assets\/meshGraph[-.]/.test(file)), 'count the shared graph dependency');
+      for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader|replyText|setupApi|ThemeView|PairModal|QrModal)-/);
+      const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
+      t.diagnostic(locale + ' ' + name + ' gzip (level 6): ' + bytes + ' bytes');
+      assert.ok(bytes < 61_440, locale + ' ' + name + ': ' + bytes + ' >= 61440');
+    }
   }
 });

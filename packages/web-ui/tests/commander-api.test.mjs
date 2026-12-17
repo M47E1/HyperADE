@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
+import { apiUrl, i18nUrl, localeUrl, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
 
-const { answerApproval, controlTurn, readModels, createWorkspace, startTurn, turnConflict, unpairPeer, uploadMedia, MAX_MEDIA_SIZE } = await import(apiUrl);
+const { controlTurn } = await import(apiUrl);
+const { answerApproval, readModels, createWorkspace, startTurn, turnConflict, unpairPeer, uploadMedia, MAX_MEDIA_SIZE } = await import(routeApiUrl);
 const { isAdapterId, agentDisplay } = await import(typesUrl);
-const { ApprovalCard } = await import(await moduleUrl('views/CommanderView.tsx', {
-  'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
-}, source => ts.createSourceFile('CommanderView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+const loadCard = async url => import(await moduleUrl('views/CommanderView.tsx', {
+  '../i18n': url, 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
+}, source => "import { t, translationFailed } from '../i18n';\n" + ts.createSourceFile('CommanderView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
   .statements.find(row => ts.isFunctionDeclaration(row) && row.name?.text === 'ApprovalCard').getText()));
+const { ApprovalCard } = await loadCard(i18nUrl);
+const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value?.props ? [value, ...nodes(value.props.children)] : [];
+const buttons = card => nodes(card).filter(node => node.type === 'button');
 
 function mockApi(t, reply) {
   const requests = [];
@@ -66,8 +70,6 @@ test('adapter IDs validate at the boundary, with built-in labels and custom fall
 test('ACP buttons render the summary and post exact option IDs; Pi and Codex retain their controls', async t => {
   const requests = mockApi(t, () => ({ ok: true }));
   const target = { node: 'desk', adapter: 'extra_acp-2' };
-  const nodes = value => Array.isArray(value) ? value.flatMap(nodes) : value?.props ? [value, ...nodes(value.props.children)] : [];
-  const buttons = card => nodes(card).filter(node => node.type === 'button');
   const approval = { request_id: 'p', summary: 'Review /tmp/fixture', options: [
     { optionId: 'approve/a', name: 'Once', kind: 'allow_once' }, { optionId: 'reject/b', name: 'Never', kind: 'reject_always' },
   ] };
@@ -81,6 +83,25 @@ test('ACP buttons render the summary and post exact option IDs; Pi and Codex ret
   assert.deepEqual(buttons(ApprovalCard({ approval: { request_id: 'pi' }, confirm: true, answer })).map(n => n.props.children), ['是', '否']);
   const codex = ApprovalCard({ approval: { request_id: 'q', questions: [{ id: 'q', question: 'Prompt?' }] }, answer });
   assert.equal(buttons(codex)[0].props.type, 'submit');
+});
+
+test('approval paths, decision labels and retry hint survive missing Commander dictionaries', async () => {
+  const url = await localeUrl(source => source.replace(/import\('\.\/commander\/(?:en|zh-CN)'\)/g, "Promise.reject(Error('missing'))"));
+  const rt = await import(url);
+  const { ApprovalCard } = await loadCard(url);
+  await rt.withScope('commander', Promise.resolve());
+  const approval = { cwd: '/work/a $& {x}', grantRoot: '/allowed/{root}/src', command: ['inspect', '--all'] };
+  for (const locale of ['zh-CN', 'en']) {
+    await rt.setLocale(locale);
+    const card = ApprovalCard({ approval, busy: false, answer: () => assert.fail('unexpected decision') });
+    const rows = nodes(card);
+    const paths = rows.filter(row => row.props.class === 'muted').map(row => row.props.children.at(-1));
+    assert.deepEqual(paths, [approval.cwd, approval.grantRoot]);
+    assert.match(rows.find(row => row.props.role === 'alert').props.children, /重试|retry/);
+    assert.equal(buttons(card)[0].props.children, locale === 'en' ? 'Approve once' : '仅批准本次');
+    const fallback = rt.t('namedError', { name: approval.cwd, error: approval.grantRoot });
+    assert.ok(fallback.includes(approval.cwd) && fallback.includes(approval.grantRoot));
+  }
 });
 
 test('write lease preserves sequence zero and distinguishes conflict errors; unpair uses a JSON body', async t => {

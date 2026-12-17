@@ -1,6 +1,8 @@
+import { t } from '../i18n';
 import { useId } from 'preact/hooks';
 import { useEffect, useRef, useState } from '../kit';
-import { discoverMesh, errorText, pairPeer, unpairPeer } from '../api';
+import { errorText } from '../api';
+import { discoverMesh, pairPeer, unpairPeer } from '../routeApi';
 import { RefreshButton } from '../RefreshButton';
 import { RefreshCw } from '../IconsExtra';
 import { beginWrite, getState, refreshMesh, subscribePeerPaired, useStore, type PairedPeer } from '../state';
@@ -39,26 +41,26 @@ function PairDialog({ peer, close, success, localSetup }: {
     try {
       end = beginWrite(epoch);
       const result = await pairPeer({ code, tailscale_ip: peer.ip, port: peer.port, mutual: localSetup && mutual });
-      if (!result?.paired) throw new Error(result?.error || '配对没有成功。请确认对端代码后重试。');
+      if (!result?.paired) throw new Error(result?.error || t('pairFailed'));
       success(result);
       void refreshMesh();
     } catch (err) { setError(errorText(err)); }
     finally { end?.(); setBusy(false); }
   }
-  return <Modal title="配对节点" close={close} busy={busy}>
+  return <Modal title={t('pairNode')} close={close} busy={busy}>
     <form class="stack" onSubmit={event => { event.preventDefault(); void submit(); }}>
-      <p>确认对端是 <strong>{peer.name}</strong>，再输入对端显示的 6 位代码。</p>
-      <label class="field"><span>节点 IP</span><input type="text" value={peer.ip} readOnly/></label>
-      <label class="field"><span>端口</span><input type="text" value={peer.port} readOnly/></label>
-      <label class="field"><span>6 位配对码</span>
+      <p>{t('checkPeer')} <strong>{peer.name}</strong>{t('peerCode')}</p>
+      <label class="field"><span>{t('nodeIp')}</span><input type="text" value={peer.ip} readOnly/></label>
+      <label class="field"><span>{t('port')}</span><input type="text" value={peer.port} readOnly/></label>
+      <label class="field"><span>{t('pairCode')}</span>
         <input class="pair-code" type="text" value={code} inputMode="numeric" autoComplete="one-time-code" autoFocus
           pattern="[0-9]{6}" maxLength={6} required disabled={busy}
           onInput={event => { const input = event.currentTarget; input.value = input.value.replace(/\D/g, ''); setCode(input.value); }}/>
       </label>
       {localSetup && <label class="row"><input type="checkbox" checked={mutual} disabled={busy}
-        onChange={event => setMutual(event.currentTarget.checked)}/>双向互控（配对后两台电脑自动互通）</label>}
+        onChange={event => setMutual(event.currentTarget.checked)}/>{t('mutual')}</label>}
       {error && <Notice error>{error}</Notice>}
-      <button type="submit" class="primary" disabled={busy || code.length !== 6}>{busy ? '正在配对…' : '确认配对'}</button>
+      <button type="submit" class="primary" disabled={busy || code.length !== 6}>{busy ? t('pairing') : t('confirmPair')}</button>
     </form>
   </Modal>;
 }
@@ -94,7 +96,7 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
           const next = await readHostNode(abort.signal);
           if (!abort.signal.aborted && version === mutation.current) show(next);
         } catch (err) {
-          if (!abort.signal.aborted && version === mutation.current) setError(setupError(errorText(err)));
+          if (!abort.signal.aborted && version === mutation.current) setError(setupError(err));
         } finally {
           if (!abort.signal.aborted && version === mutation.current) setBusy(false);
         }
@@ -144,39 +146,39 @@ function HostNodePanel({ setWorking, close }: { setWorking: (value: boolean) => 
     attempt.current = undefined;
     setBusy(true); setWorking(true); setError('');
     try { show(await changeHostNode(action)); }
-    catch (err) { setError(setupError(errorText(err))); }
+    catch (err) { setError(setupError(err)); }
     finally { updating.current = false; setBusy(false); setWorking(false); }
   }
 
   if (paired) return <div class="panel stack" role="status">
-    <strong>已与 {paired.name} 配对成功</strong>
-    <p class="muted">即将刷新节点拓扑并关闭窗口。</p>
+    <strong>{t('pairedWith', { name: paired.name })}</strong>
+    <p class="muted">{t('refreshPair')}</p>
   </div>;
 
   return <div class="stack peer-row">
-    <p>开启后，同一 Tailscale 私网内的电脑可用 6 位配对码连接你；双方支持时，一次配对即可互控。</p>
+    <p>{t('pairingHint')}</p>
     {error && <Notice error>{error}</Notice>}
     {host?.error && !error && <Notice error>{host.error}</Notice>}
     {!busy && host && !host.tailscale_available && !host.running &&
-      <Notice>未检测到 Tailscale IPv4。请先打开并连接 Tailscale，再试一次。</Notice>}
+      <Notice>{t('noTailscale')}</Notice>}
     {host?.running && <>
       <p><strong>{host.name}</strong> · <code>{host.tailscale_ip}:{host.port}</code></p>
       <div class="panel stack host-code" data-expired={!seconds || !host.active_code}>
         {seconds > 0 && host.active_code ? <>
           <strong class="pair-code">{host.active_code.code}</strong>
-          <small>剩余 {seconds} 秒 · 单次有效</small>
-        </> : host.pending_challenge_id ? <span role="status">配对码已使用，正在等待对端确认…</span>
-          : <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>已过期 · 重新生成</button>}
+          <small>{t('remaining', { seconds })}</small>
+        </> : host.pending_challenge_id ? <span role="status">{t('codeUsed')}</span>
+          : <button type="button" class="primary" disabled={busy} onClick={() => void update('code')}>{t('codeExpired')}</button>}
       </div>
-      {host.fingerprint && <div><small>Ed25519 公钥指纹（SHA-256）</small><br/>
+      {host.fingerprint && <div><small>{t('fingerprint')}</small><br/>
         <code style={{ overflowWrap: 'anywhere', userSelect: 'all' }}>{host.fingerprint}</code></div>}
     </>}
     <div class="row wrap">
       {host?.running ? (seconds > 0 || host.pending_challenge_id) &&
-        <button type="button" disabled={busy} onClick={() => void update('code')}>刷新配对码</button>
-        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>允许配对并生成配对码</button>}
+        <button type="button" disabled={busy} onClick={() => void update('code')}>{t('refreshCode')}</button>
+        : <button type="button" class="primary" disabled={busy || !host} onClick={() => void update('enable')}>{t('allowPair')}</button>}
       {host && (host.running || host.enabled) &&
-        <button type="button" disabled={busy} onClick={() => void update('disable')}>关闭配对监听</button>}
+        <button type="button" disabled={busy} onClick={() => void update('disable')}>{t('disablePair')}</button>}
     </div>
   </div>;
 }
@@ -227,10 +229,10 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
       end = beginWrite(epoch);
       const result = await unpairPeer(revoke.id);
       if (result?.unpaired !== true || result.node_id !== revoke.id || typeof result.remote_revoked !== 'boolean') {
-        throw new Error('未收到有效的解除配对回执。');
+        throw new Error(t('unpairError'));
       }
-      onNotice(result.remote_revoked ? `已解除与 ${revoke.name} 的配对，并确认远端撤销。`
-        : `已在本地移除 ${revoke.name}；远端离线或未确认撤销。`);
+      onNotice(result.remote_revoked ? t('revoked', { name: revoke.name })
+        : t('localOnly', { name: revoke.name }));
       setRevoke(undefined); setPaired('');
       await refreshMesh();
       setScan(v => v + 1);
@@ -245,26 +247,26 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
   if (target) {
     return <PairDialog key={target.key} peer={target} localSetup={localSetup} close={() => setTarget(undefined)} success={receipt => {
       setPaired(target.key); setTarget(undefined); close();
-      onNotice(receipt.host_confirmed === false ? '本机已保存双向配对，但未收到被控端的最终确认回执。'
-        : receipt.mutual ? '已完成双向配对，两台电脑现已互相连接。' : '已完成单向配对。');
+      onNotice(receipt.host_confirmed === false ? t('pendingPeer')
+        : receipt.mutual ? t('mutualDone') : t('oneWayDone'));
     }}/>;
   }
   if (revoke) {
-    return <Modal title="解除配对" close={() => setRevoke(undefined)} busy={revoking}>
+    return <Modal title={t('unpair')} close={() => setRevoke(undefined)} busy={revoking}>
       <div class="stack">
-        <p>解除与 <strong>{revoke.name}</strong> 的配对？对端不可达时仅移除本地记录，无法确认远端撤销。</p>
+        <p>{t('revoke')} <strong>{revoke.name}</strong> {t('revokeSuffix')}</p>
         {revokeError && <Notice error>{revokeError}</Notice>}
         <div class="row wrap">
-          <button type="button" disabled={revoking} onClick={() => setRevoke(undefined)}>返回</button>
-          <button type="button" disabled={revoking} class="primary" onClick={() => void unpair()}>{revoking ? '正在解除…' : '确认解除配对'}</button>
+          <button type="button" disabled={revoking} onClick={() => setRevoke(undefined)}>{t('back')}</button>
+          <button type="button" disabled={revoking} class="primary" onClick={() => void unpair()}>{revoking ? t('unpairing') : t('confirmUnpair')}</button>
         </div>
       </div>
     </Modal>;
   }
 
-  return <Modal title="节点发现与配对" close={close} busy={hostWorking}>
+  return <Modal title={t('discoverNodes')} close={close} busy={hostWorking}>
     <div class="stack">
-      {localSetup && <div class="pair-tabs" role="tablist" aria-label="配对方向" onKeyDown={event => {
+      {localSetup && <div class="pair-tabs" role="tablist" aria-label={t('directionPair')} onKeyDown={event => {
         if (hostWorking || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
         const next = event.key === 'Home' ? false : event.key === 'End' ? true : !hostTab;
@@ -274,27 +276,27 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
         {[false, true].map(host => <button key={String(host)} type="button" role="tab" disabled={hostWorking}
           id={tabId + (host ? '-host' : '-join')} aria-controls={tabId + '-panel'} tabIndex={hostTab === host ? 0 : -1}
           aria-selected={hostTab === host} onClick={() => setHostTab(host)}>
-          {host ? '被连接 · 生成配对码' : '连接设备 · 输入配对码'}
+          {host ? t('generatePeer') : t('joinPeer')}
         </button>)}
       </div>}
       <div class="stack" id={tabId + '-panel'} role={localSetup ? 'tabpanel' : undefined}
         aria-labelledby={localSetup ? tabId + (hostTab ? '-host' : '-join') : undefined}>
       {hostTab && localSetup ? <HostNodePanel setWorking={setHostWorking} close={close}/> : <>
       <div class="row spread">
-        <span class="eyebrow">PATCH BAY / DISCOVERY</span>
+        <span class="eyebrow">{t('patchDiscovery')}</span>
         <RefreshButton disabled={scanning} onClick={() => { setDiscovery(undefined); setScan(v => v + 1); }}>
-          <RefreshCw size={14}/>{scanning ? '扫描中…' : '重新扫描'}
+          <RefreshCw size={14}/>{scanning ? t('scanning') : t('rescanPeers')}
         </RefreshButton>
       </div>
       {error && <Notice error>{error}</Notice>}
-      {!scanning && !error && !nearby?.length && <p class="empty">未发现新的 Tailscale 节点。可在下方填内网 IP 直连配对，或接入临时云算力。</p>}
+      {!scanning && !error && !nearby?.length && <p class="empty">{t('noPeers')}</p>}
       {peers?.filter(peer => peer.id !== self).map(peer => <div class="peer-row row spread wrap" key={peer.id}>
-        <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>已配对 · {peer.tailscale_ip}</small></div></div>
-        <button type="button" onClick={() => { setRevokeError(''); setRevoke(peer); }}>解除配对</button>
+        <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>{t('paired')} {peer.tailscale_ip}</small></div></div>
+        <button type="button" onClick={() => { setRevokeError(''); setRevoke(peer); }}>{t('unpair')}</button>
       </div>)}
       {nearby?.map(peer => <div class="peer-row row spread wrap" key={peer.key}>
-        <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>{peer.ip} · {peer.online === false ? '离线' : '可尝试连接'}</small></div></div>
-        <button type="button" disabled={peer.online === false} onClick={() => setTarget(peer)}>输入配对码</button>
+        <div class="row"><NodeIcon/><div><strong>{peer.name}</strong><br/><small>{peer.ip} · {peer.online === false ? t('offline') : t('canConnect')}</small></div></div>
+        <button type="button" disabled={peer.online === false} onClick={() => setTarget(peer)}>{t('inputCode')}</button>
       </div>)}
       <form class="peer-row stack" onSubmit={event => {
         event.preventDefault();
@@ -303,16 +305,16 @@ export default function PairModal({ close, onNotice, onOpenColab }: {
         if (!ip || !Number.isInteger(port) || port < 1024 || port > 65535) return;
         setTarget({ key: `${ip}/${port}`, id: null, name: ip, ip, port, online: true, paired: false });
       }}>
-        <small>可填写对端 Tailscale IP；局域网地址仅在网关已授权时可用。</small>
+        <small>{t('addressHint')}</small>
         <div class="row wrap">
-          <input type="text" placeholder="对端 IP，如 100.64.0.2" value={lanIp} onInput={e => setLanIp(e.currentTarget.value)} style={{ flex: 1, minWidth: '140px' }}/>
-          <input type="number" min={1024} max={65535} value={lanPort} onInput={e => setLanPort(e.currentTarget.value)} style={{ width: '90px' }} aria-label="端口"/>
-          <button type="submit" disabled={!lanIp.trim()}>按地址配对</button>
+          <input type="text" placeholder={t('peerIp')} value={lanIp} onInput={e => setLanIp(e.currentTarget.value)} style={{ flex: 1, minWidth: '140px' }}/>
+          <input type="number" min={1024} max={65535} value={lanPort} onInput={e => setLanPort(e.currentTarget.value)} style={{ width: '90px' }} aria-label={t('port')}/>
+          <button type="submit" disabled={!lanIp.trim()}>{t('pairAddress')}</button>
         </div>
       </form>
       {localSetup && onOpenColab && <div class="peer-row row spread wrap">
-        <div><strong>Colab / 临时云 GPU 算力</strong><br/><small>5 分钟短码 + 3 行 Python 出站连接 · 零公网开端口</small></div>
-        <button type="button" class="primary" onClick={onOpenColab}>生成接入短码</button>
+        <div><strong>{t('cloudGpu')}</strong><br/><small>{t('inviteHint')}</small></div>
+        <button type="button" class="primary" onClick={onOpenColab}>{t('generateCode')}</button>
       </div>}
       </>}
       </div>

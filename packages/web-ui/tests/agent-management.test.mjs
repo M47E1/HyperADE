@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { apiUrl, moduleUrl } from './load.mjs';
+import { apiUrl, i18n, i18nUrl, moduleUrl } from './load.mjs';
 
 test('paired Agent operations use target-node URLs and a real POST probe', async t => {
   const setup = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
@@ -30,6 +30,27 @@ test('paired Agent operations use target-node URLs and a real POST probe', async
   ]);
 });
 
+test('setup errors prefer the gateway code, not its message, and preserve unmapped text', async ctx => {
+  const { readSetup, setupError } = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
+  const { ApiError } = await import(apiUrl);
+  globalThis.location = { origin: 'https://fixture.test' };
+  ctx.after(() => { delete globalThis.location; });
+  const message = 'server detail {id}';
+  ctx.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'unsafe_executable', message }, { status: 400 }));
+  await assert.rejects(readSetup(), err => err.message === message && setupError(err).includes('可执行文件'));
+  const missing = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl, '../i18n': i18nUrl + '#missing' }));
+  assert.equal(missing.setupError(new ApiError(409, message, 'conflict')), message);
+  for (const locale of ['en', 'zh-CN']) {
+    await i18n.setLocale(locale);
+    for (const [code, key] of Object.entries({ local_setup_only: 'manageLocal', unsafe_executable: 'localExe',
+      adapter_busy: 'busyAgent', agent_config_write_failed: 'saveAgentError', conflict: 'duplicateId' })) {
+      assert.equal(setupError(new ApiError(409, message, code)), i18n.t(key));
+    }
+    assert.equal(setupError(new ApiError(409, message, 'unmapped')), message);
+    assert.equal(setupError(new Error(message)), message);
+  }
+});
+
 test('native executable picker only sends the fixed message and handles success and cancellation', async t => {
   const messages = [];
   const saved = globalThis.window;
@@ -52,11 +73,13 @@ test('native executable picker only sends the fixed message and handles success 
 test('Agent manager stays lazy and exposes both tabs, a node picker, and test-before-add', async () => {
   const source = file => readFile(new URL('../src/' + file, import.meta.url), 'utf8');
   for (const view of ['TopologyView', 'CommanderView', 'SetupPanel']) {
-    assert.match(await source('views/' + view + '.tsx'), /lazy\(\(\) => import\('\.\/AgentManagerModal'\)\)/);
+    assert.match(await source('views/' + view + '.tsx'), /lazy\(\(\) => withScope\('modals', import\('\.\/AgentManagerModal'\)\)\)/);
   }
   const modal = await source('views/AgentManagerModal.tsx');
-  for (const label of ['目标节点', '内置 Agent', '自定义 ACP', '重新检测', '指定程序路径', '测试并添加', '移除']) {
-    assert.ok(modal.includes(label), label);
+  for (const [key, label] of Object.entries({ targetNode: '目标节点', builtin: '内置 Agent', customAcp: '自定义 ACP',
+    rescan: '重新检测', setPath: '指定程序路径', testAdd: '测试并添加', remove: '移除' })) {
+    assert.ok(modal.includes("t('" + key + "')"), key);
+    assert.equal(i18n.t(key), label);
   }
   assert.match(modal, /test_first: true/);
   assert.match(modal, /n\.kind === 'host'/);

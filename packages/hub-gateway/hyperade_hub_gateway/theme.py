@@ -18,7 +18,7 @@ from .assets import THEME_LIMIT, THEME_TYPES, safe_read, upload_theme
 THEME_PREFIX = "/theme-custom/"
 PRESETS = ("dark", "light", "geek")
 _LEGACY = {"obsidian": "dark", "slate": "geek", "daylight": "light"}
-DEFAULT_THEME = {"preset": "dark", "sprite_enabled": True, "sprite_model": "codex",
+DEFAULT_THEME = {"preset": "dark", "locale": "auto", "sprite_enabled": True, "sprite_model": "codex",
                  "sprite_mood": "idle", "wallpaper_url": None,
                  "wallpapers": dict.fromkeys(PRESETS), "node_icons": {}, "agent_descriptions": {}}
 _CONFIG, _CONFIG_LIMIT = "config.json", 64 << 10
@@ -43,7 +43,7 @@ def _normalize(patch):
     if isinstance(patch.get("preset"), str):
         preset = patch["preset"]
         patch["preset"] = _LEGACY.get(preset, preset)
-    for key, choices in (("preset", PRESETS), ("sprite_model", ADAPTER_IDS),
+    for key, choices in (("preset", PRESETS), ("locale", ("auto", "en", "zh-CN")), ("sprite_model", ADAPTER_IDS),
                          ("sprite_mood", ("idle", "focus", "happy"))):
         if key in patch and patch[key] not in choices:
             raise ValueError("Invalid theme choice")

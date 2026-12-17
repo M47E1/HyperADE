@@ -1,4 +1,5 @@
-import { apiFetch } from '../api';
+import { lookup, t, type Key } from '../i18n';
+import { ApiError, apiFetch, errorText } from '../api';
 import type { AgentTarget, ExtensionEntry, MeshState, OnboardingQrResponse, ProbeStatus } from '../types';
 import type { PairedPeer } from '../state';
 
@@ -66,19 +67,21 @@ export const rescanCloudflare = () => post<CloudflareState>(cloudflare + '/resca
 export function parseAcpCommand(raw: string) {
   // Accept a quoted executable path but never shell syntax or shell expansion.
   const match = /^(?:"([^"]+)"|([^"\s]+))(?:\s+(.*))?$/.exec(raw.trim());
-  if (!match || match[3]?.includes('"')) throw new Error('请填写程序和参数；带空格的程序路径请用双引号括起来。');
+  if (!match || match[3]?.includes('"')) throw new Error(t('invalidCommand'));
   const command = match[1] || match[2], args = match[3]?.split(/\s+/) ?? [];
   if (!/^[\w.:/\\+@ -]+$/.test(command) || args.some(arg => !/^[\w.:/@+\[\]\\=-]+$/.test(arg))) {
-    throw new Error('程序和参数中不能包含命令连接符或展开符。');
+    throw new Error(t('shellSyntax'));
   }
   return { command, args };
 }
 
-export function setupError(error: string) {
-  if (error === 'local_setup_only') return '请在网关所在电脑上打开 HyperADE，再管理本机或配对节点的 Agent。';
-  if (error === 'unsafe_executable') return '请选择目标节点上的普通本地可执行文件，不能使用相对路径或链接。';
-  if (error === 'adapter_busy') return 'Agent 正在使用中，请稍后重试。';
-  if (error === 'agent_config_write_failed') return '无法保存 Agent 配置，请检查目标节点的数据目录权限。';
-  if (error === 'conflict') return '该 ID 已被当前或旧 Agent 使用，请换一个 ID。';
-  return error;
+const setupMessages = new Map<string, Key>([
+  ['local_setup_only', 'manageLocal'], ['unsafe_executable', 'localExe'],
+  ['adapter_busy', 'busyAgent'], ['agent_config_write_failed', 'saveAgentError'], ['conflict', 'duplicateId'],
+]);
+
+export function setupError(error: unknown) {
+  const code = error instanceof ApiError ? error.code : error;
+  const key = typeof code === 'string' && setupMessages.get(code);
+  return (key && lookup(key)) || (typeof error === 'string' ? error : errorText(error));
 }

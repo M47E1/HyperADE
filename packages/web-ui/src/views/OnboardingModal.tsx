@@ -1,15 +1,16 @@
+import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { createDesktopShortcut, isNative } from '../native';
 import { useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
+import { ThemeSwitches, type SwitchProps } from './TopbarTools';
 import './onboarding.css';
 
-const steps = ['本机 Agent', '算力与配对', '桌面集成'];
-
-export default function OnboardingModal({ open, onComplete, onAddCompute, onOpenPair }: {
+export default function OnboardingModal({ open, onComplete, onAddCompute, onOpenPair, disabled, chooseTheme }: SwitchProps & {
   open: boolean; onComplete: () => void; onAddCompute: () => void; onOpenPair: () => void;
 }) {
+  const steps = [t('localAgents'), t('computePair'), t('integration')];
   const local = useStore(state => state.nodes.find(node => node.transport === 'loopback'));
   const [step, setStep] = useState(0);
   const [shortcut, setShortcut] = useState<{ ok: boolean; message: string }>();
@@ -25,12 +26,12 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
     };
     window.addEventListener('hyperade:shortcut', receive);
     const timeout = window.setTimeout(() => {
-      setShortcut({ ok: false, message: '未收到桌面端确认，可稍后在设置中重试。' });
+      setShortcut({ ok: false, message: t('noConfirmation') });
       setCreating(false);
     }, 5000);
     try { createDesktopShortcut(); }
     catch {
-      setShortcut({ ok: false, message: '未能联系桌面端，可稍后在设置中重试。' });
+      setShortcut({ ok: false, message: t('noDesktop') });
       setCreating(false);
     }
     return () => {
@@ -42,46 +43,47 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
   if (!open) return null;
 
   const optional = (action: () => void) => { setStep(2); action(); };
-  return <Modal title="欢迎使用 HyperADE" close={onComplete}>
+  return <Modal title={t('welcome')} close={onComplete}>
     <div class="stack onboarding">
-      <ol class="onboarding-steps" aria-label="向导进度">
+      <ol class="onboarding-steps" aria-label={t('steps')}>
         {steps.map((name, index) => <li key={name} aria-current={step === index ? 'step' : undefined}>
           {index + 1}. {name}
         </li>)}
       </ol>
       {step === 0 && <div class="stack">
-        <h3>确认本机 Agent</h3>
+        <div class="row wrap"><ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/></div>
+        <h3>{t('confirmAgents')}</h3>
         {local?.adapters.length ? <ul class="onboarding-agents">
           {local.adapters.map(agent => <li key={agent.id} class="row spread">
             <span>{agentDisplay(agent.id, agent.display_name)}</span>
-            <span class="badge">{agent.probe_status ? probeLabel[agent.probe_status] : agent.online ? '在线' : '未就绪'}</span>
+            <span class="badge">{agent.probe_status ? t(probeLabel[agent.probe_status]) : agent.online ? t('online') : t('unavailable')}</span>
           </li>)}
-        </ul> : <p>暂未检测到本机 Agent。可以先进入，稍后在「设置 → Agent 与 ACP」重新检测。</p>}
+        </ul> : <p>{t('noLocalAgents')}</p>}
       </div>}
       {step === 1 && <div class="stack">
-        <h3>按需添加算力或跨机配对</h3>
-        <p>默认不添加任何算力槽位。现在可以直接下一步，也可稍后从顶栏「+ 添加」接入。</p>
+        <h3>{t('optional')}</h3>
+        <p>{t('optionalHint')}</p>
         <div class="row wrap">
-          <button type="button" onClick={() => optional(onAddCompute)}>添加算力槽位</button>
-          <button type="button" onClick={() => optional(onOpenPair)}>跨机配对</button>
+          <button type="button" onClick={() => optional(onAddCompute)}>{t('addCompute')}</button>
+          <button type="button" onClick={() => optional(onOpenPair)}>{t('pairHosts')}</button>
         </div>
       </div>}
       {step === 2 && <div class="stack">
-        <h3>桌面集成</h3>
+        <h3>{t('integration')}</h3>
         {isNative() ? <>
-          <p>可在桌面创建 HyperADE 快捷方式，方便下次打开。</p>
+          <p>{t('shortcutHint')}</p>
           <div><button type="button" disabled={creating || shortcut?.ok} onClick={() => {
             setShortcut(undefined); setCreating(true);
-          }}>{creating ? '正在创建…' : '创建桌面快捷方式'}</button></div>
+          }}>{creating ? t('makingShortcut') : t('createShortcut')}</button></div>
           {shortcut && <Notice error={!shortcut.ok}>{shortcut.message}</Notice>}
-        </> : <p>当前为浏览器版本。可以收藏此页，或通过浏览器菜单将其添加到桌面；桌面版可直接创建快捷方式。</p>}
+        </> : <p>{t('browserHint')}</p>}
       </div>}
       <footer class="row spread wrap">
-        <button type="button" onClick={onComplete}>跳过并直接进入</button>
+        <button type="button" onClick={onComplete}>{t('skipSetup')}</button>
         <div class="row wrap">
-          {step > 0 && <button type="button" onClick={() => setStep(step - 1)}>上一步</button>}
+          {step > 0 && <button type="button" onClick={() => setStep(step - 1)}>{t('prev')}</button>}
           <button type="button" class="primary" onClick={step === 2 ? onComplete : () => setStep(step + 1)}>
-            {step === 2 ? '完成并进入' : '下一步'}
+            {step === 2 ? t('finish') : t('next')}
           </button>
         </div>
       </footer>

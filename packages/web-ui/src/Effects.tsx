@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import {memo,useEffect,useLayoutEffect,useRef,useState,useMedia,type ReactNode,type CSSProperties,type PointerEvent,type MouseEvent} from './kit'
 import {spriteFamily} from './types'
 import {Art} from './Art'
@@ -164,7 +165,7 @@ export const Card=memo(function Card({id,family,title,code,sub,subEditor,active,
   onPointerEnter={enter} onPointerLeave={()=>{setHovered(false);rect.current=null}} onPointerMove={move} onClick={handleClick}
   className={'unit '+(active?'stage':'strip')+(onOpen?' is-clickable':'')+(hovered?' is-hovered':'')}
   style={{'--unit':color} as CSSProperties}
-  title={onOpen?'点击立绘或卡片直接进入 '+title+' 线程对话':undefined}>
+  title={onOpen?t('openThread', { title }):undefined}>
   <div className="unit-surface" aria-hidden="true">
    <div className="spot"/>
    <div className="unit-reticle"/>

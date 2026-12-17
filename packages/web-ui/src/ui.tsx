@@ -1,13 +1,12 @@
+import { t } from './i18n';
+import { themeAsset } from './uiCore';
+export { Notice, themeAsset } from './uiCore';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { ChipIcon, CloseIcon } from './openIcons';
 
 export function PageHeading({ index, title, children }: { index: string; title: string; children?: ComponentChildren }) {
-  return <header class="page-heading"><span class="eyebrow">HYPERADE / {index}</span><h1>{title}</h1><p>{children}</p></header>;
-}
-
-export function Notice({ children, error = false }: { children: ComponentChildren; error?: boolean }) {
-  return <p class={error ? 'notice danger' : 'notice'} role={error ? 'alert' : 'status'}>{children}</p>;
+  return <header class="page-heading"><span class="eyebrow">{t('brand')} {index}</span><h1>{title}</h1><p>{children}</p></header>;
 }
 
 export function Modal({ title, close, busy = false, children }: {
@@ -27,14 +26,10 @@ export function Modal({ title, close, busy = false, children }: {
   return <dialog ref={ref} aria-labelledby={headingId} onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <header class="row spread dialog-heading">
       <h2 id={headingId}>{title}</h2>
-      <button type="button" class="icon-button" aria-label="关闭" disabled={busy} onClick={close}><CloseIcon/></button>
+      <button type="button" class="icon-button" aria-label={t('close')} disabled={busy} onClick={close}><CloseIcon/></button>
     </header>
     {children}
   </dialog>;
-}
-
-export function themeAsset(raw?: string | null): string | undefined {
-  return raw && /^\/(?:theme-custom\/|(?:api\/)?theme\/(?:[a-z0-9_-]+\/)*)[a-z0-9_.-]+\.(?:png|jpe?g|webp)$/i.test(raw) ? raw : undefined;
 }
 
 function CustomIcon({ url }: { url: string }) {

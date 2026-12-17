@@ -1,18 +1,39 @@
+import { language, t, withScope } from '../i18n';
 import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiFetch, errorText } from '../api';
 import { Check } from '../icons';
 import { useStore } from '../state';
-import { presets, type Preset } from '../types';
+import { commercial, presets, type Preset, type ThemeConfig } from '../types';
 import { autoCheckUpdates } from '../updatePreferences';
 import type { UpdateCheck } from './UpdateModal';
 import './update.css';
 
-const UpdateModal = lazy(() => import('./UpdateModal'));
+const UpdateModal = lazy(() => withScope('modals', import('./UpdateModal')));
 
-export default function TopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme }: {
-  preset: Preset; mobile: boolean; disabled: boolean; inSettings: boolean;
-  openSettings: () => void; chooseTheme: (preset: Preset) => void;
+export interface SwitchProps {
+  disabled: boolean;
+  chooseTheme: (patch: Partial<ThemeConfig>) => void;
+}
+
+export function ThemeSwitches({ disabled, chooseTheme }: SwitchProps) {
+  const theme = useStore(state => state.theme);
+  const locale = language === 'en' ? 'zh-CN' : 'en';
+  const portrait = theme.sprite_enabled ? t('switchToMinimal') : t('switchToSprites');
+  const translate = locale === 'en' ? t('switchToEnglish') : t('switchToChinese');
+  return <>
+    {!commercial && <button type="button" class="chip" disabled={disabled} title={portrait} aria-label={portrait}
+      onClick={() => chooseTheme({ sprite_enabled: !theme.sprite_enabled })}>
+      {theme.sprite_enabled ? t('minimal') : t('sprites')}
+    </button>}
+    <button type="button" class="chip" disabled={disabled} title={translate} aria-label={translate}
+      onClick={() => chooseTheme({ locale })}>{t('enShort')} / {t('zhShort')}</button>
+  </>;
+}
+
+export default function TopbarTools({ preset, mobile, disabled, inSettings, openSettings, chooseTheme }: SwitchProps & {
+  preset: Preset; mobile: boolean; inSettings: boolean;
+  openSettings: () => void;
 }) {
   const canCheck = useStore(state => state.mesh?.can_check_update === true && !state.switching);
   const [open, setOpen] = useState(false);
@@ -55,27 +76,28 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
   }, [canCheck]);
 
   return <>
-    <div class="theme-switch" role="group" aria-label="主题预设">
+    <div class="theme-switch" role="group" aria-label={t('themePresets')}>
       {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
-        aria-label={presets[id].label} title={presets[id].label} aria-pressed={id === preset}
-        disabled={disabled} onClick={() => chooseTheme(id)}>{preset === id && <Check size={10}/>}</button>)}
+        aria-label={t(presets[id].label)} title={t(presets[id].label)} aria-pressed={id === preset}
+        disabled={disabled} onClick={() => chooseTheme({ preset: id })}>{preset === id && <Check size={10}/>}</button>)}
     </div>
+    {!mobile && <ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/>}
     {canCheck && <button type="button" class="shell-settings shell-update" aria-haspopup="dialog"
-      title={badge ? '发现新版本 ' + badge : '检查更新'} aria-label={badge ? '检查更新（有新版本）' : '检查更新'}
+      title={badge ? t('newVersion', { version: badge }) : t('checkUpdates')} aria-label={badge ? t('updateAvailable') : t('checkUpdates')}
       onClick={() => { setOpen(true); void check(); }}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
         <path d="M20 10a8 8 0 1 0 0 5m0-10v5h-5M12 8v7m-3-3 3 3 3-3"/>
       </svg>
-      {!mobile && <span>更新</span>}
+      {!mobile && <span>{t('update')}</span>}
       {badge && <i class="update-dot" aria-hidden="true"/>}
     </button>}
-    <button type="button" class="shell-settings" title="设置 (Ctrl+, / ⌘,)" aria-label="设置"
+    <button type="button" class="shell-settings" title={t('settingsShortcut')} aria-label={t('settings')}
       aria-current={inSettings ? 'page' : undefined} onClick={openSettings}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
         <path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M5 19l2-2M17 7l2-2"/>
         <circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/>
       </svg>
-      {!mobile && <span>设置</span>}
+      {!mobile && <span>{t('settings')}</span>}
     </button>
     {canCheck && open && <Suspense fallback={null}><UpdateModal info={info} checking={busy}
       error={error} recheck={() => void check(true)} close={() => setOpen(false)}/></Suspense>}

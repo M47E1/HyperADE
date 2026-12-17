@@ -1,3 +1,4 @@
+import { t, withScope } from './i18n';
 
 import { lazy, Suspense } from 'preact/compat';
 import { useLayoutEffect, useRef, useState } from './kit';
@@ -12,7 +13,7 @@ import type { AgentTarget, MeshAdapter } from './types';
 import { agentDescription } from './agentDescription';
 import { useStore } from './state';
 
-const InlineDescription = lazy(() => import('./views/InlineDescription'));
+const InlineDescription = lazy(() => withScope('shared', import('./views/InlineDescription')));
 
 export function ProbeButton({ target }: { target: AgentTarget }) {
   // Each node/adapter pair owns its result and request lifetime, including in popovers.
@@ -35,8 +36,8 @@ function AgentProbe({ target }: { target: AgentTarget }) {
     try {
       const health = await (await import('./views/setupApi')).probeAgent(target, task.signal);
       if (active.current === task && !task.signal.aborted)
-        setResult(health.probe_status === 'ready' ? `已连通 · ${health.latency_ms}ms` :
-          health.probe_status === 'error' ? health.message : probeLabel[health.probe_status]);
+        setResult(health.probe_status === 'ready' ? t('latency', { ms: health.latency_ms }) :
+          health.probe_status === 'error' ? health.message : t(probeLabel[health.probe_status]));
     } catch (error) {
       if (active.current === task && !task.signal.aborted && !(error instanceof DOMException && error.name === 'AbortError'))
         setResult(errorText(error));
@@ -47,7 +48,7 @@ function AgentProbe({ target }: { target: AgentTarget }) {
       }
     }
   }
-  return <><button type="button" class="chip" onClick={() => void probe()} disabled={busy}><ScanLine size={12}/>{busy ? '检测中…' : '实测'}</button>
+  return <><button type="button" class="chip" onClick={() => void probe()} disabled={busy}><ScanLine size={12}/>{busy ? t('probing') : t('probe')}</button>
     {result && <small role="status">{result}</small>}</>;
 }
 export function AgentCard({ node, agent, active, simulated, demo, code }: {
@@ -58,28 +59,28 @@ export function AgentCard({ node, agent, active, simulated, demo, code }: {
   const [editing, setEditing] = useState(false);
   const offline = node.online === false || agent.online === false;
   const running = active && !offline;
-  const state = node.online === false ? '离线' : demo ? (simulated && running ? '演示运行' : '待命')
-    : running && agent.probe_status === 'ready' ? '工作中' : probeLabel[agent.probe_status ?? 'unverified'];
-  const features = [agent.capabilities?.models && '模型', agent.capabilities?.approvals && '审批', agent.capabilities?.media && '附件']
+  const state = node.online === false ? t('offline') : demo ? (simulated && running ? t('simRun') : t('idle'))
+    : running && agent.probe_status === 'ready' ? t('working') : t(probeLabel[agent.probe_status ?? 'unverified']);
+  const features = [agent.capabilities?.models && t('model'), agent.capabilities?.approvals && t('approval'), agent.capabilities?.media && t('attachments')]
     .filter((feature): feature is string => typeof feature === 'string');
   const sub = agentDescription(descriptions, node.id, agent.id, features, node.name);
   return <Card id={cardId(node, agent)} family={agent.id} title={agentDisplay(agent.id, agent.display_name)} code={code}
     sub={sub} active={running} status={state} onOpen={() => openCommander(target)}
-    extra={!demo && <button type="button" class="chip" title="编辑描述" aria-label="编辑描述" disabled={editing} onClick={() => setEditing(true)}>✎</button>}
+    extra={!demo && <button type="button" class="chip" title={t('editDesc')} aria-label={t('editDesc')} disabled={editing} onClick={() => setEditing(true)}>✎</button>}
     subEditor={!demo && editing ? <Suspense fallback={<p>{sub}</p>}>
       <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
     </Suspense> : undefined}>
-    {running && <div class="agent-brief"><i/><span>{simulated ? 'SIM // 跨机协同演示' : 'ACTIVE // 已观测运行'}</span></div>}
+    {running && <div class="agent-brief"><i/><span>{simulated ? t('simBrief') : t('liveBrief')}</span></div>}
     <div class="chips">{!demo && <ProbeButton target={target}/>}
-      {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>直达总指挥</button>}</div>
+      {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>{t('openCmd')}</button>}</div>
   </Card>;
 }
 
 export function MicroAgentCard({ node, agent, demo, active }: { node: TopologyNode; agent: MeshAdapter; demo: boolean; active?: boolean }) {
   const target = { node: node.id, adapter: agent.id };
   const offline = node.online === false || agent.online === false;
-  const state = node.online === false ? '离线' : demo ? '待命'
-    : active && agent.probe_status === 'ready' ? '工作中' : probeLabel[agent.probe_status ?? 'unverified'];
+  const state = node.online === false ? t('offline') : demo ? t('idle')
+    : active && agent.probe_status === 'ready' ? t('working') : t(probeLabel[agent.probe_status ?? 'unverified']);
   const name = agentDisplay(agent.id, agent.display_name);
   const [, color] = spriteFamily(agent.id);
   return <article class="micro-card" data-node={cardId(node, agent)} style={{ '--unit': color } as CSSProperties} onClick={e => {

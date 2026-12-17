@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { Artifact } from './types';
 import { FileText } from './IconsExtra';
@@ -11,8 +12,8 @@ export function artifactKind(url: string, node: string) {
 export function ArtifactItem({ url, label, node, preview }: { url: string; label: string; node: string; preview: (url: string, label: string) => void }) {
   switch (artifactKind(url, node)) {
     case 'img': return <img class="artifact-image reply-image" src={url} alt={label} loading="lazy" decoding="async" referrerPolicy="no-referrer"/>;
-    case 'html': return <button type="button" class="reply-asset-card" onClick={() => preview(url, label)}><FileText size={17}/><span>预览 HTML · {label}</span></button>;
-    case 'file': return <a class="reply-asset-card" href={url} download referrerPolicy="no-referrer"><FileText size={17}/><span>下载 · {label}</span></a>;
+    case 'html': return <button type="button" class="reply-asset-card" onClick={() => preview(url, label)}><FileText size={17}/><span>{t('previewHtml')} {label}</span></button>;
+    case 'file': return <a class="reply-asset-card" href={url} download referrerPolicy="no-referrer"><FileText size={17}/><span>{t('downloadFile')} {label}</span></a>;
     default: return <>{label}</>;
   }
 }
@@ -20,7 +21,7 @@ export function ArtifactItem({ url, label, node, preview }: { url: string; label
 export function Artifacts({ artifacts, node, preview }: { artifacts: Artifact[]; node: string; preview: (url: string, label: string) => void }) {
   const allowed = artifacts.filter(item => typeof item.url === 'string' && artifactKind(item.url, node));
   return allowed.length ? <div class="row wrap">
-    {allowed.map(item => <ArtifactItem key={item.url} url={item.url} label={item.name || '生成的工件'} node={node} preview={preview}/>)}
+    {allowed.map(item => <ArtifactItem key={item.url} url={item.url} label={item.name || t('artifacts')} node={node} preview={preview}/>)}
   </div> : null;
 }
 
@@ -38,8 +39,8 @@ function ArtifactDialog({url,title,close}:{url:string;title:string;close:()=>voi
   return <dialog ref={ref} class="reply-dialog" aria-label={title}
     onCancel={event => { event.preventDefault(); close(); }}>
     <div class="reply-dialog-shell"><header><strong>{title}</strong>
-      <a class="reply-action" href={url} download referrerPolicy="no-referrer">下载</a>
-      <button class="reply-action" type="button" onClick={close} aria-label="关闭预览"><X size={16}/></button>
+      <a class="reply-action" href={url} download referrerPolicy="no-referrer">{t('download')}</a>
+      <button class="reply-action" type="button" onClick={close} aria-label={t('closePreview')}><X size={16}/></button>
     </header>
     <iframe class="artifact-frame" title={title} src={url} sandbox="allow-scripts" referrerPolicy="no-referrer"/>
     </div>

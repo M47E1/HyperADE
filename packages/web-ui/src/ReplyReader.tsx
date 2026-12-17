@@ -1,3 +1,4 @@
+import { t, language } from './i18n';
 import type { ComponentChildren } from 'preact';
 
 import {Component,useMemo,useState} from './kit';
@@ -13,7 +14,6 @@ function safeExternal(url: string) {
   } catch { return undefined; }
 }
 
-
 const inline = /\*\*([^*\n]+)\*\*|`([^`\n]+)`|(!?)\[([^\]\n]{0,400})\]\(([^\s()]{1,2048})\)/g;
 function formatInline(text: string, node: string, preview: (url: string, label: string) => void): ComponentChildren[] {
   const out: ComponentChildren[] = [];
@@ -25,10 +25,10 @@ function formatInline(text: string, node: string, preview: (url: string, label: 
     const [, bold, code, image, label, url] = match;
     if (bold) out.push(<strong key={offset}>{bold}</strong>);
     else if (code) out.push(<code key={offset}>{code}</code>);
-    else if (artifactKind(url, node)) out.push(<ArtifactItem key={offset} url={url} label={label || '生成的工件'} node={node} preview={preview}/>);
+    else if (artifactKind(url, node)) out.push(<ArtifactItem key={offset} url={url} label={label || t('artifacts')} node={node} preview={preview}/>);
     else {
       const href = image ? undefined : safeExternal(url);
-      out.push(href ? <a key={offset} href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">{label || '外部链接'}</a> : label || match[0]);
+      out.push(href ? <a key={offset} href={href} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">{label || t('external')}</a> : label || match[0]);
     }
   }
   out.push(text.slice(end));
@@ -38,20 +38,20 @@ function formatInline(text: string, node: string, preview: (url: string, label: 
 
 function Code({code,steps}:{code:string;steps?:string[]}){
  const [wrap,setWrap]=useState(true),[showCode,setShowCode]=useState(!steps)
- const [status,setStatus]=useState('')
+ const [status,setStatus]=useState<'copying'|'copied'|'copyCodeFailed'>()
  async function copy(){
-  setStatus('复制中…')
-  try{await navigator.clipboard.writeText(code);setStatus('已复制')}
-  catch{setShowCode(true);setStatus('复制失败，请选中代码手动复制。')}
+  setStatus('copying')
+  try{await navigator.clipboard.writeText(code);setStatus('copied')}
+  catch{setShowCode(true);setStatus('copyCodeFailed')}
  }
  return <>
   <div className="cmd-viewbar">
-   {steps&&<button type="button" onClick={()=>setShowCode(!showCode)}>{showCode?'看流程图':'看代码'}</button>}
-   {showCode&&<button type="button" aria-pressed={wrap} onClick={()=>setWrap(!wrap)}>自动换行</button>}
-   <button type="button" disabled={status==='复制中…'} onClick={copy}>复制代码</button>
-   <small role="status">{status}</small>
+   {steps&&<button type="button" onClick={()=>setShowCode(!showCode)}>{showCode?t('showChart'):t('showCode')}</button>}
+   {showCode&&<button type="button" aria-pressed={wrap} onClick={()=>setWrap(!wrap)}>{t('wrap')}</button>}
+   <button type="button" disabled={status==='copying'} onClick={copy}>{t('copyCode')}</button>
+   <small role="status">{status && t(status)}</small>
   </div>
-  {steps&&!showCode?<ol aria-label="流程图">{steps.map((step,i)=><li key={i}><span>{step}</span></li>)}</ol>
+  {steps&&!showCode?<ol aria-label={t('flowchart')}>{steps.map((step,i)=><li key={i}><span>{step}</span></li>)}</ol>
    :<pre data-wrap={wrap} tabIndex={wrap?undefined:0}><code>{code}</code></pre>}
  </>
 }
@@ -61,13 +61,13 @@ export function ReplyBody({text,node,preview,streaming=false}:MediaProps&{text:s
  return useMemo(()=>replyBlocks(text).map((b,i)=>{
   if(typeof b==='string')return <div className="reply-prose" key={i}>{content(b)}</div>
   if('code' in b)return streaming?<pre key={i}><code>{b.code}</code></pre>:<Code key={i} {...b}/>
-  return <div className="reply-table" key={i} tabIndex={0} role="region" aria-label="表格，可左右滑动">
+  return <div className="reply-table" key={i} tabIndex={0} role="region" aria-label={t('scrollTable')}>
    <table>
     <thead><tr>{b.head.map((s,k)=><th key={k} scope="col">{content(s)}</th>)}</tr></thead>
     <tbody>{b.rows.map((row,j)=><tr key={j}>{row.map((s,k)=><td key={k}>{content(s)}</td>)}</tr>)}</tbody>
    </table>
   </div>
- }),[text,node,preview,streaming])
+ }),[text,node,preview,streaming,language])
 }
 
 class Reading extends Component<MediaProps&{text:string},{expanded:boolean;raw:boolean}>{
@@ -79,8 +79,8 @@ class Reading extends Component<MediaProps&{text:string},{expanded:boolean;raw:b
   const folded=long&&!expanded
   return <div className="cmd-message reply-reader">
    <div className="cmd-viewbar">
-    {long&&<button type="button" aria-expanded={expanded} onClick={()=>this.setState({expanded:!expanded})}>{expanded?'收起长文':'展开全文'}</button>}
-    {!folded&&<button type="button" onClick={()=>this.setState({raw:!raw})}>{raw?'看排版':'看原文'}</button>}
+    {long&&<button type="button" aria-expanded={expanded} onClick={()=>this.setState({expanded:!expanded})}>{expanded?t('collapse'):t('expand')}</button>}
+    {!folded&&<button type="button" onClick={()=>this.setState({raw:!raw})}>{raw?t('formatted'):t('raw')}</button>}
    </div>
    {folded?<><ReplyBody text={text.slice(0,600).split('\n',12).join('\n')} {...media} streaming/>…</>
     :raw?<p>{text}</p>:<ReplyBody text={text} {...media}/>}

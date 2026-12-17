@@ -14,7 +14,20 @@ export async function moduleUrl(name, imports = {}, project = source => source) 
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`;
 }
 
+// Data-URL modules need absolute URLs for the runtime's static and dynamic imports.
+export const localeUrl = (project = source => source) => moduleUrl('i18n/index.ts', {}, source => project(source).replace(/'(\.\/[^']+)'/g,
+  (_, path) => JSON.stringify(new URL('../src/i18n/' + path + '.ts', import.meta.url).href)));
+export const i18nUrl = await localeUrl();
+defaultImports['./i18n'] = defaultImports['../i18n'] = i18nUrl;
+export const i18n = await import(i18nUrl);
+// Preserve the Chinese assertions in the original UI fixtures.
+await i18n.setLocale('zh-CN');
+for (const scope of ['board', 'mesh', 'commander', 'drop', 'settings', 'modals']) await i18n.withScope(scope, Promise.resolve());
+
 export const typesUrl = await moduleUrl('types.ts');
 export const fleetSeatsUrl = await moduleUrl('fleetSeats.ts', { './types': typesUrl });
 defaultImports['./fleetSeats'] = fleetSeatsUrl;
+defaultImports['./replyText'] = await moduleUrl('replyText.ts');
 export const apiUrl = await moduleUrl('api.ts', { './types': typesUrl });
+export const routeApiUrl = await moduleUrl('routeApi.ts', { './api': apiUrl });
+defaultImports['../routeApi'] = routeApiUrl;

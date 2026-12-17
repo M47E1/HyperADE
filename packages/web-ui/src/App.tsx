@@ -1,3 +1,4 @@
+import { t, setLocale, language, withScope } from './i18n';
 import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import { lazy, Suspense } from 'preact/compat';
@@ -11,24 +12,26 @@ import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
-import type { CoreTab, Preset, Tab } from './types';
-import { Notice, themeAsset } from './ui';
+import type { CoreTab, Tab, ThemeConfig } from './types';
+import { Notice, themeAsset } from './uiCore';
 import { hasCompletedOnboarding, markOnboardingCompleted } from './onboarding';
 import './shellActions.css';
+import './style.css';
+import './controls.css';
+import TopbarTools from './views/TopbarTools';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
 const routes = {
-  topology: { label: '多机拓扑图', short: '拓扑', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
-  commander: { label: '总指挥', short: '总指挥', icon: CmdIcon, view: lazy(() => import('./views/CommanderView')) },
-  drop: { label: '文件传输口', short: '传文件', icon: Send, view: lazy(() => import('./views/DropView')) },
-  theme: { label: '设置', short: '设置', icon: Emblem, view: lazy(() => import('./views/ThemeView')) },
-};
-const OnboardingModal = lazy(() => import('./views/OnboardingModal'));
-const AddComputeModal = lazy(() => import('./views/AddComputeModal'));
-const ColabModal = lazy(() => import('./views/ColabModal'));
-const PairModal = lazy(() => import('./views/PairModal'));
+  topology: { label: 'topology', short: 'map', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
+  commander: { label: 'commander', short: 'commander', icon: CmdIcon, view: lazy(() => withScope('commander', import('./views/CommanderView'))) },
+  drop: { label: 'drop', short: 'files', icon: Send, view: lazy(() => withScope('drop', import('./views/DropView'))) },
+  theme: { label: 'settings', short: 'settings', icon: Emblem, view: lazy(() => withScope('settings', import('./views/ThemeView'))) },
+} as const;
+const OnboardingModal = lazy(() => withScope('modals', import('./views/OnboardingModal')));
+const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComputeModal')));
+const ColabModal = lazy(() => withScope('modals', import('./views/ColabModal')));
+const PairModal = lazy(() => withScope('modals', import('./views/PairModal')));
 const HubConnection = lazy(() => import('./views/HubConnection'));
-const TopbarTools = lazy(() => import('./views/TopbarTools'));
 
 export interface SetupActions {
   onAddCompute: () => void;
@@ -41,8 +44,8 @@ class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?:
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
     return this.state.failed ? <div class="panel stack">
-      <Notice error>页面未能加载。重新载入后可重试；未发送的输入不会保留。</Notice>
-      <button type="button" onClick={() => location.reload()}>重新载入</button>
+      <Notice error>{t('pageError')}</Notice>
+      <button type="button" onClick={() => location.reload()}>{t('reload')}</button>
     </div> : this.props.children;
   }
 }
@@ -80,7 +83,7 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
     window.addEventListener('hyperade-badge-refresh', poll);
     return () => { alive = false; clearInterval(id); window.removeEventListener('focus', poll); window.removeEventListener('hyperade-badge-refresh', poll); };
   }, [extId, endpoint]);
-  return count > 0 ? <b class="nav-count" aria-label={count + ' 条未读'}>{count}</b> : null;
+  return count > 0 ? <b class="nav-count" aria-label={t('unread', { count })}>{count}</b> : null;
 }
 
 export function navLayout(slots: readonly NavSlot[], compact: boolean) {
@@ -93,6 +96,14 @@ export default function App() {
   const mobile = useMedia('(max-width:890px)');
   const tab = useStore(state => state.tab);
   const theme = useStore(state => state.theme);
+  const [locale, setLanguage] = useState(language);
+  useEffect(() => {
+    const sync = () => void setLocale(theme.locale).then(setLanguage);
+    sync();
+    if (theme.locale !== 'auto') return;
+    window.addEventListener('languagechange', sync);
+    return () => window.removeEventListener('languagechange', sync);
+  }, [theme.locale]);
   const ready = useStore(state => Boolean(state.mesh));
   const localSetup = useStore(state => state.mesh?.local_setup === true);
   const demo = useStore(state => state.demo);
@@ -157,18 +168,21 @@ export default function App() {
     if (!canAdd) { setAddMenu(false); setDialog(undefined); }
   }, [canAdd, epoch]);
 
-  async function chooseTheme(next: Preset) {
+  async function chooseTheme(patch: Partial<ThemeConfig>) {
     if (themeBusy || switching || !ready) return;
     setThemeBusy(true); setThemeError('');
     try {
-      await mutateTheme(epoch, () => writeTheme({ preset: next }));
+      await mutateTheme(epoch, () => writeTheme(patch));
     } catch (error) { setThemeError(errorText(error)); }
     finally { setThemeBusy(false); }
   }
 
   useEffect(() => {
     const abort = new AbortController();
-    const refresh = () => void refreshMesh(abort.signal);
+    const refresh = () => {
+      void refreshMesh(abort.signal);
+      if (getState().themeError) void refreshTheme(abort.signal);
+    };
     const sync = () => {
       if (!location.hash || location.hash === '#mesh' || (getState().demo && location.hash.startsWith('#ext/'))) {
         history.replaceState(history.state, '', '#topology');
@@ -177,7 +191,7 @@ export default function App() {
     };
     sync(); refresh();
     const timer = setInterval(refresh, 20_000);
-    const wake = () => { if (!getState().mesh) refresh(); };
+    const wake = () => { if (!getState().mesh || getState().themeError) refresh(); };
     const visible = () => { if (document.visibilityState === 'visible') wake(); };
     addEventListener('hashchange', sync);
     window.addEventListener('online', wake);
@@ -206,7 +220,10 @@ export default function App() {
     void refreshExtensions(abort.signal);
     return () => abort.abort();
   }, [connection]);
-  useEffect(() => { document.title = pending ? `(${pending} 待审批) HyperADE` : 'HyperADE'; }, [pending]);
+  useEffect(() => {
+    document.documentElement.lang = locale;
+    document.title = pending ? t('titlePending', { pending }) : 'HyperADE';
+  }, [locale, pending]);
   useEffect(() => {
     document.documentElement.dataset.theme = preset;
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', presets[preset].bg);
@@ -237,7 +254,7 @@ export default function App() {
   const nav = (compact = false) => {
     const items = navLayout(navSlots, compact);
     return <nav class={compact ? 'mobile-tabs' : undefined}
-      style={compact ? { '--tab-count': items.length } : undefined} aria-label="主页面">
+      style={compact ? { '--tab-count': items.length } : undefined} aria-label={t('mainNav')}>
       {items.map(item => {
         if (typeof item !== 'string') {
           const { key, ext, slot } = item;
@@ -250,9 +267,9 @@ export default function App() {
         const id = item;
         const { label, short, icon: Icon } = routes[id];
         return <button type="button" key={id} class={compact && id === 'commander' ? 'is-center-cmd' : undefined}
-          aria-label={label} aria-current={tab === id ? 'page' : undefined} onClick={() => { location.hash = '#' + id; }}>
-          <span class="nav-ico"><Icon/></span><span>{compact ? short : label}</span>
-          {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={pending + ' 项待审批'}>{pending}</b>}
+          aria-label={t(label)} aria-current={tab === id ? 'page' : undefined} onClick={() => { location.hash = '#' + id; }}>
+          <span class="nav-ico"><Icon/></span><span>{t(compact ? short : label)}</span>
+          {id === 'commander' && pending > 0 && <b class="nav-count" aria-label={t('approvalsPending', { pending })}>{pending}</b>}
         </button>;
       })}
     </nav>;
@@ -260,7 +277,7 @@ export default function App() {
 
   return <div class={'app' + shellMode(tab)
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
-    <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>跳到正文</a>
+    <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{t('skip')}</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
       <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.4.1</small></a>
       {!mobile && nav()}
@@ -268,19 +285,19 @@ export default function App() {
         {canAdd && <div class="add-menu-wrap" ref={addMenuRef}>
           <button ref={addTrigger} type="button" class="primary"
             aria-expanded={addMenu} aria-controls={addMenu ? 'shell-add-menu' : undefined}
-            onClick={() => setAddMenu(value => !value)}>+ 添加</button>
-          {addMenu && <div class="shell-add-menu" id="shell-add-menu" role="group" aria-label="添加设备或扩展">
+            onClick={() => setAddMenu(value => !value)}>{t('add')}</button>
+          {addMenu && <div class="shell-add-menu" id="shell-add-menu" role="group" aria-label={t('addDevice')}>
             {([
-              ['添加算力槽位', setupActions.onAddCompute],
-              ['接入 Colab 临时算力', setupActions.onOpenColab],
-              ['添加外设或插件', setupActions.onAddPeripheral],
-              ['跨机配对', setupActions.onOpenPair],
+              [t('addCompute'), setupActions.onAddCompute],
+              [t('addColab'), setupActions.onOpenColab],
+              [t('addPlugin'), setupActions.onAddPeripheral],
+              [t('pairHosts'), setupActions.onOpenPair],
             ] as const).map(([label, action]) => <button key={label} type="button" onClick={() => {
               setAddMenu(false); addTrigger.current?.focus(); action();
             }}>{label}</button>)}
           </div>}
         </div>}
-        <Suspense fallback={<button type="button" onClick={openSettings}>设置</button>}>
+        <Suspense fallback={<button type="button" onClick={openSettings}>{t('settings')}</button>}>
           <TopbarTools preset={preset} mobile={mobile} disabled={!ready || switching || themeBusy}
             inSettings={tab === 'theme'} openSettings={openSettings} chooseTheme={chooseTheme}/>
         </Suspense>
@@ -289,19 +306,19 @@ export default function App() {
     </header>
     {native && <Suspense fallback={null}><HubConnection/></Suspense>}
     <main id="main" tabIndex={-1}>
-        {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>另有会话待审批 · 前往查看</button>}
+        {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice}</Notice>}
-        {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>重新连接</button></div>}
-        {switching ? <Notice>正在切换模式…</Notice> : <ViewBoundary key={`${tab}:${epoch}`}>
-          {Active ? <Suspense fallback={<Notice>正在加载 {routes[tab as CoreTab].label}…</Notice>}><Active {...setupActions}/></Suspense>
+        {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
+        {switching ? <Notice>{t('switching')}</Notice> : <ViewBoundary key={`${tab}:${epoch}`}>
+          {Active ? <Suspense fallback={<Notice>{t('loading', { page: t(routes[tab as CoreTab].label) })}</Notice>}><Active {...setupActions}/></Suspense>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
-            : <Notice>扩展标签页暂不可用。<a href="#topology">返回拓扑</a></Notice>}
+            : <Notice>{t('tabUnavailable')}<a href="#topology">{t('backMap')}</a></Notice>}
         </ViewBoundary>}
     </main>
     {mobile && nav(true)}
     {canAdd && <Suspense fallback={null}>
-      {!onboarded && <OnboardingModal open={!dialog} onComplete={finishOnboarding}
+      {!onboarded && <OnboardingModal open={!dialog} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
         onLoadPlugin={() => { if (!onboarded) finishOnboarding(); openExtensionSetup(); }}/>}

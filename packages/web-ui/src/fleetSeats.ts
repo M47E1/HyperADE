@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import type { MeshAdapter, MeshNode } from './types';
 
 export type FleetNodeLike = Pick<MeshNode, 'id' | 'name' | 'kind' | 'transport' | 'capabilities' | 'online' | 'rtt_ms' | 'compute' | 'ephemeral' | 'drop_enabled'> & {
@@ -123,11 +124,11 @@ export function formatTtl(expiresAt?: string, nowMs = Date.now()): string {
   if (!expiresAt) return '';
   const diffS = Math.floor((Date.parse(expiresAt) - nowMs) / 1000);
   if (!Number.isFinite(diffS)) return '';
-  if (diffS <= 0) return '已到期';
+  if (diffS <= 0) return t('expired');
   const h = Math.floor(diffS / 3600);
   const m = Math.floor((diffS % 3600) / 60);
-  if (h > 0) return `剩余 ${h}h${String(m).padStart(2, '0')}m`;
-  return m > 0 ? `剩余 ${m}m` : '剩余 <1m';
+  if (h > 0) return t('hoursLeft', { h, m: String(m).padStart(2, '0') });
+  return m > 0 ? t('minutesLeft', { m }) : t('underMinute');
 }
 
 export function agentDensityMode(node: Pick<FleetNodeLike, 'adapters' | 'capabilities' | 'compute' | 'kind' | 'transport' | 'ephemeral'>): DensityMode {
@@ -142,11 +143,12 @@ export function agentDensityMode(node: Pick<FleetNodeLike, 'adapters' | 'capabil
 
 export function fleetNodeSummary(node: FleetNodeLike): string {
   const c = node.compute;
+  const agents = t('agentTotal', { count: node.adapters.length });
   if (node.adapters.length === 0 && c) {
-    if (c.vram_total_mb) return `0 Agent · ${Math.round(c.vram_total_mb / 1024)}G GPU`;
-    if (c.gpu_name) return `0 Agent · ${c.gpu_name}`;
+    if (c.vram_total_mb) return `${agents} · ${Math.round(c.vram_total_mb / 1024)}G GPU`;
+    if (c.gpu_name) return `${agents} · ${c.gpu_name}`;
   }
   const vram = c?.vram_total_mb && c.vram_used_mb != null
     ? ` · ${Math.round((c.vram_used_mb / c.vram_total_mb) * 100)}% VRAM` : '';
-  return `${node.adapters.length} Agent${vram}`;
+  return agents + vram;
 }

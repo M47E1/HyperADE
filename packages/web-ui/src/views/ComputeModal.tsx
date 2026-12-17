@@ -1,5 +1,5 @@
+import { t } from '../i18n';
 import './colab.css';
-
 import { useEffect, useState } from '../kit';
 import { apiFetch, errorText } from '../api';
 import { isEphemeralNode } from '../fleetSeats';
@@ -54,46 +54,46 @@ export default function ComputeModal({ nodeId, close }: { nodeId: string; close:
   }
 
   const boundSet = new Set(info?.bound_consumers ?? []);
-  return <Modal title={`受控推理代理 · ${info?.node_name ?? nodeId}`} close={close} busy={Boolean(busyId)}>
+  return <Modal title={t('managedProxy', { name: info?.node_name ?? nodeId })} close={close} busy={Boolean(busyId)}>
     <div class="stack">
-      <p class="muted">专属短命凭据仅限本机回环调用该节点的 <code>/v1/models</code> 与 <code>/v1/chat/completions</code>，断线或归档自动作废，绝不暴露 Hub 主令牌。</p>
+      <p class="muted">{t('credentialHint')} <code>/v1/models</code> {t('and')} <code>/v1/chat/completions</code>{t('revokeHint')}</p>
       {error && <Notice error>{error}</Notice>}
-      {loading && <Notice>正在读取受控推理配置…</Notice>}
+      {loading && <Notice>{t('readingCompute')}</Notice>}
       {info && <>
         <div class="ephem-meta-row">
           <span class={'ephem-badge' + (info.openai_proxy_ready ? ' ok' : '')}>
-            {info.openai_proxy_ready ? '受控代理就绪' : '仅遥测（尚未检测到本地推理服务）'}
+            {info.openai_proxy_ready ? t('proxyReady') : t('noInference')}
           </span>
-          {info.model_id && <span>MODEL: {info.model_id}</span>}
+          {info.model_id && <span>{t('modelTag')} {info.model_id}</span>}
         </div>
         {info.bind_hint && <Notice>{info.bind_hint}</Notice>}
         {info.env_snippet && <div class="ephem-code-box">
           <div class="ephem-code-head">
-            <span>OPENAI SDK / CLI 环境变量</span>
-            <button type="button" class="primary" onClick={() => void copyText(info.env_snippet, ok => setCopied(ok ? '已复制环境变量片段。' : '复制失败，请手动复制。'))}>复制环境变量</button>
+            <span>{t('env')}</span>
+            <button type="button" class="primary" onClick={() => void copyText(info.env_snippet, ok => setCopied(ok ? t('copiedEnv') : t('copyFailed')))}>{t('copyEnv')}</button>
           </div>
           <pre class="ephem-pre">{info.env_snippet}</pre>
         </div>}
         {info.curl_snippet && <div class="ephem-code-box">
           <div class="ephem-code-head">
-            <span>CURL 冒烟测试</span>
-            <button type="button" onClick={() => void copyText(info.curl_snippet, ok => setCopied(ok ? '已复制 curl 命令。' : '复制失败，请手动复制。'))}>复制 curl</button>
+            <span>{t('curlTest')}</span>
+            <button type="button" onClick={() => void copyText(info.curl_snippet, ok => setCopied(ok ? t('copiedCurl') : t('copyFailed')))}>{t('copyCurl')}</button>
           </div>
           <pre class="ephem-pre">{info.curl_snippet}</pre>
         </div>}
         {copied && <Notice>{copied}</Notice>}
         {hostNodes.length > 0 && <div class="ephem-arch">
-          <small class="ephem-subhead">BOUND CONSUMERS // 跨机算力供血绑定</small>
+          <small class="ephem-subhead">{t('bindings')}</small>
           {hostNodes.map(host => {
             const bound = boundSet.has(host.id);
             return <div key={host.id} class="ephem-bind-row">
               <div>
                 <strong>{host.name}</strong>
-                <small>{host.id} · {bound ? '已绑定供血' : '未绑定'}</small>
+                <small>{host.id} · {bound ? t('bound') : t('unbound')}</small>
               </div>
               <button type="button" class={bound ? '' : 'primary'} disabled={Boolean(busyId)}
                 onClick={() => void toggleBind(host.id, bound)}>
-                {busyId === host.id ? '处理中…' : bound ? '解除绑定' : '绑定供血'}
+                {busyId === host.id ? t('processing') : bound ? t('unbind') : t('bindCompute')}
               </button>
             </div>;
           })}

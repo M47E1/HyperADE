@@ -1,5 +1,7 @@
+import { t, type Key } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
-import { errorText, readOnboardingQr } from '../api';
+import { errorText } from '../api';
+import { readOnboardingQr } from '../routeApi';
 import { Copy } from '../icons';
 import { RefreshCw } from '../IconsExtra';
 import type { OnboardingQrResponse } from '../types';
@@ -13,13 +15,13 @@ export default function QrModal({ close }: { close: () => void }) {
   const [tab, setTab] = useState<'cloudflare' | 'tailscale'>('cloudflare');
   const [busy, setBusy] = useState(false);
   const local = ['localhost', '[::1]'].includes(location.hostname) || /^127(?:\.\d{1,3}){3}$/.test(location.hostname);
-  return <Modal title="移动端扫码接入" close={close} busy={busy}>
+  return <Modal title={t('qrTitle')} close={close} busy={busy}>
     <div class="stack">
-      <div class="row wrap" role="group" aria-label="手机接入方式">
+      <div class="row wrap" role="group" aria-label={t('mobileMethod')}>
         <button type="button" class={tab === 'cloudflare' ? 'primary' : ''} aria-pressed={tab === 'cloudflare'}
-          disabled={busy} onClick={() => setTab('cloudflare')}>Cloudflare 公网入口</button>
+          disabled={busy} onClick={() => setTab('cloudflare')}>{t('publicAccess')}</button>
         <button type="button" class={tab === 'tailscale' ? 'primary' : ''} aria-pressed={tab === 'tailscale'}
-          disabled={busy} onClick={() => setTab('tailscale')}>Tailscale / 纯内网</button>
+          disabled={busy} onClick={() => setTab('tailscale')}>{t('privateAccess')}</button>
       </div>
       {tab === 'cloudflare' ? <CloudflarePanel local={local} onBusy={setBusy}/>
         : <TailscalePanel local={local} onBusy={setBusy}/>}
@@ -33,7 +35,7 @@ function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: bool
   const [qr, setQr] = useState<OnboardingQrResponse>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [copyMsg, setCopyMsg] = useState('');
+  const [copyMsg, setCopyMsg] = useState<Key | ''>('');
   const [changing, setChanging] = useState(false);
 
   useEffect(() => {
@@ -53,7 +55,7 @@ function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: bool
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(qr.url);
-        setCopyMsg('已复制链接');
+        setCopyMsg('copiedLink');
         return;
       }
     } catch { /* Fallback below */ }
@@ -66,9 +68,9 @@ function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: bool
       ta.select();
       const ok = document.execCommand('copy');
       ta.remove();
-      if (ok) { setCopyMsg('已复制链接'); return; }
+      if (ok) { setCopyMsg('copiedLink'); return; }
     } catch { /* Fallback notice below */ }
-    setCopyMsg('当前私网 HTTP 页面无法自动复制，请长按或选中上方链接手动复制。');
+    setCopyMsg('httpCopy');
   }
 
   async function mobileAccess(enabled: boolean) {
@@ -77,42 +79,42 @@ function TailscalePanel({ local, onBusy }: { local: boolean; onBusy: (busy: bool
     try {
       setQr(await changeMobileAccess(enabled));
       setHost('');
-    } catch (err) { setError(setupError(errorText(err))); }
+    } catch (err) { setError(setupError(err)); }
     finally { setChanging(false); onBusy(false); }
   }
 
   const disabled = busy || changing;
   return (
     <div class="stack">
-      <p class="muted">生成纯私网入口二维码（绝不包含一次性票据或敏感令牌）。</p>
+      <p class="muted">{t('privateQr')}</p>
       <form class="row wrap" onSubmit={event => { event.preventDefault(); setReq(prev => ({ host: host.trim(), tick: prev.tick + 1 })); }}>
-        <input type="text" value={host} disabled={disabled} placeholder="可选：指定 Tailscale / 私网 IP"
-          aria-label="指定接入主机 IP" onInput={event => setHost(event.currentTarget.value)}/>
-        <button type="submit" disabled={disabled}><RefreshCw size={13}/>{busy ? '生成中…' : '刷新二维码'}</button>
+        <input type="text" value={host} disabled={disabled} placeholder={t('optionalIp')}
+          aria-label={t('accessIp')} onInput={event => setHost(event.currentTarget.value)}/>
+        <button type="submit" disabled={disabled}><RefreshCw size={13}/>{busy ? t('generating') : t('refreshQr')}</button>
       </form>
       {error && <Notice error>{error}</Notice>}
       {qr && <>
         {qr.error && !error && <Notice error>{qr.error}</Notice>}
         {local && qr.mobile_tailscale_can_enable && qr.tailscale_available && !qr.mobile_tailscale_enabled &&
           <button type="button" class="primary" disabled={disabled} onClick={() => void mobileAccess(true)}>
-            一键开启手机 Tailscale 私网接入
+            {t('mobileOn')}
           </button>}
         {local && (qr.mobile_tailscale_enabled || qr.mobile_tailscale_configured) &&
-          <button type="button" disabled={disabled} onClick={() => void mobileAccess(false)}>关闭手机私网监听</button>}
-        {!qr.reachable_from_phone && <Notice>{qr.demo_mode ? '示范会话不开放手机接入。'
-          : !qr.tailscale_available ? '当前地址不能从手机访问。请在电脑和手机上连接同一 Tailscale 私网，再刷新检测。'
-          : '当前地址未监听。请在网关电脑上开启手机私网接入，或填写已监听的地址。'}</Notice>}
-        {qr.reachable_from_phone && <p class="muted">手机连接私网后扫码；能否访问还取决于私网访问规则。</p>}
+          <button type="button" disabled={disabled} onClick={() => void mobileAccess(false)}>{t('mobileOff')}</button>}
+        {!qr.reachable_from_phone && <Notice>{qr.demo_mode ? t('demoPhone')
+          : !qr.tailscale_available ? t('unreachable')
+          : t('notListening')}</Notice>}
+        {qr.reachable_from_phone && <p class="muted">{t('privateHint')}</p>}
         {qr.reachable_from_phone && <div class="panel stack" style={{ alignItems: 'center', gap: '10px' }}>
-          {svgSrc && <img src={svgSrc} alt="移动端接入二维码" width={220} height={220}
+          {svgSrc && <img src={svgSrc} alt={t('mobileQr')} width={220} height={220}
             style={{ width: '220px', height: '220px', background: '#fff', padding: '8px' }}/>}
           <code style={{ fontFamily: 'var(--mono)', fontSize: '12px', overflowWrap: 'anywhere', userSelect: 'all' }}>{qr.url}</code>
           <div class="row wrap">
-            <span class="badge">监听：{qr.bound_host}:{qr.port}</span>
-            <span class="badge">入口：{qr.ingress}</span>
-            <button type="button" onClick={() => void copyUrl()}><Copy size={13}/>{copyMsg === '已复制链接' ? '已复制链接' : '复制地址'}</button>
+            <span class="badge">{t('listener')}{qr.bound_host}:{qr.port}</span>
+            <span class="badge">{t('entry')}{qr.ingress}</span>
+            <button type="button" onClick={() => void copyUrl()}><Copy size={13}/>{copyMsg === 'copiedLink' ? t('copiedLink') : t('copyAddress')}</button>
           </div>
-          {copyMsg && copyMsg !== '已复制链接' && <Notice>{copyMsg}</Notice>}
+          {copyMsg && copyMsg !== 'copiedLink' && <Notice>{t(copyMsg)}</Notice>}
         </div>}
       </>}
     </div>
@@ -135,7 +137,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
   const [tutorial, setTutorial] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [copyMsg, setCopyMsg] = useState('');
+  const [copyMsg, setCopyMsg] = useState<Key | ''>('');
 
   function load(result: CloudflareState) {
     const { hostname, port, issuer, aud, owner_email } = result.config;
@@ -148,7 +150,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
     const abort = new AbortController();
     void readCloudflare(abort.signal).then(result => {
       if (!abort.signal.aborted) load(result);
-    }).catch(err => { if (!abort.signal.aborted) setError(setupError(errorText(err))); });
+    }).catch(err => { if (!abort.signal.aborted) setError(setupError(err)); });
     return () => abort.abort();
   }, [local]);
 
@@ -175,7 +177,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
       else setState(result);
       return true;
     } catch (err) {
-      setError(setupError(errorText(err)));
+      setError(setupError(err));
       // A restart can fail after the configuration was saved.
       try { setState(await readCloudflare()); } catch { /* Keep the original error. */ }
       return false;
@@ -186,7 +188,7 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
     const issuer = draft.issuer.trim();
     const port = Number(draft.port);
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-      setError('请输入 1024 到 65535 之间的隔离端口。'); return;
+      setError(t('portRange')); return;
     }
     void act(() => saveCloudflare({ hostname: draft.hostname.trim().toLowerCase(), port,
       issuer: issuer && (!issuer.includes('://') ? 'https://' + issuer : issuer), aud: draft.aud.trim(),
@@ -194,62 +196,59 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
       .then(saved => { if (saved) setToken(''); });
   }
 
-  async function copy(text: string, done: string) {
+  async function copy(text: string, done: Key) {
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(text);
         setCopyMsg(done); return;
       }
     } catch { /* Manual fallback below. */ }
-    setCopyMsg('无法自动复制，请选中文本手动复制。');
+    setCopyMsg('copyManual');
   }
 
   const runtime = state?.runtime, qr = cloudflareQr(state);
   const disabled = !state || state.demo_mode || busy;
   const rescan = () => void act(rescanCloudflare, false);
   const fields = [
-    ['hostname', '公网域名', 'mobile.example.com'], ['port', '本机隔离端口', '18091'],
-    ['issuer', 'Access Team 域名', 'team.cloudflareaccess.com'],
-    ['aud', 'AUD', '应用的 Audience 标签'], ['owner_email', '允许邮箱', 'owner@example.com'],
+    ['hostname', t('hostname'), 'mobile.example.com'], ['port', t('isolatedPort'), '18091'],
+    ['issuer', t('team'), 'team.cloudflareaccess.com'],
+    ['aud', 'AUD', t('audience')], ['owner_email', t('email'), 'owner@example.com'],
   ] as const;
   return <section class="stack">
     <div class="row wrap">
-      <span class="badge">推荐 · 不抢手机 VPN</span>
+      <span class="badge">{t('recommend')}</span>
       <button type="button" aria-expanded={tutorial} aria-controls="cf-onboarding-tutorial"
-        onClick={() => setTutorial(value => !value)}>配置教程</button>
+        onClick={() => setTutorial(value => !value)}>{t('tutorial')}</button>
     </div>
     {tutorial && <div id="cf-onboarding-tutorial" class="panel stack">
       <ol class="stack">
-        <li>安装 <code>cloudflared</code>（2025.4.0 或更新版本），安装后重新检测。
+        <li>{t('install')} <code>cloudflared</code>{t('versionHint')}
           <div class="stack">
             <div class="row wrap"><code>{WINDOWS_INSTALL}</code><button type="button"
-              onClick={() => void copy(WINDOWS_INSTALL, '已复制 Windows 命令')}>复制 Windows 命令</button></div>
+              onClick={() => void copy(WINDOWS_INSTALL, 'winCopied')}>{t('copyWin')}</button></div>
             <div class="row wrap"><code>{MAC_INSTALL}</code><button type="button"
-              onClick={() => void copy(MAC_INSTALL, '已复制 macOS 命令')}>复制 macOS 命令</button></div>
-            <div><button type="button" disabled={disabled || !local} onClick={rescan}>重新检测</button></div>
+              onClick={() => void copy(MAC_INSTALL, 'macCopied')}>{t('copyMac')}</button></div>
+            <div><button type="button" disabled={disabled || !local} onClick={rescan}>{t('rescan')}</button></div>
           </div>
         </li>
-        <li>在 Cloudflare Zero Trust → Networks → Tunnels 创建 Tunnel，保留 Token。在 Public Hostname 将域名指向
-          {' '}<code>http://127.0.0.1:{draft.port || '18091'}</code>（默认 18091，不能填主网关端口）。</li>
-        <li>在 Zero Trust → Access → Applications 为同一域名创建 Self-hosted 应用，启用 One-Time PIN，
-          仅允许自己的邮箱；复制 Team 域名和应用 AUD。</li>
-        <li>填写域名、端口、Token、Team 域名、AUD 和邮箱，再点「保存并启动隧道」。
-          系统会启动隔离回环监听、RS256 验签和防掉线自愈（Windows 最多四级）。</li>
-        <li>状态就绪后用手机扫码，输入邮箱验证码。在 Safari 或手机浏览器选择「添加到主屏幕」。
-          手机不需要切换代理或 VPN。</li>
+        <li>{t('createTunnel')}
+          {' '}<code>http://127.0.0.1:{draft.port || '18091'}</code>{t('defaultPort')}</li>
+        <li>{t('createAccess')}</li>
+        <li>{t('startAccess')}</li>
+        <li>{t('scanAccess')}</li>
       </ol>
     </div>}
-    {!local && <Notice>请在网关电脑上打开 HyperADE 配置公网入口。教程可以在此查看。</Notice>}
+    {!local && <Notice>{t('gatewayOnly')}</Notice>}
     {local && <div class="row wrap" role="status">
-      <span class="badge">cloudflared：{!runtime ? '待检测' : runtime.cloudflared_found
-        ? '已找到' + (runtime.cloudflared_version ? ' · ' + runtime.cloudflared_version : '') : '未找到'}</span>
-      <span class="badge">隔离端口：{state?.listener_running ? '已监听 · ' + state.config.port : '未监听'}</span>
-      <span class="badge">隧道：{runtime?.ready ? `已就绪 · ${runtime.ready_connections} 连接`
-        : runtime?.running || state?.listener_running ? '连接中' : '未启动'}</span>
+      <span class="badge">{t('cloudflared')}{!runtime ? t('notChecked') : runtime.cloudflared_found
+        ? t('found') + (runtime.cloudflared_version ? ' · ' + runtime.cloudflared_version : '') : t('missingCloudflared')}</span>
+      <span class="badge">{t('portLabel')}{state?.listener_running ? t('listening') + state.config.port : t('stoppedListener')}</span>
+      <span class="badge">{t('tunnel')}{runtime?.ready ? t('tunnelReady', { count: runtime.ready_connections })
+        : runtime?.running || state?.listener_running ? t('connecting') : t('stopped')}</span>
     </div>}
-    {state?.demo_mode && <Notice>示范模式不开放隧道。请回到真实模式再配置。</Notice>}
+    {state?.demo_mode && <Notice>{t('tunnelDemo')}</Notice>}
     {error ? <Notice error>{error}</Notice> : state?.error && <Notice error>{state.error}</Notice>}
-    {runtime?.last_error && !runtime.ready && <Notice>连接未就绪，正在尝试恢复。请检查网关网络和 Cloudflare 路由。</Notice>}
+    {runtime?.last_error && !runtime.ready && <Notice>{t('recovering')}</Notice>}
     {local && <form class="stack" onSubmit={event => { event.preventDefault(); save(true); }}>
       {fields.map(([key, label, placeholder]) => <label class="stack" key={key}>
         <span>{label}</span>
@@ -257,26 +256,26 @@ function CloudflarePanel({ local, onBusy }: { local: boolean; onBusy: (busy: boo
           autoComplete="off" disabled={disabled} value={draft[key]} placeholder={placeholder}
           onInput={event => { const value = event.currentTarget.value; setDraft(old => ({ ...old, [key]: value })); }}/>
       </label>)}
-      <label class="stack"><span>Tunnel Token</span>
+      <label class="stack"><span>{t('tunnelToken')}</span>
         <input type="password" autoComplete="new-password" disabled={disabled} value={token}
           onInput={event => setToken(event.currentTarget.value)}
-          placeholder={state?.token_configured ? '已安全保存，留空保持原 Token' : '粘贴 Tunnel Token'}/>
+          placeholder={state?.token_configured ? t('savedToken') : t('pasteToken')}/>
       </label>
       <div class="row wrap">
-        <button type="submit" class="primary" disabled={disabled || !runtime?.cloudflared_found}>保存并启动隧道</button>
+        <button type="submit" class="primary" disabled={disabled || !runtime?.cloudflared_found}>{t('saveStart')}</button>
         <button type="button" disabled={disabled || !state?.config.enabled}
-          onClick={() => void act(() => toggleCloudflare(false), false)}>停止隧道</button>
-        <button type="button" disabled={disabled} onClick={() => save(false)}>仅保存配置</button>
-        <button type="button" disabled={busy || state?.demo_mode} onClick={rescan}>重新检测 cloudflared</button>
+          onClick={() => void act(() => toggleCloudflare(false), false)}>{t('stopTunnel')}</button>
+        <button type="button" disabled={disabled} onClick={() => save(false)}>{t('saveOnly')}</button>
+        <button type="button" disabled={busy || state?.demo_mode} onClick={rescan}>{t('checkCloudflared')}</button>
       </div>
     </form>}
     {qr && <div class="panel stack" style={{ alignItems: 'center' }}>
-      <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} alt="Cloudflare 手机接入二维码"
+      <img src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(qr.svg)}`} alt={t('publicQr')}
         width={220} height={220} style={{ background: '#fff', padding: '8px' }}/>
       <code style={{ overflowWrap: 'anywhere', userSelect: 'all' }}>{qr.url}</code>
-      <button type="button" onClick={() => void copy(qr.url, '已复制链接')}><Copy size={13}/>复制链接</button>
-      <p class="muted">登录后可在 Safari 或 Android 浏览器菜单中选择「添加到主屏幕」。</p>
+      <button type="button" onClick={() => void copy(qr.url, 'copiedLink')}><Copy size={13}/>{t('copyLink')}</button>
+      <p class="muted">{t('homeScreen')}</p>
     </div>}
-    {copyMsg && <Notice>{copyMsg}</Notice>}
+    {copyMsg && <Notice>{t(copyMsg)}</Notice>}
   </section>;
 }

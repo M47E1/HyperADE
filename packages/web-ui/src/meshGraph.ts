@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import { isEphemeralNode, transportBadge } from './fleetSeats';
 import { nodeIsOnline } from './state';
 import { agentDisplay, spriteFamily, type AgentTarget } from './types';
@@ -22,7 +23,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
   const cy = mobile ? 94 : polar ? 212 : 184;
   const nodes: GraphNode[] = [
     {
-      id: 'ts', x: cx, y: cy, label: polar ? 'MESH HUB' : 'Tailscale',
+      id: 'ts', x: cx, y: cy, label: polar ? t('meshHub') : 'Tailscale',
       info: data.tsLink, sub: data.tsLink, color: 'var(--agy-inner)', live: meshLive, host: true,
     },
   ];
@@ -45,7 +46,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
       const tag = transportBadge(node, local);
       const avail = `${tag} · ${availability(node)}`;
       hostPos.set(node.id, { x, y, angle });
-      nodes.push({ id, x, y, label: trim(node.name, 16), info: linked ? avail : '待核实', sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
+      nodes.push({ id, x, y, label: trim(node.name, 16), info: linked ? avail : t('unverified'), sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
       edges.push({ a: id, b: 'ts', live: linked, color, dashed: cloud });
       const leaves = node.adapters.slice(0, 4);
       const spread = leaves.length > 1 ? Math.min(1.55, 0.48 * (leaves.length - 1)) : 0;
@@ -60,7 +61,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
         const agentColor = spriteFamily(agent.id)[1];
         nodes.push({
           id: card, x: ax, y: ay, label: trim(name, 12),
-          sub: name + ' · ' + (live ? (data.simulated(node, agent) ? '演示运行' : '已观测运行') : avail),
+          sub: name + ' · ' + (live ? (data.simulated(node, agent) ? t('simRun') : t('observed')) : avail),
           color: agentColor, live, agent: { node: node.id, adapter: agent.id }, cardId: card,
         });
         edges.push({ a: id, b: card, live, color: agentColor });
@@ -71,8 +72,8 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
         const cid = 'compute/' + node.id;
         nodes.push({
           id: cid, x: ax, y: ay,
-          label: trim(node.compute.gpu_name?.replace(/^NVIDIA\s+/i, '') || 'GPU API', 14),
-          sub: node.compute.model_id || 'OpenAI-Compatible', color: '#ffba6b', live: linked, ephemeral: cloud,
+          label: trim(node.compute.gpu_name?.replace(/^NVIDIA\s+/i, '') || t('gpuApi'), 14),
+          sub: node.compute.model_id || t('compatible'), color: '#ffba6b', live: linked, ephemeral: cloud,
         });
         edges.push({ a: id, b: cid, live: linked, color: '#ffba6b', dashed: cloud });
       }
@@ -89,15 +90,15 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
   }
 
   nodes.push(
-    { id: 'ingress', x: mobile ? 184 : 480, y: mobile ? 174 : 380, label: mobile ? '移动端' : '移动端入口', sub: 'NODE MATRIX', color: 'var(--accent)', live: false },
-    { id: 'drop', x: mobile ? 294 : 552, y: mobile ? 172 : 310, label: mobile ? '传文件' : '文件传输口', sub: 'DROP V2', color: 'var(--agy-inner)', live: meshLive },
+    { id: 'ingress', x: mobile ? 184 : 480, y: mobile ? 174 : 380, label: mobile ? t('mobile') : t('mobileAccess'), sub: t('matrix'), color: 'var(--accent)', live: false },
+    { id: 'drop', x: mobile ? 294 : 552, y: mobile ? 172 : 310, label: mobile ? t('files') : t('drop'), sub: 'DROP V2', color: 'var(--agy-inner)', live: meshLive },
   );
   edges.push(
     { a: 'ingress', b: 'ts', live: false, color: 'var(--accent)' },
     { a: 'ts', b: 'drop', live: meshLive, color: 'var(--agy-inner)' },
   );
   if (!mobile) {
-    nodes.push({ id: 'cmd', x: 408, y: 310, label: '总指挥', sub: 'COMMANDER', color: 'var(--codex-inner)', live: meshLive });
+    nodes.push({ id: 'cmd', x: 408, y: 310, label: t('commander'), sub: t('commanderTag'), color: 'var(--codex-inner)', live: meshLive });
     edges.push({ a: 'ts', b: 'cmd', live: meshLive, color: 'var(--codex-inner)' });
   }
   for (const node of roster) {
@@ -109,7 +110,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
       : (local ? 178 : data.remotes.length > 1 ? 162 + peerIndex * (20 / Math.max(1, data.remotes.length - 1)) : 178);
     const id = 'host/' + node.id;
     const avail = availability(node);
-    nodes.push({ id, x, y, label: trim(node.name, mobile ? 11 : 18), info: linked ? avail : '待核实', sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
+    nodes.push({ id, x, y, label: trim(node.name, mobile ? 11 : 18), info: linked ? avail : t('unverified'), sub: avail, color, live: linked, host: true, hostId: node.id, ephemeral: cloud });
     edges.push({ a: id, b: 'ts', live: meshLive && linked, color, dashed: cloud });
     const anchors = mobile ? (local ? pts.ml : pts.mp) : (local ? pts.dl : pts.dp);
     for (const [j, agent] of node.adapters.entries()) {
@@ -125,7 +126,7 @@ export function meshGraph(data: TopologyProps['data'], mobile: boolean) {
       nodes.push({
         id: card, x: ax, y: ay,
         label: (mobile ? compactNames.get(agent.id) : undefined) ?? trim(name, mobile ? 10 : 14),
-        sub: name + ' · ' + (live ? (data.simulated(node, agent) ? '演示运行' : '已观测运行') : avail),
+        sub: name + ' · ' + (live ? (data.simulated(node, agent) ? t('simRun') : t('observed')) : avail),
         color: agentColor, live, agent: { node: node.id, adapter: agent.id }, cardId: card,
       });
       edges.push({ a: id, b: card, live, color: agentColor });
