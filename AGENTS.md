@@ -1,25 +1,26 @@
 # HyperADE Rules
 
 ## 红线
-- 开源纯净: 本地优先、零遥测、`dependencies = []`；禁私人路径/主机代号/凭据/版权素材。
-- 零入侵: 外部交互收口 `packages/adapters/`，仅公开 CLI/ACP/MCP/`stdin`/`git`；禁 `~/.claude`/`~/.codex`/`state_*.sqlite*`/`LD_PRELOAD`/`PATH` shim/`.git/hooks/`/`~/.gitconfig`。
-- UI: 禁左侧彩色竖边/弧形色条。
+- 纯净: 本地优先/零遥测/`dependencies = []`;禁私路径/代号/凭据/版权素材
+- 零入侵: 收口 `packages/adapters/`,仅 CLI/ACP/MCP/`stdin`/`git`;禁 `~/.claude`/`~/.codex`/`state_*.sqlite*`/`LD_PRELOAD`/`PATH` shim/`.git/hooks/`/`~/.gitconfig`
+- UI: 禁左侧彩色竖边/弧形色条
 
 ## Spec
-- Worktree: `git worktree` + `hyperade/<task-id>`；删前查 `git status --porcelain`，有改动拒删。
-- 状态机/审批: 落盘自有目录(`IDLE->RUNNING->WAITING_APPROVAL->DONE/ABORTED`)；高危走审批单/MCP Tool，禁超时放行。
-- 跨机交接: MCP 仅传版本化 JSON(`repo_ref`/`patch_sha256`/`done_items`/`next_step`)，导出脱敏、导入验 Schema+哈希；禁日志/env。
-- 看板: 状态机只读投影，缺字段 `N/A`，断连不中断任务。
+- Worktree: `git worktree` + `hyperade/<task-id>`;删前 `git status --porcelain`,脏拒删
+- 状态机/审批: 落盘(`IDLE->RUNNING->WAITING_APPROVAL->DONE/ABORTED`);高危审批/MCP,禁超时放行
+- 交接: MCP 传 JSON(`repo_ref`/`patch_sha256`/`done_items`/`next_step`),脱敏验哈希;禁日志/env
+- 看板: 只读投影,缺填 `N/A`,断连不中断
+
+## 分工(2:1)
+- 单总管开 2-3 `worktree` 并发派 Codex,验收合本地 `main`
+- Codex(2/3): 后端/协议/落盘单测/`codex_review`;Gemini App MCP(1/3): 偏前端 UI/CSS/文案/审图/调研(总管/Codex 落盘)
 
 ## 校验
-- Python: `python -B -X utf8 scripts/run_all_tests.py`
-- 合规: `python -B -S -X utf8 scripts/audit_compliance.py`
-- Web: `npm --prefix packages/web-ui run build && node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs`
-- Win: `dotnet build packages/desktop-shell-win/HyperADEShell.csproj -c Release`
+- `python -B -X utf8 scripts/run_all_tests.py`
+- `python -B -S -X utf8 scripts/audit_compliance.py` (`web-ui/src` 加 `--check-bundle`)
+- `npm --prefix packages/web-ui run build && node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs`
+- `dotnet build packages/desktop-shell-win/HyperADEShell.csproj -c Release`
 
 ## 触发器
-- `packages/adapters/` -> 读 `docs/adapter-guide.md`
-- 协议/认证/网关 -> 读 `docs/architecture.md`
-- `packages/web-ui/src/` -> `audit_compliance.py --check-bundle`
-- `release.yml`/`package-win.ps1`/`installer.iss` -> 先确认
-- `git push`/发版/删数据/改密钥 -> 先批准
+- `packages/adapters/` -> `docs/adapter-guide.md`;协议/认证/网关 -> `docs/architecture.md`
+- `release.yml`/`package-win.ps1`/`installer.iss` -> 先确认;`git push`/发版/删数据/改密钥 -> 先批准
