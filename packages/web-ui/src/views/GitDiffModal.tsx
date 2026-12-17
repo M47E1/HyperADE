@@ -15,13 +15,14 @@ const diffLineBg = (line: string) => {
 
 const LINE_PAGE = 400;
 
-export default function GitDiffModal({ target, workspaceId, workspaceName, close }: {
+export default function GitDiffModal({ target, workspaceId, workspaceName, close, initialPath, checkpointSeq, loadCheckpoint, revision }: {
   target: AgentTarget; workspaceId: string; workspaceName?: string; close: () => void;
+  initialPath?: string; checkpointSeq?: number; loadCheckpoint?: (signal: AbortSignal) => Promise<GitDiffResponse>; revision?: number;
 }) {
   useScope();
   const [scope, setScope] = useState<'all' | 'staged' | 'unstaged'>('all');
-  const [includeUntracked, setIncludeUntracked] = useState(false);
-  const [selectedPath, setSelectedPath] = useState('');
+  const [includeUntracked, setIncludeUntracked] = useState(Boolean(initialPath));
+  const [selectedPath, setSelectedPath] = useState(initialPath ?? '');
   const [summary, setSummary] = useState<GitSummary>();
   const [diff, setDiff] = useState<GitDiffResponse>();
   const [limits, setLimits] = useState<Record<string, number>>({});
@@ -32,10 +33,10 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, close
   useEffect(() => {
     const abort = new AbortController();
     setBusy(true); setError(''); setDiff(undefined); setLimits({});
-    void Promise.all([
+    void (loadCheckpoint ? loadCheckpoint(abort.signal).then(patch => [undefined, patch] as const) : Promise.all([
       readGitSummary(target, workspaceId, abort.signal),
       readGitDiff(target, { workspace_id: workspaceId, scope, path: selectedPath || undefined, include_untracked: includeUntracked }, abort.signal),
-    ]).then(([sum, patch]) => {
+    ])).then(([sum, patch]) => {
       if (!abort.signal.aborted) { setSummary(sum); setDiff(patch); }
     }).catch(err => {
       if (!abort.signal.aborted) setError(errorText(err));
@@ -43,10 +44,12 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, close
       if (!abort.signal.aborted) setBusy(false);
     });
     return () => abort.abort();
-  }, [target.node, target.adapter, workspaceId, scope, selectedPath, includeUntracked, tick]);
+  }, [target.node, target.adapter, workspaceId, scope, loadCheckpoint ? '' : selectedPath, includeUntracked, tick, loadCheckpoint, revision]);
 
   const counts = summary?.counts;
-  return <Modal title={tx('diff.modalTitle', { workspace: summary?.workspace_name || workspaceName || workspaceId })} close={close}>
+  const files = diff?.files?.filter(file => !loadCheckpoint || !selectedPath || file.path === selectedPath || file.orig_path === selectedPath);
+  return <Modal title={checkpointSeq == null ? tx('diff.modalTitle', { workspace: summary?.workspace_name || workspaceName || workspaceId })
+    : tx('checkpoint.diffTitle', { seq: checkpointSeq })} close={close}>
     <div class="stack">
       <div class="row spread wrap">
         <div class="row wrap">
@@ -62,11 +65,13 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, close
         <button type="button" disabled={busy} onClick={() => setTick(n => n + 1)}><RefreshCw size={13}/>{busy ? tx('diff.loading') : tx('diff.refresh')}</button>
       </div>
       <div class="row wrap">
+        {!loadCheckpoint && <>
         {([['all', tx('diff.filterAll')], ['staged', tx('diff.filterStaged')], ['unstaged', tx('diff.filterUnstaged')]] as const).map(([id, label]) =>
           <button key={id} type="button" aria-pressed={scope === id} class={scope === id ? 'primary' : undefined}
             onClick={() => setScope(id)}>{label}</button>)}
         <label class="row"><input type="checkbox" checked={includeUntracked}
           onChange={e => setIncludeUntracked(e.currentTarget.checked)}/>{tx('diff.includeUntracked')}</label>
+        </>}
         {selectedPath && <button type="button" onClick={() => setSelectedPath('')}>{tx('diff.viewAllFiles')}</button>}
       </div>
       {error && <Notice error>{error}</Notice>}
@@ -80,9 +85,9 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, close
           <code>{file.index_status}{file.worktree_status}</code> {file.path}{file.redacted ? tx('diff.redactedSuffix') : ''}
         </button>)}
       </div>}
-      {diff && (diff.files.length === 0 ? <p class="empty">{tx('diff.empty')}</p>
+      {files && (files.length === 0 ? <p class="empty">{tx('diff.empty')}</p>
         : <div class="stack" style={{ maxHeight: '48vh', overflow: 'auto' }}>
-          {diff.files.map(file => {
+          {files.map(file => {
             const allLines = file.diff ? file.diff.split('\n') : [];
             const shown = limits[file.path] ?? LINE_PAGE;
             const visible = allLines.slice(0, shown);

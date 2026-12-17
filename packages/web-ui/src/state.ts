@@ -25,53 +25,13 @@ export interface LiveThread {
   request?: string;
   error?: string;
   messages: StreamMessage[];
+  structured?: Pick<Message, 'blocks' | 'meta'>;
   approvals: Approval[];
   dismissed: string[];
   artifacts: Artifact[];
 }
 
-type StreamMessage = { id: string; text: string; replay?: string };
-
-function overlap(snapshot: string, replay: string) {
-  if (snapshot.includes(replay)) return replay.length;
-  // Find the longest overlapping suffix in linear time, even for repeated text.
-  const count = Math.min(snapshot.length, replay.length);
-  const prefix = new Uint32Array(count);
-  for (let i = 1, j = 0; i < count; i++) {
-    while (j && replay[i] !== replay[j]) j = prefix[j - 1];
-    prefix[i] = replay[i] === replay[j] ? ++j : j;
-  }
-  let matched = 0;
-  for (let i = snapshot.length - count; i < snapshot.length; i++) {
-    while (matched && snapshot[i] !== replay[matched]) matched = prefix[matched - 1];
-    if (snapshot[i] === replay[matched]) matched++;
-  }
-  return matched;
-}
-
-export function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: StreamMessage[]) {
-  if (!prompt && !messages.length) return history ?? [];
-  const rows = [...(history ?? [])];
-  let lastUser = rows.length - 1;
-  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
-  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
-  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
-  let from = needsPrompt ? rows.length : lastUser + 1;
-  for (const { id, text, replay } of messages) {
-    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === id ||
-      (row.text && (replay ? !row.id && overlap(row.text, replay) > 0 :
-        row.text.startsWith(text) || text.startsWith(row.text)))));
-    if (index < 0) { rows.push({ id, role: 'assistant', text: (replay ?? '') + text }); from = rows.length; }
-    else {
-      const snapshot = rows[index].text;
-      const merged = replay ? snapshot + replay.slice(overlap(snapshot, replay)) + text :
-        text.length > snapshot.length ? text : snapshot;
-      if (merged !== snapshot) rows[index] = { ...rows[index], text: merged };
-      from = index + 1;
-    }
-  }
-  return rows;
-}
+export type StreamMessage = { id: string; text: string; replay?: string };
 
 const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
@@ -394,8 +354,17 @@ function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarg
 const putThread = (key: string, thread: LiveThread, listTarget?: AgentTarget) => putThreads([[key, thread]], listTarget);
 let version = 0; // Local ordering survives a reset of the Hub's event sequence.
 let snapshotFloor = 0;
-const pending = new Map<string, Map<string, StreamMessage>>();
+type Block = NonNullable<Message['blocks']>[number];
+type StreamBatch = { deltas?: Map<string, StreamMessage>; blocks?: Block[] };
+const pending = new Map<string, StreamBatch>();
 let frame: number | undefined;
+
+function streamBatch(key: string) {
+  let batch = pending.get(key);
+  if (!batch) pending.set(key, batch = {});
+  frame ??= requestAnimationFrame(flushDeltas);
+  return batch;
+}
 
 function clearDeltas() {
   if (frame !== undefined) cancelAnimationFrame(frame);
@@ -406,17 +375,23 @@ function clearDeltas() {
 function flushDeltas() {
   if (!pending.size) return;
   const rows: [string, LiveThread][] = [];
-  for (const [key, chunks] of pending) {
+  for (const [key, { deltas, blocks }] of pending) {
     const old = getThreadState(current, key);
-    const messages = old.messages.map(row => {
-      const chunk = chunks.get(row.id);
-      if (!chunk) return row;
-      chunks.delete(row.id);
-      return { id: row.id, text: row.text + chunk.text,
-        replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
-    });
-    messages.push(...chunks.values());
-    rows.push([key, { ...old, messages, version: ++version, running: true, runningVersion: version }]);
+    const next = { ...old, version: ++version };
+    if (deltas) {
+      next.messages = old.messages.map(row => {
+        const chunk = deltas.get(row.id);
+        if (!chunk) return row;
+        deltas.delete(row.id);
+        return { id: row.id, text: row.text + chunk.text,
+          replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
+      });
+      next.messages.push(...deltas.values());
+      next.running = true;
+      next.runningVersion = version;
+    }
+    if (blocks) next.structured = { ...old.structured, blocks };
+    rows.push([key, next]);
   }
   clearDeltas();
   putThreads(rows);
@@ -434,13 +409,29 @@ function applyEvent(event: AgentEvent, replay: boolean) {
   const target = { node: event.node_id, adapter: event.adapter_id };
   const id = event.thread_id;
   const key = threadKey(target, id);
-  const p = event.payload;
+  const p: Record<string, unknown> = event.payload;
+  const turn = isText(p.turn_id) ? p.turn_id : undefined;
+  if (event.type === 'turn.block') {
+    const old = getThreadState(current, key);
+    const block = p.block as Block | undefined;
+    if (!block?.kind || !turn || (old.turn && old.turn !== turn)) return;
+    const batch = streamBatch(key);
+    const blocks = batch.blocks ??= [...(old.structured?.blocks ?? [])];
+    const tail = blocks.at(-1);
+    if (block.kind === 'text' && tail?.kind === 'text') {
+      blocks[blocks.length - 1] = { kind: 'text', text: tail.text + block.text };
+    } else {
+      const index = p.op === 'upsert' && block.kind === 'tool_call'
+        ? blocks.findIndex(row => row.kind === 'tool_call' && row.call_id === block.call_id) : -1;
+      blocks[index < 0 ? blocks.length : index] = block;
+    }
+    return;
+  }
   if (event.type === 'turn.delta') {
     const text = p.delta ?? p.text;
     if ((p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') || !isText(text) || !text) return;
     const item = isText(p.itemId) ? p.itemId : 'stream';
-    let chunks = pending.get(key);
-    if (!chunks) pending.set(key, chunks = new Map());
+    const chunks = streamBatch(key).deltas ??= new Map();
     const chunk = chunks.get(item) ?? { id: item, text: '' };
     const row = getThreadState(current, key);
     if (replay && (row.detailVersion ?? -1) >= snapshotFloor && row.detail?.messages?.length) {
@@ -448,11 +439,10 @@ function applyEvent(event: AgentEvent, replay: boolean) {
     }
     else chunk.text += text;
     chunks.set(item, chunk);
-    frame ??= requestAnimationFrame(flushDeltas);
     return;
   }
-  // Deliver buffered text before lifecycle, approval and artifact state changes.
-  flushDeltas();
+  // Metrics/checkpoints merge independently; lifecycle and approval transitions drain the frame.
+  if (event.type !== 'turn.metrics' && event.type !== 'turn.checkpoint') flushDeltas();
   let previous = getThreadState(current, key);
   const alias = p.initial_thread_id;
   if (event.type === 'thread.updated' && isText(alias) && alias !== id) {
@@ -467,7 +457,6 @@ function applyEvent(event: AgentEvent, replay: boolean) {
       }
     }
   }
-  const turn = isText(p.turn_id) ? p.turn_id : undefined;
   const next: LiveThread = { ...previous, version: ++version };
   let refreshList = false;
   switch (event.type) {
@@ -483,7 +472,20 @@ function applyEvent(event: AgentEvent, replay: boolean) {
     case 'turn.started': {
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
       Object.assign(next, { turn, running: true, runningVersion: next.version, error: '', prompt: received ? previous.prompt : undefined,
-        messages: [], approvals: [] });
+        messages: [], approvals: [], structured: turn === previous.turn ? previous.structured : undefined });
+      break;
+    }
+    case 'turn.metrics':
+    case 'turn.checkpoint': {
+      if (!turn || (next.turn && next.turn !== turn)) return;
+      const content = next.structured = { ...next.structured };
+      const { turn_id, seq, kind, meta, ...fields } = p;
+      content.meta = { ...content.meta, ...(meta ?? fields) as object };
+      if (event.type === 'turn.checkpoint') {
+        const checkpoint = p.checkpoint_seq ?? seq;
+        if (typeof checkpoint !== 'number' || !Number.isSafeInteger(checkpoint) || checkpoint < 0) return;
+        content.meta.checkpoint_seq = checkpoint;
+      }
       break;
     }
     case 'turn.approval_required':
@@ -523,7 +525,7 @@ async function recoverThreads(signal: AbortSignal) {
   if (selected.adapter && selected.thread) reads.add(threadKey(selected, selected.thread));
   for (const [key, row] of current.threads) {
     if (!row.redirect && (row.running || row.approvals.length)) reads.add(key);
-    threads.set(key, { ...row, version: reset, messages: [], artifacts: [], error: '' });
+    threads.set(key, { ...row, version: reset, messages: [], structured: undefined, artifacts: [], error: '' });
   }
   update({ threads, runningLists: new Map(), recovery: current.recovery + 1 });
   const queue = reads.values();
@@ -635,7 +637,7 @@ export function saveReceipt(target: AgentTarget, receipt: TurnReceipt, prompt: s
     ...(keepRunning ? {} : { running, runningVersion: ++version }),
     ...(receipt.turn_seq === undefined ? {} : { turnSeq: receipt.turn_seq, detailVersion: ++version,
       ...(old.detail ? { detail: { ...old.detail, turn_seq: receipt.turn_seq } } : {}) }),
-    ...(newer ? {} : { messages: [], error: '' }),
+    ...(newer ? {} : { messages: [], structured: undefined, error: '' }),
   }, target);
   return id;
 }

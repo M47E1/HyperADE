@@ -10,7 +10,7 @@ export function errorText(error: unknown) {
 }
 
 export class ApiError extends Error {
-  constructor(readonly status: number, message: string, readonly code?: unknown) { super(message); }
+  constructor(readonly status: number, message: string, readonly code?: unknown, cause?: unknown) { super(message, { cause }); }
 }
 
 let restoreSession: (() => Promise<boolean>) | undefined;
@@ -50,7 +50,7 @@ async function fetchApiResponse(path: string, init: RequestInit = {}, accept = '
       init.signal?.throwIfAborted();
       return fetchApiResponse(path, init, accept, false);
     }
-    throw new ApiError(response.status, typeof message === 'string' ? message : t('api.httpError', { status: response.status }), body?.error);
+    throw new ApiError(response.status, typeof message === 'string' ? message : t('api.httpError', { status: response.status }), body?.error, body);
   }
   return response;
 }

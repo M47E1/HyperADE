@@ -1,0 +1,41 @@
+.cmd-turns .cmd-message-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+.commander-page { --border: var(--hair); }
+.cmd-blocks { gap: 6px; }
+.cmd-block, .cmd-file-chip, .cmd-turn-diff, .cmd-worktree {
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+.cmd-block { border-radius: 8px; padding: 6px 8px; }
+.cmd-block pre {
+  margin: 6px 0;
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bg);
+  padding: 6px;
+}
+.cmd-file-chip, .cmd-turn-diff, .cmd-worktree {
+  border-radius: 12px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.cmd-file-chip { align-self: flex-start; max-width: 100%; }
+.cmd-file-chip code { margin-inline: 5px; }
+.cmd-turn-diff { margin-top: 8px; }
+.cmd-worktree { flex: 0 1 auto; max-width: 100%; }
+.cmd-worktree code { overflow-wrap: anywhere; }
+.cmd-worktree [data-status=error], .cmd-tool [data-status=error] { color: var(--bad, #ff8ab6); }
+.cmd-dirty-paths { max-height: 32vh; overflow: auto; overflow-wrap: anywhere; }
+.cmd-dock-choices:empty { display: none; }
+.cmd-dock-choices, .cmd-ops-notice { margin-bottom: 4px; font-size: 12px; }
+.cmd-dock-choices select { max-width: min(36vw, 220px); }
+@media (max-width: 760px) {
+  .conversation-header:has(.cmd-worktree) { flex-wrap: wrap; }
+  .cmd-worktree { flex-basis: 100%; }
+}

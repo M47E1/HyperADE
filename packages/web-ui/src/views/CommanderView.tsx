@@ -1,6 +1,6 @@
 import { t as tx, rich as richScope, useScope } from '../i18n/commander';
-import { lazy, memo, Suspense } from 'preact/compat';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { lazy, Suspense } from 'preact/compat';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { errorText, MAX_MEDIA_SIZE, turnConflict } from '../api';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, readAgent, readModels, readThreads, readWorkspaces, startTurn, uploadMedia } from '../commanderApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
@@ -13,19 +13,25 @@ import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
 import '../ops.css';
 import '../replyReader.css';
-import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
+import '../commanderWave.css';
+import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import { visibleMessages } from '../commanderMessages';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
-import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
+import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
-import { ReplyReader } from '../ReplyReader';
+import { MessageRow, projectTurn, RestoreCheckpointDialog } from '../MessageBlocks';
+import type { DiffRequest } from '../MessageBlocks';
+import { WorktreeBadge } from '../WorktreeBadge';
+import type { Checkpoint, CreatedWorktree, Worktree } from '../commanderOpsApi';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => import('./GitDiffModal'));
 const PairModal = lazy(() => import('./PairModal'));
 const ColabModal = lazy(() => import('./ColabModal'));
 const AgentManagerModal = lazy(() => import('./AgentManagerModal'));
+const loadOps = () => import('../commanderOpsApi');
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -53,13 +59,12 @@ const shortAdapter = (id: string, displayName?: string) =>
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
-const MessageRow = memo(({ role, text, target, author, preview, streaming }: Pick<Message, 'role' | 'text'> & {
-  target: AgentTarget; author: string; streaming: boolean; preview: (url: string, label: string) => void;
-}) => <article data-role={role}>
-  {role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
-  <div class="msg-body"><span class="message-author">{author}</span>
-    {role === 'assistant' ? <ReplyReader text={text} node={target.node} preview={preview} streaming={streaming}/> : <div class="prose-line">{text}</div>}</div>
-</article>);
+const isolationKey = 'hyperade:isolated-worktree';
+let isolationFallback = true;
+function readIsolation() {
+  try { return (localStorage.getItem(isolationKey) ?? String(isolationFallback)) !== 'false'; }
+  catch { return isolationFallback; }
+}
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
@@ -120,6 +125,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const listRevision = useStore(state => getListRevision(state, target));
   const [page, setPage] = useState<ThreadsPage>();
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaceReady, setWorkspaceReady] = useState(false);
   const [health, setHealth] = useState<AgentHealth>();
   const [catalog, setCatalog] = useState<ModelCatalog>();
   const [choice, setChoice] = useState(() => readChoice(modelKey(target)));
@@ -145,8 +151,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
-  const [diffOpen, setDiffOpen] = useState(false);
+  const [diff, setDiff] = useState<DiffRequest & { scope: string }>();
+  const [isolate, setIsolate] = useState(readIsolation);
+  const [worktreeProbe, setWorktreeProbe] = useState<{ workspace: string; rows?: Worktree[] | null; failed?: boolean }>();
+  const [isolated, setIsolated] = useState<{ scope: string; base: string; receipt: CreatedWorktree; thread?: string; preview?: string }>();
+  const [worktreeNotice, setWorktreeNotice] = useState('');
+  const [probeRefresh, setProbeRefresh] = useState(0);
+  const [checkpointRead, setCheckpointRead] = useState<{ thread: string; items: Checkpoint[] }>();
+  const [opsRefresh, setOpsRefresh] = useState(0);
+  const [restore, setRestore] = useState<{ scope: string; seq: number; error?: string }>();
+  const [undo, setUndo] = useState<{ thread: string; seq: number }>();
   const lock = useRef(false);
+  const pendingWorktrees = useRef(new Map<string, string>());
+  const unsupportedCheckpoints = useRef(new Set<string>());
   const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
   const batch = useRef<{ scope: string; abort: AbortController }>();
@@ -159,11 +176,21 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
   const history = live.detail?.messages;
-  const rows = useMemo(() => visibleMessages(history, live.prompt, live.messages), [history, live.prompt, live.messages]);
+  const rows = useMemo(() => {
+    const visible = visibleMessages(history, live.prompt, live.messages);
+    if (!live.structured) return visible;
+    // External turns can emit tools before the first text or prompt reaches this client.
+    if (knownRunning && !live.messages.length && visible.at(-1)?.role === 'assistant') {
+      return [...visible, { role: 'assistant' as const, text: '', ...live.structured }];
+    }
+    return projectTurn(visible, live.structured, Boolean(knownRunning));
+  }, [history, live.prompt, live.messages, live.structured, knownRunning]);
   const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
     [live.detail?.artifacts, live.artifacts]);
   const thread = selection.thread;
   const scope = JSON.stringify([thread, selection.workspace]);
+  const openDiff = useCallback((request: DiffRequest) => setDiff({ ...request, scope }), [scope]);
+  const openRestore = useCallback((seq: number) => setRestore({ seq, scope }), [scope]);
   const attachments = media?.scope === scope ? media.rows : [];
   const uploading = uploadScope === scope;
   const capabilities = { ...agent?.capabilities, ...health?.capabilities };
@@ -192,7 +219,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     workspaceRead.current?.abort();
     const { signal } = workspaceRead.current = new AbortController();
     setWorkspaceError('');
-    void readWorkspaces(target, signal).then(value => { if (!signal.aborted) setWorkspaces(value); })
+    void readWorkspaces(target, signal).then(value => {
+      if (!signal.aborted) { setWorkspaces(value); setWorkspaceReady(true); }
+    })
       .catch(error => { if (!signal.aborted) setWorkspaceError(errorText(error)); });
   }
 
@@ -234,6 +263,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setDraft('');
     setMedia(undefined);
     setMediaError('');
+    setDiff(undefined);
+    setRestore(undefined);
     retryId.current = undefined;
     return () => {
       if (batch.current?.scope === scope) batch.current.abort.abort();
@@ -269,7 +300,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     finally { setMore(false); }
   }
 
-  async function act(kind: string, operation: () => Promise<void>, reportError = setActionError) {
+  async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
     if (lock.current) return;
     lock.current = true;
     setBusy(kind);
@@ -290,9 +321,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   const wsName = (id?: string | null) => workspaces.find(w => w.id === id)?.name || '';
-  const listed = useMemo(() => page?.threads.filter(row => (!selection.workspace || row.workspace_id === selection.workspace) &&
-    `${row.title} ${row.preview ?? ''} ${wsName(row.workspace_id)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())),
-    [page, selection.workspace, search, workspaces]);
+  const listed = useMemo(() => {
+    let items = page?.threads;
+    if (isolated?.thread && !items?.some(row => row.id === isolated.thread)) {
+      items = [{ id: isolated.thread, workspace_id: isolated.receipt.workspace_id,
+        title: '', preview: isolated.preview }, ...(items ?? [])];
+    }
+    return items?.filter(row => (!selection.workspace || row.workspace_id === selection.workspace) &&
+      `${row.title} ${row.preview ?? ''} ${wsName(row.workspace_id)}`.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
+  }, [page, selection.workspace, search, workspaces, isolated]);
   const groups = useMemo(() => {
     const map = new Map<string, NonNullable<typeof listed>>();
     for (const row of listed ?? []) {
@@ -315,11 +352,90 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (next !== thread || ws !== selection.workspace) selectCommander({ ...selection, workspace: ws, thread: next });
   };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
-  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const stagedTree = isolated?.scope === scope ? isolated : undefined;
+  const attachedTree = thread && isolated?.thread === thread ? isolated : undefined;
   const activeWorkspaceId = thread
-    ? (live.detail?.workspace_id || '')
+    ? (live.detail?.workspace_id || attachedTree?.receipt.workspace_id || listedThread?.workspace_id || '')
     : (selection.workspace || (workspaces.length === 1 ? workspaces[0].id : ''));
   const activeWorkspaceName = wsName(activeWorkspaceId);
+  const probeEnabled = !demo && !unavailable && Boolean(activeWorkspaceId) && (capabilities.workspaces !== false || Boolean(thread));
+  const probe = probeEnabled && worktreeProbe?.workspace === activeWorkspaceId ? worktreeProbe : undefined;
+  const worktreeRows = probe?.rows;
+  const attemptKey = JSON.stringify([scope, activeWorkspaceId]);
+  const pendingTask = pendingWorktrees.current.has(attemptKey);
+  const resolvingDefault = !thread && !demo && !selection.workspace && !workspaceReady && capabilities.workspaces === true;
+  const isolationOffered = resolvingDefault || (!thread && probeEnabled && (worktreeRows !== null || pendingTask));
+  const canIsolate = !thread && Boolean(worktreeRows?.length);
+  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl
+    : !uploading && (!thread || Boolean(live.detail)) && !(isolate && isolationOffered && !canIsolate));
+  const managedTree = worktreeRows?.find(row => row.workspace_id === activeWorkspaceId && row.is_hyperade && row.branch?.startsWith('hyperade/'));
+  const workspaceRoot = workspaces.find(row => row.id === activeWorkspaceId)?.path
+    ?? worktreeRows?.find(row => row.workspace_id === activeWorkspaceId)?.path;
+  const activeDiff = diff?.scope === scope ? diff : undefined;
+  const restoring = restore?.scope === scope ? restore : undefined;
+  const opsBlocked = blocked || running || demo;
+  const checkpointAvailable = !demo && !unsupportedCheckpoints.current.has(thread) && checkpointRead?.thread === thread;
+  const checkpointIndex = useMemo(() => {
+    const bySeq = new Map<number, Checkpoint>(), byTurn = new Map<string, Checkpoint>();
+    if (checkpointAvailable) for (const item of checkpointRead.items) {
+      bySeq.set(item.seq, item);
+      if (item.turn_id && item.kind !== 'pre_restore' && (byTurn.get(item.turn_id)?.seq ?? -1) < item.seq) byTurn.set(item.turn_id, item);
+    }
+    return { bySeq, byTurn };
+  }, [checkpointRead, checkpointAvailable]);
+  const diffSeq = activeDiff?.seq;
+  const checkpointDiff = useMemo(() => diffSeq == null ? undefined : (signal: AbortSignal) =>
+    loadOps().then(api => api.readCheckpointDiff(target, thread, diffSeq, signal)),
+  [target, thread, diffSeq]);
+
+  useEffect(() => {
+    if (!probeEnabled) return;
+    const abort = new AbortController();
+    void loadOps().then(api => api.readWorktrees(target, activeWorkspaceId, abort.signal))
+      .then(rows => { if (!abort.signal.aborted) setWorktreeProbe({ workspace: activeWorkspaceId, rows }); })
+      .catch(() => { if (!abort.signal.aborted) setWorktreeProbe({ workspace: activeWorkspaceId, failed: true }); });
+    return () => abort.abort();
+  }, [activeWorkspaceId, probeEnabled, thread, running, recovery, opsRefresh, probeRefresh]);
+
+  useEffect(() => {
+    if (demo || unavailable || !thread || unsupportedCheckpoints.current.has(thread)) return;
+    const abort = new AbortController();
+    void loadOps().then(api => api.readCheckpoints(target, thread, abort.signal))
+      .then(items => {
+        if (abort.signal.aborted) return;
+        if (items === null) {
+          unsupportedCheckpoints.current.add(thread);
+          setCheckpointRead(previous => previous?.thread === thread ? undefined : previous);
+          setDiff(previous => previous?.seq != null ? undefined : previous);
+          setRestore(undefined);
+        } else if (Array.isArray(items)) setCheckpointRead({ thread, items });
+      })
+      .catch(() => {});
+    return () => abort.abort();
+  }, [thread, demo, unavailable, running, recovery, opsRefresh]);
+
+  function allowOps() {
+    const state = getState();
+    return !opsBlocked && !state.demo && isCurrent() && !observedRunning(state, key);
+  }
+
+  function confirmRestore() {
+    if (!checkpointAvailable || !restoring || !allowOps()) return;
+    const { seq } = restoring;
+    void act('restore', async () => {
+      const api = await loadOps();
+      if (!allowOps() || unsupportedCheckpoints.current.has(thread)) return;
+      const result = await api.restoreCheckpoint(target, thread, seq);
+      if (!Number.isSafeInteger(result?.pre_restore_seq) || result.pre_restore_seq < 0 || result.restored_seq !== seq) {
+        throw new Error(tx('checkpoint.invalidReceipt'));
+      }
+      if (!isCurrent()) return;
+      setRestore(undefined);
+      setUndo({ thread, seq: result.pre_restore_seq });
+      setOpsRefresh(n => n + 1);
+      setDetailRefresh(n => n + 1);
+    }, error => setRestore({ scope, seq, error }));
+  }
 
   useEffect(() => {
     const consume = () => {
@@ -417,9 +533,40 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         await controlSelectedTurn(target, thread, 'steer', prompt);
         await syncAfterControl();
       } else {
+        let workspaceId = (thread ? activeWorkspaceId : selection.workspace) || undefined;
+        const usingIsolation = !getState().demo && !thread && isolate && canIsolate;
+        if (usingIsolation) {
+          try {
+            const api = await loadOps();
+            if (!isCurrent() || getState().demo) return;
+            let receipt = stagedTree?.base === activeWorkspaceId ? stagedTree.receipt : undefined;
+            if (!receipt) {
+              const pending = pendingWorktrees.current.get(attemptKey);
+              const task = pending ?? newId();
+              pendingWorktrees.current.set(attemptKey, task);
+              if (pending) {
+                const rows = await api.readWorktrees(target, activeWorkspaceId);
+                if (!rows) throw new Error(tx('worktree.invalidReceipt'));
+                const matched = rows.find(row => row.task_id === task && row.is_hyperade && row.branch === `hyperade/${task}`);
+                if (matched) {
+                  if (!matched.workspace_id) throw new Error(tx('worktree.invalidReceipt'));
+                  receipt = { workspace_id: matched.workspace_id, branch: `hyperade/${task}` };
+                }
+              }
+              if (!isCurrent() || getState().demo) return;
+              receipt ??= await api.createWorktree(target, activeWorkspaceId, task);
+              if (!receipt?.workspace_id || receipt.branch !== `hyperade/${task}`) throw new Error(tx('worktree.invalidReceipt'));
+            }
+            if (!isCurrent()) return;
+            setIsolated({ scope, base: activeWorkspaceId, receipt });
+            workspaceId = receipt.workspace_id;
+          } catch (error) {
+            throw new Error(tx('worktree.createError', { error: errorText(error) }));
+          }
+        }
         const media_ids = attachments.map(row => row.media_id);
         const body = { prompt, thread_id: thread || undefined,
-          workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined,
+          workspace_id: workspaceId,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
         if (retryId.current?.context !== context) retryId.current = { context, id: newId(), seq: thread ? expectedSeq() : undefined };
@@ -431,9 +578,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         const id = saveReceipt(target, receipt, prompt, request, readAt);
         if (supportsModels && modelRefresh === 0) setModelRefresh(1);
         if (isCurrent()) {
+          if (usingIsolation) {
+            pendingWorktrees.current.delete(attemptKey);
+            setIsolated(old => old?.scope === scope ? { ...old, thread: id, preview: prompt } : old);
+            refreshWorkspaces();
+          }
           setMedia(undefined);
           setMediaError('');
-          choose(id);
+          choose(id, usingIsolation ? workspaceId : selection.workspace);
         }
       }
       if (isCurrent()) { retryId.current = undefined; setDraft(''); }
@@ -596,8 +748,22 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <h3>{live.detail?.title || listedThread?.title || (thread ? tx('cmd.threadDetail') : tx('cmd.newThreadHeader', { node: node.name, label }))}</h3>
             <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? ' · ' + tx('cmd.demoTag') : ''}</small>
           </div>
-          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>{tx('cmd.gitChanges')}</button>}
+          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={Boolean(activeDiff && activeDiff.seq == null)}
+            onClick={() => openDiff({})}>{tx('cmd.gitChanges')}</button>}
           <span class="cmd-badge" data-online={!unavailable}>{unavailable ? tx('cmd.statusOffline') : running ? tx('cmd.statusRunning') : (health?.online ?? agent?.online) === true ? tx('cmd.statusOnline') : tx('cmd.statusUnknown')}</span>
+          {thread && managedTree && <WorktreeBadge key={activeWorkspaceId} row={managedTree} target={target} workspaceId={activeWorkspaceId}
+            disabled={opsBlocked} busy={busy === 'remove-worktree'} run={operation => { if (allowOps()) void act('remove-worktree', operation); }}
+            onRemoved={branchKept => {
+              if (!isCurrent()) return;
+              setWorktreeNotice(branchKept ? tx('worktree.branchKept', { branch: branchKept }) : '');
+              setIsolated(old => old?.receipt.workspace_id === activeWorkspaceId ? undefined : old);
+              setWorkspaceError('');
+              setWorkspaces(old => old.filter(row => row.id !== activeWorkspaceId));
+              setWorktreeProbe(undefined);
+              refreshWorkspaces();
+              setListRefresh(n => n + 1);
+              choose('', selection.workspace === activeWorkspaceId ? '' : selection.workspace);
+            }}/>}
         </header>
         <div class="cmd-turns" ref={feed} onScroll={event => {
           const box = event.currentTarget;
@@ -622,27 +788,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={tx('cmd.newProject')} aria-label={tx('cmd.newProject')}
                 disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
             </label>}
-            {supportsModels && catalog && !thread && <>
-              {efforts.length > 0 && <div class="cmd-effort" role="group" aria-label={tx('cmd.thinkingEffort')}>
-                {efforts.map(level => <button key={level} type="button" aria-pressed={(effort || catalog.models.find(r => r.id === (model || catalog.default_model))?.default_effort) === level}
-                  disabled={blocked || running} onClick={() => setModelChoice({ model, effort: level })}>{level}</button>)}
-              </div>}
-              {catalog.models.length > 1 && <label class="cmd-project cmd-model-pick">
-                <span>{tx('cmd.model')}</span>
-                <select aria-label={tx('cmd.model')} value={model} disabled={blocked || running} onChange={e => {
-                  const next = e.currentTarget.value;
-                  const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
-                  setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
-                }}>
-                  <option value="">{tx('cmd.defaultModel')}</option>
-                  {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
-                </select>
-              </label>}
-            </>}
           </div>}
-          {rows.map((row, index) => <MessageRow key={key + ':' + index} streaming={running && index === rows.length - 1}
-            role={row.role} text={row.text} target={target} preview={artifact.open}
-            author={row.role === 'user' ? tx('cmd.roleUser') : row.role === 'system' ? tx('cmd.roleSystem') : label}/>)}
+          {rows.map((row, index) => {
+            const seq = row.meta?.checkpoint_seq;
+            const tail = index === rows.length - 1;
+            const checkpoint = seq != null ? checkpointIndex.bySeq.get(seq) : row.role === 'assistant'
+              ? checkpointIndex.byTurn.get(row.id ?? '') ?? (tail && live.structured ? checkpointIndex.byTurn.get(live.turn ?? '') : undefined)
+              : undefined;
+            return <MessageRow key={key + ':' + index} streaming={running && tail}
+              message={row} target={target} preview={artifact.open} checkpoint={checkpoint} checkpointAvailable={checkpointAvailable}
+              workspaceDiff={Boolean(activeWorkspaceId)} workspaceRoot={workspaceRoot}
+              diff={openDiff} restore={checkpointAvailable && !opsBlocked && (seq != null || checkpoint) ? openRestore : undefined}
+              author={row.role === 'user' ? tx('cmd.roleUser') : row.role === 'system' ? tx('cmd.roleSystem') : label}/>;
+          })}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
             confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
@@ -657,6 +815,57 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <button type="button" aria-label={tx('cmd.dismissNotice')} onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
           </div>}
           {modelError && supportsModels && <small class="cmd-effort-hint" role="status">{tx('cmd.errLoadModels', { error: modelError })}</small>}
+          {worktreeNotice && <small role="status" class="cmd-ops-notice">{worktreeNotice}</small>}
+          {isolate && isolationOffered && (probe?.failed || worktreeRows === null || (resolvingDefault && workspaceError)) && <div class="cmd-alert" role="status">
+            <span>{tx('worktree.probeFailed')}</span>
+            <button type="button" disabled={blocked} onClick={() => {
+              if (resolvingDefault) refreshWorkspaces();
+              else {
+                setWorktreeProbe({ workspace: activeWorkspaceId });
+                setProbeRefresh(n => n + 1);
+              }
+            }}>{tx('worktree.retryProbe')}</button>
+          </div>}
+          {!unsupportedCheckpoints.current.has(thread) && undo?.thread === thread && <div class="row wrap cmd-ops-notice" role="status">
+            <small>{tx('checkpoint.restored', { seq: undo.seq })}</small>
+            <button type="button" disabled={opsBlocked || !checkpointAvailable} onClick={() => openRestore(undo.seq)}>{tx('checkpoint.undo')}</button>
+          </div>}
+          <div class="cmd-dock-choices row wrap">
+            {isolationOffered && <label class="row">
+              <input type="checkbox" role="switch" checked={isolate} disabled={blocked} onChange={event => {
+                const value = event.currentTarget.checked;
+                setIsolate(isolationFallback = value);
+                try { localStorage.setItem(isolationKey, String(value)); } catch { /* Keep the in-memory choice. */ }
+              }}/>{tx('worktree.isolated')}
+            </label>}
+            {supportsModels && catalog && catalog.models.length > 0 && <>
+              <label class="row">
+                <span>{tx('cmd.model')}</span>
+                <select value={model} disabled={blocked || running} onChange={event => {
+                  const next = event.currentTarget.value;
+                  const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
+                  setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
+                }}>
+                  <option value="">{tx(thread ? 'cmd.currentModelEffort' : 'cmd.defaultModel')}</option>
+                  {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+                </select>
+              </label>
+              {efforts.length > 0 && <label class="row">
+                <span>{tx('cmd.thinkingEffort')}</span>
+                <select value={effort} disabled={blocked || running}
+                  onChange={event => setModelChoice({ model, effort: event.currentTarget.value })}>
+                  <option value="">{tx(thread ? 'cmd.currentModelEffort' : 'cmd.defaultEffort')}</option>
+                  {efforts.map(level => <option key={level} value={level}>{level}</option>)}
+                </select>
+              </label>}
+              {thread && <small class="muted">{tx('cmd.nextTurnModel')}</small>}
+            </>}
+          </div>
+          {(() => {
+            const receipt = (attachedTree ?? stagedTree)?.receipt;
+            const copied = receipt?.copied_files?.length ?? 0, skipped = receipt?.skipped_files?.length ?? 0;
+            return (copied || skipped) ? <small class="cmd-ops-notice" role="status">{tx('worktree.includes', { copied, skipped })}</small> : null;
+          })()}
           {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label={tx('cmd.stagedAttachments')}>
             {attachments.map(row => <span key={row.media_id} class="cmd-staged-chip" title={row.name}>
               <em>{row.name}</em><small>{attachmentSize(row.size)}</small>
@@ -728,10 +937,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </form>
     </dialog>
-    {diffOpen && activeWorkspaceId && <Suspense fallback={null}>
-      <GitDiffModal target={target} workspaceId={activeWorkspaceId}
-        workspaceName={activeWorkspaceName} close={() => setDiffOpen(false)}/>
+    {activeDiff && (activeDiff.seq != null ? checkpointAvailable : activeWorkspaceId) && <Suspense fallback={null}>
+      <GitDiffModal key={JSON.stringify([scope, activeDiff.seq, activeDiff.path])} target={target} workspaceId={activeWorkspaceId}
+        workspaceName={activeWorkspaceName} initialPath={activeDiff.path} checkpointSeq={activeDiff.seq}
+        loadCheckpoint={checkpointDiff} revision={opsRefresh} close={() => setDiff(undefined)}/>
     </Suspense>}
+    {checkpointAvailable && restoring && <RestoreCheckpointDialog seq={restoring.seq} busy={busy === 'restore'} disabled={opsBlocked}
+      error={restoring.error ?? ''} close={() => setRestore(undefined)} confirm={confirmRestore}/>}
     {artifact.modal}
   </>;
 }
