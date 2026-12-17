@@ -45,6 +45,7 @@ class ClaudeCodeAdapter:
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
         self._recent, self._closed, self._created = {}, False, WorkspaceCatalog(workspace)
         self.register_workspace = self._created.register
+        self.unregister_workspace = self._created.unregister
     def _find_cli(self): return find_cli("claude", self._explicit_cli, windows_suffixes=(".exe", ".cmd", ".ps1"))
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self._submit, self._lock:

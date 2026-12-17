@@ -60,10 +60,13 @@ logger = logging.getLogger(__name__)
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
-    r"(?:health|probe|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
+    r"(?:health|probe|workspaces|worktrees|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
     r"ext/[^/]+/[^?]+))"
+)
+WORKTREE_DELETE = re.compile(
+    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/agents/[a-z0-9][a-z0-9_-]{0,31}/worktrees/[a-z0-9][a-z0-9_-]{0,47})"
 )
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
 
@@ -843,7 +846,7 @@ class Gateway(SetupOnboarding):
                           media_id=key, name=filename, size=saved_size, mime=mime), 201)
 
     def route_node(self, method, path, query):
-        match = _ROUTE.fullmatch(path)
+        match = (WORKTREE_DELETE if method == "DELETE" else _ROUTE).fullmatch(path)
         if not match:
             return None, ""
         node_id, suffix = match.groups()
@@ -879,13 +882,17 @@ class Gateway(SetupOnboarding):
                 return None, ""
         if suffix == "/drop/status" and query:
             return None, ""
-        workspace = suffix.startswith("/agents/") and suffix.count("/") == 3 and suffix.endswith("/workspaces")
+        workspace = (suffix.startswith("/agents/") and suffix.count("/") == 3
+                     and suffix.endswith(("/workspaces", "/worktrees")))
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
-        if (method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post)):
+        if method != "DELETE" and (method not in ("GET", "POST")
+                                   or not (workspace or ext) and (method == "POST") != post):
             return None, ""
         demo = self.demo_mode
+        if demo and (method == "DELETE" or method == "POST" and workspace and suffix.endswith("/worktrees")):
+            raise AdapterError(409, "worktrees_disabled_in_demo", "Demo worktrees are read-only")
         if ext and demo:
             self.require_live_extensions()
         node = self._node(node_id, demo)

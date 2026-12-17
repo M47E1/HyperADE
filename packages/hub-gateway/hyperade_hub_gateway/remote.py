@@ -48,7 +48,11 @@ MEDIA_LIMIT = 25 << 20
 LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
-                  "agent_config_write_failed", "adapter_busy")
+                  "agent_config_write_failed", "adapter_busy", "workspace_registry_full",
+                  "git_ops_unavailable", "git_unavailable", "git_failed", "git_timeout", "git_output_limit",
+                  "unsafe_git_config", "unsafe_git_command", "unsafe_path", "not_git_repository",
+                  "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
+                  "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")
 
 
 def reply(data, status=200):
@@ -306,6 +310,10 @@ class RemoteNode:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
                         if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
                             error = value["error"]
+                            if error == "dirty_worktree" and method == "DELETE" and status == 409:
+                                paths = value.get("dirty_paths")
+                                if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:50]):
+                                    return reply({"error": error, "dirty_paths": paths[:50]}, status)
                             if error == "acp_probe_failed":
                                 hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
                                         "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")

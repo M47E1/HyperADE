@@ -41,6 +41,10 @@ class WorkspaceCatalog:
             self._entries[path] = verify
         return self._describe(str(path))
 
+    def unregister(self, root):
+        with self._lock:
+            self._entries = {p: verify for p, verify in self._entries.items() if not Path(p).is_relative_to(root)}
+
     def list(self):
         with self._lock:
             entries = tuple(self._entries.items())

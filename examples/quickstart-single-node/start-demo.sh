@@ -17,7 +17,7 @@ done
 export XDG_STATE_HOME="$root/data/quickstart/$mode"
 PYTHONPATH="$packages/hub-gateway:$packages/node-agent:$packages/protocol:$packages/loopback-auth"
 PYTHONPATH="$PYTHONPATH:$packages/mesh-auth:$packages/drop-v2:$packages/artifact-sandbox"
-PYTHONPATH="$PYTHONPATH:$packages/notify:$packages/git-diff:$packages/qr-svg:$packages/ops-dx"
+PYTHONPATH="$PYTHONPATH:$packages/notify:$packages/git-diff:$packages/git-ops:$packages/qr-svg:$packages/ops-dx:$packages/ephemeral-worker"
 PYTHONPATH="$PYTHONPATH:$packages/adapters/base:$packages/adapters/codex:$packages/adapters/claude-code"
 export PYTHONPATH="$PYTHONPATH:$packages/adapters/acp:$packages/adapters/pi-rpc:$packages/adapters/dsh"
 

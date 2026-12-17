@@ -11,7 +11,7 @@ python -B -X utf8 -S scripts/run_all_tests.py
 # Optional: only for direct module invocation instead of the shared launcher.
 $env:PYTHONPATH = (@(
   "packages/node-agent", "packages/protocol", "packages/mesh-auth", "packages/loopback-auth",
-  "packages/drop-v2", "packages/artifact-sandbox", "packages/git-diff", "packages/ops-dx",
+  "packages/drop-v2", "packages/artifact-sandbox", "packages/git-diff", "packages/git-ops", "packages/ops-dx",
   "packages/adapters/base", "packages/adapters/acp", "packages/adapters/agy-acp",
   "packages/adapters/codex", "packages/adapters/claude-code", "packages/adapters/dsh", "packages/adapters/pi-rpc"
 ) | ForEach-Object { Join-Path $PWD $_ }) -join [IO.Path]::PathSeparator

@@ -113,6 +113,7 @@ class CodexAdapter:
         self.thread_roots, self.model_cache = {}, None
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
+        self.unregister_workspace = self.workspaces.unregister
 
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self.submit_lock, self.connect_lock:

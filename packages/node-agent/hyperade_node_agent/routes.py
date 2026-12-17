@@ -58,6 +58,36 @@ def chunk_args(headers):
                                   headers.get("Content-Length"), headers.get("Content-Type"), None)
 
 
+def _worktrees(app, method, aid, tail, query, body, remote):
+    if method == "GET" and not tail and not body and query.keys() == {"workspace_id"}:
+        action, args = "list", query
+    elif method == "POST" and not tail and not query:
+        action, args = "create", json_body(body)
+        if (args.keys() - {"workspace_id", "task_id", "base_ref", "allow_env_include"}
+                or "task_id" in args and not isinstance(args["task_id"], str)):
+            raise ValueError("Invalid worktree options")
+    elif method == "DELETE" and len(tail) == 1 and not body:
+        if (query.keys() - {"workspace_id", "force", "delete_branch"}
+                or any(query.get(k, "0") not in ("0", "1") for k in ("force", "delete_branch"))):
+            raise ValueError("Invalid worktree deletion options")
+        if remote and query.get("force") == "1":
+            raise AdapterError(403, "worktree_force_local_only", "Force removal requires the local owner")
+        action, args = "delete", dict(workspace_id=query.get("workspace_id"), task_id=tail[0],
+                                      force=query.get("force") == "1", delete_branch=query.get("delete_branch") == "1")
+    else:
+        raise AdapterError(400, "invalid_request", "Invalid worktree request")
+    if not isinstance(args.get("workspace_id"), str) or not args["workspace_id"]:
+        raise AdapterError(400, "invalid_request", "Expected workspace_id")
+    try:
+        from hyperade_git_ops import GitOpError
+    except ModuleNotFoundError:
+        raise AdapterError(503, "git_ops_unavailable", "Worktree support is unavailable") from None
+    try:
+        return json_reply(201 if action == "create" else 200, app.worktrees(aid, action=action, **args))
+    except GitOpError as exc:
+        return json_reply(exc.status, {"error": exc.code, **exc.details})
+
+
 def _agent(app, method, parts, query, payload, cached_health, remote=False):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
@@ -118,6 +148,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
+        if parts[2] == "worktrees":
+            return _worktrees(app, method, parts[1], parts[3:], query, body, remote)
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:

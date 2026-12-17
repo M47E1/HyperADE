@@ -224,6 +224,13 @@ class DemoAdapter:
                 return dict(self.health(), capabilities=self.capabilities)
             case "GET", ["workspaces"]:
                 return self.list_workspaces()
+            case "GET", ["worktrees"]:
+                args = extension_query(query)
+                if args.keys() != {"workspace_id"} or not args["workspace_id"]:
+                    raise ValueError("Expected workspace_id")
+                if args["workspace_id"] not in self.workspaces:
+                    raise AdapterError(404, "not_found", "Unknown workspace")
+                return []
             case "GET", ["git", ("summary" | "diff") as operation]:
                 return self._git(operation, query)
             case "POST", ["workspaces"] if not query:

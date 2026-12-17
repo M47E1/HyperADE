@@ -118,6 +118,7 @@ class AcpAdapter:
         self.lock, self.submit_lock, self.closed = RLock(), Lock(), False
         self.workspaces = WorkspaceCatalog()
         self.register_workspace = self.workspaces.register
+        self.unregister_workspace = self.workspaces.unregister
         self.model_cache, self._needs_login = None, False
 
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):

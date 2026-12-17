@@ -159,6 +159,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _route(self):
         app = self.server.app
         parts, query = split_target(self.path)
+        if self.command == "DELETE" and not (len(parts) == 4 and parts[0] == "agents" and parts[2] == "worktrees"):
+            raise AdapterError(405, "method_not_allowed", "Unsupported deletion")
         post = self.command == "POST"
         length = number(self.headers.get("Content-Length", "0"))
         if not post and length:
@@ -227,7 +229,7 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             self._reject(500, "io_error", "Node I/O error")
 
-    do_POST = do_GET
+    do_POST = do_DELETE = do_GET
 
     def _reject(self, status, code, message, *, transport_auth=False):
         self.close_connection = True

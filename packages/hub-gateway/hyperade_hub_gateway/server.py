@@ -36,7 +36,7 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT
+from .gateway import AGENT_MANAGEMENT, WORKTREE_DELETE
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -272,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
-    def _update_local(self, peer):
+    def _primary_local(self, peer):
         srv = self.server
         if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode:
             return False
@@ -288,7 +288,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _update_route(self, path, url, peer):
         srv, hub = self.server, self.server.gateway
-        if not self._update_local(peer):
+        if not self._primary_local(peer):
             return self._deny(403, "local_update_only")
         token = accepts(srv.token, self._one(HEADER_TOKEN))
         if not self._owner(peer, token):
@@ -385,6 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
+            removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
+            if self.command == "DELETE" and not removal:
+                return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
             peer = self._ingress(hub)
@@ -455,6 +458,11 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
+            if removal and extension_query(url.query).get("force") == "1":
+                if (not loop or removal[1] != hub.local_id or not self._primary_local(peer)
+                        or self._one("Sec-CH-UA-Mobile") == "?1"
+                        or re.search(r"Mobile|Android|iPhone|iPad", self._one("User-Agent", ""), re.I)):
+                    return self._deny(403, "worktree_force_local_only")
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
             if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):
@@ -464,7 +472,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
                                   local_update=path in ("/api/events", "/api/mesh/state") and loop
-                                  and scoped is None and self._update_local(peer),
+                                  and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
@@ -741,4 +749,4 @@ class Handler(BaseHTTPRequestHandler):
             return node.request(method, target, headers, stream,
                                 binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
 
-    do_GET = do_HEAD = do_POST = _handle
+    do_GET = do_HEAD = do_POST = do_DELETE = _handle

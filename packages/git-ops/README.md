@@ -1,0 +1,53 @@
+# HyperADE Git Ops
+
+Python 3.10+ standard library and a local Git CLI with `worktree list --porcelain -z`.
+This package owns worktree writes; `git-diff` remains a separate read-only package.
+
+```python
+from hyperade_git_ops import create_worktree, delete_worktree, list_worktrees
+
+task = create_worktree(repo, data_dir, "fix-42", base_ref="HEAD")
+trees = list_worktrees(repo, data_dir)
+delete_worktree(repo, data_dir, task["task_id"], delete_branch=True)
+```
+
+Use a registered Git root and a private node data directory. A task ID matches
+`[a-z0-9][a-z0-9_-]{0,47}` or is generated when omitted. The branch is
+`hyperade/<task-id>`; the directory is `<data-dir>/worktrees/<repo-hash>/<task-id>`.
+The hash identifies the primary checkout even when called from a linked checkout.
+Use `worktree_path(repo, data_dir, task_id)` to plan a registration without writing.
+Writes check the Git directories and destination against protected CLI homes.
+Checkout runs only after disabling filters in the new branch's own Git context.
+List entries report `path`, `branch`, `head`, `task_id`, `is_hyperade`, `dirty`,
+`dirty_count`, and `ahead`/`behind` relative to the primary checkout's HEAD. A failed
+probe or invalid baseline leaves that entry unmanaged with unknown (`null`) status.
+
+An optional UTF-8 `.worktreeinclude` in the source checkout lists one literal relative
+file per line, using `/`. Blank lines and comments starting with `#` are ignored.
+No globs, directory walks, links, overwrites, parent traversal, Git/SSH metadata,
+CLI identity or SQLite files. Only set `allow_env_include=True` to opt into `.env*` copies.
+The list is limited to 64 KiB and copies to 16 MiB total. The result reports
+`copied_files` and `skipped_files`. A sibling `.<task-id>.json` stores SHA-256
+digests for copies and `null` for missing sources. Later creation, modification or
+removal counts as dirty even for ignored files. The baseline is published atomically;
+initialization failure rolls back the new checkout and its unchanged branch.
+
+## Agent API
+
+Append to `/api/nodes/{node}/agents/{adapter}` (Hub) or
+`/node/v1/agents/{adapter}` (authenticated Node):
+
+- `GET /worktrees?workspace_id=...` returns the list.
+- `POST /worktrees` with `workspace_id` and optional `task_id`, `base_ref`,
+  `allow_env_include` returns 201 with task details and the newly registered
+  `workspace` and `workspace_id`. The node checks registry capacity before Git writes.
+- `DELETE /worktrees/{task_id}?workspace_id=...&force=0&delete_branch=0` removes
+  only a managed linked checkout. A dirty checkout returns 409
+  `dirty_worktree` with at most 50 `dirty_paths`. Only the authenticated local
+  desktop owner on the primary loopback Hub can use `force=1`. Branch deletion
+  uses Git's merged-only `branch -d`; check `branch_deleted` in the result.
+  Removal clears the node's registrations for the checkout across adapters.
+
+Demo mode never writes worktrees. Nodes without this package return 503
+`git_ops_unavailable`. Python callers receive `GitOpError` with `status`, `code`,
+`message` and `details`; raw Git diagnostics are not sent to clients.

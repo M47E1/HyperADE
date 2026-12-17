@@ -1,0 +1,204 @@
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import urlencode
+
+from hyperade_adapter_base import EventHub
+from hyperade_adapter_base.workspaces import WorkspaceCatalog
+from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.local import EmbeddedNode
+from hyperade_hub_gateway.server import GatewayServer
+from hyperade_node_agent import NodeApp, NodeServer
+from test_hub_gateway import TOKEN, request, running
+
+LOCAL = "/api/nodes/local/agents/codex"
+TREES = LOCAL + "/worktrees"
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required")
+class WorktreeRoutes(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory())).resolve()
+        # Disposable identities: exercise real session MACs without a private key store.
+        self.stack.enter_context(patch("hyperade_hub_gateway.gateway.current", return_value=os.urandom(32).hex()))
+        # Isolate the Drop directory-handle dependency. Only real directories in this
+        # fixture qualify; Git Ops runs its own path and ownership checks unmodified.
+        self.stack.enter_context(patch("hyperade_node_agent.app.is_plain_local",
+                                       lambda p: self.root in p.parents and p.is_dir() and p.resolve() == p))
+        self.repo = self.root / "project #1"
+        self.repo.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (("init", "--template=", "-b", "main"), ("commit", "--allow-empty", "-m", "base")):
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+                           cwd=self.repo, env=env, capture_output=True, check=True, timeout=10)
+        self.payload = {"workspace_id": str(self.repo)}
+        self.query = "?" + urlencode(self.payload)
+
+    def adapter(self, name, aid="codex"):
+        catalog = WorkspaceCatalog()
+        catalog.register(self.repo, Path.is_dir)
+        adapter = Mock(id=aid, display_name=aid, capabilities={"workspaces": True})
+        adapter.health.return_value = {"online": True}
+        adapter.list_workspaces, adapter.register_workspace = catalog.list, catalog.register
+        adapter.unregister_workspace = catalog.unregister
+        events = EventHub(name, aid)
+        adapter.stream_events, adapter.close = events.stream, events.close
+        return adapter
+
+    def node(self, name):
+        return NodeApp(name, data_dir=self.root / name, private_seed=os.urandom(32), drop_enabled=False,
+                       adapters={"codex": self.adapter(name)}, auto_probe=False,
+                       allowed_cidrs=("127.0.0.0/8",), embedded=name == "local")
+
+    def start(self, demo=False):
+        hub = Gateway(data_dir=self.root / "hub", demo=demo,
+                      local_node=None if demo else EmbeddedNode(self.node("local")),
+                      discover=lambda _: {"self": {"tailscale_ip": "127.0.0.1"}, "peers": []})
+        self.primary = self.stack.enter_context(running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)))
+        self.port = self.primary.server_port
+        return hub
+
+    def call(self, method, target, status, body=None, **kwargs):
+        actual, _, raw = request(self.port, method, target, body, **kwargs)
+        self.assertEqual(actual, status, raw)
+        return json.loads(raw)
+
+    def test_embedded_workspace_registration_dirty_refusal_and_local_force(self):
+        hub = self.start()
+        created = self.call("POST", TREES, 201, self.payload)
+        path = Path(created["path"])
+        self.assertRegex(created["task_id"], r"^[a-z0-9][a-z0-9_-]{0,47}$")
+        self.assertEqual(created["workspace_id"], str(path))
+        self.assertIn(created["workspace"], self.call("GET", LOCAL + "/workspaces", 200))
+        registry = hub.local.app.data_dir / "workspaces.json"
+        self.assertIn(str(path), json.loads(registry.read_bytes())["codex"])
+        self.assertEqual(self.call("GET", TREES + self.query, 200)[1]["branch"], created["branch"])
+        target = TREES + "/" + created["task_id"] + self.query
+        (path / "pending").touch()
+        self.assertEqual(self.call("DELETE", target + "&force=0", 409),
+                         {"error": "dirty_worktree", "dirty_paths": ["pending"]})
+        self.assertIn(created["workspace"], self.call("GET", LOCAL + "/workspaces", 200))
+        self.assertTrue(self.call("DELETE", target + "&force=1&delete_branch=1", 200)["branch_deleted"])
+        self.assertFalse(path.exists())
+        self.assertNotIn(created["workspace"], self.call("GET", LOCAL + "/workspaces", 200))
+        self.assertNotIn(str(path), json.loads(registry.read_bytes())["codex"])
+
+    def test_registry_capacity_checked_before_git_creation(self):
+        app = self.start().local.app
+        with patch("hyperade_node_agent.app.wire.DEFAULT_MAX_JSON_BYTES", 16), \
+                patch("hyperade_git_ops.create_worktree") as create:
+            for options in ({}, {"task_id": "explicit"}):
+                response = self.call("POST", TREES, 409, self.payload | options)
+                self.assertEqual(response["error"], "workspace_registry_full")
+            create.assert_not_called()
+        self.assertFalse((app.data_dir / "worktrees").exists())
+        self.assertFalse(app._workspace_path.exists())
+
+    def test_delete_forgets_worktree_across_adapters_even_if_path_is_reused(self):
+        app = self.start().local.app
+        created = self.call("POST", TREES, 201, self.payload | {"task_id": "task"})
+        path = Path(created["path"])
+        child = path / "child"
+        child.mkdir()
+        # Simulate a second adapter restoring the checkout, and one not yet attached.
+        app._workspaces.update({"agy-acp": [str(path), str(child), str(self.repo)],
+                                "offline": [str(path), str(self.repo)]})
+        app._workspace_path.write_text(json.dumps(app._workspaces))
+        app._attach("agy-acp", self.adapter("local", "agy-acp"))
+        other = LOCAL.replace("codex", "agy-acp")
+        self.assertIn(created["workspace"], self.call("GET", other + "/workspaces", 200))
+        self.call("DELETE", other + "/worktrees/task" + self.query, 200)
+        expected = {"codex": [], "agy-acp": [str(self.repo)], "offline": [str(self.repo)]}
+        self.assertEqual(json.loads(app._workspace_path.read_bytes()), expected)
+        self.assertEqual(app._workspaces, expected)
+        child.mkdir(parents=True)
+        for agent in (LOCAL, other):
+            rows = self.call("GET", agent + "/workspaces", 200)
+            self.assertEqual([row["path"] for row in rows], [str(self.repo)])
+            self.call("GET", agent + "/worktrees?" + urlencode({"workspace_id": str(path)}), 404)
+
+    def test_paired_node_verifies_delete_and_returns_only_dirty_paths(self):
+        for target in ("hyperade_hub_gateway.gateway.TAILNET", "hyperade_hub_gateway.remote.TAILNET",
+                       "hyperade_mesh_auth.pairing._TAILNET"):
+            self.stack.enter_context(patch(target, ("127.0.0.0/8",)))
+        hub = self.start()
+        peer = self.node("peer")
+        server = self.stack.enter_context(running(NodeServer(peer, port=0)))
+        self.call("POST", "/api/mesh/pair", 201, dict(tailscale_ip="127.0.0.1", port=server.server_port,
+                                                      code=peer.issue_pairing_code().code))
+        hub.remote["peer"].refresh_adapters()
+        remote = "/api/nodes/peer/agents/codex/worktrees"
+        created = self.call("POST", remote, 201, dict(self.payload, task_id="peer-task", base_ref="main"))
+        path = Path(created["path"])
+        self.assertTrue(path.is_relative_to(peer.data_dir))
+        self.assertEqual(self.call("GET", remote + self.query, 200)[1]["path"], str(path))
+        target = remote + "/peer-task" + self.query
+        direct = "/node/v1/agents/codex/worktrees/peer-task" + self.query
+        self.assertEqual(request(server.server_port, "DELETE", direct, auth=False)[0], 401)
+        self.assertEqual(request(server.server_port, "DELETE", "/node/v1/health", auth=False)[0], 405)
+        (path / "draft").touch()
+        self.assertEqual(self.call("DELETE", target, 409), {"error": "dirty_worktree", "dirty_paths": ["draft"]})
+        self.assertEqual(self.call("DELETE", target + "&force=1", 403)["error"], "worktree_force_local_only")
+        status, _, body = hub.remote["peer"].request("DELETE", direct + "&force=1", {}, None)
+        self.assertEqual((status, json.loads(body)["error"]), (403, "worktree_force_local_only"))
+        (path / "draft").unlink()
+        self.assertTrue(self.call("DELETE", target + "&delete_branch=1", 200)["ok"])
+        self.assertFalse(path.exists())
+
+    def test_tunnel_forwarded_and_mobile_force_never_reach_node(self):
+        hub = self.start()
+        tunnel = self.stack.enter_context(running(self.primary.tunnel_listener(0, "mobile.example.test", Mock())))
+        target = TREES + "/task" + self.query + "&%66orce=%31"
+        with patch.object(hub.local, "request") as dispatch:
+            status, _, raw = request(tunnel.server_port, "DELETE", target, auth=False,
+                                     headers={"Host": tunnel.tunnel_host, "Cf-Access-Jwt-Assertion": "test"})
+            self.assertEqual((status, json.loads(raw)["error"]), (403, "worktree_force_local_only"))
+            for headers in ({"Forwarded": "for=127.0.0.1"}, {"X-Forwarded-Host": "localhost"},
+                            {"Cf-Connecting-IP": "127.0.0.1"}, {"User-Agent": "Mobile"}, {"Sec-CH-UA-Mobile": "?1"}):
+                self.assertEqual(self.call("DELETE", target, 403, headers=headers)["error"],
+                                 "worktree_force_local_only")
+            with patch.object(self.primary, "borrowed", True), patch("hyperade_protocol.listeners.tailnet_ipv4"), \
+                    patch("hyperade_hub_gateway.server.tailnet_ipv4"):
+                self.assertEqual(self.call("DELETE", target, 403)["error"], "worktree_force_local_only")
+            dispatch.assert_not_called()
+
+    def test_fail_closed_delete_and_input_validation(self):
+        self.start()
+        for path in ("/api/ext/foo/anything", "/api/system/update/apply", "/api/mesh/pair",
+                     LOCAL + "/workspaces", LOCAL + "/threads/worktrees", TREES, TREES + "/id/extra"):
+            self.call("DELETE", path, 405)
+        self.call("DELETE", TREES + "/id" + self.query, 401, auth=False)
+        for extra in ("&force=true", "&force=0&force=1", "&delete_branch=2", "&path=other"):
+            self.call("DELETE", TREES + "/id" + self.query + extra, 400)
+        self.call("DELETE", TREES + "/id" + self.query, 400, {"force": True})
+        self.call("POST", TREES, 404, {"workspace_id": str(self.root)})
+        for args in ({"task_id": "../other"}, {"base_ref": "--force"}, {"allow_env_include": 1}, {"path": "other"}):
+            self.call("POST", TREES, 400, self.payload | args)
+        self.call("GET", TREES + self.query + "&extra=1", 400)
+        self.assertFalse((self.root / "local" / "worktrees").exists())
+
+    def test_missing_package_isolated_from_other_routes(self):
+        self.start()
+        with patch.dict(sys.modules, {"hyperade_git_ops": None}):
+            for method, target, body in (("GET", TREES + self.query, None), ("POST", TREES, self.payload),
+                                         ("DELETE", TREES + "/task" + self.query, None)):
+                self.assertEqual(self.call(method, target, 503, body)["error"], "git_ops_unavailable")
+            self.assertEqual(len(self.call("GET", LOCAL + "/workspaces", 200)), 1)
+
+    def test_demo_writes_never_touch_git(self):
+        self.start(demo=True)
+        trees = "/api/nodes/workstation-1/agents/codex/worktrees"
+        with patch("subprocess.Popen", side_effect=AssertionError("unexpected child process")):
+            self.assertEqual(self.call("GET", trees + "?workspace_id=sample-project", 200), [])
+            self.call("POST", trees, 409, {"workspace_id": "sample-project"})
+            self.call("DELETE", trees + "/task?workspace_id=sample-project", 409)

@@ -160,6 +160,7 @@ class LocalAdapter:
     def __init__(self, node_id, data_dir, workspace_roots):
         self.store = LocalThreads(data_dir or adapter_data(node_id, self.id), workspace_roots)
         self.register_workspace = self.store.workspaces.register
+        self.unregister_workspace = self.store.workspaces.unregister
         self.events, self.ledger, self.lock = EventHub(node_id, self.id), IdempotencyLedger(), RLock()
         self.rows, self.active, self.closed = {}, {}, False
 

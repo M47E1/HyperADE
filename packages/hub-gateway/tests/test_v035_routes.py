@@ -616,7 +616,8 @@ class RuntimeWiringTests(unittest.TestCase):
         def read(path):
             return (ROOT / path).read_text(encoding="utf-8-sig")
 
-        all_dx, node_dx = {"notify", "git-diff", "qr-svg", "ops-dx"}, {"git-diff", "ops-dx"}
+        node_dx = {"git-diff", "git-ops", "ops-dx"}
+        all_dx = node_dx | {"notify", "qr-svg", "ephemeral-worker"}
         quoted = r"[\"']([a-z0-9/-]+)[\"']"
         desktop = "packages/desktop-shell-win/Backend.cs"
         ps = "examples/quickstart-single-node/start-demo.ps1"

@@ -1,0 +1,282 @@
+"""Task branches and their private, node-owned worktree directories."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from secrets import token_hex
+import stat
+import tempfile
+
+from .runner import AGENT_DIRS, PROTECTED_PATH, Git, GitOpError
+
+_TASK = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
+_PREFIX = "hyperade/"
+_COPY_LIMIT = 16 << 20
+_PRIVATE = {".git", ".ssh", ".gitconfig", *AGENT_DIRS}
+_IDENTITY = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+             *(name + ".json" for name in AGENT_DIRS))
+
+
+def _task(task_id):
+    if (not isinstance(task_id, str) or not _TASK.fullmatch(task_id)
+            or os.name == "nt" and re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", task_id)):
+        raise GitOpError(400, "invalid_task_id", "Expected a lowercase task ID")
+    return task_id
+
+
+def _plain(path):
+    """Check before resolving or creating anything, including missing leaf paths."""
+    if ".." in path.parts or path.drive.startswith("\\\\") or PROTECTED_PATH.search(str(path)):
+        raise GitOpError(403, "unsafe_path", "Expected a plain local path")
+    for item in (*reversed(path.parents), path):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise GitOpError(403, "unsafe_path", "Links and junctions are not allowed")
+    return path
+
+
+def _repository(workspace, data_dir):
+    root = Path(workspace).absolute()
+    if not _plain(root / ".git").exists():
+        raise GitOpError(400, "not_git_repository", "Expected a Git workspace root")
+    git = Git(root)
+    listing = git.run("worktree", "list", "--porcelain", "-z")
+    rows = []
+    for block in listing.rstrip(b"\0").split(b"\0\0"):
+        fields = dict(line.partition(" ")[::2] for line in block.decode("utf-8").split("\0"))
+        path = Path(fields["worktree"])
+        branch = fields.get("branch", "").removeprefix("refs/heads/") or None
+        head = fields.get("HEAD", "")
+        rows.append(dict(path=str(path), branch=branch, head=head if head.strip("0") else None))
+    if not any(Path(row["path"]) == root for row in rows):
+        raise GitOpError(403, "unsafe_path", "Workspace is not a registered Git worktree")
+    repo_hash = sha256(os.fsencode(os.path.normcase(rows[0]["path"]))).hexdigest()[:24]
+    directory = _plain(Path(data_dir).absolute() / "worktrees" / repo_hash)
+    return git, rows, directory
+
+
+def _baseline(path):
+    return path.with_name(f".{path.name}.json")
+
+
+def _managed(row, directory):
+    path = Path(row["path"])
+    return path.parent == directory and bool(_TASK.fullmatch(path.name)) and row["branch"] == _PREFIX + path.name
+
+
+def _allowed(name, allow_env):
+    for part in name.casefold().split("/"):
+        if (not part or part.endswith((" ", ".")) or part in _PRIVATE or part.startswith(_IDENTITY)
+                or ".sqlite" in part or re.search(r'[\x00-\x1f\ud800-\udfff\\:*?"<>|~]', part)
+                or part.startswith(".env") and not allow_env):
+            return False
+    return True
+
+
+def _read_file(path, limit):
+    info = _plain(path).lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        raise OSError("Not a plain file within the include budget")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise OSError("File changed during open")
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise OSError("Include budget exceeded")
+    return data
+
+
+def _includes(root):
+    try:
+        text = _read_file(root / ".worktreeinclude", 64 << 10).decode("utf-8-sig")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError, GitOpError):
+        raise GitOpError(400, "invalid_worktreeinclude", "Invalid worktree include file") from None
+    return list(dict.fromkeys(line for line in map(str.strip, text.splitlines()) if line and not line.startswith("#")))
+
+
+def _copy_files(root, dest, names, allow_env):
+    hashes = {}
+    remaining = _COPY_LIMIT
+    for name in names:
+        if not _allowed(name, allow_env):
+            continue
+        try:
+            target = _plain(dest / name)
+            if target.exists():
+                continue
+            data = _read_file(root / name, remaining)
+        except FileNotFoundError:
+            hashes[name] = None  # An ignored file created later is a local change.
+            continue
+        except (GitOpError, OSError):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as stream:  # Never replace checked-out files.
+            stream.write(data)
+        remaining -= len(data)
+        hashes[name] = sha256(data).hexdigest()
+    return hashes
+
+
+def _save_baseline(path, hashes):
+    fd, staged = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(hashes, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(staged, path)
+    finally:
+        Path(staged).unlink(missing_ok=True)
+
+
+def _destination(directory, task_id):
+    return _plain(directory / _task(token_hex(8) if task_id is None else task_id))
+
+
+def worktree_path(workspace, data_dir, task_id=None):
+    """Plan a registration without creating a branch or directory."""
+    _, _, directory = _repository(workspace, data_dir)
+    return _destination(directory, task_id)
+
+
+def _force_remove(git, dest):
+    git._write(("worktree", "remove", "--force", str(_plain(dest))), dest)
+
+
+def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow_env_include=False, expected_path=None):
+    if (not isinstance(base_ref, str) or not re.fullmatch(r"\w[\w./~^+-]{0,255}", base_ref)
+            or ".." in base_ref or type(allow_env_include) is not bool):
+        raise GitOpError(400, "invalid_request", "Invalid worktree options")
+    git, rows, directory = _repository(workspace, data_dir)
+    dest = _destination(directory, task_id)
+    if expected_path is not None and dest != expected_path:
+        raise GitOpError(403, "unsafe_path", "Worktree destination changed")
+    task_id = dest.name
+    baseline = _plain(_baseline(dest))
+    branch = _PREFIX + task_id
+    if dest.exists() or baseline.exists() or any(r["branch"] == branch for r in rows):
+        raise GitOpError(409, "worktree_exists", "Worktree already exists")
+    head = git.run("rev-parse", "--verify", "--quiet", "--end-of-options",
+                   base_ref + "^{commit}", codes=(0, 1)).decode("ascii").strip()
+    if not head:
+        raise GitOpError(400, "invalid_base_ref", "Base commit not found")
+    names = _includes(git.root)
+    git.run("worktree", "add", "--no-checkout", "-b", branch, str(dest), head)
+    try:
+        # includeIf can enable new filters only on the task branch.
+        git.at(dest).run("read-tree", "-m", "-u", "HEAD")
+        hashes = _copy_files(git.root, dest, names, allow_env_include)
+        _save_baseline(baseline, hashes)
+    except Exception as exc:
+        # Fresh deadline for rollback. Never drop a ref that has advanced since add.
+        cleanup = Git(git.root)
+        _force_remove(cleanup, dest)
+        cleanup._write(("update-ref", "--no-deref", "-d", "refs/heads/" + branch, head))
+        if isinstance(exc, OSError):
+            raise GitOpError(500, "git_failed", "Could not initialize worktree") from exc
+        raise
+    return dict(task_id=task_id, branch=branch, path=str(dest), head=head,
+                copied_files=[name for name in names if hashes.get(name) is not None],
+                skipped_files=[name for name in names if hashes.get(name) is None])
+
+
+def _changed_includes(path):
+    try:
+        saved = _read_file(_baseline(path), 2 << 20)
+        hashes = json.loads(saved)
+    except (OSError, ValueError, RecursionError):
+        raise GitOpError(403, "unmanaged_worktree", "Missing or invalid worktree baseline") from None
+    if not isinstance(hashes, dict):
+        raise GitOpError(403, "unmanaged_worktree", "Invalid worktree baseline")
+    for name, expected in hashes.items():
+        if (not _allowed(name, True) or expected is not None
+                and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected))):
+            raise GitOpError(403, "unmanaged_worktree", "Invalid worktree baseline")
+        try:
+            if expected is None:
+                _plain(path / name).lstat()
+            elif sha256(_read_file(path / name, _COPY_LIMIT)).hexdigest() == expected:
+                continue
+        except FileNotFoundError:
+            if expected is None:
+                continue
+        except (GitOpError, OSError):
+            pass
+        yield name
+
+
+def _dirty(git, managed):
+    raw = git.run("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                  "--ignore-submodules=none", "--")
+    paths = {item[3:] for item in raw.split(b"\0") if item}
+    # Check the index explicitly, including gitlinks hidden by submodule ignore rules.
+    staged = git.run("diff", "--cached", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                     "--no-textconv", "--ignore-submodules=none", "--")
+    paths.update(filter(None, staged.split(b"\0")))
+    if managed:
+        paths.update(name.encode() for name in _changed_includes(git.root))
+    return paths
+
+
+def list_worktrees(workspace, data_dir):
+    _, rows, directory = _repository(workspace, data_dir)
+    main = rows[0]["head"]
+    for index, row in enumerate(rows):
+        path = Path(row["path"])
+        row.update(is_hyperade=False, task_id=None, dirty=None, dirty_count=None, ahead=None, behind=None)
+        try:
+            if not _plain(path / ".git").exists():
+                continue
+            managed = index != 0 and _managed(row, directory)
+            current = Git(path)
+            paths = _dirty(current, managed)
+            if main and row["head"] == main:
+                row.update(ahead=0, behind=0)
+            elif main and row["head"]:
+                counts = current.run("rev-list", "--left-right", "--count", row["head"] + "..." + main)
+                row["ahead"], row["behind"] = map(int, counts.split())
+        except (GitOpError, OSError, ValueError):
+            # A single prunable or unreadable checkout is unknown, never clean.
+            continue
+        row.update(is_hyperade=managed, task_id=path.name if managed else None,
+                   dirty=bool(paths), dirty_count=len(paths))
+    return rows
+
+
+def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=False):
+    task_id = _task(task_id)
+    if type(force) is not bool or type(delete_branch) is not bool:
+        raise GitOpError(400, "invalid_request", "Expected boolean delete options")
+    git, rows, directory = _repository(workspace, data_dir)
+    dest = _plain(directory / task_id)
+    branch = _PREFIX + task_id
+    if (not any(r["branch"] == branch and _managed(r, directory) for r in rows[1:])
+            or not _plain(dest / ".git").is_file()):
+        raise GitOpError(403, "unmanaged_worktree", "Only managed linked worktrees can be removed")
+    # The Git listing can outlive a moved checkout or a replaced .git pointer.
+    target = git.at(dest)
+    git = target.at(_plain(Path(rows[0]["path"])))
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    identity = target.run(*common, "--show-toplevel", "--symbolic-full-name", "HEAD").decode().splitlines()
+    if (len(identity) != 3 or Path(identity[0]) != Path(git.run(*common).decode().strip())
+            or Path(identity[1]) != dest or identity[2] != "refs/heads/" + branch):
+        raise GitOpError(403, "unmanaged_worktree", "Worktree identity changed")
+    paths = _dirty(target, True)
+    if paths and not force:
+        raise GitOpError(409, "dirty_worktree", "Worktree has local changes",
+                         dirty_paths=[name.decode("utf-8", "replace") for name in sorted(paths)[:50]])
+    if force:
+        _force_remove(git, dest)
+    else:
+        git.run("worktree", "remove", str(dest))
+    _baseline(dest).unlink()
+    removed = delete_branch and bool(git.run("branch", "-d", "--", branch, codes=(0, 1)))
+    return dict(ok=True, task_id=task_id, path=str(dest), branch=branch, branch_deleted=removed)

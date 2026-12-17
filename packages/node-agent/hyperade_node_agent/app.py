@@ -395,14 +395,15 @@ class NodeApp(AgentManagement):
                 metadata["probe_status"] = "unverified" if metadata["online"] else "not_installed"
             if health.get("steer_mode") in ("native", "restart"):
                 metadata["steer_mode"] = health["steer_mode"]
-            for path in self._workspaces.get(aid, ()):
-                if is_plain_local(Path(path)):
-                    adapter.register_workspace(Path(path), is_plain_local)
-            with self._lock:
-                if not self._closed.is_set() and aid not in self._adapters:
-                    self._adapters[aid], self._health[aid] = adapter, metadata
-                    Thread(target=self._relay, args=(aid, adapter), daemon=True).start()
-                    return
+            with self._workspace_lock:
+                for path in self._workspaces.get(aid, ()):
+                    if is_plain_local(Path(path)):
+                        adapter.register_workspace(Path(path), is_plain_local)
+                with self._lock:
+                    if not self._closed.is_set() and aid not in self._adapters:
+                        self._adapters[aid], self._health[aid] = adapter, metadata
+                        Thread(target=self._relay, args=(aid, adapter), daemon=True).start()
+                        return
         except BaseException:
             adapter.close()
             raise
@@ -637,6 +638,51 @@ class NodeApp(AgentManagement):
             raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
         return dict(result, workspace_id=workspace_id)
 
+    def _workspace_state(self, adapter_id, path, *, remove=False):
+        if remove:
+            updated = {aid: [p for p in paths if not Path(p).is_relative_to(path)]
+                       for aid, paths in self._workspaces.items()}
+        else:
+            paths = [*self._workspaces.get(adapter_id, ()), str(path)]
+            updated = self._workspaces | {adapter_id: list(dict.fromkeys(paths))}
+        data = wire.encode_json(updated)
+        if len(data) > wire.DEFAULT_MAX_JSON_BYTES:
+            raise AdapterError(409, "workspace_registry_full", "Workspace registry is full")
+        return updated, data
+
+    def worktrees(self, adapter_id, workspace_id, action, **options):
+        import hyperade_git_ops as ops
+
+        _, root = self._git_workspace(adapter_id, workspace_id)
+        if action == "list":
+            return ops.list_worktrees(root, self.data_dir)
+        self._require_configured(adapter_id)
+        adapter = self._adapter(adapter_id)
+        with self._workspace_lock:
+            if action == "create":
+                register = getattr(adapter, "register_workspace", None)
+                if register is None:
+                    raise AdapterError(400, "unsupported", "Adapter cannot register worktrees")
+                path = ops.worktree_path(root, self.data_dir, options.get("task_id"))
+                updated, data = self._workspace_state(adapter_id, path)
+                options["task_id"] = path.name
+                result = ops.create_worktree(root, self.data_dir, expected_path=path, **options)
+            elif action == "delete":
+                result = ops.delete_worktree(root, self.data_dir, **options)
+                path = Path(result["path"])
+                updated, data = self._workspace_state(adapter_id, path, remove=True)
+                for attached in self._adapters.values():
+                    if unregister := getattr(attached, "unregister_workspace", None):
+                        unregister(path)
+            else:
+                raise ValueError("Unknown worktree action")
+            _write_state(self._workspace_path, data)
+            self._workspaces = updated
+            if action == "create":
+                workspace = register(path, is_plain_local)
+                result.update(workspace=workspace, workspace_id=workspace["id"])
+            return result
+
     def create_workspace(self, adapter_id, payload):
         self._require_configured(adapter_id)
         name, parent_id, git_init = workspace_request(payload)
@@ -651,11 +697,7 @@ class NodeApp(AgentManagement):
             if parent is None:
                 raise AdapterError(400, "invalid_request", "No valid workspace parent")
             path = parent / name
-            paths = self._workspaces.get(adapter_id, [])
-            updated = self._workspaces | {adapter_id: list(dict.fromkeys([*paths, str(path)]))}
-            data = wire.encode_json(updated)
-            if len(data) > wire.DEFAULT_MAX_JSON_BYTES:
-                raise AdapterError(409, "workspace_registry_full", "Workspace registry is full")
+            updated, data = self._workspace_state(adapter_id, path)
             initialized = create_workspace(parent, name, git_init)
             _write_state(self._workspace_path, data)
             self._workspaces = updated

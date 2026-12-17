@@ -55,7 +55,7 @@ jobs:
           $modules = @(
             'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
             'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
-            'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_adapter_base',
+            'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_git_ops', 'hyperade_adapter_base',
             'hyperade_ephemeral_worker',
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
