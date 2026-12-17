@@ -129,7 +129,8 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
     raise AdapterError(404, "not_found", "Unknown route")
 
 
-def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None):
+def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
+             allow_drop_share=False):
     remote = remote_peer is not None
 
     def drop_reply(status, receipt):
@@ -175,6 +176,14 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                 return 200, out, data
             case "GET", ["drop", "recent"]:
                 return json_reply(200, app.drop_recent())
+            case "GET", ["drop", "outbox"]:
+                return json_reply(200, {"items": app.outbox.items()})
+            case "POST", ["drop", "outbox", "share"]:
+                return json_reply(201, app.outbox.share(json_body(body), allow_drop=allow_drop_share and not remote))
+            case "DELETE", ["drop", "outbox", sid]:
+                return json_reply(200, app.outbox.revoke(sid))
+            case "GET", ["drop", "download", sid]:
+                return app.outbox.download(sid, headers.get("Range"))
             case "POST", ["drop", ("handoff" | "read") as action]:
                 payload = json_body(body)
                 if payload.keys() != {"filename"}:

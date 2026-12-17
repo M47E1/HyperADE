@@ -1,5 +1,9 @@
 """Shared HTTP and wire constants."""
 
+from typing import get_args
+
+from .types import ThreadOptionalEventType
+
 HEADERS = {
     "token": "X-HyperADE-Token",
     "nonce": "X-HyperADE-Nonce",
@@ -21,6 +25,10 @@ ROUTE_PREFIXES = {
     "drop": "/api/drop",
     "mesh": "/api/mesh"
 }
+
+# Raw DELETE suffixes shared by the Hub and Node. Only worktrees take a query.
+WORKTREE_DELETE_PATH = r"/agents/[a-z0-9][a-z0-9_-]{0,31}/worktrees/[a-z0-9][a-z0-9_-]{0,47}"
+OUTBOX_DELETE_PATH = r"/drop/outbox/[0-9a-f]{32}"
 
 ADAPTER_IDS = ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh")
 NODE_KINDS = ("host", "ephemeral", "endpoint")
@@ -48,6 +56,7 @@ EVENT_TYPES = LEGACY_EVENT_TYPES + (
     "drop.clip_added",
     "drop.outbox_updated",
 )
+THREAD_OPTIONAL_EVENTS = get_args(ThreadOptionalEventType)
 
 MAX_TOOL_OUTPUT_BYTES = 64 << 10
 MAX_BLOCKS_BYTES = 256 << 10

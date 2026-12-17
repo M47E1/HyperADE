@@ -7,7 +7,9 @@ import re
 from datetime import date
 from typing import cast
 
-from .constants import DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, MAX_BLOCKS_BYTES, MAX_TOOL_OUTPUT_BYTES
+from .constants import (
+    DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, MAX_BLOCKS_BYTES, MAX_TOOL_OUTPUT_BYTES, THREAD_OPTIONAL_EVENTS,
+)
 from .types import AgentEvent, ContentBlock, Message, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -252,10 +254,7 @@ def validate_agent_event(value: object) -> AgentEvent:
     validate_adapter_id(event["adapter_id"])
     if event["type"] not in EVENT_TYPES:
         raise ValueError("unknown event type")
-    if "thread_id" in event or event["type"] not in (
-        "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-        "drop.clip_added", "drop.outbox_updated",
-    ):
+    if "thread_id" in event or event["type"] not in THREAD_OPTIONAL_EVENTS:
         _text(event.get("thread_id"), "thread_id")
     if not isinstance(event["payload"], dict):
         raise ValueError("payload must be an object")

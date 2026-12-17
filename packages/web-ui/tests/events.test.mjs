@@ -68,6 +68,32 @@ test('Wave 1B turn and threadless Drop events pass the SSE allowlist without adm
   assert.deepEqual(seen[0].payload, payload);
 });
 
+test('Drop events without a thread survive replay and advance the reconnect cursor', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const seen = [], urls = [];
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal }) => {
+    urls.push(url);
+    return (link = stream(signal)).response;
+  });
+  t.after(watchEvents((row, replay) => seen.push([row.type, replay]), () => {}, async () => {}, 5));
+  await settle();
+  await link.end();
+  await settle();
+  t.mock.timers.tick(500);
+  await settle();
+  for (const [seq, type, node_id] of [[6, 'drop.clip_added', 'hub'], [7, 'drop.outbox_updated', 'local']]) {
+    const row = { seq, type, node_id, adapter_id: 'system', ts: '2026-12-01T00:00:00Z', payload: {} };
+    await link.send('id: ' + seq + '\ndata: ' + JSON.stringify(row) + '\n\n');
+  }
+  await link.end();
+  await settle();
+  assert.deepEqual(seen, [['drop.clip_added', true], ['drop.outbox_updated', true]]);
+  t.mock.timers.tick(500);
+  await settle();
+  assert.equal(urls.at(-1), '/api/events?since=7');
+});
+
 test('mesh events add and remove peers from the live snapshot without a reload', async t => {
   Object.assign(globalThis, { location: { hash: '#topology', origin: 'http://example.test' } });
   t.after(() => { delete globalThis.location; });

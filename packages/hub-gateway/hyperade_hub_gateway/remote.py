@@ -6,14 +6,15 @@ import math
 import re
 import socket
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from threading import Event, Lock, Thread, Timer
 from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
-from hyperade_artifact_sandbox.policy import MAX_BYTES
+from hyperade_artifact_sandbox.policy import MAX_BYTES, attachment
+from hyperade_drop.outbox import Download, download_headers
 from hyperade_mesh_auth import (
     ClientHandshake,
     ServerHello,
@@ -236,17 +237,43 @@ class RemoteNode:
     @contextmanager
     def _signed(self, method, target, headers, body, *, binding=None, pool=True):
         session = self._session()
+        chunk = method == "POST" and target.partition("?")[0] == PREFIX + "/drop/chunk"
         for attempt in range(2):
             auth = (sign_session_request(session, method, target, **binding) if binding else
                     sign_session_request(session, method, target, body or b""))
-            with self._exchange(method, target, body, headers | auth, pool=pool) as response:
+            # A pooled control socket would retain its shorter timeout.
+            with self._exchange(method, target, body, headers | auth, pool=pool and not chunk,
+                                timeout=90 if chunk else None) as response:
                 if attempt or response.status != 401 or response.headers.get("X-HyperADE-Auth-Failed") != "1":
                     yield response
                     return
                 _bounded(response, 4096)
             session = self._session(session.session_id)
 
+    def _download(self, target, headers):
+        with ExitStack() as stack:
+            response = stack.enter_context(self._signed("GET", target, headers, None, pool=False))
+            if response.status not in (200, 206, 416):
+                status = response.status if 400 <= response.status <= 599 else 502
+                return reply({"error": "not_found" if status == 404 else "node_request_failed"}, status)
+            incoming = response.headers
+            disposition = incoming.get("Content-Disposition", "")
+            name = drop_media_name(disposition.removeprefix("attachment; filename*=UTF-8''"))
+            total = (incoming.get("Content-Length", "") if response.status == 200
+                     else incoming.get("Content-Range", "").rpartition("/")[2])
+            if incoming.get_all("Content-Disposition") != [attachment(name)] or not re.fullmatch(r"[0-9]{1,20}", total):
+                raise ValueError("Invalid download metadata")
+            status, safe, _, length = download_headers(name, int(total), headers.get("Range"))
+            if (status != response.status or "Transfer-Encoding" in incoming or "Content-Encoding" in incoming
+                    or incoming.get_all("Content-Length") != [str(length)]
+                    or incoming.get_all("Content-Range") != ([safe["Content-Range"]] if status != 200 else None)):
+                raise ValueError("Invalid download framing")
+            # Only locally constructed attachment headers cross the browser boundary.
+            return status, safe, Download(stack.pop_all(), response, length)
+
     def request(self, method, target, headers, body, *, binding=None, metadata=False):
+        if method == "GET" and target.startswith(PREFIX + "/drop/download/"):
+            return self._download(target, headers)
         health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
         if health:
             validate_adapter_id(health[1])

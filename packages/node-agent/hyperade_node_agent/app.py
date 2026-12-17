@@ -24,7 +24,9 @@ import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
+from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
+from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
@@ -214,7 +216,7 @@ class NodeApp(AgentManagement):
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
                  allowed_roots=None, adapters=None, private_seed=None, public_key=None,
                  allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None,
-                 custom_acp=(), embedded=False, auto_probe=True):
+                 custom_acp=(), embedded=False, auto_probe=True, outbox_dir=None):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
@@ -269,6 +271,8 @@ class NodeApp(AgentManagement):
             if not all(map(plain_segment, self.drop_dir.parts[1:])) or not is_plain_local(parent):
                 raise DropError(400, "Unsafe receive directory")
             self.drop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._outbox = (Outbox(outbox_dir or self.data_dir / "outbox", self.drop_dir,
+                               sensitive_segment=sensitive_segment) if self.drop_enabled else None)
         self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
@@ -809,9 +813,10 @@ class NodeApp(AgentManagement):
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
-    def request(self, method, target, headers, body):
+    def request(self, method, target, headers, body, *, allow_drop_share=False):
         """Dispatch a trusted in-process request without HTTP transport authentication."""
-        return dispatch(self, method, *split_target(target), headers, body, cached_health=True)
+        return dispatch(self, method, *split_target(target), headers, body, cached_health=True,
+                        allow_drop_share=allow_drop_share)
 
     def _check_media_quota(self, incoming):
         if not is_plain_local(self._media):
@@ -862,6 +867,12 @@ class NodeApp(AgentManagement):
             raise DropError(403, "Drop is disabled")
         return self._drops
 
+    @property
+    def outbox(self):
+        if self._outbox is None:
+            raise DropError(403, "Drop is disabled")
+        return self._outbox
+
     def drop_init(self, payload):
         return self._drop_store().init(payload)
     def drop_chunk(self, session_id, offset, size, source):
@@ -905,7 +916,7 @@ class NodeApp(AgentManagement):
         if self.extensions is not None:
             self.extensions.close()
         if self._drops is not None:
-            self._drops.reap(closing=True)
+            self._drops.close()
         for adapter in adapters:
             try:
                 adapter.close()

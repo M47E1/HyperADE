@@ -16,6 +16,7 @@ operations below the base URL you pass to the TypeScript client:
 | --- | --- | --- |
 | /init | JSON with name and size | init(payload) |
 | /chunk | Raw octet-stream body; session and offset headers | chunk(session_id, offset, length, source) |
+| /status | JSON with session_id | status(session_id) |
 | /finish | JSON with session_id | finish(session_id) |
 | /cancel | JSON with session_id | cancel(session_id) |
 
@@ -37,10 +38,25 @@ bytes must not be parsed as another request on the same connection.
 Uploads are sequential within each session. The client uses 8 MiB chunks by
 default; the server caps individual chunks at 16 MiB and files at 100 GiB.
 A failed partial chunk can be retried from the same confirmed offset as long
-as the session remains open. Call **reap()** periodically and
-**reap(closing=True)** at shutdown; an active request cleans up when it
-unwinds. **recent_files(directory)** returns newest first with a scan-cutoff
-flag, not a complete inventory.
+as the session remains open. Call **reap()** periodically and **close()**
+at shutdown to release handles without canceling uploads. Restart checks
+**.part.meta** and file identity without reading the upload body. The first
+status, chunk or finish verifies the committed SHA-256 prefix and truncates
+any uncommitted tail before allowing use. Concurrent access to a checkpoint
+being verified returns 409. Cancel invalidates the checkpoint before replying.
+**reap(closing=True)** explicitly cancels all active sessions instead.
+**recent_files(directory)** returns newest first with a scan-cutoff flag,
+not a complete inventory or a download grant.
+
+For downloads, use **hyperade_drop.outbox.Outbox** with a separate local
+outbox directory, the receive directory and a **sensitive_segment** filename
+policy. Only a trusted desktop caller may set **allow_drop=True** when
+sharing a received file. Download by **share_id**, never by filename. Grants
+bind both file identity and content SHA-256. Even range requests verify the
+file before sending bytes. Revoking the last grant attempts to remove only an
+unchanged outbox-owned file. **file_removed** reports the result separately
+from revocation. An invalid **index.json** is preserved and only the outbox
+returns 503 until the index is repaired.
 
 Keep authentication, authorization, transport protection, request limits and
 disk quotas in the integrating server. Use a dedicated local filesystem

@@ -15,6 +15,7 @@ from xml.etree.ElementTree import ParseError
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
+from hyperade_drop.outbox import Download
 from hyperade_loopback_auth import (
     HEADER_NONCE,
     HEADER_PROOF,
@@ -36,13 +37,15 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, WORKTREE_DELETE
-from .local import chunk_args, object_body
+from .gateway import AGENT_MANAGEMENT, OUTBOX_DELETE, WORKTREE_DELETE
+from .local import EmbeddedNode, chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
+CLIPS = "/api/drop/clips"
+_CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
 UPDATE = "/api/system/update/"
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
@@ -167,6 +170,8 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
             headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
             headers["Cache-Control"] = "private, no-store"
+        if isinstance(data, Download):
+            return data.send(self, status, headers)
         self.send_response(status)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -286,6 +291,10 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return self._one("Origin") in (None, "http://" + host) and self._one("Sec-Fetch-Site") in (None, "none", "same-origin")
 
+    def _mobile(self):
+        return (self._one("Sec-CH-UA-Mobile") == "?1"
+                or re.search(r"Mobile|Android|iPhone|iPad", self._one("User-Agent", ""), re.I))
+
     def _update_route(self, path, url, peer):
         srv, hub = self.server, self.server.gateway
         if not self._primary_local(peer):
@@ -386,7 +395,9 @@ class Handler(BaseHTTPRequestHandler):
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
-            if self.command == "DELETE" and not removal:
+            if self.command == "DELETE" and not (
+                removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
+            ):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
@@ -459,9 +470,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if removal and extension_query(url.query).get("force") == "1":
-                if (not loop or removal[1] != hub.local_id or not self._primary_local(peer)
-                        or self._one("Sec-CH-UA-Mobile") == "?1"
-                        or re.search(r"Mobile|Android|iPhone|iPad", self._one("User-Agent", ""), re.I)):
+                if not loop or removal[1] != hub.local_id or not self._primary_local(peer) or self._mobile():
                     return self._deny(403, "worktree_force_local_only")
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
@@ -470,9 +479,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(409, "setup_disabled_in_demo")
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
+            desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  local_update=path in ("/api/events", "/api/mesh/state") and loop
-                                  and scoped is None and self._primary_local(peer),
+                                  local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
@@ -527,7 +536,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
         return self._send(reply(result))
 
-    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_update=False,
+    def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False,
                   access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
@@ -560,7 +569,7 @@ class Handler(BaseHTTPRequestHandler):
                 expiry = {} if access_exp is None else {"deadline": access_exp, "clock": access_clock}
                 stream = hub.log.read(max(map(int, cursors), default=None),
                                       self.server.listener_closed if self.server.borrowed else hub.closed,
-                                      allow_local=local_update, **expiry)
+                                      allow_local=local_desktop, **expiry)
                 self.close_connection = True
                 self.send_response(200)
                 for k, v in {"Content-Type": SSE, "Cache-Control": "no-store", "Connection": "close",
@@ -581,7 +590,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/mesh/state":
                 return self._send(reply(dict(hub.state(), local_setup=owner_on_loopback and not hub.demo_mode,
-                                             can_check_update=local_update)))
+                                             can_check_update=local_desktop)))
             if path == "/api/extensions":
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):
@@ -602,6 +611,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(reply(hub.onboarding_qr(args.get("host"))))
             if path.startswith("/theme-custom/"):
                 return self._send(serve_theme(hub.theme, path[len("/theme-custom/"):]))
+            if path.startswith(("/drop/", "/outbox/")):
+                return self._deny(404, "not_found")
             if not path.startswith("/api"):
                 return self._send(hub.assets.get(path, self.headers))
         if path.startswith("/api/ext/"):
@@ -628,6 +639,14 @@ class Handler(BaseHTTPRequestHandler):
             if args.keys() - {"channel_id"} or "channel_id" in args and not isinstance(args["channel_id"], str):
                 raise ValueError("Expected optional channel_id")
             return self._send(reply(hub.notify_store.test_send(args.get("channel_id"))))
+        if path == CLIPS or (method == "DELETE" and path.startswith(CLIPS + "/")):
+            if url.query or url.path != path:
+                return self._deny(404, "not_found")
+            payload = None
+            if method == "POST":
+                self._require_json()
+                payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:
                 raise ValueError("Unexpected Drop handoff query")
@@ -661,23 +680,39 @@ class Handler(BaseHTTPRequestHandler):
             if args.keys() != {"node_id"}:
                 raise ValueError("Expected node_id")
             return self._send(hub.unpair_node(args["node_id"]))
+        floor = hub.log.floor
         node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
         try:
-            result = self._forward(node, method, target)
+            result = self._forward(node, method, target, local_desktop=local_desktop)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             if isinstance(node, RemoteNode):
                 return self._deny(502, "invalid_node_response")
             raise ValueError("Invalid node request") from exc
+        if target.startswith(PREFIX + "/drop/outbox/") and 200 <= result[0] < 300:
+            hub.log.add({"type": "drop.outbox_updated", "ts": utc_now(), "node_id": parts[3],
+                         "adapter_id": "system", "payload": {}}, floor=floor)
         return self._send(result)
 
-    def _forward(self, node, method, target):
+    def _forward(self, node, method, target, *, local_desktop=False):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if path.startswith(PREFIX + "/drop/download/") and (byte_range := self._one("Range")) is not None:
+            headers["Range"] = byte_range
+        if path == PREFIX + "/drop/outbox/share":
+            self._require_json()
+            body = self._body(DEFAULT_MAX_JSON_BYTES)
+            if self.server.gateway.demo_mode:
+                raise DropError(403, "Outbox is disabled in demo mode")
+            if isinstance(node, EmbeddedNode):
+                return node.request(method, target, headers, body, allow_drop_share=local_desktop and not self._mobile())
+            if object_body(body).get("source") == "drop":
+                raise DropError(403, "Local desktop session required")
+            return node.request(method, target, headers, body)
         if AGENT_MANAGEMENT.fullmatch(path.removeprefix(PREFIX)):
             if method == "POST" and self._length():
                 self._require_json()

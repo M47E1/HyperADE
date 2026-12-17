@@ -33,3 +33,5 @@ data/
 /data-node/
 /received/
 .hyperade-drop-*.part
+.hyperade-drop-*.part.meta
+.hyperade-drop-*.tmp

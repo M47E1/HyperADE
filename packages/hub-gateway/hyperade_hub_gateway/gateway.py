@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import os
 import re
+import secrets
 import socket
 import tempfile
 from collections import deque
@@ -39,6 +40,7 @@ from hyperade_protocol import (
     validate_node_id,
     validate_nodes_registry,
 )
+from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
@@ -58,16 +60,17 @@ from .updater import UpdateManager
 
 logger = logging.getLogger(__name__)
 
+_NODE = r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})"
 _ROUTE = re.compile(
-    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
+    _NODE + r"(/(?:agents/[^/]+/"
     r"(?:health|probe|workspaces|worktrees|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
     r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
+    r"drop/(?:outbox(?:/share)?|download/[a-f0-9]{32})|"
     r"ext/[^/]+/[^?]+))"
 )
-WORKTREE_DELETE = re.compile(
-    r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/agents/[a-z0-9][a-z0-9_-]{0,31}/worktrees/[a-z0-9][a-z0-9_-]{0,47})"
-)
+WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
+OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
 
 
@@ -202,6 +205,7 @@ class Gateway(SetupOnboarding):
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
+        self._clips = deque(maxlen=10)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._closing = False
@@ -782,6 +786,35 @@ class Gateway(SetupOnboarding):
             return self.simulated.get(node_id)
         return self.local if node_id == self.local_id else self.remote.get(node_id) or self.ephemeral.get(node_id)
 
+    def drop_clips(self, method, clip_id, payload):
+        with self.lock:
+            if self.demo_mode:
+                raise AdapterError(403, "clips_disabled_in_demo", "Clips are disabled in demo mode")
+            now = time()
+            while self._clips and self._clips[0]["expires_at"] <= now:
+                self._clips.popleft()
+            if method == "GET":
+                return reply({"items": list(reversed(self._clips))})
+            if method == "DELETE":
+                for row in self._clips:
+                    if row["id"] == clip_id:
+                        self._clips.remove(row)
+                        return reply({"ok": True})
+                return reply({"error": "not_found"}, 404)
+            text = payload.get("text")
+            if payload.keys() - {"text", "target_node"} or not isinstance(text, str) or not text.strip():
+                raise ValueError("Expected nonempty text and optional target_node")
+            if len(text.encode("utf-8")) > 64 << 10:
+                raise AdapterError(413, "clip_too_large", "Clip exceeds 64 KiB")
+            meta = dict(id=secrets.token_hex(16), created_at=now, expires_at=now + 86400)
+            if "target_node" in payload:
+                meta["target_node"] = validate_node_id(payload["target_node"])
+            clip = dict(meta, text=text)
+            self._clips.append(clip)
+            self.log.add({"type": "drop.clip_added", "ts": utc_now(), "node_id": "hub",
+                          "adapter_id": "system", "payload": meta})
+            return reply(clip, 201)
+
     @staticmethod
     def _handoff_request(node, suffix, headers, body, expected):
         try:
@@ -846,10 +879,25 @@ class Gateway(SetupOnboarding):
                           media_id=key, name=filename, size=saved_size, mime=mime), 201)
 
     def route_node(self, method, path, query):
-        match = (WORKTREE_DELETE if method == "DELETE" else _ROUTE).fullmatch(path)
+        if method == "DELETE":
+            match = WORKTREE_DELETE.fullmatch(path) or OUTBOX_DELETE.fullmatch(path)
+        else:
+            match = _ROUTE.fullmatch(path)
         if not match:
             return None, ""
         node_id, suffix = match.groups()
+        if suffix.startswith(("/drop/outbox", "/drop/download/")):
+            expected = "GET"
+            if suffix.startswith("/drop/outbox/"):
+                expected = "POST" if suffix.endswith("/share") else "DELETE"
+            if method != expected or query:
+                return None, ""
+            if self.demo_mode:
+                raise AdapterError(403, "outbox_disabled_in_demo", "Outbox is disabled in demo mode")
+            node = self._node(node_id, False)
+            if isinstance(node, EphemeralNode) or not _drop_enabled(node):
+                return None, ""
+            return node, PREFIX + suffix
         management = AGENT_MANAGEMENT.fullmatch(suffix)
         if management:
             if query or method != ("GET" if suffix.endswith("/setup") else "POST"):

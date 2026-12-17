@@ -23,7 +23,10 @@ PRIVATE = re.compile(
     r"|\b[a-z]:[/\\]+users[/\\]+[^/\\\s]+|(?<![a-z0-9.-])/(?:users|home)/[^/\s]+"
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
-SECRET = re.compile(r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)
+SECRET = re.compile(
+    r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*"
+    r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
+)
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
 ASSET = re.compile(r"anon-.*\.webp|gemini\.svg", re.I)
 ACCENT = re.compile(

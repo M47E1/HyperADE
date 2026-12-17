@@ -66,7 +66,7 @@ def create_local_node(data, *, adapters=None, ext_dirs=None, custom_acp=()):
     custom = (os.environ.get("HYPERADE_NODE_NAME") or "").strip()
     name = custom if 1 <= len(custom) <= 48 and custom.isprintable() else "Local node"
     # Embedded startup is synchronous; the standalone listener discovers in the background.
-    app = package.NodeApp(name=name, data_dir=data / "local-node", drop_dir=data / "drop",
+    app = package.NodeApp(name=name, data_dir=data / "local-node", drop_dir=data / "drop", outbox_dir=data / "outbox",
                           allowed_roots=(data / "artifacts",), adapters={} if adapters is None else adapters,
                           ext_dirs=ext_dirs, embedded=True, custom_acp=custom_acp)
     if adapters is None:

@@ -11,11 +11,12 @@ from threading import BoundedSemaphore
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
+from hyperade_drop.outbox import Download
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, encode_json,
 )
-
+from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
 from .app import MAX_MEDIA
@@ -44,7 +45,7 @@ class _HeaderBudget:
 
 class _CheckedChunk(ChunkInput):
     def __init__(self, stream, sock, size, digest):
-        super().__init__(stream, sock, size, timeout=15)
+        super().__init__(stream, sock, size)
         self.digest, self.hasher = digest, hashlib.sha256()
 
     def read(self, limit):
@@ -91,6 +92,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status, headers, data):
         if self.close_connection:
             headers = dict(headers, Connection="close")
+        if isinstance(data, Download):
+            return data.send(self, status, headers)
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
@@ -162,9 +165,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _route(self):
         app = self.server.app
-        parts, query = split_target(self.path)
-        if self.command == "DELETE" and not (len(parts) == 4 and parts[0] == "agents" and parts[2] == "worktrees"):
+        if self.command == "DELETE" and not (
+            re.fullmatch("/node/v1" + WORKTREE_DELETE_PATH, self.path.partition("?")[0])
+            or re.fullmatch("/node/v1" + OUTBOX_DELETE_PATH, self.path)
+        ):
             raise AdapterError(405, "method_not_allowed", "Unsupported deletion")
+        parts, query = split_target(self.path)
         post = self.command == "POST"
         length = number(self.headers.get("Content-Length", "0"))
         if not post and length:

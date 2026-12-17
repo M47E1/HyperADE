@@ -1,12 +1,14 @@
 """Pinned receive directories and exclusive, non-overwriting part files."""
 
+import json
 import os
 import re
+import secrets
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 
-from .protocol import plain_segment
+from .protocol import TEMP_PREFIX, plain_segment
 
 
 def _unsafe():
@@ -167,6 +169,7 @@ class Directory(ExitStack):
                 _, current = _win_verify(handle, child, directory=True, expand=True)
             self.path = current
             self.scan_path = _LONG + str(current)
+            self.fd = None
         else:
             if path.anchor != "/":
                 raise _unsafe()
@@ -180,7 +183,7 @@ class Directory(ExitStack):
                     fd = child
             finally:
                 self.callback(os.close, fd)
-            self.scan_path = fd
+            self.scan_path = self.fd = fd
 
     def same_location(self):
         if os.name != "nt":
@@ -188,10 +191,92 @@ class Directory(ExitStack):
                 if not os.path.samestat(os.fstat(self.scan_path), os.fstat(other.scan_path)):
                     raise _unsafe()
 
+    def _entry(self, name):
+        return _LONG + str(self.path / name) if os.name == "nt" else name
+
     def file_stat(self, name):
+        return os.lstat(self._entry(name), dir_fd=self.fd)
+
+    def unlink(self, name):
+        os.unlink(self._entry(name), dir_fd=self.fd)
+
+    @contextmanager
+    def open_read(self, name, *, delete=False):
+        """Open a single-link regular file under this parent, never an alias."""
+        if not plain_segment(name):
+            raise _unsafe()
         if os.name == "nt":
-            return os.lstat(_LONG + str(self.path / name))
-        return os.lstat(name, dir_fd=self.scan_path)
+            path = self.path / name
+            # Deny in-place writes. A removal handle also pins the name until deletion.
+            handle = _win_open(path, access=0x80000000 | (_DELETE if delete else 0), share=1 if delete else 5)
+            try:
+                _, actual = _win_verify(handle, path, single=True, expand=True)
+                if actual.name.casefold() != name.casefold():
+                    raise _unsafe()
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            except BaseException:
+                _close(handle)
+                raise
+        else:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=self.fd)
+        with os.fdopen(fd, "rb", buffering=0) as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not os.path.samestat(info, self.file_stat(name))):
+                raise _unsafe()
+            self.same_location()
+            yield stream
+
+    def delete_open(self, name, stream):
+        """Remove the verified handle, never unlink a public name after a stat."""
+        if os.name == "nt":
+            _win_delete(msvcrt.get_osfhandle(stream.fileno()))
+            return
+
+        # POSIX has no unlink-by-fd. Claim the entry in a private directory,
+        # then check what actually moved. Restore a raced entry without overwriting.
+        staging = TEMP_PREFIX + secrets.token_hex(16)
+        os.mkdir(staging, 0o700, dir_fd=self.fd)
+        try:
+            private = os.open(staging, _DIR, dir_fd=self.fd)
+            try:
+                os.rename(name, "file", src_dir_fd=self.fd, dst_dir_fd=private)
+                try:
+                    moved = os.lstat("file", dir_fd=private)
+                    if moved.st_nlink != 1 or not os.path.samestat(moved, os.fstat(stream.fileno())):
+                        raise _unsafe()
+                    os.unlink("file", dir_fd=private)
+                except OSError:
+                    os.link("file", name, src_dir_fd=private, dst_dir_fd=self.fd, follow_symlinks=False)
+                    os.unlink("file", dir_fd=private)
+                    raise
+            finally:
+                os.close(private)
+        finally:
+            with suppress(OSError):  # Keep the staged file if the original name was reclaimed.
+                os.rmdir(staging, dir_fd=self.fd)
+
+    def read_json(self, name, limit=8192):
+        with self.open_read(name) as stream:
+            data = stream.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("Drop metadata too large")
+        return json.loads(data)
+
+    def write_json(self, name, value, limit=8192):
+        data = json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+        if len(data) > limit:
+            raise OSError("Drop metadata too large")
+        self.same_location()
+        temp = TEMP_PREFIX + secrets.token_hex(16) + ".tmp"
+        fd = os.open(self._entry(temp), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=self.fd)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            os.replace(self._entry(temp), self._entry(name), src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        except BaseException:
+            self.unlink(temp)
+            raise
 
 
 def is_plain_local(path: Path, *, file: bool = False) -> bool:
@@ -216,32 +301,37 @@ def is_plain_local(path: Path, *, file: bool = False) -> bool:
 
 
 class Part:
-    def __init__(self, directory: Path, name: str):
+    def __init__(self, directory: Path, name: str, *, resume=False):
         self.directory = Directory(directory)
         self.name = name
         try:
             if os.name == "nt":
                 path = self.directory.path / name
-                handle = _win_open(path, _WRITE | _DELETE, share=0, create=1)
+                handle = _win_open(path, 0x80000000 | _WRITE | _DELETE, share=0, create=3 if resume else 1)
                 try:
                     _win_verify(handle, path, single=True)
-                    self.fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+                    self.fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
                 except BaseException:
                     try:
-                        _win_delete(handle)
+                        if not resume:
+                            _win_delete(handle)
                     finally:
                         _close(handle)
                     raise
             else:
                 parent = self.directory.scan_path
-                self.fd = os.open(name, _PART | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+                flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+                if not resume:
+                    flags |= os.O_CREAT | os.O_EXCL
+                self.fd = os.open(name, flags, 0o600, dir_fd=parent)
                 try:
                     fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self._posix_match(single=True)
                 except BaseException:
                     try:
-                        self._posix_match(single=False)
-                        os.unlink(name, dir_fd=parent)
+                        if not resume:
+                            self._posix_match(single=False)
+                            os.unlink(name, dir_fd=parent)
                     except OSError:
                         pass
                     finally:

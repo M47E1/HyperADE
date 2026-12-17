@@ -37,7 +37,7 @@ from the repository root. Types are not runtime validators.
   envelope. Send an integer `seq` and a UTC `ts` ending in `Z`, with optional
   fractional seconds. Only `heartbeat`, `mesh.updated`, `mesh.peer_paired`,
   `system.update_available`, `system.update_progress`, `drop.clip_added`, and
-  `drop.outbox_updated` may omit `thread_id`.
+  `drop.outbox_updated` may omit `thread_id`. Clip replay carries metadata only.
   A turn body is `{prompt, thread_id?}`; the caller supplies node/adapter routing
   separately.
 - **Structured replies:** Keep `message.text` for plain clients. Optional `blocks`
