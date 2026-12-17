@@ -8,7 +8,7 @@ import tempfile
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
@@ -677,6 +677,15 @@ class NodeApp(AgentManagement):
             raise AdapterError(500, "git_read_failed", "Git read failed") from None
         except ValueError:
             raise AdapterError(404, "not_found", "Workspace not found") from None
+        if result.get("is_git_repo"):
+            try:
+                from hyperade_git_ops import GitOpError, merge_status
+            except ImportError:
+                pass
+            else:
+                # A read-only node need not meet the stricter write-side policy.
+                with suppress(GitOpError, OSError):
+                    result.update(merge_status(path))
         return dict(result, workspace_id=workspace_id, workspace_name=row["name"])
 
     def git_diff(self, adapter_id, workspace_id, rel_path, scope, include_untracked):
@@ -703,11 +712,12 @@ class NodeApp(AgentManagement):
             return ops.pr_status(*(r["path"] for r in self.list_workspaces(adapter_id) if r.get("path")))
         _, root = self._git_workspace(adapter_id, workspace_id)
         if action in ("merge", "merge/abort"):
-            main, task, branch = ops.merge_target(root, self.data_dir, abort=action == "merge/abort", **options)
+            main, task, branch = ops.merge_target(root, self.data_dir, options.get("source_branch"),
+                                                   abort=action == "merge/abort")
             with self._exclusive_workspaces((root, main, task)):
                 if action == "merge/abort":
                     return ops.abort_merge(main, branch)
-                return ops.merge(main, branch, check=_git_file)
+                return ops.merge(main, branch, target_branch=options["target_branch"], check=_git_file)
         with self._exclusive_workspace(root):
             if action == "push":
                 return ops.push(root, **options)

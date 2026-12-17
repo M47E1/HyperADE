@@ -1,112 +1,420 @@
-import { t } from '../i18n';
-import { useEffect, useState } from 'preact/hooks';
-import { errorText } from '../api';
+import type { ComponentChildren } from 'preact';
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { ApiError, errorText } from '../api';
+import type { GitAction, Patch, Worktree, readCheckpointDiff } from '../commanderOpsApi';
+import { commentsMarkdown, type DiffComment } from '../diffParser';
+import { gitActions, PUSH_REMOTE, type PrStatus } from '../gitActionsApi';
+import { language, t, translationFailed } from '../i18n';
 import { readGitDiff, readGitSummary } from '../routeApi';
-import { RefreshCw } from '../IconsExtra';
-import type { AgentTarget, GitDiffResponse, GitSummary } from '../types';
+import type { AgentTarget, GitFileStatus, GitSummary } from '../types';
 import { Modal, Notice } from '../ui';
+import DiffPane, { type CommentDraft } from './DiffPane';
+import type { DiffRequest } from './MessageBlocks';
+import './diff.css';
 
-const diffLineBg = (line: string) => {
-  if (line.startsWith('+') && !line.startsWith('+++')) return 'color-mix(in srgb,var(--mint-ink) 16%,transparent)';
-  if (line.startsWith('-') && !line.startsWith('---')) return 'color-mix(in srgb,var(--bad,#ff8ab6) 16%,transparent)';
-  if (line.startsWith('@@')) return 'color-mix(in srgb,var(--second) 16%,transparent)';
-  return 'transparent';
+export type DiffSession = {
+  comments?: DiffComment[]; drafts: Map<string, CommentDraft>; restricted?: boolean; pr?: string; message?: string;
 };
+// Git persists the merge itself. Keep only the workspace's discard receipt in memory.
+const undoPoints = new Map<string, string>();
+const changes = new EventTarget();
+const workspaceKey = (target: AgentTarget, id: string) => JSON.stringify([target.node, target.adapter, id]);
+const unmerged = (file: GitFileStatus) => ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(file.index_status + file.worktree_status);
 
-const LINE_PAGE = 400;
-
-export default function GitDiffModal({ target, workspaceId, workspaceName, close }: {
+type Props = {
   target: AgentTarget; workspaceId: string; workspaceName?: string; close: () => void;
+  primaryId?: string; openPrimary?: (workspace: string, prompt: string) => Promise<boolean>;
+  thread?: string; root?: string; request?: DiffRequest; readCheckpoint?: typeof readCheckpointDiff;
+  tree?: Worktree; sessions?: Map<string, DiffSession>;
+  demo?: boolean; isolating?: boolean; disabled?: boolean; busy?: boolean; revision?: number; run?: GitAction;
+  fill?: (text: string) => boolean; send?: (text: string, delivered: () => void, report: (message: string) => void) => void;
+};
+type Confirm = { kind: 'discard'; path: string } | { kind: 'push' | 'pr'; branch: string }
+  | { kind: 'merge'; branch: string; target: string };
+const emptyComments: DiffComment[] = [];
+const desktop = '(min-width: 1200px)';
+const dockWidth = (n: number) => Math.max(360, Math.min(760, Math.round(n)));
+
+function Frame({ title, close, busy, children }: {
+  title: string; close: () => void; busy?: boolean; children: ComponentChildren;
 }) {
+  const media = useMemo(() => matchMedia(desktop), []);
+  const [wide, setWide] = useState(media.matches);
+  const [width, setWidth] = useState(dockWidth(innerWidth * .36));
+  useEffect(() => {
+    const resize = () => setWide(media.matches);
+    media.addEventListener('change', resize);
+    return () => media.removeEventListener('change', resize);
+  }, [media]);
+  if (!wide) return <Modal title={title} close={close} busy={busy}>{children}</Modal>;
+
+  const resize = (n: number) => setWidth(dockWidth(n));
+  return <aside class="diff-dock" style={{ width }} aria-label={title}>
+    <div role="separator" class="diff-grip" tabIndex={0} aria-orientation="vertical" aria-label={t('diffResize')}
+      aria-valuemin={360} aria-valuemax={760} aria-valuenow={width}
+      onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)}
+      onPointerMove={e => {
+        if (e.currentTarget.hasPointerCapture(e.pointerId))
+          resize(e.currentTarget.parentElement!.getBoundingClientRect().right - e.clientX);
+      }}
+      onKeyDown={e => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          resize(e.currentTarget.parentElement!.clientWidth + (e.key === 'ArrowLeft' ? 32 : -32));
+        }
+      }}/>
+    <header class="row spread"><h2>{title}</h2>
+      <button type="button" disabled={busy} onClick={close}>{t('diffCollapse')}</button>
+    </header>
+    {children}
+  </aside>;
+}
+
+function FileActions({ file, disabled, stage, unstage, discard }: {
+  file: GitFileStatus; disabled: boolean; stage: () => void; unstage: () => void; discard: () => void;
+}) {
+  const x = file.index_status, y = file.worktree_status;
+  const conflict = unmerged(file);
+  const locked = disabled || file.redacted;
+  return <>
+    <button type="button" disabled={locked || y === ' '} onClick={stage}>{t('diffStage')}</button>
+    <button type="button" disabled={locked || x === ' ' || x === '?' || conflict} onClick={unstage}>{t('diffUnstage')}</button>
+    <button type="button" disabled={locked || y === ' ' || conflict} onClick={discard}>{t('diffDiscard')}</button>
+  </>;
+}
+
+export default function GitDiffModal({ target, workspaceId, workspaceName, primaryId, openPrimary, thread = '', root, request, readCheckpoint, tree,
+  demo, isolating, disabled, busy, revision, run, fill, send, close, sessions }: Props) {
+  const seq = request?.seq;
+  const history = seq != null;
+  const prefix = (root ?? workspaceId).replaceAll('\\', '/').replace(/\/$/, '') + '/';
+  const name = request?.path?.replaceAll('\\', '/');
+  const requestedPath = name?.startsWith(prefix) ? name.slice(prefix.length) : name;
+  const [path, setPath] = useState(requestedPath);
   const [scope, setScope] = useState<'all' | 'staged' | 'unstaged'>('all');
-  const [includeUntracked, setIncludeUntracked] = useState(false);
-  const [selectedPath, setSelectedPath] = useState('');
-  const [summary, setSummary] = useState<GitSummary>();
-  const [diff, setDiff] = useState<GitDiffResponse>();
-  const [limits, setLimits] = useState<Record<string, number>>({});
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [untracked, setUntracked] = useState(!!name);
+  const [split, setSplit] = useState(false);
   const [tick, setTick] = useState(0);
+  const [summary, setSummary] = useState<GitSummary>();
+  const [primary, setPrimary] = useState<GitSummary>();
+  const [reported, setReported] = useState<string[]>();
+  const [patch, setPatch] = useState<Patch>();
+  const [loading, setLoading] = useState(true);
+  const [readError, setReadError] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [confirm, setConfirm] = useState<Confirm>();
+  const [status, setStatus] = useState<PrStatus>();
+  const api = useMemo(() => gitActions(target, workspaceId), [target, workspaceId]);
+  const workspace = workspaceKey(target, workspaceId);
+  const base = primaryId && workspaceKey(target, primaryId);
+  const sessionKey = JSON.stringify([target.node, target.adapter, workspaceId, thread, seq]);
+  const session = useMemo<DiffSession>(() => {
+    const value = sessions?.get(sessionKey) ?? { drafts: new Map() };
+    sessions?.set(sessionKey, value);
+    return value;
+  }, [sessions, sessionKey]);
+  // A receipt can arrive after switching to a checkpoint and reopening this review.
+  const [, redraw] = useState(0);
+  useEffect(() => {
+    const sync = () => redraw(n => n + 1);
+    changes.addEventListener(sessionKey, sync);
+    return () => changes.removeEventListener(sessionKey, sync);
+  }, [sessionKey]);
+  const update = useCallback((fields: Partial<DiffSession>) => {
+    Object.assign(session, fields);
+    changes.dispatchEvent(new Event(sessionKey));
+  }, [session, sessionKey]);
+  const change = useCallback((comments: DiffComment[]) => update({ comments }), [update]);
+  const { comments = emptyComments, drafts, message = '', pr } = session;
+  const undo = !history && !demo && undoPoints.get(workspace);
+  const branch = tree?.branch.startsWith('hyperade/') && summary?.branch === tree.branch ? tree.branch : '';
+  const reason = history ? t('diffHistory') : demo ? t('diffDemo') : session.restricted ? t('desktopGitOnly')
+    : translationFailed('commander') || translationFailed('modals') ? t('translationRetry') : '';
+  const locked = !!reason || !!disabled || !!busy || !run || !summary?.is_git_repo || loading || !!readError;
+  const counts = summary?.counts;
+  const targetBranch = primary?.branch ?? '';
+  const mergeWorkspace = branch ? primary : summary;
+  const source = reported ? branch : mergeWorkspace?.merging && mergeWorkspace.merge_source;
+  const owned = source && (!branch || source === branch);
+  const unresolved = !!reported || !!mergeWorkspace?.counts?.conflicted;
+  const conflicts = reported ?? mergeWorkspace?.files?.filter(file => unmerged(file) && !file.redacted).map(file => file.path) ?? [];
+  const title = history ? t('checkpointTitle', { seq }) : t('diffTitle', { workspace: summary?.workspace_name || workspaceName || workspaceId });
+  const bytes = new TextEncoder().encode(message).length;
+  const refresh = () => setTick(n => n + 1);
+
+  useEffect(() => {
+    if (history) return;
+    changes.addEventListener(workspace, refresh);
+    if (base) changes.addEventListener(base, refresh);
+    return () => {
+      changes.removeEventListener(workspace, refresh);
+      if (base) changes.removeEventListener(base, refresh);
+    };
+  }, [workspace, base, history]);
+
+  useEffect(() => {
+    setPath(requestedPath);
+    setScope('all');
+    setUntracked(!!requestedPath);
+  }, [request, requestedPath]);
 
   useEffect(() => {
     const abort = new AbortController();
-    setBusy(true); setError(''); setDiff(undefined); setLimits({});
-    void Promise.all([
-      readGitSummary(target, workspaceId, abort.signal),
-      readGitDiff(target, { workspace_id: workspaceId, scope, path: selectedPath || undefined, include_untracked: includeUntracked }, abort.signal),
-    ]).then(([sum, patch]) => {
-      if (!abort.signal.aborted) { setSummary(sum); setDiff(patch); }
+    const { signal } = abort;
+    setReadError('');
+    setLoading(true);
+    const read = history ? readCheckpoint!(target, thread, seq, signal) : Promise.all([
+      readGitSummary(target, workspaceId, signal),
+      readGitDiff(target, { workspace_id: workspaceId, scope, path, include_untracked: untracked }, signal),
+      primaryId ? readGitSummary(target, primaryId, signal).catch(() => undefined) : undefined,
+    ]).then(([sum, diff, main]) => {
+      if (!signal.aborted) {
+        setSummary(sum);
+        setPrimary(main);
+        if (main?.merging != null) setReported(undefined);
+      }
+      return diff;
+    });
+    void read.then(value => { if (!signal.aborted) setPatch(value); })
+      .catch(err => { if (!signal.aborted) setReadError(errorText(err)); })
+      .finally(() => { if (!signal.aborted) setLoading(false); });
+    return () => abort.abort();
+  }, [target, thread, workspaceId, primaryId, seq, readCheckpoint, scope, history ? undefined : path, untracked, tick, history ? 0 : revision]);
+
+  useEffect(() => {
+    if (!branch || reason || status) return;
+    const abort = new AbortController();
+    void api.status(abort.signal).then(value => {
+      if (!abort.signal.aborted) setStatus(value);
     }).catch(err => {
-      if (!abort.signal.aborted) setError(errorText(err));
-    }).finally(() => {
-      if (!abort.signal.aborted) setBusy(false);
+      if (abort.signal.aborted) return;
+      if (err instanceof ApiError && err.status === 403) update({ restricted: true });
+      else setError(errorText(err));
     });
     return () => abort.abort();
-  }, [target.node, target.adapter, workspaceId, scope, selectedPath, includeUntracked, tick]);
+  }, [api, branch, reason, status, tick, update]);
 
-  const counts = summary?.counts;
-  return <Modal title={t('gitTitle', { workspace: summary?.workspace_name || workspaceName || workspaceId })} close={close}>
-    <div class="stack">
-      <div class="row spread wrap">
-        <div class="row wrap">
-          {summary?.branch && <span class="badge good">{summary.branch}</span>}
-          {summary?.head && <span class="badge">{summary.head.slice(0, 7)}</span>}
-          {counts && <>
-            <span class="badge">{t('stagedCount')} {counts.staged}</span>
-            <span class="badge">{t('unstaged')} {counts.unstaged}</span>
-            <span class="badge">{t('untracked')} {counts.untracked}</span>
-            {counts.conflicted > 0 && <span class="badge danger">{t('conflicts')} {counts.conflicted}</span>}
-          </>}
-        </div>
-        <button type="button" disabled={busy} onClick={() => setTick(n => n + 1)}><RefreshCw size={13}/>{busy ? t('readingData') : t('refresh')}</button>
+  function write(job: () => Promise<unknown>, success = '', changed = workspace) {
+    if (locked || !run) return;
+    run(async () => {
+      setError(''); setNotice('');
+      try {
+        await job();
+        setConfirm(undefined);
+        setNotice(success);
+      } catch (err) {
+        if (!(err instanceof ApiError)) throw err;
+        const data = err.data as { conflicts?: string[]; checkpoint_id?: string } | undefined;
+        if (err.status === 409 && err.code === 'merge_conflict' && branch && data?.conflicts) {
+          setReported(data.conflicts);
+          return;
+        }
+        if (err.code === 'branch_changed') {
+          setConfirm(undefined); setError(t('diffBranchChanged'));
+          return;
+        }
+        if (err.status === 403 && !['unsafe_path', 'unsafe_git_config', 'merge_not_owned'].includes(String(err.code))) {
+          setConfirm(undefined); update({ restricted: true });
+          return;
+        }
+        if (err.code === 'git_auth_required') { setConfirm(undefined); setError(t('diffAuth')); return; }
+        if (err.code === 'gh_unavailable' || err.code === 'gh_auth_required') {
+          setConfirm(undefined); setStatus({ available: err.code === 'gh_auth_required', authenticated: false });
+          return;
+        }
+        if (err.code === 'no_merge_in_progress') setReported(undefined);
+        if (err.code === 'checkpoint_not_found') undoPoints.delete(workspace);
+        if (data?.checkpoint_id) undoPoints.set(workspace, data.checkpoint_id);
+        throw err;
+      } finally {
+        changes.dispatchEvent(new Event(changed));
+      }
+    }, setError);
+  }
+
+  function confirmWrite(form: HTMLFormElement) {
+    if (!confirm || locked) return;
+    if (confirm.kind !== 'pr') setConfirm(undefined);
+    if (confirm.kind === 'discard') {
+      write(async () => undoPoints.set(workspace, await api.discard(confirm.path)));
+      return;
+    }
+    if (confirm.kind === 'merge') {
+      write(() => api.merge(confirm.branch, confirm.target), t('diffMerged'), base);
+      return;
+    }
+    const fields = new FormData(form);
+    write(async () => {
+      const current = await readGitSummary(target, workspaceId);
+      if (current.branch !== confirm.branch) {
+        setConfirm(undefined);
+        throw new Error(t('diffBranchChanged'));
+      }
+      if (confirm.kind === 'push') {
+        const result = await api.push(confirm.branch);
+        if (result.branch !== confirm.branch || result.remote !== PUSH_REMOTE) {
+          setConfirm(undefined);
+          throw new Error(t('diffAck'));
+        }
+      } else update({ pr: await api.pr(String(fields.get('title')), String(fields.get('body')), fields.has('draft'), confirm.branch) });
+    }, confirm.kind === 'push' ? t('diffPushed', { branch: confirm.branch, remote: PUSH_REMOTE }) : '');
+  }
+
+  function insert(text: string) {
+    if (!fill?.(text)) return false;
+    if (!matchMedia(desktop).matches) close();
+    return true;
+  }
+
+  async function continueMerge() {
+    if (!source) return;
+    const prompt = unresolved ? t('diffResolvePrompt', { branch: source, files: conflicts.join('\n') }) : '';
+    const opened = branch ? primaryId && await openPrimary?.(primaryId, prompt)
+      : thread ? insert(prompt) : await openPrimary?.(workspaceId, prompt);
+    if (!opened) setError(t('diffPrimaryHint'));
+  }
+
+  const files = path ? patch?.files.filter(file => file.path === path || file.orig_path === path) : patch?.files;
+  const canPr = status?.available && status.authenticated;
+  const action = confirm?.kind === 'discard' ? t('diffDiscard') : confirm?.kind === 'merge' ? t('diffMerge')
+    : confirm?.kind === 'push' ? t('diffPush') : t('diffPr');
+  return <Frame title={title} close={close} busy={busy}>
+    <div class="diff-review">
+      <div class="row wrap diff-toolbar">
+        {(['unified', 'split'] as const).map(mode => <button key={mode} type="button" aria-pressed={split === (mode === 'split')}
+          onClick={() => setSplit(mode === 'split')}>{t(mode === 'split' ? 'diffSplit' : 'diffUnified')}</button>)}
+        <button type="button" disabled={loading || busy} onClick={() => {
+          setError(''); setNotice(''); setStatus(undefined); refresh();
+        }}>{loading ? t('readingData') : t('refresh')}</button>
+        {path && <button type="button" onClick={() => setPath(undefined)}>{t('allFiles')}</button>}
       </div>
-      <div class="row wrap">
-        {([['all', t('all')], ['staged', t('staged')], ['unstaged', t('unstaged')]] as const).map(([id, label]) =>
-          <button key={id} type="button" aria-pressed={scope === id} class={scope === id ? 'primary' : undefined}
-            onClick={() => setScope(id)}>{label}</button>)}
-        <label class="row"><input type="checkbox" checked={includeUntracked}
-          onChange={e => setIncludeUntracked(e.currentTarget.checked)}/>{t('includeUntracked')}</label>
-        {selectedPath && <button type="button" onClick={() => setSelectedPath('')}>{t('allFiles')}</button>}
-      </div>
-      {error && <Notice error>{error}</Notice>}
-      {summary && summary.git_available === false && <Notice error>{t('noGit')}</Notice>}
-      {summary && summary.git_available !== false && !summary.is_git_repo && <Notice>{t('notRepo')}</Notice>}
-      {summary?.truncated && <Notice>{t('truncatedList')}</Notice>}
-      {summary?.files && summary.files.length > 0 && <div class="row wrap">
-        {summary.files.map(file => <button key={file.path} type="button"
-          class={selectedPath === file.path ? 'primary' : undefined}
-          onClick={() => setSelectedPath(prev => prev === file.path ? '' : file.path)}>
-          <code>{file.index_status}{file.worktree_status}</code> {file.path}{file.redacted ? t('redactedSuffix') : ''}
-        </button>)}
+      {!!comments.length && <div class="row wrap diff-feedback">
+        <button type="button" class="primary" disabled={!send || busy} onClick={() => {
+          setError('');
+          send?.(commentsMarkdown(comments), () => change((session.comments ?? []).filter(note => !comments.includes(note))), setError);
+        }}>{t('diffSend', { count: comments.length })}</button>
+        <button type="button" disabled={!fill || busy} onClick={() => {
+          if (insert(commentsMarkdown(comments))) change([]);
+        }}>{t('diffFill')}</button>
+        <button type="button" disabled={busy} onClick={() => change([])}>{t('diffClear')}</button>
+        <details>
+          <summary>{t('diffReview')}</summary>
+          {comments.map(note => <div class="diff-note row wrap" key={JSON.stringify([note.path, note.side, note.line, note.snippet])}>
+            <code>{note.path}:{note.line} ({t(note.side === 'old' ? 'diffOld' : 'diffNew')})</code>
+            <p>{note.snippet}{'\n'}{note.comment}</p>
+            <button type="button" disabled={busy} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
+          </div>)}
+        </details>
       </div>}
-      {diff && (diff.files.length === 0 ? <p class="empty">{t('noChanges')}</p>
-        : <div class="stack" style={{ maxHeight: '48vh', overflow: 'auto' }}>
-          {diff.files.map(file => {
-            const allLines = file.diff ? file.diff.split('\n') : [];
-            const shown = limits[file.path] ?? LINE_PAGE;
-            const visible = allLines.slice(0, shown);
-            const remaining = allLines.length - visible.length;
-            return <section key={file.path} class="panel stack" style={{ padding: '10px', gap: '6px' }}>
-              <div class="row spread wrap">
-                <strong style={{ fontFamily: 'var(--mono)', fontSize: '12px', overflowWrap: 'anywhere' }}>{file.path}</strong>
-                <div class="row">
-                  <span class="badge good">+{file.additions}</span>
-                  <span class="badge danger">-{file.deletions}</span>
-                  {file.redacted && <span class="badge warning">{t('redacted')}</span>}
-                  {file.binary && <span class="badge">{t('binary')}</span>}
-                  {file.truncated && <span class="badge warning">{t('truncated')}</span>}
-                </div>
-              </div>
-              {file.diff && <pre style={{ margin: 0, overflow: 'auto', font: '11.5px/1.45 var(--mono)', background: 'var(--bg)', padding: '8px' }}>
-                {visible.map((line, i) => <div key={i} style={{ background: diffLineBg(line), padding: '0 4px' }}>{line || ' '}</div>)}
-              </pre>}
-              {remaining > 0 && <div class="row spread wrap">
-                <small class="muted">{t('shownLines', { shown: visible.length, total: allLines.length })}</small>
-                <button type="button" onClick={() => setLimits(prev => ({ ...prev, [file.path]: shown + LINE_PAGE }))}>{t('moreLines', { count: Math.min(remaining, LINE_PAGE) })}</button>
-              </div>}
-            </section>;
-          })}
-        </div>)}
+      {reason && <Notice>{reason}</Notice>}
+      {isolating && <Notice>{t('diffIsolation')}</Notice>}
+      {error && !confirm && <Notice error>{error}</Notice>}
+      {notice && <Notice>{notice}</Notice>}
+      {undo && <div class="row wrap diff-feedback" role="status">
+        <small>{t('diffProtected')}</small>
+        <button type="button" disabled={locked} onClick={() => write(async () => {
+          await api.undo(undo); undoPoints.delete(workspace);
+        })}>{t('diffUndo')}</button>
+      </div>}
+      {owned && <div class="diff-conflicts" role="alert">
+        <strong>{t(unresolved ? 'diffConflict' : 'diffMergeReady')}</strong>
+        {unresolved && <pre>{conflicts.join('\n')}</pre>}
+        <div class="row wrap">
+          <button type="button" disabled={locked} onClick={() => write(async () => {
+            await api.abort(source); setReported(undefined);
+          }, '', base || workspace)}>{t('diffAbort')}</button>
+          {(unresolved || branch) && <button type="button" disabled={busy || demo} onClick={continueMerge}>
+            {t(unresolved ? 'diffResolve' : 'diffOpenPrimary')}
+          </button>}
+        </div>
+      </div>}
+      <div class="diff-scroll">
+        {readError && <Notice error>{readError}</Notice>}
+        {summary && !summary.git_available && <Notice error>{t('noGit')}</Notice>}
+        {summary?.git_available && !summary.is_git_repo && <Notice>{t('notRepo')}</Notice>}
+        {summary?.is_git_repo && <>
+          <div class="row wrap">
+            {summary.branch && <span class="badge good">{summary.branch}</span>}
+            {summary.head && <span class="badge">{summary.head.slice(0, 7)}</span>}
+            {counts && <>
+              <span class="badge">{t('stagedCount')} {counts.staged}</span>
+              <span class="badge">{t('unstaged')} {counts.unstaged}</span>
+              <span class="badge">{t('untracked')} {counts.untracked}</span>
+              {counts.conflicted > 0 && <span class="badge danger">{t('conflicts')} {counts.conflicted}</span>}
+            </>}
+          </div>
+          <div class="row wrap">
+            {(['all', 'staged', 'unstaged'] as const).map(id => <button key={id} type="button" aria-pressed={scope === id}
+              onClick={() => setScope(id)}>{t(id)}</button>)}
+            <label class="row"><input type="checkbox" checked={untracked}
+              onChange={e => setUntracked(e.currentTarget.checked)}/>{t('includeUntracked')}</label>
+          </div>
+          <div class="row wrap">
+            <button type="button" disabled={locked} onClick={() => write(() => api.stage('*'))}>{t('diffStageAll')}</button>
+            <button type="button" disabled={locked || !counts?.staged || !!counts.conflicted} onClick={() => write(() => api.unstage('*'))}>{t('diffUnstageAll')}</button>
+          </div>
+          {summary.truncated && <Notice>{t('truncatedList')}</Notice>}
+          <div class="diff-list">
+            {summary.files?.map(file => <div key={file.path} class="diff-item row wrap">
+              <button type="button" aria-pressed={path === file.path} onClick={() => setPath(path === file.path ? undefined : file.path)}>
+                <code>{file.index_status}{file.worktree_status}</code>{file.path}{file.redacted && t('redactedSuffix')}
+              </button>
+              <FileActions file={file} disabled={locked} stage={() => write(() => api.stage([file.path]))}
+                unstage={() => write(() => api.unstage(file.index_status === 'R' && file.orig_path ? [file.orig_path, file.path] : [file.path]))}
+                discard={() => { setError(''); setConfirm({ kind: 'discard', path: file.path }); }}/>
+            </div>)}
+          </div>
+        </>}
+        {path && <code>{path}</code>}
+        {patch?.truncated && <Notice>{t('shortPatch')}</Notice>}
+        {files?.length === 0 && <p class="empty">{path ? t('emptyPatch') : t('noChanges')}</p>}
+        {files?.map(file => <DiffPane key={language + file.path} file={file} split={split} comments={comments} drafts={drafts} change={change} disabled={!!busy}/>)}
+      </div>
+      {summary?.is_git_repo && <div class="diff-writes">
+        <textarea rows={2} value={message} aria-label={t('diffMessage')} placeholder={t('diffMessage')}
+          disabled={locked} onInput={e => update({ message: e.currentTarget.value })}/>
+        <div class="row wrap">
+          <small class={bytes > 8192 ? 'badge danger' : ''}>{bytes} B / 8 KiB</small>
+          <button type="button" disabled={!fill || locked} onClick={() => insert(t('diffGeneratePrompt'))}>{t('diffGenerate')}</button>
+          <button type="button" class="primary" disabled={locked || !!counts?.conflicted || (!counts?.staged && !summary.merging) || !message.trim() || bytes > 8192}
+            onClick={() => write(async () => {
+              await api.commit(message);
+              if (session.message === message) update({ message: '' });
+            }, t('diffCommitted'))}>
+            {t('diffCommit')}
+          </button>
+        </div>
+        {branch && <>
+          <div class="row wrap">
+            <button type="button" disabled={locked || !targetBranch || !!primary?.merging || !!reported}
+              onClick={() => { setError(''); setConfirm({ kind: 'merge', branch, target: targetBranch }); }}>{t('diffMerge')}</button>
+            <button type="button" disabled={locked} onClick={() => { setError(''); setConfirm({ kind: 'push', branch }); }}>{t('diffPush')}</button>
+            <button type="button" disabled={locked || !canPr} onClick={() => { setError(''); setConfirm({ kind: 'pr', branch }); }}>{t('diffPr')}</button>
+          </div>
+          {!loading && !targetBranch && <small>{t('diffNoPrimary')}</small>}
+          {status && !canPr && <small>{t(status.available ? 'diffGhLogin' : 'diffGhInstall')}</small>}
+          {pr && <a href={pr} target="_blank" rel="noopener noreferrer">{pr}</a>}
+        </>}
+      </div>}
+      {confirm && <Modal title={action} close={() => { setConfirm(undefined); setError(''); }} busy={busy}>
+        <form class="stack" onSubmit={e => { e.preventDefault(); confirmWrite(e.currentTarget); }}>
+          {confirm.kind === 'discard' ? <p>{t('diffDiscardConfirm', { path: confirm.path })}</p>
+            : confirm.kind === 'merge' ? <p>{t('diffMergeConfirm', { branch: confirm.branch, target: confirm.target })}</p>
+            : confirm.kind === 'push' ? <p>{t('diffPushConfirm', { branch: confirm.branch, remote: PUSH_REMOTE })}</p>
+            : <>
+              <code>{confirm.branch}</code>
+              <label class="field">{t('diffPrTitle')}<input name="title" required maxLength={512} disabled={busy}/></label>
+              <label class="field">{t('diffPrBody')}<textarea rows={5} name="body" disabled={busy}/></label>
+              <label class="row"><input type="checkbox" name="draft" disabled={busy}/>{t('diffPrDraft')}</label>
+            </>}
+          {error && <Notice error>{error}</Notice>}
+          <div class="row wrap">
+            <button type="button" disabled={busy} onClick={() => { setConfirm(undefined); setError(''); }}>{t('cancel')}</button>
+            <button type="submit" class="primary" disabled={locked || (confirm.kind === 'pr' && !canPr)}>{action}</button>
+          </div>
+        </form>
+      </Modal>}
     </div>
-  </Modal>;
+  </Frame>;
 }

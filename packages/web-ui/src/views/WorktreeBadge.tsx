@@ -18,7 +18,7 @@ export function useIsolation() {
   }] as const;
 }
 
-type Repository = { id: string; git: boolean; unborn?: boolean; tree?: Worktree; error?: string };
+type Repository = { id: string; git: boolean; unborn?: boolean; tree?: Worktree; primaryPath?: string; error?: string };
 
 export function isolationHint(id: string, repo?: Repository) {
   if (!id) return t('chooseIsolationTarget');
@@ -44,7 +44,7 @@ export function useRepository(target: AgentTarget, id: string, recovery: number,
       // A branch name alone does not prove this is a managed checkout.
       const entries = await readWorktrees(target, id, signal);
       const tree = entries.find(row => row.is_hyperade && row.branch === summary.branch && (!path || row.path === path));
-      if (!signal.aborted && tree) setRepo({ id, git, tree });
+      if (!signal.aborted && tree) setRepo({ id, git, tree, primaryPath: entries[0].path });
     }).catch(error => {
       if (!signal.aborted) setRepo(current => current ?? { id, git: false, error: errorText(error) });
     });

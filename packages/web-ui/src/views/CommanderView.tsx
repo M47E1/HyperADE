@@ -2,7 +2,7 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
-import { createWorktree, type CreatedTree, type GitAction } from '../commanderOpsApi';
+import { createWorktree, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { Sparkles, Square, X } from '../icons';
@@ -20,7 +20,8 @@ import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../uiCore';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
-import { checkpointSeq, DiffModal, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
+import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
+import type { DiffSession } from './GitDiffModal';
 import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
@@ -136,7 +137,8 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
   </form>;
 }
 
-function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode, onManage }: {
+function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode, onManage, reviews }: {
+  reviews: Map<string, DiffSession>;
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
   node: ReturnType<typeof getState>['nodes'][number];
   roster: ReturnType<typeof getState>['nodes'];
@@ -180,8 +182,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
-  const [diffOpen, setDiffOpen] = useState(false);
-  const [patch, setPatch] = useState<DiffRequest>();
+  const [patch, setPatch] = useState<DiffRequest & { scope: string }>();
+  const primaryReview = useRef<{ thread: string; workspace: string; prompt: string }>();
+  const composer = useRef<HTMLTextAreaElement>(null);
   const [isolated, setIsolated] = useIsolation();
   const [created, setCreated] = useState<CreatedTree & { thread?: string }>();
   const treeTask = useRef<{ id: string; source: string }>();
@@ -275,12 +278,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   useEffect(() => {
     pinned.current = true;
+    const pending = primaryReview.current;
+    primaryReview.current = undefined;
+    const review = pending?.thread === thread && pending.workspace === selection.workspace
+      && live.detail?.workspace_id === pending.workspace ? pending : undefined;
     setActionError('');
-    setDraft('');
+    setDraft(review?.prompt ?? '');
     setMedia(undefined);
     setMediaError('');
-    setPatch(undefined);
-    setDiffOpen(false);
+    setPatch(review && !review.prompt ? { scope: diffScope } : undefined);
     setCreated(tree => thread && tree?.thread === thread ? tree : undefined);
     treeTask.current = undefined;
     retryId.current = undefined;
@@ -382,8 +388,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const isolate = showIsolation && isolated && !draftTree;
   const hint = isolate ? isolationHint(source, repo) : '';
   const tree = draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree);
-  const canSend = !blocked && !hint && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
-  const rowProps = { target, label, locale: language, preview: artifact.open, openDiff: demo ? undefined : setPatch };
+  const primaryId = repo?.primaryPath && workspaces.find(w => (w.path || w.id) === repo.primaryPath)?.id;
+  const ready = !blocked && !hint && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const canSend = ready && Boolean(draft.trim());
+  const diffScope = JSON.stringify([target.node, target.adapter, activeWorkspaceId, thread]);
+  const rowProps = { target, label, locale: language, preview: artifact.open,
+    openDiff: useCallback((request: DiffRequest) => setPatch({ ...request, scope: diffScope }), [diffScope]) };
+  const diffOpen = patch?.scope === diffScope;
   const gitDisabled = blocked || running || demo || (thread !== '' && !live.detail);
   const runGit: GitAction = (write, report) => {
     if (!gitDisabled && isCurrent()) void act('git', write, report);
@@ -484,8 +495,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   function send() {
-    if (!canSend || !isCurrent() || (!running && batch.current?.scope === scope)) return;
-    const prompt = draft;
+    if (canSend) sendPrompt(draft);
+  }
+
+  function sendPrompt(prompt: string, delivered?: () => void, report?: (message: string) => void) {
+    if (!isCurrent() || (!running && batch.current?.scope === scope)) return;
     pinned.current = true;
     void act(running ? 'steer' : 'send', async () => {
       if (running) {
@@ -502,7 +516,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           refreshWorkspaces();
         }
         const workspace = thread ? live.detail?.workspace_id ?? sessionTree?.workspace_id : prepared?.workspace_id ?? source;
-        const media_ids = attachments.map(row => row.media_id);
+        const media_ids = delivered ? [] : attachments.map(row => row.media_id);
         const body = { prompt, thread_id: thread || undefined,
           workspace_id: workspace || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
@@ -516,16 +530,35 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         const id = saveReceipt(target, receipt, prompt, request, readAt);
         if (supportsModels && modelRefresh === 0) setModelRefresh(1);
         if (isCurrent()) {
-          setMedia(undefined);
-          setMediaError('');
+          if (!delivered) { setMedia(undefined); setMediaError(''); }
           if (prepared) {
             setCreated({ ...prepared, thread: id });
             choose(id, '');
           } else choose(id);
         }
       }
-      if (isCurrent()) { retryId.current = undefined; setDraft(''); }
-    });
+      delivered?.();
+      if (isCurrent()) { retryId.current = undefined; if (!delivered) setDraft(''); }
+    }, report);
+  }
+
+  function fillPrompt(text: string) {
+    if (!isCurrent() || lock.current) return false;
+    setDraft(old => old ? old + '\n\n' + text : text);
+    requestAnimationFrame(() => { if (isCurrent()) composer.current?.focus(); });
+    return true;
+  }
+
+  async function openPrimary(workspace: string, prompt: string) {
+    const dest = page?.threads.find(row => row.workspace_id === workspace && row.id !== thread);
+    if (!dest || lock.current || !isCurrent()) return false;
+    try { await refreshThread(target, dest.id, epoch, AbortSignal.timeout(10_000)); }
+    catch { return false; }
+    const detail = getThreadState(getState(), threadKey(target, dest.id)).detail;
+    if (!isCurrent() || lock.current || detail?.workspace_id !== workspace) return false;
+    primaryReview.current = { workspace, thread: dest.id, prompt };
+    choose(dest.id, workspace);
+    return true;
   }
 
   const renderThreadRow = (row: NonNullable<typeof listed>[number]) => {
@@ -694,7 +727,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               if (!draftTree && isCurrent()) choose('', '');
               setTreeNotice(notice);
             }}/>}
-          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>{t('gitChanges')}</button>}
+          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
+            onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
           <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}</span>
         </header>
         <div class="cmd-turns" ref={feed} onScroll={event => {
@@ -726,7 +760,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             message={message} {...rowProps}/>)}
           {thread && !demo && <TurnDiff key={key + ':diff'} target={target} thread={thread} event={live.checkpoint}
             seq={seq ?? (final && !running ? projected : undefined)} running={running} revision={live.revision}
-            recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={setPatch}
+            recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={rowProps.openDiff}
             onLayout={scrollToEnd} onRestored={syncAfterRestore}/>}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
@@ -778,7 +812,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             </label>}
             <div class="cmd-input-wrap">
               <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
-              <textarea rows={1} value={draft} aria-label={t('prompt')}
+              <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
                 placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
                 disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
@@ -806,6 +840,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {restart && <small id="steer-restart-hint" class="cmd-effort-hint">{t('restartHint')}</small>}
         </div>
       </article>
+      {diffOpen && <Suspense fallback={null}>
+        <GitDiffModal key={JSON.stringify([diffScope, patch.seq])}
+          target={target} workspaceId={activeWorkspaceId} workspaceName={activeWorkspaceName} root={activeWorkspace?.path}
+          primaryId={primaryId} openPrimary={openPrimary}
+          thread={thread} request={patch} readCheckpoint={readCheckpointDiff} tree={tree} sessions={reviews}
+          demo={demo} revision={live.detailVersion} isolating={isolate}
+          disabled={gitDisabled} busy={!!busy} run={runGit} close={() => setPatch(undefined)}
+          fill={!blocked && !demo && !isolate ? fillPrompt : undefined}
+          send={ready && !demo && !isolate && !restart && (thread || (!draft && !attachments.length)) ? sendPrompt : undefined}/>
+      </Suspense>}
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
       onCancel={event => { if (lock.current) event.preventDefault(); }}>
@@ -829,12 +873,6 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </form>
     </dialog>
-    {diffOpen && activeWorkspaceId && <Suspense fallback={null}>
-      <GitDiffModal target={target} workspaceId={activeWorkspaceId}
-        workspaceName={activeWorkspaceName} close={() => setDiffOpen(false)}/>
-    </Suspense>}
-    {patch && thread && !demo && <DiffModal target={target} thread={thread} workspace={activeWorkspaceId}
-      root={activeWorkspace?.path} request={patch} close={() => setPatch(undefined)}/>}
     {artifact.modal}
   </>;
 }
@@ -844,6 +882,7 @@ export default function CommanderView() {
   const selection = useStore(state => state.selection);
   const mru = useStore(state => state.fleetSeats?.mru);
   const epoch = useStore(state => state.epoch);
+  const reviews = useMemo(() => new Map<string, DiffSession>(), [epoch]);
   const [pairOpen, setPairOpen] = useState(false);
   const [colabOpen, setColabOpen] = useState(false);
   const [agentNode, setAgentNode] = useState('');
@@ -863,7 +902,7 @@ export default function CommanderView() {
   return <section class="page commander-page">
     {pairNotice && <Notice>{pairNotice}</Notice>}
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
-        epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
+        epoch={epoch} reviews={reviews} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
       : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
         {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} <a href="#topology">{t('topologyPage')}</a> {t('pairOther')}</div>}

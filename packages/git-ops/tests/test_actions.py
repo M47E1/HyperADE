@@ -353,8 +353,44 @@ class GitActions(unittest.TestCase):
         self.diverge()
         with self.assertRaises(subprocess.CalledProcessError):
             git(self.repo, "merge", "--no-ff", "--no-edit", "hyperade/test")
+        self.assertEqual(ops.merge_status(self.repo), dict(merging=True, merge_source=None))
         self.error("merge_not_owned", ops.abort_merge, self.repo)
         self.assertTrue((self.repo / ".git" / "MERGE_HEAD").is_file())
+
+    def test_confirmed_branch_must_still_be_checked_out(self):
+        self.diverge()
+        git(self.repo, "switch", "-c", "other")
+        head = git(self.repo, "rev-parse", "HEAD")
+        with patch.object(actions, "_push_destination") as remote, patch.object(actions, "_gh_executable") as gh:
+            self.assertEqual(self.error("branch_changed", ops.push, self.repo, expected_branch="main").status, 409)
+            self.assertEqual(self.error("branch_changed", ops.create_pr, self.repo, "PR", "",
+                                        expected_branch="main").status, 409)
+            remote.assert_not_called()
+            gh.assert_not_called()
+        self.assertEqual(self.error("branch_changed", ops.merge, self.repo, "hyperade/test",
+                                    target_branch="main").status, 409)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertFalse(ops.merge_status(self.repo)["merging"])
+
+    def test_unstage_preserves_conflict_stages_then_commit_ours_without_changes(self):
+        self.diverge()
+        self.error("merge_conflict", ops.merge, self.repo, "hyperade/test", target_branch="main")
+        self.assertEqual(ops.merge_status(self.repo), dict(merging=True, merge_source="hyperade/test"))
+        stages = git(self.repo, "ls-files", "-u")
+        self.assertTrue(stages)
+        (self.repo / "extra").write_bytes(b"separate")
+        ops.stage(self.repo, ["extra"])
+        self.error("merge_conflict", ops.unstage, self.repo, ["tracked"])
+        self.assertEqual(ops.unstage(self.repo, "*")["count"], 1)
+        self.assertEqual(git(self.repo, "ls-files", "-u"), stages)
+        self.assertEqual(git(self.repo, "ls-files", "extra"), "")
+        git(self.repo, "checkout", "--ours", "--", "tracked")
+        ops.stage(self.repo, ["tracked"])
+        self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "")
+        self.assertTrue(ops.merge_status(self.repo)["merging"])
+        ops.commit(self.repo, "keep main")
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), git(self.repo, "rev-parse", "hyperade/test"))
+        self.assertEqual(ops.merge_status(self.repo), dict(merging=False, merge_source=None))
 
     def test_merge_does_not_overwrite_ignored_or_untracked_file(self):
         self.save()

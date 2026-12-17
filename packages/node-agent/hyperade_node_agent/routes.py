@@ -80,10 +80,10 @@ _GIT_ACTIONS = {
     "discard": ({"paths"}, set()),
     "discard/undo": (set(), {"checkpoint_id"}),
     "commit": ({"message"}, set()),
-    "merge": (set(), {"target_branch"}),
-    "merge/abort": (set(), set()),
-    "push": (set(), {"remote", "set_upstream"}),
-    "pr": ({"title", "body"}, {"base", "draft"}),
+    "merge": ({"target_branch"}, {"source_branch"}),
+    "merge/abort": ({"source_branch"}, set()),
+    "push": ({"expected_branch"}, {"remote", "set_upstream"}),
+    "pr": ({"title", "body", "expected_branch"}, {"base", "draft"}),
 }
 
 

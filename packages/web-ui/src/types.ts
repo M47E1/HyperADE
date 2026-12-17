@@ -313,6 +313,8 @@ export interface GitSummary {
   branch: string | null;
   head: string | null;
   unborn?: boolean;
+  merging?: boolean;
+  merge_source?: string | null;
   dirty?: boolean;
   truncated?: boolean;
   counts?: { staged: number; unstaged: number; untracked: number; conflicted: number };

@@ -3,10 +3,10 @@
 from .runner import GitOpError
 from .worktree import create_worktree, delete_worktree, list_worktrees, worktree_path
 from .checkpoint import checkpoint_diff, create_checkpoint, list_checkpoints, restore_checkpoint, snapshot_tree
-from .actions import (abort_merge, commit, create_pr, discard, merge, merge_target, pr_status, push,
+from .actions import (abort_merge, commit, create_pr, discard, merge, merge_status, merge_target, pr_status, push,
                       stage, undo_discard, unstage)
 
 __all__ = ["GitOpError", "create_worktree", "delete_worktree", "list_worktrees", "worktree_path",
            "checkpoint_diff", "create_checkpoint", "list_checkpoints", "restore_checkpoint", "snapshot_tree",
            "stage", "unstage", "discard", "undo_discard", "commit", "merge_target", "merge", "abort_merge",
-           "push", "pr_status", "create_pr"]
+           "merge_status", "push", "pr_status", "create_pr"]

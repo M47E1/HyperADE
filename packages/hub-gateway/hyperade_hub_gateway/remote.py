@@ -57,7 +57,7 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "invalid_checkpoint", "checkpoint_not_found", "checkpoint_conflict",
                   "git_actions_local_only", "git_identity_required", "git_auth_required", "git_filter_required",
                   "detached_head",
-                  "merge_conflict", "no_merge_in_progress", "merge_not_owned",
+                  "merge_conflict", "no_merge_in_progress", "merge_not_owned", "branch_changed",
                   "gh_unavailable", "gh_auth_required", "pr_failed",
                   "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
                   "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")

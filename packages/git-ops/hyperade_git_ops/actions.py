@@ -116,8 +116,10 @@ def _select(git, paths, check, *, unstage=False, discard=False):
                 _file(git.root, name, check)
             if name not in names:
                 _invalid("Unknown or ignored file")
-            if discard and any(stage != "0" for _, _, _, stage in entries):
-                raise GitOpError(409, "merge_conflict", "Cannot discard an unmerged path")
+            if (discard or unstage) and any(stage != "0" for _, _, _, stage in entries):
+                if all_files:
+                    continue
+                raise GitOpError(409, "merge_conflict", "Cannot discard or unstage an unmerged path")
             selected[name] = bool(entries)
         except GitOpError as exc:
             if not all_files or exc.code != "unsafe_path":
@@ -327,37 +329,34 @@ def _branch(value):
     return value
 
 
-def _current(git):
+def _current(git, expected=None):
     name = git._exec(("symbolic-ref", "--quiet", "HEAD"), (0, 1)).decode().strip()
+    if expected is not None and name != "refs/heads/" + _branch(expected):
+        raise GitOpError(409, "branch_changed", "The checked-out branch changed")
     if not name.startswith("refs/heads/"):
         raise GitOpError(409, "detached_head", "Expected a checked-out branch")
     return _branch(name.removeprefix("refs/heads/"))
 
 
-def merge_target(workspace, data_dir, target_branch=None, *, abort=False):
+def merge_target(workspace, data_dir, source_branch=None, *, abort=False):
     """Resolve both leases without switching branches or trusting an HTTP path."""
     git, rows, _ = _repository(workspace, data_dir)
     main = Path(rows[0]["path"])
-    current = next(r["branch"] for r in rows if Path(r["path"]) == git.root)
     if main != git.root:
-        if not current:
-            _invalid("Cannot merge a detached worktree")
-        if target_branch not in (None, current, rows[0]["branch"]):
-            _invalid("Target must be the primary checkout's branch")
-        target_branch = current
-    elif target_branch is None and not abort:
+        source_branch = _current(git, source_branch)
+    elif source_branch is None and not abort:
         branches = git._exec(("for-each-ref", "--format=%(refname:strip=2)", "refs/heads/hyperade/")).decode().splitlines()
         if len(branches) != 1:
             _invalid("Specify a hyperade branch")
-        target_branch = branches[0]
-    if target_branch is not None and not _branch(target_branch).startswith("hyperade/"):
+        source_branch = branches[0]
+    if source_branch is not None and not _branch(source_branch).startswith("hyperade/"):
         _invalid("Expected a hyperade branch")
     if main != git.root:
         common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
         if git._write(common) != _git(main).run(*common):
             raise GitOpError(403, "unsafe_path", "Primary repository changed")
-    task = next((Path(r["path"]) for r in rows[1:] if target_branch and r["branch"] == target_branch), None)
-    return main, task, target_branch
+    task = next((Path(r["path"]) for r in rows[1:] if source_branch and r["branch"] == source_branch), None)
+    return main, task, source_branch
 
 
 def _primary(workspace):
@@ -383,13 +382,13 @@ def _merge_plan(git, source):
     return _changes(git, "HEAD", tree), set(conflicts)
 
 
-def merge(workspace, target_branch, *, check=None):
-    if not _branch(target_branch).startswith("hyperade/"):
+def merge(workspace, source_branch, *, target_branch=None, check=None):
+    if not _branch(source_branch).startswith("hyperade/"):
         _invalid("Expected a hyperade branch")
     git = _primary(workspace)
-    branch = _current(git)
-    source = _rev(git, "refs/heads/" + target_branch)
-    if not source or target_branch == branch:
+    branch = _current(git, target_branch)
+    source = _rev(git, "refs/heads/" + source_branch)
+    if not source or source_branch == branch:
         _invalid("Expected a different local task branch")
     if _rev(git, "MERGE_HEAD") or _staged(git):
         raise GitOpError(409, "dirty_worktree", "Finish the current changes before merging")
@@ -400,7 +399,8 @@ def merge(workspace, target_branch, *, check=None):
     _identity(git)
     # Git owns MERGE_MSG and removes it on commit/abort. Bind our marker to
     # both parents so a later manual merge cannot inherit abort permission.
-    message = f"Merge {target_branch} into {branch}\n\nHyperADE-Merge: {_head(git)} {source}"
+    message = f"Merge {source_branch} into {branch}\n\nHyperADE-Merge: {_head(git)} {source}"
+    _current(git, branch)
     git._write(("merge", "--no-ff", "--no-edit", "--no-autostash", "--no-overwrite-ignore",
                 "-m", message, "--", source), codes=(0, 1))
     if _rev(git, "MERGE_HEAD"):
@@ -412,19 +412,30 @@ def merge(workspace, target_branch, *, check=None):
     return dict(ok=True, head=_head(git))
 
 
-def abort_merge(workspace, target_branch=None):
-    git = _primary(workspace)
-    source = _rev(git, "MERGE_HEAD")
-    if not source:
-        raise GitOpError(409, "no_merge_in_progress", "No merge to abort")
+def _merge_source(git, source):
     directory = Path(git._exec(("rev-parse", "--absolute-git-dir")).decode().strip())
     try:
         message = _read_file(directory / "MERGE_MSG", 4 << 20).decode()
     except (OSError, UnicodeError):
-        raise GitOpError(403, "merge_not_owned", "Missing merge marker") from None
+        return None
     match = re.match(r"Merge (hyperade/[\w./-]+) into ([\w./-]+)\n\nHyperADE-Merge: (\w+) (\w+)\n", message)
-    if (not match or match.groups()[1:] != (_current(git), _head(git), source)
-            or target_branch and match[1] != target_branch):
+    if match and match.groups()[1:] == (_current(git), _head(git), source):
+        return match[1]
+
+
+def merge_status(workspace):
+    git = _git(workspace)
+    source = _rev(git, "MERGE_HEAD")
+    return dict(merging=bool(source), merge_source=_merge_source(git, source) if source else None)
+
+
+def abort_merge(workspace, source_branch=None):
+    git = _primary(workspace)
+    source = _rev(git, "MERGE_HEAD")
+    if not source:
+        raise GitOpError(409, "no_merge_in_progress", "No merge to abort")
+    owner = _merge_source(git, source)
+    if not owner or source_branch and owner != source_branch:
         raise GitOpError(403, "merge_not_owned", "This merge was not started here")
     changes, conflicts = _merge_plan(git, source)
     if _staged(git) - changes.keys() - conflicts:
@@ -464,12 +475,13 @@ def _push_destination(git, remote):
     return "file"
 
 
-def push(workspace, remote="origin", set_upstream=False):
+def push(workspace, remote="origin", set_upstream=False, *, expected_branch=None):
     if type(set_upstream) is not bool:
         _invalid("Expected boolean set_upstream")
     git = _git(workspace)
+    branch = _current(git, expected_branch)
     protocol = _push_destination(git, remote)
-    ref = "refs/heads/" + _current(git)
+    ref = "refs/heads/" + _current(git, branch)
     git.env.update(GIT_ALLOW_PROTOCOL=protocol, GIT_SSH_COMMAND="ssh -o BatchMode=yes",
                    GCM_INTERACTIVE="Never", SSH_ASKPASS_REQUIRE="never")
     command = [*git.command, "-c", f"remote.{remote}.mirror=false", "-c", "credential.interactive=false",
@@ -539,20 +551,21 @@ def pr_status(*workspaces):
     return dict(available=bool(exe), authenticated=bool(exe) and _authenticated(exe))
 
 
-def create_pr(workspace, title, body, base=None, draft=False):
+def create_pr(workspace, title, body, base=None, draft=False, *, expected_branch=None):
     if (not isinstance(title, str) or not title.strip() or not title.isprintable() or len(title) > 512
             or not isinstance(body, str) or "\0" in body or type(draft) is not bool):
         _invalid("Invalid pull request")
     if base is not None:
         _branch(base)
     git = _git(workspace)
+    branch = _current(git, expected_branch)
     exe = _gh_executable(git.root)
     if not exe:
         raise GitOpError(503, "gh_unavailable", "GitHub CLI unavailable")
     if not _authenticated(exe):
         raise GitOpError(409, "gh_auth_required", "GitHub CLI authentication required")
     # An explicit head avoids the CLI's implicit push/fork workflow.
-    args = [exe, "pr", "create", "--head", _current(git), "--title", title, "--body-file", "-"]
+    args = [exe, "pr", "create", "--head", _current(git, branch), "--title", title, "--body-file", "-"]
     if base:
         args += ["--base", base]
     if draft:

@@ -78,17 +78,20 @@ class GitActionRoutes(unittest.TestCase):
             self.assertFalse(self.call("GET", LOCAL + "pr/status", 200)["available"])
         pr = {"url": "https://github.com/example/project/pull/5", "number": 5}
         with patch.object(ops, "create_pr", return_value=pr) as create:
-            self.assertEqual(self.post("pr", title="Title", body="text", draft=True), pr)
-            create.assert_called_once_with(self.repo, title="Title", body="text", draft=True)
+            self.assertEqual(self.post("pr", title="Title", body="text", draft=True, expected_branch="main"), pr)
+            create.assert_called_once_with(self.repo, title="Title", body="text", draft=True, expected_branch="main")
 
     def test_contract_rejects_unknown_fields_paths_methods_and_unregistered_workspaces(self):
         self.fx.start()
         self.post("stage", 404, workspace_id=str(self.fx.root), paths="*")
         for action, args in (("stage", {}), ("unstage", dict(paths=[])), ("discard", dict(paths="*")),
                              ("commit", dict(message="字" * 3000)), ("merge", dict(target_branch="--abort")),
-                             ("push", dict(force=True)), ("push", dict(remote="--force-with-lease")),
-                             ("push", dict(set_upstream="1")), ("pr", dict(title="x", body="ok", draft=1)),
-                             ("pr", dict(body="ok")), ("stage", dict(paths="*", check=False))):
+                             ("merge", {}), ("push", {}), ("pr", dict(title="x", body="ok")),
+                             ("push", dict(force=True, expected_branch="main")),
+                             ("push", dict(remote="--force-with-lease", expected_branch="main")),
+                             ("push", dict(set_upstream="1", expected_branch="main")),
+                             ("pr", dict(title="x", body="ok", draft=1, expected_branch="main")),
+                             ("pr", dict(body="ok", expected_branch="main")), ("stage", dict(paths="*", check=False))):
             self.post(action, 400, **args)
         for path in ("../x", "C:/x", ".env", "sub/x.key", "nested/auth.json", "nul.txt", "dir/../a"):
             self.assertEqual(self.post("stage", 403, paths=[path])["error"], "unsafe_path")
@@ -108,7 +111,9 @@ class GitActionRoutes(unittest.TestCase):
         bare = self.fx.root / "remote.git"
         self.git("init", "--bare", "--template=", str(bare))
         self.git("remote", "add", "origin", str(bare))
-        self.post("push", base=REMOTE, set_upstream=True)
+        for action, args in (("push", {}), ("pr", dict(title="x", body="ok"))):
+            self.assertEqual(self.post(action, 409, REMOTE, expected_branch="old", **args), {"error": "branch_changed"})
+        self.post("push", base=REMOTE, set_upstream=True, expected_branch="main")
         self.assertEqual(self.git("rev-parse", "@{upstream}"), self.git("rev-parse", "HEAD"))
         self.file.write_bytes(b"source")
         self.post("stage", base=REMOTE, paths="*")
@@ -121,14 +126,27 @@ class GitActionRoutes(unittest.TestCase):
         self.file.write_bytes(b"main")
         self.post("stage", base=REMOTE, paths="*")
         self.post("commit", base=REMOTE, message="main")
+        merge = dict(workspace_id=str(linked), source_branch=task["branch"], target_branch="main")
         with peer._exclusive_workspace(self.repo):
-            self.assertEqual(self.post("merge", 409, REMOTE, workspace_id=str(linked))["error"], "thread_busy")
-        conflict = self.post("merge", 409, REMOTE, workspace_id=str(linked), target_branch="main")
+            self.assertEqual(self.post("merge", 409, REMOTE, **merge)["error"], "thread_busy")
+        for changed in (dict(target_branch="old"), dict(source_branch="hyperade/old")):
+            self.assertEqual(self.post("merge", 409, REMOTE, **(merge | changed)), {"error": "branch_changed"})
+        conflict = self.post("merge", 409, REMOTE, **merge)
         self.assertEqual(conflict, {"error": "merge_conflict", "conflicts": [self.file.name]})
-        self.post("merge/abort", base=REMOTE, workspace_id=str(linked))
+        summary = self.call("GET", REMOTE + "summary" + self.fx.query, 200)
+        self.assertTrue(summary["merging"])
+        self.assertEqual(summary["merge_source"], task["branch"])
+        self.post("merge/abort", 400, REMOTE)
+        stale = self.post("merge/abort", 403, REMOTE, source_branch="hyperade/old")
+        self.assertEqual(stale["error"], "merge_not_owned")
+        self.assertEqual(self.call("GET", REMOTE + "summary" + self.fx.query, 200)["merge_source"], task["branch"])
+        with peer._exclusive_workspace(linked):
+            self.assertEqual(self.post("merge/abort", 409, REMOTE, source_branch=task["branch"])["error"], "thread_busy")
+        self.post("merge/abort", base=REMOTE, workspace_id=str(linked), source_branch=task["branch"])
+        self.assertFalse(self.call("GET", REMOTE + "summary" + self.fx.query, 200)["merging"])
         self.assertEqual(self.file.read_bytes(), b"main")
         with patch.object(ops, "push", side_effect=ops.GitOpError(409, "git_auth_required", "private")):
-            self.assertEqual(self.post("push", 409, REMOTE), {"error": "git_auth_required"})
+            self.assertEqual(self.post("push", 409, REMOTE, expected_branch="main"), {"error": "git_auth_required"})
         with patch.object(ops, "pr_status", return_value={"available": False, "authenticated": False}):
             self.assertFalse(self.call("GET", REMOTE + "pr/status" + self.fx.query, 200)["available"])
         with patch.object(server, "borrowed", True), patch("hyperade_protocol.listeners.tailnet_ipv4"), \
@@ -182,11 +200,12 @@ class GitActionRoutes(unittest.TestCase):
             self.post("stage", workspace_id=str(linked), paths=["new"])
             self.post("commit", workspace_id=str(linked), message="task")
             with app._exclusive_workspace(linked):
-                self.assertEqual(self.post("merge", 409, workspace_id=str(linked))["error"], "thread_busy")
+                self.assertEqual(self.post("merge", 409, workspace_id=str(linked), target_branch="main")["error"],
+                                 "thread_busy")
                 self.assertEqual(app._checkpoint_writes, {linked})
             with app._exclusive_workspaces((linked, self.repo, linked)):
                 self.assertEqual(app._checkpoint_writes, {self.repo})
-            self.post("merge", workspace_id=str(linked))
+            self.post("merge", workspace_id=str(linked), target_branch="main")
             self.assertFalse(app._checkpoint_writes)
             self.assertEqual((self.repo / "new").read_bytes(), b"task")
 
