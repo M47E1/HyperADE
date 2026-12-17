@@ -1,4 +1,3 @@
-import { t as tx, useScope } from '../i18n/settings';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { getState, mutateTheme, useStore } from '../state';
@@ -6,7 +5,6 @@ import { getState, mutateTheme, useStore } from '../state';
 export default function InlineDescription({ descKey, fallback, close }: {
   descKey: string; fallback: string; close: () => void;
 }) {
-  useScope();
   const epoch = useStore(state => state.epoch);
   const [draft, setDraft] = useState(() => getState().theme.agent_descriptions?.[descKey] ?? '');
   const [error, setError] = useState('');
@@ -20,7 +18,7 @@ export default function InlineDescription({ descKey, fallback, close }: {
     if (cancelled.current || committing.current) return;
     const next = draft.trim();
     if (next === (getState().theme.agent_descriptions?.[descKey] ?? '')) { close(); return; }
-    if ([...next].length > 60) { setError(tx('desc.maxLengthError')); return; }
+    if ([...next].length > 60) { setError('描述最多 60 字符。'); return; }
     committing.current = true; setBusy(true); setError('');
     try { await mutateTheme(epoch, () => writeTheme({ agent_descriptions: { [descKey]: next } })); close(); }
     catch (err) { setError(errorText(err)); }
@@ -28,7 +26,7 @@ export default function InlineDescription({ descKey, fallback, close }: {
   }
 
   return <div onClick={event => event.stopPropagation()}>
-    <input ref={input} type="text" aria-label={tx('desc.editAriaLabel')} placeholder={fallback} value={draft} maxLength={120}
+    <input ref={input} type="text" aria-label="编辑 Agent 描述" placeholder={fallback} value={draft} maxLength={120}
       style={{ width: '100%', minWidth: 0 }} readOnly={busy} onInput={event => setDraft(event.currentTarget.value)}
       onBlur={() => void save()} onKeyDown={event => {
         if (event.isComposing || committing.current) return;

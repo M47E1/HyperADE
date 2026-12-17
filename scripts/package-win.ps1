@@ -150,7 +150,6 @@ Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')
 $sprites = Join-Path $stage 'web-dist/theme/sprites'
 if ($Commercial) {
     if (Test-Path -LiteralPath $sprites) { throw 'Commercial packages must not include sprite assets.' }
-    Set-Content -LiteralPath (Join-Path $stage 'edition.txt') -Value 'commercial' -Encoding Ascii
 } else {
     if (-not (Test-Path -LiteralPath $sprites -PathType Container) -or
         @(Get-ChildItem -LiteralPath $sprites -File -Filter '*.webp').Count -ne 28 -or
@@ -179,17 +178,7 @@ if (![IO.Path]::IsPathRooted($desktop)) { throw 'Desktop directory not found.' }
 $icon = Join-Path $PSScriptRoot 'hyperade.ico'
 if (!(Test-Path -LiteralPath $icon -PathType Leaf)) { $icon = $exe }
 $shell = New-Object -ComObject WScript.Shell
-$path = Join-Path $desktop 'HyperADE.lnk'
-$existing = Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-if ($existing -and ($existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
-    Write-Warning 'Existing HyperADE.lnk is not a plain shortcut; leaving it unchanged.'
-    return
-}
-$link = $shell.CreateShortcut($path)
-if ($existing -and ![string]::Equals($link.TargetPath, $exe, [StringComparison]::OrdinalIgnoreCase)) {
-    Write-Warning 'Existing HyperADE.lnk points to another target; leaving it unchanged.'
-    return
-}
+$link = $shell.CreateShortcut((Join-Path $desktop 'HyperADE.lnk'))
 $link.TargetPath = $exe
 $link.WorkingDirectory = $PSScriptRoot
 $link.IconLocation = "$icon,0"
@@ -198,32 +187,6 @@ $link.Save()
 Write-Host 'HyperADE.lnk is ready on your desktop.'
 '@ | Set-Content -LiteralPath (Join-Path $stage 'Create-DesktopShortcut.ps1') -Encoding Ascii
 
-function Write-PackageManifest([string]$Directory, [bool]$IsCommercial) {
-    $root = (Get-Item -LiteralPath $Directory -Force).FullName.TrimEnd([char[]]'\/')
-    $manifest = Join-Path $root 'manifest.json'
-    if (Test-Path -LiteralPath $manifest) { throw "Unexpected existing package manifest: $manifest" }
-    # The file-only manifest can infer parent directories, not empty ones.
-    foreach ($folder in Get-ChildItem -LiteralPath $root -Directory -Recurse -Force | Sort-Object { $_.FullName.Length } -Descending) {
-        if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked package directory: $($folder.FullName)" }
-        if (!(Get-ChildItem -LiteralPath $folder.FullName -Force | Select-Object -First 1)) {
-            [IO.Directory]::Delete($folder.FullName, $false)
-        }
-    }
-    $total = 0L
-    $files = @(foreach ($file in Get-ChildItem -LiteralPath $root -Recurse -File -Force | Sort-Object FullName) {
-        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked package file: $($file.FullName)" }
-        $total += $file.Length
-        [ordered]@{
-            path = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
-            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            size = $file.Length
-        }
-    })
-    $doc = [ordered]@{ commercial = $IsCommercial; file_count = $files.Count; total_bytes = $total; files = $files }
-    [IO.File]::WriteAllText($manifest, ($doc | ConvertTo-Json -Depth 4 -Compress) + "`n", [Text.UTF8Encoding]::new($false))
-}
-
-Write-PackageManifest $stage ([bool]$Commercial)
 $size = (Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum
 if (!$Standalone -and $size -ge 4MB) { throw "Uncompressed Lite package must be smaller than 4 MiB: $size bytes." }
 # Move only this build's staging directory; never delete or merge prior output.

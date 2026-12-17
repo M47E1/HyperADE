@@ -6,17 +6,7 @@ export default defineConfig({
   ...(commercial ? { publicDir: false, plugins: [skipSprites] } : {}),
   build: {
     target: 'es2022',
-    modulePreload: {
-      polyfill: false,
-      resolveDependencies(_filename, deps, { hostId, hostType }) {
-        // index.html already loads the entry and preloads icons. Topology's
-        // static dependencies are also loaded before any of its lazy views.
-        if (hostType !== 'js') return deps;
-        const fromTopology = /^assets\/TopologyView-[\w-]+\.js$/.test(hostId);
-        return deps.filter(dep => !/^assets\/(?:index|icons)-[\w-]+\.js$/.test(dep) &&
-          !(fromTopology && /^assets\/(?:topology-shared|Art|IconsExtra)-[\w-]+\.js$/.test(dep)));
-      },
-    },
+    modulePreload: { polyfill: false },
     outDir: 'dist',
     emptyOutDir: true,
     manifest: true,

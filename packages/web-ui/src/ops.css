@@ -547,36 +547,3 @@ i.war-watermark{display:block;width:220px;background-size:contain;background-rep
 .read-device.sink.is-cloud>span{background:#ffba6b;color:#211408}
 .job-node-tag{flex:none;padding:2px 6px;background:color-mix(in srgb,var(--accent) 16%,var(--panel));color:var(--muted);font:650 9.5px/1 var(--mono);clip-path:var(--chamfer-4);white-space:nowrap}
 :root[data-theme=light] .cmd-compute-tag,:root[data-theme=light] .cmd-ephem-badge{color:#9a5a08}
-
-/* Lazy Drop exchange controls. */
-.drop-exchange-stack{display:flex;flex-direction:column;gap:8px;min-width:0}
-.drop-exchange-stack ul{margin:0;padding:0;list-style:none}
-.drop-exchange-card{padding:10px 12px;background:var(--panel);border:1px solid var(--border,var(--hair));border-radius:8px;min-width:0;overflow-wrap:anywhere}
-.drop-exchange-card time,.drop-share-option,.drop-policy{font-size:12px}
-.drop-exchange-actions :is(button,a),button.drop-share-file{
-  display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:4px 10px;
-  background:var(--card);border:1px solid var(--border,var(--hair));border-radius:6px;font-size:12px;
-}
-.drop-download{color:var(--accent-ink);text-decoration:underline}
-.drop-share-option{padding:5px 0}
-.drop-share-option input{flex:none}
-.drop-exchange-actions button:disabled,.freight .drop-share-file:disabled{opacity:.55;cursor:not-allowed}
-.drop-directory-share{display:flex;justify-content:flex-end;padding:0 var(--log-space) 8px}
-.drop-history-head,.drop-record-tabs{flex-wrap:wrap}
-.drop-record-tabs button{height:auto;min-height:28px;padding:4px 8px}
-.drop-outbox{overflow:auto;overscroll-behavior:contain}
-.drop-clips{flex:none}
-.drop-clips summary{cursor:pointer;font-weight:650}
-.drop-clips[open] summary{margin-bottom:8px}
-.drop-clips textarea{width:100%;min-height:52px;resize:vertical}
-.drop-clip-list{max-height:min(260px,40vh);overflow:auto}
-.drop-clips pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:8rem;overflow:auto;user-select:text}
-.drop-qr svg{display:block;max-width:100%;height:auto;align-self:center;background:#fff}
-.drop-qr code{overflow-wrap:anywhere;user-select:all}
-@media(max-width:890px){
-  .drop-mobile-files{display:grid;gap:6px;list-style:none;margin:0;padding:0}
-  .drop-mobile-files li{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px;background:var(--panel);border:1px solid var(--border,var(--hair));border-radius:8px}
-  .drop-mobile-files li>div:not(.drop-exchange-actions){flex:1;min-width:0;overflow-wrap:anywhere}
-  .drop-mobile-files small{display:block;color:var(--muted)}
-  .drop-mobile-files .drop-exchange-actions{flex-basis:100%}
-}

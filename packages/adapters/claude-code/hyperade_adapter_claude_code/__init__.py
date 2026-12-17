@@ -12,7 +12,6 @@ from hyperade_adapter_base.media import encode_prompt, media_descriptor, prompt_
 from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.process import (bounded_lines, close_process_tree, start_process_group,
                                             terminate_process, windows_command as _windows_command)
-from hyperade_adapter_base.protocol import PartialMessage, TurnContent, TurnMeta, safe_text, turn_meta
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import LINE_LIMIT, Projection, blocks, frame, obj, offset, stamp, title, workspace
 @dataclass
@@ -28,9 +27,9 @@ class _Turn:
     done: Event = field(default_factory=Event)
     ready: Event = field(default_factory=Event)
     reply: list[str] = field(default_factory=list)
-    partial: PartialMessage = field(default_factory=PartialMessage)
-    content: TurnContent = field(default_factory=TurnContent)
-    meta: TurnMeta = field(default_factory=dict)
+    partial: dict[int, list[str]] = field(default_factory=dict)
+    block: int | None = None
+    message_id: str | None = None
 
 class ClaudeCodeAdapter:
     id, display_name = "claude-code", "Claude Code"
@@ -74,15 +73,16 @@ class ClaudeCodeAdapter:
             return list(self._workspaces(self._merged(disk)).values())
     @staticmethod
     def _view(row):
-        return dict({key: value for key, value in row.items() if key not in ("cwd", "messages")},
-                    workspace_id=(workspace(row["cwd"]) or {}).get("id"))
+        item = {key: value for key, value in row.items() if key not in ("cwd", "messages")}
+        item["workspace_id"] = (workspace(row["cwd"]) or {}).get("id")
+        return item
     def list_threads(self, *, cursor=None, limit=40):
         start, disk = offset(cursor, limit), self._disk.read()
         with self._lock:
             rows = sorted(self._merged(disk).values(), key=lambda r: (r["updated_at"], r["id"]), reverse=True)
-            end = min(start + limit, len(rows))
-            return {"threads": [self._view(row) for row in rows[start:end]],
-                    "next_cursor": str(end) if end < len(rows) else None, "has_more": end < len(rows)}
+            page = [self._view(row) for row in rows[start:start + limit]]
+        end = start + len(page)
+        return {"threads": page, "next_cursor": str(end) if end < len(rows) else None, "has_more": end < len(rows)}
     def thread_key(self, thread_id):
         with self._lock:
             sid = self._aliases.get(thread_id, thread_id)
@@ -94,8 +94,8 @@ class ClaudeCodeAdapter:
             if row is None:
                 raise AdapterError(404, "not_found", "Claude Code session not found")
             view = dict(self._view(row), messages=deepcopy(row["messages"]))
-            if (run := self._active.get(row["id"])) and (run.reply or run.content.blocks):
-                view["messages"].append(run.content.message("".join(run.reply), run.meta))
+            if (run := self._active.get(row["id"])) and run.reply:
+                view["messages"].append({"role": "assistant", "text": "".join(run.reply)})
             return view
     def _command(self, key, resume, req):
         exe = require_launch_executable(self._cli if not self._closed else None, self._explicit_cli,
@@ -111,13 +111,17 @@ class ClaudeCodeAdapter:
     def start_turn(self, req: TurnRequest):
         if not isinstance(req.prompt, str) or not req.prompt.strip():
             raise AdapterError(400, "invalid_request", "A nonblank prompt is required")
-        if len(req.attachments) > 8: raise AdapterError(400, "invalid_request", "Too many attachments")
-        prompt = encode_prompt(prompt_with_files(req.prompt, [media_descriptor(p)["path"] for p in req.attachments]))
+        if len(req.attachments) > 8:
+            raise AdapterError(400, "invalid_request", "Too many attachments")
+        paths = [media_descriptor(part)["path"] for part in req.attachments]
+        prompt = encode_prompt(prompt_with_files(req.prompt, paths))
         disk = self._disk.read()
-        with self._submit: return self._start(req, disk, prompt)
+        with self._submit:
+            return self._start(req, disk, prompt)
     def _start(self, req, disk, prompt):
         with self._lock:
-            if req.request_id and (cached := self._ledger.get(req.request_id)) is not None:
+            cached = self._ledger.get(req.request_id) if req.request_id else None
+            if cached is not None:
                 return dict(cached)
             resume = self._aliases.get(req.thread_id, req.thread_id)
             key = resume if resume is not None else str(uuid4())
@@ -127,9 +131,10 @@ class ClaudeCodeAdapter:
             previous = rows.get(key, {})
             cwd = previous.get("cwd") or self._default
             if req.workspace_id is not None:
-                selected = self._workspaces(rows).get(req.workspace_id)
-                if selected is None: raise AdapterError(404, "not_found", "Claude Code workspace not found")
-                cwd = selected["path"]
+                try:
+                    cwd = self._workspaces(rows)[req.workspace_id]["path"]
+                except KeyError as exc:
+                    raise AdapterError(404, "not_found", "Claude Code workspace not found") from exc
             row = {"id": key, "title": previous.get("title") or title(req.prompt), "cwd": cwd,
                    "running": True, "updated_at": stamp(), "messages": previous.get("messages", [])[-127:] +
                    [{"role": "user", "text": req.prompt}]}
@@ -145,7 +150,8 @@ class ClaudeCodeAdapter:
                 self._recent[key] = row
                 reply = {"accepted": True, "status": "running", "thread_id": key,
                          "turn_id": run.turn_id, "request_id": req.request_id}
-                if req.request_id: self._ledger.put(req.request_id, reply)
+                if req.request_id:
+                    self._ledger.put(req.request_id, reply)
                 self._emit(run, "turn.started")
                 Thread(target=self._read, args=(run, prompt), daemon=True).start()
                 return dict(reply)
@@ -159,16 +165,19 @@ class ClaudeCodeAdapter:
             raise AdapterError(503, "unavailable", "Claude Code CLI is unavailable")
         raise AdapterError(409, "conflict", "A turn is already running on this session")
     def _emit(self, run, kind, **payload):
-        self._hub.publish(kind, dict(request_id=run.request_id, initial_thread_id=run.initial, turn_id=run.turn_id,
-                                     **payload), thread_id=run.thread["id"])
+        self._hub.publish(kind, {"request_id": run.request_id, "initial_thread_id": run.initial,
+                                 "turn_id": run.turn_id, **payload},
+                          thread_id=run.thread["id"])
     def _identify(self, run, key):
         old = run.thread["id"]
-        if not isinstance(key, str) or not key.strip() or key == old: return
+        if not isinstance(key, str) or not key.strip() or key == old:
+            return
         if key in self._active or key in self._aliases:
             raise ValueError("Conflicting CLI session id")
         self._aliases = {alias: key if target == old else target for alias, target in self._aliases.items()}
         self._aliases[old] = key
-        self._active[key], self._recent[key] = self._active.pop(old), self._recent.pop(old)
+        self._active[key] = self._active.pop(old)
+        self._recent[key] = self._recent.pop(old)
         run.thread["id"] = key
         self._emit(run, "thread.updated")
     def _delta(self, run, text):
@@ -176,64 +185,54 @@ class ClaudeCodeAdapter:
             run.reply.append(text)
             run.thread["updated_at"] = stamp()
             self._emit(run, "turn.delta", text=text)
-            self._block(run, {"kind": "text", "text": safe_text(text)})
-    def _block(self, run, block):
-        run.content.publish(self._hub, run.thread["id"], run.turn_id, block)
-    def _tool(self, run, part):
-        self._block(run, run.content.native_tool_snapshot(part))
     def _frame(self, run, row):
-        kind, top = row.get("type"), not row.get("parent_tool_use_id")
+        kind = row.get("type")
         if kind == "result" or kind == "system" and row.get("subtype") == "init":
-            sid = row.get("session_id")
-            self._identify(run, sid)
-            if run.model is None and isinstance(row.get("model"), str): run.model = row["model"]
-            if isinstance(sid, str) and sid: run.ready.set()
+            self._identify(run, row.get("session_id"))
+            if run.model is None and isinstance(row.get("model"), str):
+                run.model = row["model"]
+            if isinstance(row.get("session_id"), str) and row["session_id"]:
+                run.ready.set()
         if kind == "stream_event":
             event = obj(row.get("event"))
             subtype, index = event.get("type"), event.get("index", 0)
             if subtype == "message_start":
-                message = obj(event.get("message"))
-                run.partial.begin(message.get("id"), top_level=top)
-                if top and isinstance(message.get("model"), str): run.model = message["model"]
-            elif type(index) is int:
-                part = obj(event.get("content_block" if subtype == "content_block_start" else "delta"))
-                if subtype in ("content_block_start", "content_block_delta") and part.get("type") in ("text", "text_delta"):
-                    self._delta(run, run.partial.text_delta(index, part.get("text")))
-                elif top and part.get("type") in ("thinking", "thinking_delta"):
-                    run.partial.thought_delta(index, part.get("thinking"))
-                elif top and subtype == "content_block_stop":
-                    self._block(run, run.partial.finish_thought(index))
-                elif top and subtype == "content_block_start":
-                    self._tool(run, part)
-        elif kind in ("assistant", "user"):
+                run.partial.clear()
+                run.block = None
+                run.message_id = obj(event.get("message")).get("id")
+            elif type(index) is int and subtype in ("content_block_start", "content_block_delta"):
+                part = obj(event.get("content_block" if subtype.endswith("start") else "delta"))
+                if part.get("type") in ("text", "text_delta") and isinstance(text := part.get("text"), str):
+                    run.block = index
+                    run.partial.setdefault(index, []).append(text)
+                    self._delta(run, text)
+        elif kind == "assistant":
             message = obj(row.get("message"))
-            mid, content, pending = message.get("id"), message.get("content"), run.partial.message_id
-            if top and isinstance(content, list):
-                for part in content:
-                    part = obj(part)
-                    if part.get("type") == "thinking" and kind == "assistant":
-                        self._block(run, run.partial.thought(mid or run.partial.thought_message_id, part.get("thinking")))
-                    else: self._tool(run, part)
-            if kind == "assistant":
-                for index, text in blocks(content):
-                    self._delta(run, run.partial.text_suffix(index, text, single=isinstance(content, list) and len(content) == 1,
-                                                             matches=top and (not pending or mid in (pending, None))))
-        elif kind == "result":
-            usage = obj(row.get("usage"))
-            run.meta = turn_meta(model=run.model, effort=run.effort, duration_ms=row.get("duration_ms"),
-                                 input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"))
-            if not row.get("is_error") and not run.reply: self._delta(run, row.get("result"))
+            match = not row.get("parent_tool_use_id") and (not run.message_id or message.get("id") in (run.message_id, None))
+            content = message.get("content")
+            for index, text in blocks(content):
+                if isinstance(content, list) and len(content) == 1 and run.block is not None:
+                    index = run.block
+                prefix = "".join(run.partial.get(index, ())) if match else ""
+                if text.startswith(prefix):
+                    self._delta(run, text[len(prefix):])
+                    if prefix:
+                        run.partial[index] = [text]
+        elif kind == "result" and not row.get("is_error") and not run.reply:
+            self._delta(run, row.get("result"))
     def _read(self, run, prompt):
         child, error, input_failed = run.process, None, Event()
         def write():
             try:
-                with child.stdin as pipe: pipe.write(prompt)
+                with child.stdin:
+                    child.stdin.write(prompt)
             except (OSError, ValueError):
                 input_failed.set()
         def drain():
             try:
-                with child.stderr as pipe:
-                    while pipe.read(4096): pass
+                with child.stderr:
+                    while child.stderr.read(4096):
+                        pass
             except OSError:
                 pass
         writer = Thread(target=write, daemon=True)
@@ -265,21 +264,24 @@ class ClaudeCodeAdapter:
     def _finish(self, run, error, *, cancelled=False):
         with self._lock:
             key = run.thread["id"]
-            if self._active.get(key) is not run or run.cancelled != cancelled: return
+            if self._active.get(key) is not run or run.cancelled != cancelled:
+                return
             self._active.pop(key)
             text = "".join(run.reply)
-            meta = run.meta or turn_meta(model=run.model, effort=run.effort)
-            if text or run.content.blocks:
-                run.thread["messages"].append(run.content.message(text, meta))
+            if text:
+                run.thread["messages"].append({"role": "assistant", "text": text})
             run.thread.update(running=False, updated_at=stamp())
             self._recent[key] = self._recent.pop(key)
             for old in list(self._recent)[:-128]:
-                if old not in self._active: self._recent.pop(old)
+                if old not in self._active:
+                    self._recent.pop(old)
             self._aliases = {alias: target for alias, target in self._aliases.items() if target in self._recent}
-            if meta: self._hub.publish("turn.metrics", {"turn_id": run.turn_id, "meta": meta}, thread_id=key)
-            if error: self._emit(run, "turn.failed", error=error, cancelled=cancelled)
-            else: self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
-            for flag in (run.done, run.ready): flag.set()
+            if error:
+                self._emit(run, "turn.failed", error=error, cancelled=cancelled)
+            else:
+                self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
+            run.done.set()
+            run.ready.set()
     def _cancel(self, run, *, restart=False):
         stopped = False
         try:
@@ -318,7 +320,8 @@ class ClaudeCodeAdapter:
         return self._hub.stream(since_seq=since_seq)
     def close(self):
         with self._lock:
-            if self._closed: return
+            if self._closed:
+                return
             self._closed = True
             runs = list(self._active.values())
             stopping = [run for run in runs if not run.cancelled]

@@ -9,7 +9,6 @@ import stat
 import subprocess
 import tempfile
 import threading
-import zipfile
 from pathlib import Path
 from time import monotonic, time
 from urllib.error import HTTPError, URLError
@@ -30,8 +29,6 @@ _VERSION = re.compile(
     r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
     re.ASCII)
 _SUM = re.compile(r"([0-9a-fA-F]{64})[ \t]+\*?([A-Za-z0-9.+_-]+)", re.ASCII)
-_SPRITE = re.compile(r"(?:^|/)theme/sprites/.*\.webp\Z", re.IGNORECASE | re.DOTALL)
-_MANUAL = "请从发布页手动升级到同一发行版。商业版不能使用标准安装包。"
 
 
 def parse_semver(value):
@@ -130,91 +127,6 @@ def _overlap(a, b):
     return a.is_relative_to(b) or b.is_relative_to(a)
 
 
-def _plain_file(path):
-    info = path.lstat()
-    return stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400
-
-
-def _manifest_commercial(stream):
-    try:
-        doc = json.loads(stream.read().decode("utf-8"))
-        if isinstance(doc, dict) and type(doc.get("commercial")) is bool:
-            return doc["commercial"]
-    except (ValueError, RecursionError):
-        pass
-    return None
-
-
-def _distribution(root):
-    """Recognize commercial packages, including legacy builds with no sprites."""
-    def has_sprite(folder):
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if entry.is_symlink() or getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400:
-                    raise ValueError("linked_sprite_path")
-                if (has_sprite(entry.path) if entry.is_dir() else entry.name.casefold().endswith(".webp")):
-                    return True
-        return False
-
-    try:
-        _plain_directory(root)
-        manifest = root / "manifest.json"
-        try:
-            if _plain_file(manifest):
-                with manifest.open("rb") as stream:
-                    declared = _manifest_commercial(stream)
-                if declared is not None:
-                    return "commercial" if declared else "standard"
-        except OSError:
-            pass  # Older packages use the marker and sprite heuristic below.
-        marker = root / "edition.txt"
-        try:
-            plain = _plain_file(marker)
-        except FileNotFoundError:
-            plain = None
-        if plain is not None:
-            if plain:
-                with marker.open("rb") as stream:
-                    data = stream.read(33)
-                    if len(data) <= 32 and data.strip() == b"commercial":
-                        return "commercial"
-            return "unknown"
-        web = root / "web-dist"
-        _plain_directory(web)
-        sprites = web / "theme" / "sprites"
-        try:
-            _plain_directory(sprites)
-        except FileNotFoundError:
-            return "commercial"
-        return "standard" if has_sprite(sprites) else "commercial"
-    except (OSError, ValueError, RecursionError):
-        return "unknown"
-
-
-def _verify_commercial_zip(path, variant):
-    root = "hyperade-win-x64-commercial" + ("-full" if variant == "Full" else "")
-    try:
-        with zipfile.ZipFile(path) as archive:
-            markers = []
-            for item in archive.infolist():
-                name = item.filename.replace("\\", "/")
-                if _SPRITE.search(name):
-                    raise ValueError("commercial_update_contains_sprites")
-                if name.casefold() == f"{root}/edition.txt":
-                    markers.append(item)
-                if name.casefold() == f"{root}/manifest.json":
-                    with archive.open(item) as stream:
-                        if _manifest_commercial(stream) is False:
-                            raise ValueError("commercial_update_manifest_conflict")
-            if len(markers) == 1 and markers[0].file_size <= 32:
-                with archive.open(markers[0]) as stream:
-                    if stream.read(33).strip() == b"commercial":
-                        return
-    except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as exc:
-        raise ValueError("invalid_commercial_update_archive") from exc
-    raise ValueError("commercial_update_edition_missing_or_invalid")
-
-
 class UpdateManager:
     def __init__(self, hub_data, *, root=None, stage=None):
         base = Path(__file__).resolve().parents[2]
@@ -257,14 +169,15 @@ class UpdateManager:
     def check(self, *, force=False, announce=None):
         with self._lock:
             mode, variant = self._deployment()
-            edition = _distribution(self.root) if variant else None
             now = monotonic()
-            if (self._cached is not None and now - self._at < (5 if force else CACHE_TTL)
-                    and (mode, variant, edition) == tuple(self._cached[k] for k in ("deployment_mode", "variant", "edition"))):
-                return dict(self._cached, cached=True)
+            if self._cached is not None and now - self._at < (5 if force else CACHE_TTL):
+                info = dict(self._cached, cached=True)
+                if (mode, variant) != (info["deployment_mode"], info["variant"]):
+                    info.update(deployment_mode=mode, variant=variant, asset=None, sha256_status="unavailable")
+                return info
             result = dict(status="ok", current_version=__version__, latest_version=None,
                           update_available=False, deployment_mode=mode, variant=variant, asset=None,
-                          edition=edition, sha256_status="unavailable", checked_at=int(time()), cached=False)
+                          sha256_status="unavailable", checked_at=int(time()), cached=False)
             self._offer = None
             try:
                 raw = json.loads(_fetch(LATEST, 512 << 10))
@@ -279,22 +192,17 @@ class UpdateManager:
                 result.update(latest_version=latest, update_available=is_newer_version(latest),
                               release_url=RELEASES + "/tag/" + quote(tag, safe=".-"),
                               release_notes=notes[:2400].strip() if isinstance(notes, str) else "")
-                manual_only = edition == "unknown" or (edition == "commercial" and mode == "installer")
-                if variant and not manual_only:
-                    channel = "commercial-" if edition == "commercial" else ""
+                if variant:
                     filename = (f"HyperADE-{latest}-win-x64-{variant}-Setup.exe" if mode == "installer"
-                                else f"HyperADE-{tag}-win-x64-{channel}{variant.lower()}.zip")
+                                else f"HyperADE-{tag}-win-x64-{variant.lower()}.zip")
                     manifest = self._asset(raw.get("assets"), tag, MANIFEST, 1 << 20)
                     artifact = self._asset(raw.get("assets"), tag, filename, MAX_ASSET)
                     if manifest and artifact and result["update_available"]:
-                        self._offer = mode, variant, edition, latest, artifact, manifest
+                        self._offer = mode, variant, latest, artifact, manifest
                         result.update(asset={"name": filename, "size": artifact["size"]},
                                       sha256_status="manifest_available")
                     elif result["update_available"]:
                         result["sha256_status"] = "missing_manifest" if not manifest else "missing_asset"
-                if result["update_available"] and (manual_only or (edition == "commercial" and not result["asset"])):
-                    result["sha256_status"] = "manual_update_required"
-                    result["release_notes"] = (_MANUAL + "\n\n" + result["release_notes"]).rstrip()
             except HTTPError as exc:
                 result["status"] = "rate_limited" if exc.code in (403, 429) else "error"
                 exc.close()
@@ -315,14 +223,9 @@ class UpdateManager:
             raise ValueError("source_update_manual_only")
         if not is_newer_version(target) or not self.stage:
             raise ValueError("invalid_update_version")
-        edition = _distribution(self.root) if variant else None
-        if edition == "unknown" or (edition == "commercial" and mode == "installer"):
-            raise ValueError("manual_update_required")
         with self._lock:
             offer = self._offer if monotonic() - self._at < CACHE_TTL else None
-        if not offer or offer[:4] != (mode, variant, edition, target):
-            if edition == "commercial":
-                raise ValueError("manual_update_required")
+        if not offer or offer[:3] != (mode, variant, target):
             raise ValueError("check_update_first")
         if not self._apply.acquire(blocking=False):
             raise ValueError("update_busy")
@@ -332,7 +235,7 @@ class UpdateManager:
             self._apply.release()
 
     def _stage_offer(self, offer, progress):
-        mode, variant, edition, target, artifact, manifest = offer
+        mode, variant, target, artifact, manifest = offer
         stage = self.stage
         root, staged = self.root.resolve(), stage.resolve()
         if _overlap(staged, self.hub_data) or _overlap(staged, root) or _overlap(root, self.hub_data):
@@ -365,8 +268,6 @@ class UpdateManager:
             progress("verifying", 100)
             if not hmac.compare_digest(actual, expected):
                 raise ValueError("update_checksum_mismatch")
-            if edition == "commercial":
-                _verify_commercial_zip(file_path, variant)
             progress("verified", 100)
             return dict(status="ready_for_shell", version=target, mode=mode, variant=variant,
                         stage=folder.name, artifact_name=artifact["name"], sha256=expected)

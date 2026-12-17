@@ -1,4 +1,3 @@
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -49,29 +48,3 @@ class AgentDescriptionTests(unittest.TestCase):
         updated = self.store.preferences({"agent_descriptions": {"node0:codex": "", "codex": "new"}})
         self.assertEqual(len(updated["agent_descriptions"]), 64)
         self.assertEqual(updated["agent_descriptions"]["codex"], "new")
-
-    def test_locale_persists_across_unrelated_patches_and_reloads(self):
-        self.assertEqual(self.store.preferences()["locale"], "auto")
-        for locale in ("zh-CN", "en", "auto"):
-            with self.subTest(locale=locale):
-                self.assertEqual(self.store.preferences({"locale": locale})["locale"], locale)
-                self.store.preferences({"agent_descriptions": {"codex": "有效描述"}})
-                saved = json.loads((self.root / "config.json").read_text(encoding="utf-8"))
-                if locale == "auto":
-                    self.assertNotIn("locale", saved)
-                else:
-                    self.assertEqual(saved["locale"], locale)
-                self.assertEqual(ThemeStore(self.root).preferences()["locale"], locale)
-
-    def test_legacy_config_without_locale_defaults_to_auto(self):
-        config = self.root / "config.json"
-        for old in ({"preset": "light"}, {"preset": "light", "_wallpaper_schema": 1}):
-            with self.subTest(old=old):
-                config.write_text(json.dumps(old), encoding="utf-8")
-                theme = ThemeStore(self.root).preferences()
-                self.assertEqual((theme["locale"], theme["preset"]), ("auto", "light"))
-                self.assertEqual(json.loads(config.read_text(encoding="utf-8")), old)
-                self.assertEqual(ThemeStore(self.root).preferences({"preset": "geek"})["locale"], "auto")
-                self.assertNotIn("locale", json.loads(config.read_text(encoding="utf-8")))
-                reloaded = ThemeStore(self.root).preferences()
-                self.assertEqual((reloaded["locale"], reloaded["preset"]), ("auto", "geek"))

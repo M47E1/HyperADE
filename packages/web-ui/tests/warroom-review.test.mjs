@@ -43,8 +43,8 @@ test('node presence ignores cached adapter health; Drop defaults to a remote and
   await state.refreshMesh();
   const peer = state.getState().nodes[1];
   assert.equal(state.nodeIsOnline(peer), false);
-  assert.equal(state.nodeAvailability(peer), 'Unknown');
-  assert.equal(state.nodeAvailability({ ...peer, online: false }), 'Offline');
+  assert.equal(state.nodeAvailability(peer), '状态未知');
+  assert.equal(state.nodeAvailability({ ...peer, online: false }), '离线');
   assert.equal(state.telemetry(state.getState()).online, 1);
   assert.equal(state.getState().dropNode, 'peer');
   state.selectDrop('local');
@@ -306,7 +306,7 @@ test('AgentCard returns its flex card directly for both idle and running agents'
   }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
-    return "import { t } from './i18n'; import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
+    return "import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
       + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), useState = value => [value, () => {}], openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
       + agent.getText(tree);
   }));
@@ -317,11 +317,11 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     assert.equal(card.type.name, 'Card');
     assert.equal(card.props.id, 'local/codex');
     assert.equal(card.props.active, active);
-    assert.equal(card.props.status, active ? 'Working' : 'Ready');
-    assert.equal(card.props.sub, 'OpenAI · Code Execution Terminal');
-    assert.equal(card.props.extra.props['aria-label'], 'Edit description');
-    for (const [probe_status, label] of [['needs_login', 'Needs login'], ['error', 'Start error'],
-      ['not_installed', 'Not installed'], ['unverified', 'Checking']]) {
+    assert.equal(card.props.status, active ? '工作中' : '已连通');
+    assert.equal(card.props.sub, 'OpenAI · 代码执行终端');
+    assert.equal(card.props.extra.props['aria-label'], '编辑描述');
+    for (const [probe_status, label] of [['needs_login', '待登录'], ['error', '启动异常'],
+      ['not_installed', '未安装'], ['unverified', '检测中']]) {
       assert.equal(AgentCard({ node, agent: { ...agent, probe_status }, active, code: 'A.01', demo: false }).props.status, label);
     }
   }
@@ -369,12 +369,12 @@ test('desktop topology keeps the remaining Patch Bay rows content-sized', async 
 test('Commander labels engine and machine separately and highlights all three machine controls', async () => {
   const src = await readFile(new URL('../src/views/CommanderView.tsx', import.meta.url), 'utf8');
   const declarations = await layoutDeclarations(['ops.css']);
-  assert.match(src, /cmd-switch-label[^>]*>\{tx\('cmd\.engine'\)\}</);
-  assert.match(src, /cmd-switch-label[^>]*>\{tx\('cmd\.host'\)\}</);
+  assert.match(src, /cmd-switch-label[^>]*>引擎</);
+  assert.match(src, /cmd-switch-label[^>]*>机器</);
   assert.match(src, /cmd-host-single" aria-current="true" data-online=/);
   assert.match(src, /roster\.length === 2 \? <SegmentedSwitch kind="host"/);
   assert.match(src, /cmd-pill-strip is-host[\s\S]*aria-pressed=\{row\.id === node\.id\}/);
-  assert.match(src, /cmd-add-host[\s\S]*?cmd\.addHostTitle/);
+  assert.match(src, /cmd-add-host[\s\S]*?接入设备/);
   assert.equal(declarations('.cmd-host-switch')['--thumb'], 'var(--host-fill)');
   assert.equal(declarations('.cmd-host-single').background, 'var(--host-fill)');
   assert.equal(declarations('.cmd-pill-strip.is-host button[aria-pressed=true]').background, 'var(--host-fill)');
@@ -438,7 +438,7 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
   const probeUrl = dataModule('export const probeAgent = globalThis.__reviewProbe.probeAgent;');
   const { ProbeButton } = await import(await moduleUrl('UnitCards.tsx', { 'preact/jsx-runtime': jsx, './types': typesUrl }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    return "import { t } from './i18n'; import { probeLabel } from './types';\n"
+    return "import { probeLabel } from './types';\n"
       + 'const {useState,useRef,useLayoutEffect,errorText,ScanLine}=globalThis.__reviewProbe;\n'
       + tree.statements.filter(node => ['ProbeButton', 'AgentProbe'].includes(node.name?.text)).map(node => node.getText(tree)).join('\n')
         .replace("'./views/setupApi'", JSON.stringify(probeUrl));
@@ -470,7 +470,7 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
   assert.equal(render(b).status, undefined);
   calls[1].resolve({ probe_status: 'ready', latency_ms: 120 });
   await runEffect();
-  assert.equal(render(b).status, 'Ready · 120ms');
+  assert.equal(render(b).status, '已连通 · 120ms');
   assert.equal(render(c).status, undefined);
   render(c).click();
   await runEffect();

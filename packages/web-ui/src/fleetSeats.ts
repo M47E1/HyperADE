@@ -1,4 +1,3 @@
-import { t } from './i18n';
 import type { MeshAdapter, MeshNode } from './types';
 
 export type FleetNodeLike = Pick<MeshNode, 'id' | 'name' | 'kind' | 'transport' | 'capabilities' | 'online' | 'rtt_ms' | 'compute' | 'ephemeral' | 'drop_enabled'> & {
@@ -124,11 +123,11 @@ export function formatTtl(expiresAt?: string, nowMs = Date.now()): string {
   if (!expiresAt) return '';
   const diffS = Math.floor((Date.parse(expiresAt) - nowMs) / 1000);
   if (!Number.isFinite(diffS)) return '';
-  if (diffS <= 0) return t('ttl.expired');
+  if (diffS <= 0) return '已到期';
   const h = Math.floor(diffS / 3600);
   const m = Math.floor((diffS % 3600) / 60);
-  if (h > 0) return t('ttl.hoursMinutes', { hours: h, minutes: String(m).padStart(2, '0') });
-  return m > 0 ? t('ttl.minutes', { minutes: m }) : t('ttl.underOneMinute');
+  if (h > 0) return `剩余 ${h}h${String(m).padStart(2, '0')}m`;
+  return m > 0 ? `剩余 ${m}m` : '剩余 <1m';
 }
 
 export function agentDensityMode(node: Pick<FleetNodeLike, 'adapters' | 'capabilities' | 'compute' | 'kind' | 'transport' | 'ephemeral'>): DensityMode {

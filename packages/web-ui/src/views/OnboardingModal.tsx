@@ -1,24 +1,16 @@
-import { t as tx, useScope } from '../i18n/modals';
 import { useEffect, useState } from 'preact/hooks';
-import { t, useLocale } from '../i18n';
 import { createDesktopShortcut, isNative } from '../native';
 import { useStore } from '../state';
-import { agentDisplay, commercial, probeLabel } from '../types';
+import { agentDisplay, probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
-import { useQuickPreferences } from './quickPrefs';
 import './onboarding.css';
 
-const steps = () => [tx('onboard.stepLocalAgent'), tx('onboard.stepComputePair'), tx('onboard.stepDesktop')];
+const steps = ['本机 Agent', '算力与配对', '桌面集成'];
 
 export default function OnboardingModal({ open, onComplete, onAddCompute, onOpenPair }: {
   open: boolean; onComplete: () => void; onAddCompute: () => void; onOpenPair: () => void;
 }) {
-  useScope();
   const local = useStore(state => state.nodes.find(node => node.transport === 'loopback'));
-  const theme = useStore(state => state.theme);
-  const themeLoaded = useStore(state => state.themeLoaded);
-  const locale = useLocale();
-  const { savingPreference, preferenceError, changePreference } = useQuickPreferences();
   const [step, setStep] = useState(0);
   const [shortcut, setShortcut] = useState<{ ok: boolean; message: string }>();
   const [creating, setCreating] = useState(false);
@@ -33,12 +25,12 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
     };
     window.addEventListener('hyperade:shortcut', receive);
     const timeout = window.setTimeout(() => {
-      setShortcut({ ok: false, message: tx('onboard.shortcutTimeout') });
+      setShortcut({ ok: false, message: '未收到桌面端确认，可稍后在设置中重试。' });
       setCreating(false);
     }, 5000);
     try { createDesktopShortcut(); }
     catch {
-      setShortcut({ ok: false, message: tx('onboard.shortcutUnreachable') });
+      setShortcut({ ok: false, message: '未能联系桌面端，可稍后在设置中重试。' });
       setCreating(false);
     }
     return () => {
@@ -50,61 +42,46 @@ export default function OnboardingModal({ open, onComplete, onAddCompute, onOpen
   if (!open) return null;
 
   const optional = (action: () => void) => { setStep(2); action(); };
-  return <Modal title={tx('onboard.title')} close={onComplete}>
+  return <Modal title="欢迎使用 HyperADE" close={onComplete}>
     <div class="stack onboarding">
-      <ol class="onboarding-steps" aria-label={tx('onboard.progressAria')}>
-        {steps().map((name, index) => <li key={index} aria-current={step === index ? 'step' : undefined}>
+      <ol class="onboarding-steps" aria-label="向导进度">
+        {steps.map((name, index) => <li key={name} aria-current={step === index ? 'step' : undefined}>
           {index + 1}. {name}
         </li>)}
       </ol>
       {step === 0 && <div class="stack">
-        <h3>{tx('onboard.confirmAgentTitle')}</h3>
-        <div class="row wrap onboarding-quickbar">
-          <div class="onboarding-languages" role="group" aria-label={t('settings.language')}>
-            {(['en', 'zh-CN'] as const).map(option => <button type="button" key={option}
-              aria-label={t(option === 'en' ? 'topbar.switchToEn' : 'topbar.switchToZh')}
-              aria-pressed={locale === option} disabled={!themeLoaded || savingPreference}
-              onClick={() => {
-                if (theme.locale !== option) void changePreference({ locale: option });
-              }}>{option === 'en' ? 'EN' : t('settings.languageZhCN')}</button>)}
-          </div>
-          {!commercial && <button type="button" aria-pressed={!theme.sprite_enabled} disabled={!themeLoaded || savingPreference}
-            onClick={() => void changePreference({ sprite_enabled: !theme.sprite_enabled })}>
-            {t('settings.minimalPortrait')}
-          </button>}
-        </div>
-        {preferenceError && <Notice error>{preferenceError}</Notice>}
+        <h3>确认本机 Agent</h3>
         {local?.adapters.length ? <ul class="onboarding-agents">
           {local.adapters.map(agent => <li key={agent.id} class="row spread">
             <span>{agentDisplay(agent.id, agent.display_name)}</span>
-            <span class="badge">{agent.probe_status ? probeLabel(agent.probe_status) : agent.online ? tx('onboard.statusOnline') : tx('onboard.statusNotReady')}</span>
+            <span class="badge">{agent.probe_status ? probeLabel[agent.probe_status] : agent.online ? '在线' : '未就绪'}</span>
           </li>)}
-        </ul> : <p>{tx('onboard.noAgentFound')}</p>}
+        </ul> : <p>暂未检测到本机 Agent。可以先进入，稍后在「设置 → Agent 与 ACP」重新检测。</p>}
       </div>}
       {step === 1 && <div class="stack">
-        <h3>{tx('onboard.computePairTitle')}</h3>
-        <p>{tx('onboard.computePairDesc')}</p>
+        <h3>按需添加算力或跨机配对</h3>
+        <p>默认不添加任何算力槽位。现在可以直接下一步，也可稍后从顶栏「+ 添加」接入。</p>
         <div class="row wrap">
-          <button type="button" onClick={() => optional(onAddCompute)}>{tx('onboard.addCompute')}</button>
-          <button type="button" onClick={() => optional(onOpenPair)}>{tx('onboard.pairDevices')}</button>
+          <button type="button" onClick={() => optional(onAddCompute)}>添加算力槽位</button>
+          <button type="button" onClick={() => optional(onOpenPair)}>跨机配对</button>
         </div>
       </div>}
       {step === 2 && <div class="stack">
-        <h3>{tx('onboard.desktopTitle')}</h3>
+        <h3>桌面集成</h3>
         {isNative() ? <>
-          <p>{tx('onboard.desktopDesc')}</p>
+          <p>可在桌面创建 HyperADE 快捷方式，方便下次打开。</p>
           <div><button type="button" disabled={creating || shortcut?.ok} onClick={() => {
             setShortcut(undefined); setCreating(true);
-          }}>{creating ? tx('onboard.creatingShortcut') : tx('onboard.createShortcut')}</button></div>
+          }}>{creating ? '正在创建…' : '创建桌面快捷方式'}</button></div>
           {shortcut && <Notice error={!shortcut.ok}>{shortcut.message}</Notice>}
-        </> : <p>{tx('onboard.browserFallback')}</p>}
+        </> : <p>当前为浏览器版本。可以收藏此页，或通过浏览器菜单将其添加到桌面；桌面版可直接创建快捷方式。</p>}
       </div>}
       <footer class="row spread wrap">
-        <button type="button" onClick={onComplete}>{tx('onboard.skip')}</button>
+        <button type="button" onClick={onComplete}>跳过并直接进入</button>
         <div class="row wrap">
-          {step > 0 && <button type="button" onClick={() => setStep(step - 1)}>{tx('onboard.prev')}</button>}
+          {step > 0 && <button type="button" onClick={() => setStep(step - 1)}>上一步</button>}
           <button type="button" class="primary" onClick={step === 2 ? onComplete : () => setStep(step + 1)}>
-            {step === 2 ? tx('onboard.finish') : tx('onboard.next')}
+            {step === 2 ? '完成并进入' : '下一步'}
           </button>
         </div>
       </footer>

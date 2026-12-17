@@ -1,4 +1,3 @@
-import { setLocale, t } from './i18n';
 import { useSyncExternalStore } from 'preact/compat';
 import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
@@ -9,7 +8,7 @@ import type {
   Thread, ThreadDetail, TurnReceipt,
 } from './types';
 
-export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle', locale: 'auto' };
+export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
 
 export interface LiveThread {
   detail?: ThreadDetail;
@@ -25,13 +24,53 @@ export interface LiveThread {
   request?: string;
   error?: string;
   messages: StreamMessage[];
-  structured?: Pick<Message, 'blocks' | 'meta'>;
   approvals: Approval[];
   dismissed: string[];
   artifacts: Artifact[];
 }
 
-export type StreamMessage = { id: string; text: string; replay?: string };
+type StreamMessage = { id: string; text: string; replay?: string };
+
+function overlap(snapshot: string, replay: string) {
+  if (snapshot.includes(replay)) return replay.length;
+  // Find the longest overlapping suffix in linear time, even for repeated text.
+  const count = Math.min(snapshot.length, replay.length);
+  const prefix = new Uint32Array(count);
+  for (let i = 1, j = 0; i < count; i++) {
+    while (j && replay[i] !== replay[j]) j = prefix[j - 1];
+    prefix[i] = replay[i] === replay[j] ? ++j : j;
+  }
+  let matched = 0;
+  for (let i = snapshot.length - count; i < snapshot.length; i++) {
+    while (matched && snapshot[i] !== replay[matched]) matched = prefix[matched - 1];
+    if (snapshot[i] === replay[matched]) matched++;
+  }
+  return matched;
+}
+
+export function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: StreamMessage[]) {
+  if (!prompt && !messages.length) return history ?? [];
+  const rows = [...(history ?? [])];
+  let lastUser = rows.length - 1;
+  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
+  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
+  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
+  let from = needsPrompt ? rows.length : lastUser + 1;
+  for (const { id, text, replay } of messages) {
+    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === id ||
+      (row.text && (replay ? !row.id && overlap(row.text, replay) > 0 :
+        row.text.startsWith(text) || text.startsWith(row.text)))));
+    if (index < 0) { rows.push({ id, role: 'assistant', text: (replay ?? '') + text }); from = rows.length; }
+    else {
+      const snapshot = rows[index].text;
+      const merged = replay ? snapshot + replay.slice(overlap(snapshot, replay)) + text :
+        text.length > snapshot.length ? text : snapshot;
+      if (merged !== snapshot) rows[index] = { ...rows[index], text: merged };
+      from = index + 1;
+    }
+  }
+  return rows;
+}
 
 const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
@@ -56,7 +95,6 @@ interface State {
   modeError: string;
   themeError: string;
   theme: ThemeConfig;
-  themeLoaded: boolean;
   selection: Selection;
   dropNode: string;
   fleetSeats: FleetSeatsState;
@@ -73,7 +111,7 @@ function locationTab(): Tab {
 
 let current: State = {
   tab: locationTab(), nodes: [], extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting', demo: false, switching: false,
-  epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme, themeLoaded: false,
+  epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
   selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(), threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
 };
 const listeners = new Set<() => void>();
@@ -81,7 +119,7 @@ export const subscribeState = (listener: () => void) => { listeners.add(listener
 export const getState = () => current;
 export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
 export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
-  node.online === true ? t('state.online') : node.online === false ? t('state.offline') : t('state.unknown');
+  node.online === true ? '在线' : node.online === false ? '离线' : '状态未知';
 export function observedRunning(state: State, key: string) {
   const live = state.threads.get(key);
   if (live?.redirect) return false;
@@ -108,9 +146,6 @@ function update(patch: Partial<State>) {
     for (const row of patch.threads.values()) if (!row.redirect) patch.pendingApprovals += row.approvals.length;
   }
   current = { ...current, ...patch };
-  if (patch.theme && current.themeLoaded) {
-    void setLocale(current.theme.locale ?? 'auto').catch(() => {});
-  }
   listeners.forEach(listener => listener());
 }
 
@@ -138,7 +173,7 @@ export function observeThreadList(target: AgentTarget, rows: Thread[], readAt: n
 }
 export function controlSelectedTurn(target: AgentTarget, id: string, action: 'stop' | 'steer', text?: string) {
   const { detail, turnSeq } = getThreadState(current, threadKey(target, id));
-  if (!detail) throw new Error(t('state.loadThreadFirst'));
+  if (!detail) throw new Error('请先读取会话详情。');
   return controlTurn(target, id, action, text, detail.turn_seq ?? turnSeq);
 }
 export const selectCommander = (selection: Selection) => update({ selection });
@@ -215,15 +250,13 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
     ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
       runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
     selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },
-    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeLoaded: false, themeError: '',
+    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeError: '',
       extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting' } : {}),
     ...(demo && current.tab.startsWith('ext/') ? { tab: 'topology' as const } : {}),
   });
 }
 
 let meshRead = 0;
-// Undefined before initialization; null after a read settles or is deferred by a write.
-let themeRead: Promise<ThemeConfig> | null | undefined;
 let themeWrite = 0;
 let themePending = 0;
 let themeQueue: Promise<unknown> = Promise.resolve();
@@ -236,8 +269,6 @@ export async function refreshMesh(signal?: AbortSignal): Promise<MeshState | und
     const value = await readMesh(signal);
     if (!signal?.aborted && request === meshRead) {
       applyMesh(value, undefined, Math.round(performance.now() - start));
-      // The shell starts the initial read; subsequent mesh polls recover it.
-      if (themeRead === null && !current.themeLoaded && !themePending) void refreshTheme(signal);
       return value;
     }
   } catch (error) {
@@ -255,7 +286,7 @@ export async function refreshExtensions(signal?: AbortSignal) {
   update({ extensionsLoading: true });
   try {
     const extensions = await readExtensions(signal);
-    if (!Array.isArray(extensions)) throw new Error(t('state.invalidExtensions'));
+    if (!Array.isArray(extensions)) throw new Error('网关未返回有效的扩展列表。');
     if (live()) update({ extensions, extensionsError: '' });
   } catch (error) {
     if (live()) update({ extensionsError: errorText(error) });
@@ -265,24 +296,20 @@ export async function refreshExtensions(signal?: AbortSignal) {
 }
 
 export async function refreshTheme(signal?: AbortSignal) {
-  if (signal?.aborted) return;
-  if (themePending) { themeRead ??= null; return; }
   const epoch = current.epoch;
   const revision = themeWrite;
-  const request = themeRead = readTheme(signal);
-  const active = () => themeRead === request && epoch === current.epoch && revision === themeWrite && !signal?.aborted;
+  if (themePending) return;
+  const active = () => epoch === current.epoch && revision === themeWrite && !themePending && !signal?.aborted;
   try {
-    const theme = await request;
-    if (active()) setTheme({ ...theme, locale: theme.locale ?? 'auto' }, true);
+    const theme = await readTheme(signal);
+    if (active()) setTheme(theme);
   } catch (error) {
     if (active()) update({ themeError: errorText(error) });
-  } finally {
-    if (themeRead === request) themeRead = null;
   }
 }
 
-function setTheme(theme: Partial<ThemeConfig>, themeLoaded: boolean) {
-  update({ theme: { ...current.theme, ...theme, ...(commercial ? { sprite_enabled: false } : {}) }, themeLoaded, themeError: '' });
+function setTheme(theme: Partial<ThemeConfig>) {
+  update({ theme: { ...current.theme, ...theme, ...(commercial ? { sprite_enabled: false } : {}) }, themeError: '' });
 }
 
 export async function mutateTheme(epoch: number, operation: () => Promise<Partial<ThemeConfig>>) {
@@ -290,12 +317,9 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
   themePending++;
   themeWrite++;
   const next = themeQueue.then(async () => {
-    if (current.epoch !== epoch || current.switching) throw new Error(t('state.contextSwitched'));
+    if (current.epoch !== epoch || current.switching) throw new Error('主题上下文已切换。');
     const result = await operation();
-    // A full write receipt supplies the portrait setting even before the first read.
-    if (current.epoch === epoch && !current.switching) {
-      setTheme(result, current.themeLoaded || result.sprite_enabled !== undefined);
-    }
+    if (current.epoch === epoch && !current.switching) setTheme(result);
   });
   themeQueue = next.catch(() => {});
   try { await next; }
@@ -304,7 +328,7 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
 
 /** A pending write and a requested mode switch cannot run at the same time. */
 export function beginWrite(epoch = current.epoch) {
-  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error(t('state.modeReadOnly'));
+  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error('当前模式不可写，请刷新后再试。');
   update({ writes: current.writes + 1 });
   return () => update({ writes: Math.max(0, current.writes - 1) });
 }
@@ -318,11 +342,11 @@ export async function changeDemo() {
   try {
     const result = await toggleDemo(enabled);
     applyMesh(await readMesh(), result.enabled);
-    if (current.demo !== enabled) throw new Error(t('state.modeSwitchFailed'));
+    if (current.demo !== enabled) throw new Error('网关未切换到请求的模式。');
   } catch (error) {
     try { applyMesh(await readMesh()); }
     catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(),
-      theme: defaultTheme, themeLoaded: false, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
+      theme: defaultTheme, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
   } finally {
     try { await recoverThreads(AbortSignal.timeout(10_000)); }
@@ -354,17 +378,8 @@ function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarg
 const putThread = (key: string, thread: LiveThread, listTarget?: AgentTarget) => putThreads([[key, thread]], listTarget);
 let version = 0; // Local ordering survives a reset of the Hub's event sequence.
 let snapshotFloor = 0;
-type Block = NonNullable<Message['blocks']>[number];
-type StreamBatch = { deltas?: Map<string, StreamMessage>; blocks?: Block[] };
-const pending = new Map<string, StreamBatch>();
+const pending = new Map<string, Map<string, StreamMessage>>();
 let frame: number | undefined;
-
-function streamBatch(key: string) {
-  let batch = pending.get(key);
-  if (!batch) pending.set(key, batch = {});
-  frame ??= requestAnimationFrame(flushDeltas);
-  return batch;
-}
 
 function clearDeltas() {
   if (frame !== undefined) cancelAnimationFrame(frame);
@@ -375,23 +390,17 @@ function clearDeltas() {
 function flushDeltas() {
   if (!pending.size) return;
   const rows: [string, LiveThread][] = [];
-  for (const [key, { deltas, blocks }] of pending) {
+  for (const [key, chunks] of pending) {
     const old = getThreadState(current, key);
-    const next = { ...old, version: ++version };
-    if (deltas) {
-      next.messages = old.messages.map(row => {
-        const chunk = deltas.get(row.id);
-        if (!chunk) return row;
-        deltas.delete(row.id);
-        return { id: row.id, text: row.text + chunk.text,
-          replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
-      });
-      next.messages.push(...deltas.values());
-      next.running = true;
-      next.runningVersion = version;
-    }
-    if (blocks) next.structured = { ...old.structured, blocks };
-    rows.push([key, next]);
+    const messages = old.messages.map(row => {
+      const chunk = chunks.get(row.id);
+      if (!chunk) return row;
+      chunks.delete(row.id);
+      return { id: row.id, text: row.text + chunk.text,
+        replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
+    });
+    messages.push(...chunks.values());
+    rows.push([key, { ...old, messages, version: ++version, running: true, runningVersion: version }]);
   }
   clearDeltas();
   putThreads(rows);
@@ -401,7 +410,7 @@ const isText = (value: unknown): value is string => typeof value === 'string';
 function statusError(payload: AgentEvent['payload']) {
   if (payload.cancelled || ['interrupted', 'cancelled', 'canceled'].includes(String(payload.status))) return '';
   const value = payload.message ?? payload.error ?? payload.code;
-  return isText(value) ? value : t('state.agentTurnFailed');
+  return isText(value) ? value : '代理回报本轮失败。';
 }
 
 function applyEvent(event: AgentEvent, replay: boolean) {
@@ -409,29 +418,13 @@ function applyEvent(event: AgentEvent, replay: boolean) {
   const target = { node: event.node_id, adapter: event.adapter_id };
   const id = event.thread_id;
   const key = threadKey(target, id);
-  const p: Record<string, unknown> = event.payload;
-  const turn = isText(p.turn_id) ? p.turn_id : undefined;
-  if (event.type === 'turn.block') {
-    const old = getThreadState(current, key);
-    const block = p.block as Block | undefined;
-    if (!block?.kind || !turn || (old.turn && old.turn !== turn)) return;
-    const batch = streamBatch(key);
-    const blocks = batch.blocks ??= [...(old.structured?.blocks ?? [])];
-    const tail = blocks.at(-1);
-    if (block.kind === 'text' && tail?.kind === 'text') {
-      blocks[blocks.length - 1] = { kind: 'text', text: tail.text + block.text };
-    } else {
-      const index = p.op === 'upsert' && block.kind === 'tool_call'
-        ? blocks.findIndex(row => row.kind === 'tool_call' && row.call_id === block.call_id) : -1;
-      blocks[index < 0 ? blocks.length : index] = block;
-    }
-    return;
-  }
+  const p = event.payload;
   if (event.type === 'turn.delta') {
     const text = p.delta ?? p.text;
     if ((p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') || !isText(text) || !text) return;
     const item = isText(p.itemId) ? p.itemId : 'stream';
-    const chunks = streamBatch(key).deltas ??= new Map();
+    let chunks = pending.get(key);
+    if (!chunks) pending.set(key, chunks = new Map());
     const chunk = chunks.get(item) ?? { id: item, text: '' };
     const row = getThreadState(current, key);
     if (replay && (row.detailVersion ?? -1) >= snapshotFloor && row.detail?.messages?.length) {
@@ -439,10 +432,11 @@ function applyEvent(event: AgentEvent, replay: boolean) {
     }
     else chunk.text += text;
     chunks.set(item, chunk);
+    frame ??= requestAnimationFrame(flushDeltas);
     return;
   }
-  // Metrics/checkpoints merge independently; lifecycle and approval transitions drain the frame.
-  if (event.type !== 'turn.metrics' && event.type !== 'turn.checkpoint') flushDeltas();
+  // Deliver buffered text before lifecycle, approval and artifact state changes.
+  flushDeltas();
   let previous = getThreadState(current, key);
   const alias = p.initial_thread_id;
   if (event.type === 'thread.updated' && isText(alias) && alias !== id) {
@@ -457,6 +451,7 @@ function applyEvent(event: AgentEvent, replay: boolean) {
       }
     }
   }
+  const turn = isText(p.turn_id) ? p.turn_id : undefined;
   const next: LiveThread = { ...previous, version: ++version };
   let refreshList = false;
   switch (event.type) {
@@ -472,20 +467,7 @@ function applyEvent(event: AgentEvent, replay: boolean) {
     case 'turn.started': {
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
       Object.assign(next, { turn, running: true, runningVersion: next.version, error: '', prompt: received ? previous.prompt : undefined,
-        messages: [], approvals: [], structured: turn === previous.turn ? previous.structured : undefined });
-      break;
-    }
-    case 'turn.metrics':
-    case 'turn.checkpoint': {
-      if (!turn || (next.turn && next.turn !== turn)) return;
-      const content = next.structured = { ...next.structured };
-      const { turn_id, seq, kind, meta, ...fields } = p;
-      content.meta = { ...content.meta, ...(meta ?? fields) as object };
-      if (event.type === 'turn.checkpoint') {
-        const checkpoint = p.checkpoint_seq ?? seq;
-        if (typeof checkpoint !== 'number' || !Number.isSafeInteger(checkpoint) || checkpoint < 0) return;
-        content.meta.checkpoint_seq = checkpoint;
-      }
+        messages: [], approvals: [] });
       break;
     }
     case 'turn.approval_required':
@@ -525,7 +507,7 @@ async function recoverThreads(signal: AbortSignal) {
   if (selected.adapter && selected.thread) reads.add(threadKey(selected, selected.thread));
   for (const [key, row] of current.threads) {
     if (!row.redirect && (row.running || row.approvals.length)) reads.add(key);
-    threads.set(key, { ...row, version: reset, messages: [], structured: undefined, artifacts: [], error: '' });
+    threads.set(key, { ...row, version: reset, messages: [], artifacts: [], error: '' });
   }
   update({ threads, runningLists: new Map(), recovery: current.recovery + 1 });
   const queue = reads.values();
@@ -594,7 +576,7 @@ export function connectEvents(epoch: number) {
     if (!active()) return undefined;
     const mesh = await refreshMesh(signal);
     if (!mesh) {
-      if (active() && !signal.aborted) throw new Error(t('state.meshRefreshFailed'));
+      if (active() && !signal.aborted) throw new Error('网格快照刷新失败，等待重连。');
       return undefined;
     }
     if (active()) await recoverThreads(signal);
@@ -637,7 +619,7 @@ export function saveReceipt(target: AgentTarget, receipt: TurnReceipt, prompt: s
     ...(keepRunning ? {} : { running, runningVersion: ++version }),
     ...(receipt.turn_seq === undefined ? {} : { turnSeq: receipt.turn_seq, detailVersion: ++version,
       ...(old.detail ? { detail: { ...old.detail, turn_seq: receipt.turn_seq } } : {}) }),
-    ...(newer ? {} : { messages: [], structured: undefined, error: '' }),
+    ...(newer ? {} : { messages: [], error: '' }),
   }, target);
   return id;
 }

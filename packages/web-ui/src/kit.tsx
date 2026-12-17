@@ -1,4 +1,3 @@
-import { t } from './i18n';
 import {Component,options,type ComponentType,type JSX} from 'preact'
 import {useEffect,useState} from 'preact/hooks'
 export {Component}
@@ -59,7 +58,7 @@ export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>)
    return()=>{alive=false}
   },[attempt])
   if(Comp)return <Comp {...props}/>
-  if(failed)return <div className="empty-note" role="alert">{t('common.moduleLoadFailed')}<button type="button" onClick={()=>retry(n=>n+1)}>{t('common.retry')}</button></div>
+  if(failed)return <div className="empty-note" role="alert">模块加载失败 <button type="button" onClick={()=>retry(n=>n+1)}>重试</button></div>
   return null
  }
 }

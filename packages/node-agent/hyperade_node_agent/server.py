@@ -11,14 +11,13 @@ from threading import BoundedSemaphore
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
-from hyperade_drop.protocol import DownloadBody
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, HEARTBEAT_INTERVAL, encode_json
 
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
 from .app import MAX_MEDIA
-from .routes import GIT_REMOTE_WRITES, chunk_args, dispatch, json_body, json_reply, number, split_target
+from .routes import chunk_args, dispatch, json_body, json_reply, number, split_target
 
 
 class _TransportAuthError(AdapterError):
@@ -88,26 +87,14 @@ class _Handler(BaseHTTPRequestHandler):
         return True
 
     def _send(self, status, headers, data):
-        streaming = isinstance(data, DownloadBody)
-        try:
-            if self.close_connection:
-                headers = dict(headers, Connection="close")
-            self.send_response(status)
-            for name, value in headers.items():
-                self.send_header(name, value)
-            self.send_header("Content-Length", str(data.length if streaming else len(data)))
-            self.end_headers()
-            if streaming:
-                data.write_to(self.wfile)
-            else:
-                self.wfile.write(data)
-        except OSError:
-            if not streaming:
-                raise
-            self.close_connection = True  # Never send a second response after starting the body.
-        finally:
-            if streaming:
-                data.close()
+        if self.close_connection:
+            headers = dict(headers, Connection="close")
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _json(self, status, value):
         self._send(*json_reply(status, value))
@@ -173,28 +160,18 @@ class _Handler(BaseHTTPRequestHandler):
         app = self.server.app
         parts, query = split_target(self.path)
         post = self.command == "POST"
-        get = self.command == "GET"
-        if self.command == "DELETE" and not (
-            len(parts) == 4 and parts[0] == "agents" and parts[2] == "worktrees"
-            or len(parts) == 3 and parts[0] == "drop" and parts[1] == "outbox"
-        ):
-            raise AdapterError(404, "not_found", "Unknown route")
         length = number(self.headers.get("Content-Length", "0"))
         if not post and length:
             raise ValueError("Unexpected body")
         if post and parts == ["drop", "chunk"]:
             return self._json(*self._chunk(query))
         media = post and parts == ["media"] and not query
-        public = not query and (get and parts == ["health"] or post and parts in (["pair"], ["handshake"]))
+        public = not query and (parts == ["health"] if not post else parts in (["pair"], ["handshake"]))
         if length > (MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES):
             raise DropError(413, "Body exceeds size limit")
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
             raise ValueError("Incomplete body")
-        # Drain the bounded frame before rejecting. Peer authentication cannot
-        # grant local-desktop trust, even on loopback.
-        if post and len(parts) == 4 and parts[0] == "agents" and parts[2] == "git" and parts[3] in GIT_REMOTE_WRITES:
-            raise AdapterError(403, "git_remote_local_only", "Requires an authenticated local desktop session")
         if public and not post:
             return self._json(200, dict(app.public_health(), node_id=_node_id(app)))
         if public and parts == ["pair"]:
@@ -216,7 +193,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(200, app.accept_handshake(payload))
             except (ValueError, TypeError):
                 raise _TransportAuthError() from None
-        diagnostics = get and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
+        diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
         # Only the existing adapter health diagnostic can use legacy signatures.
         peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
         if post and parts == ["pair", "confirm"] and not query:
@@ -226,10 +203,10 @@ class _Handler(BaseHTTPRequestHandler):
                     or not re.fullmatch(r"[0-9a-f]{32}", challenge_id)):
                 raise ValueError("Invalid pairing confirmation")
             return self._json(200, app.confirm_pairing(peer, challenge_id))
-        if get and parts == ["status"] and not query:
+        if not post and parts == ["status"] and not query:
             return self._json(200, dict(app.health(), node_id=_node_id(app)))
         session_id = self.headers.get(HEADER_SESSION_ID)
-        if get and parts == ["events"] and not query.keys() - {"since"}:
+        if not post and parts == ["events"] and not query.keys() - {"since"}:
             return self._stream(number(query["since"], 20) if "since" in query else None, session_id)
         return self._send(*dispatch(app, self.command, parts, query, self.headers, body,
                                     remote_peer=peer, remote_session=session_id))
@@ -250,7 +227,7 @@ class _Handler(BaseHTTPRequestHandler):
         except OSError:
             self._reject(500, "io_error", "Node I/O error")
 
-    do_POST = do_DELETE = do_GET
+    do_POST = do_GET
 
     def _reject(self, status, code, message, *, transport_auth=False):
         self.close_connection = True

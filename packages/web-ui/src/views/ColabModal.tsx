@@ -1,4 +1,3 @@
-import { rich as richScope, t as tx, useScope } from '../i18n/modals';
 import './colab.css';
 
 import { useState } from '../kit';
@@ -7,20 +6,26 @@ import { useStore } from '../state';
 import type { EphemeralInviteRequest, EphemeralInviteResponse } from '../types';
 import { Modal, Notice } from '../ui';
 
-const MODE_LABELS = {
-  custom: 'colab.tunnelCustom',
-  configured: 'colab.tunnelConfigured',
-  loopback: 'colab.tunnelLoopback',
-  'quick-tunnel-required': 'colab.tunnelQuickRequired',
-} as const;
+const MODE_LABELS: Record<EphemeralInviteResponse['endpoint_mode'], string> = {
+  'quick-tunnel': 'Cloudflare Quick Tunnel',
+  custom: '自定义 HTTPS 隧道',
+  configured: '已配置默认隧道',
+  loopback: '本机回环调试',
+  'quick-tunnel-required': '需启动 Quick Tunnel',
+};
 
-const REASON_LABELS = {
-  expired: 'colab.archiveExpired',
-  heartbeat_timeout: 'colab.archiveHeartbeat',
-  disconnected: 'colab.archiveDisconnected',
-} as const;
+const REASON_LABELS: Record<string, string> = {
+  expired: 'TTL 到期归档',
+  heartbeat_timeout: '心跳超时归档',
+  disconnected: '主动断开',
+};
 
-const TTL_OPTIONS = [7200, 14400, 28800, 43200] as const;
+const TTL_OPTIONS = [
+  [7200, '2 小时'],
+  [14400, '4 小时'],
+  [28800, '8 小时'],
+  [43200, '12 小时'],
+] as const;
 
 async function copyText(text: string, onDone: (ok: boolean) => void) {
   try {
@@ -32,7 +37,6 @@ async function copyText(text: string, onDone: (ok: boolean) => void) {
 }
 
 export default function ColabModal({ close, onNotice }: { close: () => void; onNotice?: (msg: string) => void }) {
-  useScope();
   const archived = useStore(s => s.mesh?.archived_ephemeral ?? []);
   const demo = useStore(s => s.demo);
   const [label, setLabel] = useState('Colab A100');
@@ -61,7 +65,7 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
         body: JSON.stringify(payload),
       });
       setInvite(result);
-      onNotice?.(result.demo ? tx('colab.demoInviteNotice') : tx('colab.inviteNotice', { label: payload.label ?? 'Cloud GPU' }));
+      onNotice?.(result.demo ? '已生成演示接入短码（不会连接真实节点）。' : `已生成 ${payload.label} 的 5 分钟单次接入短码。`);
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -69,53 +73,53 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
     }
   }
 
-  return <Modal title={tx('colab.title')} close={close} busy={busy}>
+  return <Modal title="接入 Colab / 临时云 GPU 算力" close={close} busy={busy}>
     <div class="stack">
-      <p class="muted">{richScope('colab.securityDesc', { configFile: <code>nodes.json</code> })}</p>
-      {demo && <Notice>{tx('colab.liveDemoNotice')}</Notice>}
+      <p class="muted">纯内存单次短码（5 分钟有效、SHA-256 验签、固定 Hub 公钥），零公网开端口且绝不写入 <code>nodes.json</code>。</p>
+      {demo && <Notice>LIVE DEMO 下仅生成演示代码片段，不会创建真实邀请或接受外部回连。</Notice>}
       <form class="stack" onSubmit={e => { e.preventDefault(); void generate(); }}>
         <div class="ephem-grid">
-          <label class="field"><span>{tx('colab.nodeNameLabel')}</span>
-            <input type="text" maxLength={48} value={label} disabled={busy} placeholder={tx('colab.nodeNamePlaceholder')}
+          <label class="field"><span>临时节点名称</span>
+            <input type="text" maxLength={48} value={label} disabled={busy} placeholder="如 Colab A100"
               onInput={e => setLabel(e.currentTarget.value)}/>
           </label>
-          <label class="field"><span>{tx('colab.durationLabel')}</span>
+          <label class="field"><span>运行时长</span>
             <select value={sessionTtl} disabled={busy} onChange={e => setSessionTtl(Number(e.currentTarget.value))}>
-              {TTL_OPTIONS.map(sec => <option key={sec} value={sec}>{tx('colab.durationHours', { hours: sec / 3600 })}</option>)}
+              {TTL_OPTIONS.map(([sec, name]) => <option key={sec} value={sec}>{name}</option>)}
             </select>
           </label>
         </div>
-        <label class="field"><span>{tx('colab.endpointLabel')}</span>
-          <input type="url" value={endpointUrl} disabled={busy} placeholder={tx('colab.endpointPlaceholder')}
+        <label class="field"><span>隧道入口 URL（优先复用已有 Cloudflare Tunnel / Access 域名，或填 Quick Tunnel）</span>
+          <input type="url" value={endpointUrl} disabled={busy} placeholder="留空则提示本地 cloudflared Quick Tunnel 命令"
             onInput={e => setEndpointUrl(e.currentTarget.value)}/>
         </label>
         {error && <Notice error>{error}</Notice>}
         <div class="row spread wrap">
-          <small class="muted">{tx('colab.expiryHint')}</small>
-          <button type="submit" class="primary ephem-submit" disabled={busy}>{busy ? tx('colab.generating') : invite ? tx('colab.regenerateCode') : tx('colab.generateCode')}</button>
+          <small class="muted">如需在到期前 15 分钟收手机推送，请在「设置 → 常规与系统」开启「临时云算力即将到期」。</small>
+          <button type="submit" class="primary ephem-submit" disabled={busy}>{busy ? '生成中…' : invite ? '重新生成短码' : '生成接入短码'}</button>
         </div>
       </form>
 
       {invite && <div class="stack">
         <div class="ephem-meta-row">
           <span class={'ephem-badge' + (invite.endpoint_mode === 'quick-tunnel-required' ? '' : ' ok')}>
-            {invite.endpoint_mode === 'quick-tunnel' ? 'Cloudflare Quick Tunnel' : tx(MODE_LABELS[invite.endpoint_mode])}
+            {MODE_LABELS[invite.endpoint_mode] ?? invite.endpoint_mode}
           </span>
-          <span>{tx('colab.codeValidMinutes', { minutes: Math.round(invite.expires_in / 60) })}</span>
+          <span>短码 {Math.round(invite.expires_in / 60)} 分钟内单次有效</span>
           <span>SHA-256: {invite.worker_sha256.slice(0, 12)}…</span>
         </div>
         {invite.endpoint_hint && <Notice>{invite.endpoint_hint}</Notice>}
         {invite.endpoint_mode === 'quick-tunnel-required' && <div class="ephem-code-box">
           <div class="ephem-code-head">
-            <span>{tx('colab.step1QuickTunnel')}</span>
-            <button type="button" onClick={() => void copyText(invite.quick_tunnel_cmd, ok => setCopied(ok ? tx('colab.quickTunnelCopied') : tx('colab.copyFailed')))}>{tx('colab.copyCmd')}</button>
+            <span>STEP 1 // 本机启动临时 Quick Tunnel（获取 https://*.trycloudflare.com 后填入上方重新生成）</span>
+            <button type="button" onClick={() => void copyText(invite.quick_tunnel_cmd, ok => setCopied(ok ? '已复制 Quick Tunnel 命令。' : '复制失败，请手动复制。'))}>复制命令</button>
           </div>
           <pre class="ephem-pre">{invite.quick_tunnel_cmd}</pre>
         </div>}
         <div class="ephem-code-box">
           <div class="ephem-code-head">
-            <span>{tx('colab.colabCellHead')}</span>
-            <button type="button" class="primary" onClick={() => void copyText(invite.colab_snippet, ok => setCopied(ok ? tx('colab.snippetCopied') : tx('colab.copyFailed')))}>{tx('colab.copySnippet')}</button>
+            <span>COLAB CELL // 3 行纯 stdlib 出站回连（零 pip 依赖）</span>
+            <button type="button" class="primary" onClick={() => void copyText(invite.colab_snippet, ok => setCopied(ok ? '已复制 Colab 接入代码。' : '复制失败，请手动复制。'))}>一键复制代码</button>
           </div>
           <pre class="ephem-pre">{invite.colab_snippet}</pre>
         </div>
@@ -123,14 +127,14 @@ export default function ColabModal({ close, onNotice }: { close: () => void; onN
       </div>}
 
       {archived.length > 0 && <div class="ephem-arch">
-        <small class="ephem-subhead">{tx('colab.archivedHead')}</small>
+        <small class="ephem-subhead">ARCHIVED EPHEMERAL // 最近归档会话</small>
         {archived.slice(0, 6).map(item => <div key={item.id + item.archived_at} class="ephem-arch-row">
           <div>
             <strong>{item.name}</strong>
             <br/>
-            <small>{item.gpu_name ? `${item.gpu_name} · ` : ''}{Object.hasOwn(REASON_LABELS, item.reason) ? tx(REASON_LABELS[item.reason as keyof typeof REASON_LABELS]) : item.reason}</small>
+            <small>{item.gpu_name ? `${item.gpu_name} · ` : ''}{REASON_LABELS[item.reason] ?? item.reason}</small>
           </div>
-          <button type="button" disabled={busy} onClick={() => { setLabel(item.name); void generate(item.name); }}>{tx('colab.reconnect')}</button>
+          <button type="button" disabled={busy} onClick={() => { setLabel(item.name); void generate(item.name); }}>重新接入</button>
         </div>)}
       </div>}
     </div>

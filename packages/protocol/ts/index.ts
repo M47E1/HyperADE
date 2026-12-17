@@ -37,12 +37,7 @@ export const EVENT_TYPES = [
   "mesh.updated",
   "mesh.peer_paired",
   "system.update_available",
-  "system.update_progress",
-  "turn.block",
-  "turn.metrics",
-  "turn.checkpoint",
-  "drop.clip_added",
-  "drop.outbox_updated"
+  "system.update_progress"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -132,58 +127,18 @@ export type TurnRequest = {
 };
 export type AdapterCapabilities = { supports_approvals: boolean; supports_artifacts: boolean };
 
-export type ContentBlock =
-  | { kind: "text"; text: string }
-  | { kind: "thinking"; text: string; duration_ms?: number }
-  | { kind: "tool_call"; call_id: string; name: string; status: "running" | "ok" | "error";
-      summary?: string; duration_ms?: number; output?: string; truncated?: boolean }
-  | { kind: "file_change"; path: string; status: "A" | "M" | "D" | "R";
-      additions?: number; deletions?: number };
-
-export type TurnMeta = {
-  model?: string;
-  effort?: string;
-  duration_ms?: number;
-  input_tokens?: number;
-  output_tokens?: number;
-  checkpoint_seq?: number;
-  files_changed?: number;
-  additions?: number;
-  deletions?: number;
-};
-
-export interface Message {
-  id?: string;
-  role: "user" | "assistant" | "system";
-  text: string;
-  blocks?: ContentBlock[];
-  meta?: TurnMeta;
-}
-
-export type TurnBlockPayload = { turn_id: string } & (
-  | { op: "append"; block: ContentBlock }
-  | { op: "upsert"; block: Extract<ContentBlock, { kind: "tool_call" }> }
-);
-export type TurnMetricsPayload = { turn_id: string; meta: TurnMeta };
-export type TurnCheckpointPayload = { turn_id: string; checkpoint_seq: number };
-
 type ThreadOptionalEventType = "heartbeat" | "mesh.updated" | "mesh.peer_paired"
-  | "system.update_available" | "system.update_progress" | "drop.clip_added" | "drop.outbox_updated";
-type StructuredTurnEvent =
-  | { type: "turn.block"; payload: TurnBlockPayload }
-  | { type: "turn.metrics"; payload: TurnMetricsPayload }
-  | { type: "turn.checkpoint"; payload: TurnCheckpointPayload };
+  | "system.update_available" | "system.update_progress";
 
 export type AgentEvent = {
   seq: number;
   ts: string;
   node_id: string;
   adapter_id: AdapterId;
+  payload: Record<string, unknown>;
 } & (
-  | { type: ThreadOptionalEventType; thread_id?: string; payload: Record<string, unknown> }
-  | { type: Exclude<EventType, ThreadOptionalEventType | StructuredTurnEvent["type"]>;
-      thread_id: string; payload: Record<string, unknown> }
-  | (StructuredTurnEvent & { thread_id: string })
+  | { type: ThreadOptionalEventType; thread_id?: string }
+  | { type: Exclude<EventType, ThreadOptionalEventType>; thread_id: string }
 );
 
 export type DropInitRequest = { name: string; size: number };

@@ -6,16 +6,14 @@ import math
 import re
 import socket
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict
 from threading import Event, Lock, Thread, Timer
 from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import response_headers, verify_proxy_headers
-from hyperade_artifact_sandbox.policy import MAX_BYTES, sensitive_segment
-from hyperade_drop.outbox import ATTACHMENT, download_headers, valid_name
-from hyperade_drop.protocol import MAX_FILE, DownloadBody, DropError, range_bounds
+from hyperade_artifact_sandbox.policy import MAX_BYTES
 from hyperade_mesh_auth import (
     ClientHandshake,
     ServerHello,
@@ -47,33 +45,10 @@ JSON = "application/json"
 SSE = "text/event-stream"
 JSON_LIMIT = 4 << 20
 MEDIA_LIMIT = 25 << 20
-DROP_CHUNK_TIMEOUT = 90
 LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
                   "agent_config_write_failed", "adapter_busy")
-_WORKTREE_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
-                    "worktree_exists", "workspace_registry_full", "adapter_retired", "git_ops_unavailable",
-                    "worktree_baseline_unavailable")
-_CHECKPOINT_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_unavailable", "git_output_limit",
-                      "git_ops_unavailable", "invalid_checkpoint", "restore_incomplete", "adapter_retired")
-GIT_ACTION_SUFFIX = r"/agents/[^/]+/git/(stage|unstage|discard(?:/undo)?|commit|merge(?:/abort)?|push|pr(?:/status)?)"
-GIT_ACTION_ROUTE = re.compile(GIT_ACTION_SUFFIX)
-GIT_REMOTE_WRITES = {"push", "pr"}
-_GIT_ACTION_ERRORS = ("forbidden", "git_failed", "git_timeout", "git_output_limit", "git_ops_unavailable",
-                      "dirty_worktree", "target_branch_mismatch", "nothing_to_commit", "merge_conflict",
-                      "no_merge_in_progress", "discard_incomplete", "git_remote_local_only",
-                      "git_actions_disabled_in_demo", "detached_head", "gh_unavailable", "invalid_pr_response",
-                      "adapter_retired", "git_filter_unsupported", "git_auth_required", "merge_owner_mismatch",
-                      "invalid_checkpoint", "invalid_git_output", "restore_incomplete")
-
-
-def _conflict_paths(paths):
-    try:
-        from hyperade_git_ops import action_path_allowed
-    except ImportError:
-        return []  # Keep the error code even without the local projection policy.
-    return [p for p in paths if action_path_allowed(p)]
 
 
 def reply(data, status=200):
@@ -253,71 +228,19 @@ class RemoteNode:
             return session
 
     @contextmanager
-    def _signed(self, method, target, headers, body, *, binding=None, pool=True, timeout=None):
+    def _signed(self, method, target, headers, body, *, binding=None, pool=True):
         session = self._session()
         for attempt in range(2):
             auth = (sign_session_request(session, method, target, **binding) if binding else
                     sign_session_request(session, method, target, body or b""))
-            with self._exchange(method, target, body, headers | auth, pool=pool, timeout=timeout) as response:
+            with self._exchange(method, target, body, headers | auth, pool=pool) as response:
                 if attempt or response.status != 401 or response.headers.get("X-HyperADE-Auth-Failed") != "1":
                     yield response
                     return
                 _bounded(response, 4096)
             session = self._session(session.session_id)
 
-    def _download(self, target, headers):
-        with ExitStack() as stack:
-            # Separate socket: never pool a client-aborted or partly consumed download.
-            response = stack.enter_context(self._signed("GET", target, headers, None, pool=False))
-            status = response.status
-            if status not in (200, 206, 416):
-                return reply({"error": "node_request_failed"}, status if 400 <= status <= 599 else 502)
-            incoming = response.headers
-
-            def one(key, default=None):
-                values = incoming.get_all(key, [])
-                if len(values) > 1:
-                    raise ValueError("Duplicate download header")
-                return values[0] if values else default
-
-            disposition = one("Content-Disposition", "")
-            if (not disposition.startswith(ATTACHMENT) or len(disposition) > 820
-                    or one("Transfer-Encoding") is not None or one("Content-Encoding") is not None):
-                raise ValueError("Unsafe download response")
-            name = unquote(disposition[len(ATTACHMENT):], errors="strict")
-            if not valid_name(name, sensitive_segment):
-                raise ValueError("Invalid download filename")
-            safe = download_headers(name)
-            if any(one(key) != value for key, value in safe.items()):
-                raise ValueError("Invalid download headers")
-            length = one("Content-Length", "")
-            if not re.fullmatch(r"[0-9]{1,12}", length) or (length := int(length)) > MAX_FILE:
-                raise ValueError("Invalid download length")
-
-            requested, received = headers.get("Range"), one("Content-Range", "")
-            if requested is None:
-                if status != 200 or received:
-                    raise ValueError("Unexpected download range")
-            else:
-                match = re.fullmatch(r"bytes (?:[0-9]{1,12}-[0-9]{1,12}|\*)/([0-9]{1,12})", received)
-                if not match or (total := int(match[1])) > MAX_FILE:
-                    raise ValueError("Invalid download range")
-                try:
-                    start, end = range_bounds(requested, total)
-                except DropError:
-                    expected = (416, 0, f"bytes */{total}")
-                else:
-                    expected = (206, end - start, f"bytes {start}-{end - 1}/{total}")
-                if (status, length, received) != expected:
-                    raise ValueError("Unexpected download range")
-                safe["Content-Range"] = received
-            if status == 416:
-                return status, safe, b""
-            return status, safe, DownloadBody(length, response.read, stack.pop_all().close)
-
     def request(self, method, target, headers, body, *, binding=None, metadata=False):
-        if method == "GET" and target.startswith(PREFIX + "/drop/download/"):
-            return self._download(target, headers)
         health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
         if health:
             validate_adapter_id(health[1])
@@ -330,9 +253,6 @@ class RemoteNode:
                 raise ValueError("Metadata requires a live session")
             auth = sign_session_request(session, method, target, b"")
             exchange = self._exchange(method, target, headers=headers | auth, pool=False, timeout=3)
-        elif method == "POST" and target == PREFIX + "/drop/chunk":
-            exchange = self._signed(method, target, headers, body, binding=binding,
-                                    pool=False, timeout=DROP_CHUNK_TIMEOUT)
         else:
             exchange = self._signed(method, target, headers, body, binding=binding)
         with exchange as response:
@@ -381,41 +301,14 @@ class RemoteNode:
                 status = response.status if 400 <= response.status <= 599 else 502
                 error = "node_request_failed"
                 hint = None
-                worktree = re.fullmatch(PREFIX + r"/agents/[^/]+/worktrees(?:/[^/]+)?", target.partition("?")[0])
-                checkpoint = re.fullmatch(PREFIX + r"/agents/[^/]+/threads/[^/]+/checkpoints(?:/[^/]+/(?:diff|restore))?",
-                                          target.partition("?")[0])
-                git_action = GIT_ACTION_ROUTE.fullmatch(target.partition("?")[0].removeprefix(PREFIX))
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
-                        if isinstance(value, dict) and (value.get("error") in _PUBLIC_ERRORS
-                                or worktree and value.get("error") in _WORKTREE_ERRORS
-                                or checkpoint and value.get("error") in _CHECKPOINT_ERRORS
-                                or git_action and value.get("error") in _GIT_ACTION_ERRORS):
+                        if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
                             error = value["error"]
-                            if (checkpoint or git_action and git_action[1] == "discard/undo") and error == "restore_incomplete":
-                                seq = value.get("pre_restore_seq")
-                                if type(seq) is int and 0 < seq < 10**10:
-                                    return reply({"error": error, "pre_restore_seq": seq}, status)
-                            if git_action and status == 409:
-                                if git_action[1] == "merge" and error == "merge_conflict":
-                                    paths = value.get("conflicts")
-                                    if isinstance(paths, list) and len(paths) <= 50:
-                                        return reply({"error": error, "conflicts": _conflict_paths(paths)}, status)
-                                if git_action[1] == "discard" and error == "discard_incomplete":
-                                    seq = value.get("pre_discard_seq")
-                                    if type(seq) is int and 0 < seq < 10**10:
-                                        return reply({"error": error, "pre_discard_seq": seq}, status)
                             if error == "acp_probe_failed":
                                 hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
                                         "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
-                        if worktree and method == "DELETE" and status == 409 and isinstance(value, dict):
-                            paths = value.get("dirty_paths")
-                            if (value.get("error") == "dirty_worktree" and isinstance(paths, list) and 0 < len(paths) <= 50
-                                    and all(isinstance(p, str) and 0 < len(p) <= 4096 and "\0" not in p
-                                            and not re.match(r"[/\\]|[A-Za-z]:", p)
-                                            and all(part not in ("", ".", "..") for part in p.split("/")) for p in paths)):
-                                return reply({"error": "dirty_worktree", "dirty_paths": paths}, status)
                     except ValueError:
                         pass
                 return reply({"error": error, **({"message": hint} if hint else {})}, status)

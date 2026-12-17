@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "packages"
 NODE_CORE = ("protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
-NODE_DX = ("git-diff", "git-ops", "ops-dx")
+NODE_DX = ("git-diff", "ops-dx")
 HUB_DX = (*NODE_DX, "notify", "qr-svg", "ephemeral-worker")
 ADAPTERS = ("adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/codex",
             "adapters/dsh", "adapters/pi-rpc")
@@ -30,7 +30,6 @@ SUITES = {
     "notify": (),
     "ephemeral-worker": (),
     "git-diff": (),
-    "git-ops": (),
     "qr-svg": (),
     "ops-dx": (*NODE_CORE, *HUB_DX, "node-agent", "hub-gateway", *ADAPTERS),
 }

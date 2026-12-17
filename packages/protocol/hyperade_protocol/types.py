@@ -16,15 +16,8 @@ ThreadEventType = Literal[
     "turn.artifact",
     "turn.completed",
     "turn.failed",
-    "turn.block",
-    "turn.metrics",
-    "turn.checkpoint",
 ]
-ThreadOptionalEventType = Literal[
-    "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-    "drop.clip_added", "drop.outbox_updated",
-]
-EventType = ThreadEventType | ThreadOptionalEventType
+EventType = ThreadEventType | Literal["heartbeat", "mesh.updated"]
 
 
 class CloudflareAccess(TypedDict):
@@ -126,11 +119,11 @@ class _ThreadEvent(_Event):
     thread_id: str
 
 
-class _ThreadOptionalEvent(_Event, _OptionalThread):
-    type: ThreadOptionalEventType
+class _Heartbeat(_Event, _OptionalThread):
+    type: Literal["heartbeat"]
 
 
-AgentEvent = _ThreadEvent | _ThreadOptionalEvent
+AgentEvent = _ThreadEvent | _Heartbeat
 
 
 class AdapterCapabilities(TypedDict):

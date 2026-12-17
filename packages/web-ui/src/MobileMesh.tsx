@@ -1,4 +1,3 @@
-import { t, useLocale } from './i18n';
 import { memo, useState } from './kit';
 import { X } from './icons';
 import { ArrowDown, Radio, Terminal } from './IconsExtra';
@@ -12,7 +11,6 @@ const ambientDots:[number,number][]=([
 ])
 
 export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:TopologyProps & {onJumpCard:(id:string)=>void}) {
-  useLocale();
  const reduced=useReducedMotion(),[focus,setFocus]=useState<string|null>(null);
  const {nodes,edges,by}=meshGraph(data,true);
  const linked=new Set(focus?[focus]:[]);
@@ -25,7 +23,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
    <div className="mesh-rings"><small>{data.online}/{data.nodes.length} ONLINE</small></div>
   </div>
   <div className="mesh-canvas" onClick={e=>{if((e.target as Element).closest('[data-mesh-node],.mesh-float-pill')===null)setFocus(null)}}>
-   <svg viewBox="0 0 360 192" role="img" aria-label={t('mobile.meshSvgAria')}>
+   <svg viewBox="0 0 360 192" role="img" aria-label="多节点点阵拓扑">
     <g className="mesh-ambient">
      {ambientDots.map(([x,y],i)=>{
       const t=nodes[i%nodes.length]
@@ -65,18 +63,18 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
      })}
     </g>
    </svg>
-   {focusedNode&&<div className="mesh-float-pill" role="region" aria-label={t('mobile.pillAria')}>
+   {focusedNode&&<div className="mesh-float-pill" role="region" aria-label="节点快捷操作">
     <div className="mesh-insp-copy">
      <strong>{focusedNode.label}</strong>
      <span>{focusedNode.sub}</span>
     </div>
     <div className="mesh-insp-act">
-     {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>{t('nav.commanderShort')}</button>
+     {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>总指挥</button>
        <ProbeButton target={focusedNode.agent}/></>}
-     {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>{t('cloud.pair')}</button>}
+     {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
      {focusedNode.cardId&&onJumpCard&&
-      <button type="button" aria-label={t('mobile.jumpCardAria')} onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>{t('mobile.card')}</button>}
-     <button type="button" className="mesh-pill-close" aria-label={t('mobile.closePillAria')} onClick={()=>setFocus(null)}><X size={13}/></button>
+      <button type="button" aria-label="定位卡片" onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>卡片</button>}
+     <button type="button" className="mesh-pill-close" aria-label="关闭节点浮层" onClick={()=>setFocus(null)}><X size={13}/></button>
     </div>
    </div>}
   </div>

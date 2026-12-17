@@ -38,15 +38,6 @@ EVENT_TYPES = (
     "mesh.peer_paired",
     "system.update_available",
     "system.update_progress",
-    "turn.block",
-    "turn.metrics",
-    "turn.checkpoint",
-    "drop.clip_added",
-    "drop.outbox_updated",
-)
-THREAD_OPTIONAL_EVENTS = (
-    "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-    "drop.clip_added", "drop.outbox_updated",
 )
 
 DEFAULT_LISTEN = "0.0.0.0:18089"

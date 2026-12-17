@@ -32,7 +32,6 @@ test('Description editor renders fallback, saves one key live and clears that ke
   }, source => {
     const ast = ts.createSourceFile('SetupPanel.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
     return `import { defaultAgentDescription } from '../agentDescription';
-      import { t as tx } from '../i18n/settings';
       const t = globalThis.phase2DescriptionTest, Notice = () => {};
       const useState = value => [t.values.length ? t.values.shift() : value, () => {}];
       const mutateTheme = (epoch, write) => { t.epoch = epoch; return write(); };
@@ -70,7 +69,7 @@ test('native shortcut sends only the fixed bridge message; browser exposes no ac
   native.createDesktopShortcut();
   assert.deepEqual(messages, ['create_shortcut']);
   const theme = await readFile(new URL('../src/views/ThemeView.tsx', import.meta.url), 'utf8');
-  assert.match(theme, /settings\.mobileQrConnect[\s\S]+isNative\(\) && <DesktopPreferences\/>/);
+  assert.match(theme, /手机扫码接入[\s\S]+isNative\(\) && <DesktopPreferences\/>/);
   const prefs = await readFile(new URL('../src/views/DesktopPreferences.tsx', import.meta.url), 'utf8');
   for (const action of ['get_shell_prefs', 'set_shortcut:on', 'set_shortcut:off', 'set_autostart:on', 'set_autostart:off',
     'set_close_action:tray', 'set_close_action:exit']) assert.ok(prefs.includes("'" + action + "'"));
@@ -98,13 +97,13 @@ test('inline description saves only the node override and Escape cancels a subse
   const props = { descKey: 'local:codex', fallback: '通用', close: () => fixture.closes++ };
   const input = Editor(props).props.children[0];
   input.props.onKeyDown({ key: 'Enter', preventDefault() {} });
-  (input.props.onBlur ?? input.props.onFocusOut ?? input.props.onfocusout)();
+  input.props.onBlur();
   await Promise.resolve();
   assert.equal(fixture.epoch, 7);
   assert.deepEqual(fixture.writes, [{ agent_descriptions: { 'local:codex': '新的描述' } }]);
   const cancelled = Editor(props).props.children[0];
   cancelled.props.onKeyDown({ key: 'Escape', preventDefault() {} });
-  (cancelled.props.onBlur ?? cancelled.props.onFocusOut ?? cancelled.props.onfocusout)();
+  cancelled.props.onBlur();
   assert.equal(fixture.writes.length, 1);
   assert.equal(fixture.closes, 2);
 });

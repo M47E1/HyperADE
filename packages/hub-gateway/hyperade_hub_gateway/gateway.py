@@ -5,7 +5,6 @@ import ipaddress
 import logging
 import os
 import re
-import secrets
 import socket
 import tempfile
 from collections import deque
@@ -20,7 +19,6 @@ from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.probe import stop_probe_on
-from hyperade_drop.protocol import SHARE_ID, DropError
 from hyperade_loopback_auth import current
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mesh_auth import (
@@ -52,7 +50,7 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
-from .remote import (GIT_ACTION_ROUTE, JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
+from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
                      snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
@@ -62,19 +60,12 @@ logger = logging.getLogger(__name__)
 
 _ROUTE = re.compile(
     r"/api/nodes/([a-z0-9][a-z0-9_-]{0,31})(/(?:agents/[^/]+/"
-    r"(?:health|probe|workspaces|worktrees(?:/[^/]+)?|models|"
-    r"threads(?:/[^/]+(?:/(?:steer|stop|approve|checkpoints(?:/[^/]+/(?:diff|restore))?))?)?|turns|"
-    r"git/(?:summary|diff|stage|unstage|discard(?:/undo)?|commit|merge(?:/abort)?|push|pr(?:/status)?))|"
+    r"(?:health|probe|workspaces|models|threads(?:/[^/]+(?:/(?:steer|stop|approve))?)?|turns|git/(?:summary|diff))|"
     r"agents/(?:setup|rescan|path|custom-acp)|"
-    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status|"
-    r"outbox(?:/(?:share|[a-f0-9]{32}))?|download/[a-f0-9]{32})|"
+    r"artifacts/(?:img|html|file)/[a-z0-9_-]+|media|drop/(?:init|chunk|finish|cancel|recent|status)|"
     r"ext/[^/]+/[^?]+))"
 )
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
-WORKTREE_ROUTE = re.compile(r"/agents/[^/]+/worktrees(?:/([^/]+))?")
-CLIP_LIMIT = 64 << 10
-CLIP_TTL = 86400
-CHECKPOINT_ROUTE = re.compile(r"/agents/[^/]+/threads/[^/]+/checkpoints(?:/[^/]+/(diff|restore))?")
 
 
 def _drop_enabled(node):
@@ -208,7 +199,6 @@ class Gateway(SetupOnboarding):
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
-        self._clips = deque(maxlen=10)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._closing = False
@@ -852,57 +842,6 @@ class Gateway(SetupOnboarding):
         return reply(dict(mode=plan["mode"], source_node_id=source_id, target_node_id=target_id,
                           media_id=key, name=filename, size=saved_size, mime=mime), 201)
 
-    def _drop_event(self, kind, node_id, payload):
-        # These are Hub notifications about completed HTTP operations, not Node SSE frames.
-        self.log.add({"type": kind, "node_id": node_id, "adapter_id": "system", "ts": utc_now(), "payload": payload})
-
-    def drop_outbox_changed(self, node_id, action):
-        self._drop_event("drop.outbox_updated", node_id, {"action": action})
-
-    def _purge_clips(self, now):
-        self._clips = deque((item for item in self._clips if item["expires_at"] > now), maxlen=10)
-
-    def drop_clips(self):
-        with self.lock:
-            if self.demo_mode:
-                return {"items": []}
-            self._purge_clips(time())
-            return {"items": list(reversed(self._clips))}
-
-    def drop_add_clip(self, payload):
-        with self.lock:
-            if self.demo_mode:
-                raise DropError(403, "Clips are disabled in demo mode")
-            if not isinstance(payload, dict) or not {"text"} <= payload.keys() <= {"text", "target_node"}:
-                raise DropError(400, "Expected text and optional target_node")
-            text = payload["text"]
-            if not isinstance(text, str) or not text:
-                raise DropError(400, "Invalid clip text")
-            if len(text.encode("utf-8")) > CLIP_LIMIT:
-                raise DropError(413, "Clip is too large")
-            target = validate_node_id(payload["target_node"]) if "target_node" in payload else None
-            now = time()
-            self._purge_clips(now)
-            info = {"id": secrets.token_hex(16), "created_at": now, "expires_at": now + CLIP_TTL}
-            if target is not None:
-                info["target_node"] = target
-            item = dict(info, text=text)
-            self._clips.append(item)
-            # Do not retain the text in SSE replay after deletion/expiry.
-            self._drop_event("drop.clip_added", "hub", info)
-            return item
-
-    def drop_delete_clip(self, key):
-        with self.lock:
-            if self.demo_mode:
-                raise DropError(403, "Clips are disabled in demo mode")
-            self._purge_clips(time())
-            for item in self._clips:
-                if item["id"] == key:
-                    self._clips.remove(item)
-                    return {"ok": True}
-        raise DropError(404, "Unknown clip")
-
     def route_node(self, method, path, query):
         match = _ROUTE.fullmatch(path)
         if not match:
@@ -938,49 +877,18 @@ class Gateway(SetupOnboarding):
                 validate_adapter_id(suffix.split("/", 3)[2])
             except ValueError:
                 return None, ""
-        outbox = suffix.startswith(("/drop/outbox", "/drop/download/"))
-        if (outbox or suffix == "/drop/status") and query:
+        if suffix == "/drop/status" and query:
             return None, ""
         workspace = suffix.startswith("/agents/") and suffix.count("/") == 3 and suffix.endswith("/workspaces")
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
-        worktrees = WORKTREE_ROUTE.fullmatch(suffix)
-        if git_action := GIT_ACTION_ROUTE.fullmatch(suffix):
-            if method != ("GET" if git_action[1] == "pr/status" else "POST"):
-                return None, ""
-            if self.demo_mode:
-                if method == "POST":
-                    raise AdapterError(403, "git_actions_disabled_in_demo", "Git writes are disabled in demo mode")
-                return None, ""
-        elif checkpoints := CHECKPOINT_ROUTE.fullmatch(suffix):
-            if method != ("POST" if checkpoints[1] == "restore" else "GET"):
-                return None, ""
-            if self.demo_mode:
-                if method == "POST":
-                    raise AdapterError(403, "checkpoints_disabled_in_demo", "Checkpoint restore is disabled in demo mode")
-                return None, ""
-        elif worktrees:
-            if method not in (("DELETE",) if worktrees[1] else ("GET", "POST")):
-                return None, ""
-        elif outbox:
-            tail = suffix.rsplit("/", 1)[-1]
-            expected = ("POST" if tail == "share" else
-                        "DELETE" if suffix.startswith("/drop/outbox/") and SHARE_ID.fullmatch(tail) else "GET")
-            if method != expected:
-                return None, ""
-        elif method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post):
+        if (method not in ("GET", "POST") or (not (workspace or ext) and (method == "POST") != post)):
             return None, ""
         demo = self.demo_mode
-        if worktrees and demo:
-            if method != "GET":
-                raise AdapterError(409, "worktrees_disabled_in_demo", "Worktree writes are disabled in demo mode")
-            return None, ""
         if ext and demo:
             self.require_live_extensions()
         node = self._node(node_id, demo)
-        if outbox and not isinstance(node, (EmbeddedNode, RemoteNode)):
-            return None, ""
         if isinstance(node, EphemeralNode) and (not suffix.startswith("/drop/") or not node.drop_enabled or query):
             return None, ""
         if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not _drop_enabled(node)

@@ -1,9 +1,7 @@
 """Pinned receive directories and exclusive, non-overwriting part files."""
 
-import json
 import os
 import re
-import secrets
 import stat
 from contextlib import ExitStack
 from pathlib import Path
@@ -54,7 +52,6 @@ if os.name == "nt":
 
     _LONG = "\\\\?\\"
     _DELETE = 0x10000
-    _READ = 0x80000000
     _WRITE = 0x40000000
 
     def _win_local_drive(path):
@@ -113,11 +110,10 @@ if os.name == "nt":
         if not _set(handle, 4, C.byref(flag), C.sizeof(flag)):
             raise C.WinError(C.get_last_error())
 
-    def _win_rename(handle, dest, *, replace=False):
+    def _win_rename(handle, dest):
         encoded = (_LONG + str(dest)).encode("utf-16-le")
         offset = _Rename.name.offset
         buf = C.create_string_buffer(max(C.sizeof(_Rename), offset + len(encoded) + 2))
-        _Rename.from_buffer(buf).replace = int(replace)
         _Rename.from_buffer(buf).length = len(encoded)
         C.memmove(C.addressof(buf) + offset, encoded, len(encoded))
         if not _set(handle, 3, buf, C.sizeof(buf)):
@@ -197,86 +193,6 @@ class Directory(ExitStack):
             return os.lstat(_LONG + str(self.path / name))
         return os.lstat(name, dir_fd=self.scan_path)
 
-    def open_file(self, name):
-        """Open a regular, single-link child without following links or short aliases."""
-        if not plain_segment(name):
-            raise _unsafe()
-        if os.name == "nt":
-            path = self.path / name
-            handle = _win_open(path, _READ)
-            try:
-                _, actual = _win_verify(handle, path, single=True, expand=True)
-                if actual != path:  # Refuse a short-name alias even if its target is plain.
-                    raise _unsafe()
-                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                _close(handle)
-                raise
-        else:
-            before = self.file_stat(name)
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                raise _unsafe()
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=self.scan_path)
-            try:
-                current = os.fstat(fd)
-                if current.st_nlink != 1 or not os.path.samestat(before, current):
-                    raise _unsafe()
-            except BaseException:
-                os.close(fd)
-                raise
-        return os.fdopen(fd, "rb", buffering=0)
-
-    def read_json(self, name, limit):
-        with self.open_file(name) as stream:
-            raw = stream.read(limit + 1)
-        if len(raw) > limit:
-            raise ValueError("Oversized local index")
-        return json.loads(raw.decode("utf-8"))
-
-    def replace_json(self, name, value):
-        if not plain_segment(name):
-            raise _unsafe()
-        raw = json.dumps(value, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
-        part = Part(self.path, f".hyperade-drop-{secrets.token_hex(16)}.tmp")
-        try:
-            part.write(raw)
-            os.fsync(part.fd)
-            self.same_location()
-            if os.name == "nt":
-                _win_rename(msvcrt.get_osfhandle(part.fd), self.path / name, replace=True)
-            else:
-                part._posix_match(single=True)
-                if not os.path.samestat(os.fstat(part.directory.scan_path), os.fstat(self.scan_path)):
-                    raise _unsafe()
-                os.replace(part.name, name, src_dir_fd=part.directory.scan_path, dst_dir_fd=self.scan_path)
-        except BaseException:
-            try:
-                part.discard()
-            except OSError:
-                pass
-            raise
-        finally:
-            part.close()
-
-    def remove_file(self, name, matches=lambda _: True):
-        """Remove only the expected plain file, never a link or a replacement."""
-        if not plain_segment(name):
-            raise _unsafe()
-        if os.name == "nt":
-            path = self.path / name
-            handle = _win_open(path, _DELETE)
-            try:
-                _win_verify(handle, path, single=True)
-                if matches(self.file_stat(name)):
-                    _win_delete(handle)
-            finally:
-                _close(handle)
-        else:
-            with self.open_file(name) as stream:
-                current = os.fstat(stream.fileno())
-                if matches(current) and os.path.samestat(current, self.file_stat(name)):
-                    os.unlink(name, dir_fd=self.scan_path)
-
 
 def is_plain_local(path: Path, *, file: bool = False) -> bool:
     try:
@@ -300,44 +216,32 @@ def is_plain_local(path: Path, *, file: bool = False) -> bool:
 
 
 class Part:
-    def __init__(self, directory: Path, name: str, *, reopen=False):
-        if not plain_segment(name):
-            raise _unsafe()
+    def __init__(self, directory: Path, name: str):
         self.directory = Directory(directory)
         self.name = name
         try:
             if os.name == "nt":
                 path = self.directory.path / name
-                access = _WRITE | _DELETE | (_READ if reopen else 0)
-                handle = _win_open(path, access, share=0, create=3 if reopen else 1)
+                handle = _win_open(path, _WRITE | _DELETE, share=0, create=1)
                 try:
                     _win_verify(handle, path, single=True)
-                    self.fd = msvcrt.open_osfhandle(handle, (os.O_RDWR if reopen else os.O_WRONLY) | os.O_BINARY)
+                    self.fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
                 except BaseException:
                     try:
-                        if not reopen:
-                            _win_delete(handle)
+                        _win_delete(handle)
                     finally:
                         _close(handle)
                     raise
             else:
                 parent = self.directory.scan_path
-                if reopen:
-                    before = self.directory.file_stat(name)
-                    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                        raise _unsafe()
-                flags = (os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK if reopen else _PART | os.O_CREAT | os.O_EXCL)
-                self.fd = os.open(name, flags, 0o600, dir_fd=parent)
+                self.fd = os.open(name, _PART | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
                 try:
                     fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self._posix_match(single=True)
-                    if reopen and not os.path.samestat(before, os.fstat(self.fd)):
-                        raise _unsafe()
                 except BaseException:
                     try:
-                        if not reopen:
-                            self._posix_match(single=False)
-                            os.unlink(name, dir_fd=parent)
+                        self._posix_match(single=False)
+                        os.unlink(name, dir_fd=parent)
                     except OSError:
                         pass
                     finally:
@@ -413,7 +317,6 @@ def sweep_part(directory: Directory, name: str, cutoff: float):
             written = (info.written.dwHighDateTime << 32) | info.written.dwLowDateTime
             if written <= (cutoff + 11644473600) * 10_000_000:
                 _win_delete(handle)
-                return True
         finally:
             _close(handle)
     else:
@@ -427,6 +330,5 @@ def sweep_part(directory: Directory, name: str, cutoff: float):
                 and os.path.samestat(current, directory.file_stat(name))
             ):
                 os.unlink(name, dir_fd=directory.scan_path)
-                return True
         finally:
             os.close(fd)

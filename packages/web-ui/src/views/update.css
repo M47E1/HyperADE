@@ -1,9 +1,3 @@
-.theme-switch{display:flex;gap:7px;align-items:center}
-.theme-dot{position:relative;width:21px;height:20px;border:2px solid var(--panel);border-radius:0;outline:1px solid color-mix(in srgb,var(--hair) 65%,transparent);color:#211723;transform:skewX(-14deg)}
-.theme-dot::after{content:"";position:absolute;inset:-7px -4px}
-.theme-dot svg{transform:skewX(14deg)}
-.theme-dot[aria-pressed=true],.theme-dot:focus-visible{outline:2px solid var(--accent-ink)}.theme-dot.dark{background:#eb7ad9}.theme-dot.light{background:#f7dce9}.theme-dot.geek{background:#5cd2ff}
-@media(max-width:890px){.app.is-mobile .theme-dot{width:19px;height:18px}}
 .shell-update{position:relative}
 .update-dot{width:6px;height:6px;border-radius:50%;background:var(--ink);opacity:.75}
 .update-versions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -11,20 +5,3 @@
 .update-versions strong{display:block;margin-top:3px}
 .update-notes{max-height:175px;overflow:auto;white-space:pre-wrap}
 @media(max-width:390px){.shell-update{padding-inline:5px}.shell-update .update-dot{position:absolute;top:4px;right:3px}}
-.shell-settings.shell-toggle{flex:none;min-width:28px;min-height:30px;padding:0 7px;background:var(--card);color:var(--ink);border:1px solid var(--hair);clip-path:var(--chamfer-6);font:650 11px/1 var(--mono)}
-.shell-toggle svg{max-width:none}
-.shell-settings.shell-toggle:not(:disabled):hover,.shell-settings.shell-toggle[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 25%,var(--card))}
-.shell-toggle-error{position:absolute;inset-block-start:100%;inset-inline-end:12px;max-width:min(360px,calc(100vw - 24px));padding:6px 9px;background:var(--panel);color:var(--ink);border:1px solid var(--hair);clip-path:var(--chamfer-6);overflow-wrap:anywhere}
-.top-right .theme-switch{flex:none}
-@media(max-width:1080px){.shell-toggle-label{display:none}.shell-settings.shell-toggle{padding-inline:5px}}
-@media(max-width:440px){
- .app.is-mobile .top .brand small{display:none}
- .app.is-mobile .top .top-right,.app.is-mobile .top-right .theme-switch{gap:5px}
-}
-@media(max-width:370px){
- .app.is-mobile .top:not(.native-top){padding-inline:6px}
- .app.is-mobile .top:not(.native-top) .brand{min-width:0}
- .app.is-mobile .top:not(.native-top) .brand b{font-size:15px;overflow:hidden;text-overflow:ellipsis}
- .app.is-mobile .top .top-right,.app.is-mobile .top-right .theme-switch{gap:2px}
- .shell-settings.shell-toggle{min-width:24px;padding-inline:3px}
-}

@@ -1,4 +1,3 @@
-import json
 import threading
 import unittest
 from concurrent.futures import Future
@@ -10,51 +9,6 @@ from hyperade_adapter_base import (
     CAPABILITY_KEYS, AdapterContractMixin, AdapterError, EventHub,
     IdempotencyLedger, TurnRequest, normalize_turn_request, strict_json_loads,
 )
-from hyperade_adapter_base.protocol import MAX_MESSAGE_BLOCK_BYTES, TurnContent, redact_text, tool_output
-
-
-class ContentProjectionTests(unittest.TestCase):
-    def test_redaction_keeps_punctuation_inside_credentials(self):
-        credential = "fixture@part#other&tail"
-        samples = {
-            f"password={credential} next": "password=[REDACTED] next",
-            f"secret={credential}; status=ok": "secret=[REDACTED]; status=ok",
-            f"token={credential},}}]": "token=[REDACTED],}]",
-            f"argv --api-key {credential}\nnext": "argv --api-key [REDACTED]\nnext",
-            f"reply Bearer {credential} done": "reply Bearer [REDACTED] done",
-            f"header Authorization: Basic {credential} done": "header Authorization: [REDACTED] done",
-            f"https://user:{credential}@example.test/path": "https://[REDACTED]@example.test/path",
-            f'password="{credential} rest': "password=[REDACTED]",
-            f"secret='{credential} rest\\": "secret=[REDACTED]",
-            f"token=x&credential={credential} later": "token=[REDACTED] later",
-            f"standalone sk-123456789@{credential}": "standalone [REDACTED]",
-        }
-        for source, expected in samples.items():
-            with self.subTest(expected=expected):
-                self.assertEqual(redact_text(source), expected)
-                self.assertEqual(redact_text(expected), expected)
-        self.assertEqual(tool_output({"detail": f"password={credential}"}), {"output": '{"detail":"password=[REDACTED]"}'})
-
-    def test_message_budget_preserves_text_and_fifty_tool_identities(self):
-        content = TurnContent()
-        sample = ("\U0001f600\"\\\n" * 9200) + " tail"
-        for i in range(50):
-            content.add(content.tool_snapshot(f"call-{i}", name="fixture", status="ok", output=sample))
-        text = "Original assistant response"
-        message = content.message(text, {})
-        blocks = message["blocks"]
-        self.assertEqual(message["text"], text)
-        self.assertEqual([(b["kind"], b["call_id"], b["status"]) for b in blocks],
-                         [("tool_call", f"call-{i}", "ok") for i in range(50)])
-        self.assertLessEqual(len(json.dumps(blocks).encode("utf-8")), MAX_MESSAGE_BLOCK_BYTES)
-        self.assertLess(len(json.dumps(message).encode("utf-8")), 3 << 20)
-        self.assertTrue(any(block["output"] for block in blocks))
-        self.assertTrue(any(block["output"] == "" for block in blocks))
-        for block, original in zip(blocks, content.blocks):
-            self.assertTrue(original["output"].startswith(block["output"]))
-            if block["output"] != original["output"]:
-                self.assertIs(block["truncated"], True)
-        self.assertTrue(all(b["output"] for b in content.blocks))
 
 
 class DummyAdapter:

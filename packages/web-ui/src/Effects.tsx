@@ -1,4 +1,3 @@
-import { t, useLocale } from './i18n';
 import {memo,useEffect,useLayoutEffect,useRef,useState,useMedia,type ReactNode,type CSSProperties,type PointerEvent,type MouseEvent} from './kit'
 import {spriteFamily} from './types'
 import {Art} from './Art'
@@ -132,7 +131,6 @@ export const OrbitRipple=memo(function OrbitRipple({tone}:{tone:ThemeTone}){
 })
 
 export const Card=memo(function Card({id,family,title,code,sub,subEditor,active,status,phase,children,extra,meta,onOpen}:{id:string;family:string;title:string;code:string;sub:string;subEditor?:ReactNode;active:boolean;status:string;phase?:string;children?:ReactNode;extra?:ReactNode;meta?:ReactNode;onOpen?:()=>void}){
-  useLocale();
  const reduce=useReducedMotion(),isMobile=useMedia('(max-width: 890px)')
  const rect=useRef<DOMRect|null>(null),raf=useRef(0),pos=useRef<{x:number;y:number;w:number;h:number}|null>(null)
  const [hovered,setHovered]=useState(false)
@@ -166,7 +164,7 @@ export const Card=memo(function Card({id,family,title,code,sub,subEditor,active,
   onPointerEnter={enter} onPointerLeave={()=>{setHovered(false);rect.current=null}} onPointerMove={move} onClick={handleClick}
   className={'unit '+(active?'stage':'strip')+(onOpen?' is-clickable':'')+(hovered?' is-hovered':'')}
   style={{'--unit':color} as CSSProperties}
-  title={onOpen ? t('agent.openThreadTitle', { title }) : undefined}>
+  title={onOpen?'点击立绘或卡片直接进入 '+title+' 线程对话':undefined}>
   <div className="unit-surface" aria-hidden="true">
    <div className="spot"/>
    <div className="unit-reticle"/>

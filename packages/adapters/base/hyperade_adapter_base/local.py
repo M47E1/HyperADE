@@ -16,7 +16,7 @@ from hyperade_drop import is_plain_local
 from hyperade_protocol import validate_adapter_id, validate_node_id
 
 from .events import EventHub, IdempotencyLedger, strict_json_loads
-from .protocol import AdapterError, Message
+from .protocol import AdapterError
 from .workspaces import WorkspaceCatalog
 
 MAX_RECORD = 8 << 20
@@ -67,9 +67,7 @@ class LocalThreads:
             return {}
         return {row["id"]: row["stamp"] for p in self.path.glob("*.json") if (row := self._read(p))}
 
-    def read(self, tid) -> tuple[list[Message] | None, float]:
-        # Return the full message records, including any optional blocks and meta.
-        # Old records containing only role/text need no migration.
+    def read(self, tid):
         row = self.record(tid)
         return (row["messages"], row["stamp"]) if row else (None, 0)
 

@@ -18,13 +18,7 @@ from hyperade_protocol.listeners import BorrowedListener
 
 THREAD_OPTIONAL_EVENTS = (
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-    "drop.clip_added", "drop.outbox_updated",
 )
-STRUCTURED_PAYLOADS = {
-    "turn.block": {"turn_id": "turn-1", "op": "append", "block": {"kind": "text", "text": "hi"}},
-    "turn.metrics": {"turn_id": "turn-1", "meta": {"input_tokens": 0}},
-    "turn.checkpoint": {"turn_id": "turn-1", "checkpoint_seq": 0},
-}
 
 
 def schema(name):
@@ -337,7 +331,6 @@ class ValidationTests(unittest.TestCase):
     def test_valid_agent_events(self):
         for event_type in p.EVENT_TYPES:
             value = {**event(), "type": event_type}
-            value["payload"] = STRUCTURED_PAYLOADS.get(event_type, value["payload"])
             with self.subTest(event_type=event_type):
                 self.assertEqual(p.validate_agent_event(value), value)
         for event_type in THREAD_OPTIONAL_EVENTS:
@@ -364,24 +357,7 @@ class ValidationTests(unittest.TestCase):
         for event_type in p.EVENT_TYPES:
             if event_type not in THREAD_OPTIONAL_EVENTS:
                 with self.subTest(event_type=event_type), self.assertRaises(ValueError):
-                    p.validate_agent_event(dict(value, type=event_type,
-                                                payload=STRUCTURED_PAYLOADS.get(event_type, value["payload"])))
-
-    def test_structured_event_payload_and_utf8_budget(self):
-        tool = {"kind": "tool_call", "call_id": "call", "name": "cmd", "status": "ok"}
-        fields = {"turn_id": "turn-1", "op": "upsert"}
-        for patch in ({"output": "\u754c" * 21845 + "a", "truncated": True}, {"duration_ms": 0}):
-            value = dict(event(), type="turn.block", payload=dict(fields, block=tool | patch))
-            self.assertEqual(p.validate_agent_event(value), value)
-        for block in (tool | {"output": "\u754c" * 21846}, tool | {"truncated": 1}, tool | {"status": "done"},
-                      tool | {"duration_ms": -1}, {"kind": "text", "text": "not a tool"}):
-            with self.subTest(kind=block["kind"]), self.assertRaises(ValueError):
-                p.validate_agent_event(dict(event(), type="turn.block", payload=dict(fields, block=block)))
-        for kind, invalid in (("turn.metrics", {"meta": {"input_tokens": True}}),
-                              ("turn.metrics", {"meta": {"unregistered": 1}}),
-                              ("turn.checkpoint", {"checkpoint_seq": -1})):
-            with self.subTest(kind=kind, invalid=invalid), self.assertRaises(ValueError):
-                p.validate_agent_event(dict(event(), type=kind, payload={"turn_id": "turn-1", **invalid}))
+                    p.validate_agent_event(dict(value, type=event_type))
 
     def test_adapter_id_validation(self):
         for aid in (*p.ADAPTER_IDS, "acp_custom-2", "x", "a" * 32):

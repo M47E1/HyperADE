@@ -232,30 +232,12 @@ class ArtifactTests(unittest.TestCase):
         raw = f"[source]({path.as_posix()}#L2 \"source\")"
         self.assertIn("/artifacts/img/", self.store.rewrite_markdown(raw))
         thread = {"messages": [{"role": "assistant", "content": original}, {"role": "user", "content": original}],
-                  "turns": [{"items": [{"type": "agentMessage", "text": original,
-                                        "blocks": [{"kind": "text", "text": original}]}]}]}
+                  "turns": [{"items": [{"type": "agentMessage", "text": original}]}]}
         projection = self.store.project_thread(thread)
         self.assertEqual(thread["messages"][0]["content"], original)
         self.assertEqual(projection["messages"][1], thread["messages"][1])
         self.assertIn("/artifacts/img/", projection["messages"][0]["content"])
         self.assertIn("/artifacts/img/", projection["turns"][0]["items"][0]["text"])
-        item = projection["turns"][0]["items"][0]
-        self.assertEqual(item["blocks"], [{"kind": "text", "text": item["text"]}])
-
-    def test_blocks_share_local_link_redaction_without_mutating_the_input(self):
-        denied = self.fixture / "outside.svg"
-        denied.write_bytes(b"example")
-        text = f"[local](<{denied.as_uri()}>) and [public](https://example.org/output.svg)"
-        tool = {"kind": "tool_call", "call_id": "call", "name": "fixture", "status": "ok"}
-        item = {"role": "assistant", "text": text, "content": [{"text": text}],
-                "blocks": [{"kind": "text", "text": text}, {"kind": "thinking", "text": text}, tool]}
-        projected = self.store.project_thread({"messages": [item]})["messages"][0]
-        expected = "[local](<[local-path]>) and [public](https://example.org/output.svg)"
-        self.assertEqual(projected["text"], expected)
-        self.assertEqual(projected["content"], [{"text": expected}])
-        self.assertEqual(projected["blocks"], [{"kind": "text", "text": expected},
-                                               {"kind": "thinking", "text": expected}, tool])
-        self.assertEqual(item["blocks"][0]["text"], text)
 
     def test_redact_mixed_local_paths(self):
         source = (

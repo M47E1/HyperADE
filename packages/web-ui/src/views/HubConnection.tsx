@@ -1,4 +1,3 @@
-import { t as tx, useScope } from '../i18n/modals';
 import { useEffect, useState } from 'preact/hooks';
 import { installSessionRecovery } from '../api';
 import { post } from '../native';
@@ -6,15 +5,14 @@ import { refreshMesh, refreshTheme } from '../state';
 import './hubConnection.css';
 
 type HubStatus = 'connected' | 'reconnecting' | 'restarting' | 'exited' | 'error';
-const text = {
-  reconnecting: 'hub.reconnecting',
-  restarting: 'hub.restarting',
-  exited: 'hub.exited',
-  error: 'hub.error',
-} as const;
+const text: Record<Exclude<HubStatus, 'connected'>, string> = {
+  reconnecting: '正在重新连接本机 Hub…',
+  restarting: '正在重启本机 Hub…',
+  exited: '桌面端托管的 Hub 已退出。',
+  error: '与本机 Hub 的连接已中断。',
+};
 
 export default function HubConnection() {
-  useScope();
   const [state, setState] = useState<{ status: HubStatus; managed: boolean }>({ status: 'connected', managed: false });
   useEffect(() => {
     let status: HubStatus = 'connected', lastRecovery = -Infinity;
@@ -56,10 +54,10 @@ export default function HubConnection() {
 
   if (state.status === 'connected') return null;
   return <div class="hub-connection row spread wrap" role="status">
-    <span>{tx(text[state.status])}</span>
+    <span>{text[state.status]}</span>
     {(state.status === 'exited' || state.status === 'error') && <div class="row wrap">
-      {state.managed && state.status === 'exited' && <button type="button" class="primary" onClick={() => post('restart_hub')}>{tx('hub.restart')}</button>}
-      <button type="button" onClick={() => post('reconnect_hub')}>{tx('hub.retry')}</button>
+      {state.managed && state.status === 'exited' && <button type="button" class="primary" onClick={() => post('restart_hub')}>重启本机 Hub</button>}
+      <button type="button" onClick={() => post('reconnect_hub')}>重试连接</button>
     </div>}
   </div>;
 }

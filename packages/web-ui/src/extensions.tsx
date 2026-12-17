@@ -1,4 +1,3 @@
-import { t } from './i18n';
 import { Component } from 'preact';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
@@ -99,7 +98,7 @@ class SlotBoundary extends Component<{ name: string; children: ComponentChildren
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   render() {
-    return this.state.failed ? <small class="notice danger" role="status">{t('ext.loadFailed', { name: this.props.name })}</small> : this.props.children;
+    return this.state.failed ? <small class="notice danger" role="status">扩展「{this.props.name}」未能加载</small> : this.props.children;
   }
 }
 
@@ -117,7 +116,7 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
     let release: (() => void) | undefined;
     const lifetime = new AbortController();
     const withinLifetime = (init?: RequestInit) => {
-      if (!extensionModeAllowed() || lifetime.signal.aborted) throw new Error(t('ext.modeDisallowed'));
+      if (!extensionModeAllowed() || lifetime.signal.aborted) throw new Error('当前模式不可调用真实扩展。');
       return { ...init, signal: init?.signal ? AbortSignal.any([init.signal, lifetime.signal]) : lifetime.signal };
     };
     const linkKey = `${placement.key}:${nodeId ?? ''}:${adapterId ?? ''}`;
@@ -138,18 +137,18 @@ function MountedSlot({ placement, nodeId, adapterId, nodeKind }: {
     };
     void loadModule(entry).then(mod => {
       if (disposed || !extensionModeAllowed()) return;
-      if (typeof mod.mount !== 'function') throw new Error(t('ext.missingMount'));
+      if (typeof mod.mount !== 'function') throw new Error('扩展缺少 mount。');
       if (style) release = retainStyle(style);
       cleanup = mod.mount(slot, container, api);
     }).catch(error => {
-      if (!disposed) setFailure(error instanceof Error ? error : new Error(t('ext.mountFailed')));
+      if (!disposed) setFailure(error instanceof Error ? error : new Error('扩展挂载失败。'));
     });
     return () => {
       disposed = true;
       lifetime.abort();
       setExtLinks(linkKey, []);
       try { if (typeof cleanup === 'function') cleanup(); }
-      catch (error) { console.warn(t('ext.cleanupFailed'), ext.id, error); }
+      catch (error) { console.warn('扩展清理失败', ext.id, error); }
       finally { release?.(); container.replaceChildren(); }
     };
   }, [entry, style, slot, ext.id, nodeId, adapterId, nodeKind]);

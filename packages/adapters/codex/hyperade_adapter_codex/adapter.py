@@ -25,7 +25,6 @@ from hyperade_adapter_base.discovery import launch_executable
 from hyperade_adapter_base.probe import ERROR, LOGIN, READY, acquire_probe_lock, check_probe_cancelled, login_required, missing, receipt
 from hyperade_adapter_base.media import IMAGE_MIMES, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
-from hyperade_adapter_base.protocol import TurnContent, bounded_message_blocks, safe_call_id, safe_text, tool_output, turn_meta
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 
 from .rpc import MAX_LINE, RpcConnection
@@ -38,7 +37,6 @@ UNCERTAIN = {"disconnected", "timed_out", "protocol_error"}
 MAX_DELTA_EVENT, MAX_STRUCTURED_EVENT = 32 << 10, 256 << 10
 _SSE_OVERHEAD = 4096  # Envelope, bounded thread ID and SSE framing.
 _SUMMARY_FIELDS = ("threadId", "turnId", "turn_id", "itemId", "request_id", "method", "status", "code")
-_TOOL_ITEMS = {"commandExecution", "mcpToolCall", "dynamicToolCall"}
 
 
 def _json_size(value):
@@ -91,59 +89,6 @@ def _delta_payloads(params):
         yield dict(small, delta="")
 
 
-def _codex_blocks(item, *, completed):
-    if not isinstance(item, dict) or not isinstance(kind := item.get("type"), str):
-        return
-    if kind == "agentMessage" and completed:
-        if isinstance(text := item.get("text"), str) and text:
-            yield dict(kind="text", text=safe_text(text))
-    elif kind == "reasoning" and completed:
-        for field in ("summary", "content"):
-            chunks = item.get(field)
-            if isinstance(chunks, list) and (text := "\n".join(s for s in chunks if isinstance(s, str))):
-                yield dict(kind="thinking", text=safe_text(text), **turn_meta(duration_ms=item.get("durationMs")))
-                break  # Prefer the user-facing summary over raw reasoning.
-    elif kind in _TOOL_ITEMS:
-        cid = item.get("id")
-        if not isinstance(cid, str) or not cid:
-            return
-        status = item.get("status")
-        if not completed or status in ("inProgress", "pending"):
-            outcome = "running"
-        elif (status in ("failed", "declined", "interrupted", "cancelled") or item.get("success") is False
-              or (type(item.get("exitCode")) is int and item["exitCode"] != 0)):
-            outcome = "error"
-        else:
-            outcome = "ok"
-        name = item.get("tool")
-        block = dict(kind="tool_call", call_id=safe_call_id(cid), status=outcome,
-                     name=safe_text(name, 1024) if isinstance(name, str) and name else kind)
-        if completed:
-            output = (item.get("aggregatedOutput") if kind == "commandExecution"
-                      else item.get("contentItems") if kind == "dynamicToolCall" else item.get("result"))
-            block.update(tool_output(output if output is not None else item.get("error")))
-            block.update(turn_meta(duration_ms=item.get("durationMs")))
-        yield block
-    elif kind == "fileChange" and completed and item.get("status") in (None, "completed"):
-        changes = item.get("changes")
-        for change in changes if isinstance(changes, list) else ():
-            if not isinstance(change, dict) or not isinstance(path := change.get("path"), str) or not path:
-                continue
-            action = change.get("kind")
-            if not isinstance(action, dict):
-                continue
-            status = action.get("type")
-            moved = action.get("move_path") or action.get("movePath")
-            if isinstance(moved, str) and moved:
-                path, status = moved, "rename"
-            if isinstance(status, str) and (wire := {"add": "A", "update": "M", "delete": "D", "rename": "R"}.get(status)):
-                yield dict(kind="file_change", path=safe_text(path, 4096), status=wire)
-
-
-def _codex_meta(turn):
-    return turn_meta(model=turn.get("model"), effort=turn.get("effort"), duration_ms=turn.get("durationMs"))
-
-
 class CodexAdapter:
     id = "codex"
     display_name = "Codex"
@@ -162,7 +107,6 @@ class CodexAdapter:
         self.connect_lock, self.state_lock, self.submit_lock = Lock(), Lock(), Lock()
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self.active, self.approvals, self.finished = {}, {}, OrderedDict()
-        self.content = {}
         self.pages, self.generation, self.workspace_ids = {}, 0, {}
         roots = workspace_roots if workspace_roots is not None else os.environ.get("CODEX_WORKSPACE_ROOTS", "").split(os.pathsep)
         self.roots = tuple(os.path.abspath(p) for p in roots if p)
@@ -380,27 +324,12 @@ class CodexAdapter:
             turns = conn.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
         messages = []
         for turn in turns:
-            content, meta = TurnContent(), _codex_meta(turn)
-            last_assistant = None
             for item in turn.get("items", []):
                 if item["type"] == "userMessage":
                     text = "\n".join(part["text"] for part in item["content"] if part["type"] == "text")
                     messages.append({"role": "user", "text": text})
                 elif item["type"] == "agentMessage":
-                    text = item["text"]
-                    if content.blocks:
-                        content.add(dict(kind="text", text=safe_text(text)))
-                    messages.append(last_assistant := content.message(text, meta))
-                    content = TurnContent()
-                else:
-                    for block in _codex_blocks(item, completed=True):
-                        content.add(block)
-            if content.blocks:
-                if last_assistant is None:
-                    messages.append(content.message("", meta))
-                else:
-                    last_assistant.setdefault("blocks", [{"kind": "text", "text": safe_text(last_assistant["text"])}])
-                    last_assistant["blocks"] = bounded_message_blocks(last_assistant["blocks"] + content.blocks)
+                    messages.append({"role": "assistant", "text": item["text"]})
         with self.state_lock:
             return dict(self._summary(thread), messages=messages, pending_approvals=deepcopy([
                 row[3] for row in self.approvals.values() if row[1] == thread_id and row[0].alive
@@ -523,7 +452,6 @@ class CodexAdapter:
     def _started(self, conn, tid, turn):
         if (conn.identity, tid, turn) not in self.finished and self.active.get(tid) != (conn, turn):
             self.active[tid] = (conn, turn)
-            self.content[tid] = TurnContent()
             self.events.publish("turn.started", {"turn_id": turn}, thread_id=tid)
             self._updated(tid)
 
@@ -536,15 +464,10 @@ class CodexAdapter:
             self.finished.popitem(last=False)
         if self.active.get(tid) == (conn, turn):
             del self.active[tid]
-            self.content.pop(tid, None)
         for req, entry in list(self.approvals.items()):
             if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
                 del self.approvals[req]
         kind = "turn.completed" if status == "completed" else "turn.failed"
-        if isinstance(native := payload.get("turn"), dict) and isinstance(items := native.get("items"), list):
-            # Native tool outputs must not bypass redaction/capping in the legacy terminal event.
-            payload = dict(payload, turn=dict(native, items=[item for item in items if isinstance(item, dict)
-                                                              and item.get("type") in ("agentMessage", "userMessage")]))
         self.events.publish(kind, _bounded_payload(dict(payload, turn_id=turn, status=status)), thread_id=tid)
         self._updated(tid)
 
@@ -579,26 +502,11 @@ class CodexAdapter:
                         self._updated(tid)
             elif method == "turn/started" and tid:
                 self._started(conn, tid, _receipt_field(p, "turn", "id"))
-            elif method in ("item/started", "item/completed", "thread/tokenUsage/updated") and tid:
-                turn = p.get("turnId")
-                if self.active.get(tid) != (conn, turn):
-                    return
-                if method == "thread/tokenUsage/updated":
-                    usage = p.get("tokenUsage")
-                    last = usage.get("last") if isinstance(usage, dict) else None
-                    if isinstance(last, dict) and (meta := turn_meta(input_tokens=last.get("inputTokens"),
-                                                                    output_tokens=last.get("outputTokens"))):
-                        self.events.publish("turn.metrics", {"turn_id": turn, "meta": meta}, thread_id=tid)
-                else:
-                    for block in _codex_blocks(p.get("item"), completed=method == "item/completed"):
-                        self.content[tid].publish(self.events, tid, turn, block)
             elif method == "turn/completed" and tid:
                 turn = _receipt_field(p, "turn", "id")
                 status = _receipt_field(p, "turn", "status")
                 if tid not in self.active:
                     self._started(conn, tid, turn)
-                if self.active.get(tid) == (conn, turn) and (meta := _codex_meta(p["turn"])):
-                    self.events.publish("turn.metrics", {"turn_id": turn, "meta": meta}, thread_id=tid)
                 self._ended(conn, tid, turn, status, p)
             elif method == "error" and not p.get("willRetry"):
                 if tid and _wire_text(p.get("turnId")):
@@ -630,7 +538,6 @@ class CodexAdapter:
                     return
                 self.closed = True
                 self.active.clear()
-                self.content.clear()
                 self.approvals.clear()
             if self.conn:
                 self.conn.close()

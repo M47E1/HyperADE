@@ -3,7 +3,6 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
 const { watchEvents } = await import(apiUrl);
-const { visibleMessages } = await import(await moduleUrl('commanderMessages.ts'));
 const settle = async () => { await setImmediate(); await setImmediate(); };
 const event = (seq, type, payload = {}) => ({ seq, type, payload, node_id: 'local', adapter_id: 'codex', thread_id: 'thread' });
 const frame = (seq, type, payload) => `data: ${JSON.stringify(event(seq, type, payload))}\n\n`;
@@ -21,73 +20,6 @@ function stream(signal) {
     end: () => writer.close(),
   };
 }
-
-test('SSE accepts all shared structured turn and Drop events but ignores unknown types', async t => {
-  const events = [];
-  let link;
-  t.mock.method(globalThis, 'fetch', async (_, { signal }) => (link = stream(signal)).response);
-  const close = watchEvents(row => events.push(row.type), () => {}, async () => {});
-  t.after(close);
-  await settle();
-  const expected = ['turn.block', 'turn.metrics', 'turn.checkpoint', 'drop.clip_added', 'drop.outbox_updated'];
-  await link.send(frame(99, 'turn.unknown') + expected.map((type, index) => frame(index + 1, type)).join(''));
-  await settle();
-  assert.deepEqual(events, expected);
-});
-
-test('text deltas and structured blocks share a frame; approvals and completion drain it in order', async t => {
-  let sequence = 0, scheduled = 0, animate;
-  Object.assign(globalThis, {
-    location: { hash: '#commander', origin: 'http://example.test' },
-    requestAnimationFrame: fn => { animate = fn; return ++scheduled; },
-    cancelAnimationFrame: () => { animate = undefined; },
-  });
-  t.after(() => {
-    for (const name of ['location', 'requestAnimationFrame', 'cancelAnimationFrame']) delete globalThis[name];
-  });
-  const state = await loadState('structured-frame-boundaries');
-  let link;
-  t.mock.method(globalThis, 'fetch', async (url, { signal }) => url.startsWith('/api/events')
-    ? (link = stream(signal)).response
-    : Response.json({ nodes: [{ id: 'local', adapters: ['codex'] }], event_cursor: 0 }));
-  await state.refreshMesh();
-  const close = state.connectEvents(state.getState().epoch);
-  t.after(close);
-  await settle();
-  const target = { node: 'local', adapter: 'codex' };
-  const key = state.threadKey(target, 'thread');
-  const live = () => state.getThreadState(state.getState(), key);
-  const send = (...events) => link.send(events.map(([type, p]) => frame(++sequence, type, { turn_id: 'turn', ...p })).join(''));
-  const chunk = value => ['turn.block', { op: 'append', block: { kind: 'text', text: value } }];
-  await send(['turn.started', {}]);
-  await settle();
-  const started = live();
-  await send(...Array.from({ length: 160 }, () => [['turn.delta', { delta: 'x' }], chunk('x')]).flat());
-  await settle();
-  assert.equal(live(), started);
-  assert.equal(scheduled, 1);
-  await send(['turn.metrics', { meta: { output_tokens: 160 } }]);
-  await settle();
-  assert.equal(live().structured?.blocks, undefined);
-  assert.equal(scheduled, 1);
-  animate();
-  assert.equal(live().messages[0].text.length, 160);
-  assert.deepEqual(live().structured, { meta: { output_tokens: 160 }, blocks: [{ kind: 'text', text: 'x'.repeat(160) }] });
-  const frozen = live().structured.blocks;
-  const tool = { kind: 'tool_call', call_id: 'abc', name: 'Tool', status: 'running' };
-  await send(['turn.block', { op: 'upsert', block: tool }], ['turn.approval_required', { request_id: 'confirm' }]);
-  await settle();
-  assert.equal(animate, undefined);
-  assert.deepEqual(live().structured.blocks.at(-1), tool);
-  assert.equal(live().approvals[0].request_id, 'confirm');
-  assert.equal(frozen.length, 1);
-  await send(['turn.block', { op: 'upsert', block: { ...tool, status: 'ok' } }], chunk('done'), ['turn.completed', {}]);
-  await settle();
-  assert.equal(animate, undefined);
-  assert.equal(live().running, false);
-  assert.deepEqual(live().structured.blocks.slice(1), [{ ...tool, status: 'ok' }, { kind: 'text', text: 'done' }]);
-  assert.equal(scheduled, 3);
-});
 
 test('SSE heartbeat formats extend idle time without moving the replay cursor', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -413,7 +345,7 @@ test('Stop and Steer wait for detail, then send the sequence or support a legacy
     return Response.json({ ok: true });
   });
   for (const action of ['stop', 'steer']) {
-    assert.throws(() => state.controlSelectedTurn(target, 'thread', action), /load thread details first/);
+    assert.throws(() => state.controlSelectedTurn(target, 'thread', action), /会话详情/);
   }
   assert.deepEqual(requests, []);
   state.saveDetail(key, { messages: [], turn_seq: 0 }, state.eventVersion(), 0);
@@ -460,7 +392,7 @@ test('reconnect folds replayed suffix into the recovered message and keeps live 
   await settle();
   const rows = () => {
     const live = state.getThreadState(state.getState(), key);
-    return visibleMessages(live.detail.messages, live.prompt, live.messages).map(row => row.text);
+    return state.visibleMessages(live.detail.messages, live.prompt, live.messages).map(row => row.text);
   };
   await link.send(frame(2, 'turn.delta', { delta: '乙' }));
   await settle();

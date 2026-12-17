@@ -29,7 +29,6 @@ where = [
     "packages/ephemeral-worker",
     "packages/notify",
     "packages/git-diff",
-    "packages/git-ops",
     "packages/qr-svg",
     "packages/ops-dx",
 ]

@@ -15,7 +15,6 @@ from xml.etree.ElementTree import ParseError
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
-from hyperade_drop.protocol import NODE_ID, SHARE_ID, DownloadBody
 from hyperade_loopback_auth import (
     HEADER_NONCE,
     HEADER_PROOF,
@@ -37,17 +36,14 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, WORKTREE_ROUTE
-from .local import EmbeddedNode, chunk_args, object_body
+from .gateway import AGENT_MANAGEMENT
+from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
-from .gateway import CLIP_LIMIT
-from .remote import GIT_ACTION_SUFFIX, GIT_REMOTE_WRITES, MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
+from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 UPDATE = "/api/system/update/"
-_GIT_ACTION = re.compile(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + GIT_ACTION_SUFFIX)
-_DELETE_ROUTE = re.compile(rf"/api/(?:drop/clips|nodes/{NODE_ID.pattern}/drop/outbox)/{SHARE_ID.pattern}")
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
@@ -69,8 +65,7 @@ def _request_path(raw):
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
                     and parts[6] == "threads"
-                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"], ["checkpoints"])
-                         or len(parts) == 11 and parts[8] == "checkpoints" and parts[10] in ("diff", "restore"))
+                    and parts[8:] in ([], ["steer"], ["stop"], ["approve"])
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])
@@ -169,31 +164,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, result):
         status, headers, data = result
-        streaming = isinstance(data, DownloadBody)
-        try:
-            if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
-                headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
-                headers["Cache-Control"] = "private, no-store"
-            self.send_response(status)
-            for k, v in headers.items():
-                self.send_header(k, v)
-            if status != 304:
-                self.send_header("Content-Length", str(data.length if streaming else len(data)))
-            if self.close_connection:
-                self.send_header("Connection", "close")
-            self.end_headers()
-            if self.command != "HEAD" and status != 304:
-                if streaming:
-                    data.write_to(self.wfile)
-                else:
-                    self.wfile.write(data)
-        except (OSError, http.client.HTTPException):
-            if not streaming:
-                raise
-            self.close_connection = True  # Headers may already have reached the browser.
-        finally:
-            if streaming:
-                data.close()
+        if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
+            headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+            headers["Cache-Control"] = "private, no-store"
+        self.send_response(status)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        if status != 304:
+            self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD" and status != 304:
+            self.wfile.write(data)
 
     def _deny(self, status, error):
         self.close_connection = True
@@ -289,13 +272,12 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
-    def _forwarded(self):
-        return any(key.lower().startswith(("cf-", "x-forwarded-", "x-tailscale-", "tailscale-user"))
-                   or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers)
-
-    def _local_listener(self, peer):
+    def _update_local(self, peer):
         srv = self.server
-        if not peer.is_loopback or srv.borrowed or not srv.loopback_only or self._forwarded():
+        if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode:
+            return False
+        if any(key.lower().startswith(("cf-", "x-forwarded-", "x-tailscale-", "tailscale-user"))
+               or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers):
             return False
         host = self._one("Host", "").lower()
         bound = srv.server_address[0]
@@ -303,9 +285,6 @@ class Handler(BaseHTTPRequestHandler):
         if host not in {f"{address}:{srv.server_port}", f"localhost:{srv.server_port}"}:
             return False
         return self._one("Origin") in (None, "http://" + host) and self._one("Sec-Fetch-Site") in (None, "none", "same-origin")
-
-    def _update_local(self, peer):
-        return not self.server.gateway.demo_mode and self._local_listener(peer)
 
     def _update_route(self, path, url, peer):
         srv, hub = self.server, self.server.gateway
@@ -406,24 +385,9 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
-            if self.command == "DELETE":
-                worktree_del = re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}"
-                                            r"/agents/[^/]+/worktrees/[^/]+", path)
-                drop_del = not url.query and _DELETE_ROUTE.fullmatch(url.path)
-                if not (worktree_del or drop_del):
-                    return self._deny(404, "not_found")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
-            git = _GIT_ACTION.fullmatch(path)
-            git_remote_write = self.command == "POST" and git is not None and git[1] in GIT_REMOTE_WRITES
-            # Closing with unread POST data can reset the TCP connection on
-            # Windows before the client sees the JSON denial. Consume only
-            # the bounded frame; no dispatch or CLI runs before the gate.
-            git_body = self._body(DEFAULT_MAX_JSON_BYTES) if self.command == "POST" and git else None
             peer = self._ingress(hub)
-            if git_remote_write and (peer is None or tunnel or not self._local_listener(peer)
-                                     or any(value.strip() != "?0" for value in self.headers.get_all("Sec-CH-UA-Mobile", []))):
-                return self._deny(403, "git_remote_local_only")
             if peer is None:
                 return self._deny(403, "ingress_denied")
             if path.startswith(UPDATE):
@@ -488,8 +452,6 @@ class Handler(BaseHTTPRequestHandler):
                 if access_exp is None:
                     return self._deny(401, "authentication_required")
             elif not tunnel and not self._owner(peer, token):
-                if git_remote_write:
-                    return self._deny(403, "git_remote_local_only")
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
@@ -501,7 +463,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  trusted_git_remote=git_remote_write, git_body=git_body,
                                   local_update=path in ("/api/events", "/api/mesh/state") and loop
                                   and scoped is None and self._update_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
@@ -559,7 +520,6 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_update=False,
-                  trusted_git_remote=False, git_body=None,
                   access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
@@ -693,61 +653,23 @@ class Handler(BaseHTTPRequestHandler):
             if args.keys() != {"node_id"}:
                 raise ValueError("Expected node_id")
             return self._send(hub.unpair_node(args["node_id"]))
-        if method == "DELETE" and path.startswith("/api/nodes/"):
-            suffix = "/" + path.split("/", 4)[-1]
-            if WORKTREE_ROUTE.fullmatch(suffix) and extension_query(url.query).get("force") == "1":
-                # A paired Hub can forward trusted desktop requests. Phone and
-                # Access ingress may use clean delete but never force removal.
-                if not owner_on_loopback or self.server.borrowed or self._forwarded() or self._one("Sec-CH-UA-Mobile") == "?1":
-                    return self._deny(403, "worktree_force_local_only")
-        if not url.query and path == "/api/drop/clips":
-            if method == "GET":
-                return self._send(reply(hub.drop_clips()))
-            if method == "POST":
-                self._require_json()
-                # A UTF-8 byte can occupy up to six bytes as an escaped JSON character.
-                return self._send(reply(hub.drop_add_clip(object_body(self._body(6 * CLIP_LIMIT + 4096))), 201))
-        if not url.query and method == "DELETE" and path.startswith("/api/drop/clips/"):
-            key = path.removeprefix("/api/drop/clips/")
-            if SHARE_ID.fullmatch(key):
-                return self._send(reply(hub.drop_delete_clip(key)))
         node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
-        git = _GIT_ACTION.fullmatch(path)
-        if method == "POST" and git and git[1] in GIT_REMOTE_WRITES:
-            if git_body is None or not trusted_git_remote or not isinstance(node, EmbeddedNode):
-                return self._deny(403, "git_remote_local_only")
-            self._require_json()
-            return self._send(node.request(method, target, {}, git_body, trusted_git_remote=True))
         try:
-            trusted_drop = owner_on_loopback and not self.server.borrowed and not self._forwarded()
-            result = self._forward(node, method, target, trusted_drop=trusted_drop, buffered_body=git_body)
+            result = self._forward(node, method, target)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             if isinstance(node, RemoteNode):
                 return self._deny(502, "invalid_node_response")
             raise ValueError("Invalid node request") from exc
-        if 200 <= result[0] < 300 and target.startswith(PREFIX + "/drop/outbox/"):
-            hub.drop_outbox_changed(path.split("/")[3], "share" if method == "POST" else "revoke")
         return self._send(result)
 
-    def _forward(self, node, method, target, *, trusted_drop=False, buffered_body=None):
+    def _forward(self, node, method, target):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
-        if buffered_body is not None:
-            return node.request(method, target, headers, buffered_body)
         path, separator, _ = target.partition("?")
-        if path == PREFIX + "/drop/outbox/share":
-            self._require_json()
-            body = self._body(DEFAULT_MAX_JSON_BYTES)
-            if object_body(body).get("source") == "drop" and not trusted_drop:
-                raise DropError(403, "Sharing received files requires a trusted local session")
-            return node.request(method, target, headers, body)
-        if path.startswith(PREFIX + "/drop/download/"):
-            value = self._one("Range")
-            return node.request(method, target, {"Range": value} if value is not None else {}, None)
         if AGENT_MANAGEMENT.fullmatch(path.removeprefix(PREFIX)):
             if method == "POST" and self._length():
                 self._require_json()
@@ -819,4 +741,4 @@ class Handler(BaseHTTPRequestHandler):
             return node.request(method, target, headers, stream,
                                 binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
 
-    do_GET = do_HEAD = do_POST = do_DELETE = _handle
+    do_GET = do_HEAD = do_POST = _handle

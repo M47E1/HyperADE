@@ -23,13 +23,13 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Test Python suites and compliance
         run: python -B -X utf8 -S scripts/run_all_tests.py
-      - run: npm ci
+      - run: npm install
         working-directory: packages/web-ui
       - name: Test Web UI and Drop client
         run: |
           $tests = @(Get-ChildItem -LiteralPath packages/web-ui/tests -Filter '*.test.mjs' -File).FullName
           node --test @tests packages/drop-v2/ts/dropClient.test.mjs
-      - name: Build standard Windows ZIP and Python portable payloads
+      - name: Build Lite and Full portable packages
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'python-3.12.10-embed-amd64.zip'
           Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile $zip
@@ -38,45 +38,34 @@ jobs:
           }
           ./scripts/package-win.ps1
           ./scripts/package-win.ps1 -Standalone -PythonEmbedZip $zip
-          python -B -S -X utf8 scripts/package_portable.py dist/portable --web-dist packages/web-ui/dist --archive tar.gz
-          if ($LASTEXITCODE -ne 0) { throw 'Standard portable build failed.' }
       - name: Audit the shipped Web UI bundle
         run: python -B -S -X utf8 scripts/audit_compliance.py --check-bundle
-      - name: Build commercial Windows ZIP and Python portable payloads
-        run: |
-          $zip = Join-Path $env:RUNNER_TEMP 'python-3.12.10-embed-amd64.zip'
-          ./scripts/package-win.ps1 -Commercial -OutputName HyperADE-win-x64-commercial
-          ./scripts/package-win.ps1 -Commercial -Standalone -PythonEmbedZip $zip -OutputName HyperADE-win-x64-commercial-full
-          python -B -S -X utf8 scripts/package_portable.py dist/commercial-portable --web-dist packages/web-ui/dist --commercial --archive tar.gz
-          if ($LASTEXITCODE -ne 0) { throw 'Commercial portable build failed.' }
       - name: Verify Windows notices, backend modules and runtime exclusions
         shell: pwsh
         run: |
           $modules = @(
             'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
             'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
-            'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_git_ops', 'hyperade_adapter_base',
+            'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_adapter_base',
             'hyperade_ephemeral_worker',
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
           )
+          $lite = 'dist/HyperADE-win-x64'
+          $full = 'dist/HyperADE-win-x64-full'
           $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$'
-          foreach ($package in 'dist/HyperADE-win-x64', 'dist/HyperADE-win-x64-full',
-                               'dist/HyperADE-win-x64-commercial', 'dist/HyperADE-win-x64-commercial-full') {
-            $isLite = !$package.EndsWith('-full')
-            if ($isLite) {
-              $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$package/hub/adapters.zip").Path)
-              try {
-                if ($archive.Entries | Where-Object Name -Match $excluded) { throw 'Runtime data in Lite adapter archive.' }
-                $adapterEntries = $archive.Entries.FullName
-              } finally { $archive.Dispose() }
-            }
+          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$lite/hub/adapters.zip").Path)
+          try {
+            if ($archive.Entries | Where-Object Name -Match $excluded) { throw 'Runtime data in Lite adapter archive.' }
+            $adapterEntries = $archive.Entries.FullName
+          } finally { $archive.Dispose() }
+          foreach ($package in $lite, $full) {
             if ((Get-FileHash -LiteralPath "$package/LICENSE").Hash -ne (Get-FileHash -LiteralPath LICENSE).Hash -or
                 !(Get-Content -LiteralPath "$package/THIRD_PARTY_NOTICES.md" -Raw).StartsWith((Get-Content -LiteralPath THIRD_PARTY_NOTICES.md -Raw))) {
               throw "Missing or mismatched distribution notice: $package"
             }
             foreach ($module in $modules) {
-              if ($isLite -and $module -clike 'hyperade_adapter_*') {
+              if ($package -eq $lite -and $module -clike 'hyperade_adapter_*') {
                 if ($adapterEntries -cnotcontains "$module/__init__.py") { throw "Missing Lite adapter: $module" }
                 continue
               }
@@ -96,19 +85,18 @@ jobs:
                 Where-Object Name -Match $excluded) {
               throw "Runtime data in Windows package: $package"
             }
-            $hub = (Resolve-Path -LiteralPath "$package/hub").Path
-            if ($isLite) {
-              if ((Test-Path -LiteralPath "$package/python") -or (Test-Path -LiteralPath "$package/coreclr.dll")) {
-                throw 'Lite must remain framework-dependent with external Python.'
-              }
-              python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker, hyperade_adapter_codex' $hub (Join-Path $hub 'adapters.zip')
-            } else {
-              if (!(Test-Path -LiteralPath "$package/coreclr.dll" -PathType Leaf) -or
-                  !(Test-Path -LiteralPath "$package/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
-              & "$package/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker' $hub
-            }
-            if ($LASTEXITCODE -ne 0) { throw "Backend import smoke failed: $package" }
           }
+          if ((Test-Path -LiteralPath "$lite/python") -or (Test-Path -LiteralPath "$lite/coreclr.dll")) {
+            throw 'Lite must remain framework-dependent with external Python.'
+          }
+          if (!(Test-Path -LiteralPath "$full/coreclr.dll" -PathType Leaf) -or
+              !(Test-Path -LiteralPath "$full/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
+          $liteHub = (Resolve-Path -LiteralPath "$lite/hub").Path
+          python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker, hyperade_adapter_codex' $liteHub (Join-Path $liteHub 'adapters.zip')
+          if ($LASTEXITCODE -ne 0) { throw 'Lite backend import smoke failed.' }
+          $hub = (Resolve-Path -LiteralPath "$full/hub").Path
+          & "$full/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker' $hub
+          if ($LASTEXITCODE -ne 0) { throw 'Full backend import smoke failed.' }
       - name: Build Windows installers and verify release assets
         shell: pwsh
         run: |
@@ -154,107 +142,10 @@ jobs:
 
           $full = "HyperADE-$tag-win-x64-full.zip"
           $lite = "HyperADE-$tag-win-x64-lite.zip"
-          $commercialFull = "HyperADE-$tag-win-x64-commercial-full.zip"
-          $commercialLite = "HyperADE-$tag-win-x64-commercial-lite.zip"
-          $portable = "HyperADE-$tag-portable.tar.gz"
-          $commercialPortable = "HyperADE-$tag-commercial-portable.tar.gz"
           Compress-Archive -LiteralPath dist/HyperADE-win-x64-full -DestinationPath $full -CompressionLevel Optimal
           Compress-Archive -LiteralPath dist/HyperADE-win-x64 -DestinationPath $lite -CompressionLevel Optimal
-          Compress-Archive -LiteralPath dist/HyperADE-win-x64-commercial-full -DestinationPath $commercialFull -CompressionLevel Optimal
-          Compress-Archive -LiteralPath dist/HyperADE-win-x64-commercial -DestinationPath $commercialLite -CompressionLevel Optimal
-          foreach ($archive in $lite, $commercialLite) {
-            if ((Get-Item -LiteralPath $archive).Length -ge 2MB) { throw "Lite ZIP must be smaller than 2 MiB: $archive" }
-          }
-          Copy-Item -LiteralPath dist/portable/HyperADE-portable.tar.gz -Destination $portable
-          Copy-Item -LiteralPath dist/commercial-portable/HyperADE-portable.tar.gz -Destination $commercialPortable
-          @'
-          import hashlib
-          import json
-          from pathlib import Path
-          import re
-          import sys
-          import tarfile
-          import zipfile
-
-          portable, commercial_tar, full, lite, commercial_full, commercial_lite = sys.argv[1:]
-          sprite = re.compile(r'(?:^|/)theme/sprites/.*\.webp$', re.IGNORECASE)
-
-          def require_no_sprites(label, names):
-              hits = [name for name in names if sprite.search(name.replace('\\', '/'))]
-              if hits:
-                  raise SystemExit(f'{label}: expected zero sprite WebPs, found {len(hits)}: {hits}')
-
-          def metadata(label, files, open_file, commercial):
-              if len(files) != len({n.casefold() for n in files}):
-                  raise SystemExit(f'{label}: duplicate payload paths')
-              if 'manifest.json' not in files or 'web-dist/index.html' not in files:
-                  raise SystemExit(f'{label}: missing manifest.json or prebuilt Web UI')
-              with open_file('manifest.json') as stream:
-                  manifest = json.load(stream)
-              if manifest['commercial'] is not commercial or ('edition.txt' in files) != commercial:
-                  raise SystemExit(f'{label}: edition.txt and manifest.json do not match the release edition')
-              if commercial:
-                  with open_file('edition.txt') as stream:
-                      edition = stream.read(33)
-                      if len(edition) > 32 or edition.strip() != b'commercial':
-                          raise SystemExit(f'{label}: invalid commercial edition.txt')
-                  require_no_sprites(label, files)
-              return manifest
-
-          def verify(label, files, folders, open_file, commercial):
-              manifest = metadata(label, files, open_file, commercial)
-              rows = {row['path']: row for row in manifest['files']}
-              if (len(rows) != len(manifest['files']) or len(rows) != manifest['file_count'] or
-                  rows.keys() != set(files) - {'manifest.json'} or
-                  sum(row['size'] for row in rows.values()) != manifest['total_bytes']):
-                  raise SystemExit(f'{label}: archive file inventory differs from manifest.json')
-              parents = {'/'.join(name.split('/')[:i]) for name in rows for i in range(1, name.count('/') + 1)}
-              if set(folders) - parents:
-                  raise SystemExit(f'{label}: unexpected empty directories')
-              for name, row in rows.items():
-                  sha, size = hashlib.sha256(), 0
-                  with open_file(name) as stream:
-                      while chunk := stream.read(1 << 20):
-                          sha.update(chunk)
-                          size += len(chunk)
-                  if size != row['size'] or sha.hexdigest() != row['sha256']:
-                      raise SystemExit(f'{label}: manifest integrity mismatch: {name}')
-
-          windows = ((full, 'HyperADE-win-x64-full', False), (lite, 'HyperADE-win-x64', False),
-                     (commercial_full, 'HyperADE-win-x64-commercial-full', True),
-                     (commercial_lite, 'HyperADE-win-x64-commercial', True))
-          for name, root, commercial in windows:
-              with zipfile.ZipFile(name) as archive:
-                  files, folders, entries = [], [], {}
-                  for item in archive.infolist():
-                      name_in_zip = item.filename.replace('\\', '/')
-                      if name_in_zip == f'{root}/':
-                          continue
-                      if not name_in_zip.startswith(f'{root}/'):
-                          raise SystemExit(f'{name}: unexpected ZIP root: {name_in_zip}')
-                      relative = name_in_zip[len(root) + 1:]
-                      if name_in_zip.endswith('/'):
-                          folders.append(relative.rstrip('/'))
-                      else:
-                          files.append(relative)
-                          entries[relative] = item
-                  verify(name, files, folders, lambda p: archive.open(entries[p]), commercial)
-          for name, commercial in ((portable, False), (commercial_tar, True)):
-              with tarfile.open(name, 'r:gz') as archive:
-                  items = archive.getmembers()
-                  if any(not item.isfile() and not item.isdir() for item in items):
-                      raise SystemExit(f'{name}: unexpected tar entry type')
-                  verify(name, [i.name for i in items if i.isfile()], [i.name for i in items if i.isdir()],
-                         archive.extractfile, commercial)
-          for folder, commercial in [(root, edition) for _, root, edition in windows] + [
-                  ('portable', False), ('commercial-portable', True)]:
-              path = Path('dist') / folder
-              files = [p.relative_to(path).as_posix() for p in path.rglob('*') if p.is_file()]
-              metadata(path, files, lambda p: (path / p).open('rb'), commercial)
-          '@ | python -I -S -B - $portable $commercialPortable $full $lite $commercialFull $commercialLite
-          if ($LASTEXITCODE -ne 0) { throw 'Release archive verification failed.' }
-
-          $assets = @($full, $lite) + @($installers) + @($commercialFull, $commercialLite, $portable, $commercialPortable)
+          if ((Get-Item -LiteralPath $lite).Length -ge 2MB) { throw 'Lite ZIP must be smaller than 2 MiB.' }
+          $assets = @($full, $lite) + @($installers)
           $sums = foreach ($asset in $assets) {
             $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $asset"
@@ -272,10 +163,6 @@ jobs:
             "HyperADE-$tag-win-x64-lite.zip"
             "HyperADE-$version-win-x64-Full-Setup.exe"
             "HyperADE-$version-win-x64-Lite-Setup.exe"
-            "HyperADE-$tag-win-x64-commercial-full.zip"
-            "HyperADE-$tag-win-x64-commercial-lite.zip"
-            "HyperADE-$tag-portable.tar.gz"
-            "HyperADE-$tag-commercial-portable.tar.gz"
           )
           $expected = foreach ($asset in $assets) {
             "$((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant())  $asset"

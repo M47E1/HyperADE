@@ -1,6 +1,3 @@
-import { t } from './i18n';
-import type { EventType as WireEventType, Message as WireMessage } from '../../protocol/ts/index';
-export type { ContentBlock, TurnMeta } from '../../protocol/ts/index';
 export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
 export type CoreTab = typeof tabs[number];
 export type Tab = CoreTab | `ext/${string}`;
@@ -153,14 +150,12 @@ export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: str
 export interface PairRequest { code: string; tailscale_ip: string; port: number; mutual?: boolean }
 export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; host_confirmed?: boolean; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
-export interface Workspace { id: string; name: string; path?: string }
+export interface Workspace { id: string; name: string }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
 export type ProbeStatus = 'ready' | 'needs_login' | 'error' | 'not_installed' | 'unverified';
-const probeKeys = { ready: 'probe.ready', needs_login: 'probe.needsLogin', error: 'probe.error',
-  not_installed: 'probe.notInstalled', unverified: 'probe.unverified' } as const;
-export const probeLabel = (status?: keyof typeof probeKeys) => t(probeKeys[status ?? 'unverified'] ?? probeKeys.unverified);
+export const probeLabel = { ready: '已连通', needs_login: '待登录', error: '启动异常', not_installed: '未安装', unverified: '检测中' };
 export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
@@ -179,7 +174,7 @@ export interface Thread {
 }
 
 export interface ThreadsPage { threads: Thread[]; next_cursor?: string | number | null; has_more?: boolean }
-export type Message = WireMessage;
+export interface Message { id?: string; role: 'user' | 'assistant' | 'system'; text: string }
 export interface Artifact { url: string; name?: string }
 export interface ApprovalQuestion {
   id: string;
@@ -214,7 +209,8 @@ export interface TurnRequest {
   expected_turn_seq?: number;
 }
 export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
-export type AgentEventType = WireEventType;
+export type AgentEventType = 'heartbeat' | 'mesh.updated' | 'mesh.peer_paired' | 'system.update_available' | 'system.update_progress' | 'thread.updated' | 'turn.started' | 'turn.delta' |
+  'turn.approval_required' | 'turn.artifact' | 'turn.completed' | 'turn.failed';
 export interface AgentEvent {
   seq: number;
   ts: string;
@@ -233,9 +229,9 @@ export interface DropStatus extends DropSession { ok: boolean; received: number;
 export interface DropReceipt { ok: boolean; node_id: string; name: string; size: number; saved_at: number }
 
 export const presets = {
-  dark: { label: 'theme.dark', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
-  light: { label: 'theme.light', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
-  geek: { label: 'theme.geek', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
+  dark: { label: '暗夜紫韵', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
+  light: { label: '奶油浅粉', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
+  geek: { label: '极客青蓝', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
 } as const;
 export type Preset = keyof typeof presets;
 export const commercial = typeof __COMMERCIAL__ !== 'undefined' && __COMMERCIAL__;
@@ -251,8 +247,6 @@ const spriteFamilies = new Map<string, readonly [string, string]>([
 export const spriteFamily = (adapter: string) => spriteFamilies.get(adapter) ?? ['glm', '#72d6ff'] as const;
 export const spriteUrl = (enabled: boolean, adapter: string, expression: Expression) =>
   enabled && !commercial ? `/theme/sprites/${spriteFamily(adapter)[0]}_${expression}.webp` : undefined;
-export type LocalePref = 'auto' | 'en' | 'zh-CN';
-export type ResolvedLocale = 'en' | 'zh-CN';
 export interface ThemeConfig {
   preset: Preset;
   sprite_enabled: boolean;
@@ -262,7 +256,6 @@ export interface ThemeConfig {
   wallpapers?: Partial<Record<Preset, string | null>>;
   node_icons?: Record<string, string>;
   agent_descriptions?: Record<string, string>;
-  locale?: LocalePref;
 }
 export const wallpaperFor = (theme: ThemeConfig, preset = theme.preset) => theme.wallpapers?.[preset] ?? theme.wallpaper_url;
 export type ThemeUploadKind = 'wallpaper' | `wallpaper_${Preset}` | 'node_icon';

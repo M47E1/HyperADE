@@ -8,7 +8,6 @@ import tempfile
 from collections import deque
 from collections.abc import Mapping
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import asdict, replace
 from ipaddress import ip_network
@@ -25,9 +24,7 @@ import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
-from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
-from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
@@ -36,14 +33,13 @@ from . import __version__
 from .agents import AgentManagement, _has_probe, read_agent_config
 from .extensions import NodeExtensions
 from .plugins import PluginRegistry
-from .routes import checkpoint_backend, dispatch, split_target, worktree_backend
+from .routes import dispatch, split_target
 from .storage import create_workspace, resolve_media
 
 MAX_MEDIA = 25 << 20
 MAX_MEDIA_TOTAL, MAX_MEDIA_FILES = 128 << 20, 64
 MAX_EVENT_FRAME = 512 << 10
 MAX_THREAD_DETAIL = 3 << 20
-MAX_CHECKPOINT_EVENTS = 128
 _LOG = logging.getLogger(__name__)
 _KEY_LOCK = Lock()
 
@@ -271,7 +267,6 @@ class NodeApp(AgentManagement):
                 raise DropError(400, "Unsafe receive directory")
             self.drop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
-        self.outbox = Outbox(self.data_dir / "outbox", self.drop_dir, sensitive_segment=sensitive_segment)
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
         self._discovery_lock = RLock()
@@ -283,10 +278,6 @@ class NodeApp(AgentManagement):
         self._managed_custom, self._retired = {}, set()
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
-        self._checkpoint_lock, self._checkpoint_gates, self._checkpoint_runs = Lock(), WeakValueDictionary(), {}
-        self._checkpoint_ready = Condition(self._checkpoint_lock)
-        self._checkpoint_queue, self._checkpoint_worker = deque(), None
-        self._checkpoint_pending_starts, self._checkpoint_overloaded = 0, False
         self.extensions = None
         if adapters is None:
             Thread(target=self.discover_adapters, daemon=True).start()
@@ -406,7 +397,7 @@ class NodeApp(AgentManagement):
                 metadata["steer_mode"] = health["steer_mode"]
             for path in self._workspaces.get(aid, ()):
                 if is_plain_local(Path(path)):
-                    adapter.register_workspace(Path(path), self._workspace_verifier(aid))
+                    adapter.register_workspace(Path(path), is_plain_local)
             with self._lock:
                 if not self._closed.is_set() and aid not in self._adapters:
                     self._adapters[aid], self._health[aid] = adapter, metadata
@@ -422,11 +413,7 @@ class NodeApp(AgentManagement):
             for event in adapter.stream_events(since_seq=0):
                 if self._closed.is_set():
                     break
-                if event.type == "turn.started":
-                    self._queue_checkpoint_event(adapter, event)
                 self.events.publish(aid, event)
-                if event.type in ("turn.completed", "turn.failed"):
-                    self._queue_checkpoint_event(adapter, event)
         except Exception:  # noqa: BLE001 - Isolate adapter stream failures.
             _LOG.warning("Adapter event stream failed for %s", aid)
         finally:
@@ -650,30 +637,6 @@ class NodeApp(AgentManagement):
             raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
         return dict(result, workspace_id=workspace_id)
 
-    def git_action(self, backend, aid, workspace_id, action, function, options):
-        _, root = self._git_workspace(aid, workspace_id)
-        if action == "pr/status":
-            return function(root)
-        self._require_configured(aid)
-        with ExitStack() as gates:
-            gates.enter_context(self._checkpoint_workspace(root))
-            self._require_idle_workspaces(root)
-            # Merge (and its abort) can modify the primary worktree, not just
-            # the selected task worktree. Lock/check both with no blocking.
-            if action in ("merge", "merge/abort"):
-                main = backend.main_worktree(root)
-                if os.path.normcase(main) != os.path.normcase(root):
-                    gates.enter_context(self._checkpoint_workspace(main))
-                    self._require_idle_workspaces(root, main)
-            if action == "discard" and (tid := options.get("thread_id")) is not None:
-                if not isinstance(tid, str) or not tid.strip() or len(tid) > 4096:
-                    raise AdapterError(400, "invalid_request", "Invalid thread ID")
-                adapter = self._adapter(aid)
-                if adapter.get_thread(tid).get("workspace_id") != workspace_id:
-                    raise AdapterError(409, "conflict", "Thread belongs to another workspace")
-                options["thread_id"] = self._turn_key(adapter, tid)[1]
-            return function(root, **options)
-
     def create_workspace(self, adapter_id, payload):
         self._require_configured(adapter_id)
         name, parent_id, git_init = workspace_request(payload)
@@ -697,69 +660,6 @@ class NodeApp(AgentManagement):
             _write_state(self._workspace_path, data)
             self._workspaces = updated
             return dict(register(path, is_plain_local), git_initialized=initialized)
-
-    def _workspace_verifier(self, adapter_id):
-        # Adapters expose registration, not unregister. Revocation is checked even
-        # if a removed directory is later recreated at the same path by another app.
-        def verify(path):
-            return str(path) in self._workspaces.get(adapter_id, ()) and is_plain_local(path)
-        return verify
-
-    def _worktree_registry(self, updated):
-        data = wire.encode_json(updated)
-        if len(data) > wire.DEFAULT_MAX_JSON_BYTES:
-            raise AdapterError(409, "workspace_registry_full", "Workspace registry is full")
-        return data
-
-    def list_worktrees(self, adapter_id, workspace_id):
-        git_ops = worktree_backend()
-        with self._workspace_lock:
-            _, path = self._git_workspace(adapter_id, workspace_id)
-            registered = {os.path.normcase(row["path"]): row["id"] for row in self.list_workspaces(adapter_id)
-                          if isinstance(row.get("path"), str) and "id" in row}
-            rows = git_ops.Worktrees(path, self.data_dir).list()
-            for row in rows:
-                if (identity := registered.get(os.path.normcase(row["path"]))) is not None:
-                    row["workspace_id"] = identity
-            if len(wire.encode_json({"worktrees": rows})) > wire.DEFAULT_MAX_JSON_BYTES:
-                raise AdapterError(409, "git_output_limit", "Worktree list exceeds the response limit")
-            return {"worktrees": rows}
-
-    def create_worktree(self, adapter_id, payload):
-        git_ops = worktree_backend()
-        self._require_configured(adapter_id)
-        register = getattr(self._adapter(adapter_id), "register_workspace", None)
-        if not callable(register):
-            raise AdapterError(400, "unsupported", "Adapter does not support workspace registration")
-        with self._workspace_lock:
-            _, path = self._git_workspace(adapter_id, payload["workspace_id"])
-            updated = self._workspaces.copy()
-
-            def prepare(dest):
-                updated[adapter_id] = list(dict.fromkeys([*updated.get(adapter_id, ()), str(dest)]))
-                self._worktree_registry(updated)
-
-            result = git_ops.Worktrees(path, self.data_dir).create(
-                payload.get("task_id"), payload.get("base_ref", "HEAD"),
-                allow_env_include=payload.get("allow_env_include", False), prepare=prepare,
-            )
-            _write_state(self._workspace_path, self._worktree_registry(updated))
-            self._workspaces = updated
-            workspace = register(Path(result["path"]), self._workspace_verifier(adapter_id))
-            return dict(result, workspace_id=workspace["id"])
-
-    def delete_worktree(self, adapter_id, workspace_id, name, *, force, delete_branch):
-        git_ops = worktree_backend()
-        self._require_configured(adapter_id)
-        with self._workspace_lock:
-            _, path = self._git_workspace(adapter_id, workspace_id)
-            result = git_ops.Worktrees(path, self.data_dir).delete(name, force=force, delete_branch=delete_branch)
-            key = os.path.normcase(result["path"])
-            updated = {aid: [p for p in paths if os.path.normcase(p) != key] for aid, paths in self._workspaces.items()}
-            if updated != self._workspaces:
-                self._workspaces = updated
-                _write_state(self._workspace_path, self._worktree_registry(updated))
-            return result
 
     def list_models(self, adapter_id):
         adapter = self._adapter(adapter_id)
@@ -785,211 +685,6 @@ class NodeApp(AgentManagement):
         if tid is not None:
             resolve = getattr(adapter, "thread_key", None)
             return adapter.id, resolve(tid) if resolve else tid
-
-    def _checkpoint_gate(self, key):
-        with self._checkpoint_lock:
-            return self._checkpoint_gates.setdefault(key, RLock())
-
-    def _workspace_gate(self, root):
-        return self._checkpoint_gate(("workspace", os.path.normcase(root)))
-
-    @contextmanager
-    def _checkpoint_workspace(self, root, *, timeout=0):
-        gate = self._workspace_gate(root)
-        if not gate.acquire(timeout=timeout):
-            raise AdapterError(409, "thread_busy", "Another workspace operation is in progress")
-        try:
-            yield
-        finally:
-            gate.release()
-
-    def _checkpoint_root(self, adapter, tid, workspace=None):
-        try:
-            if workspace is None and tid is not None:
-                workspace = adapter.get_thread(tid).get("workspace_id")
-            return self._git_workspace(adapter.id, workspace)[1] if workspace else None
-        except (AdapterError, OSError, ValueError, AttributeError, KeyError, TypeError):
-            return None
-
-    def _require_idle_workspaces(self, *roots):
-        keys = {os.path.normcase(root) for root in roots}
-        with self._checkpoint_lock:
-            if (self._checkpoint_overloaded or self._checkpoint_pending_starts
-                    or any(os.path.normcase(run[1]) in keys for run in self._checkpoint_runs.values())):
-                raise AdapterError(409, "thread_busy", "A workspace turn is active or could not be ruled out")
-
-    def _checkpoint_register(self, adapter, tid, turn, root, backend=None, before=None):
-        key = (*self._turn_key(adapter, tid), turn)
-        with self._checkpoint_lock:
-            self._checkpoint_runs.setdefault(key, (backend, root, before))
-
-    def checkpoints(self, backend, aid, tid, operation, seq):
-        adapter = self._adapter(aid)
-        detail = adapter.get_thread(tid)
-        workspace = detail.get("workspace_id")
-        if not workspace and operation == "list":
-            return {"checkpoints": []}
-        _, root = self._git_workspace(aid, workspace)
-        tid = self._turn_key(adapter, tid)[1]
-        if operation == "list":
-            return {"checkpoints": backend.list_checkpoints(root, tid)}
-        if operation == "diff":
-            return backend.checkpoint_diff(root, tid, seq, render=git_diff.checkpoint_tree_diff)
-        self._require_configured(aid)
-        with self._checkpoint_workspace(root):
-            self._require_idle_workspaces(root)
-            current = adapter.get_thread(tid)
-            if current.get("running"):
-                raise AdapterError(409, "thread_busy", "Cannot restore while a workspace turn is running")
-            if workspace != current.get("workspace_id"):
-                raise AdapterError(409, "conflict", "Thread workspace changed")
-            return backend.restore_checkpoint(root, tid, seq)
-
-    def _checkpoint_start(self, adapter, req):
-        # A new thread without an explicit workspace may get an adapter-specific
-        # default. Only use an inferred candidate if the receipt confirms it.
-        try:
-            workspace = req.workspace_id
-            if workspace is None and req.thread_id is None:
-                candidates = adapter.list_workspaces()
-                workspace = candidates[0]["id"] if len(candidates) == 1 else None
-            root = self._checkpoint_root(adapter, req.thread_id, workspace)
-        except (AdapterError, OSError, ValueError, AttributeError, KeyError, TypeError):
-            root = None
-        if root is None:
-            with self._checkpoint_gate(("adapter", adapter.id)):
-                result = adapter.start_turn(req)
-                tid, turn = result.get("thread_id"), result.get("turn_id")
-                if (all(isinstance(v, str) and v.strip() for v in (tid, turn))
-                        and (root := self._checkpoint_root(adapter, tid)) is not None):
-                    self._checkpoint_register(adapter, tid, turn, root)
-                return result
-        with self._checkpoint_gate(("adapter", adapter.id)), self._checkpoint_workspace(root, timeout=4):
-            backend, before = None, None
-            try:
-                backend = checkpoint_backend()
-            except AdapterError:
-                pass
-            if backend is not None:
-                try:
-                    before = backend.snapshot_tree(root, timeout=4)
-                except (backend.GitOpError, OSError):
-                    pass
-            result = adapter.start_turn(req)
-            tid, turn = result.get("thread_id"), result.get("turn_id")
-            if not all(isinstance(v, str) and v.strip() for v in (tid, turn)):
-                return result
-            if req.thread_id is None and req.workspace_id is None:
-                try:
-                    confirmed = adapter.get_thread(tid).get("workspace_id")
-                    if confirmed != workspace:
-                        if (actual := self._checkpoint_root(adapter, tid, confirmed)) is not None:
-                            self._checkpoint_register(adapter, tid, turn, actual)
-                        return result
-                except (AdapterError, OSError, ValueError, AttributeError, KeyError, TypeError):
-                    return result
-            key = (*self._turn_key(adapter, tid), turn)
-            if before is not None:
-                try:
-                    backend.create_checkpoint(root, key[1], turn, "before", before_tree=before, timeout=3)
-                except (backend.GitOpError, OSError):
-                    before = None
-            self._checkpoint_register(adapter, tid, turn, root, backend, before)
-            return result
-
-    def _checkpoint_steer(self, adapter, tid, text):
-        root = self._checkpoint_root(adapter, tid)
-        if root is None:
-            return adapter.steer_or_stop(tid, "steer", text)
-        # ACP can finish the old run and start a new one in this same call.
-        # Keep restore excluded throughout that handoff, even if SSE is delayed.
-        with self._checkpoint_gate(("adapter", adapter.id)), self._checkpoint_workspace(root, timeout=4):
-            result = adapter.steer_or_stop(tid, "steer", text)
-            turn = result.get("turn_id") if isinstance(result, dict) else None
-            if isinstance(turn, str) and turn.strip():
-                self._checkpoint_register(adapter, tid, turn, root)
-            return result
-
-    def _queue_checkpoint_event(self, adapter, event):
-        turn, tid = event.payload.get("turn_id"), event.thread_id
-        if not isinstance(turn, str) or not isinstance(tid, str) or not turn.strip() or not tid.strip():
-            return
-        with self._checkpoint_ready:
-            if self._closed.is_set():
-                return
-            if len(self._checkpoint_queue) >= MAX_CHECKPOINT_EVENTS:
-                # Dropping lifecycle state cannot make a restore safe. Fail closed
-                # for restore until restart rather than blocking SSE or growing RAM.
-                self._checkpoint_overloaded = True
-                return
-            started = event.type == "turn.started"
-            self._checkpoint_pending_starts += started
-            self._checkpoint_queue.append((adapter, tid, turn, started))
-            if self._checkpoint_worker is None:
-                self._checkpoint_worker = Thread(target=self._checkpoint_work, daemon=True)
-                self._checkpoint_worker.start()
-            self._checkpoint_ready.notify()
-
-    def _checkpoint_work(self):
-        while True:
-            with self._checkpoint_ready:
-                self._checkpoint_ready.wait_for(lambda: self._closed.is_set() or self._checkpoint_queue)
-                if self._closed.is_set():
-                    return
-                adapter, tid, turn, started = self._checkpoint_queue.popleft()
-            try:
-                self._checkpoint_lifecycle(adapter, tid, turn, started)
-            except Exception:  # noqa: BLE001 - Optional checkpoints must not stop lifecycle processing.
-                _LOG.warning("Checkpoint lifecycle failed for %s", adapter.id)
-            finally:
-                if started:
-                    with self._checkpoint_lock:
-                        self._checkpoint_pending_starts -= 1
-
-    def _checkpoint_acquire(self, gate):
-        while not self._closed.is_set():
-            if gate.acquire(timeout=0.1):
-                return True
-        return False
-
-    def _checkpoint_lifecycle(self, adapter, tid, turn, started):
-        # A terminal event can precede the start receipt. The worker (never
-        # the relay) waits for receipt registration and processes events FIFO.
-        gate = self._checkpoint_gate(("adapter", adapter.id))
-        if not self._checkpoint_acquire(gate):
-            return
-        try:
-            key = (*self._turn_key(adapter, tid), turn)
-            with self._checkpoint_lock:
-                run = self._checkpoint_runs.get(key)
-            if started and run is None and (root := self._checkpoint_root(adapter, tid)) is not None:
-                with self._checkpoint_lock:
-                    self._checkpoint_runs[key] = (None, root, None)
-        finally:
-            gate.release()
-        if started or run is None:
-            return
-        backend, root, before = run
-        workspace_gate = self._workspace_gate(root)
-        if not self._checkpoint_acquire(workspace_gate):
-            return
-        try:
-            with self._checkpoint_lock:
-                self._checkpoint_runs.pop(key, None)
-                superseded = any(other[:2] == key[:2] for other in self._checkpoint_runs)
-            if before is None or superseded or self._closed.is_set():
-                return
-            try:
-                row = backend.create_checkpoint(root, key[1], turn, "after", before_tree=before, timeout=5)
-            except (backend.GitOpError, OSError):
-                return
-            if row and not self._closed.is_set():
-                value = AgentEvent(0, row["ts"], self.mesh_node_id, adapter.id, "turn.checkpoint",
-                                   {"turn_id": turn, "checkpoint_seq": row["seq"]}, tid)
-                wire.validate_agent_event(value.to_dict())
-                self.events.publish(adapter.id, value)
-        finally:
-            workspace_gate.release()
 
     def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False):
         replay = (adapter.id, request_id) if request_id is not None else None
@@ -1047,10 +742,10 @@ class NodeApp(AgentManagement):
 
         def write():
             if not req.media_ids:
-                return self._checkpoint_start(adapter, req)
+                return adapter.start_turn(req)
             with self._media_lock:
                 attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
-            return self._checkpoint_start(adapter, replace(req, attachments=attachments))
+            return adapter.start_turn(replace(req, attachments=attachments))
 
         return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
 
@@ -1060,9 +755,8 @@ class NodeApp(AgentManagement):
         adapter = self._adapter(adapter_id)
         if expected_turn_seq is not None:
             expected_turn_seq = wire.validate_turn_seq(expected_turn_seq)
-        write = (lambda: self._checkpoint_steer(adapter, thread_id, text)) if action == "steer" else (
-            lambda: adapter.steer_or_stop(thread_id, action, text))
-        return self._write_turn(adapter, thread_id, expected_turn_seq, write)
+        return self._write_turn(adapter, thread_id, expected_turn_seq,
+                                lambda: adapter.steer_or_stop(thread_id, action, text))
 
     def answer_approval(self, adapter_id, thread_id, request_id, decision):
         return self._adapter(adapter_id).answer_approval(thread_id, request_id, decision)
@@ -1070,10 +764,9 @@ class NodeApp(AgentManagement):
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
-    def request(self, method, target, headers, body, *, trusted_git_remote=False):
+    def request(self, method, target, headers, body):
         """Dispatch a trusted in-process request without HTTP transport authentication."""
-        return dispatch(self, method, *split_target(target), headers, body, cached_health=True,
-                        trusted_git_remote=trusted_git_remote)
+        return dispatch(self, method, *split_target(target), headers, body, cached_health=True)
 
     def _check_media_quota(self, incoming):
         if not is_plain_local(self._media):
@@ -1163,18 +856,11 @@ class NodeApp(AgentManagement):
             self._closed.set()
             adapters = tuple(self._adapters.values())
             worker = self._probe_thread
-        checkpoint_worker = None
-        ready = getattr(self, "_checkpoint_ready", None)
-        if ready is not None:
-            with ready:
-                self._checkpoint_queue.clear()
-                ready.notify_all()
-                checkpoint_worker = getattr(self, "_checkpoint_worker", None)
         self.events.close()
         if self.extensions is not None:
             self.extensions.close()
         if self._drops is not None:
-            self._drops.close()
+            self._drops.reap(closing=True)
         for adapter in adapters:
             try:
                 adapter.close()
@@ -1182,5 +868,3 @@ class NodeApp(AgentManagement):
                 _LOG.warning("Adapter shutdown failed for %s", adapter.id)
         if worker is not None:
             worker.join(timeout=4)
-        if checkpoint_worker is not None:
-            checkpoint_worker.join(timeout=6)

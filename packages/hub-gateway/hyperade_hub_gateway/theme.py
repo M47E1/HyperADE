@@ -19,7 +19,7 @@ THEME_PREFIX = "/theme-custom/"
 PRESETS = ("dark", "light", "geek")
 _LEGACY = {"obsidian": "dark", "slate": "geek", "daylight": "light"}
 DEFAULT_THEME = {"preset": "dark", "sprite_enabled": True, "sprite_model": "codex",
-                 "sprite_mood": "idle", "wallpaper_url": None, "locale": "auto",
+                 "sprite_mood": "idle", "wallpaper_url": None,
                  "wallpapers": dict.fromkeys(PRESETS), "node_icons": {}, "agent_descriptions": {}}
 _CONFIG, _CONFIG_LIMIT = "config.json", 64 << 10
 _WALLPAPER_SCHEMA = "_wallpaper_schema"
@@ -44,7 +44,7 @@ def _normalize(patch):
         preset = patch["preset"]
         patch["preset"] = _LEGACY.get(preset, preset)
     for key, choices in (("preset", PRESETS), ("sprite_model", ADAPTER_IDS),
-                         ("sprite_mood", ("idle", "focus", "happy")), ("locale", ("auto", "en", "zh-CN"))):
+                         ("sprite_mood", ("idle", "focus", "happy"))):
         if key in patch and patch[key] not in choices:
             raise ValueError("Invalid theme choice")
     if "sprite_enabled" in patch and type(patch["sprite_enabled"]) is not bool:
@@ -79,10 +79,7 @@ def _normalize(patch):
 
 
 def _save(root, theme):
-    saved = theme | {_WALLPAPER_SCHEMA: 1}
-    if saved.get("locale") == "auto":
-        saved.pop("locale")
-    data = encode_json(saved)
+    data = encode_json(theme | {_WALLPAPER_SCHEMA: 1})
     if len(data) > _CONFIG_LIMIT:
         raise ValueError("Theme preferences exceed size limit")
     with Directory(root) as directory:

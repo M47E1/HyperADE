@@ -1,9 +1,8 @@
 {
   "id": "/",
-  "name": "HyperADE",
+  "name": "HyperADE 控制台",
   "short_name": "HyperADE",
-  "lang": "en",
-  "description": "HyperADE multi-node and agent console",
+  "lang": "zh-CN",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

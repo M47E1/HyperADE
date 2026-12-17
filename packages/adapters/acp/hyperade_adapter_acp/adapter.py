@@ -15,14 +15,12 @@ from hyperade_adapter_base.probe import ERROR, LOGIN, READY, login_required, mis
 from hyperade_adapter_base.local import LocalThreads, adapter_data, approval_choice, thread_page, thread_summary
 from hyperade_adapter_base.media import IMAGE_BUDGET, prompt_images
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
-from hyperade_adapter_base.protocol import ThoughtBuffer, TurnContent, safe_text, text_output, turn_meta
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_protocol import validate_adapter_id
 
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
-TOOL_STATUS = {"pending": "running", "in_progress": "running", "completed": "ok", "failed": "error"}
 
 
 def _probe_client(aid, client, timeout):
@@ -91,10 +89,6 @@ class _ActiveTurn:
     done: Event = field(default_factory=Event)
     stopping: bool = False
     error: AdapterError | None = None
-    content: TurnContent = field(default_factory=TurnContent)
-    thought: ThoughtBuffer = field(default_factory=ThoughtBuffer)
-    started: float = field(default_factory=monotonic)
-    file_changes: set = field(default_factory=set)
 
 
 class AcpAdapter:
@@ -196,9 +190,8 @@ class AcpAdapter:
             rows = rows or []
             if session:
                 live = list(session["messages"])
-                if active and (active.parts or active.content.blocks):
-                    live.append(active.content.message("".join(active.parts),
-                                                       turn_meta(model=active.model, effort=active.effort)))
+                if active and active.parts:
+                    live.append({"role": "assistant", "text": "".join(active.parts)})
                 overlap = 0
                 for disk, local in zip(rows[session["anchor"]:], live):
                     if disk != local:
@@ -333,63 +326,10 @@ class AcpAdapter:
             active = self.active.get(tid)
             if self.closed or not active or active.conn is not conn or kind not in UPDATES:
                 return
-            content = update.get("content")
-            delta = content.get("text") if isinstance(content, dict) else None
-            if kind == "agent_thought_chunk":
-                if isinstance(delta, str):
-                    active.thought.add(delta)
-                return
-            self._flush_thought(tid, active)
-            if kind == "agent_message_chunk":
-                if isinstance(delta, str):
-                    active.parts.append(delta)
-                    self.events.publish("turn.delta", {"sessionUpdate": kind, "content": {"type": "text", "text": delta},
-                                                       "delta": delta, "turn_id": active.id}, thread_id=tid)
-                    if delta:
-                        active.content.publish(self.events, tid, active.id, {"kind": "text", "text": safe_text(delta)})
-                return
-            status = update.get("status")
-            normalized = TOOL_STATUS.get(status) if isinstance(status, str) else None
-            parts = content if isinstance(content, list) else []
-            output = update.get("rawOutput")
-            if output is None:
-                output = text_output([part.get("content") for part in parts if isinstance(part, dict)
-                                      and part.get("type") == "content"]) or None
-            block = active.content.tool_snapshot(update.get("toolCallId"), name=update.get("name"),
-                                                 status=normalized, summary=update.get("title"),
-                                                 duration_ms=update.get("durationMs"), output=output)
-            if block is None:
-                return
-            cid = block["call_id"]
-            active.content.publish(self.events, tid, active.id, block)
-            # Keep the legacy signal but never forward rawInput, arbitrary metadata or diff bodies.
-            legacy = {"sessionUpdate": kind, "toolCallId": cid, "delta": None, "turn_id": active.id}
-            if normalized:
-                legacy["status"] = status
-            if "summary" in block:
-                legacy["title"] = block["summary"]
-            if "output" in block:
-                legacy["rawOutput"] = block["output"]
-                if block.get("truncated"):
-                    legacy["truncated"] = True
-            self.events.publish("turn.delta", legacy, thread_id=tid)
-            for part in parts:
-                if (isinstance(part, dict) and part.get("type") == "diff"
-                        and isinstance(path := part.get("path"), str) and path
-                        and "oldText" in part and isinstance(part.get("newText"), str)):
-                    change = (cid, safe_text(path, 4096), "A" if part["oldText"] is None else "M")
-                    if change not in active.file_changes:
-                        active.file_changes.add(change)
-                        active.content.publish(self.events, tid, active.id,
-                                               dict(kind="file_change", path=change[1], status=change[2]))
-
-    def _flush_thought(self, tid, run):
-        text = run.thought.text()
-        run.thought = ThoughtBuffer()
-        if text and not self.closed:
-            run.content.publish(self.events, tid, run.id, {"kind": "thinking", "text": text})
-            self.events.publish("turn.delta", {"sessionUpdate": "agent_thought_chunk", "delta": text,
-                                               "content": {"type": "text", "text": text}, "turn_id": run.id}, thread_id=tid)
+            delta = (update.get("content") or {}).get("text")
+            if kind == "agent_message_chunk" and isinstance(delta, str):
+                active.parts.append(delta)
+            self.events.publish("turn.delta", dict(update, delta=delta, turn_id=active.id), thread_id=tid)
 
     def _lost(self, conn):
         with self.lock:
@@ -401,14 +341,11 @@ class AcpAdapter:
                     session["conn"] = None
 
     def _finish(self, tid, run, future):
-        usage = {}
         try:
             result = run.conn.wait(future, self.prompt_timeout)
             if not isinstance(result, dict) or not isinstance(result.get("stopReason"), str):
                 raise AdapterError(502, "protocol_error", "Missing ACP stop reason")
             kind, payload = "turn.completed", {"status": result["stopReason"]}
-            if isinstance(result.get("usage"), dict):
-                usage = result["usage"]
         except AdapterError as exc:
             error = exc
         else:
@@ -423,12 +360,8 @@ class AcpAdapter:
             self._cancel_permissions(tid)
             self.active.pop(tid)
             session = self.sessions[tid]
-            self._flush_thought(tid, run)
-            meta = turn_meta(model=run.model, effort=run.effort, duration_ms=int((monotonic() - run.started) * 1000),
-                             input_tokens=usage.get("inputTokens"), output_tokens=usage.get("outputTokens"))
-            text = "".join(run.parts).strip()
-            if text or run.content.blocks:
-                session["messages"].append(run.content.message(text, meta))
+            if text := "".join(run.parts).strip():
+                session["messages"].append({"role": "assistant", "text": text})
             session["stamp"] = time()
             if self.local_store:
                 base, _ = self.local_store.read(tid)
@@ -438,7 +371,6 @@ class AcpAdapter:
                     session["messages"] = []
                     session["anchor"] = len(rows)
             if not self.closed:
-                self.events.publish("turn.metrics", {"turn_id": run.id, "meta": meta}, thread_id=tid)
                 self.events.publish(kind, dict(payload, turn_id=run.id), thread_id=tid)
                 self.events.publish("thread.updated", {"running": False}, thread_id=tid)
             run.done.set()
