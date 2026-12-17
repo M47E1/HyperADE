@@ -513,6 +513,21 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(seen, [0, None])
             self.assertEqual(hub.log.seq, 1)
 
+    def test_theme_locale_api_rejects_invalid_values_without_overwriting_saved_choice(self):
+        with self.hub() as (port, _, hub):
+            route = "/api/theme"
+            status, _, body = request(port, "GET", route)
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["locale"], "auto")
+            status, _, body = request(port, "POST", route, {"locale": "zh-CN"})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(body)["locale"], "zh-CN")
+            for invalid in ("fr", "zh-cn", None, 1, []):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(request(port, "POST", route, {"locale": invalid})[0], 400)
+            self.assertEqual(json.loads(request(port, "GET", route)[2])["locale"], "zh-CN")
+            self.assertEqual(ThemeStore(hub.theme).preferences()["locale"], "zh-CN")
+
     def test_theme_formats_limit_traversal_and_mime(self):
         with self.hub() as (port, _, hub):
             route = "/api/theme/upload"

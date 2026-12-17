@@ -247,6 +247,8 @@ const spriteFamilies = new Map<string, readonly [string, string]>([
 export const spriteFamily = (adapter: string) => spriteFamilies.get(adapter) ?? ['glm', '#72d6ff'] as const;
 export const spriteUrl = (enabled: boolean, adapter: string, expression: Expression) =>
   enabled && !commercial ? `/theme/sprites/${spriteFamily(adapter)[0]}_${expression}.webp` : undefined;
+export type LocalePref = 'auto' | 'en' | 'zh-CN';
+export type ResolvedLocale = 'en' | 'zh-CN';
 export interface ThemeConfig {
   preset: Preset;
   sprite_enabled: boolean;
@@ -256,6 +258,7 @@ export interface ThemeConfig {
   wallpapers?: Partial<Record<Preset, string | null>>;
   node_icons?: Record<string, string>;
   agent_descriptions?: Record<string, string>;
+  locale?: LocalePref;
 }
 export const wallpaperFor = (theme: ThemeConfig, preset = theme.preset) => theme.wallpapers?.[preset] ?? theme.wallpaper_url;
 export type ThemeUploadKind = 'wallpaper' | `wallpaper_${Preset}` | 'node_icon';

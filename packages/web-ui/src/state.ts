@@ -8,7 +8,7 @@ import type {
   Thread, ThreadDetail, TurnReceipt,
 } from './types';
 
-export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
+export const defaultTheme: ThemeConfig = { preset: 'dark', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle', locale: 'auto' };
 
 export interface LiveThread {
   detail?: ThreadDetail;
@@ -145,7 +145,15 @@ function update(patch: Partial<State>) {
     patch.pendingApprovals = 0;
     for (const row of patch.threads.values()) if (!row.redirect) patch.pendingApprovals += row.approvals.length;
   }
+  const previousLocale = current.theme.locale ?? 'auto';
   current = { ...current, ...patch };
+  const locale = current.theme.locale ?? 'auto';
+  // Leave the default Chinese shell alone until a locale is explicitly selected.
+  if (patch.theme && (locale !== 'auto' || previousLocale !== 'auto')) {
+    void import('./i18n').then(({ setLocale }) => {
+      if ((current.theme.locale ?? 'auto') === locale) return setLocale(locale);
+    }).catch(() => {});
+  }
   listeners.forEach(listener => listener());
 }
 
@@ -302,7 +310,7 @@ export async function refreshTheme(signal?: AbortSignal) {
   const active = () => epoch === current.epoch && revision === themeWrite && !themePending && !signal?.aborted;
   try {
     const theme = await readTheme(signal);
-    if (active()) setTheme(theme);
+    if (active()) setTheme({ ...theme, locale: theme.locale ?? 'auto' });
   } catch (error) {
     if (active()) update({ themeError: errorText(error) });
   }

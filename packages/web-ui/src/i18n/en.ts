@@ -1,0 +1,33 @@
+const en = {
+  'nav.main': 'Main navigation',
+  'nav.topology': 'Topology',
+  'nav.commander': 'Commander',
+  'nav.drop': 'File transfer',
+  'nav.settings': 'Settings',
+  'nav.pendingApprovals': 'Pending approvals: {count}',
+  'common.close': 'Close',
+  'common.cancel': 'Cancel',
+  'common.confirm': 'Confirm',
+  'common.save': 'Save',
+  'common.loading': 'Loading…',
+  'common.retry': 'Retry',
+  'common.skipToContent': 'Skip to content',
+  'status.connecting': 'Connecting…',
+  'status.online': 'Online',
+  'status.offline': 'Offline',
+  'status.unknown': 'Unknown',
+  'settings.language': 'Language',
+  'settings.languageAuto': 'Follow browser',
+  'settings.languageEn': 'English',
+  'settings.languageZhCN': '简体中文',
+  'settings.languageHelp': 'Choose the interface language.',
+  'settings.minimalPortrait': 'Minimal portraits',
+  'settings.minimalPortraitHelp': 'Use geometric emblems instead of character portraits.',
+  'settings.mode': 'Mode',
+  'settings.modeLive': 'Live',
+  'settings.modeDemo': 'Demo',
+  'settings.modeSwitching': 'Switching to {mode}…',
+} as const;
+
+export default en;
+export type MessageKey = keyof typeof en;
