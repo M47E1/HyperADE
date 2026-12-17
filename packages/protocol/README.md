@@ -35,8 +35,10 @@ from the repository root. Types are not runtime validators.
   IP/CIDR semantics and duplicate node IDs.
 - **Events and turns:** `schemas/events.schema.json` describes each SSE JSON
   envelope. Send an integer `seq` and a UTC `ts` ending in `Z`, with optional
-  fractional seconds. Only heartbeat may omit `thread_id`. A turn body is
-  `{prompt, thread_id?}`; the caller supplies node/adapter routing separately.
+  fractional seconds. Only `heartbeat`, `mesh.updated`, `mesh.peer_paired`,
+  `system.update_available`, and `system.update_progress` may omit `thread_id`.
+  A turn body is `{prompt, thread_id?}`; the caller supplies node/adapter routing
+  separately.
 - **Drop v2:** Use the operation-specific `$defs` in `schemas/drop.schema.json`
   (e.g. `#/$defs/initRequest`). Init accepts 1 byte through 100 GiB. Chunks
   default to 8 MiB, with a 16 MiB cap. Finish and cancel take `{session_id}`;

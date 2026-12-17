@@ -36,13 +36,14 @@
 ## 零遥测与本地优先 ZDR
 
 - **不做产品分析，不集成遥测 SDK。** Hub、Node Agent 和 WebView2 桌面壳不主动回传数据，也不在后台跟踪使用情况。Python 3.10+ 后端可用纯标准库运行（`python -S`，0 个必装 pip 包）；通过审计的 Web UI 首屏构建产物 gzip 后均 **小于 60 KiB**。
-- **只走 CLI 接口，不读代理私有文件。** HyperADE 通过受支持的接口调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），不读取 `~/.claude.json`、`~/.codex/auth.json` 或 `state_5.sqlite*`。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) 拒绝访问敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
+- **通过受支持的 CLI 接口操作，不碰宿主凭据和私有存储。** HyperADE 调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），严格禁止读写 `~/.claude.json`、`~/.codex/auth.json` 和 `state_*.sqlite*`。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) 也会拦截敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
+- **仅有三项只读例外。** [`scripts/audit_compliance.py`](scripts/audit_compliance.py) 的 `ZI_LEGACY_READONLY_HOME` 白名单允许用 `.claude/local` 发现 CLI（可用 `cli_path` 跳过）、用 `.claude/projects` 读取会话投影（可用 `projects_dir=` 改路径）、用 `.codex/.codex-global-state.json` 读取工作区信息（可用 `CODEX_HOME` 或 `codex_home=` 指定其他目录）。这些例外不允许写入，也不允许访问上面列出的禁用文件。
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）；SSE 回放仅限有界内存。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
 
 ## 本仓库的 MIT 开源核心包含什么？（v0.4.1）
 
-开源核心包含对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（4 类 UI 扩展槽 + 有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
+开源核心包含 **19 个 Python 包**，另有 `web-ui` 和 `desktop-shell-win`。仓库提供对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅粉/极客三套预设 + 本地分主题壁纸与节点图标）、**Extension API v1**（由 `ExtensionHost` 挂载的 6 类 UI 扩展槽，以及有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选的 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署**不随本仓库提供**，而是通过 `--ext-dir` 外部插件热插拔挂载。
 
 开源界面支持跟进会话、查看工作区只读 Git Diff、处理审批，以及在适配器支持时引导或停止任务。可以创建项目、发送聊天附件；模型和思考力度选项取决于适配器。每个会话的写租约防止写入冲突。LIVE DEMO 使用模拟节点，不需要登录代理。
 
@@ -149,18 +150,17 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 [适配器指南](docs/adapter-guide.md)介绍预设和自定义配置。HyperADE 面向**个人或受信任的单一操作者**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。演示模式只是模拟，不代表适配器联调结果。
 
-## v0.2 历史实测数据
+## 验证与实测数据
 
-| 维度 | HyperADE（历史基线） | 测量范围 |
+| 维度 | 结果 | 基线 |
 | --- | --- | --- |
-| 后端运行环境 | Python 3.10+，**0 个必装 pip 包**（`python -S` 纯标准库 18 套测试全过） | 仅 Python 控制面运行时 |
-| Web UI 首屏体积（gzip） | 入口 JS + CSS **40.19 KiB** · 桌面板状 **54.82 KiB** · 手机拓扑 **55.73 KiB** · 桌面云状 **56.39 KiB**（均 `< 60 KiB`） | Preact + Vite；页面、弹窗与扩展按需加载 |
-| Windows 桌面便携包 | 完整绿色包（桌面壳 + Hub 和全部 18 个后端模块 + 前端 + 授权声明）**2.95 MiB**；`HyperADEShell.exe` **148.5 KiB** | 不含系统运行时 |
-| 组网控制面握手 | Ed25519 + X25519 **1-RTT** 前向保密握手 **13.56 ms**（会话默认 **30 分钟**） | 纯标准库；已装 `cryptography` 时可加速 Ed25519 |
-| 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**（**64,424 次/秒**，比逐次 Ed25519 快 **328 倍**） | 微基准，不是端到端耗时 |
-| Drop v2 大文件互传 | 本地 64 MiB 流式实测 **2,409 MiB/s**；单文件上限 **100 GiB**，默认 **8 MiB** 分块，**64 KiB** 缓冲 | Hub 对标准 8 MiB 块走内存，Windows 和 POSIX 原子落盘不覆盖 |
-
-*基线出自 `184a09c`，不是 v0.4.1 的实测值。Python 测试在 3.10.11、无第三方 pip 包的环境中运行（`python -S`）。*
+| 后端验证 | **19 套纯标准库测试**（`python -S`）；Python 3.10+ 运行时 **0 个必装 pip 包** | v0.4.1（`01f76bc`） |
+| Web UI 单测 | **77/77 通过** | v0.4.1（`01f76bc`） |
+| Web UI 体积（gzip） | 入口 JS + CSS **41.55 KiB** · 默认路由 **52.79 KiB** · 手机拓扑 **58.79 KiB** · 桌面云状 **58.46 KiB**（均 `< 60 KiB`） | v0.4.1（`01f76bc`） |
+| Windows 桌面便携包 | **2.95 MiB**（不含系统运行时）；`HyperADEShell.exe` **148.5 KiB** | 历史数据（`184a09c`） |
+| 组网控制面握手 | Ed25519 + X25519 **1-RTT** 前向保密握手 **13.56 ms** | 历史数据（`184a09c`） |
+| 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**，是微基准，不是端到端耗时 | 历史数据（`184a09c`） |
+| Drop v2 大文件互传 | 本地 64 MiB 流式测试 **2,409 MiB/s** | 历史数据（`184a09c`） |
 
 ## 开源许可与可选立绘说明
 

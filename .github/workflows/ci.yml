@@ -33,8 +33,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # The baseline has no lockfile yet.
-      - run: npm install && npm run build
+      - run: npm ci && npm run build
         working-directory: packages/web-ui
       - run: node --test packages/web-ui/tests/*.test.mjs packages/drop-v2/ts/dropClient.test.mjs
       - name: Audit entry and default route bundle budgets

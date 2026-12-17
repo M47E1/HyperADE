@@ -191,7 +191,9 @@ def validate_agent_event(value: object) -> AgentEvent:
     validate_adapter_id(event["adapter_id"])
     if event["type"] not in EVENT_TYPES:
         raise ValueError("unknown event type")
-    if "thread_id" in event or event["type"] not in ("heartbeat", "mesh.updated"):
+    if "thread_id" in event or event["type"] not in (
+        "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
+    ):
         _text(event.get("thread_id"), "thread_id")
     if not isinstance(event["payload"], dict):
         raise ValueError("payload must be an object")

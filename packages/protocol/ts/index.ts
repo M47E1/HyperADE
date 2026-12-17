@@ -34,7 +34,10 @@ export const EVENT_TYPES = [
   "turn.completed",
   "turn.failed",
   "heartbeat",
-  "mesh.updated"
+  "mesh.updated",
+  "mesh.peer_paired",
+  "system.update_available",
+  "system.update_progress"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -124,6 +127,9 @@ export type TurnRequest = {
 };
 export type AdapterCapabilities = { supports_approvals: boolean; supports_artifacts: boolean };
 
+type ThreadOptionalEventType = "heartbeat" | "mesh.updated" | "mesh.peer_paired"
+  | "system.update_available" | "system.update_progress";
+
 export type AgentEvent = {
   seq: number;
   ts: string;
@@ -131,8 +137,8 @@ export type AgentEvent = {
   adapter_id: AdapterId;
   payload: Record<string, unknown>;
 } & (
-  | { type: "heartbeat"; thread_id?: string }
-  | { type: Exclude<EventType, "heartbeat">; thread_id: string }
+  | { type: ThreadOptionalEventType; thread_id?: string }
+  | { type: Exclude<EventType, ThreadOptionalEventType>; thread_id: string }
 );
 
 export type DropInitRequest = { name: string; size: number };

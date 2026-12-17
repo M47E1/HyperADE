@@ -36,13 +36,14 @@
 ## Zero Telemetry & Local-First ZDR
 
 - **No product analytics or telemetry SDKs.** The Hub, Node Agent, and WebView2 shell do not phone home or track usage in the background. The Python 3.10+ backend runs on the standard library (`python -S`, zero required pip packages); the audited Web UI landing bundles are **under 60 KiB gzip**.
-- **CLI interfaces, not private agent files.** HyperADE drives local CLIs through their supported interfaces (`codex`, `claude`, ACP, Pi RPC, `dsh`), without reading `~/.claude.json`, `~/.codex/auth.json`, or `state_5.sqlite*`. The [Artifact Sandbox](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) blocks sensitive paths including `state_5.sqlite*`, `.env` and `.env.*`, `.key`/`.pem`/`.pfx` files, `.ssh`, and `nodes.json`.
+- **CLI interfaces, not host credentials or private stores.** HyperADE drives local CLIs through supported interfaces (`codex`, `claude`, ACP, Pi RPC, `dsh`). HyperADE never reads or writes `~/.claude.json`, `~/.codex/auth.json`, or `state_*.sqlite*`. The [Artifact Sandbox](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) also blocks sensitive paths including `state_5.sqlite*`, `.env` and `.env.*`, `.key`/`.pem`/`.pfx` files, `.ssh`, and `nodes.json`.
+- **Narrow read-only exceptions.** The `ZI_LEGACY_READONLY_HOME` allowlist in [`scripts/audit_compliance.py`](scripts/audit_compliance.py) covers `.claude/local` for CLI discovery (bypass with `cli_path`), `.claude/projects` for session projection (override with `projects_dir=`), and `.codex/.codex-global-state.json` for workspace projection (use `CODEX_HOME` or `codex_home=` to select a different home). These exceptions do not allow writes or access to the forbidden files above.
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default); SSE replay is bounded and in memory only.
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations you configure are separate from this guarantee.
 
 ## What this MIT open-core repository ships (v0.4.1)
 
-The open-core repository includes the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (4 UI slot kinds + bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
+The open-core repository includes **19 Python packages** plus `web-ui` and `desktop-shell-win`. It ships the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets + per-theme local wallpapers and node icons), **Extension API v1** (6 UI slot kinds mounted by `ExtensionHost`, plus bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. It does **not** ship private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, or private mobile gateway deployments — those plug in externally via `--ext-dir`.
 
 Use the bundled UI to follow sessions, inspect read-only Git diffs, steer or stop supported runs, and handle approvals. Model and reasoning settings depend on the adapter; project creation and chat attachments are available. Per-thread write leases protect against conflicting writes. LIVE DEMO uses simulated nodes and requires no agent login.
 
@@ -153,18 +154,17 @@ Every core building block lives in its own package and can be vendored or copied
 
 The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP configuration and capability gating. HyperADE targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents keep their native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running there. The live demo is simulated, not adapter validation.
 
-## Historical v0.2 measurements
+## Verification and measurements
 
-| Measure | HyperADE (historical baseline) | Context |
+| Measure | Result | Baseline |
 | --- | --- | --- |
-| Backend runtime | **0 required pip packages** on Python 3.10+ (`-S` clean stdlib verified across 18 test suites) | Python control-plane runtime only |
-| Web UI bundle (gzip) | **40.19 KiB** entry JS + CSS · **54.82 KiB** desktop board · **55.73 KiB** mobile topology · **56.39 KiB** desktop cloud (all `< 60 KiB`) | Preact + Vite; lazy route, modal, and plugin chunks |
-| Windows desktop package | **2.95 MiB** complete portable bundle (WPF/WebView2 shell + Hub + all 18 modules + Web UI + license notices); `HyperADEShell.exe` **148.5 KiB** | Excludes system runtimes |
-| Mesh control-plane handshake | **13.56 ms** for a forward-secret 1-RTT Ed25519 + X25519 exchange (**30 min** session TTL) | Stdlib; Ed25519 optionally accelerates with `cryptography` |
-| Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256 (**64,424 ops/s**, **328×** faster than per-request Ed25519) | Microbenchmark, not end-to-end latency |
-| Drop v2 streaming | **2,409 MiB/s** on a local 64 MiB test; up to **100 GiB/file**, **8 MiB** default chunks, **64 KiB** buffer | Hub keeps standard 8 MiB chunks in memory; atomic no-overwrite commit on Windows & POSIX |
-
-*Baselines reported in `184a09c`, not v0.4.1 measurements. Python tests ran on 3.10.11 without third-party pip packages (`python -S`).*
+| Backend verification | **19 stdlib test suites** (`python -S`); Python 3.10+ runtime has **0 required pip packages** | v0.4.1 (`01f76bc`) |
+| Web UI unit tests | **77/77 passed** | v0.4.1 (`01f76bc`) |
+| Web UI bundle (gzip) | **41.55 KiB** entry JS + CSS · **52.79 KiB** default route · **58.79 KiB** mobile topology · **58.46 KiB** desktop cloud (all `< 60 KiB`) | v0.4.1 (`01f76bc`) |
+| Windows desktop package | **2.95 MiB** portable bundle, excluding system runtimes; `HyperADEShell.exe` **148.5 KiB** | Historical (`184a09c`) |
+| Mesh control-plane handshake | **13.56 ms** for a forward-secret 1-RTT Ed25519 + X25519 exchange | Historical (`184a09c`) |
+| Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256; microbenchmark, not end-to-end latency | Historical (`184a09c`) |
+| Drop v2 streaming | **2,409 MiB/s** on a local 64 MiB test | Historical (`184a09c`) |
 
 ## License & artwork notice
 

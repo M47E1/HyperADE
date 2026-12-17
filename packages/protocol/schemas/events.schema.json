@@ -24,14 +24,19 @@
         "turn.completed",
         "turn.failed",
         "heartbeat",
-        "mesh.updated"
+        "mesh.updated",
+        "mesh.peer_paired",
+        "system.update_available",
+        "system.update_progress"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
     "payload": {"type": "object"}
   },
   "if": {
-    "properties": {"type": {"enum": ["heartbeat", "mesh.updated"]}}
+    "properties": {
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress"]}
+    }
   },
   "else": {"required": ["thread_id"]}
 }

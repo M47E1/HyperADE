@@ -16,6 +16,11 @@ import hyperade_protocol as p
 from hyperade_protocol.listeners import BorrowedListener
 
 
+THREAD_OPTIONAL_EVENTS = (
+    "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
+)
+
+
 def schema(name):
     return p.decode_json((PACKAGE / "schemas" / f"{name}.schema.json").read_bytes())
 
@@ -103,6 +108,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(get_args(p.BuiltinAdapterId), p.ADAPTER_IDS)
         self.assertIs(p.AdapterId, str)
         self.assertEqual(tuple(events["properties"]["type"]["enum"]), p.EVENT_TYPES)
+        self.assertEqual(tuple(events["if"]["properties"]["type"]["enum"]), THREAD_OPTIONAL_EVENTS)
         for shape in (node["properties"]["adapters"]["items"], events["properties"]["adapter_id"]):
             self.assertEqual(shape, {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"})
         self.assertEqual(events["else"]["required"], ["thread_id"])
@@ -327,10 +333,14 @@ class ValidationTests(unittest.TestCase):
             value = {**event(), "type": event_type}
             with self.subTest(event_type=event_type):
                 self.assertEqual(p.validate_agent_event(value), value)
-        for event_type in ("heartbeat", "mesh.updated"):
+        for event_type in THREAD_OPTIONAL_EVENTS:
             value = {**event(), "type": event_type}
             del value["thread_id"]
-            self.assertEqual(p.validate_agent_event(value), value)
+            with self.subTest(event_type=event_type):
+                self.assertEqual(p.validate_agent_event(value), value)
+            for thread_id in (None, ""):
+                with self.subTest(event_type=event_type, thread_id=thread_id), self.assertRaises(ValueError):
+                    p.validate_agent_event(dict(value, thread_id=thread_id))
 
     def test_rejects_malformed_events(self):
         for changes in (
@@ -344,8 +354,10 @@ class ValidationTests(unittest.TestCase):
                 p.validate_agent_event({**event(), **changes})
         value = event()
         del value["thread_id"]
-        with self.assertRaises(ValueError):
-            p.validate_agent_event(value)
+        for event_type in p.EVENT_TYPES:
+            if event_type not in THREAD_OPTIONAL_EVENTS:
+                with self.subTest(event_type=event_type), self.assertRaises(ValueError):
+                    p.validate_agent_event(dict(value, type=event_type))
 
     def test_adapter_id_validation(self):
         for aid in (*p.ADAPTER_IDS, "acp_custom-2", "x", "a" * 32):

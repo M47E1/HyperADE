@@ -35,6 +35,9 @@ EVENT_TYPES = (
     "turn.failed",
     "heartbeat",
     "mesh.updated",
+    "mesh.peer_paired",
+    "system.update_available",
+    "system.update_progress",
 )
 
 DEFAULT_LISTEN = "0.0.0.0:18089"

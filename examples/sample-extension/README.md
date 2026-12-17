@@ -16,10 +16,12 @@ on the Hub, or through the node's HMAC session API at
 `GET /node/v1/ext/hello-warroom/info`. Node telemetry is published in node
 health and reflected in the Hub mesh state.
 
-The ES module exports `mount(slot, container, api)`, which returns a cleanup
-function. It displays all four slot variants without needing a framework.
-This wave serves the manifest and assets; it does not change the built-in
-web UI to mount extensions.
+The [HyperADE Extension API](../../packages/protocol/hyperade_protocol/extensions.py)
+defines six `UI_SLOT_KINDS` that the built-in Web UI mounts directly through
+`ExtensionHost`: `nav_tab`, `topology_node_card`, `topology_header_widget`,
+`patch_bay_item`, `commander_hero_widget`, and `fleet_compute_card`.
+`hello-warroom` showcases the first four without a framework. Its ES module
+exports `mount(slot, container, api)`, which returns a cleanup function.
 
 Only enable extensions you trust. Backend modules run in-process with the
 service's permissions. A dedicated data directory and safe asset resolution
