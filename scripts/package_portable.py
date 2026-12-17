@@ -246,6 +246,8 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
         Path("hyperade.cmd"): _CMD.replace("\n", "\r\n").encode("ascii"),
         Path("hyperade"): _SH.encode("ascii"),
     }
+    if commercial:
+        builtins[Path("edition.txt")] = b"commercial\n"
     if output_info is None:
         output.mkdir(mode=0o700)
     rows = []

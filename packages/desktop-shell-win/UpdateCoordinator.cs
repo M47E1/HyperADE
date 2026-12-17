@@ -17,6 +17,7 @@ internal static class UpdateCoordinator
     private sealed record Job(UpdateOffer Offer, string App, int Parent, int Port, bool Shortcut, bool Autostart);
     private const string Exe = "HyperADEShell.exe";
     private static readonly Regex Version = new(@"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z");
+    private static readonly Regex SpriteWebp = new(@"(?:^|/)theme/sprites/.*\.webp\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     private static string Updates => Path.Combine(Program.DataDirectory, "updates");
 
@@ -30,7 +31,7 @@ internal static class UpdateCoordinator
         var job = new Job(offer, app, Environment.ProcessId, port,
             offer.Mode == "installer" && DesktopShortcut.Exists(),
             offer.Mode == "installer" && ShellPrefs.Autostart(port));
-        string stage = Validate(job);
+        string stage = Validate(job, out _);
         string worker = Path.Combine(stage, "worker");
         await Task.Run(() =>
         {
@@ -68,7 +69,7 @@ internal static class UpdateCoordinator
     }
 
     // No paths, commands, hashes or process IDs come from the WebView.
-    private static string Validate(Job job)
+    private static string Validate(Job job, out bool commercial)
     {
         var offer = job.Offer;
         if (offer.Status != "ready_for_shell" || offer.Version is null || !ValidVersion(offer.Version)
@@ -86,18 +87,24 @@ internal static class UpdateCoordinator
         Plain(Path.Combine(app, Exe));
         Plain(Path.Combine(app, "hub"));
         Plain(Path.Combine(app, "web-dist"));
-        if (File.Exists(Path.Combine(app, ".git")) || Directory.Exists(Path.Combine(app, ".git")) ||
-            Directory.Exists(Path.Combine(app, "hub-data")))
+        if (Exists(Path.Combine(app, ".git")) || Exists(Path.Combine(app, "data")) || Exists(Path.Combine(app, "hub-data")))
             throw new InvalidDataException("不自动覆盖源码或含用户数据的目录。");
         string mode = File.Exists(Path.Combine(app, "unins000.exe")) ? "installer" : "portable";
         string variant = File.Exists(Path.Combine(app, "python", "python.exe")) ? "Full" : "Lite";
-        string portableSuffix = $"-win-x64-{variant.ToLowerInvariant()}.zip";
+        commercial = IsCommercial(app);
+        if (commercial && mode == "installer")
+            throw new InvalidOperationException("商业安装版不支持自动更新，请从发布页手动升级，不要安装标准版。");
+        string channel = commercial ? "commercial-" : "";
+        string portableSuffix = $"-win-x64-{channel}{variant.ToLowerInvariant()}.zip";
         string portableName = $"HyperADE-{offer.Version}{portableSuffix}";
         string installerName = $"HyperADE-{offer.Version}-win-x64-{variant}-Setup.exe";
         if (mode != offer.Mode || variant != offer.Variant ||
             !(mode == "installer" ? offer.ArtifactName == installerName
               : offer.ArtifactName == portableName || offer.ArtifactName == $"HyperADE-v{offer.Version}{portableSuffix}"))
+        {
+            if (commercial) throw new InvalidOperationException("没有匹配的商业便携更新包，请手动升级商业版。");
             throw new InvalidDataException("更新文件与当前安装类型不匹配。");
+        }
         string stage = Path.Combine(Updates, offer.Stage);
         Plain(stage);
         return stage;
@@ -112,6 +119,79 @@ internal static class UpdateCoordinator
         for (var current = path; current is not null; current = Path.GetDirectoryName(current))
             if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
                 throw new InvalidDataException("更新路径不能含链接或重解析点。");
+    }
+
+    private static bool Exists(string path)
+    {
+        try { _ = File.GetAttributes(path); return true; }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
+    }
+
+    private static bool HasCommercialMarker(string app)
+    {
+        string marker = Path.Combine(app, "edition.txt");
+        if (!Exists(marker)) return false;
+        Plain(marker);
+        var info = new FileInfo(marker);
+        if ((info.Attributes & FileAttributes.Directory) != 0 || info.Length > 32 ||
+            !Regex.IsMatch(File.ReadAllText(marker), @"\A[ \t\r\n]*commercial[ \t\r\n]*\z"))
+            throw new InvalidOperationException("发行版标记无效，已禁用自动更新，请手动升级。");
+        return true;
+    }
+
+    private static bool HasSprite(string root, string start)
+    {
+        if (!Exists(start)) { Plain(Path.GetDirectoryName(start)!); return false; }
+        Plain(start);
+        var pending = new Stack<string>();
+        pending.Push(start);
+        while (pending.TryPop(out var directory))
+        {
+            foreach (string path in Directory.EnumerateFileSystemEntries(directory))
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("更新包路径含重解析点。");
+                if ((attributes & FileAttributes.Directory) != 0) pending.Push(path);
+                else if (SpriteWebp.IsMatch(Path.GetRelativePath(root, path).Replace('\\', '/'))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool? ReadCommercialManifest(string app)
+    {
+        string manifest = Path.Combine(app, "manifest.json");
+        try
+        {
+            Plain(manifest);
+            using var stream = File.OpenRead(manifest);
+            using var doc = JsonDocument.Parse(stream);
+            if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                doc.RootElement.TryGetProperty("commercial", out var flag) &&
+                flag.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                return flag.GetBoolean();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
+        { /* Older packages use the marker and sprite heuristic below. */ }
+        return null;
+    }
+
+    private static bool IsCommercial(string app)
+    {
+        if (ReadCommercialManifest(app) is bool declared) return declared;
+        if (HasCommercialMarker(app)) return true;
+        string theme = Path.Combine(app, "web-dist", "theme");
+        return !Exists(theme) || !HasSprite(app, Path.Combine(theme, "sprites"));
+    }
+
+    private static void ValidateCommercialPayload(string app)
+    {
+        if (ReadCommercialManifest(app) == false)
+            throw new InvalidDataException("商业更新包的 manifest.json 声明为标准版，不能替换当前安装。");
+        if (!HasCommercialMarker(app) || HasSprite(app, app))
+            throw new InvalidDataException("商业更新包缺少版别标记或含有立绘，不能替换当前安装。");
     }
 
     private static FileStream OpenVerified(Job job, string stage)
@@ -149,20 +229,21 @@ internal static class UpdateCoordinator
             var input = Console.ReadLine();
             job = input is { Length: > 0 and < 8192 } ? JsonSerializer.Deserialize<Job>(input, Json) : null;
             if (job is null) return 1;
-            stage = Validate(job);
+            stage = Validate(job, out bool commercial);
             if (!string.Equals(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),
                     Path.Combine(stage, "worker"), StringComparison.OrdinalIgnoreCase)) return 1;
             using var parent = Process.GetProcessById(job.Parent);
             _ = parent.Handle; // Keep the specific process handle, not a reusable PID.
             using var artifact = OpenVerified(job, stage);
-            string? unpacked = job.Offer.Mode == "portable" ? Unpack(job, artifact) : null;
+            string? unpacked = job.Offer.Mode == "portable" ? Unpack(job, artifact, commercial) : null;
             Console.WriteLine("ready");
             Console.Out.Flush();
             if (Console.ReadLine() != "apply" || !parent.WaitForExit(30000)) return 1;
             authorized = true;
-            Validate(job);
+            Validate(job, out bool currentCommercial);
+            if (currentCommercial != commercial) throw new InvalidDataException("更新期间发行版已改变。");
             if (unpacked is null) Install(job, stage);
-            else Swap(job, unpacked);
+            else Swap(job, unpacked, commercial);
             WriteResult(stage, "updated");
             return 0;
         }
@@ -186,14 +267,16 @@ internal static class UpdateCoordinator
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) { }
     }
 
-    private static string Unpack(Job job, Stream artifact)
+    private static string Unpack(Job job, Stream artifact, bool commercial)
     {
-        string folder = job.Offer.Variant == "Full" ? "HyperADE-win-x64-full" : "HyperADE-win-x64";
+        string folder = "HyperADE-win-x64" + (commercial ? "-commercial" : "") + (job.Offer.Variant == "Full" ? "-full" : "");
         string work = job.App + ".incoming-" + job.Offer.Stage;
         if (Directory.Exists(work) || File.Exists(work)) throw new IOException("更新目标已存在。");
-        Directory.CreateDirectory(work);
         using var zip = new ZipArchive(artifact, ZipArchiveMode.Read, leaveOpen: true);
         if (zip.Entries.Count > 10000) throw new InvalidDataException("更新包条目过多。");
+        if (commercial && zip.Entries.Any(entry => SpriteWebp.IsMatch(entry.FullName.Replace('\\', '/'))))
+            throw new InvalidDataException("商业更新包含有立绘。");
+        Directory.CreateDirectory(work);
         long total = 0;
         foreach (var entry in zip.Entries)
         {
@@ -229,15 +312,22 @@ internal static class UpdateCoordinator
             !File.Exists(Path.Combine(app, "hub", "hyperade_hub_gateway", "__main__.py")) ||
             File.Exists(Path.Combine(app, "python", "python.exe")) != (job.Offer.Variant == "Full"))
             throw new InvalidDataException("更新包缺少匹配的启动文件。");
+        if (commercial) ValidateCommercialPayload(app);
         return app;
     }
 
-    private static void Swap(Job job, string incoming)
+    private static void Swap(Job job, string incoming, bool commercial)
     {
         using var mutex = new Mutex(false, Program.MainInstance);
         try { if (!mutex.WaitOne(0)) throw new IOException("桌面端已重新打开。"); }
         catch (AbandonedMutexException) { /* Previous shell exited, and this worker now holds the mutex. */ }
-        try { SwapUnderLock(job, incoming); }
+        try
+        {
+            Validate(job, out bool currentCommercial);
+            if (commercial != currentCommercial) throw new InvalidDataException("更新期间发行版已改变。");
+            if (commercial) ValidateCommercialPayload(incoming);
+            SwapUnderLock(job, incoming);
+        }
         finally { mutex.ReleaseMutex(); }
     }
 

@@ -1,7 +1,9 @@
 import hashlib
+from io import BytesIO
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from threading import Event
 from time import time
@@ -10,6 +12,11 @@ from unittest.mock import patch
 
 from hyperade_hub_gateway.gateway import EventLog
 from hyperade_hub_gateway import updater
+
+
+def windows_zip(variant, *, commercial=False):
+    channel = "commercial-" if commercial else ""
+    return f"HyperADE-v1.2.3-win-x64-{channel}{variant.lower()}.zip"
 
 
 class UpdateTests(unittest.TestCase):
@@ -48,10 +55,13 @@ class UpdateTests(unittest.TestCase):
         data.mkdir()
         local.mkdir()
         (data / "keep.txt").write_text("untouched")
-        return updater.UpdateManager(data, root=base / "app", stage=local / "HyperADE" / "updates")
+        manager = updater.UpdateManager(data, root=base / "app", stage=local / "HyperADE" / "updates")
+        sprites = manager.root / "web-dist/theme/sprites"
+        sprites.mkdir(parents=True)
+        (sprites / "sample.webp").write_bytes(b"fixture only")
+        return manager
 
-    def _release(self, data=b"example"):
-        artifact = "HyperADE-v1.2.3-win-x64-full.zip"
+    def _release(self, data=b"example", artifact="HyperADE-v1.2.3-win-x64-full.zip"):
         raw = f'{hashlib.sha256(data).hexdigest()}  {artifact}\n'.encode("ascii")
         url = updater.RELEASES + "/download/v1.2.3/"
         metadata = dict(tag_name="v1.2.3", prerelease=False, draft=False, body="Example notes",
@@ -94,6 +104,121 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual(checks["asset"]["name"], f"HyperADE-1.2.3-win-x64-{variant}-Setup.exe")
                     self.assertEqual(checks["sha256_status"], "manifest_available")
 
+    def test_commercial_channel_and_markerless_fallback_never_offer_standard(self):
+        for variant in ("Lite", "Full"):
+            for mode in ("portable", "installer"):
+                for marker in (True, False):
+                    with self.subTest(variant=variant, mode=mode, marker=marker), tempfile.TemporaryDirectory() as temp:
+                        manager = self._manager(Path(temp).resolve())
+                        if marker:
+                            # The marker wins even if old UI files are still present.
+                            (manager.root / "edition.txt").write_bytes(b"commercial\r\n")
+                        else:
+                            (manager.root / "web-dist/theme/sprites/sample.webp").unlink()
+                        name = windows_zip(variant, commercial=True)
+                        metadata, _, standard = self._release(artifact=windows_zip(variant))
+                        assets = metadata["assets"]
+                        other = f"HyperADE-1.2.3-win-x64-{variant}-Setup.exe"
+                        wrong = windows_zip("Lite" if variant == "Full" else "Full", commercial=True)
+                        for asset in (other, wrong):
+                            assets.append(dict(name=asset, size=100, browser_download_url=f"{updater.RELEASES}/download/v1.2.3/{asset}"))
+                        with patch.object(manager, "_deployment", return_value=(mode, variant)), \
+                                patch.object(updater, "_fetch", side_effect=lambda *_a, **_k: json.dumps(metadata).encode()), \
+                                patch.object(updater, "monotonic", return_value=10) as clock:
+                            result = manager.check()
+                            self.assertEqual(result["edition"], "commercial")
+                            self.assertIsNone(result["asset"], standard)
+                            self.assertEqual(result["sha256_status"], "manual_update_required")
+                            self.assertIn("手动升级", result["release_notes"])
+                            with self.assertRaisesRegex(ValueError, "manual_update_required"):
+                                manager.prepare("1.2.3")
+                            assets.append(dict(name=name, size=100, browser_download_url=f"{updater.RELEASES}/download/v1.2.3/{name}"))
+                            clock.return_value += 5
+                            result = manager.check(force=True)
+                            if mode == "portable":
+                                self.assertEqual(result["asset"]["name"], name)
+                            else:
+                                self.assertIsNone(result["asset"])
+                                self.assertEqual(result["sha256_status"], "manual_update_required")
+
+    def test_manifest_boolean_takes_precedence_over_legacy_signals(self):
+        for manifest, sprite, marker, expected in (
+                (b'{"commercial": false}', False, False, "standard"),
+                (b'{"commercial": false}', False, True, "standard"),
+                (b'{"commercial": true}', True, False, "commercial"),
+                (b'{}', True, False, "standard"),
+                (b'{"commercial": "false"}', False, False, "commercial"),
+                (b'{"commercial": 1}', True, False, "standard"),
+                (b'{', True, False, "standard")):
+            with self.subTest(manifest=manifest, sprite=sprite, marker=marker), tempfile.TemporaryDirectory() as temp:
+                manager = self._manager(Path(temp).resolve())
+                (manager.root / "manifest.json").write_bytes(manifest)
+                if not sprite:
+                    (manager.root / "web-dist/theme/sprites/sample.webp").unlink()
+                if marker:
+                    (manager.root / "edition.txt").write_bytes(b"commercial\n")
+                self.assertEqual(updater._distribution(manager.root), expected)
+
+    def test_cached_standard_offer_is_invalid_after_edition_change(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manager = self._manager(Path(temp).resolve())
+            metadata, _, artifact = self._release()
+            with patch.object(manager, "_deployment", return_value=("portable", "Full")), \
+                    patch.object(updater, "_fetch", return_value=json.dumps(metadata).encode()):
+                self.assertEqual(manager.check()["asset"]["name"], artifact)
+                (manager.root / "edition.txt").write_bytes(b"commercial\n")
+                with self.assertRaisesRegex(ValueError, "manual_update_required"):
+                    manager.prepare("1.2.3")
+                self.assertIsNone(manager.check()["asset"])
+                (manager.root / "edition.txt").write_bytes(b"invalid\n")
+                self.assertEqual(manager.check()["edition"], "unknown")
+                self.assertIsNone(manager.check()["asset"])
+
+    def test_commercial_zip_payload_must_match_edition_and_have_no_sprite_webps(self):
+        artifact = windows_zip("Full", commercial=True)
+        root = "HyperADE-win-x64-commercial-full"
+        for marker, extra, expected in (
+                (b"commercial\n", None, None),
+                (None, None, "commercial_update_edition_missing_or_invalid"),
+                (b"standard", None, "commercial_update_edition_missing_or_invalid"),
+                (b"commercial\n", (f"{root}/Edition.txt", b"fixture"), "commercial_update_edition_missing_or_invalid"),
+                (b"commercial\n", (f"{root}/web-dist/Theme/Sprites/nested/SAMPLE.WEBP", b"fixture"), "commercial_update_contains_sprites"),
+                (b"commercial\n", (root + r"\web-dist\theme\sprites\SAMPLE.webp", b"fixture"), "commercial_update_contains_sprites"),
+                (b"commercial\n", (f"{root}/manifest.json", b'{"commercial": true}'), None),
+                (b"commercial\n", (f"{root}/manifest.json", b'{"commercial": false}'), "commercial_update_manifest_conflict")):
+            with self.subTest(marker=marker, extra=extra), tempfile.TemporaryDirectory() as temp:
+                manager = self._manager(Path(temp).resolve())
+                (manager.root / "edition.txt").write_bytes(b"commercial\n")
+                payload = BytesIO()
+                with zipfile.ZipFile(payload, "w") as archive:
+                    archive.writestr(f"{root}/web-dist/index.html", "fixture")
+                    if marker:
+                        archive.writestr(f"{root}/edition.txt", marker)
+                    if extra:
+                        archive.writestr(*extra)
+                data = payload.getvalue()
+                metadata, raw, _ = self._release(data, artifact)
+
+                def fetch(url, _limit, *, asset=False, output=None, **_):
+                    if not asset:
+                        return json.dumps(metadata).encode()
+                    if url.endswith(updater.MANIFEST):
+                        return raw
+                    output.write(data)
+                    return hashlib.sha256(data).hexdigest()
+
+                with patch.object(manager, "_deployment", return_value=("portable", "Full")), \
+                        patch.object(updater, "_fetch", side_effect=fetch):
+                    self.assertEqual(manager.check()["asset"]["name"], artifact)
+                    if expected:
+                        with self.assertRaisesRegex(ValueError, expected):
+                            manager.prepare("1.2.3")
+                        self.assertEqual(list(manager.stage.iterdir()), [])
+                    else:
+                        offer = manager.prepare("1.2.3")
+                        self.assertEqual(offer["artifact_name"], artifact)
+                self.assertEqual((manager.root / "edition.txt").read_bytes(), b"commercial\n")
+
     def test_staging_verifies_sha_and_cleans_only_failed_download(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp).resolve()
@@ -133,7 +258,6 @@ class UpdateTests(unittest.TestCase):
             updater.checksum(raw + raw, artifact)
         with tempfile.TemporaryDirectory() as temp:
             manager = self._manager(Path(temp).resolve())
-            manager.root.mkdir()
             (manager.root / ".git").write_text("gitdir: missing-worktree-metadata")
             with self.assertRaisesRegex(ValueError, "source_update_manual_only"):
                 manager.prepare("1.2.3")

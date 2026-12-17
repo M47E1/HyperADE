@@ -17,12 +17,19 @@ jobs:
             python: '3.12'
           - os: windows-latest
             python: '3.10'
+          - os: macos-latest
+            python: '3.12'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Resolve macOS temporary directory
+        if: runner.os == 'macOS'
+        run: |
+          tmpdir=$(python3 -c 'import os, pathlib; p = pathlib.Path(os.environ.get("TMPDIR") or os.environ["RUNNER_TEMP"]).resolve(); p.mkdir(parents=True, exist_ok=True); print(p)')
+          printf 'TMPDIR=%s\n' "$tmpdir" >> "$GITHUB_ENV"
       - name: Python suites and compliance smoke
         run: python -B -X utf8 scripts/run_all_tests.py
 

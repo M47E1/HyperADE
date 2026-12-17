@@ -55,6 +55,8 @@ flowchart LR
 | Handoff and media | `POST /api/drop/handoff` stages a named file locally via `POST /node/v1/drop/handoff` or relays it via `POST /node/v1/drop/read` and `POST /node/v1/media`. Browsers can upload to `POST /api/nodes/{id}/media`, not the raw Drop read endpoint. |
 | Opt-in extensions | `GET /api/extensions`, `GET /api/ext-assets/{ext}/ui/…`, `GET/POST /api/ext/{ext}/…` and `GET/POST /api/nodes/{id}/ext/{ext}/…` (Node `/node/v1/ext/{ext}/…`). The Hub checks browser access before serving assets, including gzip variants. |
 
+The Hub stages only an update for the installed edition. For Windows commercial portable builds, both the Hub and the desktop worker independently check the matching commercial ZIP; the worker requires `edition.txt` and no sprite WebPs before replacing the app. If no matching asset exists or the commercial build uses Setup, the Hub reports `manual_update_required` instead of offering a standard package. See [release packages](packaging.md).
+
 The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and `version` (0.4.1).
 The Hub requests **`GET /node/v1/status` with a session MAC** for the node identity, cached adapter details,
 extension telemetry and `drop_enabled`. It verifies the paired ID and public key before using the snapshot.
