@@ -20,6 +20,7 @@ from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.probe import stop_probe_on
+from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mesh_auth import (
@@ -52,8 +53,8 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node
 from .notify import NotifyStore
-from .remote import (JSON, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node, reply,
-                     snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
+from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node,
+                     reply, snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 from .updater import UpdateManager
@@ -71,6 +72,7 @@ _ROUTE = re.compile(
 )
 WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
 OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
+OUTBOX_NOTIFY = re.compile(_NODE + r"/drop/outbox/([0-9a-f]{32})/notify")
 CHECKPOINT_ROUTE = re.compile(
     _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
     r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
@@ -790,6 +792,41 @@ class Gateway(SetupOnboarding):
             return self.simulated.get(node_id)
         return self.local if node_id == self.local_id else self.remote.get(node_id) or self.ephemeral.get(node_id)
 
+    def notify_drop_share(self, node_id, share_id):
+        # Read the grant from the selected node, never from the browser's copy.
+        node, target = self.route_node("GET", f"/api/nodes/{node_id}/drop/outbox", "")
+        if node is None:
+            raise AdapterError(404, "not_found", "Unknown Drop node")
+        try:
+            status, _, raw = node.request("GET", target, {}, None)
+            if status != 200:
+                raise AdapterError(502, "node_request_failed", "Cannot read Outbox")
+            items = decode_json(raw, max_bytes=JSON_LIMIT)["items"]
+            item = next((row for row in items if row["share_id"] == share_id), None)
+            if item is None:
+                raise AdapterError(404, "not_found", "Unknown share")
+            name, size, expires = item["name"], item["size"], item["expires_at"]
+            if (item["source"] not in ("drop", "outbox") or not isinstance(name, str) or len(name) > 255
+                    or not plain_segment(name) or sensitive_segment(name)
+                    or type(size) is not int or size < 0 or type(expires) not in (int, float)):
+                raise ValueError("Invalid share")
+        except (OSError, http.client.HTTPException):
+            raise AdapterError(502, "node_transport_failed", "Cannot reach Drop node") from None
+        except (ValueError, TypeError, KeyError):
+            raise AdapterError(502, "invalid_node_response", "Invalid Outbox response") from None
+        with self.lock:
+            if self.demo_mode:
+                raise AdapterError(403, "outbox_disabled_in_demo", "Outbox is disabled in demo mode")
+            if self._node(node_id, False) is not node or not _drop_enabled(node) or expires <= time():
+                raise AdapterError(404, "not_found", "Share is no longer available")
+            self.notify_store.notify_drop_share(node_id, share_id, name, size)
+        return reply({"queued": True}, 202)
+
+    def _clip_changed(self, meta):
+        # Existing clients treat this metadata-only event as a list invalidation.
+        self.log.add({"type": "drop.clip_added", "ts": utc_now(), "node_id": "hub",
+                      "adapter_id": "system", "payload": meta})
+
     def drop_clips(self, method, clip_id, payload):
         with self.lock:
             if self.demo_mode:
@@ -803,6 +840,7 @@ class Gateway(SetupOnboarding):
                 for row in self._clips:
                     if row["id"] == clip_id:
                         self._clips.remove(row)
+                        self._clip_changed({"id": clip_id, "deleted": True})
                         return reply({"ok": True})
                 return reply({"error": "not_found"}, 404)
             text = payload.get("text")
@@ -815,8 +853,7 @@ class Gateway(SetupOnboarding):
                 meta["target_node"] = validate_node_id(payload["target_node"])
             clip = dict(meta, text=text)
             self._clips.append(clip)
-            self.log.add({"type": "drop.clip_added", "ts": utc_now(), "node_id": "hub",
-                          "adapter_id": "system", "payload": meta})
+            self._clip_changed(meta)
             return reply(clip, 201)
 
     @staticmethod

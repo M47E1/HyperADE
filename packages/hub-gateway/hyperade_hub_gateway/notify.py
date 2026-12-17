@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 from threading import Lock
 from unicodedata import category
+from urllib.parse import unquote_plus
 
 from hyperade_adapter_base import AdapterError
 from hyperade_drop.fs import Directory
@@ -25,6 +26,10 @@ _EVENTS = frozenset((*_DEFAULT["events"], "node.online", "node.offline", "epheme
 _CHANNEL_KEYS = frozenset("type channel url webhook_url api_base server_url allow_http secret format bot_token "
                           "chat_id device_key group level topic token priority tags headers".split())
 _SAMPLE = NotifyMessage("turn.completed", "HyperADE notification test", "This is a test notification.")
+# Match key suffixes too: api_key, device_key, access_token, client_secret, etc.
+_DROP_CREDENTIAL = re.compile(
+    r"(?:ticket|token|authorization|password|passwd|pwd|secret|key|cookie|session[_-]?id)\s*[:=]"
+    r"|bearer\s+|[a-f0-9]{64}|eyJ[\w-]+\.[\w-]+\.", re.I)
 
 
 def _channel(entry, *, stored=False):
@@ -212,6 +217,21 @@ class NotifyStore:
             sent += 1
         failed = len(channels) - sent
         return {"ok": sent > 0 and failed == 0, "sent": sent, "failed": failed}
+
+    def notify_drop_share(self, node_id, share_id, name, size):
+        cfg, active = self._state
+        if not cfg["channels"]:
+            raise AdapterError(409, "notify_no_channels", "No notification channels configured")
+        if active is None:
+            raise AdapterError(409, "notify_disabled", "Notifications are disabled")
+        name = "".join(c if c.isprintable() or c == "\u200d" else " " for c in name)
+        if _DROP_CREDENTIAL.search(unquote_plus(name)):
+            name = "[redacted]"
+        path = f"/api/nodes/{node_id}/drop/download/{share_id}"
+        message = NotifyMessage("drop.shared", "HyperADE Drop", f"{name} ({size} B)\n{path}",
+                                node_id=node_id, dedup_key=("drop.shared", node_id, share_id))
+        if not active.enqueue(message):
+            raise AdapterError(503, "notify_unavailable", "Notification queue unavailable")
 
     def dispatch_event(self, event):
         cfg, active = self._state

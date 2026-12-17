@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, redirect_stderr
@@ -251,6 +252,27 @@ class GatewayRoutes(unittest.TestCase):
         read.assert_called_once_with(name, read=True)
         save.assert_called_once_with(name, data)
         self.assertTrue(all(node.sid for node in hub.remote.values()))
+
+    @patch("hyperade_hub_gateway.notify._save")
+    def test_notify_checks_signed_peer_outbox_and_redacts_credentials_in_names(self, _save):
+        transport = Mock()
+        hub, port = self.stub_hub(notify_transport=transport)
+        sid = "b" * 32
+        grants = [dict(share_id=sid, name="ticket=" + TOKEN + ".txt", source="outbox", size=4, expires_at=time.time() + 60)]
+        peer = self.signed_node(hub, "source", outbox=SimpleNamespace(items=lambda: grants), drop_enabled=True)
+        client = hub.remote["source"] = RemoteNode(peer, hub.local_id, hub.seed)
+        client.refresh_adapters()
+        store = hub.notify_store
+        store.update({"enabled": True, "add_channel": {"type": "webhook", "url": "https://example.test"}})
+        path = f"/api/nodes/source/drop/outbox/{sid}/notify"
+        self.assertEqual(request(port, "POST", path.replace("source", "local"))[0], 404)
+        self.assertEqual(request(port, "POST", path)[0], 202)
+        grants.clear()
+        self.assertEqual(request(port, "POST", path)[0], 404)
+        self.assertTrue(store._state[1].flush())
+        transport.assert_called_once()
+        body = decode_json(transport.call_args.args[0].body)
+        self.assertEqual(body["body"], f"[redacted] (4 B)\n/api/nodes/source/drop/download/{sid}")
 
     @patch("hyperade_hub_gateway.notify._save")
     def test_notify_routes_redaction_no_side_effects_in_demo(self, _save):
@@ -499,6 +521,22 @@ class NotifyStoreTests(unittest.TestCase):
         self.transport = Mock()
         self.store = NotifyStore(self.root, transport=self.transport)
         self.addCleanup(self.store.close)
+
+    @patch("hyperade_hub_gateway.notify._save")
+    def test_drop_share_redacts_credentials_in_outgoing_bodies(self, _save):
+        self.store.update({"enabled": True, "min_interval": 0,
+                           "add_channel": {"type": "webhook", "url": "https://example.test"}})
+        keys = ("api_key=", "password=", "secret=", "device_key=", "API-Key %3D", "client_secret =",
+                "access_token=", "ticket=", "Authorization=", "Bearer ", "session_id=", "pwd=",
+                "Authorization%3ABearer%20", "api%5Fkey+%3D", "password%20=")
+        for i, key in enumerate(keys):
+            self.store.notify_drop_share("local", f"{i:032x}", f"report-{key}private-value.txt", 7)
+        self.assertTrue(self.store._state[1].flush())
+        self.assertEqual(self.transport.call_count, len(keys))
+        for i, call in enumerate(self.transport.call_args_list):
+            raw = call.args[0].body
+            self.assertNotIn(b"private-value", raw)
+            self.assertEqual(decode_json(raw)["body"], f"[redacted] (7 B)\n/api/nodes/local/drop/download/{i:032x}")
 
     def test_persistence_redaction_partial_edit_and_atomic_failure(self):
         channels = [dict(label="Phone", config=dict(type="bark", server_url="http://100.64.0.1", allow_http=True,

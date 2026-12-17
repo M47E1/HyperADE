@@ -469,6 +469,52 @@ i.war-watermark{display:block;width:220px;background-size:contain;background-rep
 .log-more strong{font-weight:600;color:var(--ink)}
 .log-more button{background:color-mix(in srgb,var(--accent) 15%,var(--card));padding:5px 10px;margin-left:auto;color:var(--ink)}
 .log-empty{display:flex;gap:10px;align-items:center;justify-content:center;min-height:180px;font-size:13px;color:var(--muted)}
+
+/* Drop v2 */
+.drop-hint,.drop-share-option{font:12px/1.5 var(--ui);color:var(--muted)}
+.drop-hint strong{color:var(--ink)}
+.drop-push-hint{padding:10px var(--log-space,10px);background:var(--card)}
+.drop-share-option{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:6px 0 10px;color:var(--ink)}
+.drop-share-option input{clip-path:none;accent-color:var(--accent);margin:0}
+.drop-share-option span{color:var(--muted)}
+.freight .freight-title,.freight .log-more{flex-wrap:wrap}
+.freight .shipment,.freight .flight-log{overflow-y:auto}
+.freight .send-deck,.freight .drop-pad{flex:1 0 auto}
+.freight .log-box{min-height:144px}
+.drop-file-actions{display:flex;align-items:center}
+.drop-file-actions .log-target{flex:1;min-width:0}
+.drop-file-actions .airlock-btn{width:110px;margin-right:var(--log-space)}
+.freight [data-mode=directory] .log-columns{padding-right:calc(118px + 2 * var(--log-space))}
+.freight .log-tabs button{padding-inline:9px}
+.drop-clips{background:var(--panel);clip-path:var(--chamfer-8);flex:none;font-size:13px}
+.flight-log .drop-clips{margin-bottom:10px}
+.drop-clips summary{cursor:pointer;padding:10px 14px;font-weight:650}
+.drop-clips>.stack{padding:0 12px 12px;max-height:min(34dvh,300px);overflow:auto}
+.drop-clips textarea,.drop-clips pre{min-width:0;flex:1;resize:vertical}
+.drop-clips pre{font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;max-height:6em;user-select:text}
+.drop-shares .log-row{display:grid;gap:9px;padding:12px var(--log-space,12px)}
+.drop-shares strong{font-size:13px;overflow-wrap:anywhere;min-width:0;flex:1}
+.drop-shares small{white-space:nowrap;color:var(--muted)}
+.drop-shares .badge{letter-spacing:0}
+.drop-shares a{color:var(--accent-ink)}
+.drop-shares .drop-empty,.log-box .drop-empty{padding:20px;color:var(--muted);text-align:center}
+.drop-share-qr svg{align-self:center;height:auto}
+.drop-share-qr input{font:12px var(--mono)}
+@media(min-width:891px) and (max-width:1220px){
+ .freight [data-mode=directory] .log-grid{grid-template-columns:minmax(0,1fr) 64px 42px 14px}
+ .freight [data-mode=directory] .log-grid>:is(:nth-child(3),:nth-child(4)){display:none}
+}
+@media(max-width:890px){
+ .mobile-drop-deck .log-tabs{min-width:0;flex:1}
+ .mobile-drop-deck .log-tabs button{flex:1 1 auto;height:auto;min-height:40px;padding:5px;font-size:11.5px}
+ .mobile-drop-deck .airlock-btn{height:38px;font-size:12px}
+ .mobile-drop-deck .drop-shares{flex:auto;overflow:visible;background:var(--panel);--rule:var(--hair);--log-space:10px}
+ .mobile-drop-deck .drop-shares .row{gap:5px}
+ .mobile-drop-deck .drop-shares .airlock-btn{flex:auto}
+ .mobile-drop-deck .transfer-files li{display:flex;align-items:center;gap:8px;padding-block:7px}
+ .mobile-drop-deck .transfer-files li>div{flex:1;min-width:0;overflow-wrap:anywhere}
+ .mobile-drop-deck .transfer-files small{display:block;color:var(--muted)}
+}
 @media(max-width:1310px){.read-link{gap:10px}.read-device b{font-size:17px}.read-device>span{width:34px}.read-metric{padding-inline:14px}}
 
 /* Keep Open Core controls aligned cleanly inside the 8.0 deck geometry. */

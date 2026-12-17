@@ -215,6 +215,17 @@ export interface TurnReceipt { thread_id: string; turn_id?: string; status: stri
 
 export interface DropFile { name: string; size: number; mtime: number }
 export interface DropRecent { files: DropFile[]; truncated?: boolean }
+export interface DropShare {
+  share_id: string;
+  name: string;
+  source: 'drop' | 'outbox';
+  size: number;
+  mime: string;
+  previewable: boolean;
+  created_at: number;
+  expires_at: number;
+}
+export interface DropClip { id: string; text: string; created_at: number; expires_at: number; target_node?: string }
 export interface DropSession { session_id: string; node_id: string; name: string; size: number; chunk_size: number }
 export interface DropChunk { ok: boolean; session_id: string; received: number; size: number }
 export interface DropStatus extends DropSession { ok: boolean; received: number; busy: boolean }

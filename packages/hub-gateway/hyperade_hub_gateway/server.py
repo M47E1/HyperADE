@@ -37,7 +37,7 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, OUTBOX_DELETE, WORKTREE_DELETE
+from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY, WORKTREE_DELETE
 from .local import EmbeddedNode, chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -475,6 +475,18 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "checkpoint_restore_local_only" if restore else "worktree_force_local_only")
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
+            if share := OUTBOX_NOTIFY.fullmatch(path):
+                if hub.demo_mode:
+                    return self._deny(403, "outbox_disabled_in_demo")
+                if not loop or scoped is not None or not self._primary_local(peer) or self._mobile():
+                    return self._deny(403, "drop_notify_local_only")
+                if method != "POST":
+                    return self._deny(405, "method_not_allowed")
+                if self._length():
+                    self._require_json()
+                if self.path != path or object_body(self._body(1024) or b"{}"):
+                    return self._deny(400, "invalid_request")
+                return self._send(hub.notify_drop_share(*share.groups()))
             if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):
                 if hub.demo_mode and not tunnel:
                     return self._deny(409, "setup_disabled_in_demo")

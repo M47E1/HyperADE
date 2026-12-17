@@ -183,8 +183,7 @@ export function focusFleetNode(nodeId: string) {
   saveFleetSeats(next);
   const source = (current.demo ? current.nodes[0]?.id : current.mesh?.self?.id) ?? current.nodes[0]?.id;
   const patch: Partial<State> = { fleetSeats: next };
-  const picked = current.nodes.find(r => r.id === nodeId);
-  if (picked && picked.drop_enabled && picked.id !== source) patch.dropNode = picked.id;
+  if (nodeId !== source && current.nodes.some(row => row.id === nodeId && row.drop_enabled)) patch.dropNode = nodeId;
   update(patch);
 }
 export function swapFleetSeats() {
@@ -242,7 +241,7 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   if (nodes.length >= 3) saveFleetSeats(fleetSeats);
   const eligible = nodes.filter(row => row.drop_enabled);
   const remote = eligible.filter(row => row.id !== source);
-  const mruRemote = fleetSeats.seats.filter(id => id !== source).map(id => remote.find(r => r.id === id)).find(Boolean);
+  const mruRemote = fleetSeats.seats.map(id => remote.find(r => r.id === id)).find(Boolean);
   const dropNode = (eligible.find(row => row.id === drop) ?? mruRemote ?? remote.find(nodeIsOnline)
     ?? remote.find(row => row.online !== false) ?? remote[0] ?? eligible[0])?.id ?? '';
   const removed = new Set(current.nodes.filter(row => !nodes.some(node => node.id === row.id)).map(row => row.id));
@@ -420,11 +419,7 @@ function statusError(payload: AgentEvent['payload']) {
   return isText(value) ? value : t('turnFailed');
 }
 
-function applyEvent(event: AgentEvent, replay: boolean) {
-  if (!event.thread_id || !event.node_id || !isAdapterId(event.adapter_id) || !current.nodes.some(node => node.id === event.node_id)) return;
-  const target = { node: event.node_id, adapter: event.adapter_id };
-  const id = event.thread_id;
-  const key = threadKey(target, id);
+function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
   const p = event.payload;
   if (event.type === 'turn.delta') {
     const text = p.delta ?? p.text;
@@ -536,54 +531,61 @@ export function subscribePeerPaired(listener: (peer: PairedPeer, seq: number) =>
   return () => { pairedListeners.delete(listener); };
 }
 
+export const deferredListeners = new Set<(event: AgentEvent) => void>();
+
 export function connectEvents(epoch: number) {
   const active = () => current.epoch === epoch && !current.switching;
   const abort = new AbortController();
   const replayReads = new Map<string, Promise<void>>();
   let disconnects = 0;
   const close = watchEvents((event, replay) => {
-    if (!active() || deferredEvents.includes(event.type)) return;
-    if (event.type.startsWith('system.update_')) {
-      if (current.mesh?.can_check_update && event.node_id === 'hub' && event.adapter_id === 'system')
-        window.dispatchEvent(new CustomEvent(event.type, { detail: event.payload }));
+    if (!active()) return;
+    const { type, node_id: node, adapter_id: adapter, thread_id: thread } = event;
+    if (deferredEvents.includes(type)) {
+      for (const listener of deferredListeners) listener(event);
       return;
     }
-    if (event.type === 'mesh.peer_paired') {
+    const fromHub = node === 'hub' && adapter === 'system';
+    if (type.startsWith('system.update_')) {
+      if (fromHub && current.mesh?.can_check_update)
+        window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));
+      return;
+    }
+    if (type === 'mesh.peer_paired') {
       const { challenge_id, node_id, name } = event.payload;
-      if (!current.demo && event.node_id === 'hub' && event.adapter_id === 'system'
-          && typeof challenge_id === 'string' && /^[0-9a-f]{32}$/.test(challenge_id)
-          && typeof node_id === 'string' && node_id && typeof name === 'string' && name) {
+      if (!current.demo && fromHub && isText(challenge_id) && /^[0-9a-f]{32}$/.test(challenge_id)
+          && isText(node_id) && node_id && isText(name) && name) {
         for (const listener of pairedListeners) listener({ challenge_id, node_id, name }, event.seq);
       }
       return;
     }
-    if (event.type === 'mesh.updated') {
+    if (type === 'mesh.updated') {
       void refreshMesh(abort.signal);
       return;
     }
-    applyEvent(event, replay);
-    if (replay && event.type === 'turn.approval_required' && event.thread_id && isAdapterId(event.adapter_id)) {
-      const target = { node: event.node_id, adapter: event.adapter_id };
-      const key = threadKey(target, event.thread_id);
-      const thread = event.thread_id;
+    if (!thread || !isAdapterId(adapter)) return;
+    const target = { node, adapter };
+    const key = threadKey(target, thread);
+    if (node && current.nodes.some(row => row.id === node)) applyEvent(event, replay, target, thread, key);
+    if (replay && type === 'turn.approval_required') {
       const read = (replayReads.get(key) ?? Promise.resolve()).then(() => refreshThread(target, thread, epoch, abort.signal)).catch(() => {});
       replayReads.set(key, read);
       void read.then(() => { if (replayReads.get(key) === read) replayReads.delete(key); });
     }
   }, live => {
     if (!active()) return;
-    if (!live) flushDeltas();
     if (live) disconnects = 0;
-    else if (++disconnects === 3) void recoverSession();
+    else {
+      flushDeltas();
+      if (++disconnects === 3) void recoverSession();
+    }
     update({ connection: live ? 'live' : 'offline' });
   }, async signal => {
     if (!active()) return undefined;
     const mesh = await refreshMesh(signal);
-    if (!mesh) {
-      if (active() && !signal.aborted) throw new Error(t('meshFailed'));
-      return undefined;
-    }
-    if (active()) await recoverThreads(signal);
+    if (!active() || signal.aborted) return;
+    if (!mesh) throw new Error(t('meshFailed'));
+    await recoverThreads(signal);
     return mesh.event_cursor;
   }, current.mesh?.event_cursor);
   return () => { close(); abort.abort(); clearDeltas(); };

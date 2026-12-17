@@ -16,7 +16,7 @@ from urllib.parse import quote
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode, create_local_node
-from hyperade_hub_gateway.remote import PREFIX, RemoteNode
+from hyperade_hub_gateway.remote import PREFIX, RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_mesh_auth import format_public_key
@@ -40,7 +40,8 @@ class DropHttpTests(unittest.TestCase):
         if embedded:
             with patch("hyperade_node_agent.app._node_seed", return_value=os.urandom(32)):
                 local = create_local_node(self.root, adapters={})
-        self.hub = Gateway(data_dir=self.root, local_node=local)
+        self.transport = Mock()
+        self.hub = Gateway(data_dir=self.root, local_node=local, notify_transport=self.transport)
         self.server = self.stack.enter_context(running(GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN)))
         self.port = self.server.server_port
 
@@ -93,12 +94,87 @@ class DropHttpTests(unittest.TestCase):
         code, headers, raw = request(self.port, "GET", download)
         self.assertEqual((code, raw), (200, b"private"))
         self.assertEqual(headers["Content-Disposition"], "attachment; filename*=UTF-8''" + quote(name))
+        notify = LOCAL + "outbox/" + sid + "/notify"
+        with patch("hyperade_hub_gateway.notify._save"):
+            self.hub.notify_store.update({"enabled": True, "add_channel": {"type": "webhook", "url": "https://example.test"}})
+        self.api("POST", notify, {}, 202)
         self.api("DELETE", LOCAL + "outbox/" + sid)
+        self.api("POST", notify, {}, 404)
+        self.assertTrue(self.hub.notify_store._state[1].flush())
+        self.transport.assert_called_once()
         self.api("GET", download, status=404)
         self.assertTrue((self.root / "drop" / name).exists())
         replay = read_events(self.port, f"/api/events?since={cursor}", 2)
         self.assertEqual([row["type"] for row in replay], ["drop.outbox_updated"] * 2)
         self.assertTrue(all("thread_id" not in row and row["node_id"] == "local" for row in replay))
+
+    def notify_fixture(self):
+        self.start_hub()
+        self.stack.enter_context(patch("hyperade_hub_gateway.notify._save"))
+        item = dict(share_id="a" * 32, name="报告 👩‍💻.txt", size=7, source="drop", expires_at=time.time() + 60)
+        self.hub.local.drop_enabled = True
+        self.hub.local.request = Mock(return_value=reply({"items": [item]}))
+        return item
+
+    def test_notify_uses_only_grant_metadata_and_enabled_channels(self):
+        item = self.notify_fixture()
+        sid = item["share_id"]
+        url = LOCAL + "outbox/" + sid + "/notify"
+        self.assertEqual(self.api("POST", url, {}, 409)["error"], "notify_no_channels")
+        channels = [{"type": "webhook", "url": "https://example.test/hook?key=channel-secret"},
+                    {"type": "ntfy", "server_url": "https://example.test", "topic": "phone"}]
+        store = self.hub.notify_store
+        store.update({"channels": channels})
+        self.assertEqual(self.api("POST", url, {}, 409)["error"], "notify_disabled")
+        self.transport.assert_not_called()
+        store.update({"enabled": True, "events": []})
+        with patch.object(store._state[1], "enqueue", return_value=False):
+            self.assertEqual(self.api("POST", url, {}, 503)["error"], "notify_unavailable")
+        ticket = request(self.port, "POST", "/api/browser/ticket")[2].decode()
+        cookie = request(self.port, "GET", "/?ticket=" + ticket, auth=False)[1]["Set-Cookie"].split(";")[0]
+        headers = {"Cookie": cookie, "Referer": "http://localhost/?ticket=" + ticket}
+        self.assertEqual(self.api("POST", url, {}, 202, auth=False, headers=headers), {"queued": True})
+        self.assertTrue(store._state[1].flush())
+        webhook, ntfy = [call.args[0].body.decode() for call in self.transport.call_args_list]
+        self.hub.local.request.assert_called_with("GET", PREFIX + "/drop/outbox", {}, None)
+        summary = f"{item['name']} (7 B)\n{LOCAL}download/{sid}"
+        self.assertEqual(json.loads(webhook)["body"], summary)
+        self.assertEqual(ntfy, summary)
+        for value in (ticket, cookie.split("=")[1], TOKEN, "private", "ticket", "token", "channel-secret", "http:"):
+            self.assertNotIn(value, webhook + ntfy)
+
+    def test_notify_rejects_untrusted_requests_and_stale_grants(self):
+        item = self.notify_fixture()
+        self.hub.notify_store.update({"enabled": True, "add_channel": {"type": "webhook", "url": "https://example.test"}})
+        url = LOCAL + "outbox/" + item["share_id"] + "/notify"
+        self.api("POST", url, {}, 401, auth=False)
+        for headers in ({"User-Agent": "Mobile"}, {"Sec-CH-UA-Mobile": "?1"}, {"X-Forwarded-For": "127.0.0.1"}):
+            self.api("POST", url, {}, 403, headers=headers)
+        verifier = Mock(clock=time.time, verify_exp=Mock(return_value=time.time() + 60))
+        tunnel = self.stack.enter_context(running(self.server.tunnel_listener(0, "mobile.example.test", verifier)))
+        headers = {"Host": "mobile.example.test", "Cf-Access-Jwt-Assertion": "fixture"}
+        self.assertEqual(request(tunnel.server_port, "POST", url, {}, headers, auth=False)[0], 403)
+        with (patch.object(self.server, "borrowed", True),
+              patch("hyperade_protocol.listeners.tailnet_ipv4", return_value="100.64.0.1"),
+              patch("hyperade_hub_gateway.server.tailnet_ipv4", return_value="100.64.0.1")):
+            self.api("POST", url, {}, 403)
+        self.api("GET", url, status=405)
+        self.api("POST", url + "?ticket=unsafe", {}, 400)
+        for key in ("name", "body", "url", "channel_id"):
+            self.api("POST", url, {key: "unsafe"}, 400)
+        self.api("POST", LOCAL + "outbox/note/notify", {}, 404)
+        self.hub.local.request.assert_not_called()
+        self.api("POST", LOCAL + "outbox/" + "0" * 32 + "/notify", {}, 404)
+        with patch("hyperade_hub_gateway.gateway.time", return_value=item["expires_at"]):
+            self.api("POST", url, {}, 404)
+        self.hub.local.request.return_value = reply({"items": []})
+        self.api("POST", url, {}, 404)
+        self.hub.local.request.return_value = reply({"items": [item | {"name": "../private"}]})
+        self.api("POST", url, {}, 502)
+        self.hub.toggle_demo(True)
+        self.assertEqual(self.api("POST", url, {}, 403)["error"], "outbox_disabled_in_demo")
+        self.assertEqual(self.hub.notify_store.public_config()["stats"]["enqueued"], 0)
+        self.transport.assert_not_called()
 
     def test_tunnel_and_borrowed_listener_cannot_share_inbox(self):
         self.start_hub(embedded=True)
@@ -252,8 +328,12 @@ class DropHttpTests(unittest.TestCase):
             self.api("POST", CLIPS, {"text": str(i)}, 201)
         items = self.api("GET", CLIPS)["items"]
         self.assertEqual([row["text"] for row in items], list(map(str, reversed(range(10)))))
+        cursor = self.hub.log.cursor()
         self.api("DELETE", CLIPS + "/" + clip["id"], status=404)
         self.api("DELETE", CLIPS + "/" + items[0]["id"])
+        deleted, = read_events(self.port, f"/api/events?since={cursor}", 1)
+        self.assertEqual((deleted["type"], deleted["node_id"]), ("drop.clip_added", "hub"))
+        self.assertEqual(deleted["payload"], {"id": items[0]["id"], "deleted": True})
         self.assertEqual(self.api("GET", CLIPS)["items"], items[1:])
         with patch("hyperade_hub_gateway.gateway.time", return_value=items[0]["expires_at"]):
             self.assertEqual(self.api("GET", CLIPS), {"items": []})
