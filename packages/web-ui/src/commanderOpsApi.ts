@@ -1,0 +1,50 @@
+import { agentPath, apiFetch, post, segment, threadPath } from './api';
+import { t } from './i18n';
+import { readWorkspaces } from './routeApi';
+import type { AgentTarget, Checkpoint, GitDiffResponse, Workspace } from './types';
+
+export type Worktree = { task_id: string; branch: string };
+export type CreatedTree = Worktree & { workspace_id: string; workspace: Workspace };
+export type GitAction = (write: () => Promise<void>, report: (message: string) => void) => void;
+type TreeEntry = Worktree & { path: string; is_hyperade: boolean };
+export type Patch = Pick<GitDiffResponse, 'files' | 'diff' | 'truncated' | 'redacted' | 'binary'>;
+
+export const readWorktrees = (target: AgentTarget, workspace_id: string, signal: AbortSignal) =>
+  apiFetch<TreeEntry[]>(`${agentPath(target)}/worktrees?${new URLSearchParams({ workspace_id })}`, { signal });
+
+export async function createWorktree(target: AgentTarget, workspace_id: string, task_id: string, retry: boolean) {
+  const signal = AbortSignal.timeout(60_000);
+  const branch = 'hyperade/' + task_id;
+  // A lost POST response may already have registered this checkout.
+  if (retry) {
+    const entries = await readWorktrees(target, workspace_id, signal);
+    const entry = entries.find(row => row.branch === branch);
+    if (entry) {
+      const workspace = (await readWorkspaces(target, signal)).find(row => row.path && row.path === entry.path);
+      if (!entry.is_hyperade || entry.task_id !== task_id || !workspace?.id || workspace.id === workspace_id)
+        throw new Error(t('worktreeAck'));
+      return { task_id, branch, workspace, workspace_id: workspace.id };
+    }
+  }
+  const tree = await post<CreatedTree>(`${agentPath(target)}/worktrees`, { workspace_id, task_id }, signal);
+  if (!tree?.workspace_id || tree.workspace_id === workspace_id || tree.task_id !== task_id || tree.branch !== branch)
+    throw new Error(t('worktreeAck'));
+  return tree;
+}
+
+export function deleteWorktree(target: AgentTarget, workspace_id: string, task: string, force = false, deleteBranch = false) {
+  const query = new URLSearchParams({ workspace_id });
+  if (force) query.set('force', '1');
+  if (deleteBranch) query.set('delete_branch', '1');
+  return apiFetch<{ ok: boolean; branch_deleted: boolean; checkpoint_cleanup_pending?: boolean }>(
+    `${agentPath(target)}/worktrees/${segment(task)}?${query}`, { method: 'DELETE' });
+}
+
+const checkpoints = (target: AgentTarget, thread: string) => `${threadPath(target, thread)}/checkpoints`;
+const checkpoint = (target: AgentTarget, thread: string, seq: number) => `${checkpoints(target, thread)}/${segment(String(seq))}`;
+export const readCheckpoints = (target: AgentTarget, thread: string, signal: AbortSignal) =>
+  apiFetch<Checkpoint[]>(checkpoints(target, thread), { signal });
+export const readCheckpointDiff = (target: AgentTarget, thread: string, seq: number, signal: AbortSignal) =>
+  apiFetch<Patch>(`${checkpoint(target, thread, seq)}/diff`, { signal });
+export const restoreCheckpoint = (target: AgentTarget, thread: string, seq: number) =>
+  post<{ ok: boolean; seq: number; pre_restore: Checkpoint }>(`${checkpoint(target, thread, seq)}/restore`, {});

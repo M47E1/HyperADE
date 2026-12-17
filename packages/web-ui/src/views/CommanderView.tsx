@@ -1,7 +1,8 @@
 import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { errorText } from '../api';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { ApiError, errorText } from '../api';
+import { createWorktree, type CreatedTree, type GitAction } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { Sparkles, Square, X } from '../icons';
@@ -13,13 +14,14 @@ import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
 import '../ops.css';
 import '../replyReader.css';
-import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveReceipt, selectCommander, threadKey, useStore, visibleMessages } from '../state';
+import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../uiCore';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
-import { ReplyReader } from '../ReplyReader';
+import { checkpointSeq, DiffModal, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
+import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
@@ -54,13 +56,44 @@ const shortAdapter = (id: string, displayName?: string) =>
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
-const MessageRow = memo(({ role, text, target, label, preview, streaming }: Pick<Message, 'role' | 'text'> & {
-  target: AgentTarget; label: string; locale: string; streaming: boolean; preview: (url: string, label: string) => void;
-}) => <article data-role={role}>
-  {role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
-  <div class="msg-body"><span class="message-author">{role === 'user' ? t('you') : role === 'system' ? t('system') : label}</span>
-    {role === 'assistant' ? <ReplyReader text={text} node={target.node} preview={preview} streaming={streaming}/> : <div class="prose-line">{text}</div>}</div>
+type RowProps = {
+  target: AgentTarget; label: string; locale: string; preview: (url: string, label: string) => void;
+  openDiff?: (request: DiffRequest) => void;
+};
+const MessageRow = memo(({ message, target, label, preview, streaming = false, openDiff }: RowProps & {
+  message: Message; streaming?: boolean;
+}) => <article data-role={message.role}>
+  {message.role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
+  <div class="msg-body"><span class="message-author">{message.role === 'user' ? t('you') : message.role === 'system' ? t('system') : label}</span>
+    {message.role === 'assistant' || message.blocks?.length
+      ? <MessageBlocks message={message} node={target.node} preview={preview} streaming={streaming} openDiff={openDiff}/>
+      : <div class="prose-line">{message.text}</div>}</div>
 </article>);
+
+const EarlierMessages = memo(({ rows, ...props }: RowProps & { rows: Message[] }) =>
+  <>{rows.map((message, i) => <MessageRow key={message.id ?? i} message={message} {...props}/>)}</>);
+
+export function ModelPicker({ catalog, model, effort, disabled, change }: ModelChoice & {
+  catalog: ModelCatalog; disabled: boolean; change: (choice: ModelChoice) => void;
+}) {
+  const current = catalog.models.find(row => row.id === (model || catalog.default_model));
+  return <>
+    <select aria-label={t('model')} title={t('model')} value={model} disabled={disabled} onChange={e => {
+      const next = e.currentTarget.value;
+      const options = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
+      change({ model: next, effort: options?.includes(effort) ? effort : '' });
+    }}>
+      <option value="">{t('defaultModel')}</option>
+      {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+    </select>
+    {!!current?.efforts.length && <select aria-label={t('effort')} title={t('effort')} disabled={disabled}
+      value={effort === current.default_effort ? '' : effort}
+      onChange={e => change({ model, effort: e.currentTarget.value || current.default_effort || '' })}>
+      <option value="">{current.default_effort ? t('effort') + ' · ' + current.default_effort : t('keepEffort')}</option>
+      {current.efforts.map(level => level !== current.default_effort && <option key={level} value={level}>{level}</option>)}
+    </select>}
+  </>;
+}
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
@@ -148,6 +181,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
   const [diffOpen, setDiffOpen] = useState(false);
+  const [patch, setPatch] = useState<DiffRequest>();
+  const [isolated, setIsolated] = useIsolation();
+  const [created, setCreated] = useState<CreatedTree & { thread?: string }>();
+  const treeTask = useRef<{ id: string; source: string }>();
+  const [treeNotice, setTreeNotice] = useState('');
   const lock = useRef(false);
   const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
@@ -161,7 +199,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const pinned = useRef(true);
   const artifact = useArtifactPreview(target.node);
   const history = live.detail?.messages;
-  const rows = useMemo(() => visibleMessages(history, live.prompt, live.messages), [history, live.prompt, live.messages]);
+  const seq = checkpointSeq(live);
+  const final = finalProjection(live);
+  const confirmed = final ? seq : undefined;
+  const links = useMemo(() => new Map(), [key]);
+  const { earlier, tail, projected } = useMemo(() => splitHistory(history, links, confirmed, live.prompt), [history, links, confirmed, live.prompt]);
+  const rows = useMemo(() => turnMessages(tail, live), [tail, live]);
   const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
     [live.detail?.artifacts, live.artifacts]);
   const thread = selection.thread;
@@ -236,6 +279,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setDraft('');
     setMedia(undefined);
     setMediaError('');
+    setPatch(undefined);
+    setDiffOpen(false);
+    setCreated(tree => thread && tree?.thread === thread ? tree : undefined);
+    treeTask.current = undefined;
     retryId.current = undefined;
     return () => {
       if (batch.current?.scope === scope) batch.current.abort.abort();
@@ -253,7 +300,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     return () => abort.abort();
   }, [key, live.revision, detailRefresh]);
 
-  useEffect(() => { if (pinned.current && feed.current) feed.current.scrollTop = feed.current.scrollHeight; }, [rows, live.approvals]);
+  const scrollToEnd = useCallback(() => {
+    const box = feed.current;
+    if (pinned.current && box) box.scrollTop = box.scrollHeight;
+  }, []);
+  useEffect(scrollToEnd, [rows, live.approvals]);
 
   async function loadMore() {
     if (page?.next_cursor == null || more) return;
@@ -271,7 +322,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     finally { setMore(false); }
   }
 
-  async function act(kind: string, operation: () => Promise<void>, reportError = setActionError) {
+  async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
     if (lock.current) return;
     lock.current = true;
     setBusy(kind);
@@ -281,7 +332,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     catch (error) {
       if (isCurrent()) {
         const conflict = (kind === 'send' || kind === 'steer' || kind === 'stop') && turnConflict(error);
-        reportError(conflict || errorText(error));
+        const localOnly = error instanceof ApiError && (error.code === 'checkpoint_restore_local_only' || error.code === 'worktree_force_local_only');
+        reportError(localOnly ? t('desktopGitOnly') : conflict || errorText(error));
         if (conflict) {
           if (kind === 'send') retryId.current = undefined;
           await syncAfterControl();
@@ -317,11 +369,25 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (next !== thread || ws !== selection.workspace) selectCommander({ ...selection, workspace: ws, thread: next });
   };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
-  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const draftTree = !thread && !created?.thread ? created : undefined;
+  const sessionTree = thread && created?.thread === thread ? created : undefined;
+  const source = selection.workspace || treeTask.current?.source || (workspaces.length === 1 ? workspaces[0].id : '');
   const activeWorkspaceId = thread
-    ? (live.detail?.workspace_id || '')
-    : (selection.workspace || (workspaces.length === 1 ? workspaces[0].id : ''));
-  const activeWorkspaceName = wsName(activeWorkspaceId);
+    ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || '')
+    : draftTree?.workspace_id ?? source;
+  const activeWorkspace = draftTree?.workspace ?? workspaces.find(w => w.id === activeWorkspaceId);
+  const activeWorkspaceName = activeWorkspace?.name;
+  const [repo, retryRepo] = useRepository(target, demo ? '' : activeWorkspaceId, recovery, activeWorkspace?.path);
+  const showIsolation = !demo && !thread && (!!draftTree || !repo || repo.git || !!repo.error);
+  const isolate = showIsolation && isolated && !draftTree;
+  const hint = isolate ? isolationHint(source, repo) : '';
+  const tree = draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree);
+  const canSend = !blocked && !hint && Boolean(draft.trim()) && (running ? steer && canControl : !uploading && (!thread || Boolean(live.detail)));
+  const rowProps = { target, label, locale: language, preview: artifact.open, openDiff: demo ? undefined : setPatch };
+  const gitDisabled = blocked || running || demo || (thread !== '' && !live.detail);
+  const runGit: GitAction = (write, report) => {
+    if (!gitDisabled && isCurrent()) void act('git', write, report);
+  };
 
   useEffect(() => {
     const consume = () => {
@@ -348,6 +414,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (!thread) return;
     try { await refreshThread(target, thread, epoch, AbortSignal.timeout(10_000)); }
     catch (error) { if (isCurrent()) setDetailError(t('syncError', { error: errorText(error) })); }
+  }
+
+  async function syncAfterRestore() {
+    // Invalidate old reads and retry bodies even if the new detail is unreachable.
+    retryId.current = undefined;
+    saveDetail(key, undefined, eventVersion(), epoch);
+    await syncAfterControl();
   }
 
   function setModelChoice(next: ModelChoice) {
@@ -419,9 +492,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         await controlSelectedTurn(target, thread, 'steer', prompt);
         await syncAfterControl();
       } else {
+        let prepared = draftTree;
+        if (isolate) {
+          const retry = !!treeTask.current;
+          const task = treeTask.current ??= { source, id: newId() };
+          prepared = await createWorktree(target, source, task.id, retry);
+          if (!isCurrent()) return;
+          setCreated(prepared);
+          refreshWorkspaces();
+        }
+        const workspace = thread ? live.detail?.workspace_id ?? sessionTree?.workspace_id : prepared?.workspace_id ?? source;
         const media_ids = attachments.map(row => row.media_id);
         const body = { prompt, thread_id: thread || undefined,
-          workspace_id: (thread ? live.detail?.workspace_id : selection.workspace) || undefined,
+          workspace_id: workspace || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
         if (retryId.current?.context !== context) retryId.current = { context, id: newId(), seq: thread ? expectedSeq() : undefined };
@@ -435,7 +518,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         if (isCurrent()) {
           setMedia(undefined);
           setMediaError('');
-          choose(id);
+          if (prepared) {
+            setCreated({ ...prepared, thread: id });
+            choose(id, '');
+          } else choose(id);
         }
       }
       if (isCurrent()) { retryId.current = undefined; setDraft(''); }
@@ -598,6 +684,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <h3>{live.detail?.title || listedThread?.title || (thread ? t('threadInfo') : t('newThread', { node: node.name, label }))}</h3>
             <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? t('simulated') : ''}</small>
           </div>
+          {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
+            workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} run={runGit}
+            removed={notice => {
+              treeTask.current = undefined;
+              setCreated(undefined);
+              refreshWorkspaces();
+              setListRefresh(n => n + 1);
+              if (!draftTree && isCurrent()) choose('', '');
+              setTreeNotice(notice);
+            }}/>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>{t('gitChanges')}</button>}
           <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}</span>
         </header>
@@ -609,7 +705,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <button type="button" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
           </div>}
           {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
-          {!rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
+          {!earlier.length && !rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
             <Art family={target.adapter} expression="full" className="war-watermark"/>
             <Sparkles size={22}/>
             <h3>{t('buildToday')}</h3>
@@ -624,26 +720,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={t('newProject')} aria-label={t('newProject')}
                 disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
             </label>}
-            {supportsModels && catalog && !thread && <>
-              {efforts.length > 0 && <div class="cmd-effort" role="group" aria-label={t('effort')}>
-                {efforts.map(level => <button key={level} type="button" aria-pressed={(effort || catalog.models.find(r => r.id === (model || catalog.default_model))?.default_effort) === level}
-                  disabled={blocked || running} onClick={() => setModelChoice({ model, effort: level })}>{level}</button>)}
-              </div>}
-              {catalog.models.length > 1 && <label class="cmd-project cmd-model-pick">
-                <span>{t('model')}</span>
-                <select aria-label={t('model')} value={model} disabled={blocked || running} onChange={e => {
-                  const next = e.currentTarget.value;
-                  const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
-                  setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
-                }}>
-                  <option value="">{t('defaultModel')}</option>
-                  {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
-                </select>
-              </label>}
-            </>}
           </div>}
-          {rows.map((row, index) => <MessageRow locale={language} key={key + ':' + index} streaming={running && index === rows.length - 1}
-            role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
+          <EarlierMessages key={key} rows={earlier} {...rowProps}/>
+          {rows.map((message, index) => <MessageRow key={key + ':' + (earlier.length + index)} streaming={running && index === rows.length - 1}
+            message={message} {...rowProps}/>)}
+          {thread && !demo && <TurnDiff key={key + ':diff'} target={target} thread={thread} event={live.checkpoint}
+            seq={seq ?? (final && !running ? projected : undefined)} running={running} revision={live.revision}
+            recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={setPatch}
+            onLayout={scrollToEnd} onRestored={syncAfterRestore}/>}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
             confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
@@ -653,6 +737,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
         </div>
         <div class="cmd-dock">
+          {treeNotice && <div class="cmd-alert">
+            <span role="status">{treeNotice}</span>
+            <button type="button" aria-label={t('dismiss')} onClick={() => setTreeNotice('')}><X size={14}/></button>
+          </div>}
+          {hint && <div class="cmd-alert">
+            <span role="status">{hint}</span>
+            {(repo?.error || repo?.unborn) && <button type="button" aria-label={t('retry')} onClick={retryRepo}><RefreshCw size={13}/></button>}
+          </div>}
           {(actionError || mediaError) && <div class="cmd-alert">
             <span role="alert">{actionError || mediaError}</span>
             <button type="button" aria-label={t('dismiss')} onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
@@ -666,6 +758,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 <X size={12}/>
               </button>
             </span>)}
+          </div>}
+          {(showIsolation || (supportsModels && !!catalog?.models.length)) && <div class="cmd-turn-tools">
+            {showIsolation && <label class="cmd-isolate">
+              <input type="checkbox" role="switch" checked={isolated} disabled={blocked || !!draftTree}
+                onChange={e => setIsolated(e.currentTarget.checked)}/>{t('isolatedWorktree')}
+            </label>}
+            {supportsModels && !!catalog?.models.length && <ModelPicker catalog={catalog} model={model} effort={effort}
+              disabled={blocked || running} change={setModelChoice}/>}
           </div>}
           <form onSubmit={event => { event.preventDefault(); send(); }}>
             {capabilities.media && <label class="cmd-attach" title={uploading ? t('uploading') : t('addAttachment')}>
@@ -733,6 +833,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       <GitDiffModal target={target} workspaceId={activeWorkspaceId}
         workspaceName={activeWorkspaceName} close={() => setDiffOpen(false)}/>
     </Suspense>}
+    {patch && thread && !demo && <DiffModal target={target} thread={thread} workspace={activeWorkspaceId}
+      root={activeWorkspace?.path} request={patch} close={() => setPatch(undefined)}/>}
     {artifact.modal}
   </>;
 }

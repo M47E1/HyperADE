@@ -5,7 +5,7 @@ import {Component,useMemo,useState} from './kit';
 import {ArtifactItem, artifactKind} from './ReplyArtifacts';
 import {replyBlocks} from './replyText';
 
-type MediaProps={node:string;preview:(url:string,label:string)=>void};
+export type MediaProps={node:string;preview:(url:string,label:string)=>void};
 function safeExternal(url: string) {
   if (!/^https?:\/\//i.test(url) || /[\x00-\x20\x7f\\]/.test(url)) return undefined;
   try {
@@ -70,12 +70,14 @@ export function ReplyBody({text,node,preview,streaming=false}:MediaProps&{text:s
  }),[text,node,preview,streaming,language])
 }
 
+const longReply = (text: string) => text.length > 2400 || text.split('\n', 61).length > 60;
+
 class Reading extends Component<MediaProps&{text:string},{expanded:boolean;raw:boolean}>{
  state={expanded:false,raw:false}
  static getDerivedStateFromError(){return {raw:true}}
  render(){
   const {text,...media}=this.props,{expanded,raw}=this.state
-  const long=text.length>2400||text.split('\n',61).length>60
+  const long=longReply(text)
   const folded=long&&!expanded
   return <div className="cmd-message reply-reader">
    <div className="cmd-viewbar">
@@ -88,8 +90,8 @@ class Reading extends Component<MediaProps&{text:string},{expanded:boolean;raw:b
  }
 }
 
-// Mount instead of the selected, completed assistant body. Do not pass a thread or attachments.
-export function ReplyReader({text,streaming,...media}:MediaProps&{text:string;streaming?:boolean}){
- return streaming?<div className="cmd-message reply-reader"><ReplyBody text={text} streaming {...media}/></div>
+export function ReplyReader({text,streaming,embedded,...media}:MediaProps&{text:string;streaming?:boolean;embedded?:boolean}){
+ return streaming || (embedded && !longReply(text))
+  ?<div className="cmd-message reply-reader"><ReplyBody text={text} streaming={streaming} {...media}/></div>
   :<Reading text={text} {...media}/>;
 }

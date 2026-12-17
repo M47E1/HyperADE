@@ -1,13 +1,13 @@
 import { t } from './i18n';
 import { useSyncExternalStore } from 'preact/compat';
-import { controlTurn, deferredEvents, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
+import { controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import type { FleetSeatsState } from './fleetSeats';
-import type { StreamMessage } from './replyText';
+import { visibleMessages as mergeText, type StreamMessage } from './replyText';
 import { commercial, isAdapterId, tabFromHash } from './types';
 import type {
   AdapterId, AgentEvent, AgentTarget, Approval, Artifact, ExtensionEntry, MeshAdapter, MeshNode, MeshState, Message, Tab, ThemeConfig,
-  Thread, ThreadDetail, TurnReceipt,
+  Checkpoint, ContentBlock, Thread, ThreadDetail, TurnMeta, TurnReceipt,
 } from './types';
 
 export const defaultTheme: ThemeConfig = { preset: 'dark', locale: 'auto', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
@@ -26,53 +26,22 @@ export interface LiveThread {
   request?: string;
   error?: string;
   messages: StreamMessage[];
+  blocks?: ContentBlock[];
+  metrics?: TurnMeta;
+  checkpoint?: Checkpoint;
   approvals: Approval[];
   dismissed: string[];
   artifacts: Artifact[];
 }
 
-function overlap(snapshot: string, replay: string) {
-  if (snapshot.includes(replay)) return replay.length;
-  // Find the longest overlapping suffix in linear time, even for repeated text.
-  const count = Math.min(snapshot.length, replay.length);
-  const prefix = new Uint32Array(count);
-  for (let i = 1, j = 0; i < count; i++) {
-    while (j && replay[i] !== replay[j]) j = prefix[j - 1];
-    prefix[i] = replay[i] === replay[j] ? ++j : j;
-  }
-  let matched = 0;
-  for (let i = snapshot.length - count; i < snapshot.length; i++) {
-    while (matched && snapshot[i] !== replay[matched]) matched = prefix[matched - 1];
-    if (snapshot[i] === replay[matched]) matched++;
-  }
-  return matched;
-}
-
+// Keep the text-only projection for callers that do not render content blocks.
 export function visibleMessages(history: Message[] | undefined, prompt: string | undefined, messages: StreamMessage[]) {
-  const rows = history?.filter(row => row.text.trim()) ?? [];
-  if (!prompt && !messages.length) return rows;
-  let lastUser = rows.length - 1;
-  while (lastUser >= 0 && rows[lastUser].role !== 'user') lastUser--;
-  const needsPrompt = Boolean(prompt && prompt !== rows[lastUser]?.text);
-  if (needsPrompt && prompt) rows.push({ role: 'user', text: prompt });
-  let from = needsPrompt ? rows.length : lastUser + 1;
-  for (const { id, text, replay } of messages) {
-    const index = rows.findIndex((row, i) => i >= from && row.role === 'assistant' && (row.id === id ||
-      (row.text && (replay ? !row.id && overlap(row.text, replay) > 0 :
-        row.text.startsWith(text) || text.startsWith(row.text)))));
-    if (index < 0) { rows.push({ id, role: 'assistant', text: (replay ?? '') + text }); from = rows.length; }
-    else {
-      const snapshot = rows[index].text;
-      const merged = replay ? snapshot + replay.slice(overlap(snapshot, replay)) + text :
-        text.length > snapshot.length ? text : snapshot;
-      if (merged !== snapshot) rows[index] = { ...rows[index], text: merged };
-      from = index + 1;
-    }
-  }
-  return rows;
+  return mergeText(history?.filter(row => row.text.trim()), prompt, messages);
 }
 
-const blankThread: LiveThread = { version: 0, revision: 0, messages: [], approvals: [], dismissed: [], artifacts: [] };
+const emptyTurn = { messages: [], blocks: undefined, metrics: undefined, checkpoint: undefined, error: '' };
+const resetTurn = { ...emptyTurn, turn: undefined, prompt: undefined, request: undefined };
+const blankThread: LiveThread = { version: 0, revision: 0, ...emptyTurn, approvals: [], dismissed: [], artifacts: [] };
 export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
 const blankSelection: Selection = { node: '', adapter: '', workspace: '', thread: '' };
 type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
@@ -384,8 +353,14 @@ function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarg
 const putThread = (key: string, thread: LiveThread, listTarget?: AgentTarget) => putThreads([[key, thread]], listTarget);
 let version = 0; // Local ordering survives a reset of the Hub's event sequence.
 let snapshotFloor = 0;
-const pending = new Map<string, Map<string, StreamMessage>>();
+type PendingFrame = { chunks: Map<string, StreamMessage>; patch: Partial<LiveThread> };
+const pending = new Map<string, PendingFrame>();
 let frame: number | undefined;
+
+function setRunning(row: LiveThread, running: boolean, at = row.version) {
+  row.running = running;
+  row.runningVersion = at;
+}
 
 function clearDeltas() {
   if (frame !== undefined) cancelAnimationFrame(frame);
@@ -396,17 +371,21 @@ function clearDeltas() {
 function flushDeltas() {
   if (!pending.size) return;
   const rows: [string, LiveThread][] = [];
-  for (const [key, chunks] of pending) {
-    const old = getThreadState(current, key);
-    const messages = old.messages.map(row => {
-      const chunk = chunks.get(row.id);
-      if (!chunk) return row;
-      chunks.delete(row.id);
-      return { id: row.id, text: row.text + chunk.text,
-        replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
-    });
-    messages.push(...chunks.values());
-    rows.push([key, { ...old, messages, version: ++version, running: true, runningVersion: version }]);
+  for (const [key, { chunks, patch }] of pending) {
+    const next = { ...getThreadState(current, key), ...patch };
+    // Stream content is not a lifecycle change: do not invalidate approval reads.
+    if (chunks.size || patch.blocks) setRunning(next, true, ++version);
+    if (chunks.size) {
+      next.messages = next.messages.map(row => {
+        const chunk = chunks.get(row.id);
+        if (!chunk) return row;
+        chunks.delete(row.id);
+        return { id: row.id, text: row.text + chunk.text,
+          replay: chunk.replay ? (row.replay ?? '') + chunk.replay : row.replay };
+      });
+      next.messages.push(...chunks.values());
+    }
+    rows.push([key, next]);
   }
   clearDeltas();
   putThreads(rows);
@@ -419,29 +398,49 @@ function statusError(payload: AgentEvent['payload']) {
   return isText(value) ? value : t('turnFailed');
 }
 
-function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
-  const p = event.payload;
-  if (event.type === 'turn.delta') {
-    const text = p.delta ?? p.text;
-    if ((p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') || !isText(text) || !text) return;
-    const item = isText(p.itemId) ? p.itemId : 'stream';
-    let chunks = pending.get(key);
-    if (!chunks) pending.set(key, chunks = new Map());
-    const chunk = chunks.get(item) ?? { id: item, text: '' };
+function applyEvent({ type, payload: p }: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
+  const turn = isText(p.turn_id) ? p.turn_id : undefined;
+  if (frameEvents.includes(type)) {
     const row = getThreadState(current, key);
-    if (replay && (row.detailVersion ?? -1) >= snapshotFloor && row.detail?.messages?.length) {
-      chunk.replay = (chunk.replay ?? '') + text;
+    const buffer: PendingFrame = pending.get(key) ?? { chunks: new Map(), patch: {} };
+    const { chunks, patch } = buffer;
+    const active = patch.turn ?? row.turn;
+    if (type !== 'turn.checkpoint' && turn && active && turn !== active) return;
+    if (type === 'turn.delta') {
+      const text = p.delta ?? p.text;
+      if ((p.sessionUpdate && p.sessionUpdate !== 'agent_message_chunk') || !isText(text) || !text) return;
+      const item = isText(p.itemId) ? p.itemId : 'stream';
+      const chunk = chunks.get(item) ?? { id: item, text: '' };
+      if (replay && (row.detailVersion ?? -1) >= snapshotFloor && row.detail?.messages?.length) {
+        chunk.replay = (chunk.replay ?? '') + text;
+      } else chunk.text += text;
+      chunks.set(item, chunk);
+    } else if (type === 'turn.block') {
+      const { block, op } = p;
+      if (!block?.kind) return;
+      if (turn) patch.turn = turn;
+      const blocks = patch.blocks ??= row.blocks?.slice() ?? [];
+      const last = blocks.at(-1);
+      if (op === 'upsert' && block.kind === 'tool_call') {
+        const index = blocks.findIndex(b => b.kind === 'tool_call' && b.call_id === block.call_id);
+        blocks[index < 0 ? blocks.length : index] = block;
+      } else if (last && 'text' in last && block.kind === last.kind && !('duration_ms' in last || 'duration_ms' in block)) {
+        blocks[blocks.length - 1] = { ...last, text: last.text + block.text };
+      } else blocks.push(block);
+    } else if (type === 'turn.metrics') {
+      patch.metrics = { ...row.metrics, ...patch.metrics, ...(p.meta ?? p.metrics ?? p) as TurnMeta };
+    } else if (Number.isSafeInteger(p.seq)) {
+      patch.checkpoint = p as unknown as Checkpoint;
     }
-    else chunk.text += text;
-    chunks.set(item, chunk);
+    pending.set(key, buffer);
     frame ??= requestAnimationFrame(flushDeltas);
     return;
   }
-  // Deliver buffered text before lifecycle, approval and artifact state changes.
+  // Deliver buffered content before lifecycle, approval and artifact state changes.
   flushDeltas();
   let previous = getThreadState(current, key);
   const alias = p.initial_thread_id;
-  if (event.type === 'thread.updated' && isText(alias) && alias !== id) {
+  if (type === 'thread.updated' && isText(alias) && alias !== id) {
     const oldKey = threadKey(target, alias);
     const old = getThreadState(current, oldKey);
     if (!old.redirect) {
@@ -453,23 +452,19 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
       }
     }
   }
-  const turn = isText(p.turn_id) ? p.turn_id : undefined;
   const next: LiveThread = { ...previous, version: ++version };
   let refreshList = false;
-  switch (event.type) {
+  switch (type) {
     case 'thread.updated':
-      if (typeof p.running === 'boolean') {
-        next.running = p.running;
-        next.runningVersion = next.version;
-      }
+      if (typeof p.running === 'boolean') setRunning(next, p.running);
       if (isText(p.resolved_approval_id)) resolveApproval(next, p.resolved_approval_id);
       next.revision++;
       refreshList = true;
       break;
     case 'turn.started': {
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
-      Object.assign(next, { turn, running: true, runningVersion: next.version, error: '', prompt: received ? previous.prompt : undefined,
-        messages: [], approvals: [] });
+      setRunning(next, true);
+      Object.assign(next, emptyTurn, { turn, prompt: received ? previous.prompt : undefined, approvals: [] });
       break;
     }
     case 'turn.approval_required':
@@ -487,10 +482,10 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
     case 'turn.failed':
     case 'turn.completed':
       if (turn && next.turn && turn !== next.turn) break;
-      next.running = false;
-      next.runningVersion = next.version;
+      if (turn) next.turn = turn;
+      setRunning(next, false);
       next.approvals = [];
-      next.error = event.type === 'turn.failed' ? statusError(p) : '';
+      next.error = type === 'turn.failed' ? statusError(p) : '';
       if (isText(p.text) && p.text && next.messages.length <= 1) next.messages = [{ id: next.messages[0]?.id ?? 'stream', text: p.text }];
       next.revision++;
       refreshList = true;
@@ -499,7 +494,7 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
   putThread(key, next, refreshList ? target : undefined);
 }
 
-async function recoverThreads(signal: AbortSignal) {
+async function recoverThreads(signal: AbortSignal, continuous = false) {
   if (signal.aborted) return;
   const epoch = current.epoch;
   const reset = snapshotFloor = ++version;
@@ -509,7 +504,9 @@ async function recoverThreads(signal: AbortSignal) {
   if (selected.adapter && selected.thread) reads.add(threadKey(selected, selected.thread));
   for (const [key, row] of current.threads) {
     if (!row.redirect && (row.running || row.approvals.length)) reads.add(key);
-    threads.set(key, { ...row, version: reset, messages: [], artifacts: [], error: '' });
+    // After a cursor reset the next frame can belong to a different turn.
+    const stream = continuous && row.running && row.turn ? { messages: [] } : resetTurn;
+    threads.set(key, { ...row, ...stream, version: reset, artifacts: [] });
   }
   update({ threads, runningLists: new Map(), recovery: current.recovery + 1 });
   const queue = reads.values();
@@ -541,7 +538,7 @@ export function connectEvents(epoch: number) {
   const close = watchEvents((event, replay) => {
     if (!active()) return;
     const { type, node_id: node, adapter_id: adapter, thread_id: thread } = event;
-    if (deferredEvents.includes(type)) {
+    if (type.startsWith('drop.')) {
       for (const listener of deferredListeners) listener(event);
       return;
     }
@@ -580,12 +577,12 @@ export function connectEvents(epoch: number) {
       if (++disconnects === 3) void recoverSession();
     }
     update({ connection: live ? 'live' : 'offline' });
-  }, async signal => {
-    if (!active()) return undefined;
+  }, async (signal, continuous) => {
+    if (!active()) return;
     const mesh = await refreshMesh(signal);
     if (!active() || signal.aborted) return;
     if (!mesh) throw new Error(t('meshFailed'));
-    await recoverThreads(signal);
+    await recoverThreads(signal, continuous);
     return mesh.event_cursor;
   }, current.mesh?.event_cursor);
   return () => { close(); abort.abort(); clearDeltas(); };
@@ -598,35 +595,40 @@ export async function refreshThread(target: AgentTarget, id: string, epoch: numb
   if (!signal.aborted && current.nodes.some(node => node.id === target.node)) saveDetail(threadKey(target, id), detail, readAt, epoch);
 }
 
-export function saveDetail(key: string, detail: ThreadDetail, readAt: number, epoch: number) {
+export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt: number, epoch: number) {
   if (epoch !== current.epoch || readAt < snapshotFloor) return;
   flushDeltas();
   const old = getThreadState(current, key);
   if (readAt < (old.detailVersion ?? 0)) return;
-  const fresh = old.version <= readAt;
-  const pending = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
-  const approvals = fresh ? pending : old.approvals;
-  const hasRunning = fresh && detail.running !== undefined && readAt >= (old.runningVersion ?? 0);
-  putThread(key, { ...old, detail, detailVersion: readAt, turnSeq: detail.turn_seq,
-    ...(hasRunning ? { running: detail.running, runningVersion: readAt } : {}), approvals });
+  const next = { ...old, detail, detailVersion: readAt, turnSeq: detail?.turn_seq };
+  if (detail && old.version <= readAt) {
+    next.approvals = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
+    if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
+      // Even a continuous replay can start behind the newly read snapshot.
+      if (snapshotFloor && old.version === snapshotFloor && old.turnSeq !== next.turnSeq) Object.assign(next, resetTurn);
+      setRunning(next, detail.running, readAt);
+    }
+  }
+  putThread(key, next);
 }
 
 export function eventVersion() { flushDeltas(); return ++version; }
 
-export function saveReceipt(target: AgentTarget, receipt: TurnReceipt, prompt: string, request: string, startedAfter: number) {
+export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, turn_seq }: TurnReceipt, prompt: string, request: string, startedAfter: number) {
   flushDeltas();
-  const id = getThreadState(current, threadKey(target, receipt.thread_id)).redirect ?? receipt.thread_id;
+  const id = getThreadState(current, threadKey(target, thread_id)).redirect ?? thread_id;
   const key = threadKey(target, id);
   const old = getThreadState(current, key);
-  const newer = old.version > startedAfter;
-  const running = !/^(completed|failed|cancelled|canceled|interrupted)$/i.test(receipt.status);
-  const keepRunning = old.running !== undefined && (newer || (old.runningVersion ?? 0) > startedAfter);
-  putThread(key, { ...old, prompt, request, turn: receipt.turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1,
-    ...(keepRunning ? {} : { running, runningVersion: ++version }),
-    ...(receipt.turn_seq === undefined ? {} : { turnSeq: receipt.turn_seq, detailVersion: ++version,
-      ...(old.detail ? { detail: { ...old.detail, turn_seq: receipt.turn_seq } } : {}) }),
-    ...(newer ? {} : { messages: [], error: '' }),
-  }, target);
+  const newer = old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter;
+  const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request,
+    turn: turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1 };
+  if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|cancell?ed|interrupted)$/i.test(status), ++version);
+  if (turn_seq !== undefined) {
+    next.turnSeq = turn_seq;
+    next.detailVersion = ++version;
+    if (old.detail) next.detail = { ...old.detail, turn_seq };
+  }
+  putThread(key, next, target);
   return id;
 }
 

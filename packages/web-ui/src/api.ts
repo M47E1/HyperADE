@@ -8,8 +8,9 @@ export function errorText(error: unknown) {
   return error instanceof Error ? error.message : t('requestFailed');
 }
 
+type ErrorBody = { message?: unknown; error?: unknown; dirty_paths?: string[]; pre_restore_seq?: number };
 export class ApiError extends Error {
-  constructor(readonly status: number, readonly detail: string | undefined, readonly code?: unknown) {
+  constructor(readonly status: number, readonly detail: string | undefined, readonly code?: unknown, readonly data?: ErrorBody) {
     super(detail ?? t('httpError', { status }));
   }
 }
@@ -37,7 +38,7 @@ async function fetchApiResponse(path: string, init: RequestInit = {}, accept = '
     ...init, headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
   });
   if (!response.ok) {
-    const body = await response.json().catch(() => null) as { message?: unknown; error?: unknown } | null;
+    const body = await response.json().catch(() => undefined) as ErrorBody | undefined;
     const message = body?.message ?? body?.error;
     // Only retry the Hub's pre-dispatch auth denial, not an ambiguous failure or a consumed stream.
     if (retry && response.status === 401 && body?.error === 'authentication_required' &&
@@ -45,7 +46,7 @@ async function fetchApiResponse(path: string, init: RequestInit = {}, accept = '
       init.signal?.throwIfAborted();
       return fetchApiResponse(path, init, accept, false);
     }
-    throw new ApiError(response.status, typeof message === 'string' ? message : undefined, body?.error);
+    throw new ApiError(response.status, typeof message === 'string' ? message : undefined, body?.error, body);
   }
   return response;
 }
@@ -107,13 +108,10 @@ export const readThread = (target: AgentTarget, id: string, signal?: AbortSignal
 export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | 'stop', text?: string, expected_turn_seq?: number) =>
   post<void>(`${threadPath(target, id)}/${action}`, { text, expected_turn_seq });
 
-// Consume the cursor for these, but leave the plain-text thread state alone.
-export const deferredEvents: readonly AgentEventType[] = [
-  'turn.block', 'turn.metrics', 'turn.checkpoint', 'drop.clip_added', 'drop.outbox_updated',
-];
+export const frameEvents: readonly AgentEventType[] = ['turn.delta', 'turn.block', 'turn.metrics', 'turn.checkpoint'];
 const eventTypes = [
-  ...deferredEvents, 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
-  'thread.updated', 'turn.started', 'turn.delta',
+  'drop.clip_added', 'drop.outbox_updated', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
+  'thread.updated', 'turn.started', ...frameEvents,
   'turn.approval_required', 'turn.artifact', 'turn.completed', 'turn.failed',
 ] as const satisfies readonly AgentEventType[];
 const cursorOf = (n?: number | void) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
@@ -169,7 +167,7 @@ async function streamEvents(
 
 export function watchEvents(
   receive: (event: AgentEvent, replay: boolean) => void, connected: (live: boolean) => void,
-  recover: (signal: AbortSignal) => Promise<number | undefined | void>, since?: number,
+  recover: (signal: AbortSignal, continuous: boolean) => Promise<number | undefined | void>, since?: number,
 ) {
   let active: AbortController | undefined;
   let retry: ReturnType<typeof setTimeout> | undefined;
@@ -188,7 +186,7 @@ export function watchEvents(
     watchdog();
     try {
       if (reconnecting) {
-        const recovered = await recover(attempt.signal);
+        const recovered = await recover(attempt.signal, cursor !== undefined);
         cursor ??= cursorOf(recovered);
       }
       attempt.signal.throwIfAborted();

@@ -1,0 +1,107 @@
+import { useEffect, useState } from 'preact/hooks';
+import { ApiError, errorText } from '../api';
+import { deleteWorktree, readWorktrees, type GitAction, type Worktree } from '../commanderOpsApi';
+import { t, translationFailed } from '../i18n';
+import { readGitSummary } from '../routeApi';
+import type { AgentTarget } from '../types';
+import { Modal, Notice } from '../ui';
+
+const preference = 'hyperade:isolated-worktree';
+export function useIsolation() {
+  const [isolated, setIsolated] = useState(() => {
+    try { return localStorage.getItem(preference) !== 'false'; }
+    catch { return true; }
+  });
+  return [isolated, (enabled: boolean) => {
+    setIsolated(enabled);
+    try { localStorage.setItem(preference, String(enabled)); } catch { /* Session only. */ }
+  }] as const;
+}
+
+type Repository = { id: string; git: boolean; unborn?: boolean; tree?: Worktree; error?: string };
+
+export function isolationHint(id: string, repo?: Repository) {
+  if (!id) return t('chooseIsolationTarget');
+  if (!repo) return t('checkingRepo');
+  if (repo.error) return t('repoCheckFailed', { error: repo.error });
+  return repo.unborn ? t('initialCommit') : '';
+}
+
+export function useRepository(target: AgentTarget, id: string, recovery: number, path?: string) {
+  const [repo, setRepo] = useState<Repository>();
+  const [retry, setRetry] = useState(0);
+  useEffect(() => {
+    if (!id) return;
+    const abort = new AbortController();
+    const { signal } = abort;
+    setRepo(undefined);
+    void readGitSummary(target, id, AbortSignal.any([signal, AbortSignal.timeout(10_000)])).then(async summary => {
+      if (signal.aborted) return;
+      if (!summary.git_available || typeof summary.is_git_repo !== 'boolean') throw new Error(t('gitUnavailable'));
+      const git = summary.is_git_repo;
+      setRepo({ id, git, unborn: summary.unborn });
+      if (!git || summary.unborn || !summary.branch?.startsWith('hyperade/')) return;
+      // A branch name alone does not prove this is a managed checkout.
+      const entries = await readWorktrees(target, id, signal);
+      const tree = entries.find(row => row.is_hyperade && row.branch === summary.branch && (!path || row.path === path));
+      if (!signal.aborted && tree) setRepo({ id, git, tree });
+    }).catch(error => {
+      if (!signal.aborted) setRepo(current => current ?? { id, git: false, error: errorText(error) });
+    });
+    return () => abort.abort();
+  }, [target, id, recovery, path, retry]);
+  return [repo?.id === id ? repo : undefined, () => setRetry(n => n + 1)] as const;
+}
+
+export function WorktreeBadge({ target, workspace, tree, disabled, busy, run, removed }: {
+  target: AgentTarget; workspace: string; tree: Worktree; disabled: boolean; busy: boolean; run: GitAction;
+  removed: (notice: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [dirty, setDirty] = useState<string[]>();
+  const [dropBranch, setDropBranch] = useState(false);
+  const [error, setError] = useState('');
+  const close = () => { setOpen(false); setDirty(undefined); setDropBranch(false); setError(''); };
+  const clean = () => run(async () => {
+    setError('');
+    try {
+      const result = await deleteWorktree(target, workspace, tree.task_id, !!dirty, dropBranch);
+      if (!result?.ok) throw new Error(t('worktreeAck'));
+      close();
+      const notices = [];
+      if (dropBranch && !result.branch_deleted) notices.push(t('branchKept', { branch: tree.branch }));
+      if (result.checkpoint_cleanup_pending) notices.push(t('cleanupPending'));
+      removed(notices.join(' '));
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'dirty_worktree' && err.data?.dirty_paths?.length) {
+        setDirty(err.data.dirty_paths.slice(0, 50));
+        return;
+      }
+      throw err;
+    }
+  }, setError);
+
+  return <>
+    <span class="cmd-tree">
+      <code title={tree.branch}>{tree.branch}</code>
+      <button type="button" disabled={disabled} onClick={() => setOpen(true)}>{t('cleanTree')}</button>
+    </span>
+    {open && <Modal title={t('cleanTreeTitle', { branch: tree.branch })} close={close} busy={busy}>
+      <div class="stack cmd-tree-confirm">
+        {dirty ? <>
+          <p>{t('dirtyTree')}</p>
+          <pre tabIndex={0}>{dirty.join('\n')}</pre>
+        </> : <p>{t('cleanTreeHint')}</p>}
+        <label class="row"><input type="checkbox" checked={dropBranch} disabled={busy || !!dirty}
+          onChange={e => setDropBranch(e.currentTarget.checked)}/>{t('deleteMerged')}</label>
+        {error && <Notice error>{error}</Notice>}
+        <div class="row wrap">
+          <button type="button" disabled={busy} onClick={close}>{t('cancel')}</button>
+          <button type="button" key={dirty ? 'force' : 'clean'} disabled={disabled || translationFailed('commander')} onClick={clean}>
+            {dirty ? t('forceTree') : t('cleanTree')}
+          </button>
+        </div>
+      </div>
+    </Modal>}
+  </>;
+}

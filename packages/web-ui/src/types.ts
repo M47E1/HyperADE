@@ -154,7 +154,15 @@ export interface Discovery { peers: DiscoveredPeer[]; self?: { tailscale_ip: str
 export interface PairRequest { code: string; tailscale_ip: string; port: number; mutual?: boolean }
 export interface PairResponse { paired: boolean; peer?: MeshPeer; transport?: 'loopback' | 'lan' | 'tailscale'; mutual?: boolean; host_confirmed?: boolean; error?: string }
 export interface UnpairResponse { unpaired: boolean; node_id: string; remote_revoked: boolean }
-export interface Workspace { id: string; name: string }
+export interface Workspace { id: string; name: string; path?: string }
+export interface Checkpoint {
+  seq: number;
+  kind: 'before' | 'after' | 'pre_restore';
+  turn_id?: string;
+  files_changed: number;
+  additions: number;
+  deletions: number;
+}
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
 export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
