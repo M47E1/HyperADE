@@ -24,7 +24,9 @@ import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
+from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
+from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
@@ -267,6 +269,7 @@ class NodeApp(AgentManagement):
                 raise DropError(400, "Unsafe receive directory")
             self.drop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
+        self.outbox = Outbox(self.data_dir / "outbox", self.drop_dir, sensitive_segment=sensitive_segment)
         self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
         self._discovery_lock = RLock()
@@ -923,7 +926,7 @@ class NodeApp(AgentManagement):
         if self.extensions is not None:
             self.extensions.close()
         if self._drops is not None:
-            self._drops.reap(closing=True)
+            self._drops.close()
         for adapter in adapters:
             try:
                 adapter.close()

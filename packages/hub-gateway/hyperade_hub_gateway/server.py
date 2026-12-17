@@ -15,6 +15,7 @@ from xml.etree.ElementTree import ParseError
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, ChunkInput, DropError
+from hyperade_drop.protocol import NODE_ID, SHARE_ID, DownloadBody
 from hyperade_loopback_auth import (
     HEADER_NONCE,
     HEADER_PROOF,
@@ -40,10 +41,12 @@ from .gateway import AGENT_MANAGEMENT, WORKTREE_ROUTE
 from .local import chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
+from .gateway import CLIP_LIMIT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 UPDATE = "/api/system/update/"
+_DELETE_ROUTE = re.compile(rf"/api/(?:drop/clips|nodes/{NODE_ID.pattern}/drop/outbox)/{SHARE_ID.pattern}")
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
@@ -164,19 +167,31 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, result):
         status, headers, data = result
-        if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
-            headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
-            headers["Cache-Control"] = "private, no-store"
-        self.send_response(status)
-        for k, v in headers.items():
-            self.send_header(k, v)
-        if status != 304:
-            self.send_header("Content-Length", str(len(data)))
-        if self.close_connection:
-            self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command != "HEAD" and status != 304:
-            self.wfile.write(data)
+        streaming = isinstance(data, DownloadBody)
+        try:
+            if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
+                headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
+                headers["Cache-Control"] = "private, no-store"
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            if status != 304:
+                self.send_header("Content-Length", str(data.length if streaming else len(data)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command != "HEAD" and status != 304:
+                if streaming:
+                    data.write_to(self.wfile)
+                else:
+                    self.wfile.write(data)
+        except (OSError, http.client.HTTPException):
+            if not streaming:
+                raise
+            self.close_connection = True  # Headers may already have reached the browser.
+        finally:
+            if streaming:
+                data.close()
 
     def _deny(self, status, error):
         self.close_connection = True
@@ -272,12 +287,13 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
+    def _forwarded(self):
+        return any(key.lower().startswith(("cf-", "x-forwarded-", "x-tailscale-", "tailscale-user"))
+                   or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers)
+
     def _update_local(self, peer):
         srv = self.server
-        if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode:
-            return False
-        if any(key.lower().startswith(("cf-", "x-forwarded-", "x-tailscale-", "tailscale-user"))
-               or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers):
+        if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode or self._forwarded():
             return False
         host = self._one("Host", "").lower()
         bound = srv.server_address[0]
@@ -385,9 +401,12 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
-            if self.command == "DELETE" and not re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}"
-                                                              r"/agents/[^/]+/worktrees/[^/]+", path):
-                return self._deny(404, "not_found")
+            if self.command == "DELETE":
+                worktree_del = re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}"
+                                            r"/agents/[^/]+/worktrees/[^/]+", path)
+                drop_del = not url.query and _DELETE_ROUTE.fullmatch(url.path)
+                if not (worktree_del or drop_del):
+                    return self._deny(404, "not_found")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
             peer = self._ingress(hub)
@@ -661,27 +680,48 @@ class Handler(BaseHTTPRequestHandler):
             if WORKTREE_ROUTE.fullmatch(suffix) and extension_query(url.query).get("force") == "1":
                 # A paired Hub can forward trusted desktop requests. Phone and
                 # Access ingress may use clean delete but never force removal.
-                proxied = any(key.lower().startswith(("cf-", "x-forwarded-"))
-                              or key.lower() in ("forwarded", "via", "x-real-ip") for key in self.headers)
-                if not owner_on_loopback or self.server.borrowed or proxied or self._one("Sec-CH-UA-Mobile") == "?1":
+                if not owner_on_loopback or self.server.borrowed or self._forwarded() or self._one("Sec-CH-UA-Mobile") == "?1":
                     return self._deny(403, "worktree_force_local_only")
+        if not url.query and path == "/api/drop/clips":
+            if method == "GET":
+                return self._send(reply(hub.drop_clips()))
+            if method == "POST":
+                self._require_json()
+                # A UTF-8 byte can occupy up to six bytes as an escaped JSON character.
+                return self._send(reply(hub.drop_add_clip(object_body(self._body(6 * CLIP_LIMIT + 4096))), 201))
+        if not url.query and method == "DELETE" and path.startswith("/api/drop/clips/"):
+            key = path.removeprefix("/api/drop/clips/")
+            if SHARE_ID.fullmatch(key):
+                return self._send(reply(hub.drop_delete_clip(key)))
         node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
         try:
-            result = self._forward(node, method, target)
+            trusted_drop = owner_on_loopback and not self.server.borrowed and not self._forwarded()
+            result = self._forward(node, method, target, trusted_drop=trusted_drop)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             if isinstance(node, RemoteNode):
                 return self._deny(502, "invalid_node_response")
             raise ValueError("Invalid node request") from exc
+        if 200 <= result[0] < 300 and target.startswith(PREFIX + "/drop/outbox/"):
+            hub.drop_outbox_changed(path.split("/")[3], "share" if method == "POST" else "revoke")
         return self._send(result)
 
-    def _forward(self, node, method, target):
+    def _forward(self, node, method, target, *, trusted_drop=False):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if path == PREFIX + "/drop/outbox/share":
+            self._require_json()
+            body = self._body(DEFAULT_MAX_JSON_BYTES)
+            if object_body(body).get("source") == "drop" and not trusted_drop:
+                raise DropError(403, "Sharing received files requires a trusted local session")
+            return node.request(method, target, headers, body)
+        if path.startswith(PREFIX + "/drop/download/"):
+            value = self._one("Range")
+            return node.request(method, target, {"Range": value} if value is not None else {}, None)
         if AGENT_MANAGEMENT.fullmatch(path.removeprefix(PREFIX)):
             if method == "POST" and self._length():
                 self._require_json()

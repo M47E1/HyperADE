@@ -13,6 +13,7 @@ TEMP_PREFIX = ".hyperade-drop-"
 BLOCKED_EXTENSIONS = frozenset({".lnk", ".url", ".scf", ".pif"})
 HEADER_SESSION = "X-HyperADE-Drop-Session"
 HEADER_OFFSET = "X-HyperADE-Drop-Offset"
+SHARE_ID = re.compile(r"[a-f0-9]{32}")
 
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -25,6 +26,40 @@ class DropError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def range_bounds(value, size):
+    """Return (start, exclusive end) for one HTTP byte range."""
+    if value is None:
+        return 0, size
+    match = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", value, re.I)
+    if match and size:
+        first, last = match.groups()
+        if first:
+            start = int(first)
+            end = min(size, int(last) + 1) if last else size
+            if start < end:
+                return start, end
+        elif last and int(last):
+            return max(0, size - int(last)), size
+    raise DropError(416, "Invalid or unsatisfiable byte range")
+
+
+class DownloadBody:
+    """A length-delimited stream whose owner must call close(), even on disconnect."""
+
+    def __init__(self, length, read, close):
+        self.length, self.read, self.close = length, read, close
+
+    def write_to(self, output):
+        left = self.length
+        while left:
+            count = min(left, BUFFER_SIZE)
+            data = self.read(count)
+            if not 0 < len(data) <= count:
+                raise OSError("Incomplete download")
+            output.write(data)
+            left -= len(data)
 
 
 def reserved(name: str) -> bool:

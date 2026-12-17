@@ -180,6 +180,18 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                 return 200, out, data
             case "GET", ["drop", "recent"]:
                 return json_reply(200, app.drop_recent())
+            case "GET", ["drop", "outbox"]:
+                app._drop_store()
+                return json_reply(200, app.outbox.list())
+            case "POST", ["drop", "outbox", "share"]:
+                app._drop_store()
+                return json_reply(201, app.outbox.share(json_body(body)))
+            case "DELETE", ["drop", "outbox", share_id]:
+                app._drop_store()
+                return json_reply(200, app.outbox.revoke(share_id))
+            case "GET", ["drop", "download", share_id]:
+                app._drop_store()
+                return app.outbox.download(share_id, headers.get("Range"))
             case "POST", ["drop", ("handoff" | "read") as action]:
                 payload = json_body(body)
                 if payload.keys() != {"filename"}:
