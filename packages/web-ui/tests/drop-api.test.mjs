@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiUrl } from './load.mjs';
+import { apiUrl, moduleUrl } from './load.mjs';
 
-const { uploadInChunks, DropInterrupted, DROP_CANCEL } = await import(apiUrl);
+const { uploadInChunks, DropInterrupted, DROP_CANCEL } = await import(await moduleUrl('dropApi.ts', { './api': apiUrl }));
 const file = new File(['abcdef'], 'sample.txt');
 const id = 'ab'.repeat(16);
 const node = 'desk';
@@ -79,7 +79,7 @@ test('lost finish receipt is uncertain, never auto-cancels or returns success', 
     throw new TypeError('finish reply lost');
   });
   await assert.rejects(uploadInChunks(node, file, new AbortController().signal, () => {}, id), error =>
-    !(error instanceof DropInterrupted) && /未确认/.test(error.message));
+    !(error instanceof DropInterrupted) && /completion unconfirmed/.test(error.message));
   assert.deepEqual(calls, ['status', 'finish']);
 });
 

@@ -1,6 +1,8 @@
+import { t as tx, rich as richScope, useScope } from '../i18n/commander';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { answerApproval, createWorkspace, errorText, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../api';
+import { errorText, MAX_MEDIA_SIZE, turnConflict } from '../api';
+import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, readAgent, readModels, readThreads, readWorkspaces, startTurn, uploadMedia } from '../commanderApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { Sparkles, Square, X } from '../icons';
 import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Paperclip, Plus, RefreshCw, Search } from '../IconsExtra';
@@ -42,7 +44,7 @@ function relativeTime(iso?: string) {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '';
   const m = Math.max(0, (Date.now() - ts) / 60000);
-  return m < 1 ? '刚刚' : m < 60 ? Math.floor(m) + '分钟前' : m < 1440 ? Math.floor(m / 60) + '小时前' : Math.floor(m / 1440) + '天前';
+  return m < 1 ? tx('cmd.timeJustNow') : m < 60 ? tx('cmd.timeMinutesAgo', { n: Math.floor(m) }) : m < 1440 ? tx('cmd.timeHoursAgo', { n: Math.floor(m / 60) }) : tx('cmd.timeDaysAgo', { n: Math.floor(m / 1440) });
 }
 
 const shortAdapter = (id: string, displayName?: string) =>
@@ -51,49 +53,49 @@ const shortAdapter = (id: string, displayName?: string) =>
 const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20).toFixed(1)} MiB`
   : bytes >= 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${bytes} B`;
 
-const MessageRow = memo(({ role, text, target, label, preview, streaming }: Pick<Message, 'role' | 'text'> & {
-  target: AgentTarget; label: string; streaming: boolean; preview: (url: string, label: string) => void;
+const MessageRow = memo(({ role, text, target, author, preview, streaming }: Pick<Message, 'role' | 'text'> & {
+  target: AgentTarget; author: string; streaming: boolean; preview: (url: string, label: string) => void;
 }) => <article data-role={role}>
   {role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
-  <div class="msg-body"><span class="message-author">{role === 'user' ? '你' : role === 'system' ? '系统' : label}</span>
+  <div class="msg-body"><span class="message-author">{author}</span>
     {role === 'assistant' ? <ReplyReader text={text} node={target.node} preview={preview} streaming={streaming}/> : <div class="prose-line">{text}</div>}</div>
 </article>);
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
   const command = Array.isArray(approval.command) ? approval.command.join(' ') : approval.command;
-  const title = input ? '代理询问' : approval.method === 'item/commandExecution/requestApproval' ? '执行命令'
-    : approval.method === 'item/fileChange/requestApproval' ? '修改文件' : '审批请求';
+  const title = input ? tx('cmd.approvalQuestion') : approval.method === 'item/commandExecution/requestApproval' ? tx('cmd.approvalCommand')
+    : approval.method === 'item/fileChange/requestApproval' ? tx('cmd.approvalFileChange') : tx('cmd.approvalRequest');
   return <form class="approval stack" onSubmit={event => {
     event.preventDefault();
     if (!input || !approval.questions?.length) return;
     const values = new FormData(event.currentTarget);
     answer(Object.fromEntries(approval.questions.map(q => [q.id, { answers: [String(values.get(q.id) ?? '')] }])));
   }}>
-    <div class="row wrap"><span class="badge warning">等待你的决定</span><strong>{title}</strong></div>
+    <div class="row wrap"><span class="badge warning">{tx('cmd.approvalPending')}</span><strong>{title}</strong></div>
     {typeof approval.summary === 'string' && <p>{approval.summary}</p>}
     {approval.reason && <p>{approval.reason}</p>}
     {approval.message && <p>{approval.message}</p>}
     {command && <pre><code>{command}</code></pre>}
-    {approval.cwd && <p class="muted">工作目录：{approval.cwd}</p>}
-    {approval.grantRoot && <p class="muted">请求范围：{approval.grantRoot}</p>}
+    {approval.cwd && <p class="muted">{tx('cmd.approvalCwd', { cwd: approval.cwd })}</p>}
+    {approval.grantRoot && <p class="muted">{tx('cmd.approvalGrantRoot', { root: approval.grantRoot })}</p>}
     {input ? <>
       {approval.questions?.map(question => <label class="field" key={question.id}>
         <span>{question.question || question.header || question.id}</span>
         {question.options?.length && !question.isOther ? <select name={question.id} required defaultValue="" disabled={busy}>
-          <option value="" disabled>请选择</option>
+          <option value="" disabled>{tx('cmd.selectPlaceholder')}</option>
           {question.options.map(option => <option key={option.label} value={option.label}>{option.label}{option.description ? ` — ${option.description}` : ''}</option>)}
         </select> : <input required name={question.id} type={question.isSecret ? 'password' : 'text'} disabled={busy}
           autoComplete="off" placeholder={question.options?.map(option => option.label).join(' / ')}/>}
       </label>)}
-      <button type="submit" class="primary" disabled={busy || !approval.questions?.length}>提交回答</button>
+      <button type="submit" class="primary" disabled={busy || !approval.questions?.length}>{tx('cmd.submitAnswer')}</button>
     </> : <div class="row wrap">
       {Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
         typeof option?.optionId === 'string' && option.optionId && <button type="button" key={option.optionId}
           class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
           onClick={() => answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
-        <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>{confirm ? '是' : '仅批准本次'}</button>
-        <button type="button" disabled={busy} onClick={() => answer('decline')}>{confirm ? '否' : '拒绝'}</button>
+        <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>{confirm ? tx('cmd.confirmYes') : tx('cmd.approveOnce')}</button>
+        <button type="button" disabled={busy} onClick={() => answer('decline')}>{confirm ? tx('cmd.confirmNo') : tx('cmd.decline')}</button>
       </>}
     </div>}
   </form>;
@@ -327,7 +329,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setMedia(old => {
         const base = old?.scope === scope ? old.rows : [];
         const merged = [...base, ...incoming.filter(item => !base.some(b => b.media_id === item.media_id))];
-        if (merged.length > MAX_MEDIA_COUNT) setMediaError(`每轮最多附带 ${MAX_MEDIA_COUNT} 个文件，超出部分未加入。`);
+        if (merged.length > MAX_MEDIA_COUNT) setMediaError(tx('cmd.errMediaLimitTrimmed', { max: MAX_MEDIA_COUNT }));
         return { scope, rows: merged.slice(0, MAX_MEDIA_COUNT) };
       });
     };
@@ -343,7 +345,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   async function syncAfterControl() {
     if (!thread) return;
     try { await refreshThread(target, thread, epoch, AbortSignal.timeout(10_000)); }
-    catch (error) { if (isCurrent()) setDetailError(`未能同步最新会话：${errorText(error)}`); }
+    catch (error) { if (isCurrent()) setDetailError(tx('cmd.errSyncDetail', { error: errorText(error) })); }
   }
 
   function setModelChoice(next: ModelChoice) {
@@ -364,12 +366,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (blocked || lock.current || !isCurrent()) return;
     const values = new FormData(form);
     const name = String(values.get('name') ?? '');
-    if (!name.trim()) { setProjectError('请输入项目名称。'); return; }
+    if (!name.trim()) { setProjectError(tx('cmd.errProjectNameRequired')); return; }
     const parent_id = String(values.get('parent') ?? '') || undefined;
     setProjectError('');
     void act('project', async () => {
       const workspace = await createWorkspace(target, { name, parent_id, git_init: values.has('gitInit') });
-      if (!workspace?.id) throw new Error('未收到有效的项目回执。');
+      if (!workspace?.id) throw new Error(tx('cmd.errInvalidProjectReceipt'));
       if (!isCurrent()) return;
       setWorkspaces(rows => [...rows.filter(row => row.id !== workspace.id), workspace]);
       refreshWorkspaces();
@@ -380,8 +382,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   async function addFiles(files: File[]) {
     if (!files.length || !canAttach || lock.current || batch.current?.scope === scope || !isCurrent()) return;
-    if (attachments.length + files.length > MAX_MEDIA_COUNT) { setMediaError('每轮最多添加 8 个附件。'); return; }
-    if (files.some(file => file.size > MAX_MEDIA_SIZE)) { setMediaError('单个附件不能超过 25 MiB。'); return; }
+    if (attachments.length + files.length > MAX_MEDIA_COUNT) { setMediaError(tx('cmd.errMediaMaxCount', { max: MAX_MEDIA_COUNT })); return; }
+    if (files.some(file => file.size > MAX_MEDIA_SIZE)) { setMediaError(tx('cmd.errMediaMaxSize')); return; }
     const abort = new AbortController();
     batch.current?.abort.abort();
     const upload = batch.current = { scope, abort };
@@ -424,7 +426,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         const { id: request, seq } = retryId.current;
         const readAt = eventVersion();
         const receipt = await startTurn(target, { ...body, request_id: request, expected_turn_seq: seq });
-        if (!receipt?.thread_id) throw new Error('未收到有效的发送回执，重试将沿用同一请求编号。');
+        if (!receipt?.thread_id) throw new Error(tx('cmd.errInvalidSendReceipt'));
         if (getState().epoch !== epoch) return;
         const id = saveReceipt(target, receipt, prompt, request, readAt);
         if (supportsModels && modelRefresh === 0) setModelRefresh(1);
@@ -443,13 +445,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     return <button key={row.id} type="button" class="cmd-row" disabled={Boolean(busy)}
       aria-current={row.id === thread ? 'true' : undefined} onClick={() => choose(row.id)}>
       <span class="cmd-row-top">
-        <strong>{row.title || '未命名会话'}</strong>
-        {row.running && <small class="cmd-row-running"><i aria-hidden="true"/>运行中</small>}
+        <strong>{row.title || tx('cmd.untitledThread')}</strong>
+        {row.running && <small class="cmd-row-running"><i aria-hidden="true"/>{tx('cmd.statusRunning')}</small>}
         <small>{relativeTime(row.updated_at)}</small>
       </span>
       <span class="cmd-row-sub">
         {projectTag && <em class="cmd-proj-tag">{projectTag}</em>}
-        <span class="cmd-row-preview">{row.preview || '打开查看对话'}</span>
+        <span class="cmd-row-preview">{row.preview || tx('cmd.openToView')}</span>
       </span>
     </button>;
   };
@@ -470,15 +472,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               {node.compute?.vram_total_mb ? `${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}% VRAM` : 'GPU'}
               {node.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''}
             </span>}
-            <RefreshButton className="cmd-icon-btn" aria-label="刷新线程" title="只读刷新，不重发消息"
+            <RefreshButton className="cmd-icon-btn" aria-label={tx('cmd.refreshThreads')} title={tx('cmd.refreshThreadsTitle')}
               onClick={() => setListRefresh(v => v + 1)}><RefreshCw size={15}/></RefreshButton>
           </div>
         </div>
         <header class="cmd-heading">
           <div class="cmd-switches" ref={switches}>
             <div class="cmd-switch-group">
-              <span class="cmd-switch-label" aria-hidden="true">引擎</span>
-              {node.adapters.length <= 3 ? <SegmentedSwitch kind="engine" label="指挥引擎" accent={accent}
+              <span class="cmd-switch-label" aria-hidden="true">{tx('cmd.engine')}</span>
+              {node.adapters.length <= 3 ? <SegmentedSwitch kind="engine" label={tx('cmd.commandEngine')} accent={accent}
                 active={Math.max(0, node.adapters.findIndex(entry => entry.id === target.adapter))} count={node.adapters.length}>
                 {node.adapters.map(({ id, display_name }) => {
                   const name = shortAdapter(id, display_name);
@@ -487,7 +489,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                     <span>{name}</span>
                   </button>;
                 })}
-              </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label="指挥引擎">
+              </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label={tx('cmd.commandEngine')}>
                 {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
                   data-online={online !== false} aria-pressed={id === target.adapter}
                   onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
@@ -497,10 +499,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <button type="button" class="cmd-slot-add" disabled={demo || offline} onClick={onManage}>+ Agent</button>
             </div>
             <div class="cmd-switch-group cmd-host-row">
-              <span class="cmd-switch-label" aria-hidden="true">机器</span>
+              <span class="cmd-switch-label" aria-hidden="true">{tx('cmd.host')}</span>
               {roster.length === 1 ? <span class="cmd-host-single" aria-current="true" data-online={nodeIsOnline(node)} title={node.name}>
                 <i aria-hidden="true"/><span>{node.name}</span>
-              </span> : roster.length === 2 ? <SegmentedSwitch kind="host" label="指挥设备"
+              </span> : roster.length === 2 ? <SegmentedSwitch kind="host" label={tx('cmd.commandHost')}
                 active={Math.max(0, roster.indexOf(node))} count={roster.length}>
                 {roster.map(row => <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
                   onClick={() => {
@@ -509,7 +511,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                       ?? row.adapters.find(entry => entry.online !== false) ?? row.adapters[0];
                     selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
                   }} title={row.name}><i aria-hidden="true"/><span>{row.name}</span></button>)}
-              </SegmentedSwitch> : <div class="cmd-pill-strip is-host" role="group" aria-label="指挥设备">
+              </SegmentedSwitch> : <div class="cmd-pill-strip is-host" role="group" aria-label={tx('cmd.commandHost')}>
                 {roster.map(row => {
                   const hasAlert = [...allThreads.entries()].some(([k, t]) => !t.redirect && t.approvals.length > 0 && k.startsWith(`["${row.id}",`));
                   return <button key={row.id} type="button" data-online={nodeIsOnline(row)} aria-pressed={row.id === node.id}
@@ -520,43 +522,43 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                       selectCommander({ node: row.id, adapter: next.id, workspace: '', thread: '' });
                     }}>
                     <i aria-hidden="true"/>{row.name}
-                    {hasAlert && <b class="cmd-pill-alert" aria-label="待审批"/>}
+                    {hasAlert && <b class="cmd-pill-alert" aria-label={tx('cmd.pendingApproval')}/>}
                   </button>;
                 })}
-                {computeOnly.map(row => <span key={row.id} class="cmd-compute-tag" title={`${row.name} 仅提供算力，不支持代理对话`}>
-                  {row.name} · 仅算力
+                {computeOnly.map(row => <span key={row.id} class="cmd-compute-tag" title={tx('cmd.computeOnlyTitle', { name: row.name })}>
+                  {tx('cmd.computeOnlyTag', { name: row.name })}
                 </span>)}
               </div>}
-              <button type="button" class="cmd-slot-add cmd-add-host" title="接入新电脑或临时云算力" aria-label="接入设备：新电脑或临时云算力"
-                disabled={demo} onClick={onAddNode}><Plus size={12}/>{roster.length === 1 ? '接入设备' : '接入'}</button>
+              <button type="button" class="cmd-slot-add cmd-add-host" title={tx('cmd.addHostTitle')} aria-label={tx('cmd.addHostAria')}
+                disabled={demo} onClick={onAddNode}><Plus size={12}/>{roster.length === 1 ? tx('cmd.addDevice') : tx('cmd.addShort')}</button>
             </div>
           </div>
         </header>
         <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
           {!searchOpen
-            ? <button type="button" class="cmd-new" disabled={Boolean(busy)} onClick={() => choose('')}><Plus size={15}/><span>今天你要构筑什么吗</span></button>
+            ? <button type="button" class="cmd-new" disabled={Boolean(busy)} onClick={() => choose('')}><Plus size={15}/><span>{tx('cmd.newThreadPrompt')}</span></button>
             : <div class="cmd-search-wrap"><Search size={14} aria-hidden="true"/><input ref={searchInput} class="cmd-search" type="search"
-                aria-label="搜索线程" placeholder="搜索标题、项目或内容…" value={search}
+                aria-label={tx('cmd.searchThreads')} placeholder={tx('cmd.searchPlaceholder')} value={search}
                 onInput={e => setSearch(e.currentTarget.value)}
                 onKeyDown={e => { if (e.key === 'Escape') { setSearchOpen(false); setSearch(''); } }}/></div>}
-          <button type="button" class="cmd-find" aria-expanded={searchOpen} aria-label={searchOpen ? '关闭搜索' : '搜索线程'}
+          <button type="button" class="cmd-find" aria-expanded={searchOpen} aria-label={searchOpen ? tx('cmd.closeSearch') : tx('cmd.searchThreads')}
             onClick={() => { const next = !searchOpen; setSearchOpen(next); setSearch(''); if (next) requestAnimationFrame(() => searchInput.current?.focus()); }}>
             {searchOpen ? <X size={16}/> : <Search size={16}/>}
           </button>
         </div>
-        <div class="cmd-viewbar" role="group" aria-label="线程分组方式">
-          <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>最近活跃</button>
-          <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}><FolderKanban size={12}/>按项目</button>
-          {pendingCount > 0 && <span class="cmd-row-alert">待响应 {pendingCount}</span>}
-          <small>{listed?.length ?? 0} 条</small>
+        <div class="cmd-viewbar" role="group" aria-label={tx('cmd.groupByAria')}>
+          <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>{tx('cmd.groupRecent')}</button>
+          <button type="button" aria-pressed={byProject} onClick={() => setByProject(true)}><FolderKanban size={12}/>{tx('cmd.groupByProject')}</button>
+          {pendingCount > 0 && <span class="cmd-row-alert">{tx('cmd.pendingCount', { count: pendingCount })}</span>}
+          <small>{tx('cmd.threadCount', { count: listed?.length ?? 0 })}</small>
         </div>
         {workspaceError && <p class="cmd-live-err" role="status">{workspaceError}</p>}
         {listError && <p class="cmd-live-err" role="status">{listError}</p>}
         <div class="cmd-threads">
-          {!page && !listError && <p class="cmd-empty-list">正在读取会话…</p>}
-          {page && listed?.length === 0 && <p class="cmd-empty-list">{search ? '没有匹配的线程' : unavailable ? `${node.name} ${label} 当前离线` : '暂无线程，点击上方新建'}</p>}
+          {!page && !listError && <p class="cmd-empty-list">{tx('cmd.loadingThreads')}</p>}
+          {page && listed?.length === 0 && <p class="cmd-empty-list">{search ? tx('cmd.emptySearch') : unavailable ? tx('cmd.nodeOffline', { node: node.name, label }) : tx('cmd.emptyThreads')}</p>}
           {!byProject ? (listed ?? []).map(renderThreadRow) : groups.map(([gid, group]) => {
-            const title = wsName(gid) || (gid ? '其他项目' : '默认工作区');
+            const title = wsName(gid) || (gid ? tx('cmd.otherProject') : tx('cmd.defaultWorkspace'));
             const isClosed = Boolean(collapsed[gid]);
             return <div key={gid || '_default'} class="cmd-group">
               <div class="cmd-group-head">
@@ -566,17 +568,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <strong>{title}</strong>
                   <span>{group.length}</span>
                 </button>
-                <button type="button" class="cmd-group-new" aria-label={'在 ' + title + ' 新建线程'} title={'在 ' + title + ' 新建线程'}
+                <button type="button" class="cmd-group-new" aria-label={tx('cmd.newThreadInGroup', { title })} title={tx('cmd.newThreadInGroup', { title })}
                   disabled={Boolean(busy)} onClick={() => choose('', gid)}><Plus size={14}/></button>
               </div>
               {!isClosed && <div class="cmd-group-list">{group.map(renderThreadRow)}</div>}
             </div>;
           })}
-          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} onClick={openProject}><Plus size={12}/>新建项目</button>}
-          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} onClick={() => void loadMore()}>{more ? '加载中…' : '加载更多线程'}</button>}
+          {byProject && capabilities.workspaces && <button type="button" class="war-mini-btn cmd-more-btn" disabled={blocked} onClick={openProject}><Plus size={12}/>{tx('cmd.newProject')}</button>}
+          {page?.next_cursor != null && <button type="button" class="war-mini-btn cmd-more-btn" disabled={more} onClick={() => void loadMore()}>{more ? tx('cmd.loadingMore') : tx('cmd.loadMoreThreads')}</button>}
         </div>
       </aside>
-      <article class="cmd-chat" aria-label="消息区"
+      <article class="cmd-chat" aria-label={tx('cmd.messageArea')}
         onDragOver={event => {
           if (!event.dataTransfer?.types.includes('Files')) return;
           event.preventDefault();
@@ -589,13 +591,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           void addFiles(files);
         }}>
         <header class="conversation-header">
-          <button class="cmd-back" type="button" aria-label="返回线程列表" onClick={() => setShowChat(false)}><ArrowLeft size={17}/></button>
+          <button class="cmd-back" type="button" aria-label={tx('cmd.backToList')} onClick={() => setShowChat(false)}><ArrowLeft size={17}/></button>
           <div class="cmd-chat-title">
-            <h3>{live.detail?.title || listedThread?.title || (thread ? '会话详情' : `新建 ${node.name} ${label} 线程`)}</h3>
-            <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? ' · 模拟' : ''}</small>
+            <h3>{live.detail?.title || listedThread?.title || (thread ? tx('cmd.threadDetail') : tx('cmd.newThreadHeader', { node: node.name, label }))}</h3>
+            <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? ' · ' + tx('cmd.demoTag') : ''}</small>
           </div>
-          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>Git 变更</button>}
-          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? '离线' : running ? '运行中' : (health?.online ?? agent?.online) === true ? '在线' : '未确认'}</span>
+          {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen} onClick={() => setDiffOpen(true)}>{tx('cmd.gitChanges')}</button>}
+          <span class="cmd-badge" data-online={!unavailable}>{unavailable ? tx('cmd.statusOffline') : running ? tx('cmd.statusRunning') : (health?.online ?? agent?.online) === true ? tx('cmd.statusOnline') : tx('cmd.statusUnknown')}</span>
         </header>
         <div class="cmd-turns" ref={feed} onScroll={event => {
           const box = event.currentTarget;
@@ -604,42 +606,43 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           {detailError && <div class="cmd-alert"><span role="alert">{detailError}</span>
             <button type="button" onClick={() => setDetailRefresh(v => v + 1)}><RefreshCw size={13}/></button>
           </div>}
-          {loading && !live.detail && <p class="cmd-caption">正在读取消息…</p>}
+          {loading && !live.detail && <p class="cmd-caption">{tx('cmd.loadingMessages')}</p>}
           {!rows.length && !loading && !detailError && <div class="cmd-empty war-empty">
             <Art family={target.adapter} expression="full" className="war-watermark"/>
             <Sparkles size={22}/>
-            <h3>今天你要构筑什么吗</h3>
-            <p>直接发给 {node.name} · {label}{capabilities.media ? '，支持拖放或粘贴最多 8 个图片与文件附件。' : '。'}</p>
+            <h3>{tx('cmd.newThreadPrompt')}</h3>
+            <p>{tx(capabilities.media ? 'cmd.welcomeWithMedia' : 'cmd.welcomeNoMedia', { node: node.name, label })}</p>
             {!thread && <label class="cmd-project">
-              <FolderKanban size={16}/><span>已有项目</span>
-              <select aria-label="选择已有项目" value={selection.workspace} disabled={Boolean(busy)}
+              <FolderKanban size={16}/><span>{tx('cmd.existingProject')}</span>
+              <select aria-label={tx('cmd.selectProjectAria')} value={selection.workspace} disabled={Boolean(busy)}
                 onChange={e => selectCommander({ ...selection, workspace: e.currentTarget.value, thread: '' })}>
-                <option value="">{workspaces.length ? '默认工作区' : '默认工作区（暂无可选项目）'}</option>
+                <option value="">{workspaces.length ? tx('cmd.defaultWorkspace') : tx('cmd.defaultWorkspaceEmpty')}</option>
                 {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
               </select>
-              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title="新建项目" aria-label="新建项目"
+              {capabilities.workspaces && <button type="button" class="cmd-icon-btn" title={tx('cmd.newProject')} aria-label={tx('cmd.newProject')}
                 disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
             </label>}
             {supportsModels && catalog && !thread && <>
-              {efforts.length > 0 && <div class="cmd-effort" role="group" aria-label="思考深度">
+              {efforts.length > 0 && <div class="cmd-effort" role="group" aria-label={tx('cmd.thinkingEffort')}>
                 {efforts.map(level => <button key={level} type="button" aria-pressed={(effort || catalog.models.find(r => r.id === (model || catalog.default_model))?.default_effort) === level}
                   disabled={blocked || running} onClick={() => setModelChoice({ model, effort: level })}>{level}</button>)}
               </div>}
               {catalog.models.length > 1 && <label class="cmd-project cmd-model-pick">
-                <span>模型</span>
-                <select aria-label="模型" value={model} disabled={blocked || running} onChange={e => {
+                <span>{tx('cmd.model')}</span>
+                <select aria-label={tx('cmd.model')} value={model} disabled={blocked || running} onChange={e => {
                   const next = e.currentTarget.value;
                   const nextEfforts = catalog.models.find(row => row.id === (next || catalog.default_model))?.efforts;
                   setModelChoice({ model: next, effort: nextEfforts?.includes(effort) ? effort : '' });
                 }}>
-                  <option value="">默认模型</option>
+                  <option value="">{tx('cmd.defaultModel')}</option>
                   {catalog.models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
                 </select>
               </label>}
             </>}
           </div>}
           {rows.map((row, index) => <MessageRow key={key + ':' + index} streaming={running && index === rows.length - 1}
-            role={row.role} text={row.text} target={target} label={label} preview={artifact.open}/>)}
+            role={row.role} text={row.text} target={target} preview={artifact.open}
+            author={row.role === 'user' ? tx('cmd.roleUser') : row.role === 'system' ? tx('cmd.roleSystem') : label}/>)}
           <Artifacts artifacts={artifacts} node={target.node} preview={artifact.open}/>
           {live.approvals.map(approval => <ApprovalCard key={approval.request_id} approval={approval} busy={blocked}
             confirm={target.adapter === 'pi-rpc'} answer={decision => void act('approval', async () => {
@@ -651,20 +654,20 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <div class="cmd-dock">
           {(actionError || mediaError) && <div class="cmd-alert">
             <span role="alert">{actionError || mediaError}</span>
-            <button type="button" aria-label="关闭提示" onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
+            <button type="button" aria-label={tx('cmd.dismissNotice')} onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
           </div>}
-          {modelError && supportsModels && <small class="cmd-effort-hint" role="status">未能读取模型列表：{modelError}</small>}
-          {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label="已选附件">
+          {modelError && supportsModels && <small class="cmd-effort-hint" role="status">{tx('cmd.errLoadModels', { error: modelError })}</small>}
+          {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label={tx('cmd.stagedAttachments')}>
             {attachments.map(row => <span key={row.media_id} class="cmd-staged-chip" title={row.name}>
               <em>{row.name}</em><small>{attachmentSize(row.size)}</small>
-              <button type="button" disabled={Boolean(busy)} aria-label={`移除附件 ${row.name}`}
+              <button type="button" disabled={Boolean(busy)} aria-label={tx('cmd.removeAttachment', { name: row.name })}
                 onClick={() => setMedia(old => old?.scope === scope ? { scope, rows: old.rows.filter(item => item.media_id !== row.media_id) } : old)}>
                 <X size={12}/>
               </button>
             </span>)}
           </div>}
           <form onSubmit={event => { event.preventDefault(); send(); }}>
-            {capabilities.media && <label class="cmd-attach" title={uploading ? '上传中…' : '添加附件（支持拖放或粘贴图片）'}>
+            {capabilities.media && <label class="cmd-attach" title={uploading ? tx('cmd.uploading') : tx('cmd.addAttachmentTitle')}>
               <Paperclip size={18}/>
               <input type="file" multiple disabled={!canAttach} onChange={event => {
                 const files = Array.from(event.currentTarget.files ?? []);
@@ -674,8 +677,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             </label>}
             <div class="cmd-input-wrap">
               <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
-              <textarea rows={1} value={draft} aria-label="输入指令"
-                placeholder={running ? (steer ? '补充本轮指令…' : '当前代理不支持中途引导') : `发给 ${node.name} · ${label}（Ctrl+Enter 发送）`}
+              <textarea rows={1} value={draft} aria-label={tx('cmd.inputAria')}
+                placeholder={running ? (steer ? tx('cmd.steerPlaceholder') : tx('cmd.steerUnsupported')) : tx('cmd.inputPlaceholder', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
                 disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
                 onPaste={event => {
@@ -688,18 +691,18 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
             </div>
             <div class="compose-actions row">
-              {running && <button type="button" class="cmd-stop" aria-label="停止本轮" title="停止" disabled={!canControl} onClick={() => {
+              {running && <button type="button" class="cmd-stop" aria-label={tx('cmd.stopTurnAria')} title={tx('cmd.stop')} disabled={!canControl} onClick={() => {
                 if (canControl && isCurrent()) void act('stop', async () => {
                   await controlSelectedTurn(target, thread, 'stop');
                   await syncAfterControl();
                 });
               }}><Square size={15}/></button>}
-              <button type="submit" aria-label={running ? '中途引导' : '发送'} title={running ? '中途引导' : '发送'} disabled={!canSend}>
+              <button type="submit" aria-label={running ? tx('cmd.steer') : tx('cmd.send')} title={running ? tx('cmd.steer') : tx('cmd.send')} disabled={!canSend}>
                 <ArrowUp size={18}/>
               </button>
             </div>
           </form>
-          {restart && <small id="steer-restart-hint" class="cmd-effort-hint">将中止本轮并携上下文续发</small>}
+          {restart && <small id="steer-restart-hint" class="cmd-effort-hint">{tx('cmd.steerRestartHint')}</small>}
         </div>
       </article>
     </div>
@@ -709,19 +712,19 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         event.preventDefault();
         newProject(event.currentTarget);
       }}>
-        <h2 id="new-project-title">新建项目</h2>
-        <label class="field"><span>项目名称</span><input name="name" autoFocus required disabled={Boolean(busy)}/></label>
-        <label class="field"><span>父工作区（可选）</span>
+        <h2 id="new-project-title">{tx('cmd.newProject')}</h2>
+        <label class="field"><span>{tx('cmd.projectName')}</span><input name="name" autoFocus required disabled={Boolean(busy)}/></label>
+        <label class="field"><span>{tx('cmd.parentWorkspace')}</span>
           <select name="parent" disabled={Boolean(busy)}>
-            <option value="">由节点选择默认父工作区</option>
+            <option value="">{tx('cmd.parentWorkspaceDefault')}</option>
             {workspaces.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
           </select>
         </label>
-        <label class="row toggle-label"><input type="checkbox" name="gitInit" disabled={Boolean(busy)}/>初始化 Git 仓库</label>
+        <label class="row toggle-label"><input type="checkbox" name="gitInit" disabled={Boolean(busy)}/>{tx('cmd.initGitRepo')}</label>
         {projectError && <Notice error>{projectError}</Notice>}
         <div class="row wrap">
-          <button type="button" disabled={Boolean(busy)} onClick={() => projectDialog.current?.close()}>取消</button>
-          <button type="submit" class="primary" disabled={blocked}>{busy === 'project' ? '创建中…' : '创建项目'}</button>
+          <button type="button" disabled={Boolean(busy)} onClick={() => projectDialog.current?.close()}>{tx('cmd.cancel')}</button>
+          <button type="submit" class="primary" disabled={blocked}>{busy === 'project' ? tx('cmd.creating') : tx('cmd.createProject')}</button>
         </div>
       </form>
     </dialog>
@@ -734,6 +737,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 }
 
 export default function CommanderView() {
+  useScope();
   const nodes = useStore(state => state.nodes);
   const selection = useStore(state => state.selection);
   const mru = useStore(state => state.fleetSeats?.mru);
@@ -759,8 +763,7 @@ export default function CommanderView() {
     {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
         epoch={epoch} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
         onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
-      : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>+ Agent</button>
-        ，也可<a href="#settings/agents">前往接入本机 Agent</a>，或在 <a href="#topology">拓扑大屏</a> 配对其他电脑。</div>}
+      : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>+ Agent</button>{richScope('cmd.onboardingHint', { agentsLink: <a href="#settings/agents">{tx('cmd.onboardingAgentsLink')}</a>, topologyLink: <a href="#topology">{tx('cmd.onboardingTopologyLink')}</a> })}</div>}
     {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
       onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
     {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}

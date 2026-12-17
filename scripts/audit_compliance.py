@@ -24,6 +24,14 @@ PRIVATE = re.compile(
 SECRET = re.compile(r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|.*\.(?:token|key|pem|pfx|part)", re.I)
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
 ASSET = re.compile(r"anon-.*\.webp|gemini\.svg", re.I)
+CJK = re.compile(r"[\u4e00-\u9fff]")
+WEB = Path("packages/web-ui")
+I18N = WEB / "src/i18n"
+WEB_SHELL = {WEB / "index.html", WEB / "public/manifest.webmanifest", WEB / "manifest.webmanifest"}
+SCOPED_DICT = re.compile(r"[a-z][a-z0-9-]*\.(?:en|zh-CN)\.ts")
+QUOTED = r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*')"""
+PLACEHOLDER = re.compile(r"\{(\w+)\}", re.ASCII)
+DICT_ENTRY = re.compile(rf"\s*(['\"])([\w.-]+)\1\s*:\s*({QUOTED})\s*,?\s*")
 ACCENT = re.compile(
     r"\b(?:border-(?:left|inline-start)(?:-(?:width|color|style))?|"
     r"border(?:Left|InlineStart)(?:Width|Color|Style)?)['\"]?\s*:"
@@ -119,7 +127,86 @@ def copyright_assets():
         yield from ((Path(folder) / name).relative_to(ROOT) for name in files if ASSET.fullmatch(name))
 
 
+def dictionary_path(path):
+    return (
+        path.parent == I18N and path.name in {"en.ts", "zh-CN.ts"}
+        or path.parent == I18N / "scopes" and SCOPED_DICT.fullmatch(path.name) is not None
+    )
+
+
+def without_web_comments(path, text):
+    # Recognize quoted tokens before comments so URLs and comment-like text in
+    # UI strings remain subject to the check. Preserve source line numbers.
+    comments = r"<!--.*?-->" if path.suffix in {".html", ".svg"} else r"/\*.*?\*/"
+    quotes = QUOTED
+    if path.suffix in {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs"}:
+        comments += r"|//[^\r\n]*"
+        quotes += r"|`(?:\\.|[^`\\])*`"
+    tokens = re.compile(rf"(?P<literal>{quotes})|(?P<comment>{comments})", re.S)
+    return tokens.sub(lambda m: "\n" * m[0].count("\n") + " " if m["comment"] else m[0], text)
+
+
+def check_web_cjk(path, text, findings):
+    if path not in WEB_SHELL and (WEB / "src") not in path.parents:
+        return
+    if dictionary_path(path) and path.name.endswith("zh-CN.ts"):
+        return
+    code = without_web_comments(path, text)
+    if path == I18N / "en.ts":
+        # Only the exact opt-in language name, not a phrase containing it.
+        code = re.sub(r"""(?m)^(\s*['"]settings\.languageZhCN['"]\s*:\s*)(['"])\u7b80\u4f53\u4e2d\u6587\2(?=\s*,?\s*$)""",
+                      r"\1''", code)
+    for i, line in enumerate(code.splitlines(), 1):
+        if CJK.search(line):
+            findings.append(f"{path}:{i}: CJK text outside the Chinese dictionaries")
+
+
+def read_dictionary(path, code, findings):
+    code = without_web_comments(path, code)
+    body = re.search(r"(?ms)^\s*(?:export )?const (?:en|zhCN)\s*=\s*\{\s*\n(.*?)^\}", code)
+    if not body:
+        findings.append(f"{path}: expected a literal i18n dictionary")
+        return {}
+    entries = {}
+    for offset, line in enumerate(body[1].splitlines(), code.count("\n", 0, body.start(1)) + 1):
+        if not line.strip():
+            continue
+        entry = DICT_ENTRY.fullmatch(line)
+        if not entry:
+            findings.append(f"{path}:{offset}: expected a literal i18n key and message")
+            continue
+        _, key, value = entry.groups()
+        if key in entries:
+            findings.append(f"{path}:{offset}: duplicate i18n key {key}")
+        try:
+            message = json.loads(value) if value.startswith('"') else ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            findings.append(f"{path}:{offset}: invalid i18n message literal")
+            continue
+        entries[key] = set(PLACEHOLDER.findall(message))
+    return entries
+
+
+def check_i18n_parity(dictionaries, findings):
+    scopes = {p.name.rsplit(".", 2)[0] for p in dictionaries if p.parent == I18N / "scopes"}
+    pairs = [(I18N / "en.ts", I18N / "zh-CN.ts")]
+    pairs.extend((I18N / "scopes" / f"{name}.en.ts", I18N / "scopes" / f"{name}.zh-CN.ts")
+                 for name in sorted(scopes))
+    for en, zh in pairs:
+        if en not in dictionaries or zh not in dictionaries:
+            findings.extend(f"{p}: missing i18n dictionary" for p in (en, zh) if p not in dictionaries)
+            continue
+        left, right = (read_dictionary(p, dictionaries[p], findings) for p in (en, zh))
+        for p, missing in ((en, right.keys() - left.keys()), (zh, left.keys() - right.keys())):
+            findings.extend(f"{p}: missing i18n key {key}" for key in sorted(missing))
+        for key in sorted(left.keys() & right.keys()):
+            if left[key] != right[key]:
+                findings.append(f"{zh}: placeholder mismatch for {key}: "
+                                f"en={sorted(left[key])}, zh-CN={sorted(right[key])}")
+
+
 def check_text(path, text, findings):
+    check_web_cjk(path, text, findings)
     for i, line in enumerate(text.splitlines(), 1):
         if PRIVATE.search(line):
             findings.append(f"{path}:{i}: forbidden legacy/private reference")
@@ -410,6 +497,7 @@ def main():
         assets = {p for p in paths if ASSET.fullmatch(p.name)} | set(copyright_assets())
         findings.extend(f"{p}: forbidden wallpaper/logo asset" for p in sorted(assets))
         metadata = Path("pyproject.toml")
+        dictionaries = {}
         for path in sorted(paths | {metadata}):
             if any(SECRET.fullmatch(part) for part in path.parts):
                 if path in tracked:
@@ -430,11 +518,14 @@ def main():
                 if encoding == "utf-16" or b"\0" not in raw:
                     code = raw.decode(encoding, errors="replace")
                     check_text(path, code, findings)
+                    if dictionary_path(path):
+                        dictionaries[path] = code
                     check_dependencies(path, code, findings)
                     check_zero_intrusion(path, code, findings)
                     continue
             if path == metadata:
                 findings.append("pyproject.toml: missing or unreadable project metadata")
+        check_i18n_parity(dictionaries, findings)
         if args.check_bundle:
             check_bundle(findings)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

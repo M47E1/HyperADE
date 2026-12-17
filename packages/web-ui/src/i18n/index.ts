@@ -1,16 +1,58 @@
+import type { ComponentChildren } from 'preact';
 import { useSyncExternalStore } from 'preact/compat';
 import type { LocalePref, ResolvedLocale } from '../types';
-import en, { type MessageKey } from './en';
+import en from './en';
 
-type Dict = Record<MessageKey, string>;
+type Dict = Record<string, string>;
 type ExtractVars<S extends string> = S extends `${string}{${infer Name}}${infer Rest}` ? Name | ExtractVars<Rest> : never;
-type Vars<K extends MessageKey> = ExtractVars<(typeof en)[K]>;
+type Args<S extends string, V> = [ExtractVars<S>] extends [never] ? [] : [Record<ExtractVars<S>, V>];
 
-let activeDict: Dict = en;
 let activeLocale: ResolvedLocale = 'en';
-let zhPromise: Promise<Dict> | undefined;
 let loadSeq = 0;
 const listeners = new Set<() => void>();
+const scopes = new Map<() => Promise<unknown>, () => void>();
+
+export function createScope<D extends Dict>(english: D, loadZh: () => Promise<Record<keyof D, string>>, route = true) {
+  let chinese: Record<keyof D, string> | undefined;
+  let pending: Promise<unknown> | undefined;
+  const load = () => {
+    if (pending) return pending;
+    const request = loadZh().then(dict => {
+      if (pending !== request) return;
+      chinese = dict;
+      if (activeLocale === 'zh-CN') listeners.forEach(listener => listener());
+    }).catch(error => {
+      if (pending === request) pending = undefined;
+      throw error;
+    });
+    return pending = request;
+  };
+  const reset = () => { chinese = undefined; pending = undefined; };
+  if (route) scopes.set(load, reset);
+  const snapshot = () => activeLocale === 'zh-CN' && chinese !== undefined;
+  if (activeLocale === 'zh-CN') void load().catch(() => {});
+
+  function message(key: keyof D) {
+    return (activeLocale === 'zh-CN' ? chinese?.[key] : undefined) ?? english[key] ?? String(key);
+  }
+  function translate<K extends keyof D>(key: K, ...args: Args<D[K], string | number>): string {
+    const vars: Record<string, string | number> | undefined = args[0];
+    return vars ? message(key).replace(/\{(\w+)\}/g, (token, name: string) =>
+      Object.hasOwn(vars, name) ? String(vars[name]) : token) : message(key);
+  }
+  function rich<K extends keyof D>(key: K, ...args: Args<D[K], ComponentChildren>): ComponentChildren {
+    const vars: Record<string, ComponentChildren> | undefined = args[0];
+    return vars ? message(key).split(/\{(\w+)\}/g).map((part, i) =>
+      i % 2 === 0 ? part : Object.hasOwn(vars, part) ? vars[part] : '{' + part + '}') : message(key);
+  }
+  function useScope() {
+    if (activeLocale === 'zh-CN' && !pending) void load().catch(() => {});
+    return useSyncExternalStore(subscribe, snapshot);
+  }
+  return { t: translate, rich, useScope, load, reset };
+}
+
+const core = createScope(en, () => import('./zh-CN').then(module => module.zhCN), false);
 
 export function resolveLocale(pref: LocalePref, navLang?: string): ResolvedLocale {
   if (pref === 'en' || pref === 'zh-CN') return pref;
@@ -18,33 +60,18 @@ export function resolveLocale(pref: LocalePref, navLang?: string): ResolvedLocal
   return language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 }
 
-export function t<K extends MessageKey>(key: K, ...args: [Vars<K>] extends [never] ? [] : [Record<Vars<K>, string | number>]): string {
-  const message = activeDict[key] ?? en[key] ?? key;
-  const vars: Partial<Record<string, string | number>> | undefined = args[0];
-  return vars ? message.replace(/\{(\w+)\}/g, (token, name: string) => {
-    const value = Object.hasOwn(vars, name) ? vars[name] : undefined;
-    return value === undefined ? token : String(value);
-  }) : message;
-}
-
-function loadChinese(): Promise<Dict> {
-  if (zhPromise) return zhPromise;
-  const pending = import('./zh-CN').then(module => module.zhCN).catch(error => {
-    if (zhPromise === pending) zhPromise = undefined;
-    throw error;
-  });
-  return zhPromise = pending;
-}
+export const t = core.t;
+export const rich = core.rich;
 
 export async function setLocale(pref: LocalePref): Promise<ResolvedLocale> {
   const seq = ++loadSeq;
   const next = resolveLocale(pref);
-  const dict = next === 'zh-CN' ? await loadChinese() : en;
+  if (next === 'zh-CN') await core.load();
   if (seq !== loadSeq) return activeLocale;
   const changed = activeLocale !== next;
-  activeDict = dict;
   activeLocale = next;
   if (typeof document !== 'undefined') document.documentElement.lang = next;
+  if (next === 'zh-CN') void Promise.allSettled(Array.from(scopes.keys(), load => load()));
   if (changed) listeners.forEach(listener => listener());
   return activeLocale;
 }
@@ -96,10 +123,10 @@ export function formatClock(ts: number | string | Date | null | undefined, local
 
 export function __resetI18nForTest() {
   ++loadSeq;
-  zhPromise = undefined;
-  activeDict = en;
   activeLocale = 'en';
   listeners.clear();
+  core.reset();
+  scopes.forEach(reset => reset());
   relativeFormats.clear();
   clockFormats.clear();
   if (typeof document !== 'undefined') document.documentElement.lang = 'en';

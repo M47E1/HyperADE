@@ -1,3 +1,4 @@
+import { t } from './i18n';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useId, useRef, useState } from 'preact/hooks';
 import { ChipIcon, CloseIcon } from './openIcons';
@@ -27,7 +28,7 @@ export function Modal({ title, close, busy = false, children }: {
   return <dialog ref={ref} aria-labelledby={headingId} onCancel={event => { event.preventDefault(); if (!busy) close(); }}>
     <header class="row spread dialog-heading">
       <h2 id={headingId}>{title}</h2>
-      <button type="button" class="icon-button" aria-label="关闭" disabled={busy} onClick={close}><CloseIcon/></button>
+      <button type="button" class="icon-button" aria-label={t('common.close')} disabled={busy} onClick={close}><CloseIcon/></button>
     </header>
     {children}
   </dialog>;

@@ -345,7 +345,7 @@ test('Stop and Steer wait for detail, then send the sequence or support a legacy
     return Response.json({ ok: true });
   });
   for (const action of ['stop', 'steer']) {
-    assert.throws(() => state.controlSelectedTurn(target, 'thread', action), /会话详情/);
+    assert.throws(() => state.controlSelectedTurn(target, 'thread', action), /load thread details first/);
   }
   assert.deepEqual(requests, []);
   state.saveDetail(key, { messages: [], turn_seq: 0 }, state.eventVersion(), 0);

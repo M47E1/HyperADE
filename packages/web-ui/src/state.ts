@@ -1,3 +1,4 @@
+import { setLocale, t } from './i18n';
 import { useSyncExternalStore } from 'preact/compat';
 import { controlTurn, errorText, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
@@ -95,6 +96,7 @@ interface State {
   modeError: string;
   themeError: string;
   theme: ThemeConfig;
+  themeLoaded: boolean;
   selection: Selection;
   dropNode: string;
   fleetSeats: FleetSeatsState;
@@ -111,7 +113,7 @@ function locationTab(): Tab {
 
 let current: State = {
   tab: locationTab(), nodes: [], extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting', demo: false, switching: false,
-  epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
+  epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme, themeLoaded: false,
   selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(), threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
 };
 const listeners = new Set<() => void>();
@@ -119,7 +121,7 @@ export const subscribeState = (listener: () => void) => { listeners.add(listener
 export const getState = () => current;
 export const nodeIsOnline = (node: Pick<MeshNode, 'online'>) => node.online === true;
 export const nodeAvailability = (node: Pick<MeshNode, 'online'>) =>
-  node.online === true ? '在线' : node.online === false ? '离线' : '状态未知';
+  node.online === true ? t('state.online') : node.online === false ? t('state.offline') : t('state.unknown');
 export function observedRunning(state: State, key: string) {
   const live = state.threads.get(key);
   if (live?.redirect) return false;
@@ -145,14 +147,9 @@ function update(patch: Partial<State>) {
     patch.pendingApprovals = 0;
     for (const row of patch.threads.values()) if (!row.redirect) patch.pendingApprovals += row.approvals.length;
   }
-  const previousLocale = current.theme.locale ?? 'auto';
   current = { ...current, ...patch };
-  const locale = current.theme.locale ?? 'auto';
-  // Leave the default Chinese shell alone until a locale is explicitly selected.
-  if (patch.theme && (locale !== 'auto' || previousLocale !== 'auto')) {
-    void import('./i18n').then(({ setLocale }) => {
-      if ((current.theme.locale ?? 'auto') === locale) return setLocale(locale);
-    }).catch(() => {});
+  if (patch.theme && current.themeLoaded) {
+    void setLocale(current.theme.locale ?? 'auto').catch(() => {});
   }
   listeners.forEach(listener => listener());
 }
@@ -181,7 +178,7 @@ export function observeThreadList(target: AgentTarget, rows: Thread[], readAt: n
 }
 export function controlSelectedTurn(target: AgentTarget, id: string, action: 'stop' | 'steer', text?: string) {
   const { detail, turnSeq } = getThreadState(current, threadKey(target, id));
-  if (!detail) throw new Error('请先读取会话详情。');
+  if (!detail) throw new Error(t('state.loadThreadFirst'));
   return controlTurn(target, id, action, text, detail.turn_seq ?? turnSeq);
 }
 export const selectCommander = (selection: Selection) => update({ selection });
@@ -258,13 +255,15 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
     ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
       runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
     selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },
-    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeError: '',
+    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeLoaded: false, themeError: '',
       extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting' } : {}),
     ...(demo && current.tab.startsWith('ext/') ? { tab: 'topology' as const } : {}),
   });
 }
 
 let meshRead = 0;
+// Undefined before initialization; null after a read settles or is deferred by a write.
+let themeRead: Promise<ThemeConfig> | null | undefined;
 let themeWrite = 0;
 let themePending = 0;
 let themeQueue: Promise<unknown> = Promise.resolve();
@@ -277,6 +276,8 @@ export async function refreshMesh(signal?: AbortSignal): Promise<MeshState | und
     const value = await readMesh(signal);
     if (!signal?.aborted && request === meshRead) {
       applyMesh(value, undefined, Math.round(performance.now() - start));
+      // The shell starts the initial read; subsequent mesh polls recover it.
+      if (themeRead === null && !current.themeLoaded && !themePending) void refreshTheme(signal);
       return value;
     }
   } catch (error) {
@@ -294,7 +295,7 @@ export async function refreshExtensions(signal?: AbortSignal) {
   update({ extensionsLoading: true });
   try {
     const extensions = await readExtensions(signal);
-    if (!Array.isArray(extensions)) throw new Error('网关未返回有效的扩展列表。');
+    if (!Array.isArray(extensions)) throw new Error(t('state.invalidExtensions'));
     if (live()) update({ extensions, extensionsError: '' });
   } catch (error) {
     if (live()) update({ extensionsError: errorText(error) });
@@ -304,20 +305,24 @@ export async function refreshExtensions(signal?: AbortSignal) {
 }
 
 export async function refreshTheme(signal?: AbortSignal) {
+  if (signal?.aborted) return;
+  if (themePending) { themeRead ??= null; return; }
   const epoch = current.epoch;
   const revision = themeWrite;
-  if (themePending) return;
-  const active = () => epoch === current.epoch && revision === themeWrite && !themePending && !signal?.aborted;
+  const request = themeRead = readTheme(signal);
+  const active = () => themeRead === request && epoch === current.epoch && revision === themeWrite && !signal?.aborted;
   try {
-    const theme = await readTheme(signal);
-    if (active()) setTheme({ ...theme, locale: theme.locale ?? 'auto' });
+    const theme = await request;
+    if (active()) setTheme({ ...theme, locale: theme.locale ?? 'auto' }, true);
   } catch (error) {
     if (active()) update({ themeError: errorText(error) });
+  } finally {
+    if (themeRead === request) themeRead = null;
   }
 }
 
-function setTheme(theme: Partial<ThemeConfig>) {
-  update({ theme: { ...current.theme, ...theme, ...(commercial ? { sprite_enabled: false } : {}) }, themeError: '' });
+function setTheme(theme: Partial<ThemeConfig>, themeLoaded: boolean) {
+  update({ theme: { ...current.theme, ...theme, ...(commercial ? { sprite_enabled: false } : {}) }, themeLoaded, themeError: '' });
 }
 
 export async function mutateTheme(epoch: number, operation: () => Promise<Partial<ThemeConfig>>) {
@@ -325,9 +330,12 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
   themePending++;
   themeWrite++;
   const next = themeQueue.then(async () => {
-    if (current.epoch !== epoch || current.switching) throw new Error('主题上下文已切换。');
+    if (current.epoch !== epoch || current.switching) throw new Error(t('state.contextSwitched'));
     const result = await operation();
-    if (current.epoch === epoch && !current.switching) setTheme(result);
+    // A full write receipt supplies the portrait setting even before the first read.
+    if (current.epoch === epoch && !current.switching) {
+      setTheme(result, current.themeLoaded || result.sprite_enabled !== undefined);
+    }
   });
   themeQueue = next.catch(() => {});
   try { await next; }
@@ -336,7 +344,7 @@ export async function mutateTheme(epoch: number, operation: () => Promise<Partia
 
 /** A pending write and a requested mode switch cannot run at the same time. */
 export function beginWrite(epoch = current.epoch) {
-  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error('当前模式不可写，请刷新后再试。');
+  if (!current.mesh || current.switching || current.epoch !== epoch) throw new Error(t('state.modeReadOnly'));
   update({ writes: current.writes + 1 });
   return () => update({ writes: Math.max(0, current.writes - 1) });
 }
@@ -350,11 +358,11 @@ export async function changeDemo() {
   try {
     const result = await toggleDemo(enabled);
     applyMesh(await readMesh(), result.enabled);
-    if (current.demo !== enabled) throw new Error('网关未切换到请求的模式。');
+    if (current.demo !== enabled) throw new Error(t('state.modeSwitchFailed'));
   } catch (error) {
     try { applyMesh(await readMesh()); }
     catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(),
-      theme: defaultTheme, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
+      theme: defaultTheme, themeLoaded: false, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
   } finally {
     try { await recoverThreads(AbortSignal.timeout(10_000)); }
@@ -418,7 +426,7 @@ const isText = (value: unknown): value is string => typeof value === 'string';
 function statusError(payload: AgentEvent['payload']) {
   if (payload.cancelled || ['interrupted', 'cancelled', 'canceled'].includes(String(payload.status))) return '';
   const value = payload.message ?? payload.error ?? payload.code;
-  return isText(value) ? value : '代理回报本轮失败。';
+  return isText(value) ? value : t('state.agentTurnFailed');
 }
 
 function applyEvent(event: AgentEvent, replay: boolean) {
@@ -584,7 +592,7 @@ export function connectEvents(epoch: number) {
     if (!active()) return undefined;
     const mesh = await refreshMesh(signal);
     if (!mesh) {
-      if (active() && !signal.aborted) throw new Error('网格快照刷新失败，等待重连。');
+      if (active() && !signal.aborted) throw new Error(t('state.meshRefreshFailed'));
       return undefined;
     }
     if (active()) await recoverThreads(signal);

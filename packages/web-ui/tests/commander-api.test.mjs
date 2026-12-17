@@ -3,11 +3,13 @@ import test from 'node:test';
 import ts from 'typescript';
 import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
 
-const { answerApproval, controlTurn, readModels, createWorkspace, startTurn, turnConflict, unpairPeer, uploadMedia, MAX_MEDIA_SIZE } = await import(apiUrl);
+const { controlTurn, turnConflict, MAX_MEDIA_SIZE } = await import(apiUrl);
+const { answerApproval, readModels, createWorkspace, startTurn, uploadMedia } = await import(await moduleUrl('commanderApi.ts', { './api': apiUrl }));
+const { unpairPeer } = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
 const { isAdapterId, agentDisplay } = await import(typesUrl);
 const { ApprovalCard } = await import(await moduleUrl('views/CommanderView.tsx', {
   'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
-}, source => ts.createSourceFile('CommanderView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+}, source => "import { t as tx } from '../i18n/commander';\n" + ts.createSourceFile('CommanderView.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
   .statements.find(row => ts.isFunctionDeclaration(row) && row.name?.text === 'ApprovalCard').getText()));
 
 function mockApi(t, reply) {
@@ -60,7 +62,7 @@ test('adapter IDs validate at the boundary, with built-in labels and custom fall
   assert.equal(agentDisplay('extra_acp-2', 'Fixture ACP'), 'Fixture ACP');
   assert.equal(agentDisplay('extra_acp-2'), 'extra_acp-2');
   assert.equal(agentDisplay('constructor'), 'constructor');
-  assert.throws(() => readModels({ node: 'local', adapter: '../bad' }), /代理 ID/);
+  assert.throws(() => readModels({ node: 'local', adapter: '../bad' }), /Invalid agent ID/);
 });
 
 test('ACP buttons render the summary and post exact option IDs; Pi and Codex retain their controls', async t => {
@@ -78,7 +80,7 @@ test('ACP buttons render the summary and post exact option IDs; Pi and Codex ret
   await buttons(card)[1].props.onClick();
   assert.equal(requests[0].url, '/api/nodes/desk/agents/extra_acp-2/threads/task%2Fa/approve');
   assert.deepEqual(JSON.parse(requests[0].body), { request_id: 'p', decision: { optionId: 'reject/b' } });
-  assert.deepEqual(buttons(ApprovalCard({ approval: { request_id: 'pi' }, confirm: true, answer })).map(n => n.props.children), ['是', '否']);
+  assert.deepEqual(buttons(ApprovalCard({ approval: { request_id: 'pi' }, confirm: true, answer })).map(n => n.props.children), ['Yes', 'No']);
   const codex = ApprovalCard({ approval: { request_id: 'q', questions: [{ id: 'q', question: 'Prompt?' }] }, answer });
   assert.equal(buttons(codex)[0].props.type, 'submit');
 });
@@ -91,7 +93,7 @@ test('write lease preserves sequence zero and distinguishes conflict errors; unp
   await startTurn(target, turn);
   await controlTurn(target, 'task', 'stop', undefined, 1);
   await controlTurn(target, 'task', 'steer', 'Continue', 2);
-  await assert.rejects(controlTurn(target, 'task', 'steer', 'conflict', 2), error => /另一客户端更新/.test(turnConflict(error)));
+  await assert.rejects(controlTurn(target, 'task', 'steer', 'conflict', 2), error => /updated by another client/.test(turnConflict(error)));
   assert.deepEqual(await unpairPeer('desk'), { unpaired: true, node_id: 'desk', remote_revoked: false });
   assert.equal(requests.at(-1).url, '/api/mesh/unpair');
   assert.deepEqual(requests.map(row => JSON.parse(row.body)), [turn, { expected_turn_seq: 1 },

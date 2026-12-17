@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { apiUrl, enUrl, i18nUrl, moduleUrl, typesUrl, zhCNUrl } from './load.mjs';
+import { apiUrl, enUrl, i18nUrl, moduleUrl, scopeUrls, typesUrl, zhCNUrl } from './load.mjs';
 
 const i18n = await import(i18nUrl);
 const { resolveLocale, setLocale, t, formatRelativeTime, formatClock, __resetI18nForTest } = i18n;
@@ -28,9 +28,9 @@ test('automatic locale uses the browser language unless an override is present',
 
 test('messages interpolate numbers and raw text exactly once without interpreting HTML', () => {
   assert.equal(t('common.close'), 'Close');
-  assert.equal(t('nav.pendingApprovals', { count: 0 }), 'Pending approvals: 0');
+  assert.equal(t('nav.pendingApprovalAria', { count: 0 }), '0 pending approvals');
   const raw = '<b>{mode} & $&</b>';
-  assert.equal(t('settings.modeSwitching', { mode: raw }), `Switching to ${raw}…`);
+  assert.equal(t('common.loadingView', { label: raw }), `Loading ${raw}…`);
   assert.equal(t('unknown.key'), 'unknown.key');
 });
 
@@ -53,7 +53,7 @@ test('Chinese chunk is evaluated lazily, and an English request wins while it is
   assert.equal(fresh.t('common.close'), 'Close');
   assert.equal(doc.documentElement.lang, 'en');
   assert.equal(await fresh.setLocale('zh-CN'), 'zh-CN');
-  assert.equal(fresh.t('nav.pendingApprovals', { count: 3 }), '3 项待审批');
+  assert.equal(fresh.t('nav.pendingApprovalAria', { count: 3 }), '3 项待审批');
   assert.equal(doc.documentElement.lang, 'zh-CN');
   assert.equal(loads, 1);
 });
@@ -98,13 +98,95 @@ test('useLocale passes stable primitive snapshots and notifies only on committed
   assert.deepEqual(observed, ['zh-CN']);
 });
 
-test('English and Chinese dictionaries have identical keys and placeholders', async () => {
-  const { default: en } = await import(enUrl);
-  const { zhCN } = await import(zhCNUrl);
-  const keys = Object.keys(en).sort();
-  assert.deepEqual(Object.keys(zhCN).sort(), keys);
-  const placeholders = text => text.match(/\{\w+\}/g)?.sort() ?? [];
-  for (const key of keys) assert.deepEqual(placeholders(zhCN[key]), placeholders(en[key]), key);
+test('English and Chinese dictionaries have identical keys and placeholder sets', async () => {
+  const placeholders = text => [...new Set(text.match(/\{\w+\}/g) ?? [])].sort();
+  for (const { english, chinese } of [{ english: enUrl, chinese: zhCNUrl }, ...Object.values(scopeUrls)]) {
+    const { default: en } = await import(english);
+    const { zhCN } = await import(chinese);
+    const keys = Object.keys(en).sort();
+    assert.deepEqual(Object.keys(zhCN).sort(), keys);
+    for (const key of keys) assert.deepEqual(placeholders(zhCN[key]), placeholders(en[key]), key);
+  }
+});
+
+test('scopes load on demand, update mounted subscribers, and switch back to English', async ctx => {
+  const subscriptions = [];
+  mockGlobal(ctx, 'captureScopeStore', (subscribe, snapshot) => {
+    subscriptions.push({ subscribe, snapshot });
+    return snapshot();
+  });
+  const fresh = await import(await moduleUrl('i18n/index.ts', {
+    './en': enUrl, './zh-CN': zhCNUrl,
+    'preact/compat': dataModule('export const useSyncExternalStore = globalThis.captureScopeStore;'),
+  }));
+  const pending = Promise.withResolvers();
+  let loads = 0;
+  const scope = fresh.createScope({ 'route.title': 'Hello {name}' }, () => { loads++; return pending.promise; });
+  scope.useScope();
+  const notified = [];
+  const scoped = subscriptions[0];
+  const localized = Promise.withResolvers();
+  let snapshot = scoped.snapshot();
+  scoped.subscribe(() => {
+    const next = scoped.snapshot();
+    if (next !== snapshot) notified.push(scope.t('route.title', { name: 'A' }));
+    if (next) localized.resolve();
+    snapshot = next;
+  });
+  assert.equal(loads, 0);
+  const switching = fresh.setLocale('zh-CN');
+  assert.equal(scope.t('route.title', { name: 'A' }), 'Hello A');
+  assert.equal(await switching, 'zh-CN');
+  assert.equal(loads, 1);
+  assert.equal(scope.t('route.title', { name: 'A' }), 'Hello A');
+  assert.deepEqual(notified, []);
+  pending.resolve({ 'route.title': '你好 {name}' });
+  await localized.promise;
+  assert.deepEqual(notified, ['你好 A']);
+  const late = Promise.withResolvers();
+  const later = fresh.createScope({ title: 'Later' }, () => late.promise);
+  later.useScope();
+  const ready = Promise.withResolvers();
+  subscriptions.at(-1).subscribe(() => ready.resolve(later.t('title')));
+  assert.equal(later.t('title'), 'Later');
+  late.resolve({ title: '稍后' });
+  assert.equal(await ready.promise, '稍后');
+  await fresh.setLocale('en');
+  assert.equal(later.t('title'), 'Later');
+  assert.deepEqual(notified, ['你好 A', 'Hello A']);
+});
+
+test('a failed route dictionary leaves the core and other routes in Chinese and retries on re-entry', async ctx => {
+  const doc = { documentElement: { lang: 'en' } };
+  mockGlobal(ctx, 'document', doc);
+  mockGlobal(ctx, 'readScopeSnapshot', (_, snapshot) => snapshot());
+  const fresh = await import(await moduleUrl('i18n/index.ts', {
+    './en': enUrl, './zh-CN': zhCNUrl,
+    'preact/compat': dataModule('export const useSyncExternalStore = globalThis.readScopeSnapshot;'),
+  }));
+  const initial = Promise.withResolvers(), retry = Promise.withResolvers();
+  let attempts = 0;
+  const route = fresh.createScope({ title: 'Route' }, () => ++attempts === 1 ? initial.promise : retry.promise);
+  const healthy = fresh.createScope({ title: 'Other' }, async () => ({ title: '其他' }));
+  assert.equal(await fresh.setLocale('zh-CN'), 'zh-CN');
+  const failure = assert.rejects(route.load(), /offline/);
+  initial.reject(Error('offline'));
+  await failure;
+  await healthy.load();
+  assert.equal(doc.documentElement.lang, 'zh-CN');
+  assert.equal(fresh.t('common.close'), '关闭');
+  assert.equal(healthy.t('title'), '其他');
+  assert.equal(route.t('title'), 'Route');
+  assert.equal(attempts, 1);
+
+  assert.equal(route.useScope(), false);
+  assert.equal(route.useScope(), false);
+  assert.equal(attempts, 2);
+  retry.resolve({ title: '页面' });
+  await route.load();
+  assert.equal(route.useScope(), true);
+  assert.equal(route.t('title'), '页面');
+  assert.equal(attempts, 2);
 });
 
 test('time formatters handle boundaries, future times, and invalid values safely', ctx => {
@@ -142,48 +224,117 @@ test('time formatters keep a safe cached fallback when ICU support is unavailabl
   assert.equal(formatClock(new Date(2025, 0, 2, 9, 7), 'zh-CN'), '09:07');
 });
 
-test('theme keeps the default Chinese shell, loads explicit locale, then applies auto on return', async ctx => {
+test('initial theme applies browser auto, persisted overrides, and auto again', async ctx => {
   mockGlobal(ctx, 'location', { hash: '', origin: 'https://unit.test' });
-  mockGlobal(ctx, 'navigator', { language: 'en-US' });
-  mockGlobal(ctx, 'document', { documentElement: { lang: 'zh-CN' } });
-  const explicit = Promise.withResolvers(), automatic = Promise.withResolvers();
-  let imports = 0;
-  mockGlobal(ctx, 'importThemeLocale', load => { imports++; return load(); });
+  mockGlobal(ctx, 'navigator', { language: 'zh-Hant-TW' });
+  const doc = { documentElement: { lang: 'en' } };
+  mockGlobal(ctx, 'document', doc);
+  let applied = Promise.withResolvers();
   mockGlobal(ctx, 'applyThemeLocale', pref => {
     const result = setLocale(pref);
-    (pref === 'auto' ? automatic : explicit).resolve(result);
+    applied.resolve(result);
     return result;
   });
   const state = await import(await moduleUrl('state.ts', {
     './api': apiUrl, './types': typesUrl, 'preact/compat': compat,
-    './i18n': dataModule('export const setLocale = globalThis.applyThemeLocale;'),
-  }, source => source.replace("import('./i18n')", "globalThis.importThemeLocale(() => import('./i18n'))")));
-  let theme = { locale: 'auto' };
+    './i18n': dataModule(`export { t } from ${JSON.stringify(i18nUrl)};
+      export const setLocale = globalThis.applyThemeLocale;`),
+  }));
+  const initial = Promise.withResolvers();
+  let theme = { locale: 'auto', sprite_enabled: false };
+  let first = true;
   ctx.mock.method(globalThis, 'fetch', async path => {
     if (path === '/api/mesh/state') return Response.json({ self: { id: 'local' }, nodes: [] });
     assert.equal(path, '/api/theme');
+    if (first) { first = false; await initial.promise; }
     return Response.json(theme);
   });
-  assert.equal(state.getState().theme.locale, 'auto');
+  await state.refreshMesh();
+  const loading = state.refreshTheme();
+  assert.equal(state.getState().themeLoaded, false);
+  assert.equal(doc.documentElement.lang, 'en');
+  initial.resolve();
+  await loading;
+  assert.equal(state.getState().themeLoaded, true);
+  assert.equal(state.getState().theme.sprite_enabled, false);
+  assert.equal(await applied.promise, 'zh-CN');
+  assert.equal(t('common.close'), '关闭');
+
+  for (const [pref, expected] of [['en', 'en'], ['zh-CN', 'zh-CN'], ['auto', 'en']]) {
+    if (pref === 'auto') globalThis.navigator = { language: 'en-US' };
+    applied = Promise.withResolvers();
+    theme = { locale: pref };
+    await state.refreshTheme();
+    assert.equal(state.getState().theme.locale, pref);
+    assert.equal(await applied.promise, expected);
+    assert.equal(doc.documentElement.lang, expected);
+  }
+});
+
+async function themeStateFixture(ctx) {
+  mockGlobal(ctx, 'location', { hash: '', origin: 'https://unit.test' });
+  const url = await moduleUrl('state.ts', { './api': apiUrl, './types': typesUrl, 'preact/compat': compat });
+  return import(url + '#' + encodeURIComponent(ctx.name));
+}
+
+test('mesh polling retries a failed initial theme read without overlapping pending reads', async ctx => {
+  const state = await themeStateFixture(ctx);
+  const reply = Promise.withResolvers();
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async path => {
+    if (path === '/api/mesh/state') return Response.json({ self: { id: 'local' }, nodes: [] });
+    assert.equal(path, '/api/theme');
+    if (++reads === 1) return new Response(null, { status: 503 });
+    return reply.promise;
+  });
   await state.refreshMesh();
   await state.refreshTheme();
-  await state.mutateTheme(state.getState().epoch, async () => ({ preset: 'light' }));
-  assert.equal(imports, 0);
-  assert.equal(document.documentElement.lang, 'zh-CN');
+  assert.equal(state.getState().themeLoaded, false);
+  assert.match(state.getState().themeError, /503/);
+  const loaded = Promise.withResolvers();
+  const unsubscribe = state.subscribeState(() => {
+    if (state.getState().themeLoaded) loaded.resolve();
+  });
+  ctx.after(unsubscribe);
+  await state.refreshMesh();
+  await state.refreshMesh();
+  assert.equal(reads, 2);
+  assert.equal(state.getState().themeLoaded, false);
+  reply.resolve(Response.json({ ...state.defaultTheme, sprite_enabled: false }));
+  await loaded.promise;
+  assert.equal(state.getState().theme.sprite_enabled, false);
+  assert.equal(state.getState().themeError, '');
+  await state.refreshMesh();
+  assert.equal(reads, 2);
+});
 
-  theme = { locale: 'zh-CN' };
-  await state.refreshTheme();
-  assert.equal(state.getState().theme.locale, 'zh-CN');
-  await explicit.promise;
-  assert.equal(imports, 1);
-  assert.equal(t('common.close'), '关闭');
-  assert.equal(document.documentElement.lang, 'zh-CN');
-  await state.mutateTheme(state.getState().epoch, async () => ({ preset: 'light' }));
-  assert.equal(state.getState().theme.locale, 'zh-CN');
-  theme = { preset: 'dark' };
-  await state.refreshTheme();
-  assert.equal(state.getState().theme.locale, 'auto');
-  await automatic.promise;
-  assert.equal(document.documentElement.lang, 'en');
-  assert.equal(t('common.close'), 'Close');
+test('saving an Agent description hydrates the theme before a stale initial GET returns', async ctx => {
+  const state = await themeStateFixture(ctx);
+  const { writeTheme } = await import(apiUrl);
+  const initial = Promise.withResolvers(), saving = Promise.withResolvers();
+  const descriptions = { 'local:codex': 'Custom description' };
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (path, init) => {
+    if (path === '/api/mesh/state') return Response.json({ self: { id: 'local' }, nodes: [] });
+    assert.equal(path, '/api/theme');
+    if (init.method !== 'POST') { reads++; return initial.promise; }
+    assert.deepEqual(JSON.parse(init.body), { agent_descriptions: descriptions });
+    return saving.promise;
+  });
+  await state.refreshMesh();
+  const stale = state.refreshTheme();
+  const write = state.mutateTheme(state.getState().epoch, () => writeTheme({ agent_descriptions: descriptions }));
+  await state.refreshMesh();
+  assert.equal(reads, 1);
+  assert.equal(state.getState().themeLoaded, false);
+  saving.resolve(Response.json({ ...state.defaultTheme, locale: 'en', sprite_enabled: false, agent_descriptions: descriptions }));
+  await write;
+  assert.equal(state.getState().themeLoaded, true);
+  assert.deepEqual(state.getState().theme.agent_descriptions, descriptions);
+  assert.equal(state.getState().theme.sprite_enabled, false);
+  initial.resolve(Response.json({ ...state.defaultTheme, sprite_enabled: true }));
+  await stale;
+  assert.equal(state.getState().themeLoaded, true);
+  assert.equal(state.getState().theme.sprite_enabled, false);
+  assert.deepEqual(state.getState().theme.agent_descriptions, descriptions);
 });

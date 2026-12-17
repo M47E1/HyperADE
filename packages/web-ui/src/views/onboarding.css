@@ -4,3 +4,7 @@
 .onboarding-steps li{color:var(--muted);font-size:12px}
 .onboarding-steps [aria-current]{background:color-mix(in srgb,var(--ink) 14%,var(--panel));color:var(--ink);font-weight:700}
 .onboarding-agents{flex-direction:column}
+.onboarding-languages{display:inline-flex;gap:2px;flex:none;padding:2px;background:var(--panel);border:1px solid var(--hair);clip-path:var(--chamfer-6)}
+.onboarding-quickbar button{min-width:32px;min-height:28px;background:var(--card);color:var(--muted);font:650 12px/1 var(--mono);white-space:nowrap}
+.onboarding-quickbar>button{border:1px solid var(--hair);color:var(--ink)}
+.onboarding-quickbar button[aria-pressed=true],.onboarding-quickbar button:not(:disabled):hover{background:color-mix(in srgb,var(--accent) 25%,var(--card));color:var(--ink)}

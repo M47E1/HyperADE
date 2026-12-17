@@ -19,6 +19,44 @@ audit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(audit)
 
 
+class WebI18nTests(unittest.TestCase):
+    def test_cjk_in_code_strings_html_and_manifest_is_reported(self):
+        fixtures = {
+            "src/View.tsx": 'const notice = "https://example.test/中文";\nconst other = "/* 中文 */";',
+            "index.html": "<!-- 注释 -->\n<p>中文</p>",
+            "public/manifest.webmanifest": '{"name":"HyperADE 中文"}',
+        }
+        for name, code in fixtures.items():
+            with self.subTest(name=name):
+                findings = []
+                audit.check_web_cjk(audit.WEB / name, code, findings)
+                self.assertEqual(len(findings), 2 if name.endswith(".tsx") else 1)
+
+    def test_comments_chinese_dictionaries_and_exact_endonym_are_exempt(self):
+        findings = []
+        audit.check_web_cjk(audit.WEB / "src/example.tsx", "// 注释\nconst x = 1; /* 注释 */", findings)
+        audit.check_web_cjk(audit.WEB / "index.html", "<!-- 注释 -->", findings)
+        audit.check_web_cjk(audit.I18N / "en.ts", "'settings.languageZhCN': '简体中文',", findings)
+        for path in ("zh-CN.ts", "scopes/drop.zh-CN.ts"):
+            audit.check_web_cjk(audit.I18N / path, "'label': '中文',", findings)
+        self.assertEqual(findings, [])
+        audit.check_web_cjk(audit.I18N / "en.ts", "'settings.languageZhCN': '切换至简体中文',", findings)
+        self.assertEqual(len(findings), 1)
+
+    def test_missing_keys_and_placeholder_mismatch_in_scoped_pair(self):
+        dictionaries = {
+            audit.I18N / "en.ts": "const en = {\n 'x.a': 'Hello {name}',\n};",
+            audit.I18N / "zh-CN.ts": "export const zhCN = {\n 'x.a': '你好 {name}{name}',\n};",
+            audit.I18N / "scopes/drop.en.ts": "const en = {\n 'x.a': 'Hello {name}',\n 'x.b': 'Bye',\n};",
+            audit.I18N / "scopes/drop.zh-CN.ts": "export const zhCN = {\n 'x.a': '你好 {user}',\n};",
+        }
+        findings = []
+        audit.check_i18n_parity(dictionaries, findings)
+        self.assertEqual(len(findings), 2)
+        self.assertIn("missing i18n key x.b", findings[0])
+        self.assertIn("placeholder mismatch for x.a", findings[1])
+
+
 class ReleaseMetadataTests(unittest.TestCase):
     def test_setuptools_search_roots_cover_all_packages(self):
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")

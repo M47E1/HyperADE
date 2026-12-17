@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { apiUrl, moduleUrl, typesUrl } from './load.mjs';
 
-const { extensionAsset, requestExtension, uploadTheme, readExtensions } = await import(apiUrl);
+const { extensionAsset, requestExtension, readExtensions } = await import(apiUrl);
+const { uploadTheme } = await import(await moduleUrl('preferencesApi.ts', { './api': apiUrl }));
 const useStore = 'data:text/javascript,export const getState = () => ({});';
 const preactUrl = import.meta.resolve('preact');
 const hooksUrl = import.meta.resolve('preact/hooks');

@@ -5,3 +5,20 @@
 .update-versions strong{display:block;margin-top:3px}
 .update-notes{max-height:175px;overflow:auto;white-space:pre-wrap}
 @media(max-width:390px){.shell-update{padding-inline:5px}.shell-update .update-dot{position:absolute;top:4px;right:3px}}
+.shell-settings.shell-toggle{flex:none;min-width:28px;min-height:30px;padding:0 7px;background:var(--card);color:var(--ink);border:1px solid var(--hair);clip-path:var(--chamfer-6);font:650 11px/1 var(--mono)}
+.shell-toggle svg{max-width:none}
+.shell-settings.shell-toggle:not(:disabled):hover,.shell-settings.shell-toggle[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 25%,var(--card))}
+.shell-toggle-error{position:absolute;inset-block-start:100%;inset-inline-end:12px;max-width:min(360px,calc(100vw - 24px));padding:6px 9px;background:var(--panel);color:var(--ink);border:1px solid var(--hair);clip-path:var(--chamfer-6);overflow-wrap:anywhere}
+.top-right .theme-switch{flex:none}
+@media(max-width:1080px){.shell-toggle-label{display:none}.shell-settings.shell-toggle{padding-inline:5px}}
+@media(max-width:440px){
+ .app.is-mobile .top .brand small{display:none}
+ .app.is-mobile .top .top-right,.app.is-mobile .top-right .theme-switch{gap:5px}
+}
+@media(max-width:370px){
+ .app.is-mobile .top:not(.native-top){padding-inline:6px}
+ .app.is-mobile .top:not(.native-top) .brand{min-width:0}
+ .app.is-mobile .top:not(.native-top) .brand b{font-size:15px;overflow:hidden;text-overflow:ellipsis}
+ .app.is-mobile .top .top-right,.app.is-mobile .top-right .theme-switch{gap:2px}
+ .shell-settings.shell-toggle{min-width:24px;padding-inline:3px}
+}

@@ -55,7 +55,7 @@ test('Agent manager stays lazy and exposes both tabs, a node picker, and test-be
     assert.match(await source('views/' + view + '.tsx'), /lazy\(\(\) => import\('\.\/AgentManagerModal'\)\)/);
   }
   const modal = await source('views/AgentManagerModal.tsx');
-  for (const label of ['目标节点', '内置 Agent', '自定义 ACP', '重新检测', '指定程序路径', '测试并添加', '移除']) {
+  for (const label of ['targetNode', 'tabBuiltin', 'tabCustom', 'rescan', 'specifyPath', 'testAndAdd', 'remove'].map(key => `tx('agentMgr.${key}')`)) {
     assert.ok(modal.includes(label), label);
   }
   assert.match(modal, /test_first: true/);
@@ -101,7 +101,7 @@ test('Agent polling waits for its request and discards old-node results even if 
     '../api': apiUrl,
     '../native': stub('export const isNative = () => false, pickExecutable = () => null;'),
     '../state': stub('export const refreshMesh = () => {}, useStore = () => [];'),
-    '../types': stub('export const probeLabel = {};'),
+    '../types': stub('export const probeLabel = () => "pending";'),
     '../ui': stub('export const Modal = () => null, Notice = () => null;'),
     './setupApi': stub('export const { readAgentSetup } = globalThis.__agentPollFixture; export const changeAgentPath = null, changeNodeAcp = null, probeAgent = null, rescanNode = null, setupError = String;'),
   }, source => 'const { setTimeout, clearTimeout } = globalThis.__agentPollFixture;\n'

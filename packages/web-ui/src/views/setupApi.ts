@@ -1,3 +1,5 @@
+import type { Discovery, PairRequest, PairResponse, UnpairResponse } from '../types';
+import { t as tx } from '../i18n/settings';
 import { apiFetch } from '../api';
 import type { AgentTarget, ExtensionEntry, MeshState, OnboardingQrResponse, ProbeStatus } from '../types';
 import type { PairedPeer } from '../state';
@@ -66,19 +68,25 @@ export const rescanCloudflare = () => post<CloudflareState>(cloudflare + '/resca
 export function parseAcpCommand(raw: string) {
   // Accept a quoted executable path but never shell syntax or shell expansion.
   const match = /^(?:"([^"]+)"|([^"\s]+))(?:\s+(.*))?$/.exec(raw.trim());
-  if (!match || match[3]?.includes('"')) throw new Error('请填写程序和参数；带空格的程序路径请用双引号括起来。');
+  if (!match || match[3]?.includes('"')) throw new Error(tx('setup.errCommandRequired'));
   const command = match[1] || match[2], args = match[3]?.split(/\s+/) ?? [];
   if (!/^[\w.:/\\+@ -]+$/.test(command) || args.some(arg => !/^[\w.:/@+\[\]\\=-]+$/.test(arg))) {
-    throw new Error('程序和参数中不能包含命令连接符或展开符。');
+    throw new Error(tx('setup.errUnsafeCommand'));
   }
   return { command, args };
 }
 
 export function setupError(error: string) {
-  if (error === 'local_setup_only') return '请在网关所在电脑上打开 HyperADE，再管理本机或配对节点的 Agent。';
-  if (error === 'unsafe_executable') return '请选择目标节点上的普通本地可执行文件，不能使用相对路径或链接。';
-  if (error === 'adapter_busy') return 'Agent 正在使用中，请稍后重试。';
-  if (error === 'agent_config_write_failed') return '无法保存 Agent 配置，请检查目标节点的数据目录权限。';
-  if (error === 'conflict') return '该 ID 已被当前或旧 Agent 使用，请换一个 ID。';
+  if (error === 'local_setup_only') return tx('setup.errLocalSetupOnly');
+  if (error === 'unsafe_executable') return tx('setup.errUnsafeExecutable');
+  if (error === 'adapter_busy') return tx('setup.errAdapterBusy');
+  if (error === 'agent_config_write_failed') return tx('setup.errConfigWriteFailed');
+  if (error === 'conflict') return tx('setup.errConflict');
   return error;
 }
+
+export const discoverMesh = (signal?: AbortSignal) => apiFetch<Discovery>('/api/mesh/discover', { signal });
+export const pairPeer = (payload: PairRequest) => post<PairResponse>('/api/mesh/pair', payload);
+export const unpairPeer = (node_id: string) => post<UnpairResponse>('/api/mesh/unpair', { node_id });
+export const readOnboardingQr = (host?: string, signal?: AbortSignal) =>
+  apiFetch<OnboardingQrResponse>(`/api/onboarding/qr${host?.trim() ? `?${new URLSearchParams({ host: host.trim() })}` : ''}`, { signal });

@@ -1,3 +1,4 @@
+import { t, useLocale } from './i18n';
 import './cloud.css';
 
 import { memo, useState } from './kit';
@@ -21,6 +22,7 @@ const edgePath = (e: GraphEdge, p1: GraphNode, p2: GraphNode) => {
 };
 
 export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectHost }: TopologyProps & { onSelectHost?: (id: string) => void }) {
+  useLocale();
   const [hover, setHover] = useState<string | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const { nodes, edges, by, polar } = meshGraph(data, false);
@@ -31,9 +33,9 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
   if (activeFocus) for (const e of edges) if (e.a === activeFocus || e.b === activeFocus) { linked.add(e.a); linked.add(e.b); }
   const selectedNode = selected ? by[selected] : null;
   const clickNode = (n: GraphNode) => setSelected(prev => prev === n.id ? null : n.id);
-  return <section className="desktop-cloud" aria-label="云状点阵拓扑图">
+  return <section className="desktop-cloud" aria-label={t('cloud.sectionAria')}>
     <div className="cloud-stage" onClick={e => { if ((e.target as Element).closest('[data-cloud-node],.cloud-popover') === null) setSelected(null); }}>
-      <svg viewBox="0 0 960 432" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Hyper ADE 多节点点阵星云拓扑">
+      <svg viewBox="0 0 960 432" preserveAspectRatio="xMidYMid meet" role="img" aria-label={t('cloud.svgAria')}>
         <g className="cloud-frame" aria-hidden="true">
           {polar ? <>
             <circle className="cloud-sector-rule" cx="480" cy="212" r="96" fill="none"/>
@@ -97,24 +99,24 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
       </svg>
       <div className="net-cue">
         <span className="net-label"><i/><strong>{polar ? 'Fleet Mesh' : data.singleNode ? 'Local Core' : 'Tailscale'}</strong> {tsLink}</span>
-        <span>{polar ? '点击节点送入板状席位 · 点击代理直达总指挥' : '选择代理节点进行实测或进入总指挥'}</span>
+        <span>{polar ? t('cloud.hintPolar') : t('cloud.hintDefault')}</span>
       </div>
-      {selectedNode && <div className="cloud-popover" role="region" aria-label="节点详情">
+      {selectedNode && <div className="cloud-popover" role="region" aria-label={t('cloud.popoverAria')}>
         <div><strong>{selectedNode.label}</strong><span>{selectedNode.sub}</span></div>
         <div className="cloud-pop-act">
-          {selectedNode.hostId && onSelectHost && <button type="button" onClick={() => onSelectHost(selectedNode.hostId!)}>送入板状席位</button>}
-          {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>总指挥</button></>}
-          {selectedNode.id === 'ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>配对</button>}
-          <button type="button" aria-label="关闭节点详情" onClick={() => setSelected(null)}><X size={13}/></button>
+          {selectedNode.hostId && onSelectHost && <button type="button" onClick={() => onSelectHost(selectedNode.hostId!)}>{t('cloud.sendToBoard')}</button>}
+          {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>{t('nav.commanderShort')}</button></>}
+          {selectedNode.id === 'ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>{t('cloud.pair')}</button>}
+          <button type="button" aria-label={t('cloud.closePopoverAria')} onClick={() => setSelected(null)}><X size={13}/></button>
         </div>
       </div>}
     </div>
 
-    <footer className="cloud-dock" aria-label="PATCH BAY 快捷操作">
+    <footer className="cloud-dock" aria-label={t('cloud.dockAria')}>
       <div className="cloud-dock-right">
-        <button type="button" className="chip" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>发现与配对</button>
-        <a className="chip" href="#commander"><Terminal size={12}/>总指挥</a>
-        <a className="chip" href="#drop"><Send size={12}/>文件传输口</a>
+        <button type="button" className="chip" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>{t('cloud.discoverAndPair')}</button>
+        <a className="chip" href="#commander"><Terminal size={12}/>{t('nav.commanderShort')}</a>
+        <a className="chip" href="#drop"><Send size={12}/>{t('nav.drop')}</a>
       </div>
     </footer>
   </section>;

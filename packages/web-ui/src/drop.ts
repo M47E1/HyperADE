@@ -1,4 +1,6 @@
-import { cancelDrop, DROP_CANCEL, DropInterrupted, errorText, uploadInChunks } from './api';
+import { t as tx } from './i18n/drop';
+import { errorText } from './api';
+import { cancelDrop, DROP_CANCEL, DropInterrupted, uploadInChunks } from './dropApi';
 import { beginWrite, getState, subscribeState } from './state';
 import type { DropReceipt } from './types';
 
@@ -18,7 +20,9 @@ interface Job {
   file?: File;
 }
 type UploadTask = { id: number; node: string; file: File; resumeSessionId?: string; abort: AbortController; release: () => void };
-export const stageLabel: Record<Stage, string> = { queued: '排队', sending: '传输中', stopping: '取消中', done: '已送达', cancelled: '已请求取消', failed: '未完成' };
+const stageKeys = { queued: 'drop.stageQueued', sending: 'drop.stageSending', stopping: 'drop.stageStopping',
+  done: 'drop.stageDone', cancelled: 'drop.stageCancelled', failed: 'drop.stageFailed' } as const;
+export const stageLabel = (stage: Stage) => tx(stageKeys[stage]);
 const queueListeners = new Set<() => void>();
 const waiting: UploadTask[] = [];
 let queue: Job[] = [];
@@ -55,7 +59,7 @@ async function drain() {
     patch(task.id, { stage: 'done', receipt, file: undefined, resumeSessionId: undefined });
   } catch (error) {
     patch(task.id, task.abort.signal.aborted
-      ? { stage: 'cancelled', file: undefined, resumeSessionId: undefined, message: '已停止本地上传；如已发出完成请求，请以接收端记录为准。' }
+      ? { stage: 'cancelled', file: undefined, resumeSessionId: undefined, message: tx('drop.msgLocalStopped') }
       : { stage: 'failed', message: errorText(error), ...(error instanceof DropInterrupted
         ? { resumeSessionId: error.resumeSessionId, file: task.file } : { resumeSessionId: undefined, file: undefined }) });
   } finally {
@@ -92,7 +96,7 @@ export async function cancel(row: Job, epoch: number) {
   if (index >= 0) {
     const [task] = waiting.splice(index, 1);
     task.release();
-    if (!row.resumeSessionId) patch(id, { stage: 'cancelled', message: '尚未开始传输。' });
+    if (!row.resumeSessionId) patch(id, { stage: 'cancelled', message: tx('drop.msgNotStarted') });
   } else if (active?.id === id) {
     patch(id, { stage: 'stopping' });
     active.abort.abort(DROP_CANCEL);
@@ -103,8 +107,8 @@ export async function cancel(row: Job, epoch: number) {
     patch(id, { stage: 'stopping' });
     try {
       await cancelDrop(row.node, row.resumeSessionId);
-      patch(id, { stage: 'cancelled', message: '接收端已确认取消。', file: undefined, resumeSessionId: undefined });
-    } catch (error) { patch(id, { stage: 'failed', message: `未确认取消：${errorText(error)}` }); }
+      patch(id, { stage: 'cancelled', message: tx('drop.msgCancelConfirmed'), file: undefined, resumeSessionId: undefined });
+    } catch (error) { patch(id, { stage: 'failed', message: tx('drop.msgCancelUnconfirmed', { error: errorText(error) }) }); }
     finally { release(); }
   }
 }

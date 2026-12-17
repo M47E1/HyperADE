@@ -1,7 +1,9 @@
+import { t as tx, useScope } from '../i18n/drop';
 import { useSyncExternalStore } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { CSSProperties } from '../kit';
-import { errorText, filesFromDrop, handoffDrop, MAX_MEDIA_SIZE, readRecent } from '../api';
+import { errorText, MAX_MEDIA_SIZE } from '../api';
+import { filesFromDrop, handoffDrop, readRecent } from '../dropApi';
 import { queueHandoff } from '../handoff';
 import { cancel, clearFinished, enqueue, getQueue, resume, stageLabel, subscribe } from '../drop';
 import { getState, nodeAvailability, nodeIsOnline, selectCommander, selectDrop, useStore } from '../state';
@@ -99,6 +101,7 @@ export function dropRecordRows(mode: RecordMode, sent: FileRecord[], directory: 
 }
 
 export default function DropView() {
+  useScope();
   const mobile = useMedia('(max-width:890px)');
   const nodes = useStore(state => state.nodes);
   const selected = useStore(state => state.dropNode);
@@ -164,9 +167,9 @@ export default function DropView() {
   }, [selected, lastDone, refresh]);
 
   function add(files: File[]) {
-    if (!node || !canSend) throw new Error('请先选择可收件的在线节点。');
+    if (!node || !canSend) throw new Error(tx('drop.errSelectOnlineNode'));
     const available = getState().nodes.some(row => row.id === node.id && row.online !== false && row.drop_enabled);
-    if (!available) throw new Error('所选节点已不可收件。');
+    if (!available) throw new Error(tx('drop.errNodeUnavailable'));
     enqueue(node.id, node.name, files, epoch);
   }
 
@@ -178,9 +181,9 @@ export default function DropView() {
   const targetCloud = isEphemeralNode(node);
   const targetBadge = node ? transportBadge(node, source?.id === node.id) : 'TS';
   const route = demo ? 'P2P · SIM'
-    : source?.id === node?.id && node ? '本机直投'
+    : source?.id === node?.id && node ? tx('drop.localDirect')
     : targetCloud ? ('COLAB REVERSE' + (node?.ephemeral?.expires_at ? ' · ' + formatTtl(node.ephemeral.expires_at) : ''))
-    : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : '等待选定目标';
+    : node ? nodeAvailability(node) + ' · RTT ' + nodeRtt(node.rtt_ms) : tx('drop.waitingTarget');
   const sentTotal = jobs.reduce((sum, job) => sum + job.sent, 0);
   const [sentNum, sentUnit] = splitSize(sentTotal);
   const recvFiles = recent?.files ?? [];
@@ -193,20 +196,20 @@ export default function DropView() {
     const clearable = jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage));
     const pct = activeJob ? Math.round((activeJob.sent / Math.max(1, activeJob.size)) * 100) : 0;
     const mobileRows = receipts;
-    return <section class="desk-surface channel-surface transfer-surface war-deck mobile-drop-deck" aria-label="文件传输口">
+    return <section class="desk-surface channel-surface transfer-surface war-deck mobile-drop-deck" aria-label={tx('drop.surfaceAria')}>
       <div class={'desk-title war-banner' + (activeJob ? ' is-active' : '')} style={{ '--unit': '#5cd2ff' } as CSSProperties}>
         <Send className="war-banner-art" size={34}/>
         <div class="war-banner-copy">
           <small><Radio size={11}/> WRITE-ONLY AIRLOCK // DROP V2</small>
-          <h2><Send size={17}/> 单向投递口</h2>
+          <h2><Send size={17}/>{tx('drop.mobileTitle')}</h2>
         </div>
       </div>
       <div class="drop-controls">
-        {dropNodes.length > 0 && (dropNodes.length <= 2 ? <SegmentedSwitch kind="host" label="投递目标设备" count={dropNodes.length}
+        {dropNodes.length > 0 && (dropNodes.length <= 2 ? <SegmentedSwitch kind="host" label={tx('drop.targetDeviceAria')} count={dropNodes.length}
           active={Math.max(0, dropNodes.findIndex(r => r.id === selected))}>
           {dropNodes.map(row => <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
             data-online={nodeIsOnline(row)} onClick={() => { selectDrop(row.id); setError(''); }}><i aria-hidden="true"/>{row.name}</button>)}
-        </SegmentedSwitch> : <div class="drop-pill-strip" role="group" aria-label="投递目标设备">
+        </SegmentedSwitch> : <div class="drop-pill-strip" role="group" aria-label={tx('drop.targetDeviceAria')}>
           {dropNodes.map(row => {
             const cloud = isEphemeralNode(row);
             return <button key={row.id} type="button" disabled={Boolean(activeJob)} aria-pressed={row.id === selected}
@@ -216,18 +219,19 @@ export default function DropView() {
             </button>;
           })}
         </div>)}
-        <span class="drop-cap-tag"><ShieldCheck size={12}/> 流式直传 · 100 GiB</span>
+        <span class="drop-cap-tag"><ShieldCheck size={12}/>{tx('drop.streamCapTag')}</span>
       </div>
       <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
       <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
         onClick={() => fileInput.current?.click()}>
         <UploadCloud size={30}/>
-        <strong>{activeJob ? `正在投递 · ${pct}%` : `轻点选择照片或文件，投递到 ${node?.name ?? '目标节点'}`}</strong>
-        <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : '自动防重名覆盖 · 8 MiB 分块流式落盘'}</small>
+        <strong>{activeJob ? tx('drop.sendingPct', { pct }) : tx('drop.tapToSend', { node: node?.name ?? tx('drop.targetNodeFallback') })}</strong>
+        <small>{activeJob ? `${activeJob.name} · ${activeJob.speed.toFixed(1)} MiB/s` : tx('drop.mobileSubHint')}</small>
         {activeJob && <span class="drop-bar"><i style={{ width: pct + '%' }}/></span>}
       </button>
-      {activeJob && <button type="button" class="war-mini-btn" onClick={() => void cancel(activeJob, epoch).catch(err => setError(errorText(err)))}>取消传输</button>}
-      {!!failedJobs.length && <div class="mobile-drop-queue" role="region" aria-label="中断与失败任务">
+      {activeJob && <button type="button" class="war-mini-btn" aria-label={tx('drop.cancelTransfer', { name: activeJob.name })}
+        onClick={() => void cancel(activeJob, epoch).catch(err => setError(errorText(err)))}>{tx('drop.cancel')}</button>}
+      {!!failedJobs.length && <div class="mobile-drop-queue" role="region" aria-label={tx('drop.failedQueueAria')}>
         {failedJobs.map(row => {
           const rowPct = Math.min(100, Math.round((row.sent / Math.max(1, row.size)) * 100));
           const canResume = Boolean(row.resumeSessionId) && dropNodes.some(n => n.id === row.node && n.online !== false);
@@ -236,31 +240,31 @@ export default function DropView() {
               <FileMark name={row.receipt?.name || row.name}/>
               <div class="mobile-drop-job-copy">
                 <strong>{row.receipt?.name || row.name}</strong>
-                <small>{rowPct}% · {formatSize(row.sent)} / {formatSize(row.size)} · {row.message || stageLabel[row.stage]}</small>
+                <small>{rowPct}% · {formatSize(row.sent)} / {formatSize(row.size)} · {row.message || stageLabel(row.stage)}</small>
               </div>
             </div>
             <div class="mobile-drop-job-ops">
               {row.resumeSessionId && <button type="button" class="war-mini-btn" disabled={!canResume}
-                onClick={() => { try { setError(''); resume(row, epoch); } catch (err) { setError(errorText(err)); } }}>继续传输</button>}
+                onClick={() => { try { setError(''); resume(row, epoch); } catch (err) { setError(errorText(err)); } }}>{tx('drop.resumeTransfer')}</button>}
               <button type="button" class="war-mini-btn"
-                onClick={() => void cancel(row, epoch).catch(err => setError(errorText(err)))}>{row.resumeSessionId ? '取消续传' : '移除'}</button>
+                onClick={() => void cancel(row, epoch).catch(err => setError(errorText(err)))}>{row.resumeSessionId ? tx('drop.cancelResume') : tx('drop.remove')}</button>
             </div>
           </article>;
         })}
-        {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>清除已结束任务</button>}
+        {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>{tx('drop.clearFinishedMobile')}</button>}
       </div>}
       {error && <p class="drop-err" role="alert">{error}</p>}
       <div class="drop-receipts">
         <div class="war-side-head">
-          <div class="log-tabs" role="group" aria-label="移动端记录切换">
-            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>本次回执 ({delivered.length})</button>
-            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>接收目录 ({recvFiles.length})</button>
+          <div class="log-tabs" role="group" aria-label={tx('drop.mobileLogTabsAria')}>
+            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>{tx('drop.tabSentCount', { count: delivered.length })}</button>
+            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>{tx('drop.tabDirCount', { count: recvFiles.length })}</button>
           </div>
           {recordMode === 'directory' && <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={12}/></RefreshButton>}
         </div>
         {recordMode === 'directory' && agentNodes.length > 1 && <div class="mobile-handoff-bar">
-          <small>交接目标</small>
-          <select aria-label="交接目标节点" value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
+          <small>{tx('drop.handoffTarget')}</small>
+          <select aria-label={tx('drop.handoffTargetAria')} value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
             {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
         </div>}
@@ -268,19 +272,19 @@ export default function DropView() {
           <FileMark name={r.name}/>
           <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString('zh-CN')}</small></div>
           {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={Boolean(handoffBusy)}
-            onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? '交接中…' : '送进总指挥'}</button>}
-        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? '正在读取目标接收目录…' : '支持图片、视频与大文件流式投递至目标节点接收目录。'}</span></div>}
-        {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
+            onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? tx('drop.handoffBusy') : tx('drop.sendToCommander')}</button>}
+        </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? tx('drop.loadingDir') : tx('drop.mobileEmptyHint')}</span></div>}
+        {recordMode === 'directory' && recent?.truncated && <Notice>{tx('drop.recentTruncated')}</Notice>}
       </div>
     </section>;
   }
 
-  return <section class="freight" aria-label="文件传输口">
+  return <section class="freight" aria-label={tx('drop.surfaceAria')}>
     <section class="readiness">
       <div class="read-link">
         <div class="read-device">
           <DeviceGlyph src={source && (icons?.[source.id] ?? source.icon)}/>
-          <div><b>{source?.name ?? '当前终端'}</b><small>本机算力主机</small></div>
+          <div><b>{source?.name ?? tx('drop.currentTerminal')}</b><small>{tx('drop.localHost')}</small></div>
         </div>
         <div class="read-route">
           <b>{source?.id === node?.id && node ? 'LOCAL' : targetBadge === 'COLAB' ? 'COLAB' : targetBadge === 'LAN' ? 'LAN Direct' : 'Tailscale'}</b>
@@ -289,21 +293,21 @@ export default function DropView() {
         </div>
         <div class={'read-device sink' + (targetCloud ? ' is-cloud' : '')}>
           <DeviceGlyph src={node && (icons?.[node.id] ?? node.icon)} remote cloud={targetCloud}/>
-          <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{targetCloud ? 'Colab 临时目录' : canSend ? '对端在线' : '目标节点'}</small></div>
+          <div><b>{node?.name ?? '—'}</b><small title={targetCloud ? '/content/hyperade-drop/' : undefined}>{targetCloud ? tx('drop.colabTempDir') : canSend ? tx('drop.peerOnline') : tx('drop.targetNodeFallback')}</small></div>
         </div>
       </div>
       <div class="read-meters">
         <div class="read-metric out">
-          <small><ArrowUp size={13}/> 本次直投</small>
+          <small><ArrowUp size={13}/>{tx('drop.statSent')}</small>
           <strong>{sentNum} <em>{sentUnit}</em></strong>
         </div>
         <div class="read-metric in">
-          <small><FolderOpen size={13}/> 接收目录 ({recvFiles.length})</small>
+          <small><FolderOpen size={13}/>{tx('drop.tabDirCount', { count: recvFiles.length })}</small>
           <strong>{recent ? <>{recvNum} <em>{recvUnit}</em></> : '—'}</strong>
         </div>
         <div class="read-metric instant">
           <div>
-            <small><Activity size={13}/> 当前速率</small>
+            <small><Activity size={13}/>{tx('drop.statSpeed')}</small>
             <strong>{speed.toFixed(1)} <em>MB/s</em></strong>
           </div>
           <RateSpark values={rates}/>
@@ -312,11 +316,11 @@ export default function DropView() {
     </section>
 
     <div class="freight-work">
-      <section class="shipment" aria-label="发送文件">
+      <section class="shipment" aria-label={tx('drop.sendFiles')}>
         <div class="freight-title">
-          <h2>发送文件</h2>
+          <h2>{tx('drop.sendFiles')}</h2>
           <small>OUTBOX</small>
-          {dropNodes.length <= 2 && <div class="freight-target-bar" role="group" aria-label="接收节点">
+          {dropNodes.length <= 2 && <div class="freight-target-bar" role="group" aria-label={tx('drop.receiverNodesAria')}>
             {dropNodes.map(row => {
               const cloud = isEphemeralNode(row);
               const badge = transportBadge(row, source?.id === row.id);
@@ -324,18 +328,18 @@ export default function DropView() {
                 aria-pressed={row.id === selected}
                 onClick={() => { selectDrop(row.id); setError(''); }}>
                 <i class={'t-dot' + (row.online === false ? ' off' : cloud ? ' cloud' : '')}/>
-                → {row.name}<small>{badge}</small>{row.online === false ? ' (离线)' : ''}
+                → {row.name}<small>{badge}</small>{row.online === false ? tx('drop.offlineSuffix') : ''}
               </button>;
             })}
-            {!dropNodes.length && <small>暂无可收件节点</small>}
+            {!dropNodes.length && <small>{tx('drop.noReceiverNodes')}</small>}
           </div>}
           <i/>
           <div class="airlock-ops">
-            <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? '流式直传就绪' : '待连接'}</span>
-            <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>选文件夹</button>
+            <span class="drop-engine"><i style={{ background: canSend ? 'var(--mint-ink)' : 'var(--subtle)' }}/>{canSend ? tx('drop.streamReady') : tx('drop.waitingConnect')}</span>
+            <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>{tx('drop.pickFolder')}</button>
           </div>
         </div>
-        {dropNodes.length >= 3 && <div class="freight-target-bar is-row" role="group" aria-label="接收节点">
+        {dropNodes.length >= 3 && <div class="freight-target-bar is-row" role="group" aria-label={tx('drop.receiverNodesAria')}>
           {dropNodes.map(row => {
             const cloud = isEphemeralNode(row);
             const badge = transportBadge(row, source?.id === row.id);
@@ -343,7 +347,7 @@ export default function DropView() {
               aria-pressed={row.id === selected}
               onClick={() => { selectDrop(row.id); setError(''); }}>
               <i class={'t-dot' + (row.online === false ? ' off' : cloud ? ' cloud' : '')}/>
-              → {row.name}<small>{badge}</small>{row.online === false ? ' (离线)' : ''}
+              → {row.name}<small>{badge}</small>{row.online === false ? tx('drop.offlineSuffix') : ''}
             </button>;
           })}
         </div>}
@@ -358,29 +362,29 @@ export default function DropView() {
             onDrop={e => {
               e.preventDefault(); setDrag(false); setError('');
               if (!e.dataTransfer || !canSend) return;
-              void filesFromDrop(e.dataTransfer).then(files => { if (!files.length) throw new Error('未找到可投递的文件。'); add(files); })
+              void filesFromDrop(e.dataTransfer).then(files => { if (!files.length) throw new Error(tx('drop.errNoFiles')); add(files); })
                 .catch(err => setError(errorText(err)));
             }}>
             <svg class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <rect x=".5" y="1" width="99" height="98" fill="none" stroke="currentColor" strokeWidth="1.2" strokeDasharray="6 6" vectorEffect="non-scaling-stroke"/>
             </svg>
             <AirlockArt source={source?.name} target={node?.name} ephemeral={targetCloud}/>
-            <strong>{!canSend ? '等待流式传输就绪' : drag ? '松手即发至 ' + (node?.name ?? '目标节点') : '拖入文件或文件夹，也可多选文件'}</strong>
-            <span>{drag ? '直落目标接收目录 · 自动防重名覆盖' : targetCloud ? `发送至 ${node?.name ?? 'Colab'} 临时目录 /content/hyperade-drop/ · 8 MiB 分块` : `发送至 ${node?.name ?? '目标节点'} · 文件夹按文件平铺`}</span>
-            <span class="drop-cap-pill"><b>流式传输</b> 单文件安全上限 100 GiB · 8 MiB 分块</span>
-            <b><FolderOpen size={16}/>选择文件</b>
+            <strong>{!canSend ? tx('drop.waitingStreamReady') : drag ? tx('drop.releaseToSend', { node: node?.name ?? tx('drop.targetNodeFallback') }) : tx('drop.dropZonePrompt')}</strong>
+            <span>{drag ? tx('drop.dragSubHint') : targetCloud ? tx('drop.sendToColabHint', { node: node?.name ?? 'Colab' }) : tx('drop.sendToNodeHint', { node: node?.name ?? tx('drop.targetNodeFallback') })}</span>
+            <span class="drop-cap-pill"><b>{tx('drop.streamLabel')}</b>{tx('drop.streamLimitHint')}</span>
+            <b><FolderOpen size={16}/>{tx('drop.pickFiles')}</b>
           </button>
 
           <div class="job-bin" data-empty={!jobs.length}>
             <div class="jobs-head">
               <Activity size={14}/>
-              <strong>当前传输队列</strong>
+              <strong>{tx('drop.queueTitle')}</strong>
               <b>{jobs.length}</b>
               {jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage))
-                ? <button type="button" class="airlock-btn" onClick={clearFinished}>清除已完成</button>
-                : <span>{jobs.length ? '流式分块 · 真实进度' : '空闲 · 松手即发'}</span>}
+                ? <button type="button" class="airlock-btn" onClick={clearFinished}>{tx('drop.clearCompleted')}</button>
+                : <span>{jobs.length ? tx('drop.queueActiveHint') : tx('drop.queueIdleHint')}</span>}
             </div>
-            {!!jobs.length && <div class="job-stack stack" role="region" aria-label="传输任务" tabIndex={0}>
+            {!!jobs.length && <div class="job-stack stack" role="region" aria-label={tx('drop.jobsRegionAria')} tabIndex={0}>
               {jobs.map(row => {
                 const pct = Math.min(100, Math.round((row.sent / Math.max(1, row.size)) * 100));
                 return <article class="transit-job" key={row.id}>
@@ -388,18 +392,18 @@ export default function DropView() {
                     <FileMark name={row.receipt?.name || row.name}/>
                     <strong title={row.receipt?.name || row.name}>{row.receipt?.name || row.name}</strong>
                     <span class="job-node-tag">→ {row.nodeName}</span>
-                    {row.stage === 'failed' && row.resumeSessionId && <button type="button" aria-label="继续传输" title="继续传输"
+                    {row.stage === 'failed' && row.resumeSessionId && <button type="button" aria-label={tx('drop.resumeTransfer')} title={tx('drop.resumeTransfer')}
                       disabled={!dropNodes.some(n => n.id === row.node && n.online !== false)}
                       onClick={() => { try { resume(row, epoch); } catch (err) { setError(errorText(err)); } }}><RefreshCw size={13}/></button>}
                     {(row.stage === 'sending' || row.stage === 'queued' || (row.stage === 'failed' && row.resumeSessionId)) &&
-                      <button type="button" aria-label={'取消传输 ' + row.name} title="取消"
+                      <button type="button" aria-label={tx('drop.cancelTransfer', { name: row.name })} title={tx('drop.cancel')}
                         onClick={() => void cancel(row, epoch).catch(err => setError(errorText(err)))}><X size={13}/></button>}
                   </div>
                   <div class="line-meter"><i style={{ width: pct + '%' }}/></div>
                   <div class="job-status">
                     <b>{pct}%</b>
                     <span>{formatSize(row.sent)} / {formatSize(row.size)}</span>
-                    <small>{row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : row.message || stageLabel[row.stage]}</small>
+                    <small>{row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : row.message || stageLabel(row.stage)}</small>
                   </div>
                 </article>;
               })}
@@ -408,24 +412,24 @@ export default function DropView() {
         </div>
       </section>
 
-      <section class="flight-log" aria-label="传输与接收记录">
+      <section class="flight-log" aria-label={tx('drop.historyAria')}>
         <div class="freight-title">
-          <h2>历史记录</h2>
+          <h2>{tx('drop.historyTitle')}</h2>
           <small>LOG</small>
           <i/>
-          <div class="log-tabs" role="group" aria-label="筛选记录来源">
-            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>发送</button>
-            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>接收</button>
+          <div class="log-tabs" role="group" aria-label={tx('drop.filterSourceAria')}>
+            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>{tx('drop.tabSent')}</button>
+            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>{tx('drop.tabReceived')}</button>
           </div>
           {searchOpen
-            ? <div class="file-search"><Search size={13}/><input autoFocus value={query} onInput={e => setQuery(e.currentTarget.value)} placeholder="搜索文件名…"/><button type="button" aria-label="关闭搜索" onClick={() => { setQuery(''); setSearchOpen(false); }}><X size={13}/></button></div>
-            : <button type="button" class="query-go" aria-label="搜索记录" onClick={() => setSearchOpen(true)}><Search size={14}/></button>}
+            ? <div class="file-search"><Search size={13}/><input autoFocus value={query} onInput={e => setQuery(e.currentTarget.value)} placeholder={tx('drop.searchPlaceholder')}/><button type="button" aria-label={tx('drop.closeSearch')} onClick={() => { setQuery(''); setSearchOpen(false); }}><X size={13}/></button></div>
+            : <button type="button" class="query-go" aria-label={tx('drop.searchHistoryAria')} onClick={() => setSearchOpen(true)}><Search size={14}/></button>}
           <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={13}/></RefreshButton>
         </div>
 
         <div class="log-box">
           <div class="log-grid log-columns">
-            <span>文件名</span><span>大小</span><span>方向</span><span>状态</span><span>时间</span><span/>
+            <span>{tx('drop.colFileName')}</span><span>{tx('drop.colSize')}</span><span>{tx('drop.colDirection')}</span><span>{tx('drop.colStatus')}</span><span>{tx('drop.colTime')}</span><span/>
           </div>
           <ul class="log-scroll">
             {receipts.length ? receipts.map(row => {
@@ -437,24 +441,24 @@ export default function DropView() {
                 <button type="button" class="log-grid log-target" aria-expanded={open} onClick={() => setOpenRow(open ? null : row.id)}>
                   <span class="filename"><FileMark name={row.name}/><strong title={row.name}>{row.name}</strong></span>
                   <span class="f-size">{formatSize(row.size)}</span>
-                  <span class="f-way"><ArrowUp size={13}/>{which === 'out' ? '→ ' + airlockLabel(row.node) : '接收'}</span>
-                  <span class="f-state" data-state="done"><i/>完成</span>
+                  <span class="f-way"><ArrowUp size={13}/>{which === 'out' ? '→ ' + airlockLabel(row.node) : tx('drop.tabReceived')}</span>
+                  <span class="f-state" data-state="done"><i/>{tx('drop.statusDone')}</span>
                   <time>{hhmm}</time>
                   <ChevronRight size={13}/>
                 </button>
                 {open && <div class="log-more">
-                  <span><strong>节点：</strong>{row.node || node?.name || '—'}</span>
-                  {recordMode === 'directory' && agentNodes.length > 1 && <select aria-label="交接目标节点"
+                  <span><strong>{tx('drop.nodeLabel')}</strong>{row.node || node?.name || '—'}</span>
+                  {recordMode === 'directory' && agentNodes.length > 1 && <select aria-label={tx('drop.handoffTargetAria')}
                     value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
                     {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
                   </select>}
                   {recordMode === 'directory' && chosenTarget && row.size <= MAX_MEDIA_SIZE && <button type="button" disabled={Boolean(handoffBusy)}
-                    onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? '交接中…' : '送进总指挥'}</button>}
+                    onClick={() => void sendToCommander(row)}>{handoffBusy === row.id ? tx('drop.handoffBusy') : tx('drop.sendToCommander')}</button>}
                 </div>}
               </li>;
-            }) : <li class="log-empty"><Files size={18}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? '正在读取目标接收目录…' : '暂无匹配记录'}</span></li>}
+            }) : <li class="log-empty"><Files size={18}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? tx('drop.loadingDir') : tx('drop.emptyHistory')}</span></li>}
           </ul>
-          {recordMode === 'directory' && recent?.truncated && <Notice>接收端只返回了部分最近记录。</Notice>}
+          {recordMode === 'directory' && recent?.truncated && <Notice>{tx('drop.recentTruncated')}</Notice>}
         </div>
       </section>
     </div>
