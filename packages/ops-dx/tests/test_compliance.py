@@ -119,3 +119,82 @@ class BundleBudgetTests(unittest.TestCase):
         del self.manifest["_meshGraph-hash.js"]
         with self.assertRaisesRegex(ValueError, "meshGraph"):
             self.check()
+
+
+class ZeroIntrusionTests(unittest.TestCase):
+    def scan(self, rel_path: str, content: str) -> list[str]:
+        findings: list[str] = []
+        audit.check_zero_intrusion(Path(rel_path), content, findings)
+        return findings
+
+    def test_blocks_intrusive_patterns(self):
+        cases = (
+            ("packages/core/loader.py", 'from pathlib import Path\np = Path.home() / ".claude/projects"\n', "ZI_AGENT_HOME"),
+            ("packages/core/loader.py", 'import os\np = os.path.expanduser("~/.codex/config.toml")\n', "ZI_AGENT_HOME"),
+            ("packages/core/db.py", 'import sqlite3\nsqlite3.connect("state_1.sqlite3")\n', "ZI_SENSITIVE_STATE"),
+            ("packages/core/auth.py", 'from pathlib import Path\np = Path.home() / ".codex" / "auth.json"\n', "ZI_SENSITIVE_STATE"),
+            ("packages/core/inject.py", 'import os\nos.environ["LD_PRELOAD"] = "/tmp/libevil.so"\n', "ZI_DYLIB_INJECT"),
+            ("packages/core/inject_mac.py", 'import subprocess\nsubprocess.run(["ls"], env={"DYLD_INSERT_LIBRARIES": "/tmp/a.dylib"})\n', "ZI_DYLIB_INJECT"),
+            ("packages/core/shim.py", 'import os\nos.environ["PATH"] = "/tmp/shim:" + os.environ["PATH"]\n', "ZI_PATH_SHIM"),
+            ("scripts/bootstrap.sh", '#!/usr/bin/env bash\nexport PATH="/tmp/hyperade-shim:$PATH"\n', "ZI_PATH_SHIM"),
+            ("scripts/bootstrap.ps1", '$env:PATH = "C:\\shim;$env:PATH"\n', "ZI_PATH_SHIM"),
+            ("packages/core/hooks.py", 'from pathlib import Path\n(Path(".git/hooks/pre-commit")).write_text("#!/bin/sh\\n")\n', "ZI_GIT_HOOK_WRITE"),
+            ("scripts/install.sh", 'echo "exit 0" > .git/hooks/post-checkout\n', "ZI_GIT_HOOK_WRITE"),
+        )
+        for rel_path, code, rule_id in cases:
+            with self.subTest(rel_path=rel_path, rule_id=rule_id):
+                findings = self.scan(rel_path, code)
+                self.assertTrue(any(f"[{rule_id}]" in item for item in findings), findings)
+
+    def test_exempts_self_docs_denylists_and_configs(self):
+        cases = (
+            ("scripts/audit_compliance.py", 'PATTERN = "LD_PRELOAD|~/.claude|.git/hooks/"\n'),
+            ("AGENTS.md", "No ~/.claude, state_*.sqlite*, LD_PRELOAD, or .git/hooks/.\n"),
+            ("docs/architecture.md", "Blocks state_5.sqlite* and DYLD_INSERT_LIBRARIES.\n"),
+            (".gitignore", "state_5.sqlite*\n"),
+            ("packages/artifact-sandbox/hyperade_artifact_sandbox/policy.py",
+             '_PRIVATE = frozenset({".git", ".claude"})\n'
+             'def check(name):\n    return name.startswith(("state_5.sqlite",))\n'),
+            ("packages/artifact-sandbox/tests/test_artifact_sandbox.py",
+             'SAMPLES = ("state_5.sqlite", "state_5.sqlite-wal")\n'),
+            ("packages/adapters/base/hyperade_adapter_base/workspaces.py",
+             '_SENSITIVE = {".codex", ".claude"}\n'),
+            (".github/workflows/release.yml", 'exclude: state_5.sqlite*\n'),
+            ("scripts/package-win.ps1", '$ex = "state_5.sqlite*"\n'),
+        )
+        for rel_path, content in cases:
+            with self.subTest(rel_path=rel_path):
+                self.assertEqual(self.scan(rel_path, content), [])
+
+    def test_sandbox_and_legacy_allowlist_still_block_real_intrusion(self):
+        findings = self.scan(
+            "packages/artifact-sandbox/hyperade_artifact_sandbox/runner.py",
+            'import os\nos.environ["LD_PRELOAD"] = "/tmp/x.so"\n',
+        )
+        self.assertTrue(any("[ZI_DYLIB_INJECT]" in item for item in findings), findings)
+
+        self.assertEqual(
+            self.scan(
+                "packages/adapters/claude-code/hyperade_adapter_claude_code/__init__.py",
+                'from pathlib import Path\np = Path.home() / ".claude/projects"\n',
+            ),
+            [],
+        )
+        self.assertTrue(any(
+            "[ZI_AGENT_HOME_WRITE]" in item for item in self.scan(
+                "packages/adapters/claude-code/hyperade_adapter_claude_code/__init__.py",
+                'from pathlib import Path\n(Path.home() / ".claude/projects/x.jsonl").write_text("{}")\n',
+            )
+        ))
+        self.assertTrue(any(
+            "[ZI_SENSITIVE_STATE]" in item for item in self.scan(
+                "packages/adapters/codex/hyperade_adapter_codex/adapter.py",
+                'from pathlib import Path\np = Path.home() / ".codex" / "auth.json"\n',
+            )
+        ))
+        self.assertTrue(any(
+            "[ZI_SENSITIVE_STATE]" in item for item in self.scan(
+                "packages/adapters/codex/hyperade_adapter_codex/adapter.py",
+                'from pathlib import Path\np = Path.home() / ".codex" / "state_5.sqlite"\n',
+            )
+        ))

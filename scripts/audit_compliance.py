@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import fnmatch
 import gzip
 import json
 import os
@@ -40,6 +41,65 @@ WAVE1 = {
 }
 OPTIONAL_LOCAL_IMPORTS = {
     Path("packages/mesh-auth/hyperade_mesh_auth/ed25519.py"): {"cryptography"},
+}
+
+RE_SENSITIVE_AGENT_STATE = re.compile(
+    r"(?ix)(?:state_[a-z0-9_*.-]*\.sqlite[a-z0-9_-]*"
+    r"|(?:\.claude[/\\]|\bclaude[/\\])?\.claude\.json"
+    r"|\.codex(?:['\"]\s*/\s*['\"]|[/\\])[^\"'\s]*auth\.json)"
+)
+RE_AGENT_HOME = re.compile(
+    r"(?x)(?:~[/\\]\.(?:claude|codex)\b"
+    r"|Path\.home\(\)\s*/\s*['\"]\.?(?:claude|codex)"
+    r"|expanduser\(\s*['\"]~[/\\]\.(?:claude|codex)"
+    r"|['\"]\.(?:claude|codex)(?:[/\\][^'\"]*)?['\"])"
+)
+RE_DYNAMIC_INJECTION = re.compile(r"\b(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES)\b")
+RE_PATH_SHIM = re.compile(
+    r"(?x)(?:export\s+PATH\s*=\s*[\"']?[^\"'\n]*:(?:\$PATH|\$\{PATH\})"
+    r"|\$env:PATH\s*=\s*[\"']?[^\"'\n]*;\$env:PATH"
+    r"|os\.environ(?:\.setdefault)?\s*\[\s*['\"]PATH['\"]\s*\]\s*="
+    r"|os\.putenv\(\s*['\"]PATH['\"]"
+    r"|\b(?:path_shim|shim_dir|install_shim)\b)"
+)
+RE_GIT_HOOK_PATH = re.compile(r"\.git[/\\]hooks(?:[/\\]|['\"]|$)")
+RE_GIT_HOOK_WRITE_SHELL = re.compile(
+    r"(?x)(?:>|>>|\btee\b|\bcp\b|\bmv\b|\bln\b|\bchmod\b|\binstall\b)[^\n]*\.git[/\\]hooks"
+)
+RE_DENYLIST_VAR = re.compile(
+    r"(?i)^(?:_?)(?:DENY|BLOCK|FORBID|DISALLOW|EXCLUDE|RESTRICT|SENSITIVE|PROTECTED|UNSAFE|BANNED|IGNORE|PRIVATE|SECRET)"
+)
+RE_INLINE_ALLOW = re.compile(r"#\s*compliance-allow:\s*([A-Z0-9_]+)\s*\(([^)]+)\)")
+ZI_WRITE_METHODS = {"write_text", "write_bytes", "mkdir", "touch", "symlink_to", "chmod", "replace", "rename"}
+ZI_WRITE_MODES = {"w", "a", "x", "r+", "w+", "a+", "wb", "ab", "xb", "r+b", "w+b"}
+ZI_SKIP_GLOBS = (
+    "scripts/audit_compliance.py",
+    "AGENTS.md",
+    "README.md",
+    "README.zh-CN.md",
+    "*/README.md",
+    "*/README.zh-CN.md",
+    "docs/*.md",
+    "docs/*/*.md",
+    ".gitignore",
+)
+ZI_POLICY_AND_TEST_GLOBS = (
+    "packages/artifact-sandbox/*",
+    "packages/artifact-sandbox/*/*",
+    "packages/artifact-sandbox/*/*/*",
+    "packages/adapters/base/hyperade_adapter_base/workspaces.py",
+    "packages/git-diff/tests/test_git_diff.py",
+    "packages/node-agent/tests/test_node_agent.py",
+    "packages/ops-dx/tests/test_compliance.py",
+    ".github/workflows/release.yml",
+    "scripts/package-win.ps1",
+)
+# Narrow read-only allowlist for official CLI discovery and existing workspace/session projection;
+# writes and auth/state files remain unconditionally blocked.
+ZI_LEGACY_READONLY_HOME = {
+    "packages/adapters/base/hyperade_adapter_base/discovery.py": (".claude/local",),
+    "packages/adapters/claude-code/hyperade_adapter_claude_code/__init__.py": (".claude/projects",),
+    "packages/adapters/codex/hyperade_adapter_codex/adapter.py": (".codex", ".codex-global-state.json"),
 }
 
 
@@ -120,6 +180,135 @@ def check_dependencies(path, text, findings):
             if top in optional_allowed and node not in top_level_nodes:
                 continue
             findings.append(f"{path}:{node.lineno}: non-standalone import: {name}")
+
+
+def _zi_match(rel: str, patterns: tuple[str, ...]) -> bool:
+    if any(fnmatch.fnmatch(rel, pat) for pat in patterns):
+        return True
+    if patterns is ZI_SKIP_GLOBS and rel.endswith(("/README.md", "/README.zh-CN.md")):
+        return True
+    if patterns is ZI_SKIP_GLOBS and rel.startswith("docs/") and rel.endswith(".md"):
+        return True
+    return False
+
+
+def _zi_has_allow(lines: list[str], lineno: int, rule_id: str) -> bool:
+    if 1 <= lineno <= len(lines):
+        match = RE_INLINE_ALLOW.search(lines[lineno - 1])
+        return bool(match and match.group(1) == rule_id)
+    return False
+
+
+class _ZeroIntrusionVisitor(ast.NodeVisitor):
+    def __init__(self, rel: str, policy_mode: bool):
+        self.rel = rel
+        self.policy_mode = policy_mode
+        self.hits: list[tuple[str, int, str]] = []
+        self._in_denylist = False
+
+    def _add(self, rule_id: str, node: ast.AST, msg: str):
+        self.hits.append((rule_id, getattr(node, "lineno", 1), msg))
+
+    def _legacy_readonly(self, expr: str) -> bool:
+        tokens = ZI_LEGACY_READONLY_HOME.get(self.rel)
+        if not tokens or RE_SENSITIVE_AGENT_STATE.search(expr):
+            return False
+        return any(tok in expr for tok in tokens)
+
+    def visit_Assign(self, node: ast.Assign):
+        for target in node.targets:
+            target_src = ast.unparse(target)
+            if isinstance(target, ast.Subscript) and "environ" in target_src:
+                if RE_DYNAMIC_INJECTION.search(target_src):
+                    self._add("ZI_DYLIB_INJECT", node, f"forbidden dynamic-linker env injection: {target_src}")
+                elif re.search(r"['\"]PATH['\"]", target_src):
+                    self._add("ZI_PATH_SHIM", node, f"forbidden runtime PATH shim mutation: {target_src}")
+        is_deny = self.policy_mode and all(
+            isinstance(t, ast.Name) and RE_DENYLIST_VAR.match(t.id) for t in node.targets
+        )
+        prev = self._in_denylist
+        self._in_denylist = is_deny
+        self.generic_visit(node)
+        self._in_denylist = prev
+
+    def visit_BinOp(self, node: ast.BinOp):
+        if isinstance(node.op, ast.Div) and not self._in_denylist:
+            expr = ast.unparse(node)
+            if RE_SENSITIVE_AGENT_STATE.search(expr):
+                self._add("ZI_SENSITIVE_STATE", node, f"forbidden host agent state/auth path: {expr}")
+            elif RE_AGENT_HOME.search(expr) and not self.policy_mode and not self._legacy_readonly(expr):
+                self._add("ZI_AGENT_HOME", node, f"forbidden host agent home path: {expr}")
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call):
+        call_src = ast.unparse(node)
+        func_name = (
+            node.func.attr if isinstance(node.func, ast.Attribute)
+            else node.func.id if isinstance(node.func, ast.Name) else ""
+        )
+        if RE_SENSITIVE_AGENT_STATE.search(call_src) and not self._in_denylist:
+            if not self.policy_mode or func_name in {"connect", "open", "read_text", "read_bytes", "Path"}:
+                self._add("ZI_SENSITIVE_STATE", node, f"forbidden host agent state/auth access: {call_src}")
+        is_write = func_name in ZI_WRITE_METHODS or (
+            func_name == "open" and any(
+                isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value in ZI_WRITE_MODES
+                for arg in list(node.args[1:2]) + [kw.value for kw in node.keywords if kw.arg == "mode"]
+            )
+        )
+        if is_write:
+            if RE_GIT_HOOK_PATH.search(call_src) or (".git" in call_src and "hooks" in call_src):
+                self._add("ZI_GIT_HOOK_WRITE", node, f"forbidden .git/hooks write: {call_src}")
+            if RE_AGENT_HOME.search(call_src):
+                self._add("ZI_AGENT_HOME_WRITE", node, f"forbidden host agent home write: {call_src}")
+        if func_name in {"putenv", "update", "setdefault"} or any(kw.arg == "env" for kw in node.keywords):
+            if RE_DYNAMIC_INJECTION.search(call_src):
+                self._add("ZI_DYLIB_INJECT", node, f"forbidden dynamic-linker env injection: {call_src}")
+            if func_name in {"putenv", "setdefault"} and re.search(r"['\"]PATH['\"]", call_src):
+                self._add("ZI_PATH_SHIM", node, f"forbidden PATH mutation via {func_name}")
+        if func_name == "expanduser" and RE_AGENT_HOME.search(call_src) and not self.policy_mode:
+            if not self._legacy_readonly(call_src):
+                self._add("ZI_AGENT_HOME", node, f"forbidden host agent home expansion: {call_src}")
+        self.generic_visit(node)
+
+
+def check_zero_intrusion(path: Path, text: str, findings: list[str]):
+    rel = path.as_posix()
+    if _zi_match(rel, ZI_SKIP_GLOBS):
+        return
+    policy_mode = _zi_match(rel, ZI_POLICY_AND_TEST_GLOBS)
+    lines = text.splitlines()
+    hits: list[tuple[str, int, str]] = []
+    if path.suffix.lower() == ".py":
+        try:
+            visitor = _ZeroIntrusionVisitor(rel, policy_mode=policy_mode)
+            visitor.visit(ast.parse(text, filename=rel))
+            hits.extend(visitor.hits)
+        except SyntaxError:
+            pass
+    if not policy_mode:
+        legacy_tokens = ZI_LEGACY_READONLY_HOME.get(rel, ())
+        for lineno, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if stripped.startswith(("#", "//")):
+                continue
+            if RE_SENSITIVE_AGENT_STATE.search(line):
+                hits.append(("ZI_SENSITIVE_STATE", lineno, f"forbidden host agent state/auth reference: {stripped}"))
+            elif RE_AGENT_HOME.search(line) and not (legacy_tokens and any(tok in line for tok in legacy_tokens)):
+                hits.append(("ZI_AGENT_HOME", lineno, f"forbidden host agent home reference: {stripped}"))
+            if RE_DYNAMIC_INJECTION.search(line):
+                hits.append(("ZI_DYLIB_INJECT", lineno, f"forbidden dynamic-linker injection variable: {stripped}"))
+            if RE_PATH_SHIM.search(line):
+                hits.append(("ZI_PATH_SHIM", lineno, f"forbidden PATH shim mutation: {stripped}"))
+            if RE_GIT_HOOK_WRITE_SHELL.search(line) or (path.suffix.lower() != ".py" and RE_GIT_HOOK_PATH.search(line)):
+                hits.append(("ZI_GIT_HOOK_WRITE", lineno, f"forbidden .git/hooks manipulation: {stripped}"))
+    seen: set[tuple[str, int]] = set()
+    for rule_id, lineno, msg in hits:
+        if policy_mode and _zi_has_allow(lines, lineno, rule_id):
+            continue
+        if (rule_id, lineno) in seen:
+            continue
+        seen.add((rule_id, lineno))
+        findings.append(f"{rel}:{lineno}: [{rule_id}] {msg}")
 
 
 class EntryAssets(HTMLParser):
@@ -242,6 +431,7 @@ def main():
                     code = raw.decode(encoding, errors="replace")
                     check_text(path, code, findings)
                     check_dependencies(path, code, findings)
+                    check_zero_intrusion(path, code, findings)
                     continue
             if path == metadata:
                 findings.append("pyproject.toml: missing or unreadable project metadata")
