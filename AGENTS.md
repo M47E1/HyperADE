@@ -12,8 +12,9 @@
 - 看板: 只读投影,缺 `N/A`,断连不断
 
 ## 分工(2:1 省AGY)
-- AGY薄总管极省Token:少思考/不写代码/不读大文件,重活外包;2-3 `worktree`并发Codex;传增量diff禁贴原文;验收合`main`
-- Codex(2/3):后端/协议/落盘单测/`codex_review`;Gemini MCP(1/3):前端/规划/文案/审图/调研(总管/Codex落盘)
+- AGY仅调度:少思考/不写代码/不读大文件,传增量diff,按裁决合`main`
+- Codex执行:编码/单测/校验/`codex_review`/落盘
+- Gemini MCP裁决:最终验收/代码优化精简/合并决策,兼前端/规划/文案/审图/调研
 
 ## 校验
 - `python -B -X utf8 scripts/run_all_tests.py`
