@@ -3,7 +3,12 @@ param([switch]$Commercial, [switch]$Standalone, [string]$PythonEmbedZip, [string
 
 $ErrorActionPreference = 'Stop'
 if ($PythonEmbedZip -and !$Standalone) { throw '-PythonEmbedZip requires -Standalone.' }
-if (!$OutputName) { $OutputName = if ($Standalone) { 'HyperADE-win-x64-full' } else { 'HyperADE-win-x64' } }
+$edition = if ($Standalone) { 'full' } else { 'lite' }
+if (!$OutputName) {
+    $OutputName = if ($Commercial) { "HyperADE-win-x64-commercial-$edition" }
+                  elseif ($Standalone) { 'HyperADE-win-x64-full' }
+                  else { 'HyperADE-win-x64' }
+}
 if ($OutputName -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9_-]{0,79}\z') { throw 'Expected a plain output folder name.' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $web = Join-Path $root 'packages/web-ui'
@@ -143,8 +148,8 @@ if (!$Standalone) {
     if ((Split-Path -Parent (Resolve-Path -LiteralPath $adapterStage).Path) -ne $stage) { throw 'Invalid adapter staging path.' }
     Remove-Item -LiteralPath $adapterStage -Recurse -Force
 }
-if (-not (Test-Path -LiteralPath (Join-Path $stage 'hub/hyperade_hub_gateway/__main__.py') -PathType Leaf)) {
-    throw 'Missing bundled hub.'
+foreach ($entry in 'hyperade_hub_gateway/__main__.py', 'hyperade_ops_dx/launcher.py', 'hyperade_ops_dx/updater.py') {
+    if (!(Test-Path -LiteralPath "$stage/hub/$entry" -PathType Leaf)) { throw "Missing bundled entry: $entry" }
 }
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')
 $sprites = Join-Path $stage 'web-dist/theme/sprites'
@@ -157,6 +162,8 @@ if ($Commercial) {
         throw 'Standard packages must include all 28 non-commercial sprites and their license.'
     }
 }
+[ordered]@{ edition = $edition; commercial = [bool]$Commercial } | ConvertTo-Json -Compress |
+    Set-Content -LiteralPath (Join-Path $stage 'manifest.json') -Encoding ascii
 
 @'
 [CmdletBinding()]
@@ -178,7 +185,12 @@ if (![IO.Path]::IsPathRooted($desktop)) { throw 'Desktop directory not found.' }
 $icon = Join-Path $PSScriptRoot 'hyperade.ico'
 if (!(Test-Path -LiteralPath $icon -PathType Leaf)) { $icon = $exe }
 $shell = New-Object -ComObject WScript.Shell
-$link = $shell.CreateShortcut((Join-Path $desktop 'HyperADE.lnk'))
+$path = Join-Path $desktop 'HyperADE.lnk'
+$link = $shell.CreateShortcut($path)
+if ((Test-Path -LiteralPath $path) -and $link.TargetPath -ne $exe) {
+    Write-Warning 'Keeping HyperADE.lnk: it points to another installation.'
+    return
+}
 $link.TargetPath = $exe
 $link.WorkingDirectory = $PSScriptRoot
 $link.IconLocation = "$icon,0"

@@ -61,6 +61,7 @@ class WindowsPackagingTests(unittest.TestCase):
                 if ($errors.Count) { $errors | Out-String | Write-Error; exit 1 }
             }
         """
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
         result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command],
-                                cwd=root, capture_output=True, timeout=20)
+                                cwd=root, env=env, capture_output=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))

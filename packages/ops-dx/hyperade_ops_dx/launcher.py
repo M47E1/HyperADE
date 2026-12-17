@@ -94,8 +94,9 @@ def _save_qr(path, svg):
 
 
 def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
-    dist = resolve_web_dist(args.web_dist)
-    if not args.demo and dist is None:
+    desktop = getattr(args, "parent_stdin", False)
+    dist = args.web_dist if desktop else resolve_web_dist(args.web_dist)
+    if not desktop and not args.demo and dist is None:
         raise RuntimeError("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use --demo.")
     if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
         raise ValueError("--qr-host and --qr-svg require --qr")
@@ -109,11 +110,25 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
     stop = stop_event if stop_event is not None else Event()
     out = out if out is not None else sys.stdout
     open_browser = open_browser if open_browser is not None else webbrowser.open
+    dirs = getattr(args, "ext_dir", None)
     hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=dist, demo=args.demo,
-                  ext_dirs=resolve_ext_dirs(getattr(args, "ext_dir", None)))
+                  ext_dirs=dirs if desktop else resolve_ext_dirs(dirs))
     server = worker = None
     warnings = []
     try:
+        if desktop:
+            from .updater import UpdateManager
+
+            hub.updater = UpdateManager(hub.data)
+
+            def watch_parent():
+                try:
+                    while sys.stdin.buffer.read(4096):
+                        pass
+                finally:
+                    stop.set()
+
+            Thread(target=watch_parent, daemon=True).start()
         host, port = parse_listen(args.listen or hub.registry["hub"].get("listen") or DEFAULT_LISTEN)
         bind = _ip_literal(host)
         loopback = bind.is_loopback
@@ -200,6 +215,7 @@ def main(argv=None) -> int:
     parser.add_argument("--config")
     parser.add_argument("--web-dist")
     parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
+    parser.add_argument("--parent-stdin", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--qr-host", help="IP encoded in the QR code")
     parser.add_argument("--qr-svg", help="Write a new SVG file at this path")
     for flag in ("demo", "isolated-token", "open", "qr"):

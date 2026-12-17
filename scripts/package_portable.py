@@ -115,7 +115,7 @@ def _excluded(name):
 def _tree(root, *, commercial=False, prefix=Path()):
     for child in sorted((root / prefix).iterdir()):
         relative = prefix / child.name
-        if _excluded(child.name) or (commercial and tuple(p.casefold() for p in relative.parts) == ("theme", "sprites")):
+        if _excluded(child.name) or (commercial and tuple(p.casefold() for p in relative.parts[-2:]) == ("theme", "sprites")):
             continue
         info = _entry(child)
         if stat.S_ISDIR(info.st_mode):
@@ -227,7 +227,7 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
     if output_info is not None and (not stat.S_ISDIR(output_info.st_mode) or any(output.iterdir())):
         raise ValueError("Use a new or empty output directory")
 
-    files = {Path("packages") / rel: src for rel, src in _tree(packages)}
+    files = {Path("packages") / rel: src for rel, src in _tree(packages, commercial=commercial)}
     if dist is not None:
         files.update((Path("web-dist") / rel, src) for rel, src in _tree(dist, commercial=commercial))
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -256,7 +256,7 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
         else:
             digest, size = _copy(files[rel], target)
         rows.append({"path": rel.as_posix(), "sha256": digest, "size": size})
-    manifest = {"commercial": bool(commercial), "file_count": len(rows),
+    manifest = {"edition": "portable", "commercial": bool(commercial), "file_count": len(rows),
                 "total_bytes": sum(row["size"] for row in rows), "files": rows}
     _write_builtin(_destination(output, Path("manifest.json")),
                    (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"))

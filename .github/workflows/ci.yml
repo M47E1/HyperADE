@@ -17,12 +17,17 @@ jobs:
             python: '3.12'
           - os: windows-latest
             python: '3.10'
+          - os: macos-latest
+            python: '3.12'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Use the physical temp directory on macOS
+        if: runner.os == 'macOS'
+        run: echo "TMPDIR=$(cd "$RUNNER_TEMP" && pwd -P)" >> "$GITHUB_ENV"
       - name: Python suites and compliance smoke
         run: python -B -X utf8 scripts/run_all_tests.py
 

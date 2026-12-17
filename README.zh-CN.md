@@ -111,7 +111,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 ### 方式二：Windows 一键安装或手动下载
 
-在 PowerShell 中一键安装到 `%LOCALAPPDATA%\Programs\HyperADE-portable`（首次安装默认用标准 Lite 版；用 `-Edition full` 选择内置 Python 与 .NET 8 的包）。Windows 两个版本均使用 WebView2 Evergreen。
+在 PowerShell 中一键安装到 `%LOCALAPPDATA%\HyperADE\app`（首次安装默认用标准 Lite 版；用 `-Edition full` 选择内置 Python 与 .NET 8 的包）。Windows 两个版本均使用 WebView2 Evergreen。
 
 ```powershell
 # 标准 Lite 便携版（复用系统 Python 3.10+ 与 .NET 8 Desktop Runtime x64）

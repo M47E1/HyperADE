@@ -111,7 +111,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 ### Option 2 — Windows one-line install or manual download
 
-Install via PowerShell to `%LOCALAPPDATA%\Programs\HyperADE-portable` (a fresh install defaults to standard Lite; `-Edition full` selects the bundle that includes Python and .NET 8). Both Windows editions use WebView2 Evergreen.
+Install via PowerShell to `%LOCALAPPDATA%\HyperADE\app` (a fresh install defaults to standard Lite; `-Edition full` selects the bundle that includes Python and .NET 8). Both Windows editions use WebView2 Evergreen.
 
 ```powershell
 # Standard Lite (uses existing Python 3.10+ and .NET 8 Desktop Runtime x64)

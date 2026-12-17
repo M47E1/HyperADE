@@ -46,7 +46,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         // closing its end of the stdin pipe exits the bootstrap without starting a Hub.
         // Embeddable Python ignores PYTHONPATH. Pass absolute import roots separately
         // from Hub arguments; consume the JSON before invoking the Hub entry point.
-        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import json, runpy; sys.path[:0] = json.loads(sys.argv.pop(1)); runpy.run_module('hyperade_hub_gateway', run_name='__main__', alter_sys=True)";
+        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import json, runpy; sys.path[:0] = json.loads(sys.argv.pop(1)); runpy.run_module('hyperade_ops_dx.launcher', run_name='__main__', alter_sys=True)";
         foreach (string arg in new[] { "-I", "-S", "-B", "-X", "utf8", "-c", bootstrap, JsonSerializer.Serialize(imports),
             "--listen", Origin.Authority, "--parent-stdin", "--data-dir", Path.Combine(Program.DataDirectory, "hub-data") })
             start.ArgumentList.Add(arg);

@@ -23,13 +23,13 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Test Python suites and compliance
         run: python -B -X utf8 -S scripts/run_all_tests.py
-      - run: npm install
+      - run: npm ci
         working-directory: packages/web-ui
       - name: Test Web UI and Drop client
         run: |
           $tests = @(Get-ChildItem -LiteralPath packages/web-ui/tests -Filter '*.test.mjs' -File).FullName
           node --test @tests packages/drop-v2/ts/dropClient.test.mjs
-      - name: Build Lite and Full portable packages
+      - name: Build Standard and Commercial Windows packages
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'python-3.12.10-embed-amd64.zip'
           Invoke-WebRequest -Uri 'https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip' -OutFile $zip
@@ -38,8 +38,17 @@ jobs:
           }
           ./scripts/package-win.ps1
           ./scripts/package-win.ps1 -Standalone -PythonEmbedZip $zip
-      - name: Audit the shipped Web UI bundle
+          python -B -S -X utf8 scripts/audit_compliance.py --check-bundle
+          if ($LASTEXITCODE) { throw 'Standard bundle audit failed.' }
+          ./scripts/package-win.ps1 -Commercial
+          ./scripts/package-win.ps1 -Commercial -Standalone -PythonEmbedZip $zip
+      - name: Audit the Commercial Web UI bundle
         run: python -B -S -X utf8 scripts/audit_compliance.py --check-bundle
+      - name: Package macOS and Linux with the corresponding prebuilt UI
+        run: |
+          python -B -S -X utf8 scripts/package_portable.py dist/portable --web-dist dist/HyperADE-win-x64/web-dist --archive tar.gz
+          if ($LASTEXITCODE) { throw 'Standard portable build failed.' }
+          python -B -S -X utf8 scripts/package_portable.py dist/commercial-portable --web-dist dist/HyperADE-win-x64-commercial-lite/web-dist --archive tar.gz --commercial
       - name: Verify Windows notices, backend modules and runtime exclusions
         shell: pwsh
         run: |
@@ -51,21 +60,24 @@ jobs:
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
           )
-          $lite = 'dist/HyperADE-win-x64'
-          $full = 'dist/HyperADE-win-x64-full'
+          $lite = @('dist/HyperADE-win-x64', 'dist/HyperADE-win-x64-commercial-lite')
+          $full = @('dist/HyperADE-win-x64-full', 'dist/HyperADE-win-x64-commercial-full')
           $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$'
-          $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$lite/hub/adapters.zip").Path)
-          try {
-            if ($archive.Entries | Where-Object Name -Match $excluded) { throw 'Runtime data in Lite adapter archive.' }
-            $adapterEntries = $archive.Entries.FullName
-          } finally { $archive.Dispose() }
-          foreach ($package in $lite, $full) {
+          foreach ($package in $lite + $full) {
+            $isLite = $package -in $lite
+            if ($isLite) {
+              $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath "$package/hub/adapters.zip").Path)
+              try {
+                if ($archive.Entries | Where-Object Name -Match $excluded) { throw 'Runtime data in Lite adapter archive.' }
+                $adapterEntries = $archive.Entries.FullName
+              } finally { $archive.Dispose() }
+            }
             if ((Get-FileHash -LiteralPath "$package/LICENSE").Hash -ne (Get-FileHash -LiteralPath LICENSE).Hash -or
                 !(Get-Content -LiteralPath "$package/THIRD_PARTY_NOTICES.md" -Raw).StartsWith((Get-Content -LiteralPath THIRD_PARTY_NOTICES.md -Raw))) {
               throw "Missing or mismatched distribution notice: $package"
             }
             foreach ($module in $modules) {
-              if ($package -eq $lite -and $module -clike 'hyperade_adapter_*') {
+              if ($isLite -and $module -clike 'hyperade_adapter_*') {
                 if ($adapterEntries -cnotcontains "$module/__init__.py") { throw "Missing Lite adapter: $module" }
                 continue
               }
@@ -85,18 +97,17 @@ jobs:
                 Where-Object Name -Match $excluded) {
               throw "Runtime data in Windows package: $package"
             }
+            $hub = (Resolve-Path -LiteralPath "$package/hub").Path
+            if ($isLite) {
+              if ((Test-Path "$package/python") -or (Test-Path "$package/coreclr.dll")) { throw 'Unexpected Lite runtime.' }
+              python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_adapter_codex' $hub (Join-Path $hub 'adapters.zip')
+            } else {
+              if (!(Test-Path "$package/coreclr.dll" -PathType Leaf) -or
+                  !(Test-Path "$package/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
+              & "$package/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker' $hub
+            }
+            if ($LASTEXITCODE) { throw "Backend import smoke failed: $package" }
           }
-          if ((Test-Path -LiteralPath "$lite/python") -or (Test-Path -LiteralPath "$lite/coreclr.dll")) {
-            throw 'Lite must remain framework-dependent with external Python.'
-          }
-          if (!(Test-Path -LiteralPath "$full/coreclr.dll" -PathType Leaf) -or
-              !(Test-Path -LiteralPath "$full/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
-          $liteHub = (Resolve-Path -LiteralPath "$lite/hub").Path
-          python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker, hyperade_adapter_codex' $liteHub (Join-Path $liteHub 'adapters.zip')
-          if ($LASTEXITCODE -ne 0) { throw 'Lite backend import smoke failed.' }
-          $hub = (Resolve-Path -LiteralPath "$full/hub").Path
-          & "$full/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ephemeral_worker' $hub
-          if ($LASTEXITCODE -ne 0) { throw 'Full backend import smoke failed.' }
       - name: Build Windows installers and verify release assets
         shell: pwsh
         run: |
@@ -140,18 +151,32 @@ jobs:
             $name
           }
 
-          $full = "HyperADE-$tag-win-x64-full.zip"
-          $lite = "HyperADE-$tag-win-x64-lite.zip"
-          Compress-Archive -LiteralPath dist/HyperADE-win-x64-full -DestinationPath $full -CompressionLevel Optimal
-          Compress-Archive -LiteralPath dist/HyperADE-win-x64 -DestinationPath $lite -CompressionLevel Optimal
-          if ((Get-Item -LiteralPath $lite).Length -ge 2MB) { throw 'Lite ZIP must be smaller than 2 MiB.' }
-          $assets = @($full, $lite) + @($installers)
+          $archives = foreach ($kind in 'full', 'lite', 'commercial-lite', 'commercial-full') {
+            $name = "HyperADE-$tag-win-x64-$kind.zip"
+            $folder = if ($kind -eq 'lite') { 'dist/HyperADE-win-x64' } else { "dist/HyperADE-win-x64-$kind" }
+            Compress-Archive -LiteralPath $folder -DestinationPath $name -CompressionLevel Optimal
+            if ($kind -like '*lite' -and (Get-Item -LiteralPath $name).Length -ge 2MB) { throw "Oversized Lite ZIP: $name" }
+            $name
+          }
+          foreach ($kind in 'portable', 'commercial-portable') {
+            $name = "HyperADE-$tag-$kind.tar.gz"
+            Copy-Item -LiteralPath "dist/$kind/HyperADE-portable.tar.gz" -Destination $name
+            $archives += $name
+          }
+          foreach ($name in $archives) {
+            $entries = tar -tf $name
+            if ($LASTEXITCODE -or !($entries -match '(^|[\\/])web-dist[\\/]index\.html$')) { throw "Invalid archive: $name" }
+            $sprites = @($entries -match '(^|[\\/])theme[\\/]sprites[\\/].*\.webp$')
+            $count = if ($name -like "HyperADE-$tag-*commercial-*") { 0 } else { 28 }
+            if ($sprites.Count -ne $count) { throw "Expected $count sprites in $name" }
+          }
+          $assets = $archives + $installers
           $sums = foreach ($asset in $assets) {
             $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $asset"
           }
           $sums | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
-      - name: Publish both installers and portable packages
+      - name: Verify all eight checksums and publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -161,6 +186,10 @@ jobs:
           $assets = @(
             "HyperADE-$tag-win-x64-full.zip"
             "HyperADE-$tag-win-x64-lite.zip"
+            "HyperADE-$tag-win-x64-commercial-lite.zip"
+            "HyperADE-$tag-win-x64-commercial-full.zip"
+            "HyperADE-$tag-portable.tar.gz"
+            "HyperADE-$tag-commercial-portable.tar.gz"
             "HyperADE-$version-win-x64-Full-Setup.exe"
             "HyperADE-$version-win-x64-Lite-Setup.exe"
           )

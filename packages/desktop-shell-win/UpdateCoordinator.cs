@@ -79,8 +79,10 @@ internal static class UpdateCoordinator
             || job.Port is < 1024 or > 65535 || job.Parent <= 0)
             throw new InvalidDataException("无效的更新回执。");
         string app = job.App;
+        // The one-line installer owns just this sibling of hub-data and updates.
+        bool managedApp = app.Equals(Path.Combine(Program.DataDirectory, "app"), StringComparison.OrdinalIgnoreCase);
         if (!Path.IsPathFullyQualified(app) || app != Path.TrimEndingDirectorySeparator(Path.GetFullPath(app))
-            || Path.GetDirectoryName(app) is null || Within(app, Program.DataDirectory) || Within(Program.DataDirectory, app))
+            || Path.GetDirectoryName(app) is null || (!managedApp && Within(app, Program.DataDirectory)) || Within(Program.DataDirectory, app))
             throw new InvalidDataException("程序目录与用户数据目录异常重叠。");
         Plain(app);
         Plain(Path.Combine(app, Exe));
@@ -90,17 +92,33 @@ internal static class UpdateCoordinator
             Directory.Exists(Path.Combine(app, "hub-data")))
             throw new InvalidDataException("不自动覆盖源码或含用户数据的目录。");
         string mode = File.Exists(Path.Combine(app, "unins000.exe")) ? "installer" : "portable";
-        string variant = File.Exists(Path.Combine(app, "python", "python.exe")) ? "Full" : "Lite";
+        string variant = ReadVariant(app);
         string portableSuffix = $"-win-x64-{variant.ToLowerInvariant()}.zip";
         string portableName = $"HyperADE-{offer.Version}{portableSuffix}";
         string installerName = $"HyperADE-{offer.Version}-win-x64-{variant}-Setup.exe";
         if (mode != offer.Mode || variant != offer.Variant ||
-            !(mode == "installer" ? offer.ArtifactName == installerName
+            !(mode == "installer" ? (variant is "Full" or "Lite") && offer.ArtifactName == installerName
               : offer.ArtifactName == portableName || offer.ArtifactName == $"HyperADE-v{offer.Version}{portableSuffix}"))
             throw new InvalidDataException("更新文件与当前安装类型不匹配。");
         string stage = Path.Combine(Updates, offer.Stage);
         Plain(stage);
         return stage;
+    }
+
+    private static string ReadVariant(string app)
+    {
+        string path = Path.Combine(app, "manifest.json");
+        Plain(path);
+        using var manifest = JsonDocument.Parse(File.ReadAllBytes(path));
+        var marker = manifest.RootElement;
+        bool full = File.Exists(Path.Combine(app, "python", "python.exe"));
+        bool commercial = marker.GetProperty("commercial").GetBoolean();
+        string sprites = Path.Combine(app, "web-dist", "theme", "sprites");
+        if (marker.EnumerateObject().Count() != 2 || marker.GetProperty("edition").GetString() != (full ? "full" : "lite")
+            || Directory.Exists(Path.Combine(app, "python")) != full || File.Exists(Path.Combine(app, "coreclr.dll")) != full
+            || (commercial ? Directory.Exists(sprites) : !File.Exists(Path.Combine(sprites, "LICENSE.md"))))
+            throw new InvalidDataException("安装清单与实际版本不匹配。");
+        return (commercial ? "Commercial-" : "") + (full ? "Full" : "Lite");
     }
 
     private static bool Within(string path, string root) =>
@@ -188,7 +206,7 @@ internal static class UpdateCoordinator
 
     private static string Unpack(Job job, Stream artifact)
     {
-        string folder = job.Offer.Variant == "Full" ? "HyperADE-win-x64-full" : "HyperADE-win-x64";
+        string folder = job.Offer.Variant == "Lite" ? "HyperADE-win-x64" : $"HyperADE-win-x64-{job.Offer.Variant.ToLowerInvariant()}";
         string work = job.App + ".incoming-" + job.Offer.Stage;
         if (Directory.Exists(work) || File.Exists(work)) throw new IOException("更新目标已存在。");
         Directory.CreateDirectory(work);
@@ -225,9 +243,12 @@ internal static class UpdateCoordinator
         }
         string app = Path.Combine(work, folder);
         if (!File.Exists(Path.Combine(app, Exe)) ||
+            File.Exists(Path.Combine(app, "unins000.exe")) ||
             !File.Exists(Path.Combine(app, "web-dist", "index.html")) ||
             !File.Exists(Path.Combine(app, "hub", "hyperade_hub_gateway", "__main__.py")) ||
-            File.Exists(Path.Combine(app, "python", "python.exe")) != (job.Offer.Variant == "Full"))
+            !File.Exists(Path.Combine(app, "hub", "hyperade_ops_dx", "launcher.py")) ||
+            !File.Exists(Path.Combine(app, "hub", "hyperade_ops_dx", "updater.py")) ||
+            ReadVariant(app) != job.Offer.Variant)
             throw new InvalidDataException("更新包缺少匹配的启动文件。");
         return app;
     }
