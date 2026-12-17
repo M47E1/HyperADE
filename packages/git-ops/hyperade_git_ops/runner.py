@@ -72,7 +72,7 @@ class Git:
                 return self._write(args, codes=codes)
         raise GitOpError(403, "unsafe_git_command", "Git operation not allowed")
 
-    def _write(self, args, dest=None, codes=(0,)):
+    def _write(self, args, dest=None, codes=(0,), *, stdin=subprocess.DEVNULL):
         # A .git file can redirect even a plain, registered workspace into a private home.
         paths = self._exec(("rev-parse", "--path-format=absolute", "--git-common-dir",
                             "--absolute-git-dir", "--show-toplevel")).decode().splitlines()
@@ -87,15 +87,15 @@ class Git:
             if (not path.is_absolute() or PROTECTED_PATH.search(str(actual))
                     or any(actual.is_relative_to(root) for root in private)):
                 raise GitOpError(403, "unsafe_path", "Protected Git location")
-        return self._exec(args, codes)
+        return self._exec(args, codes, stdin=stdin)
 
-    def _exec(self, args, codes=(0,)):
+    def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL):
         if monotonic() >= self.deadline:
             raise GitOpError(504, "git_timeout", "Git operation timed out")
         out = None
         try:
             process = subprocess.Popen([*self.command, *args], cwd=self.root, env=self.env, shell=False,
-                                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                                       stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
             def drain():
                 nonlocal out

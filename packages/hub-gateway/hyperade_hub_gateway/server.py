@@ -37,7 +37,7 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, OUTBOX_DELETE, WORKTREE_DELETE
+from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, OUTBOX_DELETE, WORKTREE_DELETE
 from .local import EmbeddedNode, chunk_args, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -68,7 +68,7 @@ def _request_path(raw):
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
                     and parts[6] == "threads"
-                    and parts[8:] in ([], ["steer"], ["stop"], ["approve"])
+                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"]) or CHECKPOINT_ROUTE.fullmatch(raw))
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])
@@ -469,9 +469,10 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
-            if removal and extension_query(url.query).get("force") == "1":
-                if not loop or removal[1] != hub.local_id or not self._primary_local(peer) or self._mobile():
-                    return self._deny(403, "worktree_force_local_only")
+            restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)
+            if restore or (removal and extension_query(url.query).get("force") == "1"):
+                if not loop or (removal and removal[1] != hub.local_id) or not self._primary_local(peer) or self._mobile():
+                    return self._deny(403, "checkpoint_restore_local_only" if restore else "worktree_force_local_only")
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
             if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):

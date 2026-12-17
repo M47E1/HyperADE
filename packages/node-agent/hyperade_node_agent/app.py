@@ -7,9 +7,11 @@ import stat
 import tempfile
 from collections import deque
 from collections.abc import Mapping
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
+from hashlib import sha256
 from ipaddress import ip_network
 from pathlib import Path
 from secrets import token_bytes
@@ -21,7 +23,7 @@ from weakref import WeakValueDictionary
 import hyperade_git_diff as git_diff
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
-from hyperade_adapter_base import AdapterError, AgentEvent, IdempotencyLedger, normalize_turn_request
+from hyperade_adapter_base import AdapterError, AgentAdapter, AgentEvent, IdempotencyLedger, normalize_turn_request, utc_now
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_artifact_sandbox.policy import sensitive_segment
@@ -44,6 +46,21 @@ MAX_EVENT_FRAME = 512 << 10
 MAX_THREAD_DETAIL = 3 << 20
 _LOG = logging.getLogger(__name__)
 _KEY_LOCK = Lock()
+
+
+@dataclass(eq=False)
+class _CheckpointTurn:
+    adapter: AgentAdapter
+    root: Path
+    key: tuple | None
+    turn_id: str | None = None
+    base: str | None = None
+    finishing: Future | None = None
+    lock: Lock = field(default_factory=Lock)
+
+
+def _checkpoint_id(key):
+    return "\0".join(key)
 
 
 def _bounded_detail(detail):
@@ -285,6 +302,9 @@ class NodeApp(AgentManagement):
         self._managed_custom, self._retired = {}, set()
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
+        self._checkpoint_lock = Lock()
+        self._checkpoint_turns, self._checkpoint_writes = set(), set()
+        self._checkpoint_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint")
         self.extensions = None
         if adapters is None:
             Thread(target=self.discover_adapters, daemon=True).start()
@@ -421,12 +441,24 @@ class NodeApp(AgentManagement):
             for event in adapter.stream_events(since_seq=0):
                 if self._closed.is_set():
                     break
-                self.events.publish(aid, event)
+                if event.type in ("turn.completed", "turn.failed") and event.thread_id:
+                    key = self._turn_key(adapter, event.thread_id)
+                    with self._checkpoint_lock:
+                        self.events.publish(aid, event)
+                        for run in self._checkpoint_turns:
+                            if run.adapter is adapter and run.key in (None, key):
+                                run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run, event)
+                else:
+                    self.events.publish(aid, event)
         except Exception:  # noqa: BLE001 - Isolate adapter stream failures.
             _LOG.warning("Adapter event stream failed for %s", aid)
         finally:
             with self._lock:
                 self._health[aid]["online"] = False
+            with self._checkpoint_lock:
+                for run in self._checkpoint_turns:
+                    if run.adapter is adapter and not self._closed.is_set():
+                        run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run)
 
     def _reap(self):
         while not self._closed.wait(60):
@@ -611,12 +643,18 @@ class NodeApp(AgentManagement):
     def list_workspaces(self, adapter_id):
         return self._adapter(adapter_id).list_workspaces()
 
-    def _git_workspace(self, adapter_id, workspace_id):
-        if not workspace_id:
+    def _git_workspace(self, adapter_id, workspace_id, *, use_default=False, by_path=False):
+        if not workspace_id and not use_default:
             raise AdapterError(400, "invalid_request", "Expected workspace_id")
         for row in self.list_workspaces(adapter_id):
-            if row.get("id") == workspace_id and isinstance(row.get("path"), str) and row["path"]:
+            if isinstance(row.get("path"), str) and row["path"]:
                 path = Path(row["path"])
+                if by_path:
+                    if path != Path(workspace_id):
+                        continue
+                elif not (use_default or row.get("id") == workspace_id
+                          or adapter_id == "codex" and isinstance(workspace_id, str) and path == Path(workspace_id)):
+                    continue
                 if is_plain_local(path):
                     return row, path
                 break
@@ -675,8 +713,9 @@ class NodeApp(AgentManagement):
                 options["task_id"] = path.name
                 result = ops.create_worktree(root, self.data_dir, expected_path=path, **options)
             elif action == "delete":
-                result = ops.delete_worktree(root, self.data_dir, **options)
-                path = Path(result["path"])
+                path = ops.worktree_path(root, self.data_dir, options["task_id"])
+                with self._exclusive_workspace(path):
+                    result = ops.delete_worktree(root, self.data_dir, **options)
                 updated, data = self._workspace_state(adapter_id, path, remove=True)
                 for attached in self._adapters.values():
                     if unregister := getattr(attached, "unregister_workspace", None):
@@ -735,6 +774,182 @@ class NodeApp(AgentManagement):
             resolve = getattr(adapter, "thread_key", None)
             return adapter.id, resolve(tid) if resolve else tid
 
+    def _binding_path(self, key):
+        return self.data_dir / ("checkpoint-" + sha256(_checkpoint_id(key).encode()).hexdigest() + ".json")
+
+    def _thread_workspace(self, adapter, tid, thread):
+        if workspace := thread.get("workspace_id"):
+            return self._git_workspace(adapter.id, workspace)
+        # Native history (notably ACP) can omit cwd after a restart. A binding
+        # identifies a path, never grants access to a deregistered workspace.
+        try:
+            saved = wire.decode_json(_read_state(self._binding_path(self._turn_key(adapter, tid)), 32768))
+        except FileNotFoundError:
+            return None
+        return self._git_workspace(adapter.id, saved, by_path=True)
+
+    def _claim_workspace(self, root, turn=None):
+        def overlaps(path):
+            return root.is_relative_to(path) or path.is_relative_to(root)
+
+        busy = AdapterError(409, "thread_busy", "Workspace has an active turn")
+        while True:
+            with self._checkpoint_lock:
+                if any(map(overlaps, self._checkpoint_writes)):
+                    raise busy
+                for active in self._checkpoint_turns:
+                    if overlaps(active.root) or turn and turn.key and turn.key == active.key:
+                        break
+                else:
+                    if turn:
+                        self._checkpoint_turns.add(turn)
+                    else:
+                        self._checkpoint_writes.add(root)
+                    return
+                pending = active.finishing
+                check = not pending or pending.done()
+                if check:
+                    # An overflowing adapter queue can lose the terminal event.
+                    # Never probe a half-dispatched turn or an ACP restart.
+                    if not active.key or active.lock.locked():
+                        raise busy
+                    pending = active.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, active)
+            pending.result()
+            with self._checkpoint_lock:
+                if check and active in self._checkpoint_turns and active.finishing is pending:
+                    raise busy
+
+    @contextmanager
+    def _exclusive_workspace(self, root):
+        self._claim_workspace(root)
+        try:
+            yield
+        finally:
+            with self._checkpoint_lock:
+                self._checkpoint_writes.remove(root)
+
+    def checkpoints(self, aid, tid, action, seq=None):
+        import hyperade_git_ops as ops
+
+        adapter = self._adapter(aid)
+        workspace = self._thread_workspace(adapter, tid, adapter.get_thread(tid))
+        if not workspace:
+            raise AdapterError(400, "invalid_request", "Expected workspace_id")
+        _, root = workspace
+        key = _checkpoint_id(self._turn_key(adapter, tid))
+        if action == "list":
+            return ops.list_checkpoints(root, key)
+        if action == "diff":
+            return ops.checkpoint_diff(root, key, seq, reader=git_diff.reader)
+        if action != "restore":
+            raise ValueError("Unknown checkpoint action")
+        self._require_configured(aid)
+
+        def restore():
+            with self._exclusive_workspace(root):
+                thread = adapter.get_thread(tid)
+                actual = self._thread_workspace(adapter, tid, thread)
+                if thread.get("running") or not actual or actual[1] != root:
+                    raise AdapterError(409, "thread_busy", "Workspace has an active turn")
+                return ops.restore_checkpoint(root, key, seq)
+
+        return self._write_turn(adapter, tid, None, restore)
+
+    def _start_checkpoint(self, adapter, req):
+        try:
+            import hyperade_git_ops as ops
+        except ModuleNotFoundError:
+            return adapter.start_turn(req)
+
+        try:
+            workspace = None
+            if req.workspace_id:
+                workspace = self._git_workspace(adapter.id, req.workspace_id)
+            elif req.thread_id:
+                thread = adapter.get_thread(req.thread_id)
+                workspace = self._thread_workspace(adapter, req.thread_id, thread)
+                if workspace and not thread.get("workspace_id"):
+                    req = replace(req, workspace_id=workspace[0]["id"])
+            if not workspace and adapter.id != "codex":
+                workspace = self._git_workspace(adapter.id, None, use_default=True)
+        except (AdapterError, OSError, ValueError):
+            workspace = None
+        if not workspace:
+            # Codex chooses its own cwd when omitted. Do not snapshot a guess.
+            result = adapter.start_turn(req)
+            if adapter.id == "codex" and (tid := result.get("thread_id")):
+                try:
+                    thread = adapter.get_thread(tid)
+                    if thread.get("running") and thread.get("workspace_id"):
+                        _, root = self._git_workspace(adapter.id, thread["workspace_id"])
+                        run = _CheckpointTurn(adapter, root, self._turn_key(adapter, tid), result.get("turn_id"))
+                        with self._checkpoint_lock:
+                            self._checkpoint_turns.add(run)
+                except (AdapterError, OSError, ValueError):
+                    pass
+            return result
+
+        _, root = workspace
+        run = _CheckpointTurn(adapter, root, self._turn_key(adapter, req.thread_id))
+        with run.lock:
+            self._claim_workspace(root, run)
+            try:
+                if (root / ".git").exists():
+                    try:
+                        run.base = ops.snapshot_tree(root)
+                    except (ops.GitOpError, OSError, ValueError):
+                        _LOG.warning("Before checkpoint unavailable for %s", adapter.id)
+                result = adapter.start_turn(req)
+                run.turn_id = result.get("turn_id")
+                run.key = self._turn_key(adapter, result.get("thread_id", req.thread_id))
+            except BaseException:
+                with self._checkpoint_lock:
+                    self._checkpoint_turns.remove(run)
+                raise
+            if not run.key or result.get("accepted") is False:
+                with self._checkpoint_lock:
+                    self._checkpoint_turns.remove(run)
+            elif run.base:
+                # Only bind the pre-dispatch tree once the adapter accepts the turn.
+                try:
+                    ops.create_checkpoint(root, _checkpoint_id(run.key), tree=run.base)
+                    _write_state(self._binding_path(run.key), wire.encode_json(str(root)))
+                except (ops.GitOpError, OSError, ValueError):
+                    _LOG.warning("Could not bind checkpoint for %s", adapter.id)
+            return result
+
+    def _finish_checkpoint(self, run, event=None):
+        import hyperade_git_ops as ops
+
+        # A terminal can precede the start receipt or arrive mid ACP restart.
+        with run.lock:
+            with self._checkpoint_lock:
+                if run not in self._checkpoint_turns:
+                    return
+            adapter = run.adapter
+            tid = event.thread_id if event else run.key[1]
+            terminal = event.payload.get("turn_id") if event else None
+            if run.key != self._turn_key(adapter, tid) or terminal and run.turn_id and run.turn_id != terminal:
+                return
+            keep_active = False
+            try:
+                if not terminal:
+                    keep_active = adapter.get_thread(tid).get("running") is not False
+                if keep_active or not run.base:
+                    return
+                row = ops.create_checkpoint(run.root, _checkpoint_id(run.key), "after", base_tree=run.base)
+                if row:
+                    self.events.publish(adapter.id, AgentEvent(0, utc_now(), self.node_id, adapter.id,
+                                        "turn.checkpoint", dict(row, turn_id=run.turn_id), tid))
+            except AdapterError as exc:
+                keep_active = event is None and exc.status != 404 and self._health[adapter.id]["online"]
+            except (ops.GitOpError, OSError, ValueError):
+                _LOG.warning("After checkpoint unavailable for %s", adapter.id)
+            finally:
+                if not keep_active:
+                    with self._checkpoint_lock:
+                        self._checkpoint_turns.remove(run)
+
     def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False):
         replay = (adapter.id, request_id) if request_id is not None else None
         with self._turn_lock:
@@ -790,11 +1005,12 @@ class NodeApp(AgentManagement):
             raise AdapterError(400, "invalid_request", "Use media_ids instead of client attachments")
 
         def write():
-            if not req.media_ids:
-                return adapter.start_turn(req)
-            with self._media_lock:
-                attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
-            return adapter.start_turn(replace(req, attachments=attachments))
+            turn = req
+            if req.media_ids:
+                with self._media_lock:
+                    attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
+                turn = replace(req, attachments=attachments)
+            return self._start_checkpoint(adapter, turn)
 
         return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
 
@@ -804,8 +1020,18 @@ class NodeApp(AgentManagement):
         adapter = self._adapter(adapter_id)
         if expected_turn_seq is not None:
             expected_turn_seq = wire.validate_turn_seq(expected_turn_seq)
-        return self._write_turn(adapter, thread_id, expected_turn_seq,
-                                lambda: adapter.steer_or_stop(thread_id, action, text))
+
+        def write():
+            key = self._turn_key(adapter, thread_id)
+            with self._checkpoint_lock:
+                run = next((r for r in self._checkpoint_turns if r.key == key), None)
+            with run.lock if run else nullcontext():
+                result = adapter.steer_or_stop(thread_id, action, text)
+                if run and result and result.get("mode") == "restart":
+                    run.turn_id = result["turn_id"]
+                return result
+
+        return self._write_turn(adapter, thread_id, expected_turn_seq, write)
 
     def answer_approval(self, adapter_id, thread_id, request_id, decision):
         return self._adapter(adapter_id).answer_approval(thread_id, request_id, decision)
@@ -924,3 +1150,5 @@ class NodeApp(AgentManagement):
                 _LOG.warning("Adapter shutdown failed for %s", adapter.id)
         if worker is not None:
             worker.join(timeout=4)
+        if worker_pool := getattr(self, "_checkpoint_worker", None):
+            worker_pool.shutdown()

@@ -1,0 +1,364 @@
+"""Exercise the actual Git object store, index, refs and worktree, not a mock Git."""
+
+from hashlib import sha1
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import hyperade_git_ops.checkpoint as checkpoints
+from hyperade_git_ops import (GitOpError, create_checkpoint, create_worktree, delete_worktree,
+                              list_checkpoints, restore_checkpoint, snapshot_tree)
+
+THREAD = "agent/线程 [1]"
+
+
+@unittest.skipUnless(shutil.which("git"), "Git required")
+class CheckpointTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "repo space"
+        self.repo.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_OPTIONAL_LOCKS="0")
+        self.git("init", "--template=", "-b", "main")
+        self.file = self.repo / "tracked"
+        self.index = self.repo / ".git" / "index"
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, "-c", "user.name=Test",
+                               "-c", "user.email=test@example.invalid", "-c", "core.quotePath=false", *args],
+                              cwd=self.repo, env=self.env, capture_output=True, check=True, timeout=10,
+                              encoding="utf-8").stdout.strip()
+
+    def initial(self):
+        self.file.write_bytes(b"original\n")
+        (self.repo / ".gitignore").write_bytes(b"node_modules/\n*.ignored\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "initial")
+
+    def test_three_turns_keep_index_log_and_status_and_deduplicate(self):
+        self.initial()
+        self.file.write_bytes(b"staged\n")
+        self.git("add", "tracked")
+        index = self.index.read_bytes()
+        log = self.git("log", "--format=%H")
+        for i in range(3):
+            self.file.write_bytes(f"before {i}\n".encode())
+            status = self.git("status", "--porcelain")
+            before = create_checkpoint(self.repo, THREAD)
+            self.assertIsNone(create_checkpoint(self.repo, THREAD))
+            self.assertEqual(self.git("status", "--porcelain"), status)
+            self.file.write_bytes(f"after {i}\nsecond\n".encode())
+            after = create_checkpoint(self.repo, THREAD, "after", base_tree=before["tree"])
+            self.assertEqual((after["files_changed"], after["additions"], after["deletions"]), (1, 2, 1))
+            self.assertEqual(self.git("status", "--porcelain"), status)
+            self.assertEqual(self.index.read_bytes(), index)
+            self.assertEqual(self.git("log", "--format=%H"), log)
+        rows = list_checkpoints(self.repo, THREAD)
+        self.assertEqual([r["seq"] for r in rows], [6, 5, 4, 3, 2, 1])
+        self.assertEqual(rows[0], after)
+        self.assertEqual(json.loads(self.git("show", "-s", "--format=%s", after["commit"]))["base_tree"],
+                         before["tree"])
+        self.assertEqual(self.git("log", "--branches", "--format=%H"), log)
+        # --all includes custom refs. Only isolated root commits, never branch ancestors.
+        self.assertEqual(set(self.git("log", "--all", "--not", "--branches", "--format=%H%P").splitlines()),
+                         {r["commit"] for r in rows})
+        self.assertEqual(self.git("branch", "--list"), "* main")
+
+    def test_unborn_literal_paths_and_protection_can_be_restored(self):
+        names = ["--force", "[ab] #题 目", "a", "nested/评论 💡.txt"]
+        if os.name != "nt":
+            names += [":(exclude)*", "literal\nnewline", "q?*"]
+        for name in names:
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(name.encode())
+        tree = snapshot_tree(self.repo)
+        (self.repo / names[0]).unlink()
+        self.file.write_bytes(b"new")
+        first = create_checkpoint(self.repo, THREAD, tree=tree)
+        after = create_checkpoint(self.repo, THREAD, "after", base_tree=tree)
+        self.assertEqual(after["files_changed"], 2)
+        saved = restore_checkpoint(self.repo, THREAD, first["seq"])["pre_restore"]
+        self.assertEqual((saved["kind"], saved["tree"], saved["seq"]), ("pre_restore", after["tree"], 3))
+        self.assertFalse(self.file.exists())
+        for name in names:
+            self.assertEqual((self.repo / name).read_bytes(), name.encode())
+        restore_checkpoint(self.repo, THREAD, saved["seq"])
+        self.assertEqual(self.file.read_bytes(), b"new")
+        self.assertFalse((self.repo / names[0]).exists())
+        self.assertFalse(self.index.exists())
+        self.assertEqual(self.git("branch", "--list"), "")
+
+    def test_ignored_and_staged_files_survive_round_trip(self):
+        self.initial()
+        first = create_checkpoint(self.repo, THREAD)
+        self.file.unlink()
+        staged = self.repo / "newly staged"
+        staged.write_bytes(b"staged")
+        self.git("add", "-A")
+        staged.write_bytes(b"unstaged")
+        untracked = self.repo / "added"
+        untracked.write_bytes(b"added")
+        modules = self.repo / "node_modules"
+        modules.mkdir()
+        ignored = modules / "keep"
+        ignored.write_bytes(b"never delete")
+        index = self.index.read_bytes()
+        saved = restore_checkpoint(self.repo, THREAD, first["seq"])["pre_restore"]
+        self.assertEqual(self.file.read_bytes(), b"original\n")
+        self.assertFalse(staged.exists() or untracked.exists())
+        self.assertEqual(ignored.read_bytes(), b"never delete")
+        restore_checkpoint(self.repo, THREAD, saved["seq"])
+        self.assertFalse(self.file.exists())
+        self.assertEqual(staged.read_bytes(), b"unstaged")
+        self.assertEqual(untracked.read_bytes(), b"added")
+        self.assertEqual(ignored.read_bytes(), b"never delete")
+        self.assertEqual(self.index.read_bytes(), index)
+
+    def test_protected_even_when_tracked_and_via_hard_link(self):
+        self.initial()
+        names = [f".{agent}.json" for agent in ("claude", "codex")]
+        names += [f".{agent}/{key}" for agent, key in (("claude", ".credentials.json"), ("codex", "auth.json"))]
+        names += ["nested/AUTH.JSON", "sample.sqlite-wal", "temp.SQLITE3", "oauth_creds.json"]
+        names += ["nested/server.KEY", "client.token", "cert.Pem", "backup.pfx", "vault.part",
+                  ".env.local", ".env", "nodes.json", "notify.json", "setup.json", ".gnupg/private",
+                  "id_ed25519", "sample.db-wal", "sub/secret.token/data"]
+        blob = self.git("rev-parse", "HEAD:tracked")
+        self.git("update-index", "--add", "--cacheinfo", "100644", blob, names[0])
+        self.git("update-index", "--add", "--cacheinfo", "100644", blob, "client.token")
+        self.git("commit", "-m", "tracked placeholder")
+        sentinel = b"synthetic identity fixture"
+        for name in names:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(sentinel)
+        (self.repo / "alias").hardlink_to(self.repo / names[0])
+        row = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(self.git("ls-tree", "-r", "--name-only", row["tree"]).splitlines(),
+                         [".gitignore", "tracked"])
+        raw = b"blob %d\0" % len(sentinel) + sentinel
+        digest = sha1(raw).hexdigest()
+        self.assertFalse((self.repo / ".git" / "objects" / digest[:2] / digest[2:]).exists())
+        restore_checkpoint(self.repo, THREAD, 1)
+        self.assertTrue(all((self.repo / name).exists() for name in names))
+
+    def test_restore_fails_closed_on_conflict_or_failed_protection(self):
+        self.initial()
+        name = self.repo / "plain"
+        name.write_bytes(b"plain")
+        create_checkpoint(self.repo, THREAD)
+        (self.repo / ".gitignore").write_bytes(b"plain\n")
+        name.write_bytes(b"now ignored")
+        self.file.write_bytes(b"do not lose")
+        with self.assertRaises(GitOpError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(name.read_bytes(), b"now ignored")
+        self.assertEqual(len(list_checkpoints(self.repo, THREAD)), 1)
+        (self.repo / ".gitignore").write_bytes(b"*.ignored\n")
+        with patch("hyperade_git_ops.checkpoint._store", side_effect=OSError("no space")), self.assertRaises(OSError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(self.file.read_bytes(), b"do not lose")
+
+    def test_file_directory_swaps_do_not_remove_ignored_children(self):
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        self.file.unlink()
+        self.file.mkdir()
+        child = self.file / "inside"
+        child.write_bytes(b"nested")
+        ignored = self.file / "keep.ignored"
+        ignored.touch()
+        with self.assertRaises(GitOpError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertTrue(ignored.exists() and child.exists())
+        ignored.unlink()
+        undo = restore_checkpoint(self.repo, THREAD, 1)["pre_restore"]
+        self.assertEqual(self.file.read_bytes(), b"original\n")
+        restore_checkpoint(self.repo, THREAD, undo["seq"])
+        self.assertEqual(child.read_bytes(), b"nested")
+
+    def test_private_home_is_not_a_checkpoint_workspace(self):
+        home = self.root / "profile"
+        home.mkdir()
+        self.initial()
+        private = home / ("." + "codex")
+        self.repo.rename(private)
+        with patch.object(Path, "home", return_value=home), self.assertRaises(GitOpError) as error:
+            create_checkpoint(private, THREAD)
+        self.assertEqual(error.exception.status, 403)
+
+    def test_force_checkout_cannot_unlink_ignored_parent_file(self):
+        parent = self.repo / "folder"
+        parent.mkdir()
+        (parent / "child").touch()
+        create_checkpoint(self.repo, THREAD)
+        (parent / "child").unlink()
+        parent.rmdir()
+        parent.write_bytes(b"must survive")
+        (self.repo / ".gitignore").write_bytes(b"folder\n")
+        with self.assertRaises(GitOpError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(parent.read_bytes(), b"must survive")
+        self.assertTrue((self.repo / ".gitignore").exists())
+
+    def test_target_attributes_hooks_and_required_filters(self):
+        self.initial()
+        attrs = self.repo / ".gitattributes"
+        attrs.write_bytes(b"tracked text eol=crlf filter=fixture\n")
+        self.file.write_bytes(b"original\r\n")
+        hooks = self.root / "custom"
+        hooks.mkdir()
+        hook = hooks / "reference-transaction"
+        hook.write_bytes(b"#!/bin/sh\necho ran > hook-ran\n")
+        hook.chmod(0o755)
+        self.git("config", "core.hooksPath", str(hooks))
+        for op in ("process", "smudge", "clean"):
+            self.git("config", "filter.fixture." + op, "echo ran > filter-ran")
+        self.git("config", "filter.fixture.required", "true")
+        create_checkpoint(self.repo, THREAD)
+        attrs.write_bytes(b"tracked text eol=lf\n")
+        self.file.write_bytes(b"edited\n")
+        restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(self.file.read_bytes(), b"original\r\n")
+        self.assertEqual(attrs.read_bytes(), b"tracked text eol=crlf filter=fixture\n")
+        self.assertFalse((self.repo / "filter-ran").exists() or (self.repo / "hook-ran").exists())
+
+    def test_raw_mixed_endings_and_ident_survive_protection_and_undo(self):
+        self.initial()
+        attrs = self.repo / ".gitattributes"
+        attrs.write_bytes(b"tracked text eol=lf ident\n")
+        raw = b"one\r\ntwo\n$Id: original $\r\n"
+        self.file.write_bytes(raw)
+        create_checkpoint(self.repo, THREAD)
+        attrs.write_bytes(b"tracked text eol=crlf ident\n")
+        edit = b"before\nrestore\r\n$Id$\n"
+        self.file.write_bytes(edit)
+        undo = restore_checkpoint(self.repo, THREAD, 1)["pre_restore"]
+        self.assertEqual(self.file.read_bytes(), raw)
+        restore_checkpoint(self.repo, THREAD, undo["seq"])
+        self.assertEqual(self.file.read_bytes(), edit)
+        info = self.repo / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_bytes(b"tracked text eol=lf\n")
+        with self.assertRaises(GitOpError):
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(self.file.read_bytes(), edit)
+
+    def test_tracked_case_rename_restores_both_spellings(self):
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        renamed = self.repo / "Tracked"
+        self.file.rename(renamed)
+        undo = restore_checkpoint(self.repo, THREAD, 1)["pre_restore"]
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.lower() == "tracked"], ["tracked"])
+        restore_checkpoint(self.repo, THREAD, undo["seq"])
+        self.assertEqual([p.name for p in self.repo.iterdir() if p.name.lower() == "tracked"], ["Tracked"])
+
+    def test_concurrent_edit_after_protection_never_deleted_or_overwritten(self):
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        extra = self.repo / "extra"
+        store = checkpoints._store
+        for changed in (extra, self.file):
+            self.file.write_bytes(b"pending")
+            extra.write_bytes(b"pending")
+
+            def race(*args):
+                row = store(*args)
+                changed.write_bytes(b"outside")
+                return row
+
+            with patch.object(checkpoints, "_store", race), self.assertRaises(GitOpError) as error:
+                restore_checkpoint(self.repo, THREAD, 1)
+            self.assertEqual(error.exception.code, "checkpoint_conflict")
+            self.assertEqual(changed.read_bytes(), b"outside")
+            self.assertTrue(extra.exists() and self.file.exists())
+            self.assertEqual(error.exception.details["pre_restore_seq"], list_checkpoints(self.repo, THREAD)[0]["seq"])
+
+    def test_checkout_failure_returns_undo_number_before_mutating_live_files(self):
+        self.initial()
+        create_checkpoint(self.repo, THREAD)
+        self.file.write_bytes(b"changed")
+        extra = self.repo / "extra"
+        extra.touch()
+        write = checkpoints.Git._write
+
+        def fail(git, args, **kwargs):
+            if args[0] == "checkout-index":
+                raise GitOpError(409, "git_failed", "checkout failed")
+            return write(git, args, **kwargs)
+
+        with patch.object(checkpoints.Git, "_write", fail), self.assertRaises(GitOpError) as error:
+            restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(error.exception.details, {"pre_restore_seq": 2})
+        self.assertEqual(list_checkpoints(self.repo, THREAD)[0]["kind"], "pre_restore")
+        self.assertEqual(self.file.read_bytes(), b"changed")
+        self.assertTrue(extra.exists())
+
+    def test_gc_thirty_per_thread(self):
+        for n in range(32):
+            self.file.write_bytes(str(n).encode())
+            self.assertEqual(create_checkpoint(self.repo, THREAD)["seq"], n + 1)
+        create_checkpoint(self.repo, "other")
+        self.assertEqual([r["seq"] for r in list_checkpoints(self.repo, THREAD)], list(range(32, 2, -1)))
+        self.assertEqual(len(list_checkpoints(self.repo, "other")), 1)
+        with self.assertRaises(GitOpError) as error:
+            restore_checkpoint(self.repo, THREAD, 2)
+        self.assertEqual(error.exception.status, 404)
+        self.git("gc", "--prune=now")
+        oldest = list_checkpoints(self.repo, THREAD)[-1]
+        self.assertEqual(self.git("show", oldest["base_tree"] + ":tracked"), "1")
+        (self.repo / ".gitignore").write_bytes(b"tracked\n")
+        with self.assertRaises(GitOpError) as conflict:
+            restore_checkpoint(self.repo, THREAD, 3)
+        self.assertEqual(conflict.exception.code, "checkpoint_conflict")
+        self.assertEqual(list_checkpoints(self.repo, THREAD)[-1], oldest)
+        (self.repo / ".gitignore").unlink()
+        restore_checkpoint(self.repo, THREAD, 3)
+        self.assertEqual(self.file.read_bytes(), b"2")
+        self.assertEqual(len(list_checkpoints(self.repo, THREAD)), 30)
+
+    def test_worktree_scope_and_cleanup_only_after_removal(self):
+        self.initial()
+        data = self.root / "node"
+        path = Path(create_worktree(self.repo, data, "task")["path"])
+        parent = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(list_checkpoints(path, THREAD), [])
+        extra = path / "extra"
+        extra.touch()
+        create_checkpoint(path, THREAD)
+        create_checkpoint(path, "other")
+        with self.assertRaises(GitOpError):
+            delete_worktree(self.repo, data, "task")
+        self.assertEqual(len(list_checkpoints(path, THREAD)), 1)
+        extra.unlink()
+        delete_worktree(self.repo, data, "task")
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [parent])
+        refs = self.git("for-each-ref", "--format=%(refname)", "refs/hyperade/checkpoints")
+        self.assertRegex(refs, r"^refs/hyperade/checkpoints/[0-9a-f]{64}/1$")
+        self.assertEqual(self.git("for-each-ref", "--format=%(refname)", "refs/hyperade/checkpoint-bases"),
+                         refs.replace("/checkpoints/", "/checkpoint-bases/"))
+
+    def test_locked_refs_do_not_cancel_removal_and_retry_before_reuse(self):
+        self.initial()
+        data = self.root / "node"
+        path = Path(create_worktree(self.repo, data, "retry")["path"])
+        create_checkpoint(path, THREAD)
+        ref = self.git("for-each-ref", "--format=%(refname)", "refs/hyperade/checkpoints")
+        lock = self.repo / ".git" / (ref + ".lock")
+        lock.touch()
+        result = delete_worktree(self.repo, data, "retry", delete_branch=True)
+        self.assertTrue(result["checkpoint_cleanup_pending"])
+        self.assertFalse(path.exists())
+        lock.unlink()
+        create_worktree(self.repo, data, "retry")
+        self.assertEqual(list_checkpoints(path, THREAD), [])
+        self.assertEqual(self.git("for-each-ref", "refs/hyperade/"), "")

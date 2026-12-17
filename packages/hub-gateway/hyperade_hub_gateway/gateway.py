@@ -71,6 +71,10 @@ _ROUTE = re.compile(
 )
 WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
 OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
+CHECKPOINT_ROUTE = re.compile(
+    _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
+    r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
+)
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
 
 
@@ -879,11 +883,12 @@ class Gateway(SetupOnboarding):
                           media_id=key, name=filename, size=saved_size, mime=mime), 201)
 
     def route_node(self, method, path, query):
+        checkpoint = CHECKPOINT_ROUTE.fullmatch(path)
         if method == "DELETE":
             match = WORKTREE_DELETE.fullmatch(path) or OUTBOX_DELETE.fullmatch(path)
         else:
-            match = _ROUTE.fullmatch(path)
-        if not match:
+            match = checkpoint or _ROUTE.fullmatch(path)
+        if not match or (checkpoint and query):
             return None, ""
         node_id, suffix = match.groups()
         if suffix.startswith(("/drop/outbox", "/drop/download/")):
@@ -935,10 +940,14 @@ class Gateway(SetupOnboarding):
         post = suffix in ("/media", "/drop/init", "/drop/chunk", "/drop/finish", "/drop/cancel", "/drop/status") or (
             suffix.startswith("/agents/") and suffix.endswith(("/turns", "/steer", "/stop", "/approve"))
             and ("/threads/" not in suffix or suffix.count("/") == 5))
+        if checkpoint:
+            post = suffix.endswith("/restore")
         if method != "DELETE" and (method not in ("GET", "POST")
                                    or not (workspace or ext) and (method == "POST") != post):
             return None, ""
         demo = self.demo_mode
+        if checkpoint and demo:
+            raise AdapterError(403, "checkpoints_disabled_in_demo", "Demo checkpoints are disabled")
         if demo and (method == "DELETE" or method == "POST" and workspace and suffix.endswith("/worktrees")):
             raise AdapterError(409, "worktrees_disabled_in_demo", "Demo worktrees are read-only")
         if ext and demo:

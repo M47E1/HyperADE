@@ -28,8 +28,9 @@ def split_target(target):
     parts = [unquote(p, errors="strict") for p in path[len(PREFIX):].split("/")]
     if any(not p or re.search(r"[%\\\x00-\x1f\x7f]", p) for p in parts):
         raise ValueError("Invalid request target")
-    thread_route = (len(parts) in (4, 5) and parts[0] == "agents" and parts[2] == "threads"
-                    and (len(parts) == 4 or parts[4] in ("steer", "stop", "approve")))
+    thread_route = (len(parts) >= 4 and parts[0] == "agents" and parts[2] == "threads"
+                    and (parts[4:] in ([], ["steer"], ["stop"], ["approve"], ["checkpoints"])
+                         or len(parts) == 7 and parts[4] == "checkpoints" and parts[6] in ("diff", "restore")))
     for i, p in enumerate(parts):
         if ("/" in p and not (thread_route and i == 3)) or any(s in ("", ".", "..") for s in p.split("/")):
             raise ValueError("Invalid request target")
@@ -58,6 +59,19 @@ def chunk_args(headers):
                                   headers.get("Content-Length"), headers.get("Content-Type"), None)
 
 
+def _git_reply(status, operation, *args, **kwargs):
+    try:
+        from hyperade_git_ops import GitOpError
+    except ModuleNotFoundError:
+        raise AdapterError(503, "git_ops_unavailable", "Git operations are unavailable") from None
+    try:
+        return json_reply(status, operation(*args, **kwargs))
+    except GitOpError as exc:
+        return json_reply(exc.status, {"error": exc.code, **exc.details})
+    except OSError:
+        return json_reply(500, {"error": "git_failed"})
+
+
 def _worktrees(app, method, aid, tail, query, body, remote):
     if method == "GET" and not tail and not body and query.keys() == {"workspace_id"}:
         action, args = "list", query
@@ -78,14 +92,19 @@ def _worktrees(app, method, aid, tail, query, body, remote):
         raise AdapterError(400, "invalid_request", "Invalid worktree request")
     if not isinstance(args.get("workspace_id"), str) or not args["workspace_id"]:
         raise AdapterError(400, "invalid_request", "Expected workspace_id")
-    try:
-        from hyperade_git_ops import GitOpError
-    except ModuleNotFoundError:
-        raise AdapterError(503, "git_ops_unavailable", "Worktree support is unavailable") from None
-    try:
-        return json_reply(201 if action == "create" else 200, app.worktrees(aid, action=action, **args))
-    except GitOpError as exc:
-        return json_reply(exc.status, {"error": exc.code, **exc.details})
+    return _git_reply(201 if action == "create" else 200, app.worktrees, aid, action=action, **args)
+
+
+def _checkpoints(app, method, aid, tid, tail, query, body):
+    if query or (body if method == "GET" else json_body(body)):
+        raise ValueError("Unexpected checkpoint parameters")
+    if not tail and method == "GET":
+        return _git_reply(200, app.checkpoints, aid, tid, "list")
+    if len(tail) == 2 and (method, tail[1]) in (("GET", "diff"), ("POST", "restore")):
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", tail[0]):
+            raise ValueError("Invalid checkpoint sequence")
+        return _git_reply(200, app.checkpoints, aid, tid, tail[1], int(tail[0]))
+    raise AdapterError(404, "not_found", "Unknown checkpoint route")
 
 
 def _agent(app, method, parts, query, payload, cached_health, remote=False):
@@ -151,6 +170,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
     if len(parts) >= 3 and parts[0] == "agents":
         if parts[2] == "worktrees":
             return _worktrees(app, method, parts[1], parts[3:], query, body, remote)
+        if len(parts) >= 5 and parts[2] == "threads" and parts[4] == "checkpoints":
+            return _checkpoints(app, method, parts[1], parts[3], parts[5:], query, body)
         value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:

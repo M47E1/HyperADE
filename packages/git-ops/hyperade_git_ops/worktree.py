@@ -37,6 +37,8 @@ def _plain(path):
             break
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
             raise GitOpError(403, "unsafe_path", "Links and junctions are not allowed")
+        if item != path and not stat.S_ISDIR(info.st_mode):
+            raise GitOpError(403, "unsafe_path", "Expected a directory parent")
     return path
 
 
@@ -69,10 +71,16 @@ def _managed(row, directory):
     return path.parent == directory and bool(_TASK.fullmatch(path.name)) and row["branch"] == _PREFIX + path.name
 
 
+def _protected(name):
+    return any(part.rstrip(" .") in _PRIVATE or part.startswith(_IDENTITY) or ".sqlite" in part
+               for part in name.replace("\\", "/").casefold().split("/"))
+
+
 def _allowed(name, allow_env):
+    if _protected(name):
+        return False
     for part in name.casefold().split("/"):
-        if (not part or part.endswith((" ", ".")) or part in _PRIVATE or part.startswith(_IDENTITY)
-                or ".sqlite" in part or re.search(r'[\x00-\x1f\ud800-\udfff\\:*?"<>|~]', part)
+        if (not part or part.endswith((" ", ".")) or re.search(r'[\x00-\x1f\ud800-\udfff\\:*?"<>|~]', part)
                 or part.startswith(".env") and not allow_env):
             return False
     return True
@@ -152,6 +160,8 @@ def _force_remove(git, dest):
 
 
 def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow_env_include=False, expected_path=None):
+    from .checkpoint import _clear_checkpoints
+
     if (not isinstance(base_ref, str) or not re.fullmatch(r"\w[\w./~^+-]{0,255}", base_ref)
             or ".." in base_ref or type(allow_env_include) is not bool):
         raise GitOpError(400, "invalid_request", "Invalid worktree options")
@@ -168,6 +178,8 @@ def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow
                    base_ref + "^{commit}", codes=(0, 1)).decode("ascii").strip()
     if not head:
         raise GitOpError(400, "invalid_base_ref", "Base commit not found")
+    # Retry any interrupted cleanup before reusing this task's namespace.
+    _clear_checkpoints(git, dest)
     names = _includes(git.root)
     git.run("worktree", "add", "--no-checkout", "-b", branch, str(dest), head)
     try:
@@ -252,6 +264,8 @@ def list_worktrees(workspace, data_dir):
 
 
 def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=False):
+    from .checkpoint import _clear_checkpoints
+
     task_id = _task(task_id)
     if type(force) is not bool or type(delete_branch) is not bool:
         raise GitOpError(400, "invalid_request", "Expected boolean delete options")
@@ -279,4 +293,10 @@ def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=
         git.run("worktree", "remove", str(dest))
     _baseline(dest).unlink()
     removed = delete_branch and bool(git.run("branch", "-d", "--", branch, codes=(0, 1)))
-    return dict(ok=True, task_id=task_id, path=str(dest), branch=branch, branch_deleted=removed)
+    result = dict(ok=True, task_id=task_id, path=str(dest), branch=branch, branch_deleted=removed)
+    try:
+        _clear_checkpoints(git, dest)
+    except (GitOpError, OSError):
+        # The checkout is already gone. The node must unregister it regardless.
+        result["checkpoint_cleanup_pending"] = True
+    return result

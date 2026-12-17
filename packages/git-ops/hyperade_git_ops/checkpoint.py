@@ -1,0 +1,358 @@
+"""Parentless snapshots in private refs. Never check out a branch or use the real index."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+from tempfile import TemporaryDirectory, TemporaryFile
+
+from .runner import AGENT_DIRS, Git, GitOpError
+from .worktree import _plain, _protected as _identity
+
+_PREFIX = "refs/hyperade/checkpoints/"
+_BASES = "refs/hyperade/checkpoint-bases/"
+_KEEP = 30
+_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_KINDS = ("before", "after", "pre_restore")
+_STATS = ("files_changed", "additions", "deletions")
+
+
+def _scope(root):
+    # One hash component, with a worktree prefix for cleanup across all adapters.
+    return _PREFIX + sha256(os.fsencode(os.path.normcase(root))).hexdigest()[:24]
+
+
+def _prefix(root, thread_id):
+    return _scope(root) + sha256(thread_id.encode()).hexdigest()[:40] + "/"
+
+
+def _git(workspace):
+    root = Path(workspace).absolute()
+    if any(root.is_relative_to(Path.home() / name) for name in AGENT_DIRS):
+        raise GitOpError(403, "unsafe_path", "Protected workspace")
+    if not _plain(root / ".git").exists():
+        raise GitOpError(400, "not_git_repository", "Expected a Git workspace root")
+    git = Git(root)
+    git.env["GIT_ATTR_NOSYSTEM"] = "1"
+    git.command += ["-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
+                    "-c", "core.logAllRefUpdates=false", "-c", "gc.auto=0", "-c", "core.quotePath=false"]
+    for role in ("AUTHOR", "COMMITTER"):
+        git.env[f"GIT_{role}_NAME"] = "HyperADE"
+        git.env[f"GIT_{role}_EMAIL"] = "checkpoint@hyperade.invalid"
+    return git
+
+
+@contextmanager
+def _index(git):
+    # Force byte-for-byte add/checkout, including text, ident and encoding.
+    # Probe the option explicitly: old Git silently ignores GIT_ATTR_SOURCE.
+    empty = git._exec(("hash-object", "-t", "tree", "--stdin")).decode().strip()
+    info = git._exec(("--attr-source=" + empty, "rev-parse", "--path-format=absolute",
+                      "--git-path", "info/attributes")).decode().rstrip("\n")
+    attributes = _plain(Path(info))
+    if attributes.exists() and attributes.stat().st_size:
+        raise GitOpError(409, "checkpoint_conflict", "Local Git attributes may alter file contents")
+    with TemporaryDirectory() as tmp:
+        git.env["GIT_INDEX_FILE"] = str(Path(tmp) / "index")
+        git.env["GIT_ATTR_SOURCE"] = empty
+        try:
+            yield
+        finally:
+            git.env.pop("GIT_INDEX_FILE")
+            git.env.pop("GIT_ATTR_SOURCE")
+
+
+def _names(git, *options):
+    data = git._exec(("ls-files", "-z", "--exclude-standard", *options))
+    return set(filter(None, data.decode().split("\0")))
+
+
+def _protected(name):
+    # Match git-diff and the bundle policy before Git reads a single blob.
+    if _identity(name):
+        return True
+    for part in name.replace("\\", "/").casefold().split("/"):
+        part = part.rstrip(" .")
+        if (part in (".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
+                     ".env", "nodes.json", "notify.json", "setup.json")
+                or part.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))
+                or part.endswith((".key", ".pem", ".token", ".pfx", ".p12", ".db", ".db-wal",
+                                  ".db-shm", ".lock", ".part"))):
+            return True
+    return False
+
+
+def _eligible(root, name):
+    if _protected(name):
+        return None
+    try:
+        info = _plain(root / name).lstat()
+    except (FileNotFoundError, NotADirectoryError, GitOpError):
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _feed(git, args, data):
+    with TemporaryFile() as stream:
+        stream.write(data)
+        stream.seek(0)
+        git._write(args, stdin=stream)
+
+
+def _snapshot(git):
+    with _index(git):
+        # Enumerate before reading HEAD: ignorecase would hide case-only renames.
+        paths = {p: info for p in _names(git, "--others") if (info := _eligible(git.root, p))}
+        head = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1))
+        if head:
+            git._write(("read-tree", "HEAD"))
+            removed = _names(git, "--cached") - paths.keys()
+            if removed:
+                _feed(git, ("update-index", "--force-remove", "-z", "--stdin"),
+                      b"".join(p.encode() + b"\0" for p in removed))
+        if paths:
+            _feed(git, ("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"),
+                  b"".join(p.encode() + b"\0" for p in paths))
+        tree = git._write(("write-tree",)).decode().strip()
+        return tree, paths
+
+
+def snapshot_tree(workspace):
+    """Capture before dispatch, even when the adapter has not assigned a thread ID."""
+    return _snapshot(_git(workspace))[0]
+
+
+def _history(git, prefix):
+    raw = git._exec(("for-each-ref", "--format=%(refname) %(objectname) %(tree) %(subject)", prefix))
+    rows = []
+    for line in raw.decode().splitlines():
+        try:
+            ref, commit, tree, subject = line.split(" ", 3)
+            seq = int(ref.removeprefix(prefix))
+            meta = json.loads(subject)
+            if (seq < 1 or ref != prefix + str(seq) or not _OID.fullmatch(tree)
+                    or not _OID.fullmatch(meta["base_tree"]) or meta["kind"] not in _KINDS
+                    or not isinstance(meta["ts"], str) or len(meta["ts"]) > 40
+                    or any(type(meta[k]) is not int or meta[k] < 0 for k in _STATS)):
+                raise ValueError
+            rows.append(dict(seq=seq, tree=tree, commit=commit,
+                             **{k: meta[k] for k in ("base_tree", "kind", "ts", *_STATS)}))
+        except (ValueError, TypeError, KeyError):
+            raise GitOpError(409, "invalid_checkpoint", "Invalid checkpoint metadata") from None
+    return sorted(rows, key=lambda row: row["seq"], reverse=True)
+
+
+def list_checkpoints(workspace, thread_id):
+    git = _git(workspace)
+    return _history(git, _prefix(git.root, thread_id))
+
+
+def _clear_checkpoints(git, root):
+    scope = _scope(root)
+    bases = scope.replace(_PREFIX, _BASES)
+    refs = git._exec(("for-each-ref", "--format=%(refname) %(objectname)", scope + "*/*", bases + "*/*"))
+    deletes = []
+    for line in refs.decode(errors="replace").splitlines():
+        ref, commit = line.split()
+        if re.fullmatch(f"({scope}|{bases})" + r"[0-9a-f]{40}/[1-9][0-9]*", ref):
+            deletes.append(f"delete {ref} {commit}\n")
+    if deletes:
+        _feed(git, ("update-ref", "--no-deref", "--stdin"), "".join(deletes).encode())
+
+
+def _stats(git, base, tree):
+    if base == tree:
+        return dict.fromkeys(_STATS, 0)
+    git.env["GIT_ATTR_SOURCE"] = tree
+    raw = git._exec(("diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--find-renames",
+                     base, tree, "--"))
+    files = additions = deletions = 0
+    records = iter(raw.rstrip(b"\0").split(b"\0") if raw else ())
+    for record in records:
+        added, removed, name = record.split(b"\t", 2)
+        if not name:  # -z emits two extra fields for a rename.
+            next(records)
+            next(records)
+        files += 1
+        if added != b"-":
+            additions += int(added)
+            deletions += int(removed)
+    return dict(files_changed=files, additions=additions, deletions=deletions)
+
+
+def _store(git, prefix, history, kind, tree, base):
+    last = history[0] if history else None
+    if last and tree == last["tree"] and kind != "pre_restore":
+        return None
+    seq = last["seq"] + 1 if last else 1
+    base = base or (last["tree"] if last else tree)
+    meta = dict(kind=kind, base_tree=base, ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                **_stats(git, base, tree))
+    commit = git._write(("commit-tree", tree, "-m", json.dumps(meta, separators=(",", ":")))).decode().strip()
+    # A hash in JSON is not a GC root. Pin only the base tree, not its whole history.
+    bases = prefix.replace(_PREFIX, _BASES)
+    changes = [f"create {prefix}{seq} {commit}\n", f"create {bases}{seq} {base}\n"]
+    for old in history[_KEEP - 1:]:
+        changes.extend((f"delete {prefix}{old['seq']} {old['commit']}\n", f"delete {bases}{old['seq']}\n"))
+    _feed(git, ("update-ref", "--no-deref", "--stdin"), "".join(changes).encode())
+    return dict(seq=seq, tree=tree, commit=commit, **meta)
+
+
+def create_checkpoint(workspace, thread_id, kind="before", *, tree=None, base_tree=None):
+    if kind not in _KINDS or any(not _OID.fullmatch(t) for t in (tree, base_tree) if t is not None):
+        raise GitOpError(400, "invalid_request", "Invalid checkpoint options")
+    git = _git(workspace)
+    prefix = _prefix(git.root, thread_id)
+    return _store(git, prefix, _history(git, prefix), kind, tree or _snapshot(git)[0], base_tree)
+
+
+def _target(history, seq):
+    for row in history:
+        if row["seq"] == seq:
+            return row
+    raise GitOpError(404, "checkpoint_not_found", "Checkpoint not found")
+
+
+def _entries(git, tree):
+    entries = {}
+    for record in git._exec(("ls-tree", "-rz", tree)).decode().split("\0"):
+        if record:
+            meta, name = record.split("\t", 1)
+            if (not meta.startswith(("100644 blob ", "100755 blob ")) or _protected(name)
+                    or Path(name).anchor or ".." in Path(name).parts):
+                raise GitOpError(403, "unsafe_path", "Unsafe checkpoint entry")
+            entries[name] = meta
+    return entries
+
+
+def _preflight(root, paths, target):
+    """A directory may be replaced only if every child was saved."""
+    extra = {root / name for name in paths.keys() - target.keys()}
+    aliases = {str(p).casefold(): p for p in extra}
+    directories = set()
+    conflict = GitOpError(409, "checkpoint_conflict", "Path is outside the protection snapshot")
+    for name in target.keys() - paths.keys():
+        path = root / name
+        if extra.intersection(path.parents):  # Restoring a directory over a saved file.
+            continue
+        if not _plain(path).exists():
+            continue
+        alias = aliases.get(str(path).casefold())
+        if alias and path.samefile(alias):
+            continue
+        if not path.is_dir():
+            raise conflict
+        directories.update(p for f in extra for p in f.parents if p.is_relative_to(path))
+        if path not in directories:
+            raise conflict
+    for directory in directories:
+        if any(p not in extra and p not in directories for p in directory.iterdir()):
+            raise conflict
+    return sorted(directories, key=lambda p: len(p.parts), reverse=True)
+
+
+def _restore(git, tree, current, paths, target, directories):
+    # Git may fail halfway. Materialize out of tree and never force-overwrite
+    # a live file that appeared after the last check.
+    with TemporaryDirectory() as tmp:
+        with _index(git):
+            git._write(("read-tree", tree))
+            git._write(("checkout-index", "-a", "-f", "--prefix=" + Path(tmp).as_posix() + "/"))
+        changed = GitOpError(409, "checkpoint_conflict", "Workspace changed during restore")
+        if _snapshot(git)[0] != current:
+            raise changed
+        _preflight(git.root, paths, target)
+        saved = _entries(git, current)
+        for name, meta in saved.items():
+            if target.get(name) != meta:
+                if _eligible(git.root, name) != paths[name]:
+                    raise changed
+                (git.root / name).unlink()
+        for directory in directories:
+            _plain(directory).rmdir()
+        for name, meta in target.items():
+            if saved.get(name) != meta:
+                path = _plain(git.root / name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                staged = Path(tmp) / name
+                with staged.open("rb") as src, path.open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                shutil.copymode(staged, path, follow_symlinks=False)
+
+
+def restore_checkpoint(workspace, thread_id, seq):
+    git = _git(workspace)
+    prefix = _prefix(git.root, thread_id)
+    history = _history(git, prefix)
+    tree = _target(history, seq)["tree"]
+    current, paths = _snapshot(git)
+    target = _entries(git, tree)
+    directories = _preflight(git.root, paths, target)
+    protection = _store(git, prefix, history, "pre_restore", current, None)
+    try:
+        _restore(git, tree, current, paths, target, directories)
+    except GitOpError as exc:
+        exc.details["pre_restore_seq"] = protection["seq"]
+        raise
+    except OSError as exc:
+        raise GitOpError(409, "checkpoint_conflict", "Could not restore workspace",
+                         pre_restore_seq=protection["seq"]) from exc
+    return dict(ok=True, seq=seq, pre_restore=protection)
+
+
+def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
+    """The node supplies git-diff's reader; git-ops stays standalone."""
+    git = _git(workspace)
+    row = _target(_history(git, _prefix(git.root, thread_id)), seq)
+    rev = (row["base_tree"], row["tree"])
+    git.env["GIT_ATTR_SOURCE"] = row["tree"]
+    source = reader._Git(git.root, 20)
+    source.command, source.env, source.deadline = git.command, git.env, git.deadline
+    result = dict(seq=seq, files=[], diff="", redacted=False, binary=False, truncated=False,
+                  additions=0, deletions=0)
+    remaining = reader._JSON_LIMIT - reader._json_size(result) - 40
+    budget = min(reader._limit(max_bytes), 262144)
+    visible = {}
+
+    def safe(path):
+        try:
+            return not _protected(path) and not reader.is_sensitive_path(path) and reader.relative_path(path) == path
+        except ValueError:
+            return False
+
+    try:
+        for path, old, indirect in reader._candidates(source, rev):
+            redacted = indirect or any(not safe(p) for p in (path, old) if p)
+            entry = dict(path=path, orig_path=old, additions=0, deletions=0, diff="", binary=False,
+                         redacted=redacted, truncated=False, untracked=False)
+            size = reader._json_size(entry) + 41
+            if size > remaining:
+                result["truncated"] = True
+                break
+            remaining -= size
+            result["files"].append(entry)
+            if not redacted:
+                visible[path, old] = entry
+        reader._tracked_stats(source, rev, visible)
+        for entry in visible.values():
+            reader._tracked_patch(source, rev, entry, 3, min(budget, remaining // 2))
+            text = entry["diff"]
+            # Charge the escaped UTF-8 patch twice (file and aggregate).
+            if 2 * (reader._json_size(text) - 2) > remaining:
+                text = text[:remaining // 12]
+                entry.update(diff=text, truncated=True)
+            remaining -= 2 * (reader._json_size(text) - 2)
+            budget -= len(text.encode())
+    except reader.GitReadError:
+        raise GitOpError(500, "git_read_failed", "Git read failed") from None
+    files = result["files"]
+    result.update(diff="".join(f["diff"] for f in files),
+                  **{k: sum(f[k] for f in files) for k in ("additions", "deletions")},
+                  **{k: result[k] or any(f[k] for f in files) for k in ("redacted", "binary", "truncated")})
+    return result

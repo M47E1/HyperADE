@@ -266,6 +266,11 @@ def validate_agent_event(value: object) -> AgentEvent:
         block = validate_content_block(payload["block"])
         if payload["op"] == "upsert" and block["kind"] != "tool_call":
             raise ValueError("Only tool calls can be upserted")
+    elif event["type"] == "turn.checkpoint":
+        payload = event["payload"]
+        for key in ("seq", "files_changed", "additions", "deletions"):
+            if key in payload and (type(payload[key]) is not int or payload[key] < (1 if key == "seq" else 0)):
+                raise ValueError("invalid checkpoint counter")
     return cast(AgentEvent, event)
 
 
