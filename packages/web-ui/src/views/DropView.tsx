@@ -16,6 +16,7 @@ import { Archive, ArrowLeftRight, ArrowUp, CheckCircle2, ChevronRight, Cloud, Cp
 import { RefreshButton } from '../RefreshButton';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { nodeRtt } from '../hud';
+import { DropClips, DropOutbox, DropShareFeedback, useDropShares } from './DropExchange';
 import '../ops.css';
 import '../replyReader.css';
 
@@ -93,6 +94,7 @@ function RateSpark({ values }: { values: number[] }) {
 }
 
 type RecordMode = 'sent' | 'directory';
+type RecordTab = RecordMode | 'outbox';
 type FileRecord = { id: string; name: string; size: number; time: number; node?: string };
 export function dropRecordRows(mode: RecordMode, sent: FileRecord[], directory: FileRecord[], query: string) {
   const filter = query.trim().toLocaleLowerCase();
@@ -109,12 +111,14 @@ export default function DropView() {
   const self = useStore(state => state.mesh?.self?.id);
   const icons = useStore(state => state.theme.node_icons);
   const demo = useStore(state => state.demo);
+  const switching = useStore(state => state.switching);
   const jobs = useSyncExternalStore(subscribe, getQueue);
   const source = (demo ? nodes[0] : nodes.find(row => row.id === self)) ?? nodes[0];
   const dropNodes = nodes.filter(row => row.drop_enabled);
   const node = dropNodes.find(row => row.id === selected);
   const canSend = Boolean(node && node.online !== false);
-  const lastDone = jobs.reduce((max, row) => row.node === selected && row.receipt ? Math.max(max, row.id) : max, 0);
+  const done = jobs.filter(row => row.node === selected && row.receipt).length;
+  const autoShares = jobs.filter(row => row.node === selected && row.shareState === 'shared').length;
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState('');
@@ -123,7 +127,11 @@ export default function DropView() {
   const recent = loadedRecent?.node === selected ? loadedRecent?.data : undefined;
   const [recentError, setRecentError] = useState('');
   const [refresh, setRefresh] = useState(0);
-  const [recordMode, setRecordMode] = useState<RecordMode>('directory');
+  const [recordMode, setRecordMode] = useState<RecordTab>('directory');
+  const [autoShareScope, setAutoShareScope] = useState('');
+  const shareScope = JSON.stringify([epoch, selected]);
+  const shares = useDropShares(selected, epoch, canSend, demo, switching, refresh, autoShares);
+  const alsoShare = shares.writable && autoShareScope === shareScope;
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [openRow, setOpenRow] = useState<string | null>(null);
@@ -138,7 +146,7 @@ export default function DropView() {
   const delivered = jobs.flatMap(row => row.receipt ? [{ id: `receipt/${row.id}`, name: row.receipt.name,
     size: row.receipt.size, time: row.receipt.saved_at, node: row.nodeName, nodeId: row.node }] : []);
   const directory = (recent?.files ?? []).map(file => ({ ...file, id: `file/${selected}/${file.name}`, time: file.mtime, node: node?.name, nodeId: selected }));
-  const receipts = dropRecordRows(recordMode, delivered, directory, query) as (typeof delivered[number])[];
+  const receipts = recordMode === 'outbox' ? [] : dropRecordRows(recordMode, delivered, directory, mobile ? '' : query) as (typeof delivered[number])[];
   const agentNodes = nodes.filter(row => row.online !== false && row.adapters.some(a => a.online !== false && a.capabilities?.media !== false));
   const chosenTarget = agentNodes.find(row => row.id === handoffTarget) ?? agentNodes.find(row => row.id === selected) ?? agentNodes[0];
   const chosenAdapter = chosenTarget?.adapters.find(a => a.online !== false && a.capabilities?.media !== false);
@@ -164,13 +172,13 @@ export default function DropView() {
     void readRecent(selected, abort.signal).then(rows => { if (!abort.signal.aborted) setRecent({ node: selected, data: rows }); })
       .catch(error => { if (!abort.signal.aborted) setRecentError(errorText(error)); });
     return () => abort.abort();
-  }, [selected, lastDone, refresh]);
+  }, [selected, epoch, done, refresh]);
 
   function add(files: File[]) {
     if (!node || !canSend) throw new Error(tx('drop.errSelectOnlineNode'));
     const available = getState().nodes.some(row => row.id === node.id && row.online !== false && row.drop_enabled);
     if (!available) throw new Error(tx('drop.errNodeUnavailable'));
-    enqueue(node.id, node.name, files, epoch);
+    enqueue(node.id, node.name, files, epoch, alsoShare);
   }
 
   function pickFiles(files: FileList | null) {
@@ -189,21 +197,40 @@ export default function DropView() {
   const recvFiles = recent?.files ?? [];
   const recvBytes = recvFiles.reduce((sum, file) => sum + file.size, 0);
   const [recvNum, recvUnit] = splitSize(recvBytes);
+  const shareToggle = <div class="drop-exchange-stack drop-share-option">
+    <label class="row"><input type="checkbox" checked={alsoShare} disabled={!shares.writable}
+      onChange={event => setAutoShareScope(event.currentTarget.checked ? shareScope : '')}/>{tx('drop.alsoShare')}</label>
+    {!shares.writable && <small class="muted">{tx(demo ? 'drop.demoWritesDisabled' : shares.loading ? 'drop.outboxLoading'
+      : shares.unsupported ? 'drop.outboxUnsupported' : canSend ? 'drop.outboxUnavailable' : 'drop.shareNeedsNode')}</small>}
+  </div>;
+  const recordTabs = <div class="log-tabs drop-record-tabs" role="group" aria-label={tx('drop.filterSourceAria')}>
+    <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>
+      {mobile ? tx('drop.tabSentCount', { count: delivered.length }) : tx('drop.tabSent')}</button>
+    <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>
+      {mobile ? tx('drop.tabDirCount', { count: recvFiles.length }) : tx('drop.tabDirectory')}</button>
+    <button type="button" aria-pressed={recordMode === 'outbox'} onClick={() => setRecordMode('outbox')}>{tx('drop.tabOutbox')}</button>
+  </div>;
+  const outbox = <DropOutbox key={shareScope} node={selected} shares={shares} online={canSend} demo={demo}
+    query={mobile ? '' : query} formatSize={formatSize}/>;
+  const clips = <DropClips key={epoch} epoch={epoch} demo={demo} switching={switching}/>;
+  const shareFile = (name: string) => <button type="button" class="drop-share-file"
+    disabled={!shares.writable || shares.busy} onClick={() => void shares.share(name)}>{tx('drop.shareToOutbox')}</button>;
 
   if (mobile) {
     const activeJob = jobs.find(j => j.stage === 'sending' || j.stage === 'queued');
     const failedJobs = jobs.filter(j => j.stage === 'failed');
-    const clearable = jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage));
+    const clearable = jobs.some(row => !row.resumeSessionId && row.shareState !== 'pending' && ['done', 'failed', 'cancelled'].includes(row.stage));
     const pct = activeJob ? Math.round((activeJob.sent / Math.max(1, activeJob.size)) * 100) : 0;
     const mobileRows = receipts;
     return <section class="desk-surface channel-surface transfer-surface war-deck mobile-drop-deck" aria-label={tx('drop.surfaceAria')}>
       <div class={'desk-title war-banner' + (activeJob ? ' is-active' : '')} style={{ '--unit': '#5cd2ff' } as CSSProperties}>
         <Send className="war-banner-art" size={34}/>
         <div class="war-banner-copy">
-          <small><Radio size={11}/> WRITE-ONLY AIRLOCK // DROP V2</small>
+          <small><Radio size={11}/> {tx('drop.bannerLabel')}</small>
           <h2><Send size={17}/>{tx('drop.mobileTitle')}</h2>
         </div>
       </div>
+      <p class="muted drop-policy">{tx('drop.sharePolicy')}</p>
       <div class="drop-controls">
         {dropNodes.length > 0 && (dropNodes.length <= 2 ? <SegmentedSwitch kind="host" label={tx('drop.targetDeviceAria')} count={dropNodes.length}
           active={Math.max(0, dropNodes.findIndex(r => r.id === selected))}>
@@ -221,6 +248,7 @@ export default function DropView() {
         </div>)}
         <span class="drop-cap-tag"><ShieldCheck size={12}/>{tx('drop.streamCapTag')}</span>
       </div>
+      {shareToggle}
       <input ref={fileInput} type="file" hidden multiple disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
       <button type="button" class={'drop-zone' + (activeJob ? ' is-busy' : '')} disabled={!canSend || Boolean(activeJob)}
         onClick={() => fileInput.current?.click()}>
@@ -254,28 +282,31 @@ export default function DropView() {
         {clearable && <button type="button" class="war-mini-btn" onClick={clearFinished}>{tx('drop.clearFinishedMobile')}</button>}
       </div>}
       {error && <p class="drop-err" role="alert">{error}</p>}
+      {jobs.filter(row => row.shareState === 'failed').map(row => <Notice key={row.id}>{tx('drop.autoShareFailed', { name: row.receipt?.name ?? row.name })}</Notice>)}
       <div class="drop-receipts">
         <div class="war-side-head">
-          <div class="log-tabs" role="group" aria-label={tx('drop.mobileLogTabsAria')}>
-            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>{tx('drop.tabSentCount', { count: delivered.length })}</button>
-            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>{tx('drop.tabDirCount', { count: recvFiles.length })}</button>
-          </div>
-          {recordMode === 'directory' && <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={12}/></RefreshButton>}
+          {recordTabs}
+          {recordMode !== 'sent' && <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={12}/></RefreshButton>}
         </div>
+        <DropShareFeedback shares={shares}/>
         {recordMode === 'directory' && agentNodes.length > 1 && <div class="mobile-handoff-bar">
           <small>{tx('drop.handoffTarget')}</small>
           <select aria-label={tx('drop.handoffTargetAria')} value={chosenTarget?.id ?? ''} onChange={e => setHandoffTarget(e.currentTarget.value)}>
             {agentNodes.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
           </select>
         </div>}
-        {mobileRows.length ? <ul class="transfer-files">{mobileRows.map(r => <li key={r.id}>
+        {recordMode === 'outbox' ? outbox : mobileRows.length ? <ul class="transfer-files drop-mobile-files">{mobileRows.map(r => <li key={r.id}>
           <FileMark name={r.name}/>
           <div><strong>{r.name}</strong><small>{formatSize(r.size)} · {r.node || node?.name || '—'} · {new Date(r.time * 1000).toLocaleTimeString('zh-CN')}</small></div>
-          {recordMode === 'directory' && chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={Boolean(handoffBusy)}
-            onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? tx('drop.handoffBusy') : tx('drop.sendToCommander')}</button>}
+          {recordMode === 'directory' && <div class="drop-exchange-actions row wrap">
+            {shareFile(r.name)}
+            {chosenTarget && r.size <= MAX_MEDIA_SIZE && <button type="button" class="war-mini-btn" disabled={Boolean(handoffBusy)}
+              onClick={() => void sendToCommander(r)}>{handoffBusy === r.id ? tx('drop.handoffBusy') : tx('drop.sendToCommander')}</button>}
+          </div>}
         </li>)}</ul> : <div class="drop-empty"><Files size={26}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? tx('drop.loadingDir') : tx('drop.mobileEmptyHint')}</span></div>}
         {recordMode === 'directory' && recent?.truncated && <Notice>{tx('drop.recentTruncated')}</Notice>}
       </div>
+      {clips}
     </section>;
   }
 
@@ -318,8 +349,7 @@ export default function DropView() {
     <div class="freight-work">
       <section class="shipment" aria-label={tx('drop.sendFiles')}>
         <div class="freight-title">
-          <h2>{tx('drop.sendFiles')}</h2>
-          <small>OUTBOX</small>
+          <h2>{tx('drop.mobileTitle')}</h2>
           {dropNodes.length <= 2 && <div class="freight-target-bar" role="group" aria-label={tx('drop.receiverNodesAria')}>
             {dropNodes.map(row => {
               const cloud = isEphemeralNode(row);
@@ -339,6 +369,7 @@ export default function DropView() {
             <button type="button" class="airlock-btn" disabled={!canSend} onClick={() => folderInput.current?.click()}><FolderOpen size={11}/>{tx('drop.pickFolder')}</button>
           </div>
         </div>
+        <p class="muted drop-policy">{tx('drop.sharePolicy')}</p>
         {dropNodes.length >= 3 && <div class="freight-target-bar is-row" role="group" aria-label={tx('drop.receiverNodesAria')}>
           {dropNodes.map(row => {
             const cloud = isEphemeralNode(row);
@@ -353,6 +384,7 @@ export default function DropView() {
         </div>}
 
         {error && <Notice error>{error}</Notice>}
+        {shareToggle}
         <div class="send-deck">
           <input ref={fileInput} type="file" multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
           <input ref={folderInput} type="file" {...{ webkitdirectory: '' }} multiple hidden disabled={!canSend} onChange={e => { pickFiles(e.currentTarget.files); e.currentTarget.value = ''; }}/>
@@ -380,7 +412,7 @@ export default function DropView() {
               <Activity size={14}/>
               <strong>{tx('drop.queueTitle')}</strong>
               <b>{jobs.length}</b>
-              {jobs.some(row => !row.resumeSessionId && ['done', 'failed', 'cancelled'].includes(row.stage))
+              {jobs.some(row => !row.resumeSessionId && row.shareState !== 'pending' && ['done', 'failed', 'cancelled'].includes(row.stage))
                 ? <button type="button" class="airlock-btn" onClick={clearFinished}>{tx('drop.clearCompleted')}</button>
                 : <span>{jobs.length ? tx('drop.queueActiveHint') : tx('drop.queueIdleHint')}</span>}
             </div>
@@ -405,6 +437,7 @@ export default function DropView() {
                     <span>{formatSize(row.sent)} / {formatSize(row.size)}</span>
                     <small>{row.stage === 'sending' ? `${row.speed.toFixed(1)} MB/s` : row.message || stageLabel(row.stage)}</small>
                   </div>
+                  {row.shareState === 'failed' && <Notice>{tx('drop.autoShareFailed', { name: row.receipt?.name ?? row.name })}</Notice>}
                 </article>;
               })}
             </div>}
@@ -413,21 +446,18 @@ export default function DropView() {
       </section>
 
       <section class="flight-log" aria-label={tx('drop.historyAria')}>
-        <div class="freight-title">
+        <div class="freight-title drop-history-head">
           <h2>{tx('drop.historyTitle')}</h2>
-          <small>LOG</small>
           <i/>
-          <div class="log-tabs" role="group" aria-label={tx('drop.filterSourceAria')}>
-            <button type="button" aria-pressed={recordMode === 'sent'} onClick={() => setRecordMode('sent')}>{tx('drop.tabSent')}</button>
-            <button type="button" aria-pressed={recordMode === 'directory'} onClick={() => setRecordMode('directory')}>{tx('drop.tabReceived')}</button>
-          </div>
+          {recordTabs}
           {searchOpen
             ? <div class="file-search"><Search size={13}/><input autoFocus value={query} onInput={e => setQuery(e.currentTarget.value)} placeholder={tx('drop.searchPlaceholder')}/><button type="button" aria-label={tx('drop.closeSearch')} onClick={() => { setQuery(''); setSearchOpen(false); }}><X size={13}/></button></div>
             : <button type="button" class="query-go" aria-label={tx('drop.searchHistoryAria')} onClick={() => setSearchOpen(true)}><Search size={14}/></button>}
           <RefreshButton disabled={!selected} onClick={() => setRefresh(v => v + 1)}><RefreshCw size={13}/></RefreshButton>
         </div>
 
-        <div class="log-box">
+        <DropShareFeedback shares={shares}/>
+        {recordMode === 'outbox' ? outbox : <div class="log-box">
           <div class="log-grid log-columns">
             <span>{tx('drop.colFileName')}</span><span>{tx('drop.colSize')}</span><span>{tx('drop.colDirection')}</span><span>{tx('drop.colStatus')}</span><span>{tx('drop.colTime')}</span><span/>
           </div>
@@ -446,6 +476,7 @@ export default function DropView() {
                   <time>{hhmm}</time>
                   <ChevronRight size={13}/>
                 </button>
+                {recordMode === 'directory' && <div class="drop-directory-share">{shareFile(row.name)}</div>}
                 {open && <div class="log-more">
                   <span><strong>{tx('drop.nodeLabel')}</strong>{row.node || node?.name || '—'}</span>
                   {recordMode === 'directory' && agentNodes.length > 1 && <select aria-label={tx('drop.handoffTargetAria')}
@@ -459,8 +490,9 @@ export default function DropView() {
             }) : <li class="log-empty"><Files size={18}/><span>{recordMode === 'directory' && recentError ? recentError : recordMode === 'directory' && selected && !recent ? tx('drop.loadingDir') : tx('drop.emptyHistory')}</span></li>}
           </ul>
           {recordMode === 'directory' && recent?.truncated && <Notice>{tx('drop.recentTruncated')}</Notice>}
-        </div>
+        </div>}
       </section>
     </div>
+    {clips}
   </section>;
 }

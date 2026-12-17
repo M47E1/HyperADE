@@ -1,6 +1,6 @@
 import { t as tx } from './i18n/drop';
 import { errorText } from './api';
-import { cancelDrop, DROP_CANCEL, DropInterrupted, uploadInChunks } from './dropApi';
+import { cancelDrop, DROP_CANCEL, DropInterrupted, shareDropFile, uploadInChunks, withDropDeadline } from './dropApi';
 import { beginWrite, getState, subscribeState } from './state';
 import type { DropReceipt } from './types';
 
@@ -18,8 +18,11 @@ interface Job {
   receipt?: DropReceipt;
   resumeSessionId?: string;
   file?: File;
+  shareToOutbox?: boolean;
+  shareState?: 'pending' | 'shared' | 'failed';
 }
-type UploadTask = { id: number; node: string; file: File; resumeSessionId?: string; abort: AbortController; release: () => void };
+type UploadTask = { id: number; node: string; file: File; resumeSessionId?: string; shareToOutbox?: boolean;
+  abort: AbortController; release: () => void };
 const stageKeys = { queued: 'drop.stageQueued', sending: 'drop.stageSending', stopping: 'drop.stageStopping',
   done: 'drop.stageDone', cancelled: 'drop.stageCancelled', failed: 'drop.stageFailed' } as const;
 export const stageLabel = (stage: Stage) => tx(stageKeys[stage]);
@@ -56,7 +59,15 @@ async function drain() {
       initial ??= sent;
       patch(task.id, { sent, speed: (sent - initial) / 2 ** 20 / Math.max((performance.now() - start) / 1000, 0.05) });
     }, task.resumeSessionId);
-    patch(task.id, { stage: 'done', receipt, file: undefined, resumeSessionId: undefined });
+    const share = task.shareToOutbox && !getState().demo && !task.abort.signal.aborted;
+    patch(task.id, { stage: 'done', receipt, file: undefined, resumeSessionId: undefined, shareState: share ? 'pending' : undefined });
+    if (share) {
+      try {
+        await withDropDeadline(10_000, signal =>
+          shareDropFile(task.node, { source: 'drop', name: receipt.saved_name || receipt.name }, signal), task.abort.signal);
+        patch(task.id, { shareState: 'shared' });
+      } catch { patch(task.id, { shareState: 'failed' }); }
+    }
   } catch (error) {
     patch(task.id, task.abort.signal.aborted
       ? { stage: 'cancelled', file: undefined, resumeSessionId: undefined, message: tx('drop.msgLocalStopped') }
@@ -69,14 +80,15 @@ async function drain() {
   }
 }
 
-export function enqueue(node: string, nodeName: string, files: File[], epoch: number) {
+export function enqueue(node: string, nodeName: string, files: File[], epoch: number, alsoShare = false) {
   if (!files.length) return;
   const rows: Job[] = [];
+  const shareToOutbox = alsoShare && !getState().demo;
   for (const file of files) {
     const release = beginWrite(epoch);
     const next = ++id;
-    rows.push({ id: next, node, nodeName, name: file.name, size: file.size, sent: 0, speed: 0, stage: 'queued' });
-    waiting.push({ id: next, node, file, abort: new AbortController(), release });
+    rows.push({ id: next, node, nodeName, name: file.name, size: file.size, sent: 0, speed: 0, stage: 'queued', shareToOutbox });
+    waiting.push({ id: next, node, file, shareToOutbox, abort: new AbortController(), release });
   }
   publish([...queue, ...rows]);
   void drain();
@@ -85,7 +97,8 @@ export function enqueue(node: string, nodeName: string, files: File[], epoch: nu
 export function resume(row: Job, epoch: number) {
   if (!row.file || !row.resumeSessionId || queue.find(job => job.id === row.id)?.stage !== 'failed') return;
   const release = beginWrite(epoch);
-  waiting.push({ id: row.id, node: row.node, file: row.file, resumeSessionId: row.resumeSessionId, abort: new AbortController(), release });
+  waiting.push({ id: row.id, node: row.node, file: row.file, resumeSessionId: row.resumeSessionId,
+    shareToOutbox: row.shareToOutbox, abort: new AbortController(), release });
   patch(row.id, { stage: 'queued', message: undefined, speed: 0 });
   void drain();
 }
@@ -116,5 +129,5 @@ export async function cancel(row: Job, epoch: number) {
 
 export const getQueue = () => queue;
 export function clearFinished() {
-  publish(queue.filter(row => row.resumeSessionId || ['queued', 'sending', 'stopping'].includes(row.stage)));
+  publish(queue.filter(row => row.resumeSessionId || row.shareState === 'pending' || ['queued', 'sending', 'stopping'].includes(row.stage)));
 }
