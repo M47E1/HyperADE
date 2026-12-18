@@ -585,12 +585,6 @@ def _ext_cli_error(exc):
 
 
 def manage_extension(hub, method, path, payload):
-    if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
-        return reply(hub.delete_extension(match[1]))
-    if method == "POST" and path == "/api/extensions/reload":
-        if payload:
-            raise ValueError("Unexpected reload payload")
-        return reply(hub.reload_extensions())
     if path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold"):
         from urllib.error import URLError
         from hyperade_ops_dx.ext_cli import TEMPLATES, ExtCliError, fetch_catalog
@@ -623,6 +617,12 @@ def manage_extension(hub, method, path, payload):
             return _ext_cli_error(exc)
         except (URLError, TimeoutError):
             return reply({"error": "catalog_unavailable", "message": "Extension catalog unavailable"}, 502)
+    if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
+        return reply(hub.delete_extension(match[1]))
+    if method == "POST" and path == "/api/extensions/reload":
+        if payload:
+            raise ValueError("Unexpected reload payload")
+        return reply(hub.reload_extensions())
     match = _SETTINGS.fullmatch(path)
     if not match:
         return reply({"error": "not_found"}, 404)
