@@ -577,6 +577,13 @@ def extension_listing(hub):
         return state["hub"] + [row for row in state["node"] if row["target"] == "node" and row["id"] not in known]
 
 
+def _ext_cli_error(exc):
+    body = {"error": exc.code, "message": exc.message}
+    if isinstance(exc.details, dict) and "findings" in exc.details:
+        body["findings"] = exc.details["findings"]
+    return reply(body, exc.status)
+
+
 def manage_extension(hub, method, path, payload):
     if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
         return reply(hub.delete_extension(match[1]))
@@ -584,6 +591,38 @@ def manage_extension(hub, method, path, payload):
         if payload:
             raise ValueError("Unexpected reload payload")
         return reply(hub.reload_extensions())
+    if path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold"):
+        from urllib.error import URLError
+        from hyperade_ops_dx.ext_cli import TEMPLATES, ExtCliError, fetch_catalog
+
+        try:
+            if path == "/api/extensions/catalog":
+                if method != "GET":
+                    return reply({"error": "method_not_allowed"}, 405)
+                with hub._extension_access():
+                    pass
+                return reply(fetch_catalog())
+            if method != "POST":
+                return reply({"error": "method_not_allowed"}, 405)
+            if path == "/api/extensions/install":
+                if (not isinstance(payload, dict) or "id" not in payload
+                        or payload.keys() - {"id", "version", "trust"}
+                        or not isinstance(payload["id"], str)
+                        or ("version" in payload and not isinstance(payload["version"], str))
+                        or ("trust" in payload and type(payload["trust"]) is not bool)):
+                    raise ValueError("Invalid install payload")
+                return reply(hub.install_extension(
+                    payload["id"], version=payload.get("version"), trust=payload.get("trust", False),
+                ))
+            if (not isinstance(payload, dict) or payload.keys() != {"id", "template"}
+                    or not isinstance(payload["id"], str) or payload["template"] not in TEMPLATES):
+                raise ValueError("Invalid scaffold payload")
+            validate_ext_id(payload["id"])
+            return reply(hub.scaffold_extension(payload["id"], payload["template"]))
+        except ExtCliError as exc:
+            return _ext_cli_error(exc)
+        except (URLError, TimeoutError):
+            return reply({"error": "catalog_unavailable", "message": "Extension catalog unavailable"}, 502)
     match = _SETTINGS.fullmatch(path)
     if not match:
         return reply({"error": "not_found"}, 404)

@@ -90,6 +90,33 @@ class SetupOnboarding:
             policy.delete(ext_id, self._reload_extensions_locked)
             return self._extension_state()
 
+    def install_extension(self, ext_id, *, version=None, trust=False):
+        from hyperade_ops_dx.ext_cli import install_extension
+
+        with self._extension_access(write=True):
+            data = self.data
+        state = {}
+
+        def commit():
+            self._reload_extensions_locked()
+            state["extensions"] = self._extension_state()
+
+        result = install_extension(
+            ext_id, data_dir=data, version=version, trust=trust, notify_hub=False,
+            commit_lock=lambda: self._extension_access(write=True), on_commit=commit,
+        )
+        return dict(result, reloaded=True, extensions=state["extensions"])
+
+    def scaffold_extension(self, ext_id, template):
+        from hyperade_ops_dx.ext_cli import _check_ext_id, _ensure_child_dir, init_extension
+
+        ext_id = _check_ext_id(ext_id)
+        with self._extension_access(write=True):
+            target = _ensure_child_dir(self.data, "extensions") / ext_id
+            result = init_extension(ext_id, template, target)
+            self._reload_extensions_locked()
+            return dict(result, extensions=self._extension_state())
+
     def _extension_state(self):
         app = self.local.app if isinstance(self.local, EmbeddedNode) else None
         node_registry = app.extensions if app else None

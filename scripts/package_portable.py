@@ -28,8 +28,8 @@ import sys
 def main():
     if sys.version_info < (3, 10):
         sys.exit("HyperADE requires Python 3.10 or newer.")
-    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor} [args...]")
-    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor"))
+    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor,ext} [args...]")
+    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor", "ext"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     sys.dont_write_bytecode = True
@@ -44,6 +44,8 @@ def main():
         from hyperade_ops_dx.launcher import main as run
     elif args.mode == "doctor":
         from hyperade_ops_dx.doctor import main as run
+    elif args.mode == "ext":
+        from hyperade_ops_dx.ext_cli import main as run
     else:
         from hyperade_hub_gateway.__main__ import main as run
         dist = root / "web-dist"
