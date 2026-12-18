@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from time import monotonic, time
 from types import SimpleNamespace
 import unittest
@@ -18,7 +18,7 @@ from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.remote import CursorReset, PREFIX, RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_notify import normalize_agent_event
-from hyperade_state_store import StateStore, events, tasks
+from hyperade_state_store import StateStore, events, search, tasks
 from test_hub_gateway import TOKEN, read_events, request, running
 
 
@@ -115,6 +115,82 @@ class StateRoutes(unittest.TestCase):
             self.assertFalse(self.search("archive"))
             hub.toggle_demo(False)
             self.assertTrue(self.search("archive"))
+
+    def test_out_of_order_reads_at_same_cursor_and_large_passthrough(self):
+        path = AGENT + "/threads/chat"
+        newer = reply(dict(id="chat", messages=[dict(role="assistant", text="newest")]))
+        older = reply(dict(id="chat", messages=[dict(role="assistant", text="stale")]))
+
+        def delayed(*args):
+            node.side_effect = None
+            node.return_value = newer
+            hub.read_agent("local", hub.local, PREFIX + "/agents/codex/threads/chat")
+            return older
+
+        node = Mock(side_effect=delayed)
+        with self.hub(node) as hub:
+            self.assertEqual(request(self.port, "GET", path)[2], older[2])
+            self.assertFalse(self.search("stale"))
+            self.assertTrue(self.search("newest"))
+            for raw in (b"not json", b'{"messages":[],"text":"' + b"x" * (4 << 20) + b'"}'):
+                node.return_value = (200, newer[1], raw)
+                status, _, data = request(self.port, "GET", path)
+                self.assertEqual(status, 200)
+                self.assertEqual(data, raw)
+                self.api("POST", path + "/export", {"format": "html"}, 502)
+            self.assertTrue(self.search("newest"))
+
+    def test_stream_batches_and_turn_end_flush_off_the_publish_thread(self):
+        flushed, writers = Event(), []
+        flush = search.flush
+
+        def observe(db):
+            flush(db)
+            writers.append(current_thread())
+            flushed.set()
+
+        with self.hub() as hub, patch.object(search, "flush", observe):
+            for _ in range(128):
+                hub._publish(turn("delta", delta="word "), demo=False)
+            self.assertTrue(flushed.wait(2))
+            flushed.clear()
+            hub._publish(turn("delta", delta="before "), demo=False)
+            hub._publish(turn("checkpoint"), demo=False)
+            self.assertTrue(flushed.wait(2))
+            flushed.clear()
+            hub._publish(turn("delta", delta="tail"), demo=False)
+            hub._publish(turn("completed"), demo=False)
+            self.assertTrue(flushed.wait(2))
+            self.assertNotIn(current_thread(), writers)
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT body FROM messages_index").fetchone()[0], "word " * 128 + "before tail")
+                self.assertFalse(db.execute("SELECT * FROM search_fragments").fetchall())
+
+    def test_only_paired_nodes_searchable_before_limit_and_removal_purges_index(self):
+        with self.hub() as hub, patch.object(hub, "_save_registry"):
+            for node in ("desk", "offline"):
+                peer = {"id": node, "reverse_peer_id": "paired-" + node}
+                hub.registry["nodes"].append(peer)
+                if node == "desk":
+                    hub.remote[node] = Mock(peer=peer)
+                    hub.remote[node].revoke.return_value = True
+            with hub.store.transaction() as db:
+                for node in ("local", "desk", "offline", "removed"):
+                    search.index_workspaces(db, node, "codex", [dict(id="ws", name="shared")])
+                    search.index_thread(db, node, "codex", dict(id="chat", workspace_id="ws",
+                                                                messages=[dict(role="user", text="needle")]))
+            self.assertEqual({r["node_id"] for r in self.search("needle", limit=3)}, {"local", "desk", "offline"})
+            self.assertFalse(self.search("shared", node_id="removed"))
+            for node in ("desk", "offline"):
+                hub.log.add(dict(turn("delta", "chat", delta="buffered"), node_id=node))
+            self.api("POST", "/api/mesh/unpair", {"node_id": "desk"})
+            hub.on_peer_revoked("paired-offline")
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT * FROM search_fragments").fetchall())
+                self.assertFalse(search.query(db, "needle", node_id="desk"))
+                self.assertFalse(search.query(db, "needle", node_id="offline"))
+                self.assertEqual({r[0] for r in db.execute("SELECT node_id FROM search_workspaces")}, {"local", "removed"})
+            self.assertEqual([r["node_id"] for r in self.search("needle")], ["local"])
 
     def test_same_thread_id_on_paired_node_and_other_adapter(self):
         detail = dict(id="chat", messages=[{"role": "assistant", "text": "shared term"}])
@@ -269,13 +345,20 @@ class StateRoutes(unittest.TestCase):
             self.api("POST", path, first)
             hub.log.add(turn("started", turn_id="one"))
             hub.log.add(turn("completed", turn_id="one"))
+            node.return_value = reply(dict(id="thread", messages=[dict(role="user", text="first")]))
+            self.api("GET", AGENT + "/threads/thread")
+            node.return_value = reply(receipt)
             self.api("POST", path, first)
+            self.assertEqual(len(self.search("first")), 1)
             self.assertEqual(self.tasks()[0]["state"], "DONE")
             second = dict(first, thread_id="thread", request_id="b")
             self.api("POST", path, second)
             hub.log.add(turn("completed", turn_id="one"))
             self.api("POST", path, first)
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT active_turn FROM search_threads").fetchone()[0], "b")
             self.api("POST", path, second)
+            self.assertEqual(len(self.search("first")), 2)  # Same prompt, two distinct submissions.
             row, = self.tasks()
             self.assertEqual((row["state"], row["turn_count"]), ("RUNNING", 2))
             hub.log.add(turn("completed", turn_id="two"))
@@ -320,6 +403,7 @@ class StateRoutes(unittest.TestCase):
         with self.hub(start) as hub:
             self.api("POST", "/api/nodes/local/agents/claude-code/turns", {"prompt": "first"})
             hub.log.add(turn("completed", "canonical", adapter_id="claude-code", turn_id="a"))
+            self.assertEqual([r["thread_id"] for r in self.search("first")], ["canonical"])
             row, = self.tasks()
             self.assertEqual((row["thread_id"], row["turn_count"], row["state"]), ("canonical", 1, "DONE"))
 

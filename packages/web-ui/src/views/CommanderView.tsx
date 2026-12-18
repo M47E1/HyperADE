@@ -943,8 +943,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <label class="row toggle-label"><input type="checkbox" checked={redact}
           onChange={e => setRedact(e.currentTarget.checked)}/>{t('exportRedact')}</label>
         <div class="row wrap">
-          <button type="button" disabled={blocked} onClick={() => exportChat('markdown')}>{t('exportMarkdown')}</button>
-          <button type="button" disabled={blocked} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
+          <button class="war-mini-btn file-button" type="button" disabled={blocked} onClick={() => exportChat('markdown')}>{t('exportMarkdown')}</button>
+          <button class="war-mini-btn file-button" type="button" disabled={blocked} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
         </div>
       </div>
     </Modal>}

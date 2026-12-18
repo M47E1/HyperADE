@@ -22,20 +22,26 @@ class SearchTests(unittest.TestCase):
         db = sqlite3.connect(":memory:", factory=factory)
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         with db:
             _migrate(db)
         return db
 
-    def test_existing_v3_store_migrates_in_place(self):
+    def legacy_store(self, current):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
         with db:
             db.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
-            for version, statements in enumerate(_MIGRATIONS[:3], 1):
+            for version, statements in enumerate(_MIGRATIONS[:current], 1):
                 for sql in statements:
                     db.execute(sql)
                 db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+        return db
+
+    def test_existing_v3_store_migrates_in_place(self):
+        db = self.legacy_store(3)
+        with db:
             db.execute("INSERT INTO clips(id, created_at, expires_at, text) VALUES ('x', 1, 2, 'keep')")
         with db:
             _migrate(db)
@@ -44,6 +50,18 @@ class SearchTests(unittest.TestCase):
         with db:
             _migrate(db)
             self.assertEqual(search.query(db, "migrated")[0]["thread_id"], "t")
+
+    def test_existing_v4_stream_continues_after_migration(self):
+        db = self.legacy_store(4)
+        with db:
+            db.execute("""INSERT INTO search_threads(node_id, adapter_id, thread_id, active_turn)
+                          VALUES ('desk','codex','t','a')""")
+            db.execute("INSERT INTO messages_index(thread, slot, body, seq) VALUES (1, 'block:a', 'light', 1)")
+        with db:
+            _migrate(db)
+            search.index_event(db, dict(node_id="desk", adapter_id="codex", thread_id="t",
+                                        type="turn.delta", payload=dict(text="house")), 2)
+            self.assertEqual(len(search.query(db, "lighthouse")), 1)
 
     def test_index_fields_refresh_and_filters(self):
         db = self.database()
@@ -109,6 +127,121 @@ class SearchTests(unittest.TestCase):
                 self.assertTrue(search.query(db, prompt if offset == 0 else reply))
         for term in ("first", "second", "alpha", "beta"):
             self.assertEqual(len(search.query(db, term)), 1)
+
+    def test_snapshot_version_and_truncated_suffix_preserve_older_messages(self):
+        db = self.database()
+
+        def snapshot(version, *texts, truncated=False):
+            detail = dict(id="t", title=f"version{version}", truncated=truncated,
+                          messages=[dict(role="user", text=text) for text in texts])
+            search.index_thread(db, "desk", "codex", detail, since=9, version=version)
+
+        snapshot(2, "earlier", "middle")
+        snapshot(1, "obsolete")
+        self.assertEqual(search.query(db, "middle")[0]["title"], "version2")
+        self.assertFalse(search.query(db, "obsolete"))
+        for version in (3, 4):
+            snapshot(version, "middle", "recent", truncated=True)
+        for word in ("earlier", "middle", "recent"):
+            self.assertEqual(len(search.query(db, word)), 1)
+        snapshot(5, "recent")
+        self.assertFalse(search.query(db, "earlier"))
+        self.assertEqual(len(search.query(db, "recent")), 1)
+
+    def test_running_snapshot_uses_the_live_reply_slot_across_refreshes(self):
+        for kind in ("delta", "block"):
+            with self.subTest(kind=kind):
+                db = self.database()
+                def emit(seq, text):
+                    data = dict(block=dict(kind="text", text=text)) if kind == "block" else dict(delta=text)
+                    search.index_event(db, dict(type="turn." + kind, node_id="desk", adapter_id="codex",
+                                                thread_id="t", payload=dict(turn_id="one", **data)), seq)
+
+                prompt = dict(role="user", text="question")
+                detail = dict(id="t", running=True, messages=[prompt, dict(role="assistant", text="light")])
+                emit(1, "light")
+                search.index_thread(db, "desk", "codex", detail, since=1)
+                self.assertEqual(len(search.query(db, "light")), 1)
+                emit(2, "house")
+                search.index_thread(db, "desk", "codex", dict(detail, messages=[prompt]), since=2)
+                self.assertEqual(len(search.query(db, "lighthouse")), 1)
+                search.index_thread(db, "desk", "codex", dict(detail, truncated=True), since=2)
+                self.assertEqual(len(search.query(db, "lighthouse")), 1)
+                self.assertEqual(len(search.query(db, "question")), 1)
+
+    def test_running_read_before_start_tool_placeholder_and_truncated_reply_tail(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+        detail = dict(id="t", running=True, messages=[
+            dict(role="user", text="question"), dict(role="assistant", text="earlier light"),
+            dict(role="assistant", text="tool call × 1",
+                 blocks=[dict(kind="tool_call", call_id="a", summary="survey")])])
+        search.index_thread(db, "desk", "codex", detail, since=0)
+        search.index_event(db, dict(key, type="turn.started", payload=dict(turn_id="a", prompt="question")), 1)
+        tail = dict(detail, truncated=True, messages=[dict(role="assistant", text="light")])
+        search.index_thread(db, "desk", "codex", tail, since=1)
+        search.index_event(db, dict(key, type="turn.delta", payload=dict(turn_id="a", delta="house")), 2)
+        for term in ("question", "earlier lighthouse", "survey"):
+            self.assertEqual(len(search.query(db, term)), 1)
+
+    def test_completed_frame_already_in_concurrent_snapshot_is_not_duplicated(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+        search.index_event(db, dict(key, type="turn.started", payload=dict(turn_id="a")), 1)
+        search.index_event(db, dict(key, type="turn.completed", payload=dict(turn_id="a", text="answer")), 2)
+        detail = dict(id="t", running=False, messages=[dict(role="assistant", text="answer")])
+        search.index_thread(db, "desk", "codex", detail, since=1)
+        self.assertEqual(len(search.query(db, "answer")), 1)
+
+    def test_clipped_block_echo_and_later_deltas_are_coalesced_before_fts(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+        block = "word " * 52420 + "light"
+        search.index_event(db, dict(key, type="turn.block", payload=dict(block=dict(kind="text", text=block))), 1)
+        search.flush(db)
+        db.execute("CREATE TEMP TABLE writes(body_length)")
+        db.execute("""CREATE TEMP TRIGGER count_updates AFTER UPDATE OF body ON messages_index
+                      BEGIN INSERT INTO writes VALUES (length(new.body)); END""")
+        parts = [block + "house ", *("a " for _ in range(300)), "aftercap"]
+        for seq, text in enumerate(parts, 2):
+            search.index_event(db, dict(key, type="turn.delta", payload=dict(delta=text)), seq)
+        self.assertEqual(db.execute("SELECT count(*) FROM writes").fetchone()[0], 0)
+        self.assertEqual(len(search.query(db, "aftercap")), 1)
+        self.assertEqual(len(search.query(db, "lighthouse")), 1)
+        self.assertEqual([r[0] for r in db.execute("SELECT body_length FROM writes")], [len("".join(parts))])
+
+    def test_alias_merges_both_threads_and_resolves_late_receipts(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="claude-code")
+        for tid, text in (("temp", "before"), ("canonical", "after")):
+            search.index_thread(db, "desk", "claude-code",
+                                dict(id=tid, messages=[dict(role="assistant", text=text)]))
+        search.index_event(db, dict(key, type="turn.delta", thread_id="temp",
+                                    payload=dict(turn_id="one", delta="pending")), 1)
+        search.index_event(db, dict(key, type="thread.updated", thread_id="canonical",
+                                    payload=dict(initial_thread_id="temp")), 2)
+        search.index_event(db, dict(key, type="turn.started", thread_id="temp",
+                                    payload=dict(turn_id="one", prompt="receipt")), 3)
+        for word in ("before", "after", "pending", "receipt"):
+            hit, = search.query(db, word)
+            self.assertEqual(hit["thread_id"], "canonical")
+        self.assertEqual(db.execute("SELECT count(*) FROM search_threads").fetchone()[0], 1)
+
+    def test_alias_joins_live_frames_to_a_canonical_snapshot_taken_before_the_redirect(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="claude-code")
+        detail = dict(id="canonical", running=True, messages=[dict(role="user", text="question"),
+                                                             dict(role="assistant", text="light")])
+        search.index_thread(db, "desk", "claude-code", detail)
+        for seq, (tid, kind, payload) in enumerate([
+            ("temp", "turn.started", dict(prompt="question")), ("temp", "turn.delta", dict(text="light")),
+            ("canonical", "thread.updated", dict(initial_thread_id="temp")),
+            ("canonical", "turn.delta", dict(text="house")),
+        ], 1):
+            search.index_event(db, dict(key, type=kind, thread_id=tid, payload=dict(turn_id="a", **payload)), seq)
+        for term in ("question", "lighthouse"):
+            hit, = search.query(db, term)
+            self.assertEqual(hit["thread_id"], "canonical")
 
     def test_literal_search_and_10000_messages_under_50ms(self):
         for factory in (sqlite3.Connection, WithoutFts):

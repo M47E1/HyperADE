@@ -4,4 +4,5 @@
 .global-search select{min-width:0;flex:1}
 .global-search [role=option]{display:grid;gap:3px;white-space:normal}
 .global-search small{color:var(--muted)}
+.global-search mark{font-weight:700;color:inherit;background:color-mix(in srgb,var(--accent) 22%,transparent)}
 :root[data-theme=light] .command-palette [role=option][aria-selected=true]{background:color-mix(in srgb,var(--accent) 10%,var(--card));outline:1px solid var(--hair);outline-offset:-1px}

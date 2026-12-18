@@ -776,6 +776,8 @@ class Handler(BaseHTTPRequestHandler):
         result, detail = self.server.gateway.read_agent(node_id, node, target)
         if result[0] != 200:
             return self._send(result)
+        if detail is None:
+            return self._deny(502, "invalid_node_response")
         content = export_thread(detail, format, redact).encode()
         suffix = "md" if format == "markdown" else "html"
         self._send((200, {"Content-Type": f"text/{format}; charset=utf-8", "Cache-Control": "no-store",

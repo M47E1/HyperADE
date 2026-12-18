@@ -8,6 +8,13 @@ import './commandPalette.css';
 
 type Hit = { node_id: string; adapter_id: string; thread_id: string; title: string; workspace_name?: string; snippet: string };
 
+function highlight(text: string, term: string) {
+  const start = text.toLowerCase().indexOf(term.toLowerCase());
+  if (start < 0) return text;
+  const end = start + term.length;
+  return <>{text.slice(0, start)}<mark>{text.slice(start, end)}</mark>{text.slice(end)}</>;
+}
+
 export default function GlobalSearchModal({ close }: { close: () => void }) {
   const nodes = useStore(state => state.nodes);
   const busy = !!useStore(getCommanderBusy);
@@ -19,10 +26,11 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
   const selected = useRef<HTMLButtonElement>(null);
   const adapters = new Map(nodes.filter(n => !node || n.id === node)
     .flatMap(n => n.adapters.map(a => [a.id, agentDisplay(a.id, a.display_name)] as const)));
-  const params = new URLSearchParams({ q: query.trim() });
+  const q = query.trim();
+  const params = new URLSearchParams({ q });
   if (node) params.set('node_id', node);
   if (adapter) params.set('adapter_id', adapter);
-  const path = query.trim() ? '/api/search?' + params : '';
+  const path = q ? '/api/search?' + params : '';
 
   useEffect(() => {
     setIndex(0);
@@ -44,9 +52,12 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
   const active = Math.min(index, results.length - 1);
   useEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [active, current]);
 
-  function jump(hit: Hit) {
-    if (getCommanderBusy(getState())) return;
-    selectCommander({ node: hit.node_id, adapter: hit.adapter_id, thread: hit.thread_id, workspace: '', intent: 'chat' });
+  function jump({ node_id: node, adapter_id: adapter, thread_id: thread }: Hit) {
+    const state = getState();
+    if (getCommanderBusy(state)) return;
+    const selected = state.selection;
+    const same = selected.node === node && selected.adapter === adapter && selected.thread === thread;
+    selectCommander({ node, adapter, thread, workspace: same ? selected.workspace : '', intent: 'chat' });
     location.hash = '#commander';
     close();
   }
@@ -81,7 +92,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
           <strong>{hit.title || t('untitled')}</strong>
           <small>{[nodes.find(n => n.id === hit.node_id)?.name || hit.node_id, adapters.get(hit.adapter_id) || hit.adapter_id,
             hit.workspace_name].filter(Boolean).join(' · ')}</small>
-          <span>{hit.snippet}</span>
+          <span>{highlight(hit.snippet, q)}</span>
         </button>)}
       </div>
       {path && !results.length && <small role="status">{current ? current.error || t('noMatch') : t('loadingMore')}</small>}

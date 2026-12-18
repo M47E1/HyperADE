@@ -170,8 +170,10 @@ class EventLog:
                 self._projections.append(change)
             while self._projections:
                 with self.store.transaction() as db:
-                    self._projections[0](db)
+                    prompt = self._projections[0](db)
                 self._projections.popleft()
+                if prompt:
+                    search.update(self.store, search.index_event, *prompt)
 
     def add(self, event, *, floor=None, local_only=False, outbox=None, change=None):
         raw = encode_json({key: value for key, value in event.items() if key != "seq"})
@@ -285,6 +287,7 @@ class Gateway(SetupOnboarding):
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
         self.store = self._reconciler = None
+        self._read_version = 0
         self._reconcile_pending, self._reconcile_wake = {}, Event()
         self.log = EventLog()
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
@@ -325,6 +328,8 @@ class Gateway(SetupOnboarding):
             self.notify_store.bind_store(self.store)
         with self.store.transaction() as db:
             pending = tasks.pending(db)
+            latest = db.execute("SELECT coalesce(max(read_version), 0) FROM search_threads").fetchone()[0]
+            self._read_version = max(self._read_version, latest)
         if self.local is None:
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         if isinstance(self.local, EmbeddedNode):
@@ -375,7 +380,10 @@ class Gateway(SetupOnboarding):
             notify_store = getattr(self, "notify_store", None)
             subscription = notify_store.subscription(event) if not demo and notify_store is not None and self._live_event(event) else nullcontext()
             with subscription as active:
-                self.log.add(event, outbox=active.outbox if active else None)
+                added = self.log.add(event, outbox=active.outbox if active else None)
+            if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
+                                       ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
+                self._wake_reconciler()
 
     def _pump(self, node_id, source, client=None):
         stop = self.closed if client is None else client.stopped
@@ -485,22 +493,30 @@ class Gateway(SetupOnboarding):
         with self.lock:
             if self.demo_mode or not q.strip():
                 return {"results": []}
+            nodes = {self.local_id, *self.remote, *(peer["id"] for peer in self._peers())}
             with self.store.transaction() as db:
-                return {"results": search.query(db, q, node_id=node, adapter_id=adapter, limit=limit)}
+                return {"results": search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)}
 
     def read_agent(self, node_id, node, target):
         """Read a thread, thread page or workspace list through the authorized Node route."""
         adapter, resource, *rest = target.partition("?")[0].removeprefix(PREFIX + "/agents/").split("/")
-        since = self.log.cursor()
+        # Concurrent HTTP reads can start at the very same SSE cursor.
+        with self.lock:
+            since = self.log.cursor()
+            self._read_version += 1
+            version = self._read_version
         result = node.request("GET", target, {}, None)
         if result[0] != 200:
             return result, None
-        data = decode_json(result[2], max_bytes=JSON_LIMIT)
+        try:
+            data = decode_json(result[2], max_bytes=JSON_LIMIT)
+        except ValueError:
+            return result, None
         with self.lock:
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
                     detail = {"id": unquote(rest[0]), **data}
-                    search.update(self.store, search.index_thread, node_id, adapter, detail, since)
+                    search.update(self.store, search.index_thread, node_id, adapter, detail, since, version)
                 elif resource == "threads":
                     search.update(self.store, search.index_list, node_id, adapter, data.get("threads", []))
                 else:
@@ -533,18 +549,16 @@ class Gateway(SetupOnboarding):
                 def project(db):
                     if approval:
                         tasks.answer(db, *approval, since=since)
-                    else:
-                        tasks.start(db, key, receipt, explicit=True, since=since)
+                    elif tasks.start(db, key, receipt, explicit=True, since=since) is not None:
+                        event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
+                                     payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
+                        return event, since
 
                 try:
                     self.log.project(project)
                 except sqlite3.Error:
                     logger.warning("Node command succeeded; retrying its task projection")
                     self._wake_reconciler()
-                if not approval:
-                    event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
-                                 payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
-                    search.update(self.store, search.index_event, event, since)
         return result
 
     def _start_reconciliation(self, pending):
@@ -606,6 +620,8 @@ class Gateway(SetupOnboarding):
             except sqlite3.Error:
                 self._reconcile_wake.wait(2)
                 continue
+            # Tokenize coalesced replies outside the publication and SSE locks.
+            search.update(self.store, search.flush)
             retry = []
             for task in pending.values():
                 if self.closed.is_set() or self.demo_mode:
@@ -1030,6 +1046,7 @@ class Gateway(SetupOnboarding):
         registry = dict(self.registry, nodes=[row for row in self.registry["nodes"] if row["id"] not in node_ids])
         self._save_registry(registry)
         self.registry = registry
+        search.update(self.store, search.purge_nodes, node_ids)
         return [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
 
     def on_peer_revoked(self, peer_id):
@@ -1312,4 +1329,5 @@ class Gateway(SetupOnboarding):
         if self._reconciler is not None:
             self._reconciler.join(timeout=2)
         if self.store is not None:
+            search.update(self.store, search.flush)
             self.store.close()

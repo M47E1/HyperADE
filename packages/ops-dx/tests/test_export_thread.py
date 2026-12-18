@@ -18,9 +18,10 @@ class ExportTests(unittest.TestCase):
             "sk-test123456", "ghp_fake123", "gho_fake456", "AIzaExample_789", "xoxb-123-demo",
             "Bearer abc.def-ghi", "Authorization: Basic YWJjZA==", "SERVICE_KEY=alice",
             "DEPLOY_TOKEN='two words'", 'CLIENT_SECRET="a value"', "DB_PASSWORD=opaque,tail",
+            "token=example", "--token example", '{"api_key":"example"}', "github_pat_example123_456",
             "令牌sk-test123456", "使用Bearer abc.def-ghi", "参见Authorization: Basic YWJjZA==",
             "/profiles/example/src", r"\profiles\example\repo", "d:/test profiles/example/code",
-            r"D:\Test Profiles\Example\Folder",
+            r"D:\Test Profiles\Example\Folder", 'cwd="/profiles/example"',
             "-----BEGIN RSA PRIVATE KEY-----\nexample-key-material\n-----END RSA PRIVATE KEY-----",
             "-----BEGIN PRIVATE KEY-----\r\nmore-key-material\r\n-----END PRIVATE KEY-----",
         ]
@@ -46,6 +47,37 @@ class ExportTests(unittest.TestCase):
                 body = raw if fmt == "markdown" else steps(raw)[0][1]
                 for secret in secrets:
                     self.assertIn(secret, body)
+
+    def test_remote_home_paths_and_capabilities_in_all_display_fields(self):
+        cap = "/api/nodes/desk/artifacts/file/desk_" + "a" * 32
+        paths = ["/".join((root, "RemoteName", "repo")) for root in ("/Users", "/home")]
+        paths += ["\\".join(("C:", "Users", "RemoteName", "code")),
+                  "/".join(("d:", "users", "Remote O'Connor", "work"))]
+        thread = {"title": "Notes " + cap, "messages": [
+            {"role": "user", "text": "\n".join(paths + ["[file](https://unit.test" + cap + ")"])},
+            {"role": "assistant", "blocks": [{"kind": "tool_call", "summary": "Saved " + cap}]},
+        ]}
+        for fmt in ("markdown", "html"):
+            for redact in (True, False):
+                with self.subTest(fmt=fmt, redact=redact):
+                    result = export_thread(thread, fmt, redact)
+                    self.assertNotIn("desk_", result)
+                    self.assertNotIn("/artifacts/", result)
+                    self.assertIn("[attachment]", result)
+                    self.assertIn("Saved [attachment]", result)
+                    self.assertEqual("Remote" in result, not redact)
+                    if redact:
+                        self.assertIn("~/repo", result)
+                        self.assertIn("~/work", result)
+
+    def test_markdown_preserves_text_but_not_embedded_images_or_html(self):
+        attack = '![alt](https://unit.test/a) ![ref][id] <img src="x"> <script>alert(1)</script>'
+        for redact in (True, False):
+            md = export_thread({"title": attack, "messages": [{"role": "user", "text": attack}]},
+                               "markdown", redact)
+            self.assertNotRegex(md, r"!\[|<img|<script")
+            self.assertEqual(md.count("&lt;img"), 2)
+            self.assertIn("alt", md)
 
     def test_embedded_steps_are_data_not_markup_even_without_redaction(self):
         attack = '</script><script>alert(1)</script>&\u2028\u2029'

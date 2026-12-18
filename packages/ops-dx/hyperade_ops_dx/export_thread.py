@@ -6,6 +6,10 @@ import os
 import re
 from string import Template
 
+from hyperade_adapter_base.blocks import redact as redact_credentials
+
+_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/api/nodes/[^/\s]+/artifacts/[^/\s]+/[^\s<>"')\]]+""")
+_HOME = re.compile(r'(?i)(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+[^/\\\r\n"<>:]+(?=[/\\]|$)')
 _PEM = re.compile(r"-----BEGIN [ A-Z0-9-]*PRIVATE KEY-----.*?(?:-----END [ A-Z0-9-]*PRIVATE KEY-----|\Z)", re.I | re.S)
 _SECRET = re.compile(
     r"""(?aix)
@@ -13,21 +17,21 @@ _SECRET = re.compile(
     | \b[\w-]+_(?:key|token|secret|password)[ \t]*=[ \t]*
       (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer[ \t]+)?[^\s;]+)
     | \bbearer[ \t]+[^\s,'";]+
-    | \b(?:sk-|gh[po]_|AIza|xoxb-)[\w.+/=-]+
+    | \b(?:sk-|gh[po]_|github_pat_|AIza|xoxb-)[\w.+/=-]+
     """
 )
 _JSON_ESCAPES = str.maketrans({"<": r"\u003c", ">": r"\u003e", "&": r"\u0026"})
 
 
 def _redact(text):
-    text = _SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", text))
+    text = redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", text)))
     for key in ("HOME", "USERPROFILE"):
         prefix = os.environ.get(key, "").rstrip("/\\")
         if prefix:
             pattern = r"[/\\]+".join(map(re.escape, re.split(r"[/\\]", prefix)))
             flags = re.I if os.name == "nt" or re.match(r"^[A-Za-z]:", prefix) else 0
-            text = re.sub(pattern, "~", text, flags=flags)
-    return text
+            text = re.sub(pattern + r"(?![\w.-])", "~", text, flags=flags)
+    return _HOME.sub("~", text)
 
 
 def _body(message):
@@ -39,7 +43,13 @@ def _body(message):
 
 def export_thread(thread, format, redact=True):
     def show(value):
-        return _redact(value) if redact else value
+        value = _ARTIFACT.sub("[attachment]", value)
+        if redact:
+            value = _redact(value)
+        if format == "markdown":
+            # Preserve ordinary formatting without allowing embedded resources.
+            return escape(value, quote=False).replace("![", "&#33;&#91;")
+        return value
 
     title = show(thread.get("title") or thread.get("id") or "Thread")
     if thread.get("truncated"):

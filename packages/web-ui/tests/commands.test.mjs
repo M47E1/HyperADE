@@ -378,6 +378,7 @@ test('global search filters, cancels stale queries, navigates by key or click an
   const results = ['first', 'a/b'].map(thread_id => ({
     node_id: 'laptop', adapter_id: 'claude-code', thread_id, title: 'Review', snippet: '<example>',
   }));
+  results[1].snippet = '<a & b>';
   const fetch = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ results }));
   let closed = 0;
   const render = fixture(() => Search({ close: () => closed++ }), true);
@@ -398,8 +399,12 @@ test('global search filters, cancels stale queries, navigates by key or click an
   ctx.mock.timers.tick(200);
   await setImmediate();
   assert.equal(fetch.mock.calls[1].arguments[0], '/api/search?q=A+%26+B&node_id=laptop&adapter_id=claude-code');
-  const button = controls()[2].props.children[0].props;
+  const [first, second] = controls()[2].props.children;
+  const button = first.props;
   assert.equal(button.children[2].props.children, '<example>');
+  const match = second.props.children[2].props.children.props.children;
+  assert.equal(match[1].type, 'mark');
+  assert.deepEqual([match[0], match[1].props.children, match[2]], ['<', 'a & b', '>']);
   key('ArrowUp');
   assert.equal(input()['aria-activedescendant'], 'hit-1');
   key('ArrowDown');
@@ -411,16 +416,25 @@ test('global search filters, cancels stale queries, navigates by key or click an
   button.onClick();
   assert.equal(closed, 1);
   delete store.commanderBusy;
+  store.selection.workspace = 'other';
   button.onClick();
   assert.equal(store.selection.thread, 'first');
+  assert.equal(store.selection.workspace, '');
+  store.selection.workspace = 'drafts';
+  button.onClick();
+  assert.equal(store.selection.workspace, 'drafts');
   type('');
   key('Enter');
-  assert.equal(closed, 2);
-  key('Escape');
   assert.equal(closed, 3);
+  key('Escape');
+  assert.equal(closed, 4);
 });
 
 test('export downloads a redacted attachment by default, allows opt-out and revokes both blob URLs', async ctx => {
+  const src = await readFile(new URL('../src/views/CommanderView.tsx', import.meta.url), 'utf8');
+  const buttons = src.split('\n').filter(line => line.includes("exportChat('"));
+  assert.equal(buttons.length, 2);
+  for (const button of buttons) assert.match(button, /class="war-mini-btn file-button"/);
   const { downloadThread } = await import(await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl }));
   globalThis.location = { origin: 'https://unit.test', hash: '#commander' };
   const clicks = [];

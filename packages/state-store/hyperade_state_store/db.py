@@ -67,6 +67,17 @@ _MIGRATIONS = (
             slot TEXT NOT NULL, body TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, UNIQUE(thread, slot)
         )""",
     ),
+    (
+        "ALTER TABLE search_threads ADD COLUMN read_version INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE search_threads ADD COLUMN initial_thread_id TEXT",
+        "CREATE UNIQUE INDEX search_alias ON search_threads(node_id, adapter_id, initial_thread_id)",
+        "ALTER TABLE messages_index ADD COLUMN echo INTEGER",
+        "UPDATE messages_index SET slot='reply:' || substr(slot, 7) WHERE slot LIKE 'delta:%' OR slot LIKE 'block:%'",
+        """CREATE TABLE search_fragments (
+            thread INTEGER NOT NULL REFERENCES search_threads(id) ON DELETE CASCADE,
+            turn TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, seq INTEGER NOT NULL
+        )""",
+    ),
 )
 
 

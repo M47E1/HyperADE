@@ -121,7 +121,7 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None):
                      (turn_id=? OR request_id=? OR turn_seq=?)""",
                   (task_id, turn_id, None if turn_id else request_id,
                    None if turn_id or request_id else turn_seq)).fetchone():
-        return task_id
+        return None  # Duplicate receipt: no new turn or prompt to project.
     if row and turn_id and row["turn_id"]:
         echo = turn_id == row["turn_id"]
     else:
