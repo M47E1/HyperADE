@@ -441,8 +441,8 @@ function notifyPendingInstalls(): void {
   for (const listener of [...pendingInstallListeners]) listener();
 }
 
-function clearPendingInstalls(): void {
-  const had = pendingInstallIds.size > 0;
+function clearPendingInstalls(forceNotify = false): void {
+  const had = forceNotify || pendingInstallIds.size > 0;
   pendingInstallEpoch = null;
   pendingInstallIds.clear();
   if (pendingInstallTimer !== undefined) {
@@ -513,7 +513,7 @@ export function watchPendingExtensionInstall(
       }
     }
     if (!pendingInstallIds.size) {
-      clearPendingInstalls();
+      clearPendingInstalls(changed);
       return false;
     }
     if (changed) notifyPendingInstalls();
@@ -530,26 +530,23 @@ export function watchPendingExtensionInstall(
       pendingInstallTimer = undefined;
       if (!prune()) return;
       const next = getStateFn();
-      if (!next.extensionsLoading && !next.switching) {
-        let changed = false;
-        for (const [id, left] of [...pendingInstallIds.entries()]) {
-          if (left <= 1) {
-            pendingInstallIds.delete(id);
-            changed = true;
-          } else {
-            pendingInstallIds.set(id, left - 1);
-          }
+      const canRefresh = !next.extensionsLoading && !next.switching;
+      let changed = false;
+      for (const [id, left] of [...pendingInstallIds.entries()]) {
+        if (left <= 1) {
+          pendingInstallIds.delete(id);
+          changed = true;
+        } else {
+          pendingInstallIds.set(id, left - 1);
         }
-        void scheduleExtensionsRefresh(targetEpoch, getStateFn, refreshFn, subscribeFn);
-        if (!pendingInstallIds.size) {
-          clearPendingInstalls();
-          return;
-        }
-        if (changed) notifyPendingInstalls();
-      } else {
+      }
+      const shouldClear = !pendingInstallIds.size;
+      if (shouldClear) clearPendingInstalls(changed);
+      else if (changed) notifyPendingInstalls();
+      if (canRefresh) {
         void scheduleExtensionsRefresh(targetEpoch, getStateFn, refreshFn, subscribeFn);
       }
-      arm();
+      if (!shouldClear) arm();
     }, intervalMs);
     if (typeof pendingInstallTimer === 'object' && pendingInstallTimer && 'unref' in pendingInstallTimer) {
       (pendingInstallTimer as { unref?: () => void }).unref?.();

@@ -672,20 +672,48 @@ test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or 
   mockState.patchState({ extensionsLoading: false });
   assert.equal(mockState.log.refreshes, 1);
 
-  // watchPendingExtensionInstall performs bounded retries and stops when maxAttempts elapse.
+  // watchPendingExtensionInstall performs bounded retries, notifies on final removal, and terminates even when busy/switching.
   ctx.mock.timers.enable({ apis: ['setTimeout'] });
   mockState.resetState({ epoch: 8, extensionsLoading: false, extensions: [] });
   let watchHits = 0;
+  const snapshots = [];
+  const unsub = extApi.subscribePendingExtensionInstalls(() => snapshots.push(extApi.getPendingExtensionInstalls(8)));
   extApi.watchPendingExtensionInstall(8, 'slow-mod', mockState.getState, () => { watchHits++; }, mockState.subscribeState, { intervalMs: 100, maxAttempts: 2 });
   assert.equal(watchHits, 1);
-  assert.deepEqual(extApi.getPendingExtensionInstalls(8), ['slow-mod']);
+  assert.deepEqual(snapshots, [['slow-mod']]);
   ctx.mock.timers.tick(100);
   assert.equal(watchHits, 2);
   ctx.mock.timers.tick(100);
   assert.deepEqual(extApi.getPendingExtensionInstalls(8), []);
+  assert.deepEqual(snapshots, [['slow-mod'], []]);
   assert.equal(watchHits, 3);
   ctx.mock.timers.tick(500);
   assert.equal(watchHits, 3);
+
+  // Target appearing via store patch also notifies listener exactly once with empty list.
+  extApi.watchPendingExtensionInstall(8, 'arrived-mod', mockState.getState, () => {}, mockState.subscribeState, { intervalMs: 100, maxAttempts: 3 });
+  mockState.patchState({ extensions: [{ id: 'arrived-mod', name: 'arrived-mod', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, managed: true }] });
+  assert.deepEqual(snapshots.at(-1), []);
+  unsub();
+
+  // Persistent loading or switching still decrements attempts, skips extra refresh queues, and stops cleanly.
+  mockState.resetState({ epoch: 9, extensionsLoading: true, switching: true, extensions: [] });
+  let busyHits = 0;
+  let busySubs = 0;
+  const trackSub = fn => { busySubs++; const off = mockState.subscribeState(fn); return () => { busySubs--; off(); }; };
+  extApi.watchPendingExtensionInstall(9, 'busy-mod', mockState.getState, () => { busyHits++; }, trackSub, { intervalMs: 100, maxAttempts: 2 });
+  assert.equal(busyHits, 0);
+  ctx.mock.timers.tick(100);
+  ctx.mock.timers.tick(100);
+  assert.deepEqual(extApi.getPendingExtensionInstalls(9), []);
+  assert.equal(busyHits, 0);
+  // Only the single initial coalesced refresh listener remains (not the watcher listener); releasing busy fires it once.
+  assert.equal(busySubs, 1);
+  mockState.patchState({ extensionsLoading: false, switching: false });
+  assert.equal(busyHits, 1);
+  assert.equal(busySubs, 0);
+  ctx.mock.timers.tick(500);
+  assert.equal(busyHits, 1);
 });
 
 test('ExtensionConfigForm handles secret keep/clear/replace, required validation, and all 6 field types', async ctx => {
