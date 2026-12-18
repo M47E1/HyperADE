@@ -31,6 +31,7 @@ const OnboardingModal = lazy(() => withScope('modals', import('./views/Onboardin
 const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComputeModal')));
 const ColabModal = lazy(() => withScope('modals', import('./views/ColabModal')));
 const PairModal = lazy(() => withScope('modals', import('./views/PairModal')));
+const SshModal = lazy(() => withScope('modals', import('./views/SshModal')));
 const HubConnection = lazy(() => import('./views/HubConnection'));
 const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
 
@@ -129,7 +130,7 @@ export default function App() {
   const [addMenu, setAddMenu] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
   const addTrigger = useRef<HTMLButtonElement>(null);
-  const [dialog, setDialog] = useState<'compute' | 'colab' | 'pair'>();
+  const [dialog, setDialog] = useState<'compute' | 'colab' | 'pair' | 'ssh'>();
   const [notice, setNotice] = useState('');
   const [onboarded, setOnboarded] = useState(hasCompletedOnboarding);
   const finishOnboarding = () => { markOnboardingCompleted(); setOnboarded(true); };
@@ -315,6 +316,7 @@ export default function App() {
             {([
               [t('addCompute'), setupActions.onAddCompute],
               [t('addColab'), setupActions.onOpenColab],
+              [t('addSsh'), () => setDialog('ssh')],
               [t('addPlugin'), setupActions.onAddPeripheral],
               [t('pairHosts'), setupActions.onOpenPair],
             ] as const).map(([label, action]) => <button key={label} type="button" onClick={() => {
@@ -353,6 +355,7 @@ export default function App() {
         onLoadPlugin={() => { if (!onboarded) finishOnboarding(); openExtensionSetup(); }}/>}
       {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}
       {dialog === 'colab' && <ColabModal close={closeDialog} onNotice={setNotice}/>}
+      {dialog === 'ssh' && <SshModal close={closeDialog} onNotice={setNotice}/>}
     </Suspense>}
   </div>;
 }

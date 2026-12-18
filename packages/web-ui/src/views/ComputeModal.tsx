@@ -67,6 +67,21 @@ export default function ComputeModal({ nodeId, close }: { nodeId: string; close:
           {info.model_id && <span>{t('modelTag')} {info.model_id}</span>}
         </div>
         {info.bind_hint && <Notice>{info.bind_hint}</Notice>}
+        {info.openai_proxy_ready && info.base_url && info.compute_token && <div class="ephem-code-box">
+          <div class="ephem-code-head">
+            <span>{t('openaiCard')}</span>
+          </div>
+          <div class="ephem-kv-row">
+            <small>OPENAI_BASE_URL</small>
+            <code class="ephem-kv-val">{info.base_url}</code>
+            <button type="button" onClick={() => void copyText(info.base_url, ok => setCopied(ok ? t('copiedBaseUrl') : t('copyManual')))}>{t('copyValue')}</button>
+          </div>
+          <div class="ephem-kv-row">
+            <small>OPENAI_API_KEY</small>
+            <code class="ephem-kv-val">{info.compute_token}</code>
+            <button type="button" onClick={() => info.compute_token && void copyText(info.compute_token, ok => setCopied(ok ? t('copiedApiKey') : t('copyManual')))}>{t('copyValue')}</button>
+          </div>
+        </div>}
         {info.env_snippet && <div class="ephem-code-box">
           <div class="ephem-code-head">
             <span>{t('env')}</span>

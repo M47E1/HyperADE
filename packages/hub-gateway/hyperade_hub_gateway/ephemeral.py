@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import time
 from collections import OrderedDict, deque
 from dataclasses import asdict
@@ -18,19 +19,23 @@ from urllib.parse import urlencode
 from hyperade_adapter_base import AdapterError
 from hyperade_ephemeral_worker import worker_source_bytes
 from hyperade_ephemeral_worker.worker import (
-    API, CHAT_LIMIT, CHUNK_LIMIT, DROP_HEADERS, MEDIA_LIMIT, RESPONSE_LIMIT,
-    compute_content_type, endpoint_parts,
+    API, CHAT_LIMIT, CHUNK_LIMIT, DROP_HEADERS, EXEC_REQUEST_LIMIT, EXEC_RESPONSE_LIMIT, MEDIA_LIMIT,
+    RESPONSE_LIMIT, compute_content_type, endpoint_parts, validate_exec_request,
 )
 from hyperade_mesh_auth import (
     HEADER_SESSION_ID, ClientHello, SessionAcceptor, SessionMacVerifier, SessionStore,
     format_public_key, parse_public_key,
 )
-from hyperade_protocol import decode_json, validate_node_id
+from hyperade_protocol import decode_json, encode_json, validate_node_id
+from hyperade_protocol.listeners import start_listener, stop_listener
 
+from .cloudflare_tunnel import QuickTunnel
 from .remote import PREFIX, drop_media_name, reply, snapshot_compute, valid_media_mime
 
 INVITE = "/api/mesh/ephemeral-invite"
 WORKER = API + "worker.py"
+QUICK_TUNNEL = API + "quick-tunnel"
+EPHEMERAL_EXEC_ROUTE = re.compile(r"/api/mesh/ephemeral/([a-z0-9][a-z0-9_-]{0,31})/exec")
 REVERSE_ROUTES = {
     WORKER: "GET", API + "connect": "POST", API + "poll": "POST",
     API + "reply": "POST", API + "disconnect": "POST",
@@ -95,8 +100,9 @@ def _hub_origin(hub):
     return f"http://{authority}:{getattr(hub, 'port', 18089)}", loopback
 
 
-def _snippet(endpoint, token, digest, hub_id, public):
+def _snippet(endpoint, token, digest, hub_id, public, *, allow_commands=False):
     # Use a direct HTTP client: no redirects, ambient proxies or credential forwarding.
+    extra = ", allow_commands=True" if allow_commands else ""
     return "\n".join((
         "import hashlib, hmac, http.client, urllib.parse",
         f"u = urllib.parse.urlsplit({endpoint!r}); c = "
@@ -108,16 +114,41 @@ def _snippet(endpoint, token, digest, hub_id, public):
         f"exec(compile(source, 'worker.py', 'exec'), scope) if r.status == 200 and len(source) <= 131072 "
         f"and hmac.compare_digest(hashlib.sha256(source).hexdigest(), {digest!r}) "
         "else (_ for _ in ()).throw(RuntimeError('Worker download or integrity check failed')); "
-        f"scope['Worker']({endpoint!r}, {token!r}, {hub_id!r}, {public!r}).run()",
+        f"scope['Worker']({endpoint!r}, {token!r}, {hub_id!r}, {public!r}{extra}).run()",
     ))
 
 
+def _runpod_snippet(endpoint, token, digest, hub_id, public, *, allow_commands=False):
+    # Single-line shell command: feed token via builtin printf stdin (never python3 argv),
+    # keeping constant Python source and quoted non-secret args in sys.argv.
+    extra = ", allow_commands=True" if allow_commands else ""
+    code = (
+        "import hashlib, hmac, http.client, sys, urllib.parse; "
+        "ep, dig, hid, pub = sys.argv[1:5]; tok = sys.stdin.read().strip(); "
+        "u = urllib.parse.urlsplit(ep); "
+        "c = (http.client.HTTPSConnection if u.scheme == 'https' else http.client.HTTPConnection)"
+        "(u.hostname, u.port, timeout=10); "
+        f"c.request('GET', u.path.rstrip('/') + {WORKER!r}, headers={{'X-HyperADE-Invite': tok}}); "
+        "r = c.getresponse(); s = r.read(131073); c.close(); "
+        "ns = {'__name__': 'ephemeral_runtime'}; "
+        "exec(compile(s, 'worker.py', 'exec'), ns) if r.status == 200 and len(s) <= 131072 "
+        "and hmac.compare_digest(hashlib.sha256(s).hexdigest(), dig) "
+        "else (_ for _ in ()).throw(RuntimeError('Worker download or integrity check failed')); "
+        f"w = ns['Worker'](ep, tok, hid, pub{extra}, provider='runpod'); del tok; w.run()"
+    )
+    feed = "printf %s " + shlex.quote(token)
+    invoke = " ".join(shlex.quote(part) for part in ("python3", "-c", code, endpoint, digest, hub_id, public))
+    return f"{feed} | {invoke}"
+
+
 class _Task:
-    def __init__(self, kind, headers, raw, now):
+    def __init__(self, kind, headers, raw, now, *, execution_timeout=_EXECUTION_TIMEOUT):
         self.id = secrets.token_hex(16)
         self.wire = dict(task_id=self.id, kind=kind, headers=headers, body_b64=base64.b64encode(raw).decode("ascii"))
         self.kind = kind
-        self.limit = MEDIA_LIMIT if kind == "drop_read" else RESPONSE_LIMIT if kind.startswith("compute_") else _CONTROL_LIMIT
+        self.limit = (MEDIA_LIMIT if kind == "drop_read" else RESPONSE_LIMIT if kind.startswith("compute_")
+                      else EXEC_RESPONSE_LIMIT if kind == "exec" else _CONTROL_LIMIT)
+        self.execution_timeout = execution_timeout
         self.pickup_deadline = now + _PICKUP_TIMEOUT
         self.execution_deadline = None
         self.result = None
@@ -127,6 +158,7 @@ class EphemeralNode:
     def __init__(self, manager, node_id, session_id, row, now):
         self.manager, self.node_id, self.session_id = manager, node_id, session_id
         self.name, self.capabilities = row["label"], row["capabilities"]
+        self.scopes = row.get("scopes", self.capabilities)
         self.joined_at = self.last_seen = now
         self.expires_at = now + row["session_ttl_seconds"]
         self.warning_before_s = row["warning_before_s"]
@@ -146,7 +178,8 @@ class EphemeralNode:
                     compute=dict(self.compute, bound_consumers=sorted(self.bound)),
                     ephemeral=dict(session_id=self.session_id, joined_at=_utc(self.joined_at),
                                    expires_at=_utc(self.expires_at), warning_before_s=self.warning_before_s,
-                                   auto_archive=True))
+                                   auto_archive=True, allow_commands="exec" in self.scopes,
+                                   scopes=list(self.scopes)))
 
     def request(self, method, target, headers, body, *, binding=None):
         op = target.removeprefix(PREFIX + "/drop/")
@@ -194,6 +227,7 @@ class EphemeralManager:
         self.nodes, self.invites = {}, {}
         self.prefix_failures, self.peer_failures = OrderedDict(), OrderedDict()
         self.archived = deque(maxlen=16)
+        self.quick_tunnel = QuickTunnel(stop_listener=stop_listener)
         self.thread = None
 
     def _start(self):
@@ -236,7 +270,10 @@ class EphemeralManager:
                 self._remove(node, "expired", now)
                 continue
             offline_at = node.last_seen + self.heartbeat
-            if now > offline_at and node.online and not node.polling:
+            running_exec = (node.inflight is not None and node.inflight.kind == "exec"
+                            and node.inflight.execution_deadline is not None
+                            and self.task_clock() < node.inflight.execution_deadline)
+            if now > offline_at and node.online and not node.polling and not running_exec:
                 node.online, node.offline_at = False, offline_at
                 node.compute_token = None
                 self._notify(node, "node.offline", now)
@@ -255,7 +292,7 @@ class EphemeralManager:
     def _check_live(self):
         if self.hub.demo_mode:
             _error(409, "ephemeral_disabled_in_demo")
-        if self.stopped.is_set():
+        if self.stopped.is_set() or self.hub.closed.is_set():
             _error(503, "hub_closing")
 
     def _clear_live(self, *, archive):
@@ -268,12 +305,68 @@ class EphemeralManager:
     def enter_demo(self):
         with self.cv:
             self._clear_live(archive=False)
+            self.quick_tunnel.cancel()
+
+    def quick_tunnel_status(self):
+        with self.cv:
+            self._check_live()
+        self.quick_tunnel.reap_pending()
+        return self.quick_tunnel.status()
+
+    def start_quick_tunnel(self, *, expected_epoch=None):
+        with self.hub.write_scope(
+            expected_epoch=expected_epoch, allow_demo=False,
+            demo_error=("ephemeral_disabled_in_demo", 409, "Ephemeral is disabled in demo mode"),
+        ), self.cv:
+            self._check_live()
+            primary = getattr(self.hub, "_primary", None)
+            if primary is None or primary.borrowed or not primary.loopback_only:
+                _error(409, "quick_tunnel_unavailable")
+            run, state = self.quick_tunnel.begin()
+        if run is None:
+            if state == "busy":
+                _error(409, "quick_tunnel_busy")
+            return self.quick_tunnel.status()
+
+        def make_listener():
+            return start_listener(primary.ephemeral_listener(0))
+
+        def pin_host(listener, host):
+            if listener is not None:
+                listener.ephemeral_host = host
+
+        try:
+            return self.quick_tunnel.run_started(run, make_listener, pin_host)
+        except ValueError as exc:
+            _error(503, str(exc))
+        except RuntimeError as exc:
+            code = str(exc)
+            if code == "quick_tunnel_stopped" and self.hub.demo_mode:
+                _error(409, "ephemeral_disabled_in_demo")
+            _error(503, code)
+
+    def stop_quick_tunnel(self, *, demo=False):
+        if demo:
+            self.quick_tunnel.reap_pending()
+            return
+        self.quick_tunnel.stop()
+        with self.cv:
+            self._check_live()
+        return self.quick_tunnel.status()
+
+    def begin_close(self):
+        with self.cv:
+            self.stopped.set()
+            self.quick_tunnel.cancel()
+            self.cv.notify_all()
 
     def close(self):
         with self.cv:
             self.stopped.set()
             self._clear_live(archive=False)
+            self.quick_tunnel.cancel()
             self.cv.notify_all()
+        self.quick_tunnel.reap_pending()
         if self.thread is not None:
             self.thread.join()
 
@@ -298,11 +391,12 @@ class EphemeralManager:
     def accepts_compute_token(self, node_id, candidate):
         with self.cv:
             self._expire(self.clock())
-            return (not self.hub.demo_mode and not self.stopped.is_set()
+            return (not self.hub.demo_mode and not self.stopped.is_set() and not self.hub.closed.is_set()
                     and self._matches_compute_token(self.nodes.get(node_id), candidate))
 
     def invite(self, args):
-        allowed = {"label", "ttl_seconds", "session_ttl_seconds", "warning_before_s", "capabilities", "endpoint_url"}
+        allowed = {"label", "ttl_seconds", "session_ttl_seconds", "warning_before_s",
+                   "capabilities", "endpoint_url", "allow_commands"}
         if args.keys() - allowed:
             raise ValueError("Unexpected invite field")
         label = args.get("label", "Cloud GPU")
@@ -316,13 +410,18 @@ class EphemeralManager:
             raise ValueError("Invalid ephemeral capabilities")
         if len(set(caps)) != len(caps):
             raise ValueError("Duplicate ephemeral capability")
-        endpoint, mode = (_endpoint(args["endpoint_url"]) if "endpoint_url" in args else
-                          self.configured or ("https://<YOUR-TUNNEL-HOST>", "quick-tunnel-required"))
+        allow_commands = args.get("allow_commands", False)
+        if type(allow_commands) is not bool:
+            raise ValueError("Expected boolean allow_commands")
+        scopes = tuple(caps) + (("exec",) if allow_commands else ())
+        qt_url = None if self.hub.demo_mode else self.quick_tunnel.active_url()
+        fallback = (qt_url, "quick-tunnel") if qt_url else ("https://<YOUR-TUNNEL-HOST>", "quick-tunnel-required")
+        endpoint, mode = (_endpoint(args["endpoint_url"]) if "endpoint_url" in args else self.configured or fallback)
         now = self.clock()
         public, hub_id = format_public_key(self.hub.public), self.hub.local_id
         with self.cv:
             self._expire(now)
-            if self.stopped.is_set():
+            if self.stopped.is_set() or self.hub.closed.is_set():
                 _error(503, "hub_closing")
             demo = self.hub.demo_mode
             if not demo and len(self.invites) >= _MAX_INVITES:
@@ -330,13 +429,17 @@ class EphemeralManager:
             token = secrets.token_hex(32)
             if not demo:
                 self.invites[token] = dict(expiry=now + ttl, session_ttl_seconds=runtime, warning_before_s=warning,
-                                           label=label, capabilities=tuple(caps))
+                                           label=label, capabilities=tuple(caps), scopes=scopes)
             origin, _ = _hub_origin(self.hub)
             result = dict(invite_token=token, expires_in=ttl, expires_at=_utc(now + ttl),
                           session_ttl_seconds=runtime, warning_before_s=warning, hub_node_id=hub_id,
                           hub_public_key=public, endpoint_url=endpoint, endpoint_mode=mode, worker_sha256=self.digest,
+                          allow_commands=allow_commands, scopes=list(scopes),
                           quick_tunnel_cmd=f"cloudflared tunnel --url {origin}",
-                          colab_snippet=_snippet(endpoint, token, self.digest, hub_id, public))
+                          colab_snippet=_snippet(endpoint, token, self.digest, hub_id, public,
+                                                 allow_commands=allow_commands),
+                          runpod_cmd=_runpod_snippet(endpoint, token, self.digest, hub_id, public,
+                                                     allow_commands=allow_commands))
             if demo:
                 result["demo"] = True
             if self.hub.access.enabled and mode not in ("quick-tunnel", "loopback"):
@@ -430,7 +533,8 @@ class EphemeralManager:
             self._notify(node, "node.online", node.joined_at)
             return reply(dict(node_id=node_id, session_id=node.session_id, server_hello=asdict(server_hello),
                               heartbeat_interval_s=_HEARTBEAT_INTERVAL, expires_at=_utc(node.expires_at),
-                              warning_before_s=node.warning_before_s))
+                              warning_before_s=node.warning_before_s, scopes=list(node.scopes),
+                              allow_commands="exec" in node.scopes))
 
     def body_limit(self, path, session_id):
         if path in (API + "connect", API + "poll", API + "disconnect"):
@@ -511,7 +615,7 @@ class EphemeralManager:
                 self._discard_timed_out(node, task_now)
                 if node.inflight is None and node.queue:
                     node.inflight = node.queue.popleft()
-                    node.inflight.execution_deadline = task_now + _EXECUTION_TIMEOUT
+                    node.inflight.execution_deadline = task_now + node.inflight.execution_timeout
                     task = node.inflight.wire
                     self.cv.notify_all()
                     break
@@ -553,7 +657,7 @@ class EphemeralManager:
             public.update({"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": name,
                            "X-HyperADE-Media-Mime": media_mime})
         else:
-            _object(raw)
+            _object(raw, task.limit)
             public["Content-Type"] = "application/json"
         if status in (204, 205) and raw:
             raise ValueError("Unexpected no-content body")
@@ -579,7 +683,7 @@ class EphemeralManager:
             self._remove(node, "disconnected", self.clock())
             return reply({"ok": True})
 
-    def submit(self, node, kind, headers, raw, *, bearer=None):
+    def submit(self, node, kind, headers, raw, *, bearer=None, execution_timeout=_EXECUTION_TIMEOUT):
         with self.cv:
             self._check_live()
             self._expire(self.clock())
@@ -588,13 +692,15 @@ class EphemeralManager:
                 _error(401, "authentication_required")
             if active is not node or not node.online:
                 _error(503, "ephemeral_offline")
+            if kind == "exec" and "exec" not in node.scopes:
+                _error(403, "commands_not_allowed")
             if kind.startswith("drop_") and not node.drop_enabled:
                 _error(404, "not_found")
             now = self.task_clock()
             self._discard_timed_out(node, now)
             if len(node.queue) + int(node.inflight is not None) >= 2:
                 _error(429, "ephemeral_queue_full")
-            task = _Task(kind, headers, raw, now)
+            task = _Task(kind, headers, raw, now, execution_timeout=execution_timeout)
             node.queue.append(task)
             self.cv.notify_all()
             while task.result is None:
@@ -607,6 +713,28 @@ class EphemeralManager:
                     _error(504, "ephemeral_task_timeout")
                 self.cv.wait(deadline - now)
             return task.result
+
+    def exec_command(self, node_id, raw):
+        node_id = validate_node_id(node_id)
+        data = _object(raw, EXEC_REQUEST_LIMIT)
+        argv, timeout = validate_exec_request(data)
+        payload = {"argv": argv}
+        if "timeout_seconds" in data:
+            payload["timeout_seconds"] = timeout
+        encoded = encode_json(payload)
+        if len(encoded) > EXEC_REQUEST_LIMIT:
+            _error(413, "payload_too_large")
+        with self.cv:
+            self._check_live()
+            self._expire(self.clock())
+            node = self.nodes.get(node_id)
+            if node is None:
+                _error(404, "not_found")
+            if "exec" not in node.scopes:
+                _error(403, "commands_not_allowed")
+            if not node.online:
+                _error(503, "ephemeral_offline")
+        return self.submit(node, "exec", {}, encoded, execution_timeout=timeout + 10)
 
     def compute(self, node_id, op, raw, *, bearer=None):
         if op == "v1/chat/completions" and _object(raw, CHAT_LIMIT).get("stream") is True:

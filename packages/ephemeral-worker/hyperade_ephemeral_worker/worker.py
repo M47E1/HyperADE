@@ -1,4 +1,4 @@
-"""Standalone reverse-tunnel worker. The only task targets are local inference and Drop."""
+"""Standalone reverse-tunnel worker. Targets local inference, Drop, and opt-in commands."""
 
 import argparse
 import base64
@@ -217,6 +217,71 @@ if os.name == "nt":
     _drive = _bind("GetDriveTypeW", W.UINT, W.LPCWSTR)
     _device = _bind("QueryDosDeviceW", W.DWORD, W.LPCWSTR, W.LPWSTR, W.DWORD)
     _set = _bind("SetFileInformationByHandle", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
+
+    class _JobLimits(C.Structure):
+        _fields_ = [(name, typ) for name, typ in (
+            ("process_time", C.c_int64), ("job_time", C.c_int64), ("flags", W.DWORD),
+            ("working_min", C.c_size_t), ("working_max", C.c_size_t), ("processes", W.DWORD),
+            ("affinity", C.c_size_t), ("priority", W.DWORD), ("scheduling", W.DWORD),
+        )]
+
+    class _JobExtended(C.Structure):
+        _fields_ = [("limits", _JobLimits), ("io", C.c_uint64 * 6), ("memory", C.c_size_t * 4)]
+
+    class _ThreadEntry(C.Structure):
+        _fields_ = [(name, W.DWORD) for name in ("size", "usage", "tid", "pid", "base", "delta", "flags")]
+
+    _job_create = _bind("CreateJobObjectW", W.HANDLE, C.c_void_p, W.LPCWSTR)
+    _job_set = _bind("SetInformationJobObject", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD)
+    _job_assign = _bind("AssignProcessToJobObject", W.BOOL, W.HANDLE, W.HANDLE)
+    _job_kill = _bind("TerminateJobObject", W.BOOL, W.HANDLE, W.UINT)
+    _snap_create = _bind("CreateToolhelp32Snapshot", W.HANDLE, W.DWORD, W.DWORD)
+    _th_first = _bind("Thread32First", W.BOOL, W.HANDLE, C.POINTER(_ThreadEntry))
+    _th_next = _bind("Thread32Next", W.BOOL, W.HANDLE, C.POINTER(_ThreadEntry))
+    _th_open = _bind("OpenThread", W.HANDLE, W.DWORD, W.BOOL, W.DWORD)
+    _th_pid = _bind("GetProcessIdOfThread", W.DWORD, W.HANDLE)
+    _th_resume = _bind("ResumeThread", W.DWORD, W.HANDLE)
+
+    def _win_job_assign(child):
+        job = _job_create(None, None)
+        if not job:
+            raise C.WinError(C.get_last_error())
+        try:
+            limits = _JobExtended()
+            limits.limits.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not _job_set(job, 9, C.byref(limits), C.sizeof(limits)) or not _job_assign(job, int(child._handle)):
+                raise C.WinError(C.get_last_error())
+            snap = _snap_create(0x00000004, 0)
+            if snap == C.c_void_p(-1).value:
+                raise C.WinError(C.get_last_error())
+            try:
+                entry = _ThreadEntry(C.sizeof(_ThreadEntry))
+                found = _th_first(snap, C.byref(entry))
+                while found and entry.pid != child.pid:
+                    entry.size = C.sizeof(_ThreadEntry)
+                    found = _th_next(snap, C.byref(entry))
+                if not found:
+                    raise OSError("Suspended process thread not found")
+                thread = _th_open(0x0802, False, entry.tid)
+                if not thread:
+                    raise C.WinError(C.get_last_error())
+                try:
+                    if _th_pid(thread) != child.pid or _th_resume(thread) != 1:
+                        raise OSError("Could not resume supervised process")
+                finally:
+                    _close(thread)
+            finally:
+                _close(snap)
+            return job
+        except BaseException:
+            _close(job)
+            raise
+
+    def _win_job_terminate(job):
+        try:
+            _job_kill(job, 1)
+        finally:
+            _close(job)
 
     _LONG = "\\\\?\\"
     _DELETE = 0x10000
@@ -454,6 +519,15 @@ CHAT_LIMIT = 4 << 20
 RESPONSE_LIMIT = 8 << 20
 MEDIA_LIMIT = 25 << 20
 FILE_LIMIT = 100 << 30
+EXEC_REQUEST_LIMIT = 16 << 10
+EXEC_OUTPUT_LIMIT = 64 << 10
+EXEC_RESPONSE_LIMIT = 1 << 20
+EXEC_DEFAULT_TIMEOUT = 30
+EXEC_MAX_TIMEOUT = 120
+EXEC_MAX_ARGS = 64
+EXEC_MAX_ARG_BYTES = 4096
+EXEC_MAX_TOTAL_BYTES = 8192
+_WIN_BATCH_SUFFIXES = (".bat", ".cmd", ".btm")
 _RECENT_LIMIT = 14 << 10
 WIRE_LIMIT = 4 * ((MEDIA_LIMIT + 2) // 3) + (16 << 10)
 DROP_HEADERS = ("X-HyperADE-Drop-Session", "X-HyperADE-Drop-Offset", "X-HyperADE-Content-SHA256")
@@ -601,6 +675,115 @@ def compute_content_type(value):
         if mime in ("application/json", "text/plain"):
             return mime
     return "application/octet-stream"
+
+
+def validate_exec_request(data):
+    if not isinstance(data, dict) or "argv" not in data or data.keys() - {"argv", "timeout_seconds"}:
+        raise ValueError("Invalid command request")
+    argv = data["argv"]
+    if not isinstance(argv, list) or not 1 <= len(argv) <= EXEC_MAX_ARGS:
+        raise ValueError("Invalid command arguments")
+    total = 0
+    for i, item in enumerate(argv):
+        if not isinstance(item, str) or "\x00" in item:
+            raise ValueError("Invalid command argument")
+        if i == 0:
+            if not item.strip():
+                raise ValueError("Empty command executable")
+            base = item.replace("\\", "/").rsplit("/", 1)[-1].rstrip(" .").lower()
+            if base.endswith(_WIN_BATCH_SUFFIXES):
+                raise ValueError("Batch script executables are not allowed")
+        size = len(item.encode("utf-8"))
+        if size > EXEC_MAX_ARG_BYTES:
+            raise ValueError("Command argument exceeds limit")
+        total += size
+        if total > EXEC_MAX_TOTAL_BYTES:
+            raise ValueError("Command arguments exceed total limit")
+    timeout = data.get("timeout_seconds", EXEC_DEFAULT_TIMEOUT)
+    if type(timeout) is not int or not 1 <= timeout <= EXEC_MAX_TIMEOUT:
+        raise ValueError("Invalid command timeout")
+    return list(argv), timeout
+
+
+def _spawn_exec(argv, env):
+    kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                  shell=False, env=env)
+    if os.name == "nt":
+        # CREATE_SUSPENDED keeps the child paused until attached to the Job Object.
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | 0x00000004
+    else:
+        kwargs["start_new_session"] = True
+    child = subprocess.Popen(argv, **kwargs)
+    job = None
+    if (os.name == "nt" and issubclass(type(child), subprocess.Popen)
+            and getattr(child, "_handle", None) is not None and type(getattr(child, "pid", None)) is int):
+        try:
+            job = _win_job_assign(child)
+        except BaseException:
+            try:
+                child.kill()
+                child.wait(timeout=1)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            for pipe in (child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+            raise
+    elif os.name != "nt" and issubclass(type(child), subprocess.Popen) and type(getattr(child, "pid", None)) is int:
+        try:
+            if os.getpgid(child.pid) == child.pid:
+                child._exec_pgid = child.pid
+        except OSError:
+            pass
+    return child, job
+
+
+def _terminate_exec(child, job):
+    if job is not None:
+        try:
+            _win_job_terminate(job)
+        except OSError:
+            pass
+    elif os.name != "nt" and issubclass(type(child), subprocess.Popen) and type(getattr(child, "pid", None)) is int:
+        pgid = getattr(child, "_exec_pgid", None)
+        if pgid is None:
+            try:
+                if os.getpgid(child.pid) == child.pid:
+                    pgid = child.pid
+            except ProcessLookupError:
+                pgid = None
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            else:
+                deadline = time.monotonic() + 0.5
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        pass
+                while time.monotonic() < deadline:
+                    try:
+                        os.killpg(pgid, 0)
+                    except (ProcessLookupError, PermissionError):
+                        break
+                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    try:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+        child.wait(timeout=1)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _bounded(response, limit, deadline):
@@ -836,10 +1019,13 @@ class TunnelRejected(Exception):
 
 class Worker:
     def __init__(self, endpoint_url, invite_token, hub_node_id, hub_public_key, *,
-                 openai_port=8000, drop_dir=None, probe=gpu_probe, provider="cloud", clock=time.time):
+                 openai_port=8000, drop_dir=None, probe=gpu_probe, provider="cloud", clock=time.time,
+                 allow_commands=False):
         self.endpoint, _ = endpoint_parts(endpoint_url)
         if type(openai_port) is not int or not 1 <= openai_port <= 65535:
             raise ValueError("Invalid local inference port")
+        if type(allow_commands) is not bool:
+            raise ValueError("Invalid allow_commands flag")
         if not re.fullmatch(_ID_PATTERN, hub_node_id):
             raise ValueError("Invalid Hub node ID")
         _hex(invite_token, 64)
@@ -851,6 +1037,10 @@ class Worker:
             raise ValueError("Noncanonical Hub key")
         self.invite_token, self.hub_id = invite_token, hub_node_id
         self.port, self.drop_dir, self.probe, self.provider, self.clock = openai_port, drop_dir, probe, provider, clock
+        self.allow_commands, self._session_exec = allow_commands, False
+        self._session_lock = threading.Lock()
+        self._conn_gen = 0
+        self._connecting = False
         self.stopping = threading.Event()
         self.node_id = "ephemeral-" + secrets.token_hex(10)
         self.sid, self.key, self.drop, self.rtt_ms = None, None, None, None
@@ -873,30 +1063,58 @@ class Worker:
         raw = _dump(data)
         headers = {"Content-Type": "application/json"}
         if signed:
-            if not self.sid:
+            with self._session_lock:
+                sid, key = self.sid, self.key
+            if not sid:
                 raise ValueError("Worker is not connected")
-            headers.update(mac_headers(self.sid, self.key, "POST", path, raw, self.clock()))
+            headers.update(mac_headers(sid, key, "POST", path, raw, self.clock()))
         return self._http("POST", path, raw, headers, timeout=timeout, limit=limit)
 
     def connect(self):
-        if self.sid or self.invite_token is None or self.stopping.is_set():
-            raise ValueError("Worker cannot connect twice")
-        if self.drop is None:
-            root = self.drop_dir if self.drop_dir is not None else _default_drop_dir()
-            self.drop = Drop(root, self.node_id)
-        seed, private = secrets.token_bytes(32), secrets.token_bytes(32)
-        public, hello, digest = client_hello(self.node_id, self.hub_id, seed, private, self.clock())
-        del seed
-        start = time.monotonic()
-        info = self._post("connect", dict(invite_token=self.invite_token, public_key=public, client_hello=hello),
-                          signed=False)
-        self.invite_token = None
-        sid, key = finish_hello(info["server_hello"], digest, private, self.pinned)
-        if sid != info.get("session_id") or self.node_id != info.get("node_id"):
-            raise ValueError("Hub session does not match verified handshake")
-        self.sid, self.key = sid, key
-        self.rtt_ms = (time.monotonic() - start) * 1000
-        return info
+        with self._session_lock:
+            if self.sid or self._connecting or self.invite_token is None or self.stopping.is_set():
+                raise ValueError("Worker cannot connect twice")
+            self._conn_gen += 1
+            gen = self._conn_gen
+            invite_token = self.invite_token
+            self._connecting = True
+        created_drop = None
+        try:
+            if self.drop is None:
+                root = self.drop_dir if self.drop_dir is not None else _default_drop_dir()
+                created_drop = Drop(root, self.node_id)
+                self.drop = created_drop
+            seed, private = secrets.token_bytes(32), secrets.token_bytes(32)
+            public, hello, digest = client_hello(self.node_id, self.hub_id, seed, private, self.clock())
+            del seed
+            start = time.monotonic()
+            info = self._post("connect", dict(invite_token=invite_token, public_key=public, client_hello=hello),
+                              signed=False)
+            with self._session_lock:
+                self.invite_token = None
+            sid, key = finish_hello(info["server_hello"], digest, private, self.pinned)
+            if sid != info.get("session_id") or self.node_id != info.get("node_id"):
+                raise ValueError("Hub session does not match verified handshake")
+            scopes = info.get("scopes")
+            granted = self.allow_commands and isinstance(scopes, list) and "exec" in scopes
+            with self._session_lock:
+                if self.stopping.is_set() or self._conn_gen != gen:
+                    raise ValueError("Worker is stopping" if self.stopping.is_set() else "Worker disconnected")
+                self.sid, self.key = sid, key
+                self._session_exec = granted
+            self.rtt_ms = (time.monotonic() - start) * 1000
+            return info
+        except BaseException:
+            if created_drop is not None and self.drop is created_drop:
+                self.drop = None
+                try:
+                    created_drop.close()
+                except OSError:
+                    pass
+            raise
+        finally:
+            with self._session_lock:
+                self._connecting = False
 
     def _local(self, kind, raw=b""):
         method, path = _OPENAI[kind]
@@ -951,6 +1169,88 @@ class Worker:
             pass
         return info
 
+    def _exec(self, raw, *, session_id=None):
+        if self.stopping.is_set():
+            return _result(503, {"error": "worker_stopping"})
+        argv, timeout = validate_exec_request(_object(raw))
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HYPERADE_")}
+        out_buf, err_buf = bytearray(), bytearray()
+        out_trunc, err_trunc = [False], [False]
+        started_readers = []
+        started = time.monotonic()
+        timed_out = cancelled = False
+        child = job = None
+        try:
+            with self._session_lock:
+                if self.stopping.is_set():
+                    return _result(503, {"error": "worker_stopping"})
+                if not (self.allow_commands and self.sid and (session_id is None or self.sid == session_id)
+                        and self.key is not None and self._session_exec):
+                    return _result(403, {"error": "commands_not_allowed"})
+                try:
+                    child, job = _spawn_exec(argv, env)
+                except FileNotFoundError:
+                    return _result(400, {"error": "command_not_found"})
+
+            def drain(pipe, buf, flag):
+                if pipe is None:
+                    return
+                try:
+                    while block := pipe.read(8192):
+                        room = EXEC_OUTPUT_LIMIT - len(buf)
+                        if room > 0:
+                            buf.extend(block[:room])
+                        if len(block) > room:
+                            flag[0] = True
+                except (OSError, ValueError):
+                    pass
+
+            for pipe, buf, flag in ((child.stdout, out_buf, out_trunc), (child.stderr, err_buf, err_trunc)):
+                reader = threading.Thread(target=drain, args=(pipe, buf, flag), daemon=True)
+                reader.start()
+                started_readers.append((pipe, reader))
+            started = time.monotonic()
+            deadline = started + timeout
+            while child.poll() is None:
+                if self.stopping.is_set():
+                    cancelled = True
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                self.stopping.wait(min(0.05, remaining))
+        finally:
+            if child is not None:
+                active_job, job = job, None
+                try:
+                    _terminate_exec(child, active_job)
+                finally:
+                    join_deadline = time.monotonic() + 2.0
+                    for _, reader in started_readers:
+                        reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+                    for pipe in (child.stdout, child.stderr):
+                        # Skip closing pipes still owned by a stuck daemon reader to avoid
+                        # deadlocking on BufferedReader's lock or racing on reused raw fds.
+                        if pipe is not None and not any(p is pipe and r.is_alive() for p, r in started_readers):
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
+        if cancelled:
+            return _result(503, {"error": "worker_stopping"})
+        code = None if timed_out else child.returncode
+        return _result(200, {
+            "ok": not timed_out and code == 0,
+            "exit_code": code,
+            "stdout": bytes(out_buf).decode("utf-8", "replace"),
+            "stderr": bytes(err_buf).decode("utf-8", "replace"),
+            "stdout_truncated": out_trunc[0],
+            "stderr_truncated": err_trunc[0],
+            "timed_out": timed_out,
+            "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
+        })
+
     def task(self, job):
         if not isinstance(job, dict) or job.keys() != {"task_id", "kind", "headers", "body_b64"}:
             raise ValueError("Invalid task")
@@ -965,6 +1265,15 @@ class Worker:
                     and isinstance(headers, dict) and self.drop is not None):
                 raw = _binary(job["body_b64"], CHUNK_LIMIT if kind == "drop_chunk" else 65536)
                 result = self.drop.handle(kind[5:], headers, raw)
+            elif kind == "exec":
+                with self._session_lock:
+                    sid, key, granted = self.sid, self.key, self._session_exec
+                if not (self.allow_commands and sid and key is not None and granted):
+                    result = _result(403, {"error": "commands_not_allowed"})
+                elif self.stopping.is_set():
+                    result = _result(503, {"error": "worker_stopping"})
+                else:
+                    result = self._exec(_binary(job["body_b64"], EXEC_REQUEST_LIMIT), session_id=sid)
             else:
                 result = _fail(404)
         except (ValueError, TypeError, RecursionError):
@@ -1009,21 +1318,29 @@ class Worker:
 
     def stop(self):
         self.stopping.set()
+        with self._session_lock:
+            self._conn_gen += 1
 
     def disconnect(self):
-        if self.sid:
+        with self._session_lock:
+            self._conn_gen += 1
+            sid, key = self.sid, self.key
+            self.sid = self.key = None
+            self._session_exec = False
+        if sid and key is not None:
             try:
-                self._post("disconnect", {}, timeout=3)
+                path, raw = API + "disconnect", _dump({})
+                headers = {"Content-Type": "application/json",
+                           **mac_headers(sid, key, "POST", path, raw, self.clock())}
+                self._http("POST", path, raw, headers, timeout=3, limit=65536)
             except (OSError, http.client.HTTPException, ValueError, TunnelRejected):
                 pass
-            finally:
-                self.sid = self.key = None
 
     def run(self):
         previous = {}
         if threading.current_thread() is threading.main_thread():
             for sig in (signal.SIGINT, signal.SIGTERM):
-                previous[sig] = signal.signal(sig, lambda *_: self.stop())
+                previous[sig] = signal.signal(sig, lambda *_: self.stopping.set())
         try:
             if not self.sid:
                 self.connect()
@@ -1062,6 +1379,8 @@ def main():
     parser.add_argument("--hub-public-key", required=True)
     parser.add_argument("--openai-port", type=int, default=8000)
     parser.add_argument("--drop-dir")
+    parser.add_argument("--provider", default="cloud")
+    parser.add_argument("--allow-commands", action="store_true")
     args = parser.parse_args()
     try:
         Worker(**vars(args)).run()

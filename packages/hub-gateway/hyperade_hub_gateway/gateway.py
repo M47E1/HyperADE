@@ -1691,6 +1691,7 @@ class Gateway(SetupOnboarding):
                         self.approvals.set_paused(False)
             if enabled:
                 self.ssh_nodes.pause(demo=True)
+                self.ephemeral.stop_quick_tunnel(demo=True)
         finally:
             if enabled and not committed and cancelled_setup is not None and not (self._closing or self.closed.is_set()):
                 got = self._setup_lock.acquire(timeout=0.5)
@@ -1991,6 +1992,7 @@ class Gateway(SetupOnboarding):
                 return
             self._closing = True
             self._mode_cv.notify_all()
+        self.ephemeral.begin_close()
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()

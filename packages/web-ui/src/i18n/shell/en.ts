@@ -11,6 +11,7 @@ export default {
   "addDevice": "Add a device or extension",
   "addCompute": "Add compute",
   "addColab": "Connect a Colab runtime",
+  "addSsh": "Connect SSH",
   "addPlugin": "Add a peripheral or plugin",
   "pairHosts": "Pair computers",
   "waiting": "Another chat needs approval · Review",

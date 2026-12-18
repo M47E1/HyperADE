@@ -11,6 +11,7 @@ export default {
   "addDevice": "添加设备或扩展",
   "addCompute": "添加算力槽位",
   "addColab": "接入 Colab 临时算力",
+  "addSsh": "连接 SSH",
   "addPlugin": "添加外设或插件",
   "pairHosts": "跨机配对",
   "waiting": "另有会话待审批 · 前往查看",

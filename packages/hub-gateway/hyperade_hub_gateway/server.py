@@ -27,7 +27,9 @@ from hyperade_loopback_auth import (
     proof,
 )
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
-from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
+from hyperade_ephemeral_worker.worker import (
+    API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, EXEC_REQUEST_LIMIT, endpoint_parts,
+)
 from hyperade_ops_dx.export_thread import export_thread
 from hyperade_ops_dx.task_handoff import (
     HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HandoffError,
@@ -43,7 +45,8 @@ from .access import extract_access_jwt
 from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .demo import DemoNode
-from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
+from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, INVITE,
+                        QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
 from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
                       THREAD_EXPORT, WORKTREE_DELETE)
@@ -91,10 +94,21 @@ def _request_path(raw):
 class GatewayServer(BorrowedListener, ThreadingHTTPServer):
     request_queue_size = 64
 
-    def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None, tunnel=None):
+    def __init__(self, address, gateway, *, token=None, isolated_token=False, primary=None, tunnel=None,
+                 ephemeral_only=False):
         self.gateway = gateway
         self.tunnel_mode = tunnel is not None
-        if self.tunnel_mode:
+        self.ephemeral_only = bool(ephemeral_only)
+        self.ephemeral_host = None
+        if self.tunnel_mode and self.ephemeral_only:
+            raise ValueError("Invalid isolated listener mode")
+        if self.ephemeral_only:
+            if (primary is None or primary.borrowed or gateway is not primary.gateway
+                    or address[0] != "127.0.0.1" or address[1] == primary.server_port):
+                raise ValueError("Invalid isolated ephemeral listener")
+            self._slots = BoundedSemaphore(64)
+            self.ephemeral_replies = primary.ephemeral_replies
+        elif self.tunnel_mode:
             hostname, self.tunnel_access = tunnel
             self.tunnel_host = hostname.lower() if isinstance(hostname, str) else None
             build_public_https_url(self.tunnel_host)
@@ -136,8 +150,11 @@ class GatewayServer(BorrowedListener, ThreadingHTTPServer):
         return GatewayServer(("127.0.0.1", port), self.gateway, primary=self,
                              tunnel=(hostname, access_verifier))
 
+    def ephemeral_listener(self, port=0):
+        return GatewayServer(("127.0.0.1", port), self.gateway, primary=self, ephemeral_only=True)
+
     def verify_request(self, request, client_address):
-        if self.tunnel_mode:
+        if self.tunnel_mode or self.ephemeral_only:
             return not self.listener_closed.is_set() and ipaddress.ip_address(client_address[0]).is_loopback
         return super().verify_request(request, client_address)
 
@@ -179,7 +196,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _send(self, result):
         status, headers, data = result
-        if getattr(getattr(self, "server", None), "tunnel_mode", False) is True:
+        srv = getattr(self, "server", None)
+        if getattr(srv, "tunnel_mode", False) is True or getattr(srv, "ephemeral_only", False) is True:
             headers = {k: v for k, v in headers.items() if k.lower() != "cache-control"}
             headers["Cache-Control"] = "private, no-store"
         if isinstance(data, Download):
@@ -212,10 +230,28 @@ class Handler(BaseHTTPRequestHandler):
         size = self._length()
         if size > limit:
             raise DropError(413, "Payload too large")
+        self._body_read = True
         data = self.rfile.read(size)
         if len(data) != size:
             raise ValueError("Incomplete request body")
         return data
+
+    def _drain_reject(self, limit=16384):
+        if getattr(self, "_body_read", False):
+            return
+        self._body_read = True
+        try:
+            if self._one("Transfer-Encoding") is not None:
+                self.close_connection = True
+                return
+            size = self._length()
+            if 0 < size <= limit:
+                if len(self.rfile.read(size)) != size:
+                    self.close_connection = True
+            elif size > limit:
+                self.close_connection = True
+        except (OSError, ValueError, DropError):
+            self.close_connection = True
 
     def _ingress(self, gateway):
         peer = ipaddress.ip_address(self.client_address[0])
@@ -224,6 +260,8 @@ class Handler(BaseHTTPRequestHandler):
         if not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host):
             return None
         srv = getattr(self, "server", None)
+        if getattr(srv, "ephemeral_only", False) is True:
+            return None
         if getattr(srv, "tunnel_mode", False) is True:
             origin = self._one("Origin")
             if (srv.listener_closed.is_set() or not peer.is_loopback or host.lower() != srv.tunnel_host
@@ -245,7 +283,7 @@ class Handler(BaseHTTPRequestHandler):
             if (self.server.listener_closed.is_set() or not tailnet_ipv4(str(peer))
                     or host not in (str(bound), f"{bound}:{self.server.server_port}")):
                 return None
-        if self._one("Sec-Fetch-Site") == "cross-site":
+        if self._one("Sec-Fetch-Site", "").strip().lower() == "cross-site":
             return None
         origin = self._one("Origin")
         if origin not in (None, "http://" + host, "https://" + host):
@@ -257,14 +295,27 @@ class Handler(BaseHTTPRequestHandler):
         return peer
 
     def _ephemeral_ingress(self, gateway):
-        if self.server.borrowed:
+        if self._one("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+            return None
+        srv = getattr(self, "server", None)
+        if getattr(srv, "ephemeral_only", False) is True:
+            peer = ipaddress.ip_address(self.client_address[0])
+            peer = getattr(peer, "ipv4_mapped", None) or peer
+            host = self._one("Host", "")
+            expected = srv.ephemeral_host
+            if (srv.listener_closed.is_set() or not peer.is_loopback or not expected
+                    or not host or host != expected
+                    or self._one("Origin") is not None):
+                return None
+            return peer
+        if getattr(srv, "borrowed", False) is True:
             return self._ingress(gateway) if self._one("Origin") is None else None
         peer = ipaddress.ip_address(self.client_address[0])
         peer = getattr(peer, "ipv4_mapped", None) or peer
         host = self._one("Host", "")
         if (not host or not re.fullmatch(r"[A-Za-z0-9.\-\[\]:]+", host)
                 or not any(peer in network for network in gateway.networks)
-                or self._one("Sec-Fetch-Site") == "cross-site" or self._one("Origin") is not None):
+                or self._one("Origin") is not None):
             return None
         try:
             endpoint_parts("https://" + host)
@@ -354,45 +405,55 @@ class Handler(BaseHTTPRequestHandler):
 
     def _ephemeral(self, path, url):
         hub, srv = self.server.gateway, self.server
-        peer = self._ephemeral_ingress(hub)
-        if peer is None:
-            return self._deny(403, "ingress_denied")
-        if self.command != REVERSE_ROUTES[path]:
-            return self._deny(405, "method_not_allowed")
-        if url.query or url.path != path:
-            raise ValueError("Unexpected ephemeral target")
-        self.close_connection = True
-        if hub.demo_mode:
-            return self._deny(409, "ephemeral_disabled_in_demo")
-        if path == WORKER:
-            invite = self._one("X-HyperADE-Invite")
-            owner = False
-            if invite is None and (normal := self._ingress(hub)) is not None:
-                owner = self._owner(normal, normal.is_loopback and accepts(srv.token, self._one(HEADER_TOKEN)))
-            return self._send(hub.ephemeral.download(invite, str(peer), owner=owner))
-        self._require_json()
-        if path == EPHEMERAL_API + "connect":
-            return self._send(hub.ephemeral.connect(self._body(hub.ephemeral.body_limit(path, None)), str(peer)))
-        fields = (HEADER_SESSION_ID, HEADER_TIMESTAMP, MESH_NONCE, HEADER_MAC)
-        headers = {key: self._one(key) for key in fields}
-        # Only here, normalize the ephemeral API spelling to the mesh verifier's field.
-        nonce = self._one("X-HyperADE-Nonce")
-        if nonce is not None:
-            if headers[MESH_NONCE] is not None:
-                raise ValueError("Duplicate ephemeral nonce")
-            headers[MESH_NONCE] = nonce
-        if any(not value for value in headers.values()):
-            return self._deny(401, "invalid_session")
-        if path != EPHEMERAL_API + "reply":
-            return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
-                path, headers[HEADER_SESSION_ID]))))
-        if not srv.ephemeral_replies.acquire(blocking=False):
-            return self._deny(429, "ephemeral_replies_busy")
         try:
-            return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
-                path, headers[HEADER_SESSION_ID]))))
-        finally:
-            srv.ephemeral_replies.release()
+            peer = self._ephemeral_ingress(hub)
+            if peer is None:
+                self._drain_reject()
+                return self._deny(403, "ingress_denied")
+            if self.command != REVERSE_ROUTES[path]:
+                self._drain_reject()
+                return self._deny(405, "method_not_allowed")
+            if url.query or url.path != path:
+                raise ValueError("Unexpected ephemeral target")
+            self.close_connection = True
+            if hub.demo_mode:
+                self._drain_reject()
+                return self._deny(409, "ephemeral_disabled_in_demo")
+            if path == WORKER:
+                invite = self._one("X-HyperADE-Invite")
+                owner = False
+                if (invite is None and getattr(srv, "ephemeral_only", False) is not True
+                        and (normal := self._ingress(hub)) is not None):
+                    owner = self._owner(normal, normal.is_loopback and accepts(srv.token, self._one(HEADER_TOKEN)))
+                return self._send(hub.ephemeral.download(invite, str(peer), owner=owner))
+            self._require_json()
+            if path == EPHEMERAL_API + "connect":
+                return self._send(hub.ephemeral.connect(self._body(hub.ephemeral.body_limit(path, None)), str(peer)))
+            fields = (HEADER_SESSION_ID, HEADER_TIMESTAMP, MESH_NONCE, HEADER_MAC)
+            headers = {key: self._one(key) for key in fields}
+            # Only here, normalize the ephemeral API spelling to the mesh verifier's field.
+            nonce = self._one("X-HyperADE-Nonce")
+            if nonce is not None:
+                if headers[MESH_NONCE] is not None:
+                    raise ValueError("Duplicate ephemeral nonce")
+                headers[MESH_NONCE] = nonce
+            if any(not value for value in headers.values()):
+                self._drain_reject()
+                return self._deny(401, "invalid_session")
+            if path != EPHEMERAL_API + "reply":
+                return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
+                    path, headers[HEADER_SESSION_ID]))))
+            if not srv.ephemeral_replies.acquire(blocking=False):
+                self._drain_reject()
+                return self._deny(429, "ephemeral_replies_busy")
+            try:
+                return self._send(hub.ephemeral.reverse(path, headers, self._body(hub.ephemeral.body_limit(
+                    path, headers[HEADER_SESSION_ID]))))
+            finally:
+                srv.ephemeral_replies.release()
+        except (AdapterError, ValueError):
+            self._drain_reject()
+            raise
 
     def _require_json(self):
         if self._one("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
@@ -433,6 +494,9 @@ class Handler(BaseHTTPRequestHandler):
     def _handle(self):
         srv, hub = self.server, self.server.gateway
         tunnel = getattr(srv, "tunnel_mode", False) is True
+        ephemeral_only = getattr(srv, "ephemeral_only", False) is True
+        self._body_read = False
+        deferred_body = False
         try:
             url = urlsplit(self.path)
             path = _request_path(url.path)
@@ -441,12 +505,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(400, "invalid_request")
             content_length = self._length()
             if self.command in ("PUT", "PATCH", "OPTIONS"):
-                if 0 < content_length <= APPROVAL_LIMIT:
+                if 0 < content_length <= max(APPROVAL_LIMIT, 16384):
                     with suppress(OSError, ValueError, DropError):
-                        self._body(APPROVAL_LIMIT)
+                        self._body(max(APPROVAL_LIMIT, 16384))
                 return self._deny(405, "method_not_allowed")
             if self.command != "POST" and content_length:
                 return self._deny(400, "invalid_request")
+            if ephemeral_only:
+                if path in REVERSE_ROUTES:
+                    return self._ephemeral(path, url)
+                self._drain_reject()
+                return self._deny(403, "ingress_denied")
+            if self.command not in ("GET", "HEAD", "POST", "DELETE"):
+                self._length()
+                self._drain_reject()
+                return self._deny(405, "method_not_allowed")
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
             ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             if self.command == "DELETE" and not (
@@ -463,11 +536,17 @@ class Handler(BaseHTTPRequestHandler):
             git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
             open_body = self._body(8192) if path == OPEN_WORKSPACE else None
             ssh_body = self._body(8192) if ssh and self.command == "POST" else None
+            quick_tunnel = path in (QUICK_TUNNEL, QUICK_TUNNEL + "/start", QUICK_TUNNEL + "/stop")
+            ephem_exec = EPHEMERAL_EXEC_ROUTE.fullmatch(path)
+            qt_body = exec_body = None
+            deferred_body = (quick_tunnel or ephem_exec) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
                 return self._deny(403, "forbidden")
             if peer is None:
+                if deferred_body:
+                    self._drain_reject()
                 return self._deny(403, "ingress_denied")
             if path.startswith(UPDATE):
                 return self._update_route(path, url, peer, epoch=epoch)
@@ -475,10 +554,13 @@ class Handler(BaseHTTPRequestHandler):
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if tunnel:
-                if (ssh or path in _SETUP_ROUTES or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
-                                                                     "/api/onboarding/cloudflare"))):
+                if (ssh or quick_tunnel or ephem_exec or path in _SETUP_ROUTES
+                        or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
+                                            "/api/onboarding/cloudflare"))):
+                    if deferred_body:
+                        self._drain_reject()
                     return self._deny(403, "local_setup_only")
-                if (path == "/api/browser/ticket" or path.startswith("/api/ephemeral/")
+                if (path == "/api/browser/ticket" or path.startswith(("/api/ephemeral/", EPHEMERAL_API))
                         or path in REVERSE_ROUTES or path == INVITE):
                     return self._deny(403, "ingress_denied")
                 access = srv.tunnel_access
@@ -522,6 +604,16 @@ class Handler(BaseHTTPRequestHandler):
                     with suppress(OSError, ValueError, DropError):
                         self._body(APPROVAL_LIMIT)
                 return self._deny(403, "forbidden")
+            if quick_tunnel or ephem_exec:
+                auth_header = self._one("Authorization", "").strip()
+                if auth_header and auth_header.split(None, 1)[0].lower() == "bearer":
+                    self._drain_reject()
+                    return self._deny(403, "forbidden")
+                if deferred_body:
+                    if quick_tunnel:
+                        qt_body = self._body(1024)
+                    else:
+                        exec_body = self._body(EXEC_REQUEST_LIMIT)
             compute = COMPUTE_ROUTE.fullmatch(path)
             candidate = None
             if (compute and path == url.path and not url.query
@@ -589,6 +681,47 @@ class Handler(BaseHTTPRequestHandler):
                          if self.command != "GET" else nullcontext())
                 with scope:
                     return self._send(hub.ssh_nodes.route(self.command, path, url.query, payload))
+            if quick_tunnel:
+                if not loop or scoped is not None:
+                    return self._deny(403, "local_setup_only")
+                if hub.demo_mode:
+                    return self._deny(409, "ephemeral_disabled_in_demo")
+                if not self._primary_local(peer) or self._mobile():
+                    return self._deny(403, "local_setup_only")
+                if url.path != path or url.query:
+                    return self._deny(400, "invalid_request")
+                if path == QUICK_TUNNEL:
+                    if self.command != "GET":
+                        return self._deny(405, "method_not_allowed")
+                    return self._send(reply(hub.ephemeral.quick_tunnel_status()))
+                if self.command != "POST":
+                    return self._deny(405, "method_not_allowed")
+                if qt_body:
+                    self._require_json()
+                if object_body(qt_body or b"{}"):
+                    return self._deny(400, "invalid_request")
+                if path.endswith("/start"):
+                    result = hub.ephemeral.start_quick_tunnel(expected_epoch=epoch)
+                else:
+                    with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                         demo_error=("ephemeral_disabled_in_demo", 409, "Ephemeral is disabled in demo mode")):
+                        result = hub.ephemeral.stop_quick_tunnel()
+                return self._send(reply(result))
+            if ephem_exec:
+                if not loop or scoped is not None:
+                    return self._deny(403, "local_setup_only")
+                if hub.demo_mode:
+                    return self._deny(409, "ephemeral_disabled_in_demo")
+                if not self._primary_local(peer) or self._mobile():
+                    return self._deny(403, "local_setup_only")
+                if self.command != "POST":
+                    return self._deny(405, "method_not_allowed")
+                if url.path != path or url.query:
+                    return self._deny(400, "invalid_request")
+                self._require_json()
+                with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("ephemeral_disabled_in_demo", 409, "Ephemeral is disabled in demo mode")):
+                    return self._send(hub.ephemeral.exec_command(ephem_exec[1], exec_body))
             if share := OUTBOX_NOTIFY.fullmatch(path):
                 if hub.demo_mode:
                     return self._deny(403, "outbox_disabled_in_demo")
@@ -618,6 +751,8 @@ class Handler(BaseHTTPRequestHandler):
         except (AdapterError, DropError, HandoffError) as exc:
             return self._deny(exc.status, getattr(exc, "code", "invalid_drop"))
         except (ValueError, ParseError, CookieError):
+            if deferred_body:
+                self._drain_reject()
             return self._deny(400, "invalid_request")
         except (ConnectionError, TimeoutError):
             self.close_connection = True
