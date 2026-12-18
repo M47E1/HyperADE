@@ -19,7 +19,7 @@ from dataclasses import asdict
 from pathlib import Path
 from threading import Event, Timer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 from zipfile import ZipFile
 
 from hyperade_adapter_base import AdapterError
@@ -108,13 +108,15 @@ fallback = {"local": "/srv/dev/.local/bin/python3", "brew": "/opt/homebrew/bin/p
             "unsafe": "/usr/bin/python3", "usr": "/usr/local/bin/python3"}.get(host)
 if not argv and (host == "old" or (host == "brew" and python == "python3")):
     print((3, 8))
+    print("/usr/bin/python3")
     print("0" * 64)
     sys.exit()
 if fallback and python != fallback:
     assert not argv
     sys.exit(127)
+sys.executable = fallback or "/srv/tools/python3.12"
 if not fallback:
-    assert python == "python3" or host == "old"
+    assert python == ("python3" if not argv else sys.executable)
 if host == "corrupt" and "sys.stdin" in program:
     sys.stdin = SimpleNamespace(buffer=io.BytesIO(sys.stdin.buffer.read() + b"!"))
 if "--ephemeral-peer" in argv:
@@ -147,7 +149,8 @@ def wait_until(predicate, timeout=8):
 class NodeArchiveTests(unittest.TestCase):
     def test_remote_programs_compile_and_reject_unlisted_commands(self):
         python = ssh._Interpreter("/usr/bin/python3", "f" * 64)
-        for script in (ssh._CHECK, ssh._UPLOAD, ssh._COMPATIBLE, ssh._LAUNCH, ssh._AGENT_ALIVE, ssh._STOP, ssh._CLEANUP):
+        for script in (ssh._CHECK, ssh._UPLOAD, ssh._COMPATIBLE, ssh._LAUNCH, ssh._AGENT_ALIVE,
+                       ssh._STOP, ssh._UNSTAGE, ssh._CLEANUP):
             exe, flag, code, pin = shlex.split(" ".join(python.command(script)))
             self.assertEqual((exe, flag, pin), (python.path, "-c", python.fingerprint))
             compile(code, "<remote>", "exec")
@@ -211,6 +214,7 @@ class NodeArchiveTests(unittest.TestCase):
                 exec(ssh._CLEANUP, {})
             fs.open.side_effect = [10, 11, 12, 15]
             fs.fstat.side_effect = [directory, directory, regular]
+            fs.read.return_value = b""  # EOF
             with patch.object(sys, "argv", ["-c", "--watch-parent"]), \
                     patch("select.select", return_value=([sys.stdin], [], [])), self.assertRaises(SystemExit):
                 exec(ssh._CLEANUP, {})
@@ -220,6 +224,24 @@ class NodeArchiveTests(unittest.TestCase):
             fs.fstat.side_effect = [Mock(st_uid=18)]
             with self.assertRaises(SystemExit):
                 exec(ssh._CHECK, {})
+
+            # Disconnect during either wait, or just after both locks were acquired.
+            tag = "a" * 32
+            for attempts in ([BlockingIOError], [None, BlockingIOError], [None, None]):
+                fs.reset_mock()
+                fs.open.side_effect = [10, 11, 12, 15, 13, 16, 17]
+                fs.fstat.side_effect = [directory, directory, regular, directory, regular, regular,
+                                        Mock(st_mtime=time.time())]
+                fs.fdopen.return_value = io.BytesIO(digest.encode())
+                fs.fdopen.return_value.fileno = lambda: 17
+                locks.flock.side_effect = attempts
+                polls = [([], [], [])] * len(attempts) + [([sys.stdin], [], [])]
+                with self.subTest(attempts=attempts), patch("select.select", side_effect=polls), \
+                        patch.object(sys, "argv", ["-c", digest, tag, "--parent-stdin", "--node-id", "box"]), \
+                        self.assertRaises(SystemExit):
+                    exec(ssh._LAUNCH, {})
+                fs.unlink.assert_called_once_with("run-" + tag + ".stage", dir_fd=13)
+                fs.replace.assert_not_called()
 
     def test_builder_excludes_private_and_indirect_sources(self):
         builder = runpy.run_path(str(BUILDER))
@@ -442,6 +464,24 @@ class SshNodeTests(unittest.TestCase):
         self.assertRegex(link.spec["registration_id"], r"^[0-9a-f]{32}$")
         self.assertNotIn("last_good_pyz_sha256", self.manager._describe(link))
 
+    def test_primary_python_must_pin_a_safe_absolute_executable(self):
+        python, _ = self.manager._find_python(HOST)
+        self.assertEqual(python.path, "/srv/tools/python3.12")
+        self.assertEqual(python.command(ssh._CHECK)[0], python.path)
+        with self.assertRaises(AdapterError):
+            ssh._Interpreter("python3", python.fingerprint).command(ssh._LAUNCH)
+
+        def reply(path):
+            return b"(3, 10)\n" + path + b"\n" + hashlib.sha256(path).hexdigest().encode()
+
+        for raw in (reply(b"python3"), reply(b"/bin/../python3"), reply(b"/srv/py thon3"),
+                    reply(b"/bin/python3;bad"), reply(b"/bin/python3\n"), reply(b"/bin/python3")[:-64] + b"0" * 64):
+            with self.subTest(raw=raw), patch.object(self.manager, "_run", side_effect=[
+                    raw, reply(b"/opt/homebrew/bin/python3")]) as run:
+                selected, _ = self.manager._find_python(HOST)
+                self.assertEqual(selected.path, "/opt/homebrew/bin/python3")
+                self.assertEqual([c.args[2] for c in run.call_args_list], ["python3", selected.path])
+
     def test_fallback_probe_order_and_no_home_injection(self):
         for host, expected in (("brew", "/opt/homebrew/bin/python3"), ("usr", "/usr/local/bin/python3"),
                                ("unsafe", "/usr/bin/python3")):
@@ -451,7 +491,7 @@ class SshNodeTests(unittest.TestCase):
                 self.assertEqual(interpreter.path, expected)
         self.assertFalse(any(";bad" in word for argv in self.calls() for word in argv))
         with self.assertRaises(AdapterError):
-            self.manager._run(HOST, ssh._CLEANUP, interpreter=ssh._Interpreter("python3", "0" * 64))
+            self.manager._run(HOST, ssh._CLEANUP, interpreter=ssh._Interpreter("/srv/tools/python3.12", "0" * 64))
         self.assertFalse((self.root / ".cache").exists())
 
     def test_fallback_reused_from_check_to_cleanup(self):
@@ -566,6 +606,50 @@ class SshNodeTests(unittest.TestCase):
             self.assertFalse(target.parent.exists())
             self.assertTrue(os.path.samestat(stable, lock.stat()))
 
+    def test_cleanup_between_prepare_and_launch_respects_only_fresh_reservations(self):
+        data, digest = ssh._build()
+        python, _ = self.manager._find_python(HOST)
+        cache = self.root / ".cache" / "hyperade" / "agent"
+        target = cache / (digest + ".pyz")
+        for mode in ("upload", "cache-hit", "rollback"):
+            link = ssh._Link(HOST, True, interpreter=python)
+            with self.subTest(mode=mode), self.manager._reservation(link) as tag:
+                if mode == "rollback":
+                    self.manager._run(HOST, ssh._COMPATIBLE, digest, tag, link=link)
+                else:
+                    self.manager.ensure_remote_pyz(HOST, data, digest, _link=link, _tag=tag)
+                stage = cache / ("run-" + tag + ".stage")
+                self.manager._run(HOST, ssh._CLEANUP, interpreter=python)
+                self.assertEqual(stage.read_bytes(), digest.encode())
+                self.assertEqual(target.read_bytes(), data)
+                if mode == "upload":
+                    link.stop.set()  # No launcher yet to receive EOF.
+                elif mode == "cache-hit":
+                    self.manager._run(HOST, ssh._STOP, tag, "box", link=link)
+                else:
+                    os.utime(stage, (1_000_000, 1_000_000))
+                    self.manager._run(HOST, ssh._CLEANUP, interpreter=python)
+                    self.assertFalse(target.exists())
+            self.assertFalse(stage.exists())
+
+    def test_only_pre_main_contract_errors_issue_launch_receipts(self):
+        for entry, confirmed in (("def main(): pass", True), ("not valid python!", True),
+                                 ("def main(*, stop_requested): raise AttributeError('node state')", False),
+                                 ("def main(*, stop_requested): raise TypeError('node state')", False)):
+            buf = io.BytesIO()
+            with ZipFile(buf, "w") as archive:
+                archive.writestr("hyperade_node_agent/__init__.py", "")
+                archive.writestr("hyperade_node_agent/__main__.py", entry)
+            data = buf.getvalue()
+            digest = hashlib.sha256(data).hexdigest()
+            self.manager.pyz_builder = lambda: (data, digest)
+            link = ssh._Link(HOST, True)
+            with self.subTest(entry=entry), self.assertRaises(AdapterError) as ctx:
+                self.manager._serve(link, False)
+            self.assertEqual(ctx.exception.code, "ssh_agent_failed")
+            self.assertEqual(isinstance(ctx.exception, ssh._LaunchFailure), confirmed)
+            self.assertEqual(link.failed_sha, digest if confirmed else None)
+
     def test_two_confirmed_failures_roll_back_to_verified_archive_and_warn(self):
         data, good = ssh._build()
         self.manager.ensure_remote_pyz(HOST, data, good)
@@ -582,6 +666,10 @@ class SshNodeTests(unittest.TestCase):
         self.assertEqual(json.loads(self.manager.path.read_bytes())["nodes"], [row])
         launches = [argv for argv in self.calls() if "--ephemeral-peer" in argv]
         self.assertEqual([argv[argv.index("--host") - 2] for argv in launches], [digest, digest, good])
+        self.assertEqual(len({argv[argv.index("--host") - 1] for argv in launches}), 3)
+        cache = self.root / ".cache" / "hyperade" / "agent"
+        self.assertFalse(list(cache.glob("*.stage")))
+        self.assertEqual(next(cache.glob("*.live")).read_bytes(), good.encode())
         self.assertEqual(self.hub.remote["box"].request("GET", "/node/v1/drop/recent", {}, None)[0], 200)
         self.manager.remove("box", cleanup_remote=True)
 
@@ -623,12 +711,32 @@ class SshNodeTests(unittest.TestCase):
                 with self.assertRaises(ssh._LaunchFailure):
                     self.manager._serve(link, False)
         self.assertEqual(tried, [first, second, second, good, second, second])
-        check.assert_called_once_with(link.spec, ssh._COMPATIBLE, good, link=link)
+        check.assert_called_once_with(link.spec, ssh._COMPATIBLE, good, ANY, link=link)
+
+    def test_failed_rollback_preflight_does_not_spend_the_only_attempt(self):
+        digest, good = "a" * 64, "b" * 64
+        self.manager.pyz_builder = lambda: (b"", digest)
+        for failure in (ssh._ssh_error(b"connection reset", "ssh_bootstrap_failed", 255),
+                        ssh._ssh_error(b"Permission denied", "ssh_bootstrap_failed", 255), TimeoutError(), b"wrong"):
+            link = ssh._Link(dict(HOST, last_good_pyz_sha256=good), True, failed_sha=digest)
+            with self.subTest(failure=failure), patch.object(self.manager, "probe"), \
+                    patch.object(self.manager, "_check_forwarding"), patch.object(self.manager, "ensure_remote_pyz"), \
+                    patch.object(self.manager, "_run", side_effect=[failure, good.encode()]), \
+                    patch.object(self.manager, "_launch", side_effect=ssh._LaunchFailure(digest)) as launch:
+                with self.assertRaises((AdapterError, TimeoutError)):
+                    self.manager._serve(link, False)
+                self.assertFalse(link.rollback_attempts)
+                self.assertEqual(launch.call_count, 1)
+                for _ in range(2):
+                    with self.assertRaises(ssh._LaunchFailure):
+                        self.manager._serve(link, False)
+                self.assertEqual([call.args[1] for call in launch.call_args_list], [digest, digest, digest, good])
+                self.assertEqual(link.rollback_attempts, {digest})
 
     def test_no_rollback_on_transport_timeout_identity_or_mismatched_receipt(self):
         digest, good = "a" * 64, "b" * 64
         self.manager.pyz_builder = lambda: (b"", digest)
-        python = ssh._Interpreter("python3", "1" * 64)
+        python = ssh._Interpreter("/usr/bin/python3", "1" * 64)
         marker = b"pyz_launch_failed:" + digest.encode() + b"\n"
         wrong = json.dumps(dict(host=IP, port=18090, node_id="other",
                                 public_key=format_public_key(generate_keypair()[1]))).encode() + b"\n"
@@ -701,6 +809,7 @@ class SshNodeTests(unittest.TestCase):
             self.assertEqual(self.manager._children, {})
         self.assertNotIn("box", self.hub.remote)
         self.assertFalse(self.manager.path.exists())
+        self.assertFalse(list(self.root.glob(".cache/hyperade/agent/*.stage")))
         self.assertFalse(any("-L" in call for call in self.calls()))
 
     def test_close_interrupts_pending_agent_startup(self):
@@ -842,6 +951,9 @@ class SshNodeTests(unittest.TestCase):
         def start_remote(channel):
             args = channel.args
             remote = shlex.split(" ".join(args[args.index("--") + 2:]))
+            # Give this detached actor the same POSIX executable name as FAKE_SSH.
+            remote[2] = "import sys; sys.executable = sys.argv.pop(1)\n" + remote[2]
+            remote.insert(3, remote[0])
             self.actor = processes.enter_context(subprocess.Popen(
                 [*PYTHON, "-I", *remote[1:]], cwd=self.root, env=isolated_env(self.root),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
@@ -978,7 +1090,7 @@ class SshNodeTests(unittest.TestCase):
         retire.assert_not_called()
         self.assertIsNotNone(reuse_link.agent)
         # #5c: _bound failure before link.agent is set still retires the launched tag via _STOP.
-        bound_link = ssh._Link(dict(HOST, id="boundfail"), False, interpreter=ssh._Interpreter("python3", "a" * 64))
+        bound_link = ssh._Link(dict(HOST, id="boundfail"), False, interpreter=ssh._Interpreter("/usr/bin/python3", "a" * 64))
         run_calls = []
         with patch.object(self.manager, "probe"), \
                 patch.object(self.manager, "_check_forwarding"), \
