@@ -537,10 +537,30 @@ def _validate_zip_member(view: memoryview, info: zipfile.ZipInfo, entry_limit: i
     data_end = data_start + info.compress_size
     if data_end > entry_limit:
         raise ExtCliError(400, "invalid_archive", "ZIP member extends past member boundary")
+    if local_z64 is not None:
+        if lfsize == 0xFFFFFFFF or lcsize == 0xFFFFFFFF:
+            zpos = 0
+            if lfsize == 0xFFFFFFFF:
+                if zpos + 8 > len(local_z64):
+                    raise ExtCliError(400, "invalid_archive", "Truncated ZIP64 extra field")
+                lfsize, = struct.unpack_from("<Q", local_z64, zpos)
+                zpos += 8
+            if lcsize == 0xFFFFFFFF:
+                if zpos + 8 > len(local_z64):
+                    raise ExtCliError(400, "invalid_archive", "Truncated ZIP64 extra field")
+                lcsize, = struct.unpack_from("<Q", local_z64, zpos)
+                zpos += 8
+            if zpos != len(local_z64):
+                raise ExtCliError(400, "invalid_archive", "Invalid ZIP64 extra field length")
+        else:
+            if len(local_z64) != 16:
+                raise ExtCliError(400, "invalid_archive", "Invalid ZIP64 extra field length")
+            if struct.unpack_from("<QQ", local_z64) != ((0, 0) if has_dd else (lfsize, lcsize)):
+                raise ExtCliError(400, "invalid_archive", "ZIP64 extra field mismatch")
+    elif not has_dd and (lfsize == 0xFFFFFFFF or lcsize == 0xFFFFFFFF):
+        raise ExtCliError(400, "invalid_archive", "Missing ZIP64 extra field")
     if has_dd:
         if lcrc != 0 or lcsize != 0 or lfsize != 0:
-            raise ExtCliError(400, "invalid_archive", "ZIP local header mismatch")
-        if local_z64 is not None and len(local_z64) == 16 and struct.unpack_from("<QQ", local_z64) != (0, 0):
             raise ExtCliError(400, "invalid_archive", "ZIP local header mismatch")
         use_zip64 = (
             local_z64 is not None or _find_zip64_extra(memoryview(info.extra)) is not None
@@ -560,22 +580,6 @@ def _validate_zip_member(view: memoryview, info: zipfile.ZipInfo, entry_limit: i
         if record_end is None:
             raise ExtCliError(400, "invalid_archive", "Invalid or missing ZIP data descriptor")
     else:
-        if lfsize == 0xFFFFFFFF or lcsize == 0xFFFFFFFF:
-            if local_z64 is None:
-                raise ExtCliError(400, "invalid_archive", "Missing ZIP64 extra field")
-            zpos = 0
-            if lfsize == 0xFFFFFFFF:
-                if zpos + 8 > len(local_z64):
-                    raise ExtCliError(400, "invalid_archive", "Truncated ZIP64 extra field")
-                lfsize, = struct.unpack_from("<Q", local_z64, zpos)
-                zpos += 8
-            if lcsize == 0xFFFFFFFF:
-                if zpos + 8 > len(local_z64):
-                    raise ExtCliError(400, "invalid_archive", "Truncated ZIP64 extra field")
-                lcsize, = struct.unpack_from("<Q", local_z64, zpos)
-        elif local_z64 is not None and len(local_z64) == 16:
-            if struct.unpack_from("<QQ", local_z64) != (info.file_size, info.compress_size):
-                raise ExtCliError(400, "invalid_archive", "ZIP64 extra field mismatch")
         if lcsize != info.compress_size or lfsize != info.file_size or lcrc != info.CRC:
             raise ExtCliError(400, "invalid_archive", "ZIP local header mismatch")
     return data_start, data_end
@@ -725,16 +729,30 @@ def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None)
                     finally:
                         _close(handle)
                     return
-                with Directory(child) as target:
-                    target.same_location()
-                    if not os.path.samestat(os.fstat(target.fd), expected_stat):
-                        _LOG.warning("Skipping rollback removal; directory identity changed: %s", name)
-                        return
-                    _remove_contents(target.path)
-                if not os.path.samestat(parent.file_stat(name), expected_stat):
-                    _LOG.warning("Skipping rollback removal; directory identity changed: %s", name)
-                    return
-                os.rmdir(name, dir_fd=parent.fd)
+                # POSIX has no rmdir-by-fd; isolate in a private 0700 directory before verifying and deleting.
+                import secrets as _secrets
+                claim = "rb-" + _secrets.token_hex(12)
+                os.mkdir(claim, 0o700, dir_fd=parent.fd)
+                try:
+                    private = os.open(claim, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent.fd)
+                    try:
+                        try:
+                            os.rename(name, "dir", src_dir_fd=parent.fd, dst_dir_fd=private)
+                        except FileNotFoundError:
+                            return
+                        moved = os.lstat("dir", dir_fd=private)
+                        if not stat.S_ISDIR(moved.st_mode) or not os.path.samestat(moved, expected_stat):
+                            with suppress(OSError, ExtCliError):
+                                _posix_rename_noreplace(private, "dir", parent.fd, name)
+                            _LOG.warning("Skipping rollback removal; directory identity changed: %s", name)
+                            return
+                        _remove_contents(parent.path / claim / "dir")
+                        os.rmdir("dir", dir_fd=private)
+                    finally:
+                        os.close(private)
+                finally:
+                    with suppress(OSError):
+                        os.rmdir(claim, dir_fd=parent.fd)
                 return
             _remove_contents(parent.path / name)
             os.rmdir(parent._entry(name), dir_fd=parent.fd)
@@ -878,7 +896,6 @@ def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Pat
                     except OSError:
                         raise ExtCliError(400, "unsafe_directory", "Staged extension is not a plain directory") from None
                     _win_rename_dir(handle, dst_parent.path / ext_id)
-                    moved_stat = dst_parent.file_stat(ext_id)
                 finally:
                     _close(handle)
             else:
@@ -894,7 +911,6 @@ def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Pat
                     except OSError:
                         raise ExtCliError(400, "unsafe_directory", "Staged extension is not a plain directory") from None
                     _posix_rename_noreplace(src_parent.fd, staged.name, dst_parent.fd, ext_id)
-                    moved_stat = dst_parent.file_stat(ext_id)
         except (FileExistsError, IsADirectoryError, NotADirectoryError):
             raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
         except PermissionError as exc:
@@ -907,10 +923,17 @@ def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Pat
             if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR, errno.ENOTDIR):
                 raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
             raise
+        dest = dst_parent.path / ext_id
+        try:
+            moved_stat = dst_parent.file_stat(ext_id)
+        except OSError:
+            with suppress(OSError, ValueError):
+                _safe_remove_dir(dest, expected_stat=staged_stat)
+            raise ExtCliError(500, "install_failed", "Failed to verify installed extension directory") from None
         if not os.path.samestat(moved_stat, staged_stat):
             _LOG.warning("Installed directory identity drifted during rename: %s", ext_id)
             raise ExtCliError(409, "unsafe_directory", "Staged extension changed during installation")
-        return dst_parent.path / ext_id, staged_stat
+        return dest, staged_stat
 
 
 def _save_untrusted(store: ExtensionStateStore, ext_id: str) -> None:
@@ -1342,18 +1365,25 @@ def main(argv=None) -> int:
                         _save_untrusted(store, ext_id)
                     except (OSError, ValueError):
                         raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
+                    stage_root: Path | None = None
                     try:
-                        return init_extension(ext_id, args.template, target)
+                        stage_root = _ensure_child_dir(store.data, "extensions-staging")
+                        with TemporaryDirectory(prefix="init-", dir=stage_root) as tmp:
+                            result = init_extension(ext_id, args.template, Path(tmp) / ext_id)
+                            dest, _ = _rename_dir_noreplace(Path(tmp) / ext_id, store.managed, ext_id)
+                            return dict(result, path=str(dest))
                     except BaseException as exc:
                         preexisting = isinstance(exc, ExtCliError) and exc.code in ("already_exists", "already_installed")
-                        if not preexisting and os.path.lexists(target):
-                            _safe_remove_dir(target)
                         if preexisting or not os.path.lexists(target):
                             try:
                                 _restore_state(store, had_file, prev_state)
                             except Exception:
                                 _LOG.warning("Failed to restore extension state after init failure: %s", ext_id, exc_info=True)
                         raise
+                    finally:
+                        if stage_root is not None:
+                            with suppress(OSError):
+                                stage_root.rmdir()
             return init_extension(ext_id, args.template, target)
 
         dispatch = {

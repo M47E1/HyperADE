@@ -232,6 +232,8 @@ def _acquire_fd_lock(fd: int, deadline: float) -> None:
             if remaining <= 0:
                 raise TimeoutError("Timed out acquiring extension state lock") from None
             time.sleep(min(delay, remaining))
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out acquiring extension state lock") from None
             delay = min(delay * 1.5, 0.05)
 
 
@@ -306,6 +308,8 @@ class ExtensionStateStore:
                                 if remaining <= 0:
                                     raise TimeoutError("Timed out acquiring extension state lock") from None
                                 time.sleep(min(delay, remaining))
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError("Timed out acquiring extension state lock") from None
                                 delay = min(delay * 1.5, 0.05)
                                 continue
                     except BaseException:

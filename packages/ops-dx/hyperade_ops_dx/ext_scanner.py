@@ -63,7 +63,7 @@ def _read_bounded(stream, limit: int) -> bytes | None:
     return None
 
 
-def _read_snapshot(stream, *, limit: int | None, tree_left: int) -> tuple[str, bytes | None, int, bytes]:
+def _read_snapshot(stream, *, limit: int | None, tree_left: int, counter: list[int] | None = None) -> tuple[str, bytes | None, int, bytes]:
     before = os.fstat(stream.fileno())
     if limit is not None and before.st_size > limit:
         return "file_too_large", None, 0, b""
@@ -77,6 +77,8 @@ def _read_snapshot(stream, *, limit: int | None, tree_left: int) -> tuple[str, b
         if not chunk:
             break
         total += len(chunk)
+        if counter is not None:
+            counter[0] += len(chunk)
         if limit is not None and total > limit:
             return "file_too_large", None, total, b""
         if total > tree_left:
@@ -173,14 +175,13 @@ class _PythonScanner:
                     return
         self.scopes[-1][0][name] = value
 
-    def _resolve_bindings(self, target: ast.AST, value: ast.AST | None) -> tuple[list[tuple[str, str]], list[ast.AST]]:
-        bindings: list[tuple[str, str]] = []
-        extra: list[ast.AST] = []
+    def _resolve_bindings(self, target: ast.AST, value: ast.AST | None) -> list[tuple[str, object]]:
+        steps: list[tuple[str, object]] = []
         pairs: list[tuple[ast.AST, ast.AST | None]] = [(target, value)]
         while pairs:
             tgt, val = pairs.pop()
             if isinstance(tgt, ast.Name):
-                bindings.append((tgt.id, self._alias_value(val) if val is not None else ""))
+                steps.append(("bind", (tgt.id, self._alias_value(val) if val is not None else "")))
             elif isinstance(tgt, (ast.Tuple, ast.List)):
                 if (isinstance(val, (ast.Tuple, ast.List))
                         and len(tgt.elts) == len(val.elts)
@@ -194,8 +195,8 @@ class _PythonScanner:
             elif isinstance(tgt, ast.Starred):
                 pairs.append((tgt.value, None))
             else:
-                extra.append(tgt)
-        return bindings, extra
+                steps.append(("node", tgt))
+        return steps
 
     @staticmethod
     def _args_outer(args: ast.arguments) -> tuple[list[ast.AST], list[str]]:
@@ -265,7 +266,7 @@ class _PythonScanner:
             arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
             if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
                 self.add("warning", "dynamic_import", self.rel, line, f"Dynamic import via {target}()")
-        if target in _PATH_CALLS or (isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"):
+        if target in _PATH_CALLS or target.endswith(".joinpath") or (isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"):
             parts = _expr_parts(node)
             if ".git" in parts and "hooks" in parts:
                 self.add("error", "git_hooks", self.rel, line, "Constructs forbidden .git/hooks path")
@@ -290,15 +291,11 @@ class _PythonScanner:
                 continue
             if op == "assign":
                 targets, value_expr = payload  # type: ignore[misc]
-                bindings, extra = [], []
+                steps: list[tuple[str, object]] = []
                 for tgt in targets:
-                    b, e = self._resolve_bindings(tgt, value_expr)
-                    bindings.extend(b)
-                    extra.extend(e)
-                for name, alias in bindings:
-                    self._bind(name, alias)
-                for item in reversed(extra):
-                    stack.append(("node", item))
+                    steps.extend(self._resolve_bindings(tgt, value_expr))
+                for step in reversed(steps):
+                    stack.append(step)
                 continue
             node = payload
             if isinstance(node, ast.Module):
@@ -538,10 +535,14 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
                         continue
                     limit = (_MAX_MANIFEST if is_manifest else _MAX_SOURCE) if (is_manifest or is_py or is_ui) else None
                     with parent.open_read(name) as stream:
-                        status, data, read_bytes, file_digest = _read_snapshot(
-                            stream, limit=limit, tree_left=max(0, MAX_TREE_BYTES - total_read),
-                        )
-                    total_read += read_bytes
+                        read_counter = [total_read]
+                        try:
+                            status, data, read_bytes, file_digest = _read_snapshot(
+                                stream, limit=limit, tree_left=max(0, MAX_TREE_BYTES - total_read),
+                                counter=read_counter,
+                            )
+                        finally:
+                            total_read = read_counter[0]
                     if status == "file_too_large":
                         add("error", "file_too_large", rel, None, f"{rel} exceeds size limit")
                         tree_safe = False
@@ -569,6 +570,8 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
         except (OSError, ValueError):
             add("error", "unsafe_directory", prefix, None, "Extension directory cannot be safely traversed")
             tree_safe = False
+            if total_read > MAX_TREE_BYTES:
+                budget_exhausted = True
 
     walk(root, "")
     files.sort()
