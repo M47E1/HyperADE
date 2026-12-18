@@ -602,6 +602,11 @@ class SshNodeManager:
             link.agent = _Agent(port, key, tag, process)
         except BaseException:
             link.channel.close()
+            if not link.stop.is_set():
+                try:
+                    self._run(spec, _STOP, tag, spec["id"], link=link, error="ssh_agent_busy")
+                except (AdapterError, OSError, http.client.HTTPException):
+                    pass
             raise
         self._check_forwarding(link)
         self._forward(link)

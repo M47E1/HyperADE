@@ -690,9 +690,25 @@ class SshNodeTests(unittest.TestCase):
                 self.manager._serve(reuse_link, False)
         retire.assert_not_called()
         self.assertIsNotNone(reuse_link.agent)
+        # #5c: _bound failure before link.agent is set still retires the launched tag via _STOP.
+        bound_link = ssh._Link(dict(HOST, id="boundfail"), False)
+        run_calls = []
+        from contextlib import nullcontext
+        with patch.object(self.manager, "probe"), \
+                patch.object(self.manager, "_check_forwarding"), \
+                patch.object(self.manager, "ensure_remote_pyz"), \
+                patch.object(self.manager, "_child", return_value=nullcontext(Mock())), \
+                patch.object(self.manager, "_bound", side_effect=AdapterError(502, "ssh_agent_failed", "eof")), \
+                patch.object(self.manager, "_run", side_effect=lambda *a, **kw: run_calls.append(a) or b""):
+            with self.assertRaises(AdapterError) as exc_ctx:
+                self.manager._serve(bound_link, False)
+        self.assertEqual(exc_ctx.exception.code, "ssh_agent_failed")
+        self.assertTrue(any(len(c) >= 4 and c[1] is ssh._STOP and c[3] == "boundfail" for c in run_calls), run_calls)
         # #4: _CLEANUP skips active run-*.live / run-*.pyz owned by a sibling agent.
         agent_dir = self.root / ".cache" / "hyperade" / "agent"
-        agent_dir.mkdir(parents=True, exist_ok=True)
+        for part in (self.root / ".cache", self.root / ".cache" / "hyperade", agent_dir):
+            part.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(part, 0o700)
         (agent_dir / ("a" * 64 + ".pyz")).write_bytes(b"cached")
         (agent_dir / ("run-" + "b" * 32 + ".live")).write_bytes(b"")
         (agent_dir / ("run-" + "b" * 32 + ".pyz")).write_bytes(b"running")
