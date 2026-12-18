@@ -592,4 +592,46 @@ test('saveReceipt ignores stale turn_seq and older turn_id after newer events', 
   state.saveReceipt(target, { thread_id: 'thread', status: 'running', turn_seq: 4 }, 'P', 'rP', beforeSse);
   assert.equal(state.getThreadState(state.getState(), k2).turn, 't1');
   assert.equal(state.getThreadState(state.getState(), k2).turnSeq, 4);
+
+  // Rev-B R1b #5: cross-instance saveDetail with old.version > readAt preserves live approval & triggers bounded re-read;
+  // with old.version <= readAt clears old dismissed IDs so reused request_id on i2 is visible.
+  const k5 = state.threadKey(target, 't5');
+  state.saveDetail(k5, { id: 't5', messages: [], turn_seq: 1, node_instance_id: 'i1', pending_approvals: [{ request_id: 'ap-1' }] }, state.eventVersion(), state.getState().epoch);
+  state.dismissApproval(k5, 'ap-1', state.getState().epoch);
+  assert.deepEqual(state.getThreadState(state.getState(), k5).approvals, []);
+  // Stale swap (readAt < old.version): preserve live approval on thread & trigger bounded refreshThread retry.
+  const k6 = state.threadKey(target, 't6');
+  const staleRead = state.eventVersion();
+  state.saveDetail(k6, { id: 't6', messages: [], turn_seq: 1, node_instance_id: 'i1', pending_approvals: [{ request_id: 'live-ap' }] }, staleRead, state.getState().epoch);
+  // Bump old.version above staleRead via SSE on 'thread' — test directly via saveDetail return value & refreshThread.
+  await link.send(frame(3, 'turn.started', { turn_id: 'live-t' }));
+  await settle();
+  const threadReadBefore = state.eventVersion();
+  state.saveDetail(k2, { id: 'thread', messages: [], turn_seq: 4, node_instance_id: 'i1', pending_approvals: [{ request_id: 'live-ap' }] }, threadReadBefore, state.getState().epoch);
+  await link.send(frame(4, 'turn.approval_required', { request_id: 'newer-ap' }));
+  await settle();
+  assert.equal(state.saveDetail(k2, { id: 'thread', messages: [], turn_seq: 1, node_instance_id: 'i2', pending_approvals: [] }, threadReadBefore, state.getState().epoch), true);
+  assert.equal(state.getThreadState(state.getState(), k2).inst, 'i1');
+  assert.ok(state.getThreadState(state.getState(), k2).approvals.some(a => a.request_id === 'newer-ap'));
+  // Fresh swap (old.version <= readAt) clears old dismissed IDs so reused 'ap-1' on i2 is kept.
+  assert.equal(state.saveDetail(k5, { id: 't5', messages: [], turn_seq: 1, node_instance_id: 'i2', pending_approvals: [{ request_id: 'ap-1' }] }, state.eventVersion(), state.getState().epoch), undefined);
+  assert.equal(state.getThreadState(state.getState(), k5).inst, 'i2');
+  assert.deepEqual(state.getThreadState(state.getState(), k5).dismissed, []);
+  assert.deepEqual(state.getThreadState(state.getState(), k5).approvals.map(a => a.request_id), ['ap-1']);
+  // refreshThread retries swap at most 2 times (3 total fetches) when readAt stays behind old.version.
+  detailCalls.length = 0;
+  threadDetail = { id: 'thread', messages: [], turn_seq: 1, node_instance_id: 'i2', pending_approvals: [] };
+  const origFetch = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const res = await origFetch(url, init);
+    if (String(url).includes('/threads/thread')) {
+      await link.send(frame(10 + detailCalls.length, 'turn.started', { turn_id: 'bump-' + detailCalls.length }));
+      await settle();
+    }
+    return res;
+  });
+  await state.refreshThread(target, 'thread', state.getState().epoch, new AbortController().signal);
+  await settle();
+  await settle();
+  assert.equal(detailCalls.length, 3);
 });

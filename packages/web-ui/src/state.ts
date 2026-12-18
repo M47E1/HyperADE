@@ -654,22 +654,27 @@ export function connectEvents(epoch: number) {
   return () => { close(); abort.abort(); clearDeltas(); };
 }
 
-export async function refreshThread(target: AgentTarget, id: string, epoch: number, signal: AbortSignal) {
+export async function refreshThread(target: AgentTarget, id: string, epoch: number, signal: AbortSignal, retry = 0) {
   signal.throwIfAborted();
   const readAt = eventVersion();
   const detail = await readThread(target, id, signal);
-  if (!signal.aborted && current.nodes.some(node => node.id === target.node)) saveDetail(threadKey(target, id), detail, readAt, epoch);
+  if (!signal.aborted && current.nodes.some(node => node.id === target.node)
+      && saveDetail(threadKey(target, id), detail, readAt, epoch) && retry < 2) {
+    void refreshThread(target, id, epoch, signal, retry + 1).catch(() => {});
+  }
 }
 
-export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt: number, epoch: number) {
+export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt: number, epoch: number): boolean | void {
   if (epoch !== current.epoch || readAt < snapshotFloor) return;
   flushDeltas();
   const old = getThreadState(current, key);
   if (readAt < (old.detailVersion ?? 0)) return;
+  const swap = detail?.node_instance_id && old.inst && detail.node_instance_id !== old.inst;
+  if (swap && old.version > readAt) return true;
   const next = { ...old, detail, detailVersion: readAt, turnSeq: detail?.turn_seq, inst: detail?.node_instance_id ?? old.inst };
-  if (detail?.node_instance_id && old.inst && detail.node_instance_id !== old.inst) Object.assign(next, resetTurn, { approvals: [] });
   if (detail && old.version <= readAt) {
-    next.approvals = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
+    if (swap) Object.assign(next, resetTurn, { dismissed: [] });
+    next.approvals = (detail.pending_approvals ?? []).filter(row => !next.dismissed.includes(row.request_id));
     if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
       // Even a continuous replay can start behind the newly read snapshot.
       if (snapshotFloor && old.version === snapshotFloor && old.turnSeq !== next.turnSeq) Object.assign(next, resetTurn);

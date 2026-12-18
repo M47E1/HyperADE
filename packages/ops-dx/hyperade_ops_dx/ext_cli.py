@@ -21,7 +21,7 @@ import zipfile
 import zlib
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urljoin, urlsplit
@@ -735,7 +735,7 @@ def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id:
     dest = Path(dest_dir).absolute()
     if ".." in Path(dest_dir).parts or not is_plain_local(dest):
         raise ExtCliError(400, "unsafe_directory", "Destination must be an existing plain directory")
-    _reject_protected_dir(dest)
+    _reject_protected_dir(dest, reject_containing=True)
     remaining, entries, cap = MAX_EXTRACT_BYTES, [], MAX_EXTRACT_FILES * 2
     try:
         if lower.endswith(".zip"):
@@ -1071,13 +1071,13 @@ def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Pat
     _reject_protected_dir(staged.parent)
     _reject_protected_dir(staged)
     _reject_protected_dir(managed)
-    _reject_protected_dir(managed / ext_id)
+    _reject_protected_dir(managed / ext_id, reject_containing=True)
     with Directory(staged.parent) as src_parent, Directory(managed) as dst_parent:
         src_parent.same_location()
         dst_parent.same_location()
         _reject_protected_dir(src_parent.path)
         _reject_protected_dir(dst_parent.path)
-        _reject_protected_dir(dst_parent.path / ext_id)
+        _reject_protected_dir(dst_parent.path / ext_id, reject_containing=True)
         try:
             dst_parent.file_stat(ext_id)
         except FileNotFoundError:
@@ -1182,12 +1182,12 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
     raw_data = Path(data_dir)
     _reject_protected_dir(raw_data)
     _reject_protected_dir(raw_data / "extensions")
-    _reject_protected_dir(raw_data / "extensions" / ext_id)
-    _reject_protected_dir(raw_data / "extensions-staging")
+    _reject_protected_dir(raw_data / "extensions" / ext_id, reject_containing=True)
+    _reject_protected_dir(raw_data / "extensions-staging", reject_containing=True)
     data = _ensure_dir(data_dir)
     _reject_protected_dir(data / "extensions")
-    _reject_protected_dir(data / "extensions" / ext_id)
-    _reject_protected_dir(data / "extensions-staging")
+    _reject_protected_dir(data / "extensions" / ext_id, reject_containing=True)
+    _reject_protected_dir(data / "extensions-staging", reject_containing=True)
     if os.path.lexists(data / "extensions" / ext_id) or _has_external_extension(ext_id, data, external_dirs=external_dirs):
         raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
     _, allowed = _resolve_registry(registry_url, release_tag)
@@ -1208,133 +1208,145 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
 
     filename = urlsplit(module["url"]).path.rsplit("/", 1)[-1]
     store = ExtensionStateStore(data)
-    stage_created, tmp_ctx = False, None
+    def _rollback_installed(dest, dest_stat, had_file, prev_state, committed_fp, committed_state_stat):
+        dir_matches = False
+        with suppress(OSError), Directory(dest.parent) as parent:
+            dir_matches = os.path.samestat(parent.file_stat(dest.name), dest_stat)
+        if not dir_matches:
+            _LOG.warning("Skipping rollback; directory identity changed: %s", ext_id)
+            return
+        evidence_ok = committed_fp is not None and committed_state_stat is not None
+        if evidence_ok:
+            state_matches = False
+            with suppress(OSError, ValueError):
+                state_matches = store.fingerprint() == committed_fp and _state_file_id(store) == committed_state_stat
+            if not state_matches:
+                _LOG.warning("Skipping rollback; extension state changed concurrently: %s", ext_id)
+                return
+        _reject_protected_dir(dest.parent)
+        _reject_protected_dir(dest, reject_containing=True)
+        _safe_remove_dir(dest, expected_stat=dest_stat)
+        if not evidence_ok:
+            _LOG.warning("Skipping state restore; commit evidence incomplete: %s", ext_id)
+            return
+        still_present = True
+        with suppress(OSError), Directory(dest.parent) as parent:
+            try:
+                parent.file_stat(dest.name)
+            except FileNotFoundError:
+                still_present = False
+        if not still_present:
+            _restore_state(store, had_file, prev_state)
+        else:
+            _LOG.warning("Skipping state restore; rollback directory still present: %s", ext_id)
+
+    stage_created, tmp_dir, tmp_stat = False, None, None
     try:
         with _lock_store(store):
-            _reject_protected_dir(data / "extensions-staging")
+            _reject_protected_dir(data / "extensions-staging", reject_containing=True)
             stage_root = _ensure_child_dir(data, "extensions-staging")
-            _reject_protected_dir(stage_root)
+            _reject_protected_dir(stage_root, reject_containing=True)
             stage_created = True
-            tmp_ctx = TemporaryDirectory(prefix="ext-", dir=stage_root)
-        with tmp_ctx as tmp:
-            _reject_protected_dir(tmp)
-            staged = Path(tmp) / ext_id
-            _reject_protected_dir(staged)
-            staged.mkdir(mode=0o700)
-            safe_extract(archive, filename, staged, ext_id=ext_id)
-            scan = scan_extension(staged)
-            if not scan["ok"]:
-                raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
-            if scan["manifest"]["id"] != ext_id:
-                raise ExtCliError(400, "id_mismatch", "Archive manifest ID does not match requested extension")
-            if scan["manifest"]["version"] != module["version"]:
-                raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match catalog")
-            if expected_version is not None and scan["manifest"]["version"] != expected_version:
-                raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match expected version")
-            has_warnings = any(f["severity"] == "warning" for f in scan["findings"])
-            if trust and has_warnings and not accept_warnings:
-                raise ExtCliError(
-                    409,
-                    "warnings_confirmation_required",
-                    "Extension has static scan warnings; omit --trust or pass --accept-warnings",
-                    {
-                        "findings": scan["findings"],
-                        "sha256": scan["sha256"],
-                        "needs_trust_confirmation": True,
-                        "needs_warning_confirmation": True,
-                    },
-                )
-            with (commit_lock or nullcontext)():
-                with _lock_store(store):
-                    if _has_external_extension(ext_id, data, external_dirs=external_dirs):
-                        raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
-                    _reject_protected_dir(data / "extensions")
-                    _reject_protected_dir(data / "extensions" / ext_id)
-                    managed = _ensure_child_dir(data, "extensions")
-                    _reject_protected_dir(managed)
-                    _reject_protected_dir(managed / ext_id)
-                    dest, dest_stat = _rename_dir_noreplace(staged, managed, ext_id)
-                    state_written = False
-                    try:
-                        had_file = os.path.lexists(store.path)
-                        prev_state = store.load()
-                        if trust:
-                            store.toggle(ext_id, dest, {
-                                "enabled": True,
-                                "confirm_trust_sha256": scan["sha256"],
-                                "accept_warnings": accept_warnings,
-                            })
-                        else:
-                            _save_untrusted(store, ext_id)
-                        state_written = True
-                        committed_fp = store.fingerprint()
-                        committed_state_stat = _state_file_id(store)
-                    except (TrustRequired, ExtensionScanFailed):
+            tmp_dir = Path(mkdtemp(prefix="ext-", dir=stage_root))
+            tmp_stat = os.lstat(tmp_dir)
+        tmp = tmp_dir
+        _reject_protected_dir(tmp, reject_containing=True)
+        staged = Path(tmp) / ext_id
+        _reject_protected_dir(staged, reject_containing=True)
+        staged.mkdir(mode=0o700)
+        safe_extract(archive, filename, staged, ext_id=ext_id)
+        scan = scan_extension(staged)
+        if not scan["ok"]:
+            raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
+        if scan["manifest"]["id"] != ext_id:
+            raise ExtCliError(400, "id_mismatch", "Archive manifest ID does not match requested extension")
+        if scan["manifest"]["version"] != module["version"]:
+            raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match catalog")
+        if expected_version is not None and scan["manifest"]["version"] != expected_version:
+            raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match expected version")
+        has_warnings = any(f["severity"] == "warning" for f in scan["findings"])
+        if trust and has_warnings and not accept_warnings:
+            raise ExtCliError(
+                409,
+                "warnings_confirmation_required",
+                "Extension has static scan warnings; omit --trust or pass --accept-warnings",
+                {
+                    "findings": scan["findings"],
+                    "sha256": scan["sha256"],
+                    "needs_trust_confirmation": True,
+                    "needs_warning_confirmation": True,
+                },
+            )
+        with (commit_lock or nullcontext)():
+            with _lock_store(store):
+                if _has_external_extension(ext_id, data, external_dirs=external_dirs):
+                    raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
+                _reject_protected_dir(data / "extensions")
+                _reject_protected_dir(data / "extensions" / ext_id, reject_containing=True)
+                managed = _ensure_child_dir(data, "extensions")
+                _reject_protected_dir(managed)
+                _reject_protected_dir(managed / ext_id, reject_containing=True)
+                dest, dest_stat = _rename_dir_noreplace(staged, managed, ext_id)
+                state_written, committed_fp, committed_state_stat = False, None, None
+                try:
+                    had_file = os.path.lexists(store.path)
+                    prev_state = store.load()
+                    if trust:
+                        store.toggle(ext_id, dest, {
+                            "enabled": True,
+                            "confirm_trust_sha256": scan["sha256"],
+                            "accept_warnings": accept_warnings,
+                        })
+                    else:
+                        _save_untrusted(store, ext_id)
+                    state_written = True
+                    committed_fp = store.fingerprint()
+                    committed_state_stat = _state_file_id(store)
+                except (TrustRequired, ExtensionScanFailed):
+                    with suppress(ExtCliError):
                         _safe_remove_dir(dest, expected_stat=dest_stat)
-                        raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
-                    except WarningsConfirmationRequired as exc:
+                    raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
+                except WarningsConfirmationRequired as exc:
+                    with suppress(ExtCliError):
                         _safe_remove_dir(dest, expected_stat=dest_stat)
-                        raise ExtCliError(
-                            409,
-                            "warnings_confirmation_required",
-                            "Extension has static scan warnings; omit --trust or pass --accept-warnings",
-                            {
-                                "findings": exc.findings,
-                                "sha256": exc.sha256,
-                                "needs_trust_confirmation": True,
-                                "needs_warning_confirmation": True,
-                            },
-                        ) from None
-                    except BaseException as exc:
-                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                    raise ExtCliError(
+                        409,
+                        "warnings_confirmation_required",
+                        "Extension has static scan warnings; omit --trust or pass --accept-warnings",
+                        {
+                            "findings": exc.findings,
+                            "sha256": exc.sha256,
+                            "needs_trust_confirmation": True,
+                            "needs_warning_confirmation": True,
+                        },
+                    ) from None
+                except BaseException as exc:
+                    with suppress(Exception):
                         if state_written:
-                            with suppress(Exception):
-                                _restore_state(store, had_file, prev_state)
-                        if isinstance(exc, (OSError, ValueError)):
-                            raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
-                        raise
-                if on_commit is not None:
+                            _rollback_installed(dest, dest_stat, had_file, prev_state,
+                                                committed_fp, committed_state_stat)
+                        else:
+                            _safe_remove_dir(dest, expected_stat=dest_stat)
+                    if isinstance(exc, (OSError, ValueError)):
+                        raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
+                    raise
+            if on_commit is not None:
+                try:
+                    on_commit()
+                except BaseException as exc:
                     try:
-                        on_commit()
-                    except BaseException as exc:
-                        try:
-                            with _lock_store(store):
-                                dir_matches = False
-                                with suppress(OSError), Directory(dest.parent) as parent:
-                                    dir_matches = os.path.samestat(parent.file_stat(dest.name), dest_stat)
-                                state_fp_matches = store.fingerprint() == committed_fp
-                                cur_state_stat = None
-                                with suppress(OSError):
-                                    cur_state_stat = _state_file_id(store)
-                                state_identity_matches = cur_state_stat == committed_state_stat
-                                if dir_matches and state_fp_matches and state_identity_matches:
-                                    _reject_protected_dir(dest.parent)
-                                    _reject_protected_dir(dest, reject_containing=True)
-                                    _safe_remove_dir(dest, expected_stat=dest_stat)
-                                    still_present = True
-                                    with suppress(OSError), Directory(dest.parent) as parent:
-                                        try:
-                                            parent.file_stat(dest.name)
-                                        except FileNotFoundError:
-                                            still_present = False
-                                    if not still_present:
-                                        _restore_state(store, had_file, prev_state)
-                                    else:
-                                        _LOG.warning("Skipping state restore; rollback directory still present: %s", ext_id)
-                                elif not dir_matches:
-                                    _LOG.warning("Skipping rollback; directory identity changed: %s", ext_id)
-                                else:
-                                    _LOG.warning("Skipping rollback; extension state changed concurrently: %s", ext_id)
-                        except Exception:
-                            _LOG.warning("Failed to restore extension state after rollback: %s", ext_id, exc_info=True)
-                        if isinstance(exc, Exception):
-                            raise ExtCliError(500, "reload_failed", "Failed to reload extensions after installation") from None
-                        raise
+                        with _lock_store(store):
+                            _rollback_installed(dest, dest_stat, had_file, prev_state,
+                                                committed_fp, committed_state_stat)
+                    except Exception:
+                        _LOG.warning("Failed to restore extension state after rollback: %s", ext_id, exc_info=True)
+                    if isinstance(exc, Exception):
+                        raise ExtCliError(500, "reload_failed", "Failed to reload extensions after installation") from None
+                    raise
     finally:
-        if tmp_ctx is not None:
+        if tmp_dir is not None:
             with suppress(OSError, ExtCliError):
-                _reject_protected_dir(tmp_ctx.name, reject_containing=True)
-                tmp_ctx.cleanup()
+                _safe_remove_dir(tmp_dir, expected_stat=tmp_stat)
         if stage_created:
             with suppress(OSError, ValueError, ExtCliError), store.lock():
                 with Directory(data) as parent:
@@ -1424,9 +1436,10 @@ def init_extension(ext_id: str, template: str, target_dir) -> dict:
     canon_name = os.path.basename(_canon_path(raw))
     if canon_name and not _safe_name(canon_name):
         raise ExtCliError(400, "unsafe_directory", "Target directory name is not allowed")
-    _reject_protected_dir(raw)
+    _reject_protected_dir(raw, reject_containing=True)
     target = raw.absolute()
     _reject_protected_dir(target.parent)
+    _reject_protected_dir(target, reject_containing=True)
     if not is_plain_local(target.parent):
         raise ExtCliError(400, "unsafe_directory", "Parent directory does not exist or is a link")
     if os.path.lexists(target):
@@ -1474,10 +1487,15 @@ def check_extension(ext_dir) -> dict:
 
         def fail(msg: str) -> dict:
             entry = {"severity": "error", "code": "compile_failed", "path": "", "line": None, "message": msg}
-            if len(report["findings"]) >= max_findings and report["findings"]:
-                report["findings"][-1] = entry
+            findings = report["findings"]
+            if len(findings) >= max_findings and findings:
+                idx = next((i for i in range(len(findings) - 1, -1, -1) if findings[i].get("severity") != "error"), None)
+                if idx is None:
+                    idx = next((i for i in range(len(findings) - 1, -1, -1) if findings[i].get("code") != "scan_budget_exceeded"), None)
+                if idx is not None:
+                    findings[idx] = entry
             else:
-                report["findings"].append(entry)
+                findings.append(entry)
             report["ok"] = False
             return report
 
@@ -1648,15 +1666,22 @@ def check_extension(ext_dir) -> dict:
             "sys.stdout.write(json.dumps({'missing': missing, 'truncated': truncated, 'budget_exceeded': budget_exceeded, 'budget_path': budget_path, 'budget_line': budget_line}))\n"
         )
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
+        safe_cwd: Path | None = None
+        safe_cwd_stat: os.stat_result | None = None
         try:
-            with TemporaryDirectory(prefix="hyperade-chk-") as safe_cwd:
-                proc = subprocess.run(
-                    [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", code],
-                    input=bytes(payload), cwd=safe_cwd, capture_output=True,
-                    env=env, timeout=10, check=False,
-                )
+            safe_cwd = Path(mkdtemp(prefix="hyperade-chk-"))
+            safe_cwd_stat = os.lstat(safe_cwd)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", code],
+                input=bytes(payload), cwd=safe_cwd, capture_output=True,
+                env=env, timeout=10, check=False,
+            )
         except (subprocess.SubprocessError, OSError):
             return fail("Isolated AST compile check failed")
+        finally:
+            if safe_cwd is not None:
+                with suppress(OSError, ExtCliError):
+                    _safe_remove_dir(safe_cwd, expected_stat=safe_cwd_stat)
         if proc.returncode != 0:
             lines = [ln for ln in proc.stderr.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             return fail(lines[-1][:240] if lines else "Isolated AST compile check failed")
@@ -1924,8 +1949,8 @@ def main(argv=None) -> int:
                 raise ExtCliError(400, "invalid_target", "Managed extension directory must live directly under extensions/")
             if same_parent:
                 _reject_protected_dir(store.managed)
-                _reject_protected_dir(store.managed / ext_id)
-                _reject_protected_dir(store.data / "extensions-staging")
+                _reject_protected_dir(store.managed / ext_id, reject_containing=True)
+                _reject_protected_dir(store.data / "extensions-staging", reject_containing=True)
                 if target.name != ext_id:
                     raise ExtCliError(400, "invalid_target", "Managed extension directory name must match extension ID")
                 if not is_plain_local(store.data) or not is_plain_local(target.parent):
@@ -1942,14 +1967,18 @@ def main(argv=None) -> int:
                     except (OSError, ValueError):
                         raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
                     stage_root: Path | None = None
-                    tmp_ctx: TemporaryDirectory[str] | None = None
+                    tmp_dir: Path | None = None
+                    tmp_stat: os.stat_result | None = None
                     try:
                         try:
                             stage_root = _ensure_child_dir(store.data, "extensions-staging")
-                            tmp_ctx = TemporaryDirectory(prefix="init-", dir=stage_root)
+                            _reject_protected_dir(stage_root, reject_containing=True)
+                            tmp_dir = Path(mkdtemp(prefix="init-", dir=stage_root))
+                            tmp_stat = os.lstat(tmp_dir)
+                            _reject_protected_dir(tmp_dir, reject_containing=True)
                         except (OSError, ValueError):
                             raise ExtCliError(500, "staging_failed", "Failed to prepare staging directory") from None
-                        staged = Path(tmp_ctx.name) / ext_id
+                        staged = tmp_dir / ext_id
                         result = init_extension(ext_id, args.template, staged)
                         dest, _ = _rename_dir_noreplace(staged, store.managed, ext_id)
                         return dict(result, path=str(dest))
@@ -1962,10 +1991,9 @@ def main(argv=None) -> int:
                                 _LOG.warning("Failed to restore extension state after init failure: %s", ext_id, exc_info=True)
                         raise
                     finally:
-                        if tmp_ctx is not None:
+                        if tmp_dir is not None:
                             with suppress(OSError, ExtCliError):
-                                _reject_protected_dir(tmp_ctx.name, reject_containing=True)
-                                tmp_ctx.cleanup()
+                                _safe_remove_dir(tmp_dir, expected_stat=tmp_stat)
                         if stage_root is not None:
                             with suppress(OSError, ExtCliError):
                                 _reject_protected_dir(stage_root, reject_containing=True)

@@ -439,11 +439,22 @@ class StoreTests(unittest.TestCase):
             # Duplicate on i2 is still rejected.
             self.assertIsNone(tasks.start(db, kt, {"turn_id": "same", "turn_seq": 1, "node_instance_id": "i2"},
                                           explicit=True, live_instance="i2"))
-            # New i3 turn without turn_id can bind SSE turn_id="same" even though i1/i2 recorded it.
+            # New i3 unnamed turn: late unattributed i1/i2 turn_id="same" (started or failed) must NOT bind/abort i3;
+            # mismatched explicit node_instance_id is ignored; matching explicit node_instance_id="i3" binds cleanly.
             self.assertIsNotNone(tasks.start(db, kt, {"turn_seq": 1, "node_instance_id": "i3"},
-                                             explicit=True, live_instance="i3"))
+                                             explicit=True, since=10, live_instance="i3"))
             tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
-                                   type="turn.started", payload={"turn_id": "same"}))
+                                   type="turn.failed", payload={"turn_id": "same", "message": "late i1"}), seq=11)
+            tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
+                                   type="turn.started", payload={"turn_id": "same"}), seq=12)
+            tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
+                                   type="turn.failed", payload={"turn_id": "fresh", "node_instance_id": "i1"}), seq=13)
+            tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
+                                   type="turn.failed", payload={"turn_id": "older-seq"}), seq=10)
+            row_i3 = db.execute("SELECT state, turn_id FROM tasks JOIN task_runs ON id=task_id WHERE thread_id='reuse-tid'").fetchone()
+            self.assertEqual(tuple(row_i3), ("RUNNING", None))
+            tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
+                                   type="turn.started", payload={"turn_id": "same", "node_instance_id": "i3"}), seq=14)
             self.assertEqual(db.execute("SELECT turn_id FROM task_runs JOIN tasks ON id=task_id WHERE thread_id='reuse-tid'").fetchone()[0], "same")
 
             # S1: reopening a v8 DB backfills revoked_generations from revoked tasks with non-empty node_generation.

@@ -36,4 +36,5 @@ test('update UI keeps release text inert and sends only a version to the native 
   assert.match(toolbar, /mesh\?\.can_check_update === true/);
   assert.match(toolbar, /if \(autoCheckUpdates\(\)\) void check\(\)/);
   assert.doesNotMatch(await read('update.css'), /border-(?:left|inline-start)/);
+  assert.doesNotMatch(await read('updateModal.css'), /border-(?:left|inline-start)/);
 });

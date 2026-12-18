@@ -2,6 +2,7 @@ import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { native, post } from '../native';
 import { Modal, Notice } from '../ui';
+import './updateModal.css';
 
 export interface UpdateCheck {
   status: 'ok' | 'offline' | 'error' | 'rate_limited';

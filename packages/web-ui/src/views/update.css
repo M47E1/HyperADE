@@ -1,7 +1,3 @@
 .shell-update{position:relative}
 .update-dot{width:6px;height:6px;border-radius:50%;background:var(--ink);opacity:.75}
-.update-versions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
-.update-tile{padding:8px 10px;border:1px solid var(--hair);border-radius:8px;background:var(--card);overflow-wrap:anywhere}
-.update-versions strong{display:block;margin-top:3px}
-.update-notes{max-height:175px;overflow:auto;white-space:pre-wrap}
 @media(max-width:390px){.shell-update{padding-inline:5px}.shell-update .update-dot{position:absolute;top:4px;right:3px}}

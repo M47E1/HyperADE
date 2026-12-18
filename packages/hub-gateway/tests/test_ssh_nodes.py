@@ -886,6 +886,19 @@ class SshNodeTests(unittest.TestCase):
             spy_start.assert_not_called()
         self.assertTrue(self.manager._load_error)
         self.assertNotIn("box", self.manager)
+        self.assertTrue(self.manager.is_blocked("box"))
+        # Rev-B R1b #2: mesh pairing/check is rejected while SSH registry failed or ID is reserved.
+        with self.assertRaises(AdapterError) as mctx:
+            self.hub._check_mesh_id({"id": "box", "public_key": "pk"}, None)
+        self.assertEqual((mctx.exception.status, mctx.exception.code), (503, "ssh_registry_unavailable"))
+        # Even if _load_error were cleared without a successful restore, _reserved_failed_ids still blocks "box".
+        self.manager._load_error = False
+        try:
+            with self.assertRaises(AdapterError) as mctx2:
+                self.hub._check_mesh_id({"id": "box", "public_key": "pk"}, None)
+            self.assertEqual((mctx2.exception.status, mctx2.exception.code), (409, "node_id_already_registered"))
+        finally:
+            self.manager._load_error = True
         with self.hub.store.transaction() as db:
             row, = tasks.pending(db, "box")
             self.assertEqual(row["node_generation"], "")

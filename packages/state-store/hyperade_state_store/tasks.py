@@ -62,14 +62,15 @@ def bind_node_generation(db, node_id, node_generation):
                    (node_generation, node_id))
 
 
-def revoke_node(db, node_id, node_generation=""):
+def revoke_node(db, node_id, node_generation="", *, include_legacy=True):
     if node_generation:
         db.execute("INSERT OR IGNORE INTO revoked_generations(node_id, node_generation) VALUES (?, ?)",
                    (node_id, node_generation))
     now = time()
-    rows = db.execute("""SELECT tasks.id, tasks.state, coalesce(started_at, created_at) AS started
-                         FROM tasks LEFT JOIN task_runs ON task_id=tasks.id
-                         WHERE node_id=? AND revoked=0 AND (node_generation=? OR node_generation='')""",
+    cond = "(node_generation=? OR node_generation='')" if include_legacy else "node_generation=?"
+    rows = db.execute(f"""SELECT tasks.id, tasks.state, coalesce(started_at, created_at) AS started
+                          FROM tasks LEFT JOIN task_runs ON task_id=tasks.id
+                          WHERE node_id=? AND revoked=0 AND {cond}""",
                       (node_id, node_generation)).fetchall()
     for row in rows:
         if row["state"] in ("RUNNING", "WAITING_APPROVAL"):
@@ -230,7 +231,7 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
                        (task_id, row["turn_count"], row["turn_id"], row["node_instance_id"] or ""))
         if row and row["state"] in ("RUNNING", "WAITING_APPROVAL"):
             transition(db, task_id, "ABORTED")
-        transition(db, task_id, "RUNNING", new_turn=True, turn_id=turn_id)
+        transition(db, task_id, "RUNNING", new_turn=True, turn_id=turn_id, started_seq=since)
     if instance_id and (not row or row["node_instance_id"] != instance_id
                         or turn_seq is not None and turn_seq >= row["turn_seq"]):
         db.execute("UPDATE tasks SET turn_seq=?, node_instance_id=? WHERE id=?",
@@ -317,6 +318,10 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
         row = _current(db, key, node_generation)
     if not row:
         return
+    ev_inst = _text(payload, "node_instance_id") or ""
+    row_inst = row["node_instance_id"] or ""
+    if ev_inst and row_inst and ev_inst != row_inst:
+        return
     if row["state"] == "DONE" and row["terminal_inferred"] and kind in _END_EVENTS:
         if turn_id and row["turn_id"] and turn_id == row["turn_id"]:
             failed = kind != "turn.completed" or payload.get("status") in _FAILED
@@ -328,11 +333,17 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
     if row["state"] not in ("RUNNING", "WAITING_APPROVAL"):
         return
     if turn_id and turn_id != row["turn_id"]:
-        row_inst = row["node_instance_id"] or ""
         if row["turn_id"] or db.execute(
                 "SELECT 1 FROM task_receipts WHERE task_id=? AND node_instance_id=? AND turn_id=?",
                 (row["id"], row_inst, turn_id)).fetchone():
             return
+        if row_inst and not ev_inst:
+            if seq is not None and row["started_seq"] is not None and seq <= row["started_seq"]:
+                return
+            if db.execute(
+                    "SELECT 1 FROM task_receipts WHERE task_id=? AND node_instance_id!=? AND turn_id=?",
+                    (row["id"], row_inst, turn_id)).fetchone():
+                return
         _bind_turn(db, row, turn_id)
         row = _current(db, key, node_generation)
     if kind == "turn.approval_required":

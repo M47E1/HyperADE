@@ -749,3 +749,24 @@ class TaskRelay(unittest.TestCase):
         iso = self.http("handoff/apply", dict(target_node_id="target", adapter_id="target",
                                               workspace_id="dst", handoff=u_ho, use_worktree=True), 200)
         self.assertTrue(iso["worktree_branch"].startswith("hyperade/ho-"))
+
+        # Rev-B R1b #6: URL query/fragment private paths scrubbed & no nested placeholder on /api/open?url=...
+        p4 = self.call("prepare", PREPARE | dict(
+            done_items=[
+                "https://example.test/open?src=file:///projects/acme/build.log",
+                "https://example.test/open?p=/srv/secret/x&ok=1",
+                "https://example.test/open?p=%2Fsrv%2Fsecret%2Fx",
+                "/api/open?url=https://example.test/x",
+                "/api/open?p=/srv/secret/x",
+            ],
+            next_step="keep https://example.test/users/42",
+        ), 200)
+        ho4 = p4["handoff"]
+        self.assertEqual(ho4["done_items"][0], "https://example.test/open?src=<path>")
+        self.assertEqual(ho4["done_items"][1], "https://example.test/open?p=<path>&ok=1")
+        self.assertEqual(ho4["done_items"][2], "https://example.test/open?p=<path>")
+        self.assertEqual(ho4["done_items"][3], "/api/open?url=https://example.test/x")
+        self.assertEqual(ho4["done_items"][4], "/api/open?p=<path>")
+        self.assertEqual(ho4["next_step"], "keep https://example.test/users/42")
+        self.assertNotIn("HYPMASK", str(ho4))
+        self.assertEqual(verify_patch(ho4, p4["patch"]), p4["patch"].encode())

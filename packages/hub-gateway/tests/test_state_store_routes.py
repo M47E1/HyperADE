@@ -1329,3 +1329,83 @@ class StateRoutes(unittest.TestCase):
         finally:
             release.set()
             th.join(2)
+
+    def test_revb_r1b_reverse_revoke_retry_orphan_rollback_and_purge_seq(self):
+        from hyperade_adapter_base import AdapterError
+        from hyperade_hub_gateway.local import EmbeddedNode
+        from hyperade_node_agent import NodeApp
+        from hyperade_state_store import events, tasks
+
+        app = NodeApp("local", data_dir=self.root / "r1b-local", drop_enabled=False, adapters={}, auto_probe=False)
+        self.addCleanup(app.close)
+        with self.hub() as hub:
+            hub.local = EmbeddedNode(app)
+            # #1: reverse peer revocation failure stays pending across retry even after client is detached.
+            hub.registry["nodes"].append({
+                "id": "mp1", "name": "MP1", "tailscale_ip": "100.64.0.9", "port": 18090,
+                "public_key": "ed25519:" + "A" * 43, "reverse_peer_id": "rev-peer-1",
+            })
+            mp = Mock(peer={"id": "mp1", "public_key": "ed25519:" + "A" * 43, "reverse_peer_id": "rev-peer-1"})
+            mp.revoke.return_value = True
+            hub.remote["mp1"] = mp
+            calls = []
+            def flaky_revoke(pid, *, notify=True):
+                calls.append(pid)
+                if len(calls) == 1:
+                    raise OSError("disk full")
+            with patch.object(app, "revoke_peer", side_effect=flaky_revoke):
+                with self.assertRaises(OSError):
+                    hub.unpair_node("mp1")
+                self.assertNotIn("mp1", hub.remote)
+                mp.close.assert_called_once()
+                # Registry row and pending reverse revoke are preserved until retry succeeds.
+                self.assertTrue(any(n["id"] == "mp1" for n in hub.registry["nodes"]))
+                self.assertIn("rev-peer-1", hub._pending_reverse_revokes["mp1"])
+                st, _, raw = hub.unpair_node("mp1")
+                self.assertEqual((st, json.loads(raw)["unpaired"]), (200, True))
+            self.assertEqual(calls, ["rev-peer-1", "rev-peer-1"])
+            self.assertNotIn("mp1", hub._pending_reverse_revokes)
+            self.assertNotIn("mp1", hub._pending_mesh_cleanup)
+            self.assertFalse(any(n["id"] == "mp1" for n in hub.registry["nodes"]))
+
+            # #3: first-time _install_mesh_row failure rolls back newly created node_generations row.
+            row = {"id": "newp", "name": "NewP", "tailscale_ip": "100.64.0.10", "port": 18090,
+                   "public_key": "ed25519:" + "B" * 43, "adapters": ["codex"], "drop_enabled": False,
+                   "kind": "host", "transport": "tailscale"}
+            with patch.object(hub, "_connect", side_effect=RuntimeError("connect fail")):
+                with self.assertRaisesRegex(RuntimeError, "connect fail"):
+                    hub._install_mesh_row(row, dict(hub.registry, nodes=[row]))
+            with hub.store.transaction() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM node_generations WHERE node_id='newp'").fetchone())
+            # Defense-in-depth: orphan node_generations row matching an SSH node never wipes SSH events or legacy tasks.
+            hub.ssh_nodes._links["sshbox"] = Mock()
+            hub.ssh_nodes._links["sshbox"].spec = {"id": "sshbox", "registration_id": "c" * 32}
+            try:
+                with hub.store.transaction() as db:
+                    db.execute("INSERT INTO node_generations(node_id, generation) VALUES ('sshbox', 'stale-mesh')")
+                    tasks.start(db, ("sshbox", "codex", "t-ssh"), {"turn_id": "s1"}, explicit=True, node_generation="c" * 32)
+                    events.append(db, dict(node_id="sshbox", adapter_id="codex", thread_id="t-ssh",
+                                           type="turn.delta", payload={"delta": "keep-ssh"}), node_generation="c" * 32)
+                hub._load_mesh_generations()
+                with hub.store.transaction() as db:
+                    self.assertIsNone(db.execute("SELECT 1 FROM node_generations WHERE node_id='sshbox'").fetchone())
+                    self.assertEqual(db.execute("SELECT count(*) FROM events WHERE node_id='sshbox'").fetchone()[0], 1)
+                    self.assertEqual(tasks.list_tasks(db, node_id="sshbox")[0]["state"], "RUNNING")
+            finally:
+                hub.ssh_nodes._links.pop("sshbox", None)
+
+            # S2: purge_node increments _purge_seq so an already-fetched SSE batch skips the just-purged frame.
+            from hyperade_hub_gateway.gateway import EventLog
+            log = EventLog(hub.store)
+            c0 = log.cursor()
+            log.add({"type": "turn.delta", "node_id": "keep", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "k1"}})
+            log.add({"type": "turn.delta", "node_id": "vict", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "secret"}})
+            log.add({"type": "turn.delta", "node_id": "keep", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "k2"}})
+            stop = Event()
+            stream = log.read(c0, stop)
+            first = json.loads(next(stream).decode().split("data: ", 1)[1])
+            self.assertEqual(first["payload"]["delta"], "k1")
+            log.purge_node("vict")
+            second = json.loads(next(stream).decode().split("data: ", 1)[1])
+            self.assertEqual(second["payload"]["delta"], "k2")
+            stop.set()

@@ -1470,7 +1470,7 @@ class InstallAndCliTests(_TempCase):
         # TemporaryDirectory failure still removes empty extensions-staging directory (S1).
         data_s1 = self.root / "hub-s1"
         data_s1.mkdir(mode=0o700)
-        with patch.object(ext_cli, "TemporaryDirectory", side_effect=OSError("no space")), \
+        with patch.object(ext_cli, "mkdtemp", side_effect=OSError("no space")), \
                 self.assertRaises(OSError):
             install_extension("demo-ext", data_dir=data_s1, fetch=self._fetcher(catalog, archive), notify_hub=False)
         self.assertFalse((data_s1 / "extensions-staging").exists())
@@ -2389,6 +2389,18 @@ class RemediationRegressionTests(_TempCase):
         self.assertTrue(dest2.is_dir())
         self.assertEqual(store2.load()["demo-ext"], {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
 
+        # Failure in _state_file_id() after state write must NOT restore prior trust (even if removal is silent).
+        data3 = self.root / "hub-stat-fail"
+        data3.mkdir(mode=0o700)
+        store3 = ExtensionStateStore(data3)
+        write_private(store3.path, encode_json(prior))
+        with patch.object(ext_cli, "_state_file_id", side_effect=OSError("stat boom")), \
+                patch.object(ext_cli, "_safe_remove_dir", lambda *a, **kw: None):
+            with self.assertRaises(ExtCliError) as ctx:
+                install_extension("demo-ext", data_dir=data3, trust=False, fetch=fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "state_write_failed"))
+        self.assertEqual(store3.load()["demo-ext"], {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
+
     def test_protected_root_redirected_to_extensions_blocks_install_and_remove(self):
         data = self.root / "hub-redir"
         managed = data / "extensions"
@@ -2435,8 +2447,8 @@ class RemediationRegressionTests(_TempCase):
             self.assertTrue(existing.is_dir())
             self.assertEqual(ExtensionStateStore(data).load(), state_before)
 
-        # Also reject when redirected to dangling target dest or extensions-staging.
-        for suffix in ("extensions-staging", os.path.join("extensions", "new-ext")):
+        # Also reject when redirected to dangling target dest, nested target subdir, or extensions-staging.
+        for suffix in ("extensions-staging", os.path.join("extensions", "new-ext"), os.path.join("extensions", "new-ext", "ui")):
             if os.path.lexists(dot_codex):
                 dot_codex.rmdir() if os.name == "nt" else dot_codex.unlink()
             tgt = data / suffix
@@ -2450,6 +2462,38 @@ class RemediationRegressionTests(_TempCase):
                     install_extension("new-ext", data_dir=data, fetch=fetch, notify_hub=False)
                 self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
             self.assertFalse(tgt.exists())
+
+        # Redirecting protected root into active staging temp dir during on_commit skips cleanup.
+        data4 = self.root / "hub-stage-redir"
+        data4.mkdir(mode=0o700)
+        arc = _make_zip(_sample_files("demo-ext"))
+        cat = _catalog_bytes(arc)
+        fetch4 = lambda u, _l: cat if u.endswith("registry.json") else arc
+        kept = []
+        if os.path.lexists(dot_codex):
+            dot_codex.rmdir() if os.name == "nt" else dot_codex.unlink()
+
+        def redirect_stage_dir():
+            stages = list((data4 / "extensions-staging").glob("ext-*"))
+            self.assertEqual(len(stages), 1)
+            sub = stages[0] / "keep"
+            sub.mkdir()
+            (sub / "note.txt").write_text("do-not-delete", encoding="utf-8")
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dot_codex), str(sub)],
+                               check=True, capture_output=True)
+            else:
+                dot_codex.symlink_to(sub)
+            kept.append(sub / "note.txt")
+
+        try:
+            with patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+                install_extension("demo-ext", data_dir=data4, fetch=fetch4, notify_hub=False,
+                                  on_commit=redirect_stage_dir)
+            self.assertTrue(kept and kept[0].is_file())
+        finally:
+            if os.path.lexists(dot_codex):
+                dot_codex.rmdir() if os.name == "nt" else dot_codex.unlink()
 
     def test_scanner_import_alias_arg_budgets_and_check_missing_cap(self):
         ext = self._scaffold("ast-gaps")

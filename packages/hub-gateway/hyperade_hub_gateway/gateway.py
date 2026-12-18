@@ -139,6 +139,7 @@ class EventLog:
         self.approving = []
         self._projections = deque()
         self._generation_of = generation_of
+        self._purge_seq = 0
         self.store = store
         if store is not None:
             with store.transaction() as db:
@@ -198,6 +199,7 @@ class EventLog:
                     total += row[3]
             self.rows = updated
             self.bytes = total
+            self._purge_seq += 1
 
     def purge_projections(self, node_id, node_generation=None):
         with self.ready:
@@ -271,6 +273,7 @@ class EventLog:
                 self.ready.wait_for(lambda: since < self.seq or stopped(), wait)
                 if stopped() or self.floor != floor:
                     return
+                purge_seq = self._purge_seq
                 offset = len(self.rows) - (self.seq - since)
                 if offset < 0:
                     if self.store is None:
@@ -301,6 +304,8 @@ class EventLog:
             for seq, prefix, data, _, local_only, *_ in rows:
                 if stopped() or self.floor != floor:
                     return
+                if self._purge_seq != purge_seq:
+                    break
                 since = seq
                 if prefix is not None and (not local_only or allow_local):
                     yield prefix + data + b"\n\n"
@@ -348,6 +353,7 @@ class Gateway(SetupOnboarding):
         self._conn_seq = 0
         self._removed_mesh_nodes = set()
         self._pending_mesh_cleanup = set()
+        self._pending_reverse_revokes = {}
         self._mesh_generations = {}
         self._handoff_origins = OrderedDict()
         self._node_instances = {}
@@ -450,6 +456,8 @@ class Gateway(SetupOnboarding):
         if self.store is None:
             return
         peer_ids = {row["id"] for row in self._peers()}
+        ssh_nodes = getattr(self, "ssh_nodes", None)
+        ssh_ids, ssh_err = ssh_nodes.snapshot_ids() if ssh_nodes is not None else (set(), False)
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             for node_id in peer_ids:
@@ -458,19 +466,26 @@ class Gateway(SetupOnboarding):
                     gen = secrets.token_hex(16)
                     db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
                                (node_id, gen))
-                tasks.bind_node_generation(db, node_id, gen)
+                if not ssh_err and node_id not in ssh_ids:
+                    tasks.bind_node_generation(db, node_id, gen)
                 self._mesh_generations[node_id] = gen
             orphans = [(nid, gen) for nid, gen in stored.items() if nid not in peer_ids and nid != self.local_id]
         for node_id, old_gen in orphans:
             try:
+                ssh_owned = ssh_err or node_id in ssh_ids
                 with self.store.transaction() as db:
-                    tasks.revoke_node(db, node_id, old_gen)
-                    events.purge_node(db, node_id)
+                    if old_gen:
+                        tasks.revoke_node(db, node_id, old_gen, include_legacy=not ssh_owned)
+                    if not ssh_owned:
+                        events.purge_node(db, node_id)
                     db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
                 self._mesh_generations.pop(node_id, None)
-                self._removed_mesh_nodes.add(node_id)
-                self._pending_mesh_cleanup.discard(node_id)
-                search.update(self.store, search.purge_nodes, {node_id})
+                if not ssh_owned:
+                    self.log.purge_node(node_id)
+                    self._removed_mesh_nodes.add(node_id)
+                    search.update(self.store, search.purge_nodes, {node_id})
+                if node_id not in self._pending_reverse_revokes:
+                    self._pending_mesh_cleanup.discard(node_id)
             except sqlite3.Error:
                 self._pending_mesh_cleanup.add(node_id)
 
@@ -550,7 +565,8 @@ class Gateway(SetupOnboarding):
             for node_id in node_ids:
                 self._mesh_generations.pop(node_id, None)
                 self._removed_mesh_nodes.add(node_id)
-                self._pending_mesh_cleanup.discard(node_id)
+                if node_id not in self._pending_reverse_revokes:
+                    self._pending_mesh_cleanup.discard(node_id)
             return
         with self.store.transaction() as db:
             for node_id in node_ids:
@@ -563,9 +579,11 @@ class Gateway(SetupOnboarding):
                 events.purge_node(db, node_id)
                 db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
         for node_id in node_ids:
+            self.log.purge_node(node_id)
             self._mesh_generations.pop(node_id, None)
             self._removed_mesh_nodes.add(node_id)
-            self._pending_mesh_cleanup.discard(node_id)
+            if node_id not in self._pending_reverse_revokes:
+                self._pending_mesh_cleanup.discard(node_id)
         search.update(self.store, search.purge_nodes, set(node_ids))
         if reset_cursor:
             self.log.reset(self.store)
@@ -1120,6 +1138,8 @@ class Gateway(SetupOnboarding):
                 return reply({"error": "local_setup_only"}, 403)
             if self.demo_mode:
                 return reply({"error": "pairing_disabled_in_demo"}, 409)
+            if self.ssh_nodes.load_error:
+                return reply({"error": "ssh_registry_unavailable"}, 503)
             if type(mutual) is not bool:
                 raise ValueError("Expected mutual boolean")
             if mutual and not isinstance(self.local, EmbeddedNode):
@@ -1258,8 +1278,10 @@ class Gateway(SetupOnboarding):
             return AdapterError(409, "node_id_already_registered", "Node identity conflicts with a registered node")
 
         node_id = peer["id"]
-        if (node_id == self.local_id or node_id in self.ssh_nodes or node_id in self._pending_mesh_cleanup
-                or self.ephemeral.get(node_id) is not None):
+        if self.ssh_nodes.load_error:
+            raise AdapterError(503, "ssh_registry_unavailable", "SSH registry is unavailable")
+        if (node_id == self.local_id or self.ssh_nodes.is_blocked(node_id)
+                or node_id in self._pending_mesh_cleanup or self.ephemeral.get(node_id) is not None):
             raise conflict()
         if reverse_id and isinstance(self.local, EmbeddedNode):
             if node_id == self.local.app.mesh_node_id or peer["public_key"] == self.local.app.public_key:
@@ -1278,10 +1300,14 @@ class Gateway(SetupOnboarding):
 
     def _install_mesh_row(self, row, registry):
         node_id = row["id"]
-        if node_id in self._pending_mesh_cleanup:
-            raise AdapterError(409, "node_id_already_registered", "Previous node removal cleanup is still pending")
+        if self.ssh_nodes.load_error:
+            raise AdapterError(503, "ssh_registry_unavailable", "SSH registry is unavailable")
+        if self.ssh_nodes.is_blocked(node_id) or node_id in self._pending_mesh_cleanup:
+            raise AdapterError(409, "node_id_already_registered", "Node identity conflicts with a registered node")
         previous = self.remote.get(node_id)
         replaced = previous is not None or node_id in self._removed_mesh_nodes
+        existed_gen = node_id in self._mesh_generations and not replaced
+        created_gen = None
         purged = False
         try:
             if replaced:
@@ -1291,7 +1317,9 @@ class Gateway(SetupOnboarding):
                 self._purge_mesh_db({node_id}, reset_cursor=True)
                 self._removed_mesh_nodes.discard(node_id)
                 purged = True
-            self._ensure_mesh_generation(node_id, force_new=replaced)
+            gen = self._ensure_mesh_generation(node_id, force_new=replaced)
+            if not existed_gen:
+                created_gen = gen
             self._save_registry(registry)
             self._connect(row)
             self.registry = registry
@@ -1301,6 +1329,15 @@ class Gateway(SetupOnboarding):
                 self.remote.pop(node_id, None)
                 with suppress(BaseException):
                     client.close()
+            if created_gen is not None:
+                self._mesh_generations.pop(node_id, None)
+                if self.store is not None:
+                    try:
+                        with self.store.transaction() as db:
+                            db.execute("DELETE FROM node_generations WHERE node_id=? AND generation=?",
+                                       (node_id, created_gen))
+                    except BaseException:
+                        self._pending_mesh_cleanup.add(node_id)
             if purged:
                 self._removed_mesh_nodes.add(node_id)
             if replaced:
@@ -1369,12 +1406,34 @@ class Gateway(SetupOnboarding):
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
 
+    def _collect_reverse_peers(self, node_id, client=None):
+        found = set()
+        if client is not None and (rid := client.peer.get("reverse_peer_id")):
+            found.add(rid)
+        for row in self.registry["nodes"]:
+            if row["id"] == node_id and (rid := row.get("reverse_peer_id")):
+                found.add(rid)
+        if found:
+            self._pending_reverse_revokes.setdefault(node_id, set()).update(found)
+
+    def _flush_reverse_revokes(self, node_id):
+        pending = self._pending_reverse_revokes.get(node_id)
+        if not pending:
+            return False
+        for rid in list(pending):
+            if isinstance(self.local, EmbeddedNode):
+                self.local.app.revoke_peer(rid, notify=False)
+            pending.discard(rid)
+        self._pending_reverse_revokes.pop(node_id, None)
+        return True
+
     def unpair_node(self, node_id: str):
         with self._mesh_requests:
             client = None
-            reverse_id = None
+            had_reverse = False
             revoked = False
             failed = False
+            retry_only = False
             try:
                 with self.pair_lock, self.lock:
                     if self.demo_mode:
@@ -1386,14 +1445,18 @@ class Gateway(SetupOnboarding):
                         return reply({"error": "local_setup_only"}, 403)
                     client = self.remote.get(node_id)
                     if client is None:
-                        if node_id in self._pending_mesh_cleanup:
+                        if node_id in self._pending_mesh_cleanup or node_id in self._pending_reverse_revokes:
+                            self._collect_reverse_peers(node_id)
+                            had_reverse = self._flush_reverse_revokes(node_id)
                             self._remove_mesh_nodes({node_id})
-                            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": False})
-                        return reply({"error": "not_found"}, 404)
-                    reverse_id = client.peer.get("reverse_peer_id")
-                    if reverse_id and isinstance(self.local, EmbeddedNode):
-                        self.local.app.revoke_peer(reverse_id, notify=False)
-                    self._remove_mesh_nodes({node_id})
+                            retry_only = True
+                        else:
+                            return reply({"error": "not_found"}, 404)
+                    else:
+                        self._pending_mesh_cleanup.add(node_id)
+                        self._collect_reverse_peers(node_id, client)
+                        had_reverse = self._flush_reverse_revokes(node_id)
+                        self._remove_mesh_nodes({node_id})
             except BaseException:
                 failed = True
                 if client is not None:
@@ -1413,9 +1476,9 @@ class Gateway(SetupOnboarding):
                             client.close()
                         with suppress(BaseException):
                             client.pump.join(timeout=2.25)
-            if reverse_id:
+            if had_reverse:
                 self._mesh_changed()
-            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
+            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": False if retry_only else revoked})
 
     def _remove_mesh_nodes(self, node_ids):
         # Detach and reserve node_ids first so a DB/IO failure never leaves old peers routable or reusable.

@@ -10,7 +10,7 @@ import re
 from secrets import token_hex
 import shutil
 from tempfile import TemporaryDirectory, TemporaryFile
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from hyperade_adapter_base import utc_now
 from hyperade_adapter_base.blocks import redact as redact_credentials
@@ -36,9 +36,6 @@ _URL_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
 _MASK_URL = re.compile(
     r"""(?i)(?:https?|ssh|git)://[^\s"'`<>|;,)\]}]+"""
     r"""|(?<![A-Za-z0-9_:/\\.-])git@[^\s:@/\\]+:[^\s"'`<>|;,)\]}]+"""
-)
-_MASK_API = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_~:/\\.-])(?:/(?:api|node/v1|ext)/[^\s"'`<>|;,)\]}]+|/dev/null(?![A-Za-z0-9_./-]))"""
 )
 _FILE_URL = re.compile(r"""(?i)\bfile://[^\s"'`<>|;,)\]}]+""")
 _UNC_PATH = re.compile(r"""(?<![A-Za-z0-9_\\/])\\\\[^\\/\s"'`<>|;]+\\[^\s"'`<>|;,)\]}]+""")
@@ -89,10 +86,45 @@ def _strip_root(text, root):
     return text
 
 
-def _clean_safe(value):
+def _scrub_tail(part):
+    if not part:
+        return part
+    part = _FILE_URL.sub("<path>", part)
+    part = _UNC_PATH.sub("<path>", part)
+    part = _DRIVE_PATH.sub("<path>", part)
+    part = _redact(part)
+    part = _POSIX_GEN.sub("<path>", part)
+    return _POSIX_PATH.sub("<path>", part)
+
+
+def _clean_safe(value, *, depth=0):
     value = _URL_USERINFO.sub(r"\1", value)
-    value = redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", value)))
-    return _DRIVE_PATH.sub("<path>", _UNC_PATH.sub("<path>", value))
+    head, hash_sep, frag = value.partition("#")
+    base, q_sep, query = head.partition("?")
+    base = redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", base)))
+    base = _FILE_URL.sub("<path>", _DRIVE_PATH.sub("<path>", _UNC_PATH.sub("<path>", base)))
+    if q_sep:
+        query = _SECRET.sub("[REDACTED]", "?" + query).lstrip("?")
+        parts = []
+        for item in query.split("&"):
+            if item == "[REDACTED]":
+                parts.append(item)
+                continue
+            key, eq, val = item.partition("=")
+            if eq and depth < 3 and _MASK_URL.fullmatch(val):
+                parts.append(f"{key}={_clean_safe(val, depth=depth + 1)}")
+                continue
+            if eq and "%" in val:
+                decoded = unquote(val)
+                if (_FILE_URL.search(decoded) or _UNC_PATH.search(decoded) or _DRIVE_PATH.search(decoded)
+                        or (decoded.startswith("/") and (_POSIX_GEN.fullmatch(decoded) or _POSIX_PATH.fullmatch(decoded)))):
+                    parts.append(f"{key}=<path>")
+                    continue
+            parts.append(_scrub_tail(item))
+        query = "&".join(parts)
+    if hash_sep:
+        frag = _scrub_tail(frag)
+    return f"{base}{q_sep}{query}{hash_sep}{frag}"
 
 
 def _clean(text, root=None):
@@ -111,6 +143,10 @@ def _clean(text, root=None):
 
     # Mask URLs first, then scrub repo root and Windows/file/UNC paths BEFORE masking /api/ paths
     # so inputs like D:/api/private/report.txt can never masquerade as virtual API routes.
+    # Stop API path masking before '?', '#', and any already-emitted sentinel so placeholders never nest.
+    api_re = re.compile(
+        rf"""(?i)(?<![A-Za-z0-9_~:/\\.-])(?:/(?:api|node/v1|ext)/(?:(?!{sentinel})[^\s"'`<>|;,)\]}}?#])*|/dev/null(?![A-Za-z0-9_./-]))"""
+    )
     text = _MASK_URL.sub(mask, text)
     text = _strip_root(text, root)
     text = _QUOTED_WIN_DQ.sub('"<path>"', text)
@@ -118,7 +154,7 @@ def _clean(text, root=None):
     text = _FILE_URL.sub("<path>", text)
     text = _UNC_PATH.sub("<path>", text)
     text = _DRIVE_PATH.sub("<path>", text)
-    text = _MASK_API.sub(mask, text)
+    text = api_re.sub(mask, text)
     text = _redact(text)
     text = _QUOTED_POSIX_DQ.sub('"<path>"', text)
     text = _QUOTED_POSIX_SQ.sub("'<path>'", text)

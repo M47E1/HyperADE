@@ -376,6 +376,33 @@ class SshNodeManager:
         self._links, self._children, self._workers = {}, {}, set()
         self._closed = False
         self._load_error = False
+        self._reserved_failed_ids = set()
+
+    @property
+    def load_error(self):
+        return self._load_error
+
+    def is_blocked(self, node_id):
+        return self._load_error or node_id in self._reserved_failed_ids or node_id in self._links
+
+    def snapshot_ids(self):
+        """Return (known_ssh_node_ids, registry_unreadable) including entries not yet restored into _links."""
+        ids = set(self._links) | set(self._reserved_failed_ids)
+        try:
+            self.path.lstat()
+            registry = decode_json(read_private(self.path, max_bytes=1 << 20))
+            if (not isinstance(registry, dict) or registry.keys() != {"schema", "nodes"}
+                    or type(registry["schema"]) is not int or registry["schema"] != 1
+                    or not isinstance(registry["nodes"], list)):
+                return ids, True
+            for row in registry["nodes"]:
+                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
+                    ids.add(row["id"])
+        except FileNotFoundError:
+            return ids, self._load_error
+        except (OSError, ValueError, TypeError, AdapterError):
+            return ids, True
+        return ids, self._load_error
 
     def __contains__(self, node_id):
         return node_id in self._links
@@ -396,13 +423,22 @@ class SshNodeManager:
 
     def _reserve(self, spec, *, saved):
         node_id = spec["id"]
-        if (node_id == self.hub.local_id or node_id in self._links or node_id in self.hub.remote
+        if (node_id == self.hub.local_id or node_id in self._links or node_id in self._reserved_failed_ids
+                or node_id in self.hub.remote
                 or node_id in getattr(self.hub, "_pending_mesh_cleanup", ())
                 or any(p["id"] == node_id for p in self.hub.registry["nodes"])
                 or self.hub.ephemeral.get(node_id) is not None):
             raise _error("node_id_already_registered", 409)
         link = self._links[node_id] = _Link(spec, saved)
         return link
+
+    def _reserve_restore(self, spec):
+        prior = self._reserved_failed_ids
+        self._reserved_failed_ids = set()
+        try:
+            return self._reserve(spec, saved=True)
+        finally:
+            self._reserved_failed_ids = prior
 
     def _purge_revoked(self, node_id, reg):
         self.hub.log.purge_node(node_id)
@@ -414,6 +450,7 @@ class SshNodeManager:
             with self.hub.store.transaction() as db:
                 tasks.revoke_node(db, node_id, reg)
                 events.purge_node(db, node_id)
+            self.hub.log.purge_node(node_id)
             search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
 
@@ -423,6 +460,7 @@ class SshNodeManager:
                 return
             self._load_error = False
             backfilled = False
+            seen_ids = set()
             try:
                 self.path.lstat()
                 registry = decode_json(read_private(self.path, max_bytes=1 << 20))
@@ -431,15 +469,20 @@ class SshNodeManager:
                         or not isinstance(registry["nodes"], list)):
                     raise ValueError("Invalid SSH registry")
                 for row in registry["nodes"]:
+                    if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
+                        seen_ids.add(row["id"])
+                for row in registry["nodes"]:
                     spec = _spec(row, require_name=True, allow_registration=True)
                     if "registration_id" not in spec:
                         spec["registration_id"] = secrets.token_hex(16)
                         backfilled = True
-                    self._reserve(spec, saved=True)
+                    self._reserve_restore(spec)
             except FileNotFoundError:
+                self._reserved_failed_ids.clear()
                 return
             except (OSError, KeyError, ValueError, TypeError, AdapterError):
-                # A damaged/private registry must not prevent local Hub startup or be overwritten.
+                # A damaged/private registry must not prevent local Hub startup or free its IDs for reuse.
+                self._reserved_failed_ids.update(seen_ids | set(self._links))
                 self._links.clear()
                 self._load_error = True
                 return
@@ -448,6 +491,7 @@ class SshNodeManager:
                     self._save()
                 except (OSError, AdapterError):
                     # Never bind tasks or launch nodes with an unpersisted registration_id.
+                    self._reserved_failed_ids.update(seen_ids | set(self._links))
                     self._links.clear()
                     self._load_error = True
                     return
@@ -462,9 +506,11 @@ class SshNodeManager:
                                 tasks.bind_node_generation(db, node_id, reg)
                     except sqlite3.Error:
                         # Fail closed so nodes cannot start while legacy rows remain unbound; retryable via restore().
+                        self._reserved_failed_ids.update(seen_ids | set(self._links))
                         self._links.clear()
                         self._load_error = True
                         return
+            self._reserved_failed_ids.clear()
             for node_id, link in list(self._links.items()):
                 if link.spec.get("pending_removal"):
                     try:
@@ -879,9 +925,10 @@ class SshNodeManager:
         return [child for child, owner in self._children.items() if owner is link]
 
     @staticmethod
-    def _terminate(children):
+    def _terminate(children, *, deadline=None):
         for child in children:
-            terminate_process(child, 1)
+            wait = 1 if deadline is None else min(1, max(0.05, deadline - monotonic()))
+            terminate_process(child, wait)
 
     def reconnect(self, node_id):
         with self.hub.lock:
@@ -965,7 +1012,7 @@ class SshNodeManager:
             children = ()
             with suppress(RuntimeError):
                 children = tuple(list(self._children))
-        self._terminate(children)
+        self._terminate(children, deadline=deadline)
 
     def close(self, *, deadline=None):
         self._closed = True
