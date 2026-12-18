@@ -1,5 +1,6 @@
 """Read-only handle walks. No name is followed through a symlink or reparse point."""
 
+import errno
 import os
 import re
 import stat
@@ -192,10 +193,12 @@ def checked_read(path, cap, expected=None):
         named = current()
         stamp = _stamp(before)
         if (
-            not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or not 0 <= before.st_size <= cap
+            not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size < 0
             or not os.path.samestat(before, named) or stamp != _stamp(named)
         ):
             raise OSError("Unsafe artifact file")
+        if before.st_size > cap:
+            raise OSError(errno.EFBIG, "Artifact too large")
         if expected is None:
             return stamp
         if stamp != expected:

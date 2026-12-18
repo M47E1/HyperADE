@@ -47,7 +47,7 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import stop_listener, tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
-from hyperade_state_store import StateStore, events, inbox, search, tasks
+from hyperade_state_store import StateStore, events, inbox, search, summary, tasks
 from hyperade_state_store.artifacts import strip_artifacts
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
@@ -755,6 +755,13 @@ class Gateway(SetupOnboarding):
     def resolve_inbox_request(self, item_id, payload, *, expected_epoch=None, owner_on_loopback=False):
         return inbox_service.resolve_inbox_request(self, item_id, payload, expected_epoch=expected_epoch,
                                                    owner_on_loopback=owner_on_loopback)
+
+    def task_digest(self, *, expected_epoch=None):
+        with self.write_scope(expected_epoch=expected_epoch, allow_demo=True):
+            if self.demo_mode:
+                return summary.digest(None)
+            with self.store.transaction() as db:
+                return summary.digest(db)
 
     def list_tasks(self, filters):
         if filters.keys() - {"node_id", "adapter_id", "state"}:

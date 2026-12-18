@@ -70,18 +70,28 @@ def _valid_disposition(kind, value, mime):
         return False
 
 
+def _base_headers(mime, disposition):
+    return {
+        "Content-Type": mime,
+        "Content-Disposition": disposition,
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "private, no-store",
+    }
+
+
+def download_headers(name):
+    """Local allowlisted downloads never use the HTML or image preview policy."""
+    suffix = "." + name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    return _base_headers(TYPES["file"].get(suffix, "application/octet-stream"), attachment(name))
+
+
 def response_headers(kind, mime, disposition):
     if (
         kind not in TYPES or mime not in TYPES[kind].values()
         or not _valid_disposition(kind, disposition, mime)
     ):
         raise ValueError("Invalid artifact response")
-    headers = {
-        "Content-Type": mime,
-        "Content-Disposition": disposition,
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "private, no-store",
-    }
+    headers = _base_headers(mime, disposition)
     if kind == "html":
         headers.update({"Content-Security-Policy": HTML_CSP, "Referrer-Policy": "no-referrer"})
     elif mime == "image/svg+xml":

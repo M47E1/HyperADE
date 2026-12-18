@@ -1,5 +1,6 @@
 export default {
   "usageTitle": "本次使用期间观测到的回合",
+  "usageOverview": "任务摘要与本次用量",
   "usageLabel": "今日 / 近 7 天回合数：{counts}",
   "usageCounts": "{today} / {week}",
   "usageToday": "今天",

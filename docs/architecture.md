@@ -41,6 +41,8 @@ flowchart LR
 | --- | --- |
 | Hub bootstrap | `GET /api/health`, `POST /api/browser/ticket` |
 | Task projection | `GET /api/tasks` with optional `node_id`, `adapter_id` and `state` filters. Missing values are reported as `N/A`. |
+| Task digest | `GET /api/tasks/digest` reads only the Hub database. Up to ten tasks per section, newest updates first. Pending decisions and approval waits take precedence; running tasks without activity for over 120 seconds are stuck. The last hour of completions and aborts appears under progress and stuck respectively. Demo returns empty sections. |
+| Task outputs | Loopback owner only, no tunnel or demo. `POST /api/tasks/{id}/made` accepts `{"paths":["reports/result.txt"]}` relative to the task's registered local workspace. Up to 12 distinct paths, 2 MiB each; re-registering a path refreshes its fingerprint, not its ID. `GET` lists metadata; `GET /api/tasks/{id}/made/{artifact_id}/download` rechecks the live registration, file safety, size and SHA-256 before returning an attachment. |
 | Decision inbox | `GET /api/inbox` (`status`, `limit`) and `POST /api/inbox/{id}/resolve` (owner auth, non-demo, `<= 16 KiB` JSON body). Unified two-phase settlement with `/approve`; sensitive prompts are filtered before persistence/SSE/notify and blocked from accept/answer (`403 filtered_decision_blocked`). |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
 | Hub preferences and demo | `GET/POST /api/theme`, `POST /api/theme/upload`, `GET /theme-custom/{name}`, `POST /api/demo/toggle` |

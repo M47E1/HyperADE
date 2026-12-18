@@ -1,8 +1,12 @@
+import { lazy, Suspense } from 'preact/compat';
 import { useState } from 'preact/hooks';
-import { t } from '../i18n';
+import { t, withScope } from '../i18n';
 import { Activity } from '../icons';
 import { useStore, type ObservedTurn } from '../state';
 import { Modal } from '../ui';
+
+const TaskDigest = lazy(() => withScope('modals', import('./TaskDigest'))
+  .catch(() => ({ default: () => <p role="status">{t('moduleError')}</p> })));
 
 function summarize(rows: ObservedTurn[]) {
   const times = rows.flatMap(({ duration_ms: ms }) => ms != null && Number.isFinite(ms) && ms >= 0 ? [ms] : []);
@@ -25,14 +29,17 @@ export function usageStats(usage: ReadonlyMap<string, ObservedTurn>, now = Date.
 
 export default function UsageBadge() {
   const [open, setOpen] = useState(false);
+  const live = useStore(state => Boolean(state.mesh) && !state.demo && !state.mesh?.demo_mode && !state.switching);
   const stats = usageStats(useStore(state => state.usage));
   const counts = stats ? t('usageCounts', { today: stats.today.turns, week: stats.week.turns }) : t('usageMissing');
-  const label = t('usageLabel', { counts });
+  const label = (live ? t('usageOverview') + ' · ' : '') + t('usageLabel', { counts });
   return <>
     <button type="button" class="chip" title={label} aria-label={label} aria-haspopup="dialog"
       onClick={() => setOpen(true)}><Activity/>{counts}</button>
-    {open && <Modal title={t('usageTitle')} close={() => setOpen(false)}>
+    {open && <Modal title={t(live ? 'usageOverview' : 'usageTitle')} close={() => setOpen(false)}>
       <div class="stack">
+        {live && <Suspense fallback={<p role="status">{t('readingData')}</p>}><TaskDigest/></Suspense>}
+        {live && <strong>{t('usageTitle')}</strong>}
         {(['today', 'week'] as const).map(period => {
           const row = stats?.[period];
           return <div key={period}>

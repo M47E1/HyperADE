@@ -51,6 +51,7 @@ from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, n
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
                       THREAD_EXPORT, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
+from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
 from .ssh_nodes import SSH_ROOT
@@ -543,6 +544,10 @@ class Handler(BaseHTTPRequestHandler):
             deferred_body = (quick_tunnel or ephem_exec) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
+            made = MADE_ROUTE.fullmatch(path)
+            if made and (tunnel or peer is None or not self._primary_local(peer) or self._one("Authorization")):
+                self._drain_reject()
+                return self._deny(403, "forbidden")
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
                 return self._deny(403, "forbidden")
             if peer is None:
@@ -636,6 +641,12 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
+            if made:
+                if not loop or scoped is not None:
+                    return self._deny(403, "forbidden")
+                if url.query:
+                    return self._deny(400, "invalid_request")
+                return self._send(handle_made(self, hub, made, epoch=epoch))
             if open_body is not None:
                 return self._open_workspace(open_body, epoch=epoch)
             restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)
@@ -883,6 +894,10 @@ class Handler(BaseHTTPRequestHandler):
                                              can_check_update=local_desktop)))
             if path == "/api/tasks":
                 return self._send(reply(hub.list_tasks(extension_query(url.query))))
+            if path == "/api/tasks/digest":
+                if url.query:
+                    return self._deny(400, "invalid_request")
+                return self._send(reply(hub.task_digest(expected_epoch=epoch)))
             if path == "/api/inbox":
                 return self._send(reply(hub.list_inbox(extension_query(url.query))))
             if path == "/api/search":

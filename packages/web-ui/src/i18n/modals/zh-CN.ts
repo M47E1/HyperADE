@@ -1,4 +1,12 @@
 export default {
+  "digestProgress": "进行中或最近完成",
+  "digestStuck": "超过 2 分钟无新事件或最近中止",
+  "digestWaiting": "待审批或待决定",
+  "digestEmpty": "暂无任务",
+  "digestFailed": "暂时无法读取任务摘要。",
+  "digestUpdated": "截至 {time} · 已完成和已中止的任务仅显示最近一小时",
+  "digestDone": "已完成",
+  "digestAborted": "已中止",
   "computeHint": "接入 Colab 临时算力或加载本地算力插件。接入成功后才会出现算力卡片，不会创建空槽。",
   "loadCompute": "加载算力插件",
   "manageAgents": "管理 Agent",

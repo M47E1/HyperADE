@@ -154,6 +154,24 @@ _MIGRATIONS = (
         "CREATE INDEX IF NOT EXISTS decision_items_status_created ON decision_items(status, created_at DESC)",
         "CREATE INDEX IF NOT EXISTS decision_items_node ON decision_items(node_id)",
     ),
+    (
+        """CREATE TABLE task_artifacts (
+            artifact_id TEXT PRIMARY KEY,
+            scope TEXT NOT NULL DEFAULT 'task' CHECK(scope IN ('task','room_task')),
+            task_id TEXT NOT NULL, node_id TEXT NOT NULL, adapter_id TEXT NOT NULL,
+            workspace_root_real TEXT NOT NULL, rel_path TEXT NOT NULL,
+            size_bytes INTEGER NOT NULL, sha256 TEXT NOT NULL, created_at REAL NOT NULL,
+            UNIQUE(scope, task_id, rel_path)
+        )""",
+        # INTEGER PRIMARY KEY task IDs can be reused after a revoked generation is dropped.
+        """CREATE TRIGGER task_artifacts_cleanup AFTER DELETE ON tasks BEGIN
+            DELETE FROM task_artifacts WHERE scope='task' AND task_id=CAST(old.id AS TEXT);
+        END""",
+        "CREATE INDEX tasks_recent ON tasks(updated_at DESC, id DESC)",
+        "CREATE INDEX events_activity ON events(node_id, adapter_id, thread_id, node_generation, ts)",
+        """CREATE INDEX decisions_pending_thread ON decision_items(node_id, adapter_id, thread_id)
+           WHERE status='pending'""",
+    ),
 )
 
 

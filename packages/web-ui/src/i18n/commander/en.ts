@@ -1,5 +1,6 @@
 export default {
   "usageTitle": "Turns observed in this session",
+  "usageOverview": "Task digest and session usage",
   "usageLabel": "Turns today / last 7 days: {counts}",
   "usageCounts": "{today} / {week}",
   "usageToday": "Today",

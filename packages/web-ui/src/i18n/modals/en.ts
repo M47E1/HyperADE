@@ -1,4 +1,12 @@
 export default {
+  "digestProgress": "In progress or recently completed",
+  "digestStuck": "Quiet for over 2 minutes or recently aborted",
+  "digestWaiting": "Awaiting approval or a decision",
+  "digestEmpty": "No tasks",
+  "digestFailed": "Task digest unavailable.",
+  "digestUpdated": "As of {time} · Completed and aborted tasks from the last hour",
+  "digestDone": "Completed",
+  "digestAborted": "Aborted",
   "computeHint": "Connect a Colab runtime or load a local compute plugin. Cards appear only after a successful connection.",
   "loadCompute": "Load compute plugin",
   "manageAgents": "Manage agents",

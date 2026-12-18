@@ -19,6 +19,7 @@ class InboxStoreTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    @patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:9])
     def test_empty_db_v9_and_repeated_reopen(self):
         store = StateStore(self.root)
         try:
@@ -37,6 +38,7 @@ class InboxStoreTests(unittest.TestCase):
             finally:
                 store.close()
 
+    @patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:9])
     def test_v8_to_v9_upgrade_and_rollback_on_failure(self):
         # Create a v8 database first by rolling back only the v9 migration marker and table.
         base = StateStore(self.root)
