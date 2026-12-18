@@ -118,10 +118,12 @@ class BundleBudgetTests(unittest.TestCase):
             with self.subTest(name=name, size=size):
                 path = self.dist / name
                 path.write_text(str(size), encoding="ascii")
-                findings, _ = self.check()
-                self.assertEqual(len(findings), len(labels), findings)
-                for label, finding in zip(labels, findings):
-                    self.assertIn(label, finding)
+                findings, output = self.check()
+                self.assertEqual(findings, [])
+                warnings = [line for line in output.splitlines() if line.startswith("WARNING:")]
+                self.assertEqual(len(warnings), len(labels), warnings)
+                for label, warning in zip(labels, warnings):
+                    self.assertIn(label, warning)
                 path.write_text("1000", encoding="ascii")
 
     def test_missing_graph_is_not_a_smaller_budget(self):

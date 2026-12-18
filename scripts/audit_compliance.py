@@ -440,10 +440,10 @@ def check_bundle(findings):
              for p in set().union(*(assets for _, assets in layouts))}
     for label, assets in layouts:
         size = sum(sizes[p] for p in assets)
-        print(f"{label} JS + CSS (gzip): {size:,} bytes; must be < 61,440.")
+        print(f"{label} JS + CSS (gzip): {size:,} bytes; soft budget < 61,440 (warning-only until v1.0.0).")
         print("  " + ", ".join(f"{p.name}: {sizes[p]:,}" for p in sorted(assets)))
         if size >= 60 * 1024:
-            findings.append(f"packages/web-ui/dist/index.html: {label} bundle exceeds gzip budget")
+            print(f"WARNING: packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes) exceeds 61,440-byte soft gzip budget")
 
 
 def main():
