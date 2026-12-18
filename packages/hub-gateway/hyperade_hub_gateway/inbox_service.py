@@ -12,6 +12,7 @@ from hyperade_adapter_base.blocks import redact
 from hyperade_protocol import decode_json, encode_json
 from hyperade_state_store import inbox, tasks
 
+from .local import UnavailableNode
 from .remote import JSON, JSON_LIMIT, PREFIX, reply
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,7 @@ _TERMINAL = {"accept": "accepted", "decline": "declined", "cancel": "cancelled",
 _EXT_TERMINAL = {"approved": "accepted", "denied": "declined", "cancelled": "cancelled"}
 _APPROVAL_EVENTS = frozenset({"turn.approval_required", "turn.question"})
 _TURN_ENDS = frozenset({"turn.completed", "turn.failed", "turn.stopped"})
+_FINISHED = ("DONE", "ABORTED")
 
 
 def sanitize_approval_payload(payload):
@@ -134,9 +136,9 @@ def broadcast_inbox_updated(hub, count=None):
 
 def _task_run(db, key, generation):
     return db.execute(
-        """SELECT state, turn_count, turn_id, turn_seq, node_instance_id, updated_at,
+        """SELECT task_id, state, turn_count, turn_id, turn_seq, node_instance_id, updated_at,
                   approval_ids, resolved_ids, started_seq
-           FROM tasks LEFT JOIN task_runs ON task_id=id
+           FROM tasks JOIN task_runs ON task_id=id
            WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=? AND revoked=0""",
         (*key, generation),
     ).fetchone()
@@ -147,10 +149,12 @@ def _matches_run(run, payload):
         return True
     turn = payload.get("turn_id") or payload.get("turnId")
     instance = payload.get("node_instance_id")
+    seq = payload.get("turn_seq", run["turn_seq"])
     return not (
         (turn and run["turn_id"] and turn != run["turn_id"])
         or (instance and run["node_instance_id"] and instance != run["node_instance_id"])
-        or (run["turn_seq"] and payload.get("turn_seq", run["turn_seq"]) != run["turn_seq"])
+        # Native steer advances the node sequence without starting a new turn.
+        or type(seq) is not int or seq < run["turn_seq"]
         or (run["turn_count"] and payload.get("epoch", run["turn_count"]) != run["turn_count"])
     )
 
@@ -160,6 +164,15 @@ def _current_epoch(run, payload):
         return max(1, run["turn_count"])
     epoch = payload.get("epoch")
     return epoch if type(epoch) is int and epoch > 0 else 1
+
+
+def _has_prompt_content(payload):
+    # IDs, turn metadata and a method name alone cannot establish what is being approved.
+    _, _, summary, options, _ = _extract_fields(payload)
+    title = payload.get("title")
+    return bool(payload.get("filtered") or (summary and summary.strip()) or any(options)
+                or (isinstance(title, str) and title.strip())
+                or (isinstance(payload.get("tool_call"), dict) and payload["tool_call"]))
 
 
 def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
@@ -179,10 +192,26 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
     try:
         with hub.store.transaction() as db:
             run = _task_run(db, key, generation)
-            if run and (run["updated_at"] > read_started or not _matches_run(run, detail)):
+            if run and run["updated_at"] > read_started:
                 return
             epoch = _current_epoch(run, detail)
-            resolved = json.loads(run["resolved_ids"] or "[]") if run else ()
+            known = {}
+            if run and run["state"] in _FINISHED:
+                # Another Hub may have started the current turn. Retain the instance and
+                # sequence fence, but don't bind new prompts to our finished task.
+                # Reuse known epochs so repeated reads cannot resurrect settled IDs.
+                known = dict(db.execute(
+                    """SELECT request_id, MAX(epoch) FROM decision_items WHERE source='adapter'
+                       AND node_id=? AND adapter_id=? AND thread_id=? AND epoch>=? GROUP BY request_id""",
+                    (*key, epoch),
+                ))
+                epoch = max(known.values(), default=epoch) + 1
+                run = dict(run, turn_id=detail.get("turn_id") or detail.get("turnId"), turn_count=0)
+                resolved = ()
+            else:
+                resolved = json.loads(run["resolved_ids"] or "[]") if run else ()
+            if not _matches_run(run, detail):
+                return
             ids = set()
             changed = False
             complete = True
@@ -193,8 +222,9 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
                     continue
                 if req_id not in resolved:
                     ids.add(req_id)
-                    _, created = _upsert_adapter(db, key, epoch, req_id, entry)
-                    changed |= created
+                    if _has_prompt_content(entry):
+                        _, created = _upsert_adapter(db, key, known.get(req_id, epoch), req_id, entry)
+                        changed |= created
             cancelled = complete and inbox.cancel_missing_adapter(
                 db, *key, epoch, "resolved_upstream", ids, before=read_started,
             )
@@ -236,8 +266,8 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                     count = inbox.pending_count(db)
             elif kind in _TURN_ENDS:
                 turn = payload.get("turn_id") or payload.get("turnId")
-                if run and turn and turn != run["turn_id"]:
-                    return  # tasks.observe rejected an old turn rather than binding it.
+                if run is None or (turn and turn != run["turn_id"]):
+                    return  # An unbound end cannot identify a detail-only prompt's turn.
                 if inbox.cancel_missing_adapter(db, *key, epoch, kind):
                     count = inbox.pending_count(db)
             else:
@@ -376,8 +406,14 @@ def _map_adapter_decision(item, decision, answer):
     return decision
 
 
-def _adapter_terminal(item, wire, default):
+def _adapter_terminal(item, wire, decision):
+    default = _TERMINAL[decision]
     if not isinstance(wire, dict) or "optionId" not in wire:
+        if decision == "accept":
+            kinds = [o["kind"] for o in item["options"]
+                     if isinstance(o, dict) and "optionId" in o and "kind" in o]
+            if kinds and "allow_once" not in kinds:
+                raise AdapterError(403, "permanent_approval_forbidden", "No one-time approval available")
         return default
     choice = wire["optionId"]
     if item["adapter_id"] == "codex" and item["kind"] == "question" and isinstance(choice, dict):
@@ -388,7 +424,7 @@ def _adapter_terminal(item, wire, default):
     kind = option.get("kind")
     if kind in ("allow_always", "allow_forever", "always"):
         raise AdapterError(403, "permanent_approval_forbidden", "Permanent approval is forbidden")
-    return "declined" if kind in ("reject_once", "reject_always", "deny", "reject") else "accepted"
+    return "declined" if kind == "deny" or (isinstance(kind, str) and kind.startswith("reject")) else "accepted"
 
 
 def _release(hub, item, handler=None):
@@ -478,27 +514,50 @@ def _recover_adapter_prompt(db, key, generation, run, req_id):
     # Recover filtering and ACP choices from that event, never from the POST.
     rows = db.execute(
         """SELECT type, payload_json FROM events WHERE node_id=? AND adapter_id=? AND thread_id=?
-           AND node_generation=? AND seq>=? AND type IN ('turn.approval_required','thread.updated')
+           AND node_generation=? AND seq>=? AND type IN ('turn.approval_required','turn.question','thread.updated')
            ORDER BY seq DESC""",
         (*key, generation, run["started_seq"] or 0),
     )
-    prompt = {}
+    prompt = None
+    bare_event = False
+    has_list = False
     for kind, raw in rows:
-        payload = json.loads(raw)["payload"]
-        if not _matches_run(run, payload):
+        payload = json.loads(raw).get("payload")
+        if not isinstance(payload, dict) or not _matches_run(run, payload):
             continue
-        entries = (payload,) if kind == "turn.approval_required" else payload.get("pending_approvals") or ()
+        if kind == "thread.updated" and isinstance(payload.get("pending_approvals"), list):
+            has_list = True
+        entries = (payload,) if kind in _APPROVAL_EVENTS else payload.get("pending_approvals") or ()
         for entry in entries:
             if (isinstance(entry, dict) and (entry.get("request_id") or entry.get("approval_id")) == req_id
                     and _matches_run(run, entry)):
                 clean, filtered = sanitize_approval_payload(entry)
-                if filtered or kind == "turn.approval_required":
-                    return clean
+                if not _has_prompt_content(clean):
+                    if kind == "turn.approval_required" and entry.keys() <= {"request_id", "turn_id"}:
+                        bare_event = True
+                    continue
+                if filtered or kind in _APPROVAL_EVENTS:
+                    return clean, False
                 # A later thread summary may contain only the ID. Do not let it
                 # mask the original prompt's filtered flag or permission choices.
                 if not prompt:
                     prompt = clean
-    return prompt  # The retained task may outlive its event.
+    return prompt, bare_event and not has_list  # The retained task may outlive its event.
+
+
+def _legacy_stub(db, node, run, detail):
+    """Only the unadvertised local stub can acknowledge a bare event without a pending list."""
+    if (not isinstance(node, UnavailableNode) or node.adapters or not run["turn_id"]
+            or run["node_instance_id"] or run["turn_seq"] or run["started_seq"] is None):
+        return False
+    if detail is not None:
+        return detail == {"ok": True}  # A bare acknowledgement, not thread detail.
+    # Skip the read only for a confirmed pre-instance start receipt on this turn.
+    return db.execute(
+        """SELECT 1 FROM task_receipts WHERE task_id=? AND turn_count=?
+           AND turn_id=? AND node_instance_id='' AND turn_seq IS NULL""",
+        (run["task_id"], run["turn_count"], run["turn_id"]),
+    ).fetchone() is not None
 
 
 def resolve_approve_route(hub, node_id, node, target, headers, body, request, *, expected_epoch=None):
@@ -513,7 +572,7 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
     _, adapter, _, thread, _ = target.removeprefix(PREFIX + "/").split("/")
     key = node_id, adapter, unquote(thread)
 
-    def lookup():
+    def lookup(detail=None):
         with hub.lock:
             hub._ensure_node(node_id, node)
             generation = hub._node_generation(node_id)
@@ -522,32 +581,55 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
             with hub.store.transaction() as db:
                 run = _task_run(db, key, generation)
                 row = inbox.find_adapter_item(db, *key, req_id)
-                if run and (row is None or row["epoch"] != run["turn_count"]):
-                    if run["state"] == "WAITING_APPROVAL" and req_id in json.loads(run["approval_ids"]):
-                        prompt = _recover_adapter_prompt(db, key, generation, run, req_id)
-                        row, _ = _upsert_adapter(db, key, run["turn_count"], req_id, prompt)
-                    elif row is not None or run["state"] != "RUNNING":
-                        raise AdapterError(404, "not_found", "No pending approval")
-                return row
+                if not run or (row and row["epoch"] == run["turn_count"]):
+                    return row, False
+                if run["state"] in _FINISHED:
+                    if (row and row["epoch"] > run["turn_count"]) or (not row and detail is None):
+                        return row, False
+                elif run["state"] == "RUNNING" and not row:
+                    return None, False
+                elif run["state"] == "WAITING_APPROVAL" and req_id in json.loads(run["approval_ids"]):
+                    prompt, bare = _recover_adapter_prompt(db, key, generation, run, req_id)
+                    if prompt is not None:
+                        return _upsert_adapter(db, key, run["turn_count"], req_id, prompt)[0], False
+                    if bare and _legacy_stub(db, node, run, detail):
+                        return None, True
+                    if detail is None:
+                        return None, False
+                raise AdapterError(404, "not_found", "No pending approval")
 
-    row = lookup()
-    if row is None:
+    row, stub = lookup()
+    if row is None and not stub:
         # An early answer can precede SSE. Check live detail outside all locks,
         # then recheck the mirror in case an approval arrived during that read.
-        result, detail = hub.read_agent(node_id, node, target.removesuffix("/approve"))
-        if result[0] != 200:
+        detail = None
+        try:
+            result, detail = hub.read_agent(node_id, node, target.removesuffix("/approve"))
+            status = result[0]
+        except AdapterError as exc:
+            status = exc.status
+        except TimeoutError:
+            status = 504
+        except (OSError, ValueError):
+            status = 502
+        if status in (408, 504):
+            return reply({"error": "node_timeout"}, 504)
+        if status not in (200, 404):
+            return reply({"error": "request_failed"}, 502)
+        if status == 404 or detail is None:
             return reply({"error": "not_found"}, 404)
-        row = lookup()
-        if row is None:
-            if (detail is None or "pending_approvals" in detail or detail.get("id", key[2]) != key[2]
-                    or isinstance(raw_decision, dict) and "optionId" in raw_decision):
-                return reply({"error": "not_found"}, 404)
-            if sanitize_approval_payload(request)[1]:
-                return reply({"error": "filtered_decision_blocked"}, 403)
-            with hub.log.ready:
-                if hub.log.approving.count((key, req_id)) > 1:
-                    return reply({"error": "approval_in_progress"}, 409)
-            return None
+        row, _ = lookup(detail)
+        if row is None and ("pending_approvals" in detail or detail.get("id", key[2]) != key[2]):
+            return reply({"error": "not_found"}, 404)
+    if row is None:
+        if isinstance(raw_decision, dict) and "optionId" in raw_decision:
+            return reply({"error": "not_found"}, 404)
+        if sanitize_approval_payload(request)[1]:
+            return reply({"error": "filtered_decision_blocked"}, 403)
+        with hub.log.ready:
+            if hub.log.approving.count((key, req_id)) > 1:
+                return reply({"error": "approval_in_progress"}, 409)
+        return None
     return resolve_decision(
         hub, row["id"], canonical, expected_epoch=expected_epoch, raw_decision=raw_decision,
         raw_body=body, node=node, target=target, headers=headers, allow_legacy_response=True,
@@ -595,7 +677,7 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
             if existing["source"] == "adapter":
                 if raw_decision is None:
                     wire_decision = _map_adapter_decision(existing, decision, answer)
-                terminal = _adapter_terminal(existing, wire_decision, terminal)
+                terminal = _adapter_terminal(existing, wire_decision, decision)
             claimed, item = inbox.claim_resolving(db, item_id)
         if not claimed:
             return reply({"ok": True, "already_settled": True, "status": item["status"]}, 200)

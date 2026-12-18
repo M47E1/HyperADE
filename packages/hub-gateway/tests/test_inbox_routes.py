@@ -282,7 +282,8 @@ class InboxRoutesTests(unittest.TestCase):
             path = AGENT + "/threads/t1/approve"
             with patch("hyperade_hub_gateway.inbox_service.observe_published"):
                 hub._publish(approval_event("s", source={"kind": [{"token": "hidden"}]}), demo=False)
-                hub._publish(approval_event("plain"), demo=False)
+                hub._publish(dict(approval_event("plain", questions=[{"question": "Continue?"}]),
+                                  type="turn.question"), demo=False)
                 hub._publish(dict(approval_event(), type="thread.updated",
                                   payload={"pending_approvals": [{"request_id": "s"}, {"request_id": "plain"}]}),
                              demo=False)
@@ -298,12 +299,47 @@ class InboxRoutesTests(unittest.TestCase):
             node.assert_called_once()
             rows = {r["request_id"]: r for r in hub.list_inbox({"status": "all"})["items"]}
             self.assertTrue(rows["s"]["filtered"])
-            self.assertEqual(rows["plain"]["status"], "accepted")
+            self.assertEqual((rows["plain"]["kind"], rows["plain"]["status"]), ("question", "accepted"))
+
+    def test_missing_or_id_only_prompt_requires_authoritative_content(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            path = AGENT + "/threads/t1/approve"
+            hub.log.add(approval_event("only-id"))
+            with hub.store.transaction() as db:
+                # Retain the projection but not the original event, as after pruning.
+                tasks.observe(db, approval_event("pruned", title="Review"))
+            req = {"request_id": "pruned", "decision": "accept", "summary": "Untrusted"}
+            for upstream, expected in ((404, 404), (503, 502), (504, 504)):
+                node.return_value = reply({}, upstream)
+                self.api("POST", path, req, expected)
+            for detail in ({"id": "t1"}, {"pending_approvals": []},
+                           {"pending_approvals": [{"request_id": "pruned", "title": " "}]}):
+                node.return_value = reply(detail)
+                self.api("POST", path, req, 404)
+            self.assertEqual(hub.list_inbox({"status": "all"})["items"], [])
+            node.return_value = reply({"pending_approvals": [
+                {"request_id": "only-id", "title": "Enter your password"},
+                {"request_id": "pruned", "summary": "Run tests"},
+            ]})
+            blocked = self.api("POST", path, dict(req, request_id="only-id"), 403)
+            self.assertEqual(blocked["error"], "filtered_decision_blocked")
+            self.assertEqual([c.args[0] for c in node.call_args_list], ["GET"] * 7)
+            self.assertTrue(node.call_args.args[1].endswith("/threads/t1"))
+            node.reset_mock()
+            node.return_value = reply({"ok": True})
+            self.api("POST", path, req)
+            self.assertTrue(self.api("POST", path, req)["already_settled"])
+            node.assert_called_once()
+            rows = {r["request_id"]: r for r in hub.list_inbox({"status": "all"})["items"]}
+            self.assertTrue(rows["only-id"]["filtered"])
+            self.assertEqual((rows["pruned"]["summary"], rows["pruned"]["status"]), ("Run tests", "accepted"))
 
     def test_detail_repairs_filters_and_reconciles_only_explicit_pending_lists(self):
         secret = "sk-live-detail-secret"
         detail = {"id": "t/1", "pending_approvals": [
-            {"request_id": "s", "title": secret}, {"approval_id": "live"}, {"request_id": "busy"},
+            {"request_id": "s", "title": secret}, {"approval_id": "live", "title": "Check"},
+            {"request_id": "busy", "title": "Build"},
         ]}
         node = Mock(side_effect=lambda *args: reply(detail))
         with self.hub(node) as hub:
@@ -335,6 +371,76 @@ class InboxRoutesTests(unittest.TestCase):
                 self.assertEqual(inbox.get_item(db, rows["busy"]["id"])["status"], "resolving")
                 self.assertEqual(inbox.get_item(db, rows["live"]["id"])["status"], "cancelled")
 
+    def test_unbound_turn_end_leaves_detail_only_approvals_for_reconciliation(self):
+        node = Mock(return_value=reply({"turn_id": "T2", "pending_approvals": [
+            {"request_id": "new", "turn_id": "T2", "summary": "Check"},
+        ]}))
+        with self.hub(node) as hub:
+            path = AGENT + "/threads/t1"
+            self.api("GET", path)
+            for kind in ("turn.completed", "turn.failed", "turn.stopped"):
+                hub._publish(dict(approval_event(), type=kind, payload={"turn_id": "T1"}), demo=False)
+                self.assertEqual(hub.list_inbox({})["pending_count"], 1)
+            node.return_value = reply({"pending_approvals": []})
+            self.api("GET", path)
+            item, = hub.list_inbox({"status": "cancelled"})["items"]
+            self.assertEqual(item["reason"], "resolved_upstream")
+
+    def test_native_steer_accepts_newer_sequence_but_not_stale_or_foreign_detail(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            turn = {"turn_id": "T", "node_instance_id": "node", "turn_seq": 5}
+            with hub.store.transaction() as db:
+                tasks.start(db, ("local", "codex", "t1"), turn, explicit=True)
+            path = AGENT + "/threads/t1"
+            detail = dict(turn, turn_seq=6, pending_approvals=[{"request_id": "r", "title": "Check"}])
+            node.return_value = reply(detail)
+            self.api("GET", path)
+            for mismatch in ({"turn_seq": 4}, {"node_instance_id": "old"}, {"turn_id": "other"}):
+                node.return_value = reply(dict(detail, pending_approvals=[], **mismatch))
+                self.api("GET", path)
+                item, = hub.list_inbox({})["items"]
+                self.assertEqual((item["request_id"], item["epoch"]), ("r", 1))
+            node.return_value = reply(dict(detail, pending_approvals=[]))
+            self.api("GET", path)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+
+    def test_finished_local_run_allows_new_authoritative_turn_without_reopening(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for state, end in (("DONE", "turn.completed"), ("ABORTED", "turn.failed")):
+                key = ("local", "codex", state)
+                turn = {"turn_id": "T1", "node_instance_id": "node", "turn_seq": 5}
+                with hub.store.transaction() as db:
+                    tasks.start(db, key, turn, explicit=True)
+                hub._publish(dict(approval_event(thread_id=state), type=end, payload=turn), demo=False)
+                path = AGENT + "/threads/" + state
+                req = {"request_id": "new", "decision": "accept"}
+                detail = {"node_instance_id": "node", "pending_approvals": []}
+                if state == "DONE":
+                    detail["turn_seq"] = 6
+                else:
+                    detail["turn_id"] = "T2"
+                node.reset_mock(side_effect=True)
+                node.return_value = reply(detail)
+                self.api("POST", path + "/approve", req, 404)
+                node.assert_called_once()
+                detail["pending_approvals"] = [{"request_id": "secret", "title": "Enter your password"}]
+                node.return_value = reply(detail)
+                blocked = self.api("POST", path + "/approve", dict(req, request_id="secret"), 403)
+                self.assertEqual(blocked["error"], "filtered_decision_blocked")
+                detail["pending_approvals"].append({"request_id": "new", "summary": "Build"})
+                node.side_effect = [reply(detail), reply({"ok": True}), reply(detail)]
+                self.api("POST", path + "/approve", req)
+                self.api("GET", path)
+                self.assertTrue(self.api("POST", path + "/approve", req)["already_settled"])
+                self.assertEqual([c.args[0] for c in node.call_args_list], ["GET", "GET", "GET", "POST", "GET"])
+                with hub.store.transaction() as db:
+                    self.assertEqual(inbox.find_adapter_item(db, *key, "secret")["epoch"], 2)
+                    item = inbox.find_adapter_item(db, *key, "new")
+                    self.assertEqual((item["epoch"], item["status"]), (3, "accepted"))
+                    self.assertEqual(next(t for t in tasks.list_tasks(db) if t["thread_id"] == state)["state"], state)
+
     def test_turn_end_and_stale_detail_cannot_cancel_a_new_turn(self):
         node = Mock()
         with self.hub(node) as hub:
@@ -364,6 +470,28 @@ class InboxRoutesTests(unittest.TestCase):
                     for rid in ("old", "new"):
                         item = inbox.find_adapter_item(db, *key, rid)
                         self.assertEqual((item["status"], item["reason"]), ("cancelled", kind))
+
+    def test_acp_plain_accept_requires_allow_once_before_claim(self):
+        node = Mock(return_value=reply({"ok": True}))
+        options = [{"optionId": "always", "kind": "allow_always"}, {"optionId": "no", "kind": "reject_session"}]
+        with self.hub(node) as hub:
+            hub._publish(approval_event("acp", adapter_id="agy-acp", options=options), demo=False)
+            item, = hub.list_inbox({})["items"]
+            path = f"/api/inbox/{item['id']}/resolve"
+            thread = "/api/nodes/local/agents/agy-acp/threads/t1/approve"
+            with patch.object(inbox, "claim_resolving", wraps=inbox.claim_resolving) as claim:
+                for url, payload in ((path, {"decision": "accept"}),
+                                     (thread, {"request_id": "acp", "decision": "accept"}),
+                                     (thread, {"request_id": "acp", "decision": {"approved": True}})):
+                    self.assertEqual(self.api("POST", url, payload, 403)["error"], "permanent_approval_forbidden")
+                claim.assert_not_called()
+            node.assert_not_called()
+            result = self.api("POST", path, {"decision": "answer", "answer": {"optionId": "no"}})
+            self.assertEqual(result["status"], "declined")
+            hub._publish(approval_event("once", adapter_id="agy-acp",
+                                        options=options + [{"optionId": "yes", "kind": "allow_once"}]), demo=False)
+            self.api("POST", thread, {"request_id": "once", "decision": "accept"})
+            self.assertEqual(node.call_count, 2)
 
     def test_acp_option_kind_is_authoritative_on_both_routes(self):
         node = Mock(return_value=reply({"ok": True}))
