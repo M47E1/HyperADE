@@ -424,6 +424,15 @@ class _PosixPTY:
             return os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
         return self.child.poll() is not None
 
+    def _pty_sid(self):
+        with suppress(ImportError, AttributeError, OSError, struct.error):
+            import fcntl
+            import termios
+            buf = bytearray(struct.calcsize("i"))
+            fcntl.ioctl(self.master, termios.TIOCGSID, buf, True)
+            return struct.unpack("i", buf)[0]
+        return None
+
     def _groups(self):
         # start_new_session makes self.pid the SID. Refresh candidates for
         # each signal; ps supplies hints only, never authority to kill a group.
@@ -437,9 +446,10 @@ class _PosixPTY:
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
                 names = (row.split()[0] for row in snapshot.stdout.splitlines() if row.strip())
             pids.update(int(name) for name in names if name.isdigit())
+        fg = None
         with suppress(OSError):
-            pids.add(os.tcgetpgrp(self.master))
-        seen = set()
+            fg = os.tcgetpgrp(self.master)
+        seen, failure = set(), None
         for pid in pids:
             with suppress(OSError, OverflowError):
                 if pid <= 0 or os.getsid(pid) != self.pid:
@@ -448,12 +458,42 @@ class _PosixPTY:
                 group = os.getpgid(pid)
                 if group > 0 and group not in seen and os.getsid(pid) == self.pid:
                     seen.add(group)
-                    yield group
+        if fg is not None and fg > 0 and fg not in seen:
+            # tcgetpgrp returns a PGID, not a PID; a leaderless foreground group still
+            # belongs to this PTY's session when the PTY SID matches self.pid.
+            verified = False
+            different = False
+            pty_sid = self._pty_sid()
+            if isinstance(pty_sid, int):
+                verified = pty_sid == self.pid
+                different = pty_sid != self.pid
+            if not verified and not different:
+                try:
+                    sid = os.getsid(fg)
+                    verified = sid == self.pid
+                    different = sid != self.pid
+                except (OSError, OverflowError):
+                    pass
+            if verified:
+                seen.add(fg)
+            elif not different:
+                try:
+                    os.killpg(fg, 0)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    failure = exc
+                else:
+                    failure = OSError("unverified foreground process group")
+        return seen, failure
 
     def terminate(self):
         failure = None
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            for group in self._groups():
+            groups, enum_failure = self._groups()
+            if enum_failure is not None:
+                failure = enum_failure
+            for group in groups:
                 try:
                     os.killpg(group, sig)
                 except ProcessLookupError:

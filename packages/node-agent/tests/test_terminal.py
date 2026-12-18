@@ -220,6 +220,7 @@ class TerminalTests(unittest.TestCase):
         api.getpgid.side_effect = lambda pid: pid // 100 * 100
         api.read.side_effect = BlockingIOError
         backend.exited = Mock(return_value=False)
+        backend._pty_sid = Mock(return_value=None)
         # Patch only this module: never signal a host process, even on POSIX.
         fake = patch.multiple(term, os=api, sys=SimpleNamespace(platform=platform),
                               signal=SimpleNamespace(SIGTERM=15, SIGKILL=9), sleep=Mock())
@@ -261,6 +262,37 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(ps.call_count, 2)
         self.assertCountEqual([c.args for c in api.killpg.call_args_list],
                               [(100, 15), (200, 15), (100, 9), (200, 9)])
+
+    def test_leaderless_foreground_group_on_enum_failure(self):
+        def leaderless_sid(pid):
+            if pid == 100:
+                return 100
+            raise ProcessLookupError()
+
+        backend, api = self.mock_posix()
+        api.listdir.side_effect = OSError()
+        api.getsid.side_effect = leaderless_sid
+        backend._pty_sid = Mock(return_value=100)
+        self.assertEqual(backend.terminate(), 7)
+        self.assertCountEqual([c.args for c in api.killpg.call_args_list],
+                              [(100, 15), (200, 15), (100, 9), (200, 9)])
+
+        # Without tcgetsid and with a live leaderless group, fail closed instead of succeeding.
+        backend2, api2 = self.mock_posix()
+        api2.listdir.side_effect = OSError()
+        api2.getsid.side_effect = leaderless_sid
+        with self.assertRaises(OSError):
+            backend2.terminate()
+        self.assertIn((100, 15), [c.args for c in api2.killpg.call_args_list])
+        self.assertIn((100, 9), [c.args for c in api2.killpg.call_args_list])
+        self.assertNotIn((200, 15), [c.args for c in api2.killpg.call_args_list])
+
+        # When killpg(200, 0) confirms the leaderless group already exited, succeed.
+        backend3, api3 = self.mock_posix()
+        api3.listdir.side_effect = OSError()
+        api3.getsid.side_effect = leaderless_sid
+        api3.killpg.side_effect = lambda g, sig: (_ for _ in ()).throw(ProcessLookupError()) if g == 200 else None
+        self.assertEqual(backend3.terminate(), 7)
 
     def test_permission_failure_still_reaps_and_does_not_free_slot_or_abort_shutdown(self):
         backend, api = self.mock_posix()
