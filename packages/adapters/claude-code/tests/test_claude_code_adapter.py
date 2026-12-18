@@ -176,6 +176,31 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["Hello ", "world"])
 
+    def test_effort_forwarded_without_permission_overrides(self):
+        for effort in ("xhigh", "max"):
+            with self.subTest(effort=effort):
+                adapter, _, calls = self.make_fixture()
+                receipt = adapter.start_turn(TurnRequest("go", effort=effort))
+                self.events_through(adapter, "turn.completed")
+                self.assertEqual(calls[0][0][1:], ["-p", "--output-format", "stream-json", "--verbose",
+                                                  "--include-partial-messages", "--session-id", receipt["thread_id"],
+                                                  "--effort", effort])
+
+    def test_effort_rejects_option_before_spawn(self):
+        adapter, _, calls = self.make_fixture()
+        with self.assertRaises(AdapterError) as error:
+            adapter.start_turn(TurnRequest("go", effort="-bad"))
+        self.assertEqual((error.exception.status, error.exception.code), (400, "invalid_request"))
+        self.assertEqual(calls, [])
+
+    def test_interactive_approvals_are_unsupported(self):
+        adapter, _, calls = self.make_fixture()
+        self.assertIs(adapter.capabilities["approvals"], False)
+        with self.assertRaises(AdapterError) as error:
+            adapter.answer_approval("thread", "request", {"approved": True})
+        self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported"))
+        self.assertEqual(calls, [])
+
     def test_stop_using_initial_id_and_escalation(self):
         adapter, _, calls = self.make_fixture(remap_session=True, hold=True, stubborn=True)
         initial = adapter.start_turn(TurnRequest(prompt="hold"))["thread_id"]
@@ -199,7 +224,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
     def test_soft_steer_resumes_same_session_with_model_and_effort(self):
         adapter, _, calls = self.make_fixture(remap_session=True, hold=True)
         self.assertEqual(adapter.health()["steer_mode"], "restart")
-        self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high", "max"])
+        self.assertEqual(adapter.list_models()["efforts"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual(calls, [])
         first = adapter.start_turn(TurnRequest("Initial", model="opus", effort="max"))
         initial = first["thread_id"]
@@ -373,6 +398,19 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertNotEqual(initial, events[-1].thread_id)
         self.assertEqual(adapter.get_thread(initial)["id"], events[-1].thread_id)
 
+    def test_malformed_delta_does_not_displace_partial_block(self):
+        def frames(sid):
+            return [stream(sid, "content_block_delta", index=1, delta={"type": "text_delta", "text": "Hel"}),
+                    stream(sid, "content_block_delta", index=[], delta={"type": "text_delta", "text": "noise"}),
+                    stream(sid, "content_block_delta", index=0, delta=[]),
+                    assistant(sid, "m", "Hello world"), result(sid)]
+
+        adapter, _, _ = self.make_fixture(frames=frames)
+        adapter.start_turn(TurnRequest("go"))
+        events = self.events_through(adapter, "turn.completed")
+        self.assertEqual([e.payload["block"]["text"] for e in events if e.type == "turn.block"], ["Hel", "lo world"])
+        self.assertEqual(events[-1].payload["text"], "Hello world")
+
     def test_thinking_tools_and_read_only_transcript_agree(self):
         thought = {"type": "thinking", "thinking": "checking", "signature": "hidden-signature"}
         use = {"type": "tool_use", "id": "u", "name": "Edit",
@@ -396,6 +434,8 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         events = self.events_through(adapter, "turn.completed")
         payloads = [e.payload for e in events if e.type == "turn.block"]
         self.assertTrue(all(p["turn_id"] == receipt["turn_id"] for p in payloads))
+        self.assertEqual([p["block"]["kind"] for p in payloads if p["op"] == "append"],
+                         ["thinking", "thinking", "file_change", "text"])
         self.assertEqual([p["block"]["status"] for p in payloads if p["op"] == "upsert"], ["running", "ok"])
         self.assertEqual([e.payload["text"] for e in events if e.type == "turn.delta"], ["done"])
         self.assertNotIn("hidden-", str(events))
@@ -506,6 +546,21 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
                 self.assertNotIn("turn.completed", [e.type for e in events])
                 self.assertFalse(events[-1].payload["cancelled"])
                 self.assertFalse(adapter.get_thread(handle)["running"])
+
+    def test_disconnect_before_result_releases_remapped_session(self):
+        adapter, _, calls = self.make_fixture(remap_session=True, code=1, frames=lambda sid: [
+            {"type": "system", "subtype": "init", "session_id": sid},
+            {"type": "tool_use", "id": "pending", "name": "Read"}, b'{"type":"result"'])
+        initial = adapter.start_turn(TurnRequest("go"))["thread_id"]
+        events = self.events_through(adapter, "turn.failed")
+        canonical = events[-1].thread_id
+        self.assertNotEqual(initial, canonical)
+        self.assertFalse(events[-1].payload["cancelled"])
+        self.assertTrue(calls[0][2].exited.is_set())
+        self.assertFalse(adapter.get_thread(initial)["running"])
+        self.assertEqual([e.payload["block"]["status"] for e in events if e.type == "turn.block"], ["running", "error"])
+        adapter.start_turn(TurnRequest("retry", thread_id=initial))
+        self.assertEqual(calls[1][0][-2:], ["--resume", canonical])
 
     def test_exit_zero_without_result(self):
         adapter, _, _ = self.make_fixture(frames=lambda sid: [assistant(sid, "m", "via exit")])
