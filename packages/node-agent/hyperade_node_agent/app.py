@@ -269,11 +269,13 @@ class NodeApp(AgentManagement):
         except FileNotFoundError:
             self._peers = {}
         self._keys = {wire.validate_node_id(k): mesh.parse_public_key(v["public_key"]) for k, v in self._peers.items()}
+        self._ephemeral_peers = {}
         if ephemeral_peer is not None:
             # Same signer ID as Gateway._self(pairing=True); never serialize this grant in _peers.
             peer_id = "hub-" + ephemeral_peer.hex()[:24]
-            if self._keys.setdefault(peer_id, ephemeral_peer) != ephemeral_peer:
+            if peer_id in self._keys or ephemeral_peer in self._keys.values():
                 raise ValueError("Conflicting ephemeral peer")
+            self._ephemeral_peers[peer_id] = self._keys[peer_id] = ephemeral_peer
         self._peer_lock = Lock()
         self._mesh_lock = RLock()
         self._on_mutual_pair = self._on_peer_revoked = None
@@ -511,7 +513,8 @@ class NodeApp(AgentManagement):
 
     def _peer_update(self, peer):
         aid, key = peer["id"], mesh.parse_public_key(peer["public_key"])
-        if self._keys.get(aid, key) != key or any(k == key and n != aid for n, k in self._keys.items()):
+        if (aid in self._ephemeral_peers or key in self._ephemeral_peers.values()
+                or self._keys.get(aid, key) != key or any(k == key and n != aid for n, k in self._keys.items())):
             raise AdapterError(409, "peer_key_conflict", "Peer identity conflicts with a registered key")
         updated = self._peers | {aid: peer}
         raw = wire.encode_json(updated)
@@ -603,7 +606,7 @@ class NodeApp(AgentManagement):
                     session = self._sessions.get(session_id)
                     if session is None or session.peer_id != peer_id:
                         raise AdapterError(403, "forbidden", "Only the authenticated peer may revoke itself")
-                if peer_id in self._peers:
+                if peer_id not in self._ephemeral_peers and peer_id in self._peers:
                     updated = {key: peer for key, peer in self._peers.items() if key != peer_id}
                     _write_state(self._peer_path, wire.encode_json(updated))
                     self._peers = updated

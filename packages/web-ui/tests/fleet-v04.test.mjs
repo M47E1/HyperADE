@@ -71,6 +71,7 @@ test('4-tier agent density, transport tags, and TTL formatter match v0.4 contrac
   assert.equal(fleet.transportBadge(colab, false), 'COLAB');
   assert.equal(fleet.transportBadge(minimal, false), 'LAN');
   assert.equal(fleet.transportBadge(standard, false), 'TS');
+  assert.equal(fleet.transportBadge({ transport: 'ssh' }, false), 'SSH');
   assert.equal(fleet.transportBadge(heavy, true), 'LOCAL');
   const base = Date.parse('2026-12-16T06:00:00Z');
   assert.equal(fleet.formatTtl('2026-12-16T09:12:00Z', base), '剩余 3h12m');

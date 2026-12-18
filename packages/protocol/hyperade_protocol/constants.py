@@ -32,7 +32,7 @@ OUTBOX_DELETE_PATH = r"/drop/outbox/[0-9a-f]{32}"
 
 ADAPTER_IDS = get_args(BuiltinAdapterId)
 NODE_KINDS = ("host", "ephemeral", "endpoint")
-NODE_TRANSPORTS = ("loopback", "lan", "tailscale", "reverse_tunnel")
+NODE_TRANSPORTS = ("loopback", "lan", "tailscale", "reverse_tunnel", "ssh")
 SLOT_NODE_KINDS = ("host", "ephemeral", "endpoint", "all")
 EVENT_VERSION = "1b"
 LEGACY_EVENT_TYPES = (

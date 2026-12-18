@@ -9,7 +9,7 @@ BuiltinAdapterId = Literal[
 ]
 IngressMode = Literal["tailscale-direct", "cloudflare-access"]
 NodeKind = Literal["host", "ephemeral", "endpoint"]
-NodeTransport = Literal["loopback", "lan", "tailscale", "reverse_tunnel"]
+NodeTransport = Literal["loopback", "lan", "tailscale", "reverse_tunnel", "ssh"]
 SlotNodeKind = Literal["host", "ephemeral", "endpoint", "all"]
 ThreadEventType = Literal[
     "thread.updated",

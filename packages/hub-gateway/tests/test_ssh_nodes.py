@@ -5,16 +5,19 @@ import io
 import json
 import os
 import runpy
+import shlex
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing, redirect_stdout
 from dataclasses import asdict
 from pathlib import Path
-from threading import Timer
+from threading import Event, Timer
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
@@ -29,8 +32,9 @@ from hyperade_hub_gateway.remote import RemoteNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import ClientHandshake, SessionStore, format_public_key, generate_keypair, parse_public_key
-from hyperade_node_agent import NodeApp
-from test_hub_gateway import TOKEN, request, running
+from hyperade_node_agent import NodeApp, NodeServer
+from hyperade_state_store import tasks
+from test_hub_gateway import TOKEN, directory_link, request, running
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -48,7 +52,7 @@ def isolated_env(root):
 
 
 FAKE_SSH = r'''
-import io, json, os, runpy, select, shlex, socket, socketserver, sys
+import io, json, os, select, shlex, socket, socketserver, sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -69,6 +73,13 @@ if host == "locked":
 if host == "bad" or (root / "offline").exists():
     sys.exit("unreachable")
 
+if "-G" in options:
+    assert "ClearAllForwardings=yes" not in options
+    print("\nhost", host)
+    if host.endswith("forward"):
+        print("  " + host.upper() + " 127.0.0.1:9000")
+    sys.exit()
+
 if "-L" in options:
     local, port, remote, dest = options[options.index("-L") + 1].split(":")
     assert local == remote == "127.0.0.1" and "-N" in options
@@ -85,18 +96,14 @@ if "-L" in options:
         server.serve_forever()
 
 # Model how OpenSSH concatenates the remote words, not a local argv exec.
-python, *command = shlex.split(" ".join(args[cut + 2:]))
-assert python == "python3"
-if command[0] == "-c":
-    _, program, *argv = command
-    if host == "old" and "version_info" in program:
-        print((3, 8))
-        sys.exit()
-    if host == "corrupt" and "sys.stdin" in program:
-        sys.stdin = SimpleNamespace(buffer=io.BytesIO(sys.stdin.buffer.read() + b"!"))
-    sys.argv = ["-c", *argv]
-    exec(program)
-else:
+python, flag, program, *argv = shlex.split(" ".join(args[cut + 2:]))
+assert (python, flag) == ("python3", "-c") and "ClearAllForwardings=yes" in options
+if host == "old" and "version_info" in program:
+    print((3, 8))
+    sys.exit()
+if host == "corrupt" and "sys.stdin" in program:
+    sys.stdin = SimpleNamespace(buffer=io.BytesIO(sys.stdin.buffer.read() + b"!"))
+if "--ephemeral-peer" in argv:
     if host == "stall":
         (root / "starting").touch()
         sys.stdin.read()
@@ -105,9 +112,12 @@ else:
         print('{"host":"0.0.0.0","port":22}', flush=True)
         sys.stdin.read()
         sys.exit()
-    path = str(Path(command[0]).expanduser())
-    sys.argv = [path, *command[1:]]
-    runpy.run_path(path, run_name="__main__")
+    if host == "wrong-id":
+        argv[-1] = "other"
+    if host == "changed":
+        (root / ".cache" / "hyperade" / "agent" / (argv[0] + ".pyz")).write_bytes(b"changed")
+sys.argv = ["-c", *argv]
+exec(program)
 '''
 
 
@@ -121,6 +131,83 @@ def wait_until(predicate, timeout=8):
 
 
 class NodeArchiveTests(unittest.TestCase):
+    def test_posix_cache_pins_each_directory_and_rejects_foreign_owners(self):
+        # Exercise the POSIX syscalls' arguments even on the Windows runner.
+        fs = Mock(O_RDONLY=0, O_NOFOLLOW=1, O_DIRECTORY=2, O_RDWR=4, O_CREAT=8, O_EXCL=16,
+                  O_NONBLOCK=32, O_BINARY=0)
+        fs.name = "posix"
+        fs.geteuid.return_value = 17
+        directory = Mock(st_uid=17, st_mode=stat.S_IFDIR | 0o700)
+        regular = Mock(st_uid=17, st_mode=stat.S_IFREG | 0o600, st_nlink=1)
+        fs.open.side_effect = [10, 11, 12, 13, 14]
+        fs.fstat.side_effect = [directory, directory, directory, regular]
+        dest = fs.fdopen.return_value = io.BytesIO()
+        dest.fileno = lambda: 14
+        digest = hashlib.sha256(b"archive").hexdigest()
+        with patch.dict(sys.modules, os=fs), patch.object(sys, "argv", ["-c", digest]), \
+                patch.object(sys, "stdin", Mock(buffer=io.BytesIO(b"archive"))), redirect_stdout(io.StringIO()):
+            exec(ssh._UPLOAD, {})
+            for index, part in enumerate((".cache", "hyperade", "agent")):
+                fs.mkdir.assert_any_call(part, 0o700, dir_fd=10 + index)
+                fs.open.assert_any_call(part, fs.O_DIRECTORY | fs.O_NOFOLLOW, dir_fd=10 + index)
+            fs.fsync.assert_called_once_with(14)
+            tmp, target = fs.replace.call_args.args
+            fs.replace.assert_called_once_with(tmp, digest + ".pyz", src_dir_fd=13, dst_dir_fd=13)
+            self.assertTrue(fs.open.call_args.args[1] & fs.O_NOFOLLOW)
+            fs.open.side_effect = [10, 11, 12, 13]
+            fs.fstat.side_effect = [directory, directory, directory, directory]
+            fs.listdir.return_value = [target]
+            exec(ssh._CLEANUP, {})
+            fs.unlink.assert_called_with(target, dir_fd=13)
+            fs.rmdir.assert_called_once_with("agent", dir_fd=12)
+            fs.open.side_effect = [10, 11]
+            fs.fstat.side_effect = [Mock(st_uid=18)]
+            with self.assertRaises(SystemExit):
+                exec(ssh._CHECK, {})
+
+    def test_builder_excludes_private_and_indirect_sources(self):
+        builder = runpy.run_path(str(BUILDER))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for i, project in enumerate(builder["_PACKAGES"]):
+                name = "hyperade_adapter_base" if project == "adapters/base" else f"hyperade_fixture_{i}"
+                package = root / "packages" / project / name
+                package.mkdir(parents=True)
+                (package / "__init__.py").touch()
+            base = root / "packages/adapters/base/hyperade_adapter_base"
+            for name in (".env.py", ".hidden.py", "nested/data/a.py", "receipts/b.py", "x.sqlite.py", "contract.py"):
+                (base / name).parent.mkdir(parents=True, exist_ok=True)
+                (base / name).touch()
+            outside = root / "outside"
+            outside.mkdir()
+            (outside / "private.py").touch()
+            with directory_link(base / "indirect", outside):
+                data, _ = builder["build_node_pyz_bytes"](root)
+            with ZipFile(io.BytesIO(data)) as archive:
+                self.assertEqual([n for n in archive.namelist() if not n.endswith("/__init__.py")], ["__main__.py"])
+
+    def test_ephemeral_peer_id_and_key_never_become_persistent(self):
+        public = generate_keypair()[1]
+        peer = dict(id="hub-" + public.hex()[:24], public_key=format_public_key(public),
+                    name="Hub", tailscale_ip=IP, port=18089)
+        for conflict in (peer, dict(peer, id="other"), dict(peer, public_key=format_public_key(generate_keypair()[1]))):
+            with self.subTest(peer_id=conflict["id"]), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp).resolve()
+                registry = root / "peers.json"
+                with closing(NodeApp(data_dir=root, adapters={}, ephemeral_peer=public)) as app:
+                    with self.assertRaises(AdapterError):
+                        app.register_peer(conflict)
+                    app.revoke_peer(peer["id"])
+                    with self.assertRaises(AdapterError):
+                        app.register_peer(conflict)
+                    self.assertFalse(registry.exists())
+                with closing(NodeApp(data_dir=root, adapters={})) as app:
+                    self.assertTrue(app.register_peer(conflict))
+                before = registry.read_bytes()
+                with self.assertRaisesRegex(ValueError, "Conflicting ephemeral peer"):
+                    NodeApp(data_dir=root, adapters={}, ephemeral_peer=public)
+                self.assertEqual(registry.read_bytes(), before)
+
     def test_ephemeral_peer_revokes_without_persisting_or_issuing_code(self):
         seed, public = generate_keypair()
         peer = "hub-" + public.hex()[:24]
@@ -153,6 +240,7 @@ class NodeArchiveTests(unittest.TestCase):
             self.assertTrue(all(info.date_time == (2026, 1, 1, 0, 0, 0) for info in archive.infolist()))
             self.assertIn("hyperade_git_ops/__init__.py", names)
             self.assertIn("hyperade_ops_dx/handoff.py", names)
+            self.assertNotIn("hyperade_adapter_base/contract.py", names)
             for adapter in (ROOT / "packages" / "adapters").glob("*/hyperade_adapter_*"):
                 self.assertIn(adapter.name + "/__init__.py", names)
             for name in names:
@@ -167,16 +255,14 @@ class NodeArchiveTests(unittest.TestCase):
             self.assertEqual(Path(str(pyz) + ".sha256").read_text().strip(), digest)
             public = format_public_key(generate_keypair()[1])
             cmd = [*PYTHON, pyz, "--port", "0", "--data-dir", root / "node", "--parent-stdin",
-                   "--parent-stdin-grace", "0.6", "--ephemeral-peer", public]
+                   "--parent-stdin-grace", "0.1", "--ephemeral-peer", public]
             with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                   cwd=root, env=env) as child:
                 timer = Timer(15, child.kill)
                 timer.start()
                 try:
                     line = child.stdout.readline()
-                    start = time.monotonic()
                     extra, err = child.communicate(timeout=10)
-                    elapsed = time.monotonic() - start
                 finally:
                     timer.cancel()
                     if child.poll() is None:
@@ -188,14 +274,38 @@ class NodeArchiveTests(unittest.TestCase):
                 self.assertEqual((info["host"], info["node_id"]), (IP, "local"))
                 self.assertGreater(info["port"], 0)
                 parse_public_key(info["public_key"])
-                self.assertGreaterEqual(elapsed, .58)
-                self.assertLess(elapsed, 6)
             self.assertFalse((root / "node" / "peers.json").exists())
+            with socket.socket() as sock:
+                sock.bind((IP, 0))
+                port = sock.getsockname()[1]
+            bound = subprocess.run([*PYTHON, pyz, "--port", str(port), "--print-bound", "--parent-stdin",
+                                    "--data-dir", root / "node"], input=b"", capture_output=True,
+                                   check=True, env=env, cwd=root, timeout=10)
+            self.assertEqual(json.loads(bound.stdout), dict(info, port=port))
             for flag, value in [("--parent-stdin-grace", n) for n in ("-1", "nan", "inf")] + [
                     ("--ephemeral-peer", "not-a-key")]:
                 result = subprocess.run([*PYTHON, pyz, flag, value], env=env, cwd=root, timeout=5,
                                         capture_output=True, stdin=subprocess.DEVNULL)
                 self.assertEqual(result.returncode, 2)
+
+    def test_grace_waits_for_deadline_but_listener_close_cancels_it(self):
+        server = Mock(listener_closed=Event())
+        with patch("hyperade_node_agent.server.monotonic", side_effect=[0, 0, 120]), \
+                patch.object(server.listener_closed, "wait") as wait:
+            NodeServer.shutdown_after_grace(server, 120)
+            wait.assert_called_once_with(120)
+            server.shutdown.assert_called_once_with()
+        server.shutdown.reset_mock()
+        with patch.object(server.listener_closed, "wait", side_effect=lambda _: server.listener_closed.set()):
+            NodeServer.shutdown_after_grace(server, 120)
+        server.shutdown.assert_not_called()
+        server.listener_closed.clear()
+        server.last_parent_frame = 110
+        with patch("hyperade_node_agent.server.monotonic", side_effect=[0, 121, 122]), \
+                patch.object(server.listener_closed, "wait") as wait:
+            NodeServer.shutdown_after_grace(server, 120, Mock(side_effect=[False, True]))
+            wait.assert_called_once()
+            server.shutdown.assert_called_once_with()
 
     def test_config_only_literal_host_directives(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -234,7 +344,7 @@ class SshNodeTests(unittest.TestCase):
     def test_reject_injection_and_non_spec_fields_before_ssh(self):
         for key, values in {
             "host": ("", "-oProxyCommand=x", "-V", "a\n", "user name", "a;b", "x" * 254, None,
-                     "user@-V", "user:password@host"),
+                     "user@-V", "user:password@host", "other@host"),
             "user": ("-V", "-l", "a@b", "", "a b", "x" * 65, False),
             "name": ("", " ", "x" * 81, False),
             "port": (0, -1, 65536, 3.5, True, "22", None),
@@ -288,20 +398,54 @@ class SshNodeTests(unittest.TestCase):
         with self.assertRaises(AdapterError):
             self.manager.ensure_remote_pyz(HOST, data, "../invalid")
 
+    def test_remote_cache_refuses_indirect_directories_even_for_cleanup(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        marker = outside / "keep"
+        marker.touch()
+        cache = self.root / ".cache" / "hyperade"
+        cache.mkdir(parents=True)
+        with directory_link(cache / "agent", outside):
+            with self.assertRaises(AdapterError):
+                self.manager.ensure_remote_pyz(HOST, *ssh._build())
+            with self.assertRaises(AdapterError):
+                self.manager._run(HOST, ssh._CLEANUP)
+        self.assertEqual(list(outside.iterdir()), [marker])
+
+    def test_effective_config_cannot_add_forwardings(self):
+        for host in ("localforward", "remoteforward", "dynamicforward"):
+            with self.subTest(host=host), self.assertRaises(AdapterError) as error:
+                self.manager.connect(dict(HOST, host=host))
+            self.assertEqual((error.exception.code, error.exception.status), ("ssh_extra_forwarding", 400))
+            config = self.calls()[-1]
+            self.assertIn("-G", config)
+            self.assertEqual(config[-6:], ["-p", "2222", "-l", "dev", "--", host])
+        self.assertFalse(any("-L" in call or "--ephemeral-peer" in call for call in self.calls()))
+
     def test_bad_bound_is_not_registered_or_forwarded(self):
-        with self.assertRaises(AdapterError):
-            self.manager.connect(dict(HOST, host="bad-bound"))
+        for host in ("bad-bound", "wrong-id", "changed"):
+            with self.subTest(host=host), self.assertRaises(AdapterError):
+                self.manager.connect(dict(HOST, host=host))
+            self.assertEqual(self.manager._children, {})
         self.assertNotIn("box", self.hub.remote)
         self.assertFalse(self.manager.path.exists())
         self.assertFalse(any("-L" in call for call in self.calls()))
-        self.assertEqual(self.manager._children, {})
 
     def test_close_interrupts_pending_agent_startup(self):
         with ThreadPoolExecutor(max_workers=1) as pool:
             result = pool.submit(self.manager.connect, dict(HOST, host="stall"))
             self.assertTrue(wait_until((self.root / "starting").exists))
             agent, = self.manager._children
-            self.hub.close()
+            terminate, held = ssh.terminate_process, []
+
+            def check_lock(*args):
+                held.append(self.hub.lock._is_owned())
+                return terminate(*args)
+
+            with patch.object(ssh, "terminate_process", check_lock):
+                self.hub.close()
+            self.assertTrue(held)
+            self.assertFalse(any(held))
             with self.assertRaises(AdapterError):
                 result.result(timeout=2)
             self.assertIsNotNone(agent.poll())
@@ -330,7 +474,14 @@ class SshNodeTests(unittest.TestCase):
 
             self.assertEqual(send("GET", auth=False)[0], 401)
             self.assertEqual(send("GET", headers={"Forwarded": "for=client"})[0], 403)
-            self.assertEqual(send("POST", "/probe", {"host": "old"})[1]["error"], "remote_python_too_old")
+            self.assertEqual(send("POST", "/probe", {"host": "old"}), (400, {"error": "remote_python_too_old"}))
+            self.assertEqual(send("POST", body=dict(HOST, host="old")), (400, {"error": "remote_python_too_old"}))
+            self.assertEqual(send("GET", "/unknown"), (404, {"error": "not_found"}))
+            self.assertEqual(send("POST", "/unknown", {}), (404, {"error": "not_found"}))
+            self.assertEqual(send("DELETE", "/unknown")[0], 404)
+            self.assertEqual(send("GET", "/unknown/reconnect")[0], 404)
+            self.assertEqual(send("GET", "/probe")[0], 405)
+            self.assertEqual(send("DELETE", "/config-hosts")[0], 405)
             before_add = len(self.calls())
             with patch.object(ssh, "parse_ssh_config_hosts", return_value=["build-host"]):
                 self.assertEqual(send("GET", "/config-hosts"), (200, {"hosts": ["build-host"]}))
@@ -338,6 +489,8 @@ class SshNodeTests(unittest.TestCase):
             status, added = send("POST", body=dict(spec, accept_new_host_key=True))
             self.assertEqual(status, 201, added)
             self.assertEqual(added["id"], "box")
+            self.assertEqual(send("GET", "/box")[0], 405)
+            self.assertEqual(send("GET", "/box/reconnect")[0], 405)
             self.assertTrue(wait_until(lambda: self.hub.remote["box"].connected))
             self.assertEqual(send("GET")[1]["nodes"][0]["host"], "unknown")
             self.assertEqual(json.loads(read_private(self.manager.path, max_bytes=8192))["nodes"], [spec])
@@ -373,7 +526,9 @@ class SshNodeTests(unittest.TestCase):
                 self.assertEqual(argv[argv.index("--") + 1], "unknown")
                 if "-L" in argv:
                     self.assertRegex(argv[argv.index("-L") + 1], r"^127\.0\.0\.1:\d+:127\.0\.0\.1:\d+$")
-                    for key in ("ExitOnForwardFailure=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3"):
+                    self.assertNotIn("ClearAllForwardings=yes", argv)
+                    for key in ("ExitOnForwardFailure=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3",
+                                "ForwardX11=no", "Tunnel=no"):
                         self.assertIn(key, argv)
                 if "--ephemeral-peer" in argv:
                     self.assertEqual(argv[argv.index("--ephemeral-peer") + 1], format_public_key(self.hub.public))
@@ -386,7 +541,9 @@ class SshNodeTests(unittest.TestCase):
         tunnel, = [p for p in children if "-L" in p.args]
         tunnel.terminate()
         self.assertTrue(wait_until(lambda: node_id in self.hub.remote and self.hub.remote[node_id] is not original))
-        self.assertTrue(all(child.poll() is not None for child in children))
+        agent, = [p for p in children if p is not tunnel]
+        self.assertIsNone(agent.poll())
+        self.assertEqual(sum("--ephemeral-peer" in argv for argv in self.calls()), 1)
         current = tuple(self.manager._children)
         self.manager.close()
         self.assertTrue(all(child.poll() is not None for child in current))
@@ -399,6 +556,70 @@ class SshNodeTests(unittest.TestCase):
         self.hub.ssh_nodes.remove(node_id)
         self.assertTrue(list(self.root.glob(".cache/hyperade/agent/*.pyz")))
 
+    def test_stdin_loss_reuses_authenticated_agent_and_reconciles_only_its_tasks(self):
+        # Real sshd owns the agent, not the local SSH job. Give it a separate
+        # process so killing the local channel produces EOF, not an agent kill.
+        processes = ExitStack()
+        self.addCleanup(processes.close)
+
+        def start_remote(channel):
+            args = channel.args
+            remote = shlex.split(" ".join(args[args.index("--") + 2:]))
+            self.actor = processes.enter_context(subprocess.Popen(
+                [*PYTHON, "-I", *remote[1:]], cwd=self.root, env=isolated_env(self.root),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL))
+            processes.callback(self.actor.kill)
+            return ssh.SshNodeManager._bound(self.actor)
+
+        with patch.object(self.manager, "_bound", start_remote):
+            self.manager.connect(dict(HOST, host="stall"))
+        link = self.manager._links["box"]
+        first = self.hub.remote["box"]
+        with self.hub.store.transaction() as db:
+            for node in ("box", "other"):
+                tasks.start(db, (node, "codex", "thread"), {"turn_id": "one"})
+        reconciled = Event()
+        with patch.object(self.hub, "_reconcile_task", side_effect=lambda task: reconciled.set() or True) as reconcile:
+            self.actor.stdin.close()
+            link.agent.process.terminate()
+            self.assertTrue(reconciled.wait(10))
+            self.assertEqual([c.args[0]["node_id"] for c in reconcile.call_args_list], ["box"])
+            worker = self.hub._reconciler
+            self.assertIsNotNone(worker)
+            self.assertIsNotNone(link.agent.expires)
+            self.assertIsNone(self.actor.poll())
+            current = self.hub.remote["box"]
+            self.assertIsNot(first, current)
+            self.assertEqual(current.key, first.key)
+            self.assertEqual(current.request("GET", "/node/v1/drop/recent", {}, None)[0], 200)
+            reconciled.clear()
+            self.manager.reconnect("box")
+            self.assertTrue(reconciled.wait(5))
+            self.assertIs(self.hub._reconciler, worker)
+        calls = self.calls()
+        self.assertEqual(sum("--ephemeral-peer" in call for call in calls), 1)
+        forwarded = [call[call.index("-L") + 1].split(":")[-1] for call in calls if "-L" in call]
+        self.assertEqual(forwarded, [str(link.agent.port)] * 3)
+        # An unrelated retirement request cannot stop or overlap this actor.
+        with self.assertRaises(AdapterError) as busy:
+            self.manager._run(HOST, ssh._STOP, "0" * 32, "box", error="ssh_agent_busy")
+        self.assertEqual(busy.exception.code, "ssh_agent_busy")
+        self.assertIsNone(self.actor.poll())
+        self.manager.remove("box")
+        self.assertEqual(self.actor.wait(timeout=5), 0)
+
+    def test_refresh_uses_remaining_handshake_and_grace_deadline(self):
+        tunnel = Mock()
+        tunnel.poll.return_value = None
+        client = Mock(timeout=25, stopped=Event())
+        link = ssh._Link(HOST, True, agent=Mock(expires=110))
+        observed = []
+        client.refresh_adapters.side_effect = lambda: observed.append(client.timeout)
+        with patch.object(ssh, "monotonic", side_effect=[100, 101, 103, 111]), self.assertRaises(AdapterError):
+            self.manager._authenticate(link, client, tunnel)
+        self.assertEqual(observed, [7])
+        self.assertEqual(client.timeout, 25)
+
     def test_backoff_caps_and_is_cancellable(self):
         # Exercise the supervisor's retry policy without sleeping for a minute.
         link = ssh._Link(HOST, True)
@@ -409,7 +630,7 @@ class SshNodeTests(unittest.TestCase):
         write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [dict(HOST, host="old")]}).encode())
         self.manager.restore()
         self.assertTrue(self.manager._links["box"].ready.wait(5))
-        self.assertEqual(self.manager._links["box"].error, "remote_python_too_old")
+        self.assertEqual(self.manager._links["box"].error, ("remote_python_too_old", 400))
         self.manager.remove("box")
         self.assertFalse(self.manager._workers)
 

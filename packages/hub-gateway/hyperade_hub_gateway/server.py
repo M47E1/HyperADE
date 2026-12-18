@@ -44,7 +44,7 @@ from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTB
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
-from .ssh_nodes import SSH_DELETE, SSH_ROOT
+from .ssh_nodes import SSH_ROOT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
@@ -425,9 +425,10 @@ class Handler(BaseHTTPRequestHandler):
                     or self.command != "POST" and self._length()):
                 return self._deny(400, "invalid_request")
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
+            ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
-                or EXTENSION_DELETE.fullmatch(self.path) or SSH_DELETE.fullmatch(path)
+                or EXTENSION_DELETE.fullmatch(self.path) or ssh
             ):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
@@ -437,7 +438,6 @@ class Handler(BaseHTTPRequestHandler):
             git_action = GIT_ACTION_ROUTE.fullmatch(path)
             git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
             open_body = self._body(8192) if path == OPEN_WORKSPACE else None
-            ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             ssh_body = self._body(8192) if ssh and self.command == "POST" else None
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)

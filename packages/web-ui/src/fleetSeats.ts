@@ -113,10 +113,11 @@ export function isEphemeralNode(node?: Pick<FleetNodeLike, 'kind' | 'transport' 
   return Boolean(node && (node.kind === 'ephemeral' || node.transport === 'reverse_tunnel' || node.ephemeral));
 }
 
-export function transportBadge(node: Pick<FleetNodeLike, 'kind' | 'transport' | 'ephemeral'>, isLocal: boolean): 'LOCAL' | 'LAN' | 'TS' | 'COLAB' {
+export function transportBadge(node: Pick<FleetNodeLike, 'kind' | 'transport' | 'ephemeral'>, isLocal: boolean): 'LOCAL' | 'LAN' | 'TS' | 'COLAB' | 'SSH' {
   if (isEphemeralNode(node)) return 'COLAB';
   if (node.transport === 'loopback' || (!node.transport && isLocal)) return 'LOCAL';
   if (node.transport === 'lan') return 'LAN';
+  if (node.transport === 'ssh') return 'SSH';
   return 'TS';
 }
 

@@ -7,7 +7,8 @@ import socket
 from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
-from threading import BoundedSemaphore
+from threading import TIMEOUT_MAX, BoundedSemaphore
+from time import monotonic
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
@@ -131,8 +132,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._authorize(metadata_sha256=hashlib.sha256(metadata).hexdigest())
         return self.server.app.drop_chunk(sid, offset, size, _CheckedChunk(self.rfile, self.connection, size, digest))
 
-    def _stream(self, since, session_id):
+    def _stream(self, since, session_id, peer):
         app = self.server.app
+        parent = peer in getattr(app, "_ephemeral_peers", ())
 
         def revoked():
             return self.server.listener_closed.is_set() or app._sessions.get(session_id) is None
@@ -158,6 +160,8 @@ class _Handler(BaseHTTPRequestHandler):
                         {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": _node_id(app),
                          "adapter_id": "codex", "payload": {}}) + b"\n\n"
                 self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
+                if parent:
+                    self.server.last_parent_frame = monotonic()
             if revoked():
                 self.close_connection = True
             self.wfile.write(b"0\r\n\r\n")
@@ -223,7 +227,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(200, dict(app.health(), node_id=_node_id(app)))
         session_id = self.headers.get(HEADER_SESSION_ID)
         if not post and parts == ["events"] and not query.keys() - {"since"}:
-            return self._stream(number(query["since"], 20) if "since" in query else None, session_id)
+            return self._stream(number(query["since"], 20) if "since" in query else None, session_id, peer)
         return self._send(*dispatch(app, self.command, parts, query, self.headers, body,
                                     remote_peer=peer, remote_session=session_id, borrowed=self.server.borrowed))
 
@@ -260,9 +264,23 @@ class NodeServer(BorrowedListener, ThreadingHTTPServer):
         if not owns_app and (not tailnet_ipv4(host) or type(port) is not int or not 1024 <= port <= 65535):
             raise ValueError("Embedded Node requires a Tailscale IPv4 and a valid port")
         self.app, self._slots = app, BoundedSemaphore(64)
+        self.last_parent_frame = 0.0
         if ":" in host:
             self.address_family = socket.AF_INET6
         super().__init__((host, port), _Handler, borrowed=not owns_app)
+
+    def shutdown_after_grace(self, seconds, stop_requested=None):
+        deadline = monotonic() + seconds
+        while not self.listener_closed.is_set():
+            # Only the SSH wrapper permits a reattached, authenticated Hub
+            # event stream to renew the lease after the original stdin EOF.
+            if stop_requested:
+                deadline = max(deadline, self.last_parent_frame + seconds)
+            remaining = deadline - monotonic()
+            if remaining <= 0 or (stop_requested and stop_requested()):
+                self.shutdown()
+                return
+            self.listener_closed.wait(min(remaining, .25 if stop_requested else TIMEOUT_MAX))
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):

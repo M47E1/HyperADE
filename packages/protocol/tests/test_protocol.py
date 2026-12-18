@@ -193,6 +193,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(p.HEADERS["mac"], "X-HyperADE-MAC")
         self.assertEqual(get_args(p.NodeKind), p.NODE_KINDS)
         self.assertEqual(get_args(p.NodeTransport), p.NODE_TRANSPORTS)
+        self.assertIn("ssh", p.NODE_TRANSPORTS)
         self.assertEqual(get_args(p.SlotNodeKind), p.SLOT_NODE_KINDS)
 
 
@@ -319,7 +320,7 @@ class ValidationTests(unittest.TestCase):
 
     def test_rejects_invalid_persistent_node_v2_options(self):
         for patch in ({"kind": "ephemeral"}, {"kind": "all"}, {"kind": None}, {"kind": []},
-                      {"transport": "reverse_tunnel"}, {"transport": "public"}, {"transport": True},
+                      {"transport": "reverse_tunnel"}, {"transport": "ssh"}, {"transport": "public"}, {"transport": True},
                       {"capabilities": []}, {"capabilities": None}, {"capabilities": {"gpu": True}},
                       {"capabilities": {"compute": 1}}, {"capabilities": {"agents": "false"}},
                       {"capabilities": {"drop": 0}}, {"capabilities": {"telemetry": None}},

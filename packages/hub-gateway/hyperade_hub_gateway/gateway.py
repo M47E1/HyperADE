@@ -456,7 +456,7 @@ class Gateway(SetupOnboarding):
             stop.wait(0.5)
 
     def _remote_connection_changed(self, client, connected):
-        node_id = client.peer.get("route_id", client.peer["id"])
+        node_id = client.peer["id"]
         with self.lock:
             if self.demo_mode or self.closed.is_set() or client.stopped.is_set() or self.remote.get(node_id) is not client:
                 return
@@ -1097,7 +1097,6 @@ class Gateway(SetupOnboarding):
                     self._stop_host()
                     self.ephemeral.enter_demo()
                     self._reload_extensions()
-                    self.ssh_nodes.pause()
                 else:
                     self._agent_setup_cancel = Event()
                     self._reload_extensions()
@@ -1106,6 +1105,8 @@ class Gateway(SetupOnboarding):
                     self._restore_mobile()
                     self._restore_cloudflare()
                     self._start_reconciliation(pending)
+        if enabled:
+            self.ssh_nodes.pause(demo=True)
 
     @contextmanager
     def handoff_scope(self, node_id, adapter_id):

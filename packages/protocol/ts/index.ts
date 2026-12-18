@@ -27,7 +27,7 @@ export const ADAPTER_IDS = [
   "goose", "auggie", "cline", "copilot"
 ] as const;
 export const NODE_KINDS = ["host", "ephemeral", "endpoint"] as const;
-export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel"] as const;
+export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel", "ssh"] as const;
 export const SLOT_NODE_KINDS = ["host", "ephemeral", "endpoint", "all"] as const;
 export const EVENT_VERSION = "1b" as const;
 export const EVENT_TYPES = [
@@ -123,7 +123,7 @@ export type NodeConfig = {
   adapters: AdapterId[];
   drop_enabled: boolean;
   kind?: Exclude<NodeKind, "ephemeral">;
-  transport?: Exclude<NodeTransport, "reverse_tunnel">;
+  transport?: Exclude<NodeTransport, "reverse_tunnel" | "ssh">;
   capabilities?: NodeCapabilities;
 };
 
@@ -219,7 +219,7 @@ export type PairResponse = {
   error?: string;
   mutual?: boolean;
   reverse_peer?: MeshPeer;
-  transport?: Exclude<NodeTransport, "reverse_tunnel">;
+  transport?: Exclude<NodeTransport, "reverse_tunnel" | "ssh">;
 };
 
 export type HandshakeRequest = {

@@ -35,7 +35,7 @@ export interface MeshPeer {
 }
 
 export type NodeKind = 'host' | 'ephemeral' | 'endpoint';
-export type NodeTransport = 'loopback' | 'lan' | 'tailscale' | 'reverse_tunnel';
+export type NodeTransport = import('../../protocol/ts').NodeTransport;
 export interface NodeCapabilities {
   compute?: boolean;
   agents?: boolean;
