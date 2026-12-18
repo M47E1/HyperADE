@@ -33,6 +33,7 @@ from hyperade_mesh_auth import (
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_ops_dx.second_look import run_second_look
+from hyperade_ops_dx.task_handoff import project_handoff_provenance
 from hyperade_protocol import (
     ADAPTER_IDS,
     DEFAULT_ALLOWED_CIDRS,
@@ -1797,10 +1798,22 @@ class Gateway(SetupOnboarding):
             with self.lock:
                 node = self._node(node_id, False)
                 node_identity = self._node_identity(node_id, node)
+                generation = self._node_generation(node_id)  # Event key, not the connection-bound origin identity.
             if (node is None or not node_identity or isinstance(node, EphemeralNode)
                     or isinstance(node, RemoteNode) and adapter_id not in node.adapters):
                 raise AdapterError(404, "not_found", "Unknown handoff target")
-            yield node, node_identity
+            yield node, node_identity, generation
+
+    def handoff_provenance(self, node_id, node, generation, args, root_sha256):
+        try:
+            result = project_handoff_provenance(self.store, node_id, args["adapter_id"], args["thread_id"],
+                                                generation, root_sha256=root_sha256)
+        except sqlite3.Error:
+            raise AdapterError(503, "state_unavailable", "Cannot read handoff events") from None
+        with self.lock:
+            if self._node(node_id, False) is not node or self._node_generation(node_id) != generation:
+                raise AdapterError(409, "node_changed", "Handoff source is no longer active")
+        return result
 
     def _prune_handoff_origins(self, now):
         for hid in [k for k, entry in self._handoff_origins.items() if entry[5] <= now]:

@@ -36,7 +36,7 @@ from hyperade_ops_dx.export_thread import export_thread
 from hyperade_ops_dx.second_look import SECOND_LOOK_LIMIT
 from hyperade_ops_dx.task_handoff import (
     HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HandoffError,
-    MAX_HANDOFF_REQUEST_BYTES, decode_handoff_request,
+    decode_handoff_request, decode_prepared_handoff,
 )
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
@@ -1114,7 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
             args = decode_handoff_request(action, raw, hub=True)
             node_id = args.pop("node_id" if action == "prepare" else "target_node_id")
             headers = {"Content-Type": "application/json"}
-            with hub.handoff_scope(node_id, args["adapter_id"], expected_epoch=epoch) as (node, node_gen):
+            with hub.handoff_scope(node_id, args["adapter_id"], expected_epoch=epoch) as (node, node_gen, event_gen):
                 if action == "prepare":
                     headers[HANDOFF_ORIGIN_HEADER] = "1"
                 elif not args.get("use_worktree", True):
@@ -1129,17 +1129,18 @@ class Handler(BaseHTTPRequestHandler):
                 headers["Content-Length"] = str(len(body))
                 result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
                 if action == "prepare" and result[0] == 200:
-                    data = decode_json(result[2], max_bytes=MAX_HANDOFF_REQUEST_BYTES)
-                    if isinstance(data, dict):
-                        source_ws = data.pop("source_workspace_id", None)
-                        data.pop("source_root_sha256", None)
+                    try:
+                        data, source_ws, root_hash = decode_prepared_handoff(result[2])
+                        data["provenance"] = hub.handoff_provenance(node_id, node, event_gen, args, root_hash)
                         handoff = data.get("handoff")
-                        if isinstance(handoff, dict) and isinstance(source_ws, str) and source_ws:
+                        if isinstance(source_ws, str) and source_ws:
                             hub.record_handoff_origin(
                                 handoff["handoff_id"], node_id, node_gen, source_ws, node,
                                 repo_ref=handoff.get("repo_ref"), patch_sha256=handoff.get("patch_sha256"),
                             )
                         result = reply(data, 200)
+                    except ValueError:
+                        raise AdapterError(502, "invalid_node_response", "Invalid handoff") from None
             return self._send(result)
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:

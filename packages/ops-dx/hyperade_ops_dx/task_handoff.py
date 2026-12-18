@@ -4,6 +4,7 @@ from contextlib import contextmanager, suppress
 from hashlib import sha256
 import json
 import logging
+import ntpath
 import os
 from pathlib import Path
 import re
@@ -17,7 +18,7 @@ from hyperade_adapter_base.blocks import redact as redact_credentials
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import is_plain_local
 from hyperade_ops_dx.export_thread import _ARTIFACT, _PEM, _SECRET, _redact
-from hyperade_protocol import decode_json, validate_adapter_id, validate_handoff, validate_node_id
+from hyperade_protocol import decode_json, validate_adapter_id, validate_agent_event, validate_handoff, validate_node_id
 from hyperade_protocol.validation import validate_handoff_remote, validate_handoff_text
 
 try:
@@ -30,6 +31,15 @@ MAX_HANDOFF_PATCH_BYTES = 16 << 20
 MAX_HANDOFF_REQUEST_BYTES = MAX_HANDOFF_PATCH_BYTES + (256 << 10)
 HANDOFF_LIMITS = {"prepare": 256 << 10, "apply": MAX_HANDOFF_REQUEST_BYTES}
 HANDOFF_ORIGIN_HEADER = "X-HyperADE-Handoff-Origin"
+_SCAN_ROWS = 2048
+_SCAN_BYTES = 16 << 20
+_PROJECTION_LIMIT = 200
+_COMMAND_TOOLS = frozenset((
+    "run_command", "exec_command", "shell", "bash", "terminal", "test", "pytest", "unittest", "run_tests",
+    "command_execution", "commandexecution", "execute",  # Codex commandExecution and ACP execute
+))
+_VERIFICATION_NOTE = "tool_call status=ok does not prove test assertions passed"
+_HOME_TAIL = re.compile(r"""(?:"~[/\\][^"\r\n]*"|'~[/\\][^'\r\n]*'|~[/\\][^\s"'<>|;,)\]}]*)""")
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
 _URL_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
@@ -207,6 +217,99 @@ def _check_name(name):
     return name
 
 
+def _project_file(path, root_sha256):
+    """Only relativize an absolute path under the Node-confirmed checkout, never the Hub's cwd."""
+    path = path.replace("\\", "/")
+    if len(path) > 4096 or path.startswith("//") or is_sensitive_path is None:
+        return None
+    windows = re.match(r"^[A-Za-z]:/", path)
+    if windows or path.startswith("/"):
+        parts = path.split("/")
+        if not root_sha256 or ".." in parts or is_sensitive_path(path) or any(map(sensitive_segment, parts)):
+            return None
+        # Match prepare_handoff's root digest in one pass, without resolving remote paths on the Hub.
+        digest = sha256()
+        for i, part in enumerate(parts[:-1]):
+            if i:
+                digest.update(b"\\" if windows else b"/")
+            digest.update((ntpath.normcase(part) if windows else part).encode())
+            if i and digest.hexdigest() == root_sha256:
+                path = "/".join(parts[i + 1:])
+                break
+        else:
+            return None
+    name = path.removeprefix("./")
+    with suppress(HandoffError):
+        if _clean(name) == name:
+            return _check_name(name)
+    return None
+
+
+def _project_text(value):
+    # _clean applies _redact, which can leave a home-relative suffix. Don't export that suffix either.
+    return _HOME_TAIL.sub("<path>", _clean(value))[:512]
+
+
+def _handoff_window(store, node_id, adapter_id, thread_id, generation):
+    """Snapshot the newest matching Hub rows. Non-block events count only towards the range."""
+    rows = []
+    remaining = _SCAN_BYTES
+    with store.transaction() as db:
+        for seq, raw in db.execute(
+            """SELECT seq, CASE WHEN type='turn.block' THEN CAST(payload_json AS BLOB) END
+               FROM events WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=?
+               AND local_only=0 ORDER BY seq DESC LIMIT ?""",
+            (node_id, adapter_id, thread_id, generation, _SCAN_ROWS),
+        ):
+            remaining -= len(raw or b"")
+            if remaining < 0:
+                break
+            rows.append((seq, raw))
+    return rows
+
+
+def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_generation, *, root_sha256=None):
+    """Hub-only evidence, never part of the v1 handoff or the receiving agent's prompt."""
+    result = dict(from_seq=None, to_seq=None, files=[], verifications=[])
+    if store is None or node_generation is None:
+        return result
+    rows = _handoff_window(store, node_id, adapter_id, thread_id, node_generation)
+    if not rows:
+        return result
+    result.update(from_seq=rows[-1][0], to_seq=rows[0][0])
+    files, calls = {}, set()
+    checks = result["verifications"]
+    # Newest first: later upserts (including errors) supersede earlier statuses within a turn.
+    for seq, raw in rows:
+        if raw is None:
+            continue
+        try:
+            event = decode_json(raw)
+            if not isinstance(event, dict) or event.get("type") != "turn.block":
+                continue
+            payload = validate_agent_event(dict(event, seq=seq))["payload"]
+        except ValueError:
+            continue
+        block = payload["block"]
+        if block["kind"] == "file_change" and len(files) < _PROJECTION_LIMIT:
+            path = _project_file(block["path"], root_sha256)
+            if path:
+                files.setdefault(path, block["status"])
+        elif block["kind"] == "tool_call" and len(checks) < _PROJECTION_LIMIT:
+            key = payload["turn_id"], block["call_id"]
+            if key in calls:
+                continue
+            calls.add(key)
+            if block["status"] != "ok" or block["name"].lower() not in _COMMAND_TOOLS:
+                continue
+            checks.append(dict(call_id=_project_text(block["call_id"]), name=_project_text(block["name"]),
+                               status=block["status"], summary=_project_text(block.get("summary", "")),
+                               note=_VERIFICATION_NOTE))
+    result["files"] = [dict(path=path, status=files[path]) for path in reversed(files)]
+    checks.reverse()
+    return result
+
+
 def _headers(patch):
     # A removed "-- option" or an added "++ counter" is not a file header.
     # Walk lines lazily rather than expanding a many-line 16 MiB patch into a list.
@@ -363,6 +466,16 @@ def decode_handoff_request(action, body, *, hub=False):
         if hub:
             validate_handoff(args["handoff"])
     return args
+
+
+def decode_prepared_handoff(body):
+    """Keep Node-only origin metadata separate; a Node cannot supply Hub evidence."""
+    data = decode_json(body, max_bytes=MAX_HANDOFF_REQUEST_BYTES)
+    if not isinstance(data, dict):
+        raise ValueError("Expected handoff response")
+    result = dict(handoff=validate_handoff(data.get("handoff")), patch=data.get("patch"),
+                  warnings=data.get("warnings", []))
+    return result, data.get("source_workspace_id"), data.get("source_root_sha256")
 
 
 def _repository(root):

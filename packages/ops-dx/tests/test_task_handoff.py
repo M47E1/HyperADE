@@ -13,12 +13,12 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from hyperade_adapter_base import AdapterError, EventHub
+from hyperade_adapter_base import AdapterError, EventHub, utc_now
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_git_ops.runner import Git
 from hyperade_hub_gateway.gateway import Gateway
-from hyperade_hub_gateway.local import EmbeddedNode
-from hyperade_hub_gateway.remote import RemoteNode
+from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode
+from hyperade_hub_gateway.remote import RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_node_agent import NodeApp, NodeServer
@@ -188,8 +188,176 @@ class FakeAdapter:
         return dict(thread_id="new", turn_id="turn", accepted=True)
 
 
+class HubHTTP:
+    def serve(self, server):
+        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def http(self, action, payload, status, *, headers=None, length=None, port=None):
+        conn = HTTPConnection("127.0.0.1", port or self.port, timeout=45)
+        path = ("/node/v1/" if port else "/api/") + action
+        values = {"Content-Type": "application/json"} | ({HEADER_TOKEN: self.token} if headers is None else headers)
+        if length:
+            values["Content-Length"] = str(length)
+        try:
+            conn.request("POST", path, encode_json(payload), values)
+            with conn.getresponse() as response:
+                raw = response.read()
+                self.assertEqual(response.status, status, raw[:250])
+                return json.loads(raw)
+        finally:
+            conn.close()
+
+
+class HandoffProjection(HubHTTP, unittest.TestCase):
+    """Real Hub HTTP and durable event log, with a v1-only source Node."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        with patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError):
+            self.hub = Gateway(data_dir=temp.name, local_node=UnavailableNode())
+        self.peer = Mock(spec=RemoteNode, peer={"public_key": "peer-key"}, adapters={"source": {}})
+        self.hub.remote["desk"] = self.peer
+        self.hub._mesh_generations["desk"] = "live"
+        self.token = os.urandom(32).hex()
+        self.port = self.serve(GatewayServer(("127.0.0.1", 0), self.hub, token=self.token))
+
+    def prepare(self, status=200, **fields):
+        self.peer.request.return_value = reply(dict(handoff=record(), patch=None, warnings=[]) | fields)
+        return self.http("handoff/prepare", PREPARE | dict(node_id="desk", include_patch=False), status)
+
+    def emit(self, block=None, *, generation="live", turn="a", **fields):
+        payload = dict(turn_id=turn)
+        if block:
+            payload.update(block=block, op="upsert" if block["kind"] == "tool_call" else "append")
+        event = dict(type="turn.block", ts=utc_now(), node_id="desk", adapter_id="source",
+                     thread_id="one", payload=payload) | fields
+        self.assertTrue(self.hub.log.add(event, node_generation=generation))
+        return self.hub.log.cursor()
+
+    def test_v1_envelope_empty_projection_and_strict_apply(self):
+        data = self.prepare()
+        self.assertEqual(set(data), {"handoff", "patch", "warnings", "provenance"})
+        self.assertEqual(data["provenance"], dict(from_seq=None, to_seq=None, files=[], verifications=[]))
+        handoff = data["handoff"]
+        self.assertEqual(validate_handoff(handoff), record())
+        for key in (None, "repo_ref", "source_summary"):
+            schema = Contract.schema["properties"][key] if key else Contract.schema
+            obj = handoff[key] if key else handoff
+            self.assertFalse(schema["additionalProperties"])
+            self.assertEqual(set(schema["properties"]), obj.keys())
+        # The v1 client forwards just handoff/patch. A projection in the closed body is never legal.
+        self.hub.local.request = Mock(return_value=reply(dict(thread_id="new")))
+        args = TARGET | dict(target_node_id="local", handoff=handoff, patch=data["patch"])
+        self.http("handoff/apply", args, 200)
+        forwarded = json.loads(self.hub.local.request.call_args.args[3])
+        self.assertNotIn("provenance", forwarded)
+        self.assertEqual(forwarded["handoff"], record())
+        invalid = handoff | dict(provenance=data["provenance"])
+        self.http("handoff/apply", args | dict(handoff=invalid), 400)
+        self.hub.local.request.assert_called_once()
+        self.prepare(502, handoff=invalid)
+
+    def test_scoped_blocks_redaction_and_latest_status(self):
+        changed = dict(kind="file_change", path="src/a.py", status="A")
+        tool = dict(kind="tool_call", name="commandExecution", call_id="c1", status="ok")
+        foreign = changed | dict(path="foreign.py")
+        self.emit(foreign, node_id="other")
+        self.emit(foreign, generation="")
+        start = self.emit(type="turn.started")
+        self.emit(changed)
+        self.emit(changed | dict(path=r"src\a.py", status="M", additions=3))
+        self.emit(tool | dict(status="running"))
+        summary = f'pytest APP_TOKEN=do-not-share "{HOME}/my private/file.key" {WIN_HOME} /srv/private/file'
+        self.emit(tool | dict(summary=summary, duration_ms=7, output="raw-output", truncated=True))
+        self.emit(tool | dict(call_id="c2", name="Bash", summary="x" * 600))
+        self.emit(tool | dict(call_id="c3", name="execute"))
+        self.emit(tool | dict(call_id="c4", name="Read", summary="pytest passed; exit_code=0"))
+        self.emit(tool | dict(call_id="c5", status="running"))
+        self.emit(tool | dict(call_id="c6"))
+        self.emit(tool | dict(call_id="c6", status="error"))
+        self.emit(tool | dict(call_id="c7", name="test_helper"))
+        self.emit(tool | dict(call_id="c8", command="unstructured", exit_code=0))
+        self.emit(tool | dict(name="run_command"), turn="b")
+        self.emit(dict(kind="text", text="run_command pytest passed"))
+        end = self.emit(type="turn.completed")
+        self.emit(foreign, thread_id="other")
+        self.emit(foreign, adapter_id="other")
+        self.emit(tool | dict(call_id="other"), generation="retired")
+        evidence = self.prepare(provenance={"forged": True})["provenance"]
+        self.assertEqual(evidence, self.prepare()["provenance"])
+        self.assertEqual((evidence["from_seq"], evidence["to_seq"]), (start, end))
+        self.assertEqual(evidence["files"], [dict(path="src/a.py", status="M")])
+        checks = evidence["verifications"]
+        self.assertEqual([(c["call_id"], c["name"]) for c in checks],
+                         [("c1", "commandExecution"), ("c2", "Bash"), ("c3", "execute"), ("c1", "run_command")])
+        for check in checks:
+            self.assertEqual(set(check), {"call_id", "name", "status", "summary", "note"})
+            self.assertEqual(check["status"], "ok")
+            self.assertEqual(check["note"], "tool_call status=ok does not prove test assertions passed")
+        self.assertIn("[REDACTED]", checks[0]["summary"])
+        self.assertNotRegex(str(evidence), r"do-not-share|RemoteName|my private|file\.key|/srv/private|raw-output|forged")
+        self.assertEqual(checks[1]["summary"], "x" * 512)
+
+    def test_local_empty_generation_is_an_exact_key(self):
+        names = ["exec_command", "shell", "terminal", "test", "unittest", "run_tests", "command_execution"]
+        tool = dict(kind="tool_call", status="ok")
+        self.emit(tool | dict(call_id="stale", name="test"), node_id="local", generation="old")
+        for name in names:
+            self.emit(tool | dict(call_id=name, name=name), node_id="local", generation="")
+        self.hub.local.request = Mock(return_value=reply(dict(handoff=record(), patch=None, warnings=[])))
+        data = self.http("handoff/prepare", PREPARE | dict(node_id="local", include_patch=False), 200)
+        evidence = data["provenance"]
+        self.assertEqual(evidence["from_seq"], 2)
+        self.assertEqual([v["name"] for v in evidence["verifications"]], names)
+
+    def test_only_safe_relative_or_digest_bound_files(self):
+        paths = (".env", "sub/.env.local", r"sub\TLS.KEY", "secrets.json", "Nodes.json", "id_rsa.pub",
+                 ".ssh/item", "state.db.old", "../unsafe", "sub/../unsafe", "//server/share/name",
+                 "/srv/other/file", HOME + "/.env", HOME + "/my dir/a.py", WIN_HOME + r"\src\b.py")
+        for path in paths:
+            self.emit(dict(kind="file_change", path=path, status="R"))
+        self.assertEqual(self.prepare()["provenance"]["files"], [])
+        for root, expected in ((HOME, "my dir/a.py"), (WIN_HOME.lower(), "src/b.py")):
+            result = self.prepare(source_workspace_id="opaque", source_root_sha256=sha256(root.encode()).hexdigest())
+            self.assertEqual(result["provenance"]["files"], [dict(path=expected, status="R")])
+            self.assertNotRegex(str(result), "RemoteName|source_workspace_id|source_root_sha256")
+
+    def test_output_limits_and_scan_window(self):
+        for i in range(205):
+            self.emit(dict(kind="file_change", path=f"{i}.py", status="D"))
+            self.emit(dict(kind="tool_call", call_id=str(i), name="pytest", status="ok"))
+        evidence = self.prepare()["provenance"]
+        self.assertEqual((evidence["from_seq"], evidence["to_seq"]), (1, 410))
+        self.assertEqual([f["path"] for f in evidence["files"]], [f"{i}.py" for i in range(5, 205)])
+        self.assertEqual([v["call_id"] for v in evidence["verifications"]], [str(i) for i in range(5, 205)])
+        self.emit(type="turn.completed", generation="old")
+        with patch("hyperade_ops_dx.task_handoff._SCAN_ROWS", 2):
+            recent = self.prepare()["provenance"]
+        self.assertEqual((recent["from_seq"], recent["to_seq"]), (409, 410))
+        self.assertEqual(recent["files"], evidence["files"][-1:])
+        self.assertEqual(recent["verifications"], evidence["verifications"][-1:])
+        end = self.emit(type="turn.completed")
+        with patch("hyperade_ops_dx.task_handoff._SCAN_BYTES", 1):
+            self.assertEqual(self.prepare()["provenance"],
+                             dict(from_seq=end, to_seq=end, files=[], verifications=[]))
+
+    def test_generation_replaced_during_prepare(self):
+        def replace(*_):
+            self.hub._ensure_mesh_generation("desk", force_new=True)
+            return reply(dict(handoff=record(), patch=None, warnings=[]))
+
+        self.peer.request.side_effect = replace
+        self.assertEqual(self.prepare(409)["error"], "node_changed")
+
+
 @unittest.skipUnless(shutil.which("git"), "Git required")
-class TaskRelay(unittest.TestCase):
+class TaskRelay(HubHTTP, unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -450,34 +618,11 @@ class TaskRelay(unittest.TestCase):
         self.call("apply", TARGET | dict(handoff=args["handoff"]))
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
 
-    def serve(self, server):
-        thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
-        thread.start()
-        self.addCleanup(thread.join, 2)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server.server_port
-
     def hub(self):
         hub = Gateway(data_dir=self.root / "hub", local_node=EmbeddedNode(self.target))
         self.token = os.urandom(32).hex()
         self.port = self.serve(GatewayServer(("127.0.0.1", 0), hub, token=self.token))
         return hub
-
-    def http(self, action, payload, status, *, headers=None, length=None, port=None):
-        conn = HTTPConnection("127.0.0.1", port or self.port, timeout=45)
-        path = ("/node/v1/" if port else "/api/") + action
-        values = {"Content-Type": "application/json"} | ({HEADER_TOKEN: self.token} if headers is None else headers)
-        if length:
-            values["Content-Length"] = str(length)
-        try:
-            conn.request("POST", path, encode_json(payload), values)
-            with conn.getresponse() as response:
-                raw = response.read()
-                self.assertEqual(response.status, status, raw[:250])
-                return json.loads(raw)
-        finally:
-            conn.close()
 
     def test_owner_and_route_specific_limits(self):
         hub = self.hub()
@@ -557,6 +702,7 @@ class TaskRelay(unittest.TestCase):
         self.assertNotIn("source_workspace_id", prepared)
         self.assertGreater(prepared["handoff"]["patch_bytes"], 4 << 20)
         prepared.pop("warnings")
+        prepared.pop("provenance")
         local = prepared | TARGET | dict(target_node_id="target")
         self.assertEqual(self.http("handoff/apply", local | dict(use_worktree=False), 409)["error"],
                          "worktree_isolation_required")
@@ -628,6 +774,7 @@ class TaskRelay(unittest.TestCase):
         self.assertNotIn("source_workspace_id", prep)
         self.assertNotIn("source_root_sha256", prep)
         prep.pop("warnings")
+        prep.pop("provenance")
         other_ws = prep | dict(target_node_id="target", adapter_id="target", workspace_id="other", use_worktree=False)
         self.assertEqual(self.http("handoff/apply", other_ws, 409)["error"], "worktree_isolation_required")
         same = prep | dict(target_node_id="target", adapter_id="target", workspace_id="dst", use_worktree=False)
@@ -675,6 +822,7 @@ class TaskRelay(unittest.TestCase):
         p2 = self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="one",
                                                done_items=["ok"], next_step="go", include_patch=False), 200)
         p2.pop("warnings")
+        p2.pop("provenance")
         self.assertEqual(self.http("handoff/apply",
                                    p2 | dict(target_node_id="target", adapter_id="alt",
                                              workspace_id="dst", use_worktree=False), 409)["error"],
