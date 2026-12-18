@@ -3,15 +3,23 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Recover the original v0.5.0 build without moving its annotated tag.
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
   windows-portable:
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.5.0' || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'c09e590de8e90a038fce751a277fdc2c87009089' || '' }}
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -111,7 +119,7 @@ jobs:
       - name: Build Windows installers and verify release assets
         shell: pwsh
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           if ($tag -cnotmatch '\Av[A-Za-z0-9._+-]+\z' -or $tag.EndsWith('.')) { throw 'Invalid release tag.' }
           $version = $tag.Substring(1)
           $stable = [regex]::Match($version, '\A(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')
@@ -136,7 +144,7 @@ jobs:
                 throw "$variant package versions do not match ${tag}: shell=$shellVersion hub=$hubVersion"
               }
             }
-            & $iscc "--define=Variant=$variant" "--define=AppVersion=$version" scripts/installer.iss | Out-Host
+            & $iscc "/DVariant=$variant" "/DAppVersion=$version" scripts/installer.iss | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "$variant installer compilation failed." }
             $name = "HyperADE-$version-win-x64-$variant-Setup.exe"
             $built = Get-Item -LiteralPath "dist/installer/$name"
@@ -181,7 +189,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $version = $tag.Substring(1)
           $assets = @(
             "HyperADE-$tag-win-x64-full.zip"
@@ -198,6 +206,12 @@ jobs:
           }
           if (((Get-Content -LiteralPath SHA256SUMS.txt) -join "`n") -cne ($expected -join "`n")) {
             throw 'Release assets no longer match SHA256SUMS.txt.'
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $tagObject = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha
+            if ($LASTEXITCODE -ne 0 -or $tagObject -cne 'a3532af39df3b96be82db313ebf6d1b6388ebd5c') {
+              throw 'Original v0.5.0 tag missing or changed.'
+            }
           }
           gh release create $tag --verify-tag --generate-notes @assets SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw 'GitHub Release upload failed.' }
