@@ -545,7 +545,8 @@ class Handler(BaseHTTPRequestHandler):
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             made = MADE_ROUTE.fullmatch(path)
-            if made and (tunnel or peer is None or not self._primary_local(peer) or self._one("Authorization")):
+            if made and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()
+                         or self._one("Authorization")):
                 self._drain_reject()
                 return self._deny(403, "forbidden")
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
@@ -642,9 +643,11 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if made:
-                if not loop or scoped is not None:
+                if not loop or scoped is not None or self._mobile():
+                    self._drain_reject()
                     return self._deny(403, "forbidden")
                 if url.query:
+                    self._drain_reject()
                     return self._deny(400, "invalid_request")
                 return self._send(handle_made(self, hub, made, epoch=epoch))
             if open_body is not None:

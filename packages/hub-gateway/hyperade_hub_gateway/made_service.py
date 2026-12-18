@@ -84,7 +84,9 @@ def _item(items, artifact_id):
     raise AdapterError(404, "not_found", "Unknown task artifact")
 
 
-def _serve(hub, task_id, artifact_id, paths):
+def _load_local_task(hub, task_id):
+    if hub.demo_mode or hub.store is None:
+        raise AdapterError(403, "forbidden", "Artifacts are disabled in demo mode")
     with hub.store.transaction() as db:
         task = made.task(db, task_id)
     if task is None:
@@ -93,6 +95,11 @@ def _serve(hub, task_id, artifact_id, paths):
     if (not isinstance(local, EmbeddedNode) or task["node_id"] != hub.local_id
             or task["node_generation"] or local.node_id != hub.local_id):
         raise AdapterError(403, "local_task_only", "Expected a local task")
+    return task, local
+
+
+def _serve(hub, task_id, artifact_id, paths):
+    task, local = _load_local_task(hub, task_id)
 
     root = _workspace(local, task)
     binding = made.Binding(task_id, task["node_id"], task["adapter_id"], str(root))
@@ -134,8 +141,21 @@ def _serve(hub, task_id, artifact_id, paths):
 def handle_made(handler, hub, match, *, epoch):
     task_id, artifact_id = match.groups()
     if handler.command != "GET" and (handler.command != "POST" or artifact_id):
+        if handler.command == "POST":
+            handler._drain_reject()
         raise AdapterError(405, "method_not_allowed", "Invalid artifact method")
-    paths = _paths(handler) if handler.command == "POST" else None
+    if handler.command == "POST":
+        # Check task existence, revocation, and local ownership before reading the body
+        # so oversized requests on remote/revoked/demo tasks get 403/404 instead of 413.
+        try:
+            with hub.write_scope(expected_epoch=epoch):
+                _load_local_task(hub, task_id)
+        except AdapterError:
+            handler._drain_reject()
+            raise
+        paths = _paths(handler)
+    else:
+        paths = None
     with hub.write_scope(expected_epoch=epoch):
         try:
             return _serve(hub, task_id, artifact_id, paths)

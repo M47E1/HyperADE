@@ -235,12 +235,20 @@ class MadeRoutesTests(TaskRoutes):
             route = f"/api/tasks/{tid}/made"
             self.api("GET", route, status=403)
             self.api("POST", route, {"paths": [self.file.name]}, 403)
+        oversized = {"paths": ["x" * 16384]}
+        self.api("POST", f"/api/tasks/{remote}/made", oversized, 403)
+        for body in ({}, {"paths": []}, {"paths": ["x"] * 13}, {"paths": "x"}, {"paths": [None]},
+                     {"paths": ["result.txt"], "workspace_id": "ws"}):
+            self.api("POST", self.route, body, 400)
+        self.api("POST", self.route, b"{}", 415)
+        self.api("POST", self.route, oversized, 413)
         url = self.download()
         with self.hub.store.transaction() as db:
             tasks.revoke_node(db, "local")
         self.api("GET", url, status=404)
         self.api("GET", self.route, status=404)
         self.register(self.file.name, status=404)
+        self.api("POST", self.route, oversized, 404)
 
 
 class TaskAccessTests(TaskRoutes):
@@ -250,17 +258,14 @@ class TaskAccessTests(TaskRoutes):
         return UnavailableNode()
 
     def test_request_shape_and_url_validation_before_file_access(self):
-        for body in ({}, {"paths": []}, {"paths": ["x"] * 13}, {"paths": "x"}, {"paths": [None]},
-                     {"paths": ["result.txt"], "workspace_id": "ws"}):
-            self.api("POST", self.route, body, 400)
-        self.api("POST", self.route, b"{}", 415)
-        self.api("POST", self.route, {"paths": ["x" * 16384]}, 413)
         self.api("POST", self.route + "?unsafe=1", {"paths": ["result.txt"]}, 400)
         for invalid in ("%2e%2e", "%2F", "%5C", "%252F", "a%00b"):
             self.api("GET", f"/api/tasks/{invalid}/made", status=400)
         self.api("GET", "/api/tasks/1e0/made", status=404)
+        self.api("POST", "/api/tasks/1e0/made", {"paths": ["x" * 16384]}, 404)
         self.api("GET", self.route, status=403)
         self.register("result.txt", status=403)
+        self.api("POST", self.route, {"paths": ["x" * 16384]}, 403)
 
     @patch("hyperade_hub_gateway.server.handle_made", side_effect=AssertionError)
     def test_auth_loopback_only_including_tunnel_and_demo(self, handler):
@@ -271,8 +276,12 @@ class TaskAccessTests(TaskRoutes):
             self.api(method, route, body, 401, auth=False)
             self.api(method, route, body, 403, headers={"Authorization": "Bearer scoped"})
             self.api(method, route, body, 403, server=tunnel, auth=False, headers={"Host": tunnel.tunnel_host})
+            with patch.object(Handler, "_mobile", return_value=True):
+                self.api(method, route, body, 403)
             with patch.object(Handler, "_ingress", return_value=ip_address("100.64.0.2")):
                 self.api(method, route, body, 403)
+        with patch.object(Handler, "_mobile", return_value=True):
+            self.api("POST", self.route, {"paths": ["x" * 16384]}, 403)
         self.hub.toggle_demo(True)
         for method, route, body in calls:
             self.api(method, route, body, 403)
