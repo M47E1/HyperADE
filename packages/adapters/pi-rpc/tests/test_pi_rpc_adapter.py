@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from adapter_fixtures import PipeProcess, until, write_json
 from hyperade_adapter_base import AdapterContractMixin, TurnRequest
@@ -15,7 +16,7 @@ class Peer:
         self.calls, self.children = [], []
         self.model = {"id": "test", "provider": "fixture", "name": "Fixture Model", "reasoning": True}
         self.hold = self.confirm = False
-        self.reject = None
+        self.reject = self.defer = None
         self.file = root / "session.jsonl"
         self.file.touch()
 
@@ -26,48 +27,234 @@ class Peer:
     def run(self, src, out, stop):
         def emit(kind, **fields):
             write_json(out, type=kind, **fields)
+        session = self.file
         for raw in src:
             msg = json.loads(raw)
+            hold, confirm = self.hold, self.confirm
             self.calls.append(msg)
             cmd, rid = msg["type"], msg["id"]
-            if cmd == "extension_ui_response":
+            if cmd in ("extension_ui_response", self.defer):
                 continue
             if cmd == self.reject:
                 emit("response", id=rid, command=cmd, success=False, error="fixture rejected")
                 continue
             data = {}
-            if cmd == "get_state":
-                data = {"model": self.model, "thinkingLevel": "low", "sessionFile": str(self.file)}
+            if cmd == "switch_session":
+                session = msg["sessionPath"]
+            elif cmd == "get_state":
+                data = {"model": self.model, "thinkingLevel": "low", "sessionFile": str(session) if session else None}
             elif cmd == "get_available_models":
                 data = {"models": [self.model]}
             emit("response", id=rid, command=cmd, success=True, data=data)
             if cmd == "prompt":
                 emit("message_update", assistantMessageEvent={"type": "text_delta", "delta": "Reply"})
-                if self.confirm:
+                if confirm:
                     emit("extension_ui_request", id="select", method="select", options=["a"])
                     emit("extension_ui_request", id="approve", method="confirm", message="Proceed?")
-                if not self.hold:
+                if not hold:
                     emit("agent_end", messages=[])
             if cmd == "abort":
                 emit("agent_end", messages=[])
 
 
 class PiTests(AdapterContractMixin, unittest.TestCase):
-    def make_adapter(self):
+    def make_adapter(self, **options):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
         self.peer = Peer(self.root)
-        return self.adapter()
+        return self.adapter(**options)
 
-    def adapter(self):
+    def adapter(self, **options):
         return PiRpcAdapter(cli_path=str(Path(sys.executable).resolve()), spawn=self.peer.spawn, data_dir=self.root / "threads",
-                            workspace_roots=[self.root], timeout=2)
+                            workspace_roots=[self.root], timeout=2, **options)
+
+    def _limited(self, **options):
+        adapter = self.make_adapter(**options)
+        self.addCleanup(adapter.close)
+        return adapter
+
+    def _complete(self, adapter, tid=None):
+        tid = adapter.start_turn(TurnRequest("Turn", thread_id=tid))["thread_id"]
+        until(lambda: not adapter.get_thread(tid)["running"])
+        return tid
 
     def _wire_adapter(self):
         adapter = self._contract_adapter()
         adapter.list_workspaces = lambda: [{"id": "fixture", "path": str(self.root)}]
         return adapter
+
+    def test_idle_limits_validation(self):
+        adapter = self._contract_adapter()
+        self.assertEqual((adapter.max_idle_sessions, adapter.idle_ttl_seconds), (4, 300.0))
+        for key, values in (("max_idle_sessions", (-1, False, 1.0, None)),
+                            ("idle_ttl_seconds", (-1, True, "1", float("nan"), float("inf")))):
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.adapter(**{key: value})
+
+    def test_lru_on_equal_ticks_and_resume_exact_session(self):
+        adapter = self._limited(max_idle_sessions=2, idle_ttl_seconds=None)
+        clock = [10.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            tids = []
+            for name in ("first", "second", "third"):
+                self.peer.file = self.root / (name + ".jsonl")
+                self.peer.file.touch()
+                tids.append(self._complete(adapter))
+                self.assertLessEqual(len(adapter.sessions), 2)
+            first, second, third = tids
+            until(self.peer.children[0].done.is_set)
+            self.assertEqual(list(adapter.sessions), [second, third])
+            self._complete(adapter, second)
+            self.assertEqual(len(self.peer.children), 3)
+            self.assertEqual(list(adapter.sessions), [third, second])
+            clock[0] += 301
+            self._complete(adapter, first)
+            until(self.peer.children[2].done.is_set)
+            self.assertEqual(list(adapter.sessions), [second, first])
+            self.assertFalse(self.peer.children[1].done.is_set())
+            self.assertEqual(len(self.peer.children), 4)
+            self.assertEqual([c["sessionPath"] for c in self.peer.calls if c["type"] == "switch_session"],
+                             [str(self.root / "first.jsonl")])
+
+    def test_zero_capacity_or_ttl_reaps_on_settle(self):
+        for options in ({"max_idle_sessions": 0}, {"idle_ttl_seconds": 0.0}):
+            with self.subTest(**options):
+                adapter = self._limited(**options)
+                self._complete(adapter)
+                until(self.peer.children[0].done.is_set)
+                self.assertEqual(adapter.sessions, {})
+
+    def test_ttl_on_other_start_and_on_expired_reuse(self):
+        adapter = self._limited(idle_ttl_seconds=5)
+        clock = [10.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            first = self._complete(adapter)
+            clock[0] += 5
+            self.peer.hold = True
+            self.peer.file = self.root / "second.jsonl"
+            self.peer.file.touch()
+            second = adapter.start_turn(TurnRequest("Second"))["thread_id"]
+            self.assertNotIn(first, adapter.sessions)
+            self.assertTrue(self.peer.children[0].done.is_set())
+            adapter.steer_or_stop(second, "stop")
+            until(lambda: not adapter.get_thread(second)["running"])
+            self.peer.hold = False
+            clock[0] += 4
+            self._complete(adapter, second)
+            self.assertEqual(len(self.peer.children), 2)
+            clock[0] += 5
+            self._complete(adapter, second)
+            self.assertTrue(self.peer.children[1].done.is_set())
+            self.assertEqual(len(self.peer.children), 3)
+            self.assertEqual([c["sessionPath"] for c in self.peer.calls if c["type"] == "switch_session"],
+                             [str(self.peer.file)])
+
+    def test_running_approval_and_unresumable_survive_idle_pressure(self):
+        adapter = self._limited(max_idle_sessions=1, idle_ttl_seconds=5)
+        clock = [0.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            self.peer.hold = True
+            running = adapter.start_turn(TurnRequest("Running"))["thread_id"]
+            until(lambda: len(adapter.get_thread(running)["messages"]) == 2)
+            self.peer.confirm = True
+            waiting = adapter.start_turn(TurnRequest("Confirm"))["thread_id"]
+            until(lambda: adapter.get_thread(waiting)["pending_approvals"])
+            self.peer.confirm = self.peer.hold = False
+            clock[0] += 6
+            idle = self._complete(adapter)
+            self.assertEqual(set(adapter.sessions), {running, waiting, idle})
+            self.peer.file = None
+            stranded = self._complete(adapter)
+            until(self.peer.children[2].done.is_set)
+            clock[0] += 6
+            self._complete(adapter, stranded)
+            self.assertEqual(set(adapter.sessions), {running, waiting, stranded})
+            self.assertEqual(len(self.peer.children), 4)
+            self.assertTrue(adapter.get_thread(running)["running"])
+            self.assertTrue(adapter.get_thread(waiting)["pending_approvals"])
+
+    def test_failed_persistence_protects_previous_session_path(self):
+        adapter = self._limited(max_idle_sessions=1)
+        tid = self._complete(adapter)
+        with patch.object(adapter.store, "write", return_value=False):
+            self._complete(adapter, tid)
+        self.assertIn(tid, adapter.rows)
+        self._complete(adapter)
+        until(self.peer.children[1].done.is_set)
+        self.assertEqual(list(adapter.sessions), [tid])
+        self.assertFalse(self.peer.children[0].done.is_set())
+
+    def test_missing_file_protected_then_kept_for_reuse_at_zero_capacity(self):
+        adapter = self._limited(max_idle_sessions=0)
+        self.peer.file = self.root / "later.jsonl"
+        tid = self._complete(adapter)
+        self.assertIn(tid, adapter.sessions)
+        self.peer.file.touch()
+        self._complete(adapter, tid)
+        until(self.peer.children[0].done.is_set)
+        self.assertEqual(len(self.peer.children), 1)
+        self.assertEqual(adapter.sessions, {})
+
+    def test_pending_rpc_after_stop_is_not_idle(self):
+        adapter = self._limited(max_idle_sessions=1, idle_ttl_seconds=5)
+        clock = [0.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            self.peer.hold, self.peer.defer = True, "clear_queue"
+            tid = adapter.start_turn(TurnRequest("Stop"))["thread_id"]
+            adapter.steer_or_stop(tid, "stop")
+            until(lambda: not adapter.get_thread(tid)["running"])
+            self.peer.hold = False
+            clock[0] += 5
+            other = self._complete(adapter)
+            self.assertEqual(set(adapter.sessions), {tid, other})
+            self.assertTrue(adapter.sessions[tid].pending)
+            self.assertFalse(self.peer.children[0].done.is_set())
+
+    def test_rejected_reuse_refreshes_idle_time_and_sweeps_others(self):
+        adapter = self._limited(idle_ttl_seconds=5)
+        clock = [0.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            tid = self._complete(adapter)
+            self._complete(adapter)
+            rpc = adapter.sessions[tid]
+            send = rpc.send
+            self.peer.reject = "prompt"
+
+            def delayed_prompt(kind, **fields):
+                clock[0] += 5
+                return send(kind, **fields)
+
+            with patch.object(rpc, "send", delayed_prompt):
+                self._complete(adapter, tid)
+            until(self.peer.children[1].done.is_set)
+            self.assertEqual(adapter.sessions, {tid: rpc})
+            self.assertEqual(rpc.last_used, clock[0])
+
+    def test_handshake_pin_survives_concurrent_settle_then_sweeps_on_error(self):
+        adapter = self._limited(max_idle_sessions=1, idle_ttl_seconds=5)
+        clock = [0.0]
+        with patch("time.monotonic", lambda: clock[0]):
+            tid = self._complete(adapter)
+            rpc = adapter.sessions[tid]
+            self.peer.hold = True
+            other = adapter.start_turn(TurnRequest("Other"))["thread_id"]
+            self.peer.reject = "set_model"
+            call = rpc.call
+
+            def settle_during_setup(kind, **fields):
+                clock[0] += 5
+                adapter.steer_or_stop(other, "stop")
+                until(lambda: not adapter.get_thread(other)["running"])
+                self.assertIs(adapter.sessions[tid], rpc)
+                return call(kind, **fields)
+
+            with patch.object(rpc, "call", settle_during_setup):
+                self._contract_error((400,), adapter.start_turn, TurnRequest("Retry", thread_id=tid, model="fixture/test"))
+            self.assertIsNone(adapter._pinned)
+            self.assertEqual(list(adapter.sessions), [other])
+            self.assertTrue(self.peer.children[0].done.is_set())
 
     def test_models_native_steer_and_abort_with_resident_process(self):
         adapter = self._contract_adapter()

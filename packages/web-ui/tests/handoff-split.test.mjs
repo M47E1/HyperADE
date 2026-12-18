@@ -304,9 +304,10 @@ const splitDeps = {
   './MessageBlocks': data('export const checkpointSeq = () => undefined, finalProjection = () => false, MessageBlocks = "div", splitHistory = (m = []) => ({ earlier: [], tail: m }), turnMessages = t => t;'),
 };
 const { default: SplitAgentPane } = await import(await moduleUrl('views/SplitAgentPane.tsx', splitDeps));
+const gitActionsUrl = await moduleUrl('gitActionsApi.ts', { './api': apiUrl });
 // Exercise the real race controls and redirect effect without mounting the chat feed.
 const { RaceBar, follow } = await import(await moduleUrl('views/SplitAgentPane.tsx', deps, source => `
-  ${source.slice(0, source.indexOf('type ApprovalViewProps'))}
+  ${source.slice(0, source.indexOf('type ApprovalViewProps')).replace("import('../gitActionsApi')", `import(${JSON.stringify(gitActionsUrl)})`)}
   export function follow(pane, live, onChange) {
     ${source.slice(source.indexOf('  const onChangeRef ='), source.indexOf('  useEffect(', source.indexOf('live.redirect')))}
   }
@@ -391,7 +392,7 @@ test('handoff clears workspaces on target switch, blocks while wsLoading, resets
     const body = init.body && JSON.parse(init.body);
     calls.push([path, init.method ?? 'GET', body]);
     if (path === prepare) return Response.json({ handoff, patch: null, warnings: [] });
-    if (path.includes('/other/workspaces')) return Response.json([{ id: 'ws-other', name: 'Other' }]);
+    if (path.includes('/other/workspaces')) return Response.json([{ id: 'ws-shared', name: 'Shared' }]);
     if (path.includes('/third/workspaces')) return new Promise(r => { resolveThirdWs = r; });
     if (path === apply) {
       applyCount++;
@@ -402,7 +403,7 @@ test('handoff clears workspaces on target switch, blocks while wsLoading, resets
   });
   let handler = () => assert.fail('stale onComplete should not run');
   const completed = [];
-  const view = fixture(ctx, () => HandoffModal({ source: { ...pane, paneId: 'p' }, epoch: 1, close: () => {}, onComplete: handler }));
+  const view = fixture(ctx, () => HandoffModal({ source: { ...pane, paneId: 'p', workspaceId: 'ws-shared' }, epoch: 1, close: () => {}, onComplete: handler }));
   view();
   await setImmediate();
   assert.equal(button(view(), 'handoffConfirm').disabled, false);
@@ -410,8 +411,10 @@ test('handoff clears workspaces on target switch, blocks while wsLoading, resets
   await submit(view());
   find(view(), 'input')[2].onChange({ currentTarget: { checked: true } });
   // Uncheck useWorktree -> mismatch & consent must reset immediately.
+  assert.equal(find(view(), 'input')[0].disabled, false);
   find(view(), 'input')[0].onChange({ currentTarget: { checked: false } });
   assert.equal(find(view(), 'input').length, 2);
+  assert.equal(find(view(), 'input')[0].checked, false);
   // Switch adapter to 'third': old workspace cleared and confirm stays blocked until 'third' workspaces resolve.
   find(view(), 'select')[1].onChange({ currentTarget: { value: 'third' } });
   assert.equal(button(view(), 'handoffConfirm').disabled, true);
@@ -427,13 +430,53 @@ test('handoff clears workspaces on target switch, blocks while wsLoading, resets
   assert.equal(calls.filter(([p]) => p === apply).length, 2);
   const secondBody = calls.filter(([p]) => p === apply)[1][2];
   assert.equal(secondBody.workspace_id, 'ws-third');
-  assert.equal(secondBody.use_worktree, false);
+  assert.equal(secondBody.use_worktree, true);
   assert.equal('allow_base_mismatch' in secondBody, false);
   handler = result => completed.push(result);
   view();
   resolveApply(Response.json({ workspace_id: 'ws-third-out', thread_id: 't-new', warnings: [] }));
   await setImmediate();
   assert.deepEqual(completed, [{ paneId: 'p', nodeId: 'desk', adapterId: 'third', workspaceId: 'ws-third-out', threadId: 't-new', warnings: [] }]);
+});
+
+test('handoff only allows reuse of the same known workspace on the same node and restores isolation on 409', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  mockState.getState().nodes.push({ id: 'lab', name: 'Lab', online: true, adapters: [{ id: 'codex' }] });
+  const calls = mockApi(ctx, (path, body) => {
+    if (path === prepare) return { handoff, patch: null, warnings: [] };
+    return body.use_worktree ? { workspace_id: 'child', thread_id: 'new' } : failure(409, 'worktree_isolation_required');
+  });
+  for (const [targetNode, workspaceId, locked] of [
+    ['lab', 'base', true], ['desk', 'different', true], ['desk', undefined, true], ['desk', 'base', false],
+  ]) {
+    const source = { ...pane, paneId: 'p', workspaceId };
+    const view = fixture(ctx, () => HandoffModal({ source, epoch: 1, close: () => {}, onComplete: () => {} }));
+    view();
+    await setImmediate();
+    if (targetNode !== source.nodeId) {
+      find(view(), 'select')[0].onChange({ currentTarget: { value: targetNode } });
+      view();
+      await setImmediate();
+    }
+    const checkbox = find(view(), 'input')[0];
+    assert.equal(checkbox.disabled, locked);
+    assert.equal(checkbox.checked, true);
+    assert.equal(find(view(), 'small').some(s => s.children === i18n.t('handoffWorktreeRequiredHint')), locked);
+    checkbox.onChange({ currentTarget: { checked: false } });
+    assert.equal(find(view(), 'input')[0].checked, locked);
+    await submit(view());
+    const [path, , body] = calls.at(-1);
+    assert.equal(path, apply);
+    assert.equal(body.target_node_id, targetNode);
+    assert.equal(body.workspace_id, 'base');
+    assert.equal(body.use_worktree, locked);
+    if (!locked) {
+      assert.equal(find(view(), 'notice')[0].children, i18n.t('handoffErrWorktreeRequired'));
+      assert.equal(find(view(), 'input')[0].checked, true);
+    }
+    view.unmount();
+  }
 });
 
 test('fan-out blocks offline selected targets, deduplicates submit, and stops across unmount or epoch change', async ctx => {
@@ -604,6 +647,41 @@ test('Merge Winner resolves the true primary checkout branch from readWorktrees 
   button(view(), 'raceMerge').onClick();
   await setImmediate();
   assert.deepEqual(errors, [i18n.t('diffNoPrimary')]);
+});
+
+test('Merge Winner keeps dirty, empty and unconfirmed merges open and reports only a successful merge', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  const notices = [];
+  let reply;
+  mockApi(ctx, path => path.includes('/worktrees?') ? [{ branch: 'main' }] : reply);
+  const view = fixture(ctx, () => RaceBar({
+    target: { node: 'desk', adapter: 'codex' }, workspaceId: 'child', epoch: 1,
+    raceMeta: { parentWorkspaceId: 'base', taskId: 'task', branch: 'hyperade/task' },
+    onError: assert.fail, onNotice: msg => notices.push(msg),
+  }));
+  const dialog = () => find(view(), 'dialog')[0].children;
+  button(view(), 'raceMerge').onClick();
+  await setImmediate();
+  for (const [result, error, paths = []] of [
+    [failure(409, 'source_worktree_dirty', { dirty_paths: ['a.ts'] }), 'raceMergeSourceDirty', ['a.ts']],
+    [failure(409, 'nothing_to_merge'), 'raceNothingToMerge'],
+    [{ ok: true, merged: false }, 'diffAck'],
+    [{ ok: true, already_up_to_date: true }, 'raceNothingToMerge'],
+  ]) {
+    reply = result;
+    button(dialog(), 'raceMerge').onClick();
+    await setImmediate();
+    assert.equal(find(view(), 'dialog').length, 1);
+    assert.equal(find(dialog(), 'notice')[0].children, i18n.t(error));
+    assert.deepEqual(find(dialog(), 'pre').map(p => p.children), paths);
+    assert.deepEqual(notices, []);
+  }
+  reply = { ok: true, head: 'abc' };
+  button(dialog(), 'raceMerge').onClick();
+  await setImmediate();
+  assert.equal(find(view(), 'dialog').length, 0);
+  assert.deepEqual(notices, [i18n.t('raceMerged', { branch: 'hyperade/task', target: 'main' })]);
 });
 
 test('WorktreeBadge disables force-delete for race-* worktrees even after dirty 409', async ctx => {
@@ -1097,7 +1175,6 @@ test('SplitAgentPane checks live mesh in samePane, persists paused worktree on u
   assert.equal(mockState.log.refreshes.length, refBefore5 + 1);
 });
 
-const gitActionsUrl = await moduleUrl('gitActionsApi.ts', { './api': apiUrl });
 const diffParserUrl = await moduleUrl('diffParser.ts');
 const { default: GitDiffModal } = await import(await moduleUrl('views/GitDiffModal.tsx', {
   ...deps, '../gitActionsApi': gitActionsUrl, '../diffParser': diffParserUrl,
@@ -1197,6 +1274,100 @@ const { default: CommanderView, AgentPane } = await import(await moduleUrl('view
     .replace("import '../replyReader.css';", '')
     .replace("import('../extensionsApi')", `import(${JSON.stringify(extApiStubUrl)})`),
 ));
+
+test('AgentPane compares race diffs concurrently, isolates results, aborts reads on close and opens the selected full diff', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  patchGlobal(ctx, 'localStorage', { getItem: () => null });
+  ctx.mock.method(cmdControl, 'mediaMatches', q => q.startsWith('(min-width:'));
+  const state = mockState.getState();
+  state.nodes.push({ id: 'lab', name: 'Lab', online: true, adapters: [{ id: 'codex' }] });
+  state.selection.thread = 't1';
+  state.threads.set(mockState.threadKey(state.selection, 't1'), {
+    approvals: [], artifacts: [], revision: 1, detail: { id: 't1', workspace_id: 'w1', messages: [] },
+  });
+  const pending = [], opened = [];
+  const calls = mockFetch(ctx, path => {
+    if (path.includes('/git/diff?')) return new Promise(resolve => pending.push(resolve));
+    if (path.endsWith('/workspaces')) return [{ id: 'w1', name: 'First' }];
+    if (path.includes('/threads')) return { threads: [] };
+    return { online: true };
+  });
+  const diffs = () => calls.filter(([path]) => path.includes('/git/diff?'));
+  const commander = fixture(ctx, CommanderView);
+  const props = nodes(commander()).find(n => n.type === AgentPane).props;
+  const race = n => ({ raceId: 'r', taskId: 'race-' + n, parentWorkspaceId: 'base', branch: 'hyperade/race-' + n });
+  const second = { paneId: 'p2', nodeId: 'desk', adapterId: 'other', threadId: 't2', workspaceId: 'old' };
+  let extraPanes = [second];
+  const view = fixture(ctx, () => AgentPane({
+    ...props, primaryRaceMeta: race(1), extraPanes, paneStatus: { p2: { workspaceId: 'w2', offline: false } },
+    onOpenSplitDiff: req => opened.push(req),
+  }));
+  const compare = () => nodes(view()).find(n => n.type?.name === 'RaceDiffCompareDialog');
+  const open = () => {
+    button(view(), 'raceCompareDiffs').onClick();
+    const node = compare();
+    assert.ok(node);
+    const dialog = fixture(ctx, () => node.type(node.props));
+    assert.equal(find(dialog(), 'dialog')[0]['aria-label'], i18n.t('raceCompareTitle'));
+    return dialog;
+  };
+  assert.equal(find(view(), 'button').some(b => b.children === i18n.t('raceCompareDiffs')), false);
+  extraPanes = [
+    { ...second, raceMeta: race(2) },
+    { paneId: 'p3', nodeId: 'lab', adapterId: 'codex', threadId: 't3', workspaceId: 'w3', raceMeta: race(3) },
+  ];
+  await setImmediate();
+  assert.equal(diffs().length, 0);
+  const dialog = open();
+  assert.deepEqual(diffs().map(([path]) => path), [
+    agent + 'codex/git/diff?workspace_id=w1&scope=all&include_untracked=1',
+    agent + 'other/git/diff?workspace_id=w2&scope=all&include_untracked=1',
+    '/api/nodes/lab/agents/codex/git/diff?workspace_id=w3&scope=all&include_untracked=1',
+  ]);
+  const empty = { files: [], diff: '', additions: 0, deletions: 0 };
+  const patch = { path: 'a.ts', diff: '-old\n+new', additions: 1, deletions: 1 };
+  const hidden = { path: 'b.ts', diff: 'not for display', additions: 0, deletions: 0, redacted: true };
+  const binary = { path: 'c.bin', diff: 'not text', additions: 0, deletions: 0, binary: true };
+  pending[2](failure(503, 'offline', { message: 'Lab failed' }));
+  pending[0]({ files: [patch, hidden, binary], diff: patch.diff, additions: 1, deletions: 1, truncated: true, redacted: true, binary: true });
+  await setImmediate();
+  const columns = find(dialog(), 'section');
+  assert.deepEqual(columns.map(s => s['data-race-compare-key']), ['primary', 'p2', 'p3']);
+  const [first, waiting, failed] = columns.map(s => s.children);
+  assert.deepEqual(find(first, 'span').filter(s => s.class === 'badge').map(s => s.children),
+    [i18n.t('raceCompareFiles', { count: 3 }), '+1', '-1', i18n.t('shortPatch'), i18n.t('hiddenPatch'), i18n.t('binaryPatch')]);
+  assert.deepEqual(find(first, 'pre').map(p => p.children), [patch.diff, i18n.t('hiddenPatch'), i18n.t('binaryPatch')]);
+  assert.equal(find(waiting, 'p')[0].children, i18n.t('reading'));
+  assert.equal(find(failed, 'notice')[0].error, true);
+  assert.equal(find(failed, 'notice')[0].children, 'Lab failed');
+  pending[1](empty);
+  await setImmediate();
+  assert.equal(find(find(dialog(), 'section')[1].children, 'p')[0].children, i18n.t('emptyPatch'));
+
+  button(dialog(), 'raceCompareRefresh').onClick();
+  dialog();
+  const signals = diffs().slice(3).map(call => call[3]);
+  assert.equal(signals.length, 3);
+  assert.ok(signals.every(s => !s.aborted));
+  button(dialog(), 'close').onClick();
+  assert.equal(compare(), undefined);
+  dialog.unmount();
+  assert.ok(signals.every(s => s.aborted));
+  for (const resolve of pending.slice(3)) resolve(empty);
+  await setImmediate();
+  // The fixture retains hook slots after cleanup, so late writes would replace the loading state.
+  assert.deepEqual(find(dialog(), 'p').map(p => p.children), Array(3).fill(i18n.t('reading')));
+
+  const reopened = open();
+  button(find(reopened(), 'section')[1].children, 'raceCompareOpenFull').onClick();
+  assert.equal(compare(), undefined);
+  reopened.unmount();
+  assert.deepEqual(opened, [{
+    paneId: 'p2', epoch: 1, target: { node: 'desk', adapter: 'other' }, workspaceId: 'w2', thread: 't2',
+    tree: { task_id: 'race-2', branch: 'hyperade/race-2' }, request: {},
+  }]);
+});
 
 test('CommanderView closes projectDialog and resets S2 state on target switch, isolates treeTask on first render, blocks busy closePrimary, and guards same-tuple uploads/receipts', async ctx => {
   const storage = new Map();

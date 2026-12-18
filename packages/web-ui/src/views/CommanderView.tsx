@@ -3,7 +3,7 @@ import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post } from '../api';
 import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
-import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
+import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import type * as ExtensionsApi from '../extensionsApi';
 import type { ActiveContextProvider, AttachedContext, TriggerMatch } from '../extensionsApi';
@@ -22,7 +22,7 @@ import '../replyReader.css';
 import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, setCommanderBusy, threadKey, useStore } from '../state';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
-import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
+import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, GitDiffResponse, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../uiCore';
 import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
@@ -291,6 +291,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const prevScopeRef = useRef<{ paneId: string; targetKey: string; thread: string; workspace: string }>();
   const lastExtEpoch = useRef(epoch);
   const [patch, setPatch] = useState<DiffRequest & { scope: string }>();
+  const [compareOpen, setCompareOpen] = useState(false);
   const primaryReview = useRef<{ thread: string; workspace: string; prompt: string }>();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [isolated, setIsolated] = useIsolation();
@@ -642,8 +643,37 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const canSend = ready && Boolean(draft.trim());
   const diffScope = JSON.stringify([target.node, target.adapter, activeWorkspaceId, thread]);
   const rowProps = { target, label, locale: language, preview: artifact.open,
-    openDiff: useCallback((request: DiffRequest) => { onCloseSplitDiff(); setPatch({ ...request, scope: diffScope }); }, [diffScope, onCloseSplitDiff]) };
+    openDiff: useCallback((request: DiffRequest) => {
+      setCompareOpen(false);
+      onCloseSplitDiff();
+      setPatch({ ...request, scope: diffScope });
+    }, [diffScope, onCloseSplitDiff]) };
   const diffOpen = patch?.scope === diffScope;
+  const raceCompareTargets = useMemo(() => {
+    const targets: RaceCompareTarget[] = [];
+    if (primaryRaceMeta && thread) {
+      const wsId = activeWorkspaceId || primaryRaceMeta.parentWorkspaceId;
+      if (wsId) targets.push({
+        key: 'primary', paneId: primaryPaneId, isPrimary: true, target, title: `${node.name} · ${label}`,
+        workspaceId: wsId, thread, raceMeta: primaryRaceMeta,
+      });
+    }
+    for (const pane of extraPanes) {
+      if (!pane.raceMeta) continue;
+      const pNode = roster.find(r => r.id === pane.nodeId);
+      const pAgent = pNode?.adapters.find(a => a.id === pane.adapterId);
+      const wsId = paneStatus[pane.paneId]?.workspaceId || pane.workspaceId || pane.raceMeta.parentWorkspaceId;
+      if (pNode && pAgent && wsId) targets.push({
+        key: pane.paneId, paneId: pane.paneId, isPrimary: false, target: { node: pane.nodeId, adapter: pane.adapterId },
+        title: `${pNode.name} · ${agentDisplay(pAgent.id, pAgent.display_name)}`,
+        workspaceId: wsId, thread: pane.threadId, raceMeta: pane.raceMeta,
+      });
+    }
+    return targets;
+  }, [primaryRaceMeta, thread, activeWorkspaceId, primaryPaneId, target, node.name, label, extraPanes, roster, paneStatus]);
+  const canCompare = !demo && raceCompareTargets.length >= 2;
+  useEffect(() => { setCompareOpen(false); }, [epoch, canCompare]);
+
   const gitDisabled = blocked || running || demo || (thread !== '' && !live.detail);
   const runGit: GitAction = (write, report) => {
     if (!gitDisabled && isCurrent()) void act('git', write, report);
@@ -1292,6 +1322,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             })}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
           {!mobile && !demo && <button type="button" class="war-mini-btn cmd-fanout-btn" disabled={Boolean(busy)}
             title={t('fanoutTitle')} onClick={() => onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName })}><Route size={13}/>{t('fanoutOpen')}</button>}
+          {canCompare && <button type="button" class="war-mini-btn"
+            onClick={() => { setPatch(undefined); onCloseSplitDiff(); setCompareOpen(true); }}>{t('raceCompareDiffs')}</button>}
           {maxCols >= 2 && <button type="button" class="war-mini-btn cmd-split-btn" aria-pressed={isSplit}
             onClick={onToggleSplit}>{isSplit ? t('splitCount', { count: cols }) : t('splitOpen')}</button>}
           {maxCols >= 3 && isSplit && cols < maxCols && <button type="button" class="war-mini-btn cmd-split-btn"
@@ -1513,10 +1545,23 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           onLocalChange={local => onPaneLocal(pane.paneId, local)}
           onStatusChange={status => onPaneStatus(pane.paneId, status)}
           onClearRetry={expected => onClearPaneRetry?.(pane.paneId, expected)}
-          onOpenDiff={req => { setPatch(undefined); onOpenSplitDiff(req); }}
+          onOpenDiff={req => { setCompareOpen(false); setPatch(undefined); onOpenSplitDiff(req); }}
           onNotice={onNotice} onOpenHandoff={onOpenHandoff}/>
       </Suspense>)}
       </div>
+      {compareOpen && canCompare && <RaceDiffCompareDialog targets={raceCompareTargets} epoch={epoch}
+        close={() => setCompareOpen(false)} onOpenFull={item => {
+          setCompareOpen(false);
+          if (item.isPrimary) {
+            rowProps.openDiff({});
+          } else {
+            setPatch(undefined);
+            onOpenSplitDiff({
+              paneId: item.paneId, epoch, target: item.target, workspaceId: item.workspaceId, thread: item.thread,
+              tree: { task_id: item.raceMeta.taskId, branch: item.raceMeta.branch }, request: {},
+            });
+          }
+        }}/>}
       {diffOpen && <Suspense fallback={null}>
         <GitDiffModal key={JSON.stringify([diffScope, patch.seq])}
           target={target} workspaceId={activeWorkspaceId} workspaceName={activeWorkspaceName} root={activeWorkspace?.path}
@@ -2031,4 +2076,105 @@ export default function CommanderView() {
       sourceWorkspaceName={fanoutContext.workspaceName}
       epoch={epoch} maxCols={maxCols} close={() => setFanoutContext(undefined)} onLaunched={handleFanoutLaunched}/></Suspense>}
   </section>;
+}
+
+type RaceCompareTarget = {
+  key: string; paneId: string; isPrimary: boolean; target: AgentTarget;
+  title: string; workspaceId: string; thread: string; raceMeta: RaceMeta;
+};
+
+type RaceDiffEntry =
+  | { status: 'loading' }
+  | { status: 'ok'; data: GitDiffResponse }
+  | { status: 'error'; error: string };
+
+function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
+  targets: RaceCompareTarget[];
+  epoch: number;
+  close: () => void;
+  onOpenFull: (item: RaceCompareTarget) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [results, setResults] = useState<{ scope: string; entries: Record<string, RaceDiffEntry> }>();
+  const targetsKey = JSON.stringify(targets.map(item => [item.key, item.target.node, item.target.adapter, item.workspaceId, item.raceMeta.branch]));
+
+  useEffect(() => {
+    const dialog = ref.current;
+    const trigger = typeof document !== 'undefined' ? document.activeElement : null;
+    dialog?.showModal?.();
+    return () => {
+      dialog?.close?.();
+      if (typeof HTMLElement !== 'undefined' && trigger instanceof HTMLElement && trigger.isConnected) trigger.focus();
+    };
+  }, []);
+
+  useEffect(() => {
+    const abort = new AbortController();
+    let active = true;
+    const entries = Object.fromEntries(targets.map(item => [item.key, { status: 'loading' }] as const));
+    setResults({ scope: targetsKey, entries });
+    async function load(item: RaceCompareTarget) {
+      let entry: RaceDiffEntry;
+      try {
+        const data = await readGitDiff(item.target, {
+          workspace_id: item.workspaceId, scope: 'all', include_untracked: true,
+        }, abort.signal);
+        entry = { status: 'ok', data };
+      } catch (err) {
+        entry = { status: 'error', error: errorText(err) };
+      }
+      if (active && !abort.signal.aborted && getState().epoch === epoch) {
+        setResults(prev => ({ scope: targetsKey, entries: { ...prev?.entries, [item.key]: entry } }));
+      }
+    }
+    for (const item of targets) void load(item);
+    return () => { active = false; abort.abort(); };
+  }, [targetsKey, epoch, refreshTick]);
+
+  return <dialog ref={ref} aria-label={t('raceCompareTitle')} onCancel={e => { e.preventDefault(); close(); }}
+    style={{ maxWidth: 'min(96vw, 1520px)', width: '100%', height: 'min(88dvh, 920px)', display: 'flex', flexDirection: 'column', gap: '12px', overflow: 'hidden' }}>
+    <div class="row wrap spread">
+      <h2>{t('raceCompareTitle')}</h2>
+      <div class="row">
+        <button type="button" onClick={() => setRefreshTick(n => n + 1)}>{t('raceCompareRefresh')}</button>
+        <button type="button" onClick={close}>{t('close')}</button>
+      </div>
+    </div>
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))', gap: '10px', flex: '1 1 auto', minHeight: 0, overflow: 'auto' }}>
+      {targets.map(item => {
+        const entry = results?.scope === targetsKey ? results.entries[item.key] : undefined;
+        return <section key={item.key} data-race-compare-key={item.key}
+          style={{ border: '1px solid var(--hair)', background: 'var(--panel)', display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
+          <div class="cmd-race-bar">
+            <strong>{item.title}</strong>
+            <code title={item.raceMeta.branch}>{item.raceMeta.branch}</code>
+            <button type="button" class="war-mini-btn" onClick={() => onOpenFull(item)}>{t('raceCompareOpenFull')}</button>
+          </div>
+          <div style={{ overflow: 'auto', padding: '10px', flex: '1 1 auto' }}>
+            {(!entry || entry.status === 'loading') && <p class="muted">{t('reading')}</p>}
+            {entry?.status === 'error' && <Notice error>{entry.error}</Notice>}
+            {entry?.status === 'ok' && <>
+              <div class="row wrap">
+                <span class="badge">{t('raceCompareFiles', { count: entry.data.files.length })}</span>
+                <span class="badge">{`+${entry.data.additions}`}</span>
+                <span class="badge">{`-${entry.data.deletions}`}</span>
+                {entry.data.truncated && <span class="badge">{t('shortPatch')}</span>}
+                {entry.data.redacted && <span class="badge">{t('hiddenPatch')}</span>}
+                {entry.data.binary && <span class="badge">{t('binaryPatch')}</span>}
+              </div>
+              {!entry.data.files.length && !entry.data.diff ? <p class="muted">{t('emptyPatch')}</p>
+                : entry.data.files.map(file => <div key={file.path}>
+                  <div class="row wrap spread">
+                    <code>{file.path}</code>
+                    <span>{`+${file.additions} -${file.deletions}`}</span>
+                  </div>
+                  <pre>{file.redacted ? t('hiddenPatch') : file.binary ? t('binaryPatch') : file.diff}</pre>
+                </div>)}
+            </>}
+          </div>
+        </section>;
+      })}
+    </div>
+  </dialog>;
 }

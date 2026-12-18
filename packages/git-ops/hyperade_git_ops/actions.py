@@ -16,7 +16,7 @@ from urllib.request import url2pathname
 
 from . import checkpoint as cp
 from .runner import AGENT_DIRS, Git, GitOpError, _environment
-from .worktree import _allowed, _plain, _read_file, _repository
+from .worktree import _allowed, _dirty, _plain, _read_file, _repository, _worktree_fields
 
 _BRANCH = re.compile(r"[\w][\w./-]{0,254}")
 _DISCARD = "git/discard"
@@ -371,6 +371,26 @@ def _rev(git, ref):
     return git.run("rev-parse", "--verify", "--quiet", "--end-of-options", ref, codes=(0, 1)).decode().strip()
 
 
+def _check_source_worktree(git, source_branch):
+    for fields in _worktree_fields(git):
+        if fields.get("branch") != "refs/heads/" + source_branch or "prunable" in fields:
+            continue
+        source_path = _plain(Path(fields["worktree"]).absolute())
+        if not source_path.exists():
+            continue
+        if any(source_path.is_relative_to(Path.home() / name) for name in AGENT_DIRS):
+            raise GitOpError(403, "unsafe_path", "Protected workspace")
+        if not _plain(source_path / ".git").exists():
+            continue
+        source_git = git.at(source_path)
+        dirty = _dirty(source_git, False)
+        if dirty or _rev(source_git, "MERGE_HEAD"):
+            paths = sorted(name.decode("utf-8", "replace") for name in dirty)
+            raise GitOpError(409, "source_worktree_dirty",
+                             "Source worktree has uncommitted changes. Review and commit them before merging.",
+                             dirty_paths=[p for p in paths if not cp._protected(p)][:50])
+
+
 def _merge_plan(git, source):
     if git._exec(("config", "--name-only", "--get-regexp", r"^(merge\..*\.driver|branch\..*\.mergeoptions)$"), (0, 1)):
         raise GitOpError(403, "unsafe_git_config", "External merge options are not allowed")
@@ -392,6 +412,10 @@ def merge(workspace, source_branch, *, target_branch=None, check=None):
         _invalid("Expected a different local task branch")
     if _rev(git, "MERGE_HEAD") or _staged(git):
         raise GitOpError(409, "dirty_worktree", "Finish the current changes before merging")
+    _check_source_worktree(git, source_branch)
+    ahead = int(git.run("rev-list", "--count", f"HEAD..{source}").decode().strip() or "0")
+    if ahead == 0:
+        raise GitOpError(409, "nothing_to_merge", "Source branch has no new commits to merge.")
     changes, conflicts = _merge_plan(git, source)
     for name in changes.keys() | conflicts:
         if _file(git.root, name, check) and changes.get(name):

@@ -9,7 +9,7 @@ import secrets
 import socket
 import sqlite3
 import tempfile
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -17,7 +17,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, RLock, Thread
-from time import time
+from time import monotonic, time
 from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
@@ -177,7 +177,7 @@ class EventLog:
                 if prompt:
                     search.update(self.store, search.index_event, *prompt)
 
-    def add(self, event, *, floor=None, local_only=False, outbox=None, change=None):
+    def add(self, event, *, floor=None, local_only=False, outbox=None, change=None, node_generation=None):
         raw = encode_json({key: value for key, value in event.items() if key != "seq"})
         with self.ready:
             if floor is not None and floor != self.floor:
@@ -192,8 +192,9 @@ class EventLog:
                 with self.store.transaction() as db:
                     if change and change(db) is False:
                         return False
+                    extra = {"node_generation": node_generation} if node_generation is not None else {}
                     seq = events.append(db, event, local_only=local_only, outbox=outbox, raw=raw.decode(),
-                                        approving=self.approving)
+                                        approving=self.approving, **extra)
                     if seq is None:
                         return
             while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
@@ -294,7 +295,13 @@ class Gateway(SetupOnboarding):
         self.log = EventLog()
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
-        self._handoff_guard = Lock()
+        self._mode_cv = Condition()
+        self._active_writes = 0
+        self._mode_switching = False
+        self._mode_epoch = 0
+        self._handoff_origins = OrderedDict()
+        self._node_instances = {}
+        self._retired_instances = deque(maxlen=64)
         self._closing = False
         self.demo_mode, self.discover, self.pair = demo, discover, pair
         self._lan_source_ip = lan_source_ip
@@ -325,6 +332,9 @@ class Gateway(SetupOnboarding):
             raise
 
     def _real(self):
+        with self._setup_lock, self.lock:
+            if self._closing or self.closed.is_set():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
         self._load_setup()
         if self.store is None:
             self.store = StateStore(self.data)
@@ -343,6 +353,9 @@ class Gateway(SetupOnboarding):
             self.local.app.set_mesh_callbacks(on_mutual_pair=self.on_mutual_pair, on_peer_revoked=self.on_peer_revoked,
                                               on_pair_confirmed=self.on_pair_confirmed,
                                               transaction_lock=self.pair_lock)
+        with self._setup_lock, self.lock:
+            if self._closing or self.closed.is_set():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
         peers = self._peers()
         if not self.remote:
             try:
@@ -380,14 +393,22 @@ class Gateway(SetupOnboarding):
         except (ValueError, TypeError):
             return False
 
+    def _node_generation(self, node_id):
+        if not node_id:
+            return None
+        ssh_nodes = getattr(self, "ssh_nodes", None)
+        gen = ssh_nodes.generation(node_id) if ssh_nodes is not None else None
+        return gen if gen is not None else ""
+
     def _publish(self, event, *, demo):
         with self.lock:
             if self.demo_mode != demo or self.closed.is_set():
                 return
             notify_store = getattr(self, "notify_store", None)
             subscription = notify_store.subscription(event) if not demo and notify_store is not None and self._live_event(event) else nullcontext()
+            gen = None if demo else self._node_generation(event.get("node_id"))
             with subscription as active:
-                added = self.log.add(event, outbox=active.outbox if active else None)
+                added = self.log.add(event, outbox=active.outbox if active else None, node_generation=gen)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
                                        ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
                 self._wake_reconciler()
@@ -419,8 +440,10 @@ class Gateway(SetupOnboarding):
                             # Sources are lazy. Only a frame (including a heartbeat)
                             # proves the new subscription covers the detail reads.
                             with self.lock:
+                                if client is not None and self.remote.get(node_id) is not client:
+                                    break
                                 with self.store.transaction() as db:
-                                    pending = tasks.pending(db, node_id)
+                                    pending = tasks.pending(db, node_id, node_generation=self._node_generation(node_id))
                                 self._start_reconciliation(pending)
                             gap = False
                         if client is not None and event["type"] != "mesh.updated":
@@ -485,7 +508,8 @@ class Gateway(SetupOnboarding):
                 return {"tasks": []}
             with self.store.transaction() as db:
                 rows = tasks.list_tasks(db, **filters)
-        return {"tasks": [{key: "N/A" if value is None else value for key, value in row.items()} for row in rows]}
+        return {"tasks": [{key: "N/A" if value is None else (bool(value) if key in ("revoked", "terminal_inferred") else value)
+                           for key, value in row.items()} for row in rows]}
 
     def search(self, filters):
         q = filters.get("q", "")
@@ -541,44 +565,69 @@ class Gateway(SetupOnboarding):
                         search.update(self.store, project, node_id, adapter, rows, version)
         return result, data
 
-    def task_request(self, node_id, node, target, headers, body):
+    def _track_instance(self, node_id, node_gen, node, seen):
+        if isinstance(node, EmbeddedNode):
+            return node.app.instance_id
+        if not isinstance(seen, str) or not seen:
+            return None
+        slot = (node_id, node_gen)
+        current_id = self._node_instances.get(slot)
+        if (slot, seen) in self._retired_instances:
+            return current_id
+        if current_id is not None and current_id != seen:
+            self._retired_instances.append((slot, current_id))
+        self._node_instances[slot] = seen
+        return seen
+
+    def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
         request = object_body(body)
         thread = unquote(path[-1]) if path else None
         approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
-        with self.log.command(approval) as since:
-            result = node.request("POST", target, headers, body)
-            if not 200 <= result[0] < 300:
-                return result
-            with self.lock:
-                if self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node:
+        with self.write_scope(expected_epoch=expected_epoch, allow_demo=isinstance(node, DemoNode)):
+            self._ensure_node(node_id, node)
+            with self.log.command(approval) as since:
+                result = node.request("POST", target, headers, body)
+                if not 200 <= result[0] < 300:
                     return result
-                if not approval:
-                    receipt = decode_json(result[2])
-                    if action == "steer" and receipt.get("mode") != "restart":
+                with self.lock:
+                    if self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node:
                         return result
-                    key = node_id, adapter, receipt.get("thread_id", thread)
-                    self._search_version += 1
-                    version = self._search_version
-                    for name in ("workspace_id", "request_id"):
-                        if name in request:
-                            receipt[name] = request[name]
+                    node_gen = self._node_generation(node_id)
+                    live_instance = None
+                    if not approval:
+                        receipt = decode_json(result[2])
+                        if action == "steer" and receipt.get("mode") != "restart":
+                            return result
+                        key = node_id, adapter, receipt.get("thread_id", thread)
+                        self._search_version += 1
+                        version = self._search_version
+                        for name in ("workspace_id", "request_id"):
+                            if name in request:
+                                receipt[name] = request[name]
+                        live_instance = self._track_instance(node_id, node_gen, node, receipt.get("node_instance_id"))
 
-                def project(db):
-                    if approval:
-                        tasks.answer(db, *approval, since=since)
-                    elif tasks.start(db, key, receipt, explicit=True, since=since) is not None:
-                        event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
-                                     payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
-                        return event, since, version
+                    def project(db):
+                        if approval:
+                            tasks.answer(db, *approval, since=since, node_generation=node_gen)
+                        elif tasks.start(db, key, receipt, explicit=True, since=since,
+                                         node_generation=node_gen, live_instance=live_instance) is not None:
+                            event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
+                                         payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
+                            return event, since, version
 
-                try:
-                    self.log.project(project)
-                except sqlite3.Error:
-                    logger.warning("Node command succeeded; retrying its task projection")
-                    self._wake_reconciler()
+                    try:
+                        self.log.project(project)
+                    except sqlite3.Error:
+                        logger.warning("Node command succeeded; retrying its task projection")
+                        self._wake_reconciler()
         return result
+
+    def _drop_pending_reconciliation(self, node_id):
+        with self.lock:
+            self._reconcile_pending = {tid: task for tid, task in self._reconcile_pending.items()
+                                       if task["node_id"] != node_id}
 
     def _start_reconciliation(self, pending):
         if not pending:
@@ -606,6 +655,10 @@ class Gateway(SetupOnboarding):
     def _reconcile_task(self, task):
         """Return False when the node cannot yet give an authoritative answer."""
         node_id, adapter = task["node_id"], task["adapter_id"]
+        expected_gen = task.get("node_generation") or ""
+        with self.lock:
+            if self._node_generation(node_id) != expected_gen:
+                return True
         path = f"/api/nodes/{node_id}/agents/{adapter}/threads/" + quote(task["thread_id"], safe="")
         node, target = self.route_node("GET", path, "")
         if node is None:
@@ -621,7 +674,8 @@ class Gateway(SetupOnboarding):
         if status not in (404, 410) and not isinstance(detail, dict):
             return False
         with self.lock:
-            if not self.closed.is_set() and not self.demo_mode and self._node(node_id, False) is node:
+            if (not self.closed.is_set() and not self.demo_mode and self._node(node_id, False) is node
+                    and self._node_generation(node_id) == expected_gen):
                 self.log.project()
                 with self.store.transaction() as db:
                     tasks.reconcile(db, task, detail)
@@ -1081,16 +1135,69 @@ class Gateway(SetupOnboarding):
                     client.close()  # Never send another revoke from the receiving side.
                 self._mesh_changed()
 
+    def mode_epoch(self):
+        with self._mode_cv:
+            return self._mode_epoch
+
+    def _ensure_node(self, node_id, node):
+        with self.lock:
+            if self._node(node_id, self.demo_mode) is not node:
+                raise AdapterError(409, "node_changed", "Target node is no longer active")
+
+    @contextmanager
+    def write_scope(self, *, expected_epoch=None, allow_demo=True, demo_error=None):
+        """Block mode flips while a write is dispatched without holding registry locks.
+
+        Strict lock order: _setup_lock -> pair_lock -> lock -> _mode_cv (leaf).
+        Never acquire another lock inside _mode_cv or nest write_scope calls.
+        """
+        with self._mode_cv:
+            while self._mode_switching and not (self._closing or self.closed.is_set()):
+                self._mode_cv.wait()
+            if self._closing or self.closed.is_set():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
+            if expected_epoch is not None and self._mode_epoch != expected_epoch:
+                raise AdapterError(409, "demo_mode_changed", "Demo mode changed during request")
+            if not allow_demo and self.demo_mode:
+                code, status, msg = demo_error or ("forbidden", 403, "Action is disabled in demo mode")
+                raise AdapterError(status, code, msg)
+            self._active_writes += 1
+        try:
+            yield
+        finally:
+            with self._mode_cv:
+                self._active_writes -= 1
+                if self._active_writes == 0:
+                    self._mode_cv.notify_all()
+
     def toggle_demo(self, enabled):
-        with self._handoff_guard, self._setup_lock:
-            with self.pair_lock, self.lock:
+        with self._mode_cv:
+            while self._mode_switching and not (self._closing or self.closed.is_set()):
+                self._mode_cv.wait()
+            if self._closing or self.closed.is_set():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
+            self._mode_switching = True
+        try:
+            if enabled:
+                self._agent_setup_cancel.set()
+            with self._mode_cv:
+                while self._active_writes > 0 and not (self._closing or self.closed.is_set()):
+                    self._mode_cv.wait()
+                if self._closing or self.closed.is_set():
+                    raise AdapterError(503, "hub_closing", "Hub is shutting down")
+            with self._setup_lock, self.pair_lock, self.lock:
+                if self._closing or self.closed.is_set():
+                    raise AdapterError(503, "hub_closing", "Hub is shutting down")
                 if enabled != self.demo_mode:
                     if not enabled:
                         pending = self._real()
                     live = None if enabled else self.store
                     self.log.reset(live)
                     self.notify_store.bind_store(live)
-                    self.demo_mode = enabled
+                    self._handoff_origins.clear()
+                    with self._mode_cv:
+                        self.demo_mode = enabled
+                        self._mode_epoch += 1
                     if enabled:
                         self._agent_setup_cancel.set()
                         self._stop_cloudflare()
@@ -1108,20 +1215,54 @@ class Gateway(SetupOnboarding):
                         self._start_reconciliation(pending)
             if enabled:
                 self.ssh_nodes.pause(demo=True)
+        finally:
+            with self._mode_cv:
+                self._mode_switching = False
+                self._mode_cv.notify_all()
 
     @contextmanager
-    def handoff_scope(self, node_id, adapter_id):
-        # Dispatch cannot be cancelled once sent. Block mode changes, not
-        # registry access or setup, for the duration of the node request.
-        with self._handoff_guard:
+    def handoff_scope(self, node_id, adapter_id, *, expected_epoch=None):
+        with self.write_scope(expected_epoch=expected_epoch, allow_demo=False,
+                              demo_error=("forbidden", 403, "Handoff is disabled in demo mode")):
             with self.lock:
-                if self.demo_mode:
-                    raise AdapterError(403, "forbidden", "Handoff is disabled in demo mode")
                 node = self._node(node_id, False)
+                node_gen = self._node_generation(node_id)
             if (node is None or isinstance(node, EphemeralNode)
                     or isinstance(node, RemoteNode) and adapter_id not in node.adapters):
                 raise AdapterError(404, "not_found", "Unknown handoff target")
-            yield node
+            yield node, node_gen
+
+    def _prune_handoff_origins(self, now):
+        for hid in [k for k, entry in self._handoff_origins.items() if entry[5] <= now]:
+            del self._handoff_origins[hid]
+
+    def record_handoff_origin(self, handoff_id, node_id, node_generation, workspace_id, node, *,
+                              repo_ref=None, patch_sha256=None):
+        now = monotonic()
+        with self.lock:
+            if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
+                    or self._node_generation(node_id) != node_generation):
+                return
+            self._prune_handoff_origins(now)
+            self._handoff_origins[handoff_id] = (
+                node_id, node_generation, workspace_id, deepcopy(repo_ref), patch_sha256, now + 3600.0
+            )
+            self._handoff_origins.move_to_end(handoff_id)
+            while len(self._handoff_origins) > 256:
+                self._handoff_origins.popitem(last=False)
+
+    def verify_handoff_origin(self, handoff_id, node_id, node_generation, workspace_id, *,
+                              repo_ref=None, patch_sha256=None):
+        now = monotonic()
+        with self.lock:
+            self._prune_handoff_origins(now)
+            entry = self._handoff_origins.get(handoff_id)
+            return entry is not None and entry[:5] == (node_id, node_generation, workspace_id, repo_ref, patch_sha256)
+
+    def purge_handoff_origins(self, node_id):
+        with self.lock:
+            for hid in [k for k, entry in self._handoff_origins.items() if entry[0] == node_id]:
+                del self._handoff_origins[hid]
 
     @contextmanager
     def agent_setup_scope(self, *, write=False):
@@ -1215,38 +1356,39 @@ class Gateway(SetupOnboarding):
             raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff response")
         return response_headers, raw
 
-    def drop_handoff(self, request):
+    def drop_handoff(self, request, *, expected_epoch=None):
         if not isinstance(request, dict) or request.keys() != {"source_node_id", "target_node_id", "filename"}:
             raise ValueError("Expected source_node_id, target_node_id and filename")
         source_id, target_id, filename = request["source_node_id"], request["target_node_id"], request["filename"]
         plan = plan_cross_node_handoff(source_id, target_id, filename, 0)
-        with self.lock:
-            source, target = self._node(source_id, self.demo_mode), self._node(target_id, self.demo_mode)
-        if source is None or target is None:
-            raise AdapterError(404, "not_found", "Node not found")
-        if isinstance(target, EphemeralNode):
-            raise AdapterError(404, "not_found", "Drop handoff target must be a host")
-        if not _drop_enabled(source):
-            raise AdapterError(403, "forbidden", "Source node has Drop disabled")
-        headers, body = {"Content-Type": JSON}, encode_json({"filename": filename})
-        if not plan["requires_relay"]:
-            response, raw = self._handoff_request(source, "/drop/handoff", headers, body, 201)
-            mime, size = None, None
-        else:
-            media_headers, raw = self._handoff_request(source, "/drop/read", headers, body, 200)
-            try:
-                name = drop_media_name(media_headers["X-HyperADE-Media-Name"])
-                mime = media_headers["X-HyperADE-Media-Mime"]
-                if (not isinstance(raw, bytes) or media_headers.get("Content-Type") != "application/octet-stream"
-                        or name != filename or not valid_media_mime(mime)):
-                    raise ValueError
-                size = len(raw)
-                plan_cross_node_handoff(source_id, target_id, name, size)
-            except (ValueError, TypeError, KeyError, AttributeError):
-                raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff source media") from None
-            upload = {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": quote(name, safe=""),
-                      "Content-Length": str(size)}
-            response, raw = self._handoff_request(target, "/media", upload, raw, 201)
+        with self.write_scope(expected_epoch=expected_epoch):
+            with self.lock:
+                source, target = self._node(source_id, self.demo_mode), self._node(target_id, self.demo_mode)
+            if source is None or target is None:
+                raise AdapterError(404, "not_found", "Node not found")
+            if isinstance(target, EphemeralNode):
+                raise AdapterError(404, "not_found", "Drop handoff target must be a host")
+            if not _drop_enabled(source):
+                raise AdapterError(403, "forbidden", "Source node has Drop disabled")
+            headers, body = {"Content-Type": JSON}, encode_json({"filename": filename})
+            if not plan["requires_relay"]:
+                response, raw = self._handoff_request(source, "/drop/handoff", headers, body, 201)
+                mime, size = None, None
+            else:
+                media_headers, raw = self._handoff_request(source, "/drop/read", headers, body, 200)
+                try:
+                    name = drop_media_name(media_headers["X-HyperADE-Media-Name"])
+                    mime = media_headers["X-HyperADE-Media-Mime"]
+                    if (not isinstance(raw, bytes) or media_headers.get("Content-Type") != "application/octet-stream"
+                            or name != filename or not valid_media_mime(mime)):
+                        raise ValueError
+                    size = len(raw)
+                    plan_cross_node_handoff(source_id, target_id, name, size)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff source media") from None
+                upload = {"Content-Type": "application/octet-stream", "X-HyperADE-Media-Name": quote(name, safe=""),
+                          "Content-Length": str(size)}
+                response, raw = self._handoff_request(target, "/media", upload, raw, 201)
         try:
             if response.get("Content-Type") != JSON:
                 raise ValueError
@@ -1356,9 +1498,11 @@ class Gateway(SetupOnboarding):
                 return
             self._closing = True
             self.closed.set()
+            with self._mode_cv:
+                self._mode_cv.notify_all()
             self._reconcile_wake.set()
             self._agent_setup_cancel.set()
-            self._stop_cloudflare()
+            self._stop_cloudflare(permanent=True)
             self._stop_mobile()
             self._stop_host()
         with self.log.ready:

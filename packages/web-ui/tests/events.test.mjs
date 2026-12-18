@@ -513,3 +513,37 @@ test('reconnect folds replayed suffix into the recovered message and keeps live 
   assert.equal(state.getState().pendingApprovals, 0);
   assert.deepEqual(state.getThreadState(state.getState(), key).dismissed, ['remote']);
 });
+
+test('saveReceipt ignores stale turn_seq and older turn_id after newer events', async t => {
+  Object.assign(globalThis, { location: { hash: '', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.location; });
+  let link;
+  t.mock.method(globalThis, 'fetch', async (url, { signal } = {}) => {
+    if (url.startsWith('/api/events')) return (link = stream(signal)).response;
+    return Response.json({ nodes: [{ id: 'local', adapters: ['codex'] }], event_cursor: 0 });
+  });
+  const state = await loadState('stale receipt');
+  const target = { node: 'local', adapter: 'codex' };
+  const key = state.threadKey(target, 't');
+  const live = () => state.getThreadState(state.getState(), key);
+  const beforeA = state.eventVersion();
+  const beforeB = state.eventVersion();
+  state.saveReceipt(target, { thread_id: 't', turn_id: 'b', status: 'running', turn_seq: 3 }, 'B', 'reqB', beforeB);
+  state.saveReceipt(target, { thread_id: 't', turn_id: 'a', status: 'completed', turn_seq: 2 }, 'A', 'reqA', beforeA);
+  assert.equal(live().turn, 'b');
+  assert.equal(live().turnSeq, 3);
+  assert.equal(live().prompt, 'B');
+  assert.equal(live().running, true);
+  // Newer SSE turn_id blocks an out-of-order receipt even when turn_seq is omitted.
+  await state.refreshMesh();
+  t.after(state.connectEvents(state.getState().epoch));
+  await settle();
+  const beforeOld = state.eventVersion();
+  await link.send(frame(1, 'turn.started', { thread_id: 't2', turn_id: 'new' }));
+  // send helper uses thread_id: 'thread'
+  const k2 = state.threadKey(target, 'thread');
+  await settle();
+  state.saveReceipt(target, { thread_id: 'thread', turn_id: 'old', status: 'completed', turn_seq: 1 }, 'Old', 'rOld', beforeOld);
+  assert.equal(state.getThreadState(state.getState(), k2).turn, 'new');
+  assert.equal(state.getThreadState(state.getState(), k2).turnSeq, undefined);
+});

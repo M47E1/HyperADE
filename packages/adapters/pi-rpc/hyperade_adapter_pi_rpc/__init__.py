@@ -2,11 +2,10 @@
 
 from concurrent.futures import Future, TimeoutError
 from copy import deepcopy
-import json
-import os
+import json, math, os, subprocess
+import time
 from pathlib import Path
 from queue import Queue
-import subprocess
 from threading import Lock, Thread
 from uuid import uuid4
 
@@ -20,9 +19,10 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.process import close_process_tree, start_process_group, terminate_process, windows_command
 from hyperade_drop import is_plain_local
 
-LIMIT = 4 << 20
-LEVELS = ("off", "minimal", "low", "medium", "high")
-
+LIMIT, LEVELS = 4 << 20, ("off", "minimal", "low", "medium", "high")
+DEFAULT_MAX_IDLE_SESSIONS = 4
+DEFAULT_IDLE_TTL_SECONDS = 300.0
+_UI_RESPONSE = "extension_ui_response"
 
 class _Rpc:
     def __init__(self, argv, cwd, spawn, event, lost, timeout):
@@ -30,22 +30,19 @@ class _Rpc:
                                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         self.event, self.lost, self.timeout = event, lost, timeout
         self.queue, self.pending, self.lock, self.dead = Queue(), {}, Lock(), False
+        self.last_used, self.session_path = time.monotonic(), None
 
     def start(self):
-        for action in (self._read, self._write):
-            Thread(target=action, daemon=True).start()
+        for action in (self._read, self._write): Thread(target=action, daemon=True).start()
 
     def send(self, kind, *, request=False, **fields):
         rid = uuid4().hex if request else fields.pop("id")
         wire = json.dumps(dict(fields, id=rid, type=kind)).encode() + b"\n"
-        if len(wire) > LIMIT:
-            raise AdapterError(400, "invalid_request", "Pi RPC payload is too large")
+        if len(wire) > LIMIT: raise AdapterError(400, "invalid_request", "Pi RPC payload is too large")
         with self.lock:
-            if self.dead or self.proc.poll() is not None:
-                raise AdapterError(503, "disconnected", "Pi RPC is closed")
+            if self.dead or self.proc.poll() is not None: raise AdapterError(503, "disconnected", "Pi RPC is closed")
             future = Future() if request else None
-            if future is not None:
-                self.pending[rid] = (kind, future)
+            if request: self.pending[rid] = kind, future
             self.queue.put(wire)
             return future
 
@@ -53,8 +50,7 @@ class _Rpc:
         return self.wait(self.send(kind, request=True, **fields))
 
     def wait(self, future):
-        try:
-            return wait_probe(future.result, self.timeout)
+        try: return wait_probe(future.result, self.timeout)
         except TimeoutError as exc:
             self.close()
             raise AdapterError(504, "timed_out", "Pi RPC request timed out") from exc
@@ -63,24 +59,20 @@ class _Rpc:
         try:
             with self.proc.stdout as stream:
                 while line := stream.readline(LIMIT + 1):
-                    if len(line) > LIMIT or not line.endswith(b"\n"):
-                        break
+                    if len(line) > LIMIT or not line.endswith(b"\n"): break
                     msg = strict_json_loads(line)
                     if msg.get("type") != "response":
                         self.event(self, msg)
                         continue
-                    with self.lock:
-                        pending = self.pending.pop(msg.get("id"), None)
+                    with self.lock: pending = self.pending.pop(msg.get("id"), None)
                     if pending:
                         command, future = pending
                         if msg.get("command") == command and msg.get("success") is True:
                             future.set_result(msg.get("data") or {})
                         else:
                             future.set_exception(AdapterError(400, "rpc_error", str(msg.get("error") or command)[:2048]))
-        except (OSError, ValueError, TypeError, AttributeError, AdapterError):
-            pass
-        finally:
-            self.close()
+        except (OSError, ValueError, TypeError, AttributeError, AdapterError): pass
+        finally: self.close()
 
     def _write(self):
         try:
@@ -88,61 +80,84 @@ class _Rpc:
                 while (line := self.queue.get()) is not None and not self.dead:
                     stream.write(line)
                     stream.flush()
-        except (OSError, ValueError):
-            self.close()
+        except (OSError, ValueError): self.close()
 
     def close(self):
         with self.lock:
-            if self.dead:
-                return
-            self.dead = True
-            pending, self.pending = self.pending, {}
+            if self.dead: return
+            self.dead, pending, self.pending = True, self.pending, {}
             self.queue.put(None)
-        try:
-            if isinstance(self.proc, subprocess.Popen):
-                close_process_tree(self.proc, 1)
-            else:
-                terminate_process(self.proc, 1)
-        except OSError:
-            pass
+        stop = close_process_tree if isinstance(self.proc, subprocess.Popen) else terminate_process
+        try: stop(self.proc, 1)
+        except OSError: pass
         finally:
             error = AdapterError(503, "disconnected", "Pi RPC connection lost")
-            for _, future in pending.values():
-                future.set_exception(error)
+            for _, future in pending.values(): future.set_exception(error)
             self.lost(self, error)
 
+def _resumable(path):
+    return path and Path(path).suffix == ".jsonl" and is_plain_local(Path(path), file=True)
 
 def _model_key(model):
     return (model["provider"] + "/" + model["id"]
             if isinstance(model, dict) and all(isinstance(model.get(k), str) and model[k] for k in ("provider", "id")) else None)
 
-
 class PiRpcAdapter(LocalAdapter):
     id, display_name = "pi-rpc", "Pi RPC"
     capabilities = dict(LocalAdapter.capabilities, approvals=True)
 
-    def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None,
-                 spawn=None, timeout=15):
+    def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None, spawn=None, timeout=15,
+                 max_idle_sessions=DEFAULT_MAX_IDLE_SESSIONS, idle_ttl_seconds=DEFAULT_IDLE_TTL_SECONDS):
+        if type(max_idle_sessions) is not int or max_idle_sessions < 0:
+            raise ValueError("max_idle_sessions must be a non-negative integer")
+        if idle_ttl_seconds is not None and (type(idle_ttl_seconds) not in (int, float)
+                or not math.isfinite(idle_ttl_seconds) or idle_ttl_seconds < 0):
+            raise ValueError("idle_ttl_seconds must be finite and non-negative or None")
         super().__init__(node_id, data_dir, workspace_roots)
         self.exe, self._explicit_cli = find_cli("pi", cli_path, windows_suffixes=(".exe", ".cmd", ".bat", ".ps1")), cli_path
         self.spawn, self.timeout, self.submit = spawn or subprocess.Popen, timeout, Lock()
-        self.sessions, self.model_cache = {}, None
+        self.sessions, self.model_cache, self._pinned = {}, None, None
+        self.max_idle_sessions, self.idle_ttl_seconds = max_idle_sessions, idle_ttl_seconds
+
+    def _touch(self, tid, rpc):
+        self.sessions.pop(tid, None)
+        self.sessions[tid], rpc.last_used = rpc, time.monotonic()
+        return rpc
+
+    def _sweep(self, keep=None):
+        now, ttl, active = time.monotonic(), self.idle_ttl_seconds, {run["rpc"] for run in self.active.values()}
+        idle, expired, candidates = 0, [], []
+        for tid, rpc in self.sessions.items():
+            if tid == self._pinned or tid in self.active or rpc in active: continue
+            with rpc.lock:
+                if rpc.dead or rpc.pending: continue
+            eligible = tid not in self.rows and _resumable(rpc.session_path)
+            if eligible and ttl is not None and now - rpc.last_used >= ttl: expired.append(tid)
+            elif tid != keep:
+                idle += 1
+                if eligible: candidates.append(tid)
+        candidates.sort(key=lambda tid: self.sessions[tid].last_used)  # Dict order breaks ties on coarse clocks.
+        excess = max(0, idle - self.max_idle_sessions)
+        return [self.sessions.pop(tid) for tid in expired + candidates[:excess]]
+
+    def _mark_idle(self, tid, rpc, row=None):
+        if self.sessions.get(tid) is rpc and not rpc.dead:
+            if row and tid not in self.rows and row["native"]: rpc.session_path = row["native"]
+            self._touch(tid, rpc)
+        return self._sweep()
 
     def refresh_executable(self, explicit=UNCHANGED, *, before_apply=None):
         with self.submit:
             with self.lock:
-                if self.closed or self.active:
-                    return False
+                if self.closed or self.active: return False
                 exe, value = prepare_cli_change("pi", self._explicit_cli, explicit, before_apply,
                                                 windows_suffixes=(".exe", ".cmd", ".bat", ".ps1"))
                 stale = ()
                 if exe != self.exe:
                     stale, self.sessions, self.model_cache = tuple(self.sessions.values()), {}, None
                 self.exe, self._explicit_cli = exe, value
-            for rpc in stale:
-                rpc.close()
+            for rpc in stale: rpc.close()
             return True
-
     commit_executable = refresh_executable
 
     def probe(self, timeout=8.0):
@@ -156,37 +171,33 @@ class PiRpcAdapter(LocalAdapter):
                 "steer_mode": "native"}
 
     def list_models(self):
-        with self.lock:
-            return deepcopy(self.model_cache) if self.model_cache else curated_models(self.id)
+        with self.lock: return deepcopy(self.model_cache) if self.model_cache else curated_models(self.id)
 
     def _connect(self, tid, row, cwd):
         with self.lock:
             exe = require_launch_executable(self.exe if not self.closed else None, self._explicit_cli, "Pi CLI is unavailable")
             if (rpc := self.sessions.get(tid)) and not rpc.dead:
-                return rpc, False
+                return self._touch(tid, rpc), False
             try:
                 rpc = _Rpc(windows_command([exe, "--mode", "rpc"]), cwd, self.spawn, lambda r, m: self._event(tid, r, m),
                            lambda r, e: self._lost(tid, r, e), self.timeout)
             except OSError as exc:
                 raise AdapterError(503, "offline", "Cannot start Pi RPC") from exc
-            self.sessions[tid] = rpc
+            self._touch(tid, rpc)
             rpc.start()
         try:
             path = row["native"]
             if path is None and row["messages"]:
                 raise AdapterError(409, "session_unavailable", "Pi did not report a resumable session")
-            if path and (Path(path).suffix != ".jsonl" or not is_plain_local(Path(path), file=True)):
-                raise AdapterError(404, "not_found", "Pi session file is unavailable")
+            if path and not _resumable(path): raise AdapterError(404, "not_found", "Pi session file is unavailable")
+            rpc.session_path = path
             switched = rpc.call("switch_session", sessionPath=path) if path else rpc.call("new_session")
-            if switched.get("cancelled"):
-                raise AdapterError(409, "cancelled", "Pi refused to change sessions")
-            state = rpc.call("get_state")
-            models = rpc.call("get_available_models").get("models", [])
+            if switched.get("cancelled"): raise AdapterError(409, "cancelled", "Pi refused to change sessions")
+            state, models = rpc.call("get_state"), rpc.call("get_available_models").get("models", [])
             rows = [model_row(key, m.get("name") or key, LEVELS if m.get("reasoning") else (),
                               state.get("thinkingLevel")) for m in models if (key := _model_key(m))]
             with self.lock:
-                if rows:
-                    self.model_cache = model_catalog(rows, _model_key(state.get("model")))
+                if rows: self.model_cache = model_catalog(rows, _model_key(state.get("model")))
             return rpc, True
         except Exception:
             rpc.close()
@@ -197,65 +208,62 @@ class PiRpcAdapter(LocalAdapter):
         provider = model = ""
         if req.model not in (None, "default"):
             provider, _, model = req.model.partition("/")
-            if not provider or not model:
-                raise AdapterError(400, "invalid_request", "Expected a provider/model Pi ID")
+            if not provider or not model: raise AdapterError(400, "invalid_request", "Expected a provider/model Pi ID")
         prompt, images = prompt_images(req.prompt, req.attachments)
         with self.submit:
             with self.lock:
-                if req.request_id and (saved := self.ledger.get(req.request_id)) is not None:
-                    return dict(saved)
+                if req.request_id and (saved := self.ledger.get(req.request_id)) is not None: return dict(saved)
                 tid, row, cwd = self._prepare(req)
-            rpc, fresh = self._connect(tid, row, cwd)
+                stale, self._pinned, fresh = self._sweep(keep=tid), tid, False
             try:
-                if provider:
-                    rpc.call("set_model", provider=provider, modelId=model)
-                if req.effort is not None:
-                    rpc.call("set_thinking_level", level=req.effort)
+                for old in stale: old.close()
+                rpc, fresh = self._connect(tid, row, cwd)
+                if provider: rpc.call("set_model", provider=provider, modelId=model)
+                if req.effort is not None: rpc.call("set_thinking_level", level=req.effort)
                 with self.lock:
-                    if self.closed:
-                        raise AdapterError(503, "offline", "Pi is closed")
+                    if self.closed: raise AdapterError(503, "offline", "Pi is closed")
                     fields = {"images": images} if images else {}
                     ack = rpc.send("prompt", request=True, message=prompt, **fields)
                     run, receipt = self._begin(tid, row, req.prompt, rpc=rpc, approvals={}, ending=False)
-                    if req.request_id:
-                        self.ledger.put(req.request_id, receipt)
+                    self._pinned = None
+                    if req.request_id: self.ledger.put(req.request_id, receipt)
             except Exception:
-                if fresh:
-                    rpc.close()
+                if fresh: rpc.close()
                 raise
+            finally:
+                if self._pinned == tid:
+                    with self.lock:
+                        self._pinned = None
+                        stale = self._sweep()
+                    for old in stale: old.close()
             Thread(target=self._await_prompt, args=(tid, run, ack, fresh), daemon=True).start()
             return receipt
 
     def _await_prompt(self, tid, run, ack, fresh):
-        try:
-            run["rpc"].wait(ack)
+        try: run["rpc"].wait(ack)
         except AdapterError as exc:
+            stale = ()
             with self.lock:
-                if self.active.get(tid) is run:
-                    self._cancel(tid, run)
-                    self._finish(tid, run, exc)
-                    if fresh:
-                        run["rpc"].close()
-
-    def _reply(self, rpc, rid, **fields):
-        rpc.send("extension_ui_response", id=rid, **fields)
+                if self.active.get(tid) is not run: return
+                self._cancel(tid, run)
+                self._finish(tid, run, exc)
+                if fresh:
+                    run["rpc"].close()
+                else: stale = self._mark_idle(tid, run["rpc"])
+            for old in stale: old.close()
 
     def get_thread(self, tid):
         with self.lock:
-            result = super().get_thread(tid)
-            run = self.active.get(tid)
+            result, run = super().get_thread(tid), self.active.get(tid)
             result["pending_approvals"] = [dict(payload) for _, payload in run["approvals"].values()] if run else []
             return result
 
     def _cancel(self, tid, run, *, send=True):
         for rid, (peer, _) in run["approvals"].items():
-            try:
-                if send:
-                    self._reply(run["rpc"], peer, confirmed=False)
-            except AdapterError:
-                send = False
-            if not self.closed:
-                self.events.publish("thread.updated", {"resolved_approval_id": rid}, thread_id=tid)
+            if send:
+                try: run["rpc"].send(_UI_RESPONSE, id=peer, confirmed=False)
+                except AdapterError: send = False
+            if not self.closed: self.events.publish("thread.updated", {"resolved_approval_id": rid}, thread_id=tid)
         run["approvals"].clear()
 
     def _event(self, tid, rpc, msg):
@@ -267,14 +275,12 @@ class PiRpcAdapter(LocalAdapter):
                 if method == "confirm" and current and not run["stopping"] and not self.closed:
                     if not any(existing == peer for existing, _ in run["approvals"].values()):
                         rid = uuid4().hex
-                        payload = {
-                            "turn_id": run["id"], "request_id": rid,
-                            "summary": msg.get("message") or msg.get("title") or "Pi confirmation",
-                        }
+                        payload = dict(turn_id=run["id"], request_id=rid,
+                                       summary=msg.get("message") or msg.get("title") or "Pi confirmation")
                         run["approvals"][rid] = peer, payload
                         self.events.publish("turn.approval_required", payload, thread_id=tid)
                 elif method in ("confirm", "select", "input", "editor"):
-                    self._reply(rpc, peer, cancelled=True)
+                    rpc.send(_UI_RESPONSE, id=peer, cancelled=True)
             elif current and kind == "message_update":
                 update = msg.get("assistantMessageEvent") or {}
                 if update.get("type") == "text_delta" and isinstance(delta := update.get("delta"), str):
@@ -290,20 +296,19 @@ class PiRpcAdapter(LocalAdapter):
                 Thread(target=self._settle, args=(tid, run, error), daemon=True).start()
 
     def _settle(self, tid, run, error):
-        try:
-            path = run["rpc"].call("get_state").get("sessionFile")
-        except AdapterError:
-            path = None
+        try: path = run["rpc"].call("get_state").get("sessionFile")
+        except AdapterError: path = None
         with self.lock:
-            if self.active.get(tid) is run:
-                if isinstance(path, str) and Path(path).is_absolute():
-                    self.rows[tid]["native"] = path
-                self._finish(tid, run, error)
+            if self.active.get(tid) is not run: return
+            row = self.rows[tid]
+            if isinstance(path, str) and Path(path).is_absolute(): row["native"] = path
+            self._finish(tid, run, error)
+            stale = self._mark_idle(tid, run["rpc"], row)
+        for old in stale: old.close()
 
     def _lost(self, tid, rpc, error):
         with self.lock:
-            if self.sessions.get(tid) is rpc:
-                del self.sessions[tid]
+            if self.sessions.get(tid) is rpc: del self.sessions[tid]
             if (run := self.active.get(tid)) and run["rpc"] is rpc:
                 self._cancel(tid, run, send=False)
                 self._finish(tid, run, run.get("terminal_error") if run["ending"] else error)
@@ -321,22 +326,18 @@ class PiRpcAdapter(LocalAdapter):
                 self._cancel(thread_id, run)
                 rpc.send("clear_queue", request=True)
                 ack = rpc.send("abort", request=True)
-            else:
-                ack = rpc.send("steer", request=True, message=text)
+            else: ack = rpc.send("steer", request=True, message=text)
         rpc.wait(ack)
-        if action == "stop":
-            return {"status": "cancellation_requested"}
+        if action == "stop": return {"status": "cancellation_requested"}
         return {"ok": True, "mode": "native", "thread_id": thread_id, "turn_id": run["id"]}
 
     def answer_approval(self, thread_id, request_id, decision):
         with self.lock:
             run = self.active.get(thread_id)
-            if not run or request_id not in run["approvals"]:
-                raise AdapterError(404, "not_found", "Unknown Pi confirmation")
+            if not run or request_id not in run["approvals"]: raise AdapterError(404, "not_found", "Unknown Pi confirmation")
             action, _ = approval_choice(decision)
-            if action == "select":
-                raise AdapterError(400, "invalid_request", "Expected a yes/no decision")
-            self._reply(run["rpc"], run["approvals"][request_id][0], confirmed=action == "accept")
+            if action == "select": raise AdapterError(400, "invalid_request", "Expected a yes/no decision")
+            run["rpc"].send(_UI_RESPONSE, id=run["approvals"][request_id][0], confirmed=action == "accept")
             del run["approvals"][request_id]
             self.events.publish("thread.updated", {"resolved_approval_id": request_id}, thread_id=thread_id)
         return {"ok": True}
@@ -346,5 +347,4 @@ class PiRpcAdapter(LocalAdapter):
             self.closed = True
             self.events.close()
             sessions = tuple(self.sessions.values())
-        for rpc in sessions:
-            rpc.close()
+        for rpc in sessions: rpc.close()

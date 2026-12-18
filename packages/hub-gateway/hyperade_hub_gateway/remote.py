@@ -59,10 +59,11 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "unsafe_git_config", "unsafe_git_command", "unsafe_path", "not_git_repository",
                   "invalid_checkpoint", "checkpoint_not_found", "checkpoint_conflict",
                   "sensitive_patch_file", "patch_sha256_mismatch", "repo_ref_mismatch", "patch_too_large",
-                  "payload_too_large", "turn_rejected",
+                  "worktree_isolation_required", "payload_too_large", "turn_rejected",
                   "git_actions_local_only", "git_identity_required", "git_auth_required", "git_filter_required",
                   "detached_head",
                   "merge_conflict", "no_merge_in_progress", "merge_not_owned", "branch_changed",
+                  "source_worktree_dirty", "nothing_to_merge",
                   "gh_unavailable", "gh_auth_required", "pr_failed",
                   "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
                   "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")
@@ -370,7 +371,9 @@ class RemoteNode:
                                 oid = value.get("checkpoint_id")
                                 if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
                                     return reply({"error": error, "checkpoint_id": oid}, status)
-                            if error == "dirty_worktree" and method == "DELETE" and status == 409:
+                            if ((error == "dirty_worktree" and method == "DELETE"
+                                 or error == "source_worktree_dirty" and method == "POST" and target.endswith("/git/merge"))
+                                    and status == 409):
                                 paths = value.get("dirty_paths")
                                 if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:50]):
                                     return reply({"error": error, "dirty_paths": paths[:50]}, status)

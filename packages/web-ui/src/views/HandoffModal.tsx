@@ -85,10 +85,19 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const targetKey = targetNodeId && targetAdapterId ? JSON.stringify([targetNodeId, targetAdapterId]) : '';
   const workspaces = wsState.scope === targetKey ? wsState.rows : [];
   const wsReady = Boolean(targetKey) && wsState.scope === targetKey && wsState.ready && !wsLoading;
+  const canReuseWorkspace = Boolean(
+    source.nodeId && targetNodeId && source.nodeId === targetNodeId &&
+    source.workspaceId && targetWorkspaceId && source.workspaceId === targetWorkspaceId,
+  );
+  const effectiveUseWorktree = canReuseWorkspace ? useWorktree : true;
   const applyScope = prepared
-    ? JSON.stringify([prepared.handoff.handoff_id, prepared.handoff.patch_sha256 ?? '', targetNodeId, targetAdapterId, targetWorkspaceId, useWorktree])
+    ? JSON.stringify([prepared.handoff.handoff_id, prepared.handoff.patch_sha256 ?? '', targetNodeId, targetAdapterId, targetWorkspaceId, effectiveUseWorktree])
     : '';
   const mismatch = Boolean(applyScope) && mismatchScope === applyScope;
+
+  useEffect(() => {
+    if (!canReuseWorkspace && !useWorktree) setUseWorktree(true);
+  }, [canReuseWorkspace, useWorktree]);
 
   useEffect(() => {
     if (!mismatch && allowMismatch) setAllowMismatch(false);
@@ -222,7 +231,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
     const reqWorkspaceId = targetWorkspaceId;
     const reqApplyScope = applyScope;
     const reqAllowMismatch = mismatch && allowMismatch ? true : undefined;
-    const reqUseWorktree = useWorktree;
+    const reqUseWorktree = canReuseWorkspace ? useWorktree : true;
     const reqPrepared = prepared;
     inFlightRef.current = true;
     setApplying(true);
@@ -254,7 +263,12 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         setMismatchScope(reqApplyScope);
         setAllowMismatch(false);
       }
-      setError(handoffErrorMessage(err, 'apply'));
+      if (err instanceof ApiError && err.status === 409 && err.code === 'worktree_isolation_required') {
+        setUseWorktree(true);
+        setError(t('handoffErrWorktreeRequired'));
+      } else {
+        setError(handoffErrorMessage(err, 'apply'));
+      }
     } finally {
       end?.();
       inFlightRef.current = false;
@@ -331,8 +345,9 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         </label>
         {wsError && <Notice error>{wsError}</Notice>}
         <div class="row wrap cmd-handoff-flags">
-          <label class="row"><input type="checkbox" checked={useWorktree} disabled={applying}
+          <label class="row"><input type="checkbox" checked={effectiveUseWorktree} disabled={applying || !canReuseWorkspace}
             onChange={e => {
+              if (!canReuseWorkspace) return;
               setUseWorktree(e.currentTarget.checked);
               setMismatchScope('');
               setAllowMismatch(false);
@@ -341,6 +356,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
           <label class="row"><input type="checkbox" checked={includePatch} disabled={busy}
             onChange={e => { setIncludePatch(e.currentTarget.checked); markEdited(); }}/>{t('handoffIncludePatch')}</label>
         </div>
+        {!canReuseWorkspace && <small class="muted">{t('handoffWorktreeRequiredHint')}</small>}
         <label class="field">
           <span>{t('handoffDoneItems')}</span>
           <textarea rows={3} value={doneText} disabled={busy} placeholder={t('handoffDonePlaceholder')}

@@ -30,6 +30,7 @@ interface TrustPromptState {
   scan?: ExtensionScanResponse;
   scanLoading: boolean;
   scanError: string;
+  scanErrorFindings?: ExtensionFinding[];
 }
 
 function statusBadge(ext: ExtensionEntry): { cls: string; label: string } {
@@ -335,13 +336,15 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
     }
   }
 
-  function runToggle(ext: ExtensionEntry, enabled: boolean, confirmSha?: string) {
+  function runToggle(ext: ExtensionEntry, enabled: boolean, confirmSha?: string, acceptWarnings = false) {
     if (!isManageableExtension(ext)) return;
     void runMutation(
       `toggle:${ext.id}`,
-      signal => toggleExtension(ext.id, confirmSha !== undefined
-        ? { enabled, confirm_trust_sha256: confirmSha }
-        : { enabled }, signal),
+      signal => toggleExtension(ext.id, {
+        enabled,
+        ...(confirmSha !== undefined ? { confirm_trust_sha256: confirmSha } : {}),
+        ...(acceptWarnings ? { accept_warnings: true } : {}),
+      }, signal),
       res => {
         closeTrustModal();
         setNotice({ text: enabled ? t('extActionEnabled', { name: ext.name }) : t('extActionDisabled', { name: ext.name }) });
@@ -353,14 +356,20 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
           openTrustModal(ext, prompt.sha256 || undefined);
           return true;
         }
+        const findings = enabled ? extractFindings(err) : [];
         if (confirmSha !== undefined) {
           scanAbortRef.current?.abort();
           scanAbortRef.current = undefined;
           scanSeqRef.current++;
           setTrustChecked(false);
           setTrustTarget(cur => cur && cur.ext.id === ext.id
-            ? { ...cur, scan: undefined, scanLoading: false, scanError: extErrorText(err) }
+            ? { ...cur, scan: undefined, scanLoading: false, scanError: extErrorText(err), scanErrorFindings: findings }
             : cur);
+          return true;
+        }
+        if (findings.length) {
+          setTrustChecked(false);
+          setTrustTarget({ ext, scanLoading: false, scanError: extErrorText(err), scanErrorFindings: findings });
           return true;
         }
         return false;
@@ -409,7 +418,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
   function handleInstall(mod: CatalogModule) {
     void runMutation(
       `install:${mod.id}`,
-      signal => installExtension(mod.id, { version: mod.version, trust: false }, signal),
+      signal => installExtension(mod.id, { expected_version: mod.version, sha256: mod.sha256, trust: false }, signal),
       res => {
         setNotice({ text: t('extCatInstalled', { name: mod.name }), showInstalled: true });
         void syncStoreExtensions(flattenExtensionState(res.extensions));
@@ -614,6 +623,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
         {trustTarget.scanLoading ? <p class="muted" role="status">{t('extTrustScanning')}</p>
           : trustTarget.scanError ? <div class="stack">
             <Notice error>{trustTarget.scanError}</Notice>
+            {trustTarget.scanErrorFindings && <FindingsList findings={trustTarget.scanErrorFindings} alert/>}
             <div class="row wrap">
               <button type="button" disabled={!canManage || mutating}
                 onClick={() => openTrustModal(trustTarget.ext, trustTarget.expectedSha256)}>
@@ -659,7 +669,11 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
           </> : null}
         <div class="row wrap">
           <button type="button" class="primary" disabled={trustConfirmDisabled}
-            onClick={() => { if (trustScan && !trustConfirmDisabled) runToggle(trustTarget.ext, true, trustScan.sha256); }}>
+            onClick={() => {
+              if (trustScan && !trustConfirmDisabled) {
+                runToggle(trustTarget.ext, true, trustScan.sha256, trustHasWarning && trustChecked);
+              }
+            }}>
             {busyKey === `toggle:${trustTarget.ext.id}` ? t('extActionUpdating') : t('extTrustConfirm')}
           </button>
           <button type="button" disabled={mutating} onClick={closeTrustModal}>

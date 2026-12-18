@@ -42,11 +42,14 @@ class SetupOnboarding:
                 self._setup_error = "无法读取本机配置：请检查 setup.json 的格式和文件权限。"
             self._setup_loaded = True
 
+    def _is_closing(self):
+        return getattr(self, "_closing", False) or self.closed.is_set()
+
     def _live_setup(self, *, write=False):
+        if self._is_closing():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if self.demo_mode:
             raise AdapterError(409, "setup_disabled_in_demo", "示范模式不修改本机配置。")
-        if self.closed.is_set():
-            raise AdapterError(503, "closing", "网关正在关闭。")
         if write and self._setup_error:
             raise AdapterError(409, "setup_invalid", self._setup_error)
 
@@ -109,7 +112,7 @@ class SetupOnboarding:
         if _has_external_extension(ext_id, self.data, external_dirs=(*cli, *self._setup["ext_dirs"])):
             raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed externally")
 
-    def install_extension(self, ext_id, *, version=None, trust=False):
+    def install_extension(self, ext_id, *, release_tag=None, expected_version=None, expected_sha256=None, trust=False, accept_warnings=False):
         from hyperade_ops_dx.ext_cli import _check_ext_id, install_extension
 
         ext_id = _check_ext_id(ext_id)
@@ -138,8 +141,9 @@ class SetupOnboarding:
             state["extensions"] = self._extension_state()
 
         result = install_extension(
-            ext_id, data_dir=data, version=version, trust=trust, notify_hub=False,
-            commit_lock=commit_scope, on_commit=commit, external_dirs=lambda: state["ext_dirs"],
+            ext_id, data_dir=data, release_tag=release_tag, expected_version=expected_version,
+            expected_sha256=expected_sha256, trust=trust, accept_warnings=accept_warnings,
+            notify_hub=False, commit_lock=commit_scope, on_commit=commit, external_dirs=lambda: state["ext_dirs"],
         )
         return dict(result, reloaded=True, extensions=state["extensions"])
 
@@ -240,6 +244,8 @@ class SetupOnboarding:
         return tailnet_ipv4(found.get("tailscale_ip")) if found.get("online") is not False else None
 
     def _start_host(self, ip, port):
+        if self._is_closing():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if not tailnet_ipv4(ip):
             raise AdapterError(503, "tailscale_unavailable", "未找到可用的 Tailscale IPv4，请先连接 Tailscale。")
         if self._host_server is not None:
@@ -326,16 +332,19 @@ class SetupOnboarding:
             return dict(self.host_node_state(), **asdict(code))
 
     def _restore_host(self):
-        if self._setup["host_node"]["enabled"]:
-            try:
-                self._start_host(self._tail_ip(), self._setup["host_node"]["port"])
-            except AdapterError as exc:
-                self._host_error = exc.message
-            else:
-                self._host_error = None
+        with self._setup_lock:
+            if not self._is_closing() and not self.demo_mode and self._setup["host_node"]["enabled"]:
+                try:
+                    self._start_host(self._tail_ip(), self._setup["host_node"]["port"])
+                except AdapterError as exc:
+                    self._host_error = exc.message
+                else:
+                    self._host_error = None
 
     def attach_primary(self, server):
         with self._setup_lock:
+            if self._is_closing():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
             self._primary = server
             self._restore_mobile()
             self._restore_cloudflare()
@@ -383,6 +392,8 @@ class SetupOnboarding:
             raise AdapterError(503, "cloudflared_unavailable", "未找到 cloudflared，请安装后重新检测。")
 
     def _start_cloudflare(self, config):
+        if self._is_closing():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         verifier = AccessVerifier(enabled=True, issuer=config["issuer"], aud=config["aud"], owner_email=config["owner_email"])
         listener = None
         try:
@@ -397,27 +408,32 @@ class SetupOnboarding:
         self._cloudflare_server = listener
         self._cloudflare_error = None
 
-    def _stop_cloudflare(self):
+    def _stop_cloudflare(self, *, permanent=False):
         listener, self._cloudflare_server = self._cloudflare_server, None
         if listener is not None:
             listener.listener_closed.set()
-        self._cloudflare.stop()
+        if permanent:
+            self._cloudflare.close()
+        else:
+            self._cloudflare.stop()
         stop_listener(listener)
         if listener is not None:
             with self.log.ready:
                 self.log.ready.notify_all()
 
     def _restore_cloudflare(self):
-        config = self._cloudflare_config()
-        if self.demo_mode or self._primary is None or not config["enabled"] or self._cloudflare_server is not None:
-            return
-        try:
-            self._cloudflare_prerequisites(config, self._cloudflare.stored_token())
-            self._start_cloudflare(config)
-        except AdapterError as exc:
-            self._cloudflare_error = exc.message
-        except ValueError:
-            self._cloudflare_error = "无法读取私有隧道令牌，请检查权限或重新填写。"
+        with self._setup_lock:
+            config = self._cloudflare_config()
+            if (self._is_closing() or self.demo_mode or self._primary is None
+                    or not config["enabled"] or self._cloudflare_server is not None):
+                return
+            try:
+                self._cloudflare_prerequisites(config, self._cloudflare.stored_token())
+                self._start_cloudflare(config)
+            except AdapterError as exc:
+                self._cloudflare_error = exc.message
+            except ValueError:
+                self._cloudflare_error = "无法读取私有隧道令牌，请检查权限或重新填写。"
 
     def cloudflare_save_config(self, payload):
         with self._setup_lock:
@@ -497,15 +513,18 @@ class SetupOnboarding:
             return self.cloudflare_state()
 
     def _restore_mobile(self):
-        if not self.demo_mode and self._primary and self._setup["mobile_tailscale"]["enabled"]:
-            try:
-                self._start_mobile(self._tail_ip())
-            except AdapterError as exc:
-                self._mobile_error = exc.message
-            else:
-                self._mobile_error = None
+        with self._setup_lock:
+            if not self._is_closing() and not self.demo_mode and self._primary and self._setup["mobile_tailscale"]["enabled"]:
+                try:
+                    self._start_mobile(self._tail_ip())
+                except AdapterError as exc:
+                    self._mobile_error = exc.message
+                else:
+                    self._mobile_error = None
 
     def _start_mobile(self, ip):
+        if self._is_closing():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if not tailnet_ipv4(ip):
             raise AdapterError(503, "tailscale_unavailable", "未找到可用的 Tailscale IPv4，请先连接 Tailscale。")
         if self._primary is None or not self._primary.loopback_only or self.ingress != "tailscale-direct":

@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], [1, 2, 3, 4, 5, 6, 7])
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], [1, 2, 3, 4, 5, 6, 7, 8])
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":
@@ -292,3 +292,82 @@ class StoreTests(unittest.TestCase):
             self.assertTrue(delete_clip(db, "10", now + 20))
             self.assertFalse(delete_clip(db, "10", now + 20))
             self.assertEqual(list_clips(db, now + 86410), [])
+
+    def test_node_generation_isolation_and_revoke_node(self):
+        with self.store.transaction() as db:
+            k1 = ("box", "codex", "t1")
+            k2 = ("box", "codex", "t2")
+            t1 = tasks.start(db, k1, {"turn_id": "a1"}, node_generation="genA")
+            t2 = tasks.start(db, k2, {"turn_id": "a2"}, node_generation="genA")
+            tasks.transition(db, t2, "WAITING_APPROVAL")
+            self.assertEqual(len(tasks.pending(db, "box", node_generation="genA")), 2)
+            self.assertEqual(tasks.pending(db, "box", node_generation="genB"), [])
+            snap = tasks.pending(db, "box", node_generation="genA")[0]
+            tasks.revoke_node(db, "box", "genA")
+            self.assertEqual(tasks.pending(db, "box"), [])
+            self.assertEqual(tasks.list_tasks(db, node_id="box"), [])
+            revoked = tasks.list_tasks(db, node_id="box", include_revoked=True)
+            self.assertEqual({r["state"] for r in revoked}, {"ABORTED"})
+            self.assertEqual({r["last_error"] for r in revoked}, {"node_removed"})
+            self.assertEqual({r["revoked"] for r in revoked}, {1})
+            # Reusing the same node_id and thread_id under a fresh generation succeeds cleanly.
+            b1 = tasks.start(db, k1, {"turn_id": "b1"}, node_generation="genB")
+            self.assertIsNotNone(b1)
+            self.assertNotEqual(b1, t1)
+            # Stale genA reconcile/observe/start cannot affect genB.
+            tasks.reconcile(db, snap, {"running": False})
+            tasks.observe(db, dict(node_id="box", adapter_id="codex", thread_id="t1",
+                                   type="turn.failed", payload={"turn_id": "b1"}), node_generation="genA")
+            self.assertIsNone(tasks.start(db, k1, {"turn_id": "a3"}, explicit=True, node_generation="genA"))
+            row, = tasks.list_tasks(db, node_id="box")
+            self.assertEqual((row["state"], row["node_generation"]), ("RUNNING", "genB"))
+
+    def test_inferred_reconcile_done_superseded_by_late_turn_failed(self):
+        with self.store.transaction() as db:
+            tasks.start(db, KEY, {"turn_id": "t1"}, explicit=True)
+            snap, = tasks.pending(db)
+            tasks.reconcile(db, snap, {"running": False})
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["terminal_inferred"]), ("DONE", 1))
+            # Unrelated turn_id is ignored.
+            events.append(db, event("turn.failed", turn_id="t0", message="wrong turn"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "DONE")
+            # Matching turn_id supersedes inferred DONE -> ABORTED (confirmed).
+            events.append(db, event("turn.failed", turn_id="t1", message="acp failed"))
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["terminal_inferred"], row["last_error"], row["turn_count"]),
+                             ("ABORTED", 0, "acp failed", 1))
+            # Confirmed ABORTED cannot flip back to DONE.
+            events.append(db, event("turn.completed", turn_id="t1"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "ABORTED")
+            # Confirmed DONE via authoritative status+turn_id is immutable.
+            tasks.start(db, KEY, {"turn_id": "t2"}, explicit=True)
+            snap2, = tasks.pending(db)
+            tasks.reconcile(db, snap2, {"running": False, "status": "completed", "turn_id": "t2"})
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["terminal_inferred"]), ("DONE", 0))
+            events.append(db, event("turn.failed", turn_id="t2", message="too late"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "DONE")
+
+    def test_out_of_order_start_receipt_does_not_roll_back_newer_turn_seq(self):
+        with self.store.transaction() as db:
+            tasks.start(db, KEY, {"turn_id": "b", "turn_seq": 3, "node_instance_id": "inst1"}, explicit=True)
+            events.append(db, event("turn.approval_required", turn_id="b", request_id="req1"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+            # Late receipt for turn A (turn_seq=2) on the same instance is ignored.
+            self.assertIsNone(tasks.start(db, KEY, {"turn_id": "a", "turn_seq": 2, "node_instance_id": "inst1"},
+                                          explicit=True))
+            # Same turn_seq with different turn_id is also ignored.
+            self.assertIsNone(tasks.start(db, KEY, {"turn_id": "c", "turn_seq": 3, "node_instance_id": "inst1"},
+                                          explicit=True))
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["turn_count"], row["turn_seq"]), ("WAITING_APPROVAL", 1, 3))
+            # Restarted instance resets turn_seq to 1 and is accepted when it matches live_instance.
+            self.assertIsNotNone(tasks.start(db, KEY, {"turn_id": "d", "turn_seq": 1, "node_instance_id": "inst2"},
+                                             explicit=True, live_instance="inst2"))
+            # Dead inst1 receipt is rejected when live_instance is inst2.
+            self.assertIsNone(tasks.start(db, KEY, {"turn_id": "e", "turn_seq": 9, "node_instance_id": "inst1"},
+                                          explicit=True, live_instance="inst2"))
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["turn_count"], row["node_instance_id"], row["turn_seq"]),
+                             ("RUNNING", 2, "inst2", 1))

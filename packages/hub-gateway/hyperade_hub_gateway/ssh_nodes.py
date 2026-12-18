@@ -11,7 +11,7 @@ import socket
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -33,6 +33,7 @@ SSH_ROOT = "/api/mesh/ssh"
 _RESOURCE = re.compile(SSH_ROOT + r"/([a-z0-9][a-z0-9_-]{0,31})(/reconnect)?")
 _HOST = re.compile(r"[A-Za-z0-9._:@\[\]-]{1,253}")
 _USER = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_REG_ID = re.compile(r"[0-9a-f]{16,64}")
 _LOOPBACK = "127.0.0.1"
 _BACKOFF = (2, 5, 15, 30)
 _GRACE = 120
@@ -286,8 +287,9 @@ def _port(value):
     return value
 
 
-def _spec(value, *, require_name=False):
-    if not isinstance(value, dict) or value.keys() - {"id", "host", "port", "user", "name"}:
+def _spec(value, *, require_name=False, allow_registration=False):
+    allowed = {"id", "host", "port", "user", "name"} | ({"registration_id"} if allow_registration else set())
+    if not isinstance(value, dict) or value.keys() - allowed:
         raise ValueError("Invalid SSH settings")
     host = value.get("host")
     if not _valid_host(host):
@@ -305,6 +307,11 @@ def _spec(value, *, require_name=False):
         result["name"] = name
     if "id" in value:
         result["id"] = validate_node_id(value["id"])
+    if "registration_id" in value:
+        reg = value["registration_id"]
+        if not isinstance(reg, str) or not _REG_ID.fullmatch(reg):
+            raise ValueError("Invalid SSH registration ID")
+        result["registration_id"] = reg
     return result
 
 
@@ -369,6 +376,10 @@ class SshNodeManager:
     def __contains__(self, node_id):
         return node_id in self._links
 
+    def generation(self, node_id):
+        link = self._links.get(node_id)
+        return link.spec.get("registration_id", "") if link is not None else None
+
     def _live(self, link=None):
         if self.hub.demo_mode:
             raise _error("setup_disabled_in_demo", 409)
@@ -388,9 +399,10 @@ class SshNodeManager:
 
     def restore(self):
         with self.hub.lock, self.hub.ephemeral.cv:
-            if self._closed or self.hub.demo_mode or self._links:
+            if self._closed or self.hub.closed.is_set() or self.hub.demo_mode or self._links:
                 return
             self._load_error = False
+            backfilled = []
             try:
                 self.path.lstat()
                 registry = decode_json(read_private(self.path, max_bytes=1 << 20))
@@ -399,7 +411,11 @@ class SshNodeManager:
                         or not isinstance(registry["nodes"], list)):
                     raise ValueError("Invalid SSH registry")
                 for row in registry["nodes"]:
-                    self._reserve(_spec(row, require_name=True), saved=True)
+                    spec = _spec(row, require_name=True, allow_registration=True)
+                    if "registration_id" not in spec:
+                        spec["registration_id"] = secrets.token_hex(16)
+                        backfilled.append((spec["id"], spec["registration_id"]))
+                    self._reserve(spec, saved=True)
             except FileNotFoundError:
                 return
             except (OSError, KeyError, ValueError, TypeError, AdapterError):
@@ -407,6 +423,13 @@ class SshNodeManager:
                 self._links.clear()
                 self._load_error = True
                 return
+            if backfilled:
+                with suppress(OSError, AdapterError):
+                    self._save()
+                if self.hub.store is not None:
+                    with suppress(sqlite3.Error), self.hub.store.transaction() as db:
+                        for node_id, reg in backfilled:
+                            tasks.bind_node_generation(db, node_id, reg)
             for link in self._links.values():
                 self._start(link)
 
@@ -511,7 +534,8 @@ class SshNodeManager:
                 raise _error(error) from None
 
     def probe(self, spec, accept_new_host_key=False, *, _link=None):
-        raw = self._run(_spec(spec), _VERSION, link=_link, accept=accept_new_host_key, error="ssh_probe_failed")
+        raw = self._run(_spec(spec, allow_registration=_link is not None), _VERSION, link=_link,
+                        accept=accept_new_host_key, error="ssh_probe_failed")
         match = re.fullmatch(rb"\(([0-9]{1,3}),\s*([0-9]{1,3})\)", raw)
         if not match:
             raise _error("ssh_probe_failed")
@@ -529,7 +553,7 @@ class SshNodeManager:
             raise _error("ssh_extra_forwarding", 400)
 
     def ensure_remote_pyz(self, spec, pyz_bytes, sha256_hex, *, _link=None):
-        spec = _spec(spec)
+        spec = _spec(spec, allow_registration=_link is not None)
         if hashlib.sha256(pyz_bytes).hexdigest() != sha256_hex:
             raise _error("ssh_checksum_mismatch")
         expected = sha256_hex.encode("ascii")
@@ -619,7 +643,8 @@ class SshNodeManager:
         forward = (*_TUNNEL, "-L", f"{_LOOPBACK}:{port}:{_LOOPBACK}:{agent.port}")
         with self._child(spec, link=link, options=forward) as tunnel:
             peer = dict(id=spec["id"], name=spec["name"], transport="ssh", tailscale_ip=_LOOPBACK,
-                        port=port, public_key=agent.public_key, adapters=ADAPTER_IDS)
+                        port=port, public_key=agent.public_key, adapters=ADAPTER_IDS,
+                        registration_id=spec.get("registration_id", ""))
             client = RemoteNode(peer, self.hub._self(pairing=True)["id"], self.hub.seed,
                                 on_connection_change=self.hub._remote_connection_changed)
             try:
@@ -664,27 +689,53 @@ class SshNodeManager:
 
     def _monitor(self, link, client, tunnel):
         node_id = link.spec["id"]
+        reg = link.spec.get("registration_id", "")
         self._authenticate(link, client, tunnel)
+        replay = {"due": None, "deadline": None}
         with self.hub.lock:
             self._live(link)
             pending = ()
             if self.hub.store is not None:
                 with self.hub.store.transaction() as db:
-                    pending = tasks.pending(db, node_id)
+                    pending = tasks.pending(db, node_id, node_generation=reg)
             if not link.saved:
                 self._save(adding=link)
                 link.saved = True
             self.hub.remote[node_id] = client
             if pending:
-                self.hub._start_reconciliation(pending)
-            client.pump = Thread(target=self.hub._pump, args=(node_id, client.events, client), daemon=True)
+                now = monotonic()
+                replay["due"], replay["deadline"] = now + 0.12, now + 0.5
+
+                def source(since):
+                    with ExitStack() as stack:
+                        stream = client.events(since)
+                        if hasattr(stream, "close"):
+                            stack.callback(stream.close)
+                        for event in stream:
+                            if replay["due"] is not None:
+                                replay["due"] = min(replay["deadline"], monotonic() + 0.05)
+                            yield event
+            else:
+                source = client.events
+            client.pump = Thread(target=self.hub._pump, args=(node_id, source, client), daemon=True)
             client.pump.start()
             link.error = None
             link.online_since = monotonic()
             link.ready.set()
             self.hub._mesh_changed()
         last_online = monotonic()
-        while not link.stop.wait(.25):
+        while True:
+            wait_s = .25
+            if pending:
+                now = monotonic()
+                if now >= replay["due"] or now >= replay["deadline"]:
+                    queued, pending = pending, ()
+                    replay["due"] = None
+                    self.hub._start_reconciliation(queued)
+                else:
+                    wait_s = min(.25, max(.01, replay["due"] - now))
+            if link.stop.wait(wait_s):
+                break
             if client.connected:
                 last_online = monotonic()
                 if link.agent.expires is not None:
@@ -756,6 +807,7 @@ class SshNodeManager:
     def connect(self, spec, accept_new_host_key=False):
         spec = _spec(spec, require_name=True)
         spec.setdefault("id", "ssh-" + secrets.token_hex(8))
+        spec["registration_id"] = secrets.token_hex(16)
         if type(accept_new_host_key) is not bool:
             raise ValueError("Expected a boolean host key decision")
         with self.hub.lock, self.hub.ephemeral.cv:
@@ -809,6 +861,12 @@ class SshNodeManager:
                 self._save(removing=link)
             children = self._cancel(link)
             del self._links[node_id]
+            reg = link.spec.get("registration_id", "")
+            if self.hub.store is not None:
+                with self.hub.store.transaction() as db:
+                    tasks.revoke_node(db, node_id, reg)
+            self.hub._drop_pending_reconciliation(node_id)
+            self.hub.purge_handoff_origins(node_id)
             if link.saved:
                 search.update(self.hub.store, search.purge_nodes, {node_id})
                 self.hub._mesh_changed()

@@ -236,6 +236,7 @@ export default {
   "extErrUnsafeTree": "无法安全校验扩展目录（存在不安全文件、链接或缺少 SHA-256）。",
   "extErrScanFailed": "扩展未通过静态安全扫描。",
   "extErrTrustRequired": "启用前必须确认当前扩展的 SHA-256 信任指纹。",
+  "extErrWarningsRequired": "启用前请先查看并确认扫描警告。",
   "extErrHashMismatch": "扩展校验和不匹配，请刷新检查后重试。",
   "extErrInvalidContext": "扩展返回的上下文格式无效。",
   "extErrNotFound": "未找到该扩展。",

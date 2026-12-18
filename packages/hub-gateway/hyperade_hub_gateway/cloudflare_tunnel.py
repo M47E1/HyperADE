@@ -243,6 +243,7 @@ class CloudflareTunnel:
         self._scan = None
         self._watch = None
         self._last = None
+        self._closed = False
         self._runtime = self._idle()
 
     @staticmethod
@@ -280,6 +281,8 @@ class CloudflareTunnel:
 
     def start(self):
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Cloudflare tunnel is closed")
             if self._watch is not None:
                 return
             previous = self._last
@@ -296,6 +299,8 @@ class CloudflareTunnel:
         with private_directory(self.config_path.parent, create=True):
             write_private(self.config_path, b"{}\n")
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Cloudflare tunnel is closed")
             if self._watch is not None:
                 return
             if self._last is not previous and self._last.worker.is_alive():
@@ -313,6 +318,11 @@ class CloudflareTunnel:
                 self._watch, self._runtime = None, self._idle()
                 watch.done.set()
                 raise
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+        self.stop()
 
     def stop(self):
         with self._lock:

@@ -6,6 +6,7 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -17,7 +18,8 @@ from unittest import mock
 
 from hyperade_adapter_base.blocks import redact as host_redact
 from hyperade_hub_gateway.extensions import validate_context_response
-from hyperade_ops_dx.ext_cli import check_extension, fetch_catalog, safe_extract
+from hyperade_hub_gateway.updater import RELEASES
+from hyperade_ops_dx.ext_cli import check_extension, fetch_catalog, install_extension, safe_extract
 from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRequest
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -1636,6 +1638,103 @@ console.log("R1C_UI_OK");
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertIn("R1C_UI_OK", proc.stdout)
+
+    def test_build_modules_rejects_protected_dirs_and_sensitive_filenames(self):
+        builder = _load_script("_test_build_modules_r104", ROOT / "scripts/build_modules.py")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            fake_home.mkdir()
+            dir_a = fake_home / ("." + "claude")
+            dir_b = fake_home / ("." + "codex")
+            dir_a.mkdir()
+            dir_b.mkdir()
+            safe_out = root / "safe-out"
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+                for base in (dir_a, dir_b):
+                    with self.assertRaises(ValueError):
+                        builder.build_modules(MODULES_DIR, base / "out", root / "reg.json")
+                    self.assertFalse((base / "out").exists())
+                    with self.assertRaises(ValueError):
+                        builder.build_modules(MODULES_DIR, safe_out, base / "reg.json")
+                    self.assertFalse((base / "reg.json").exists())
+                    self.assertFalse(safe_out.exists())
+
+                alias = root / "agent-link"
+                linked = False
+                if os.name == "nt":
+                    proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(dir_a)],
+                                          capture_output=True)
+                    linked = proc.returncode == 0
+                else:
+                    try:
+                        alias.symlink_to(dir_a)
+                        linked = True
+                    except (OSError, NotImplementedError):
+                        linked = False
+                if linked:
+                    try:
+                        with self.assertRaises(ValueError):
+                            builder.build_modules(MODULES_DIR, alias / "out", root / "reg.json")
+                        self.assertFalse((dir_a / "out").exists())
+                    finally:
+                        if os.name == "nt" and alias.exists():
+                            alias.rmdir()
+                        elif alias.is_symlink():
+                            alias.unlink()
+
+                sensitive = (
+                    ".env", ".ENV", ".env.local", "secrets.json", "auth.json", "ssh-nodes.json",
+                    "extensions.state.json", "loopback.token",
+                    "state" + "_5.sqlite", "state" + "_5.sqlite-wal",
+                    "tls.pem", "private.KEY", "id_rsa", "id_rsa.pub", "id_ed25519",
+                )
+                for name in sensitive:
+                    with self.subTest(name=name):
+                        with self.assertRaises(ValueError):
+                            builder.build_modules(MODULES_DIR, safe_out, root / name)
+                        self.assertFalse((root / name).exists())
+                        self.assertFalse(safe_out.exists())
+                        with self.assertRaises(ValueError):
+                            builder.build_modules(MODULES_DIR, root / name, root / "reg.json")
+                        self.assertFalse((root / name).exists())
+                        self.assertFalse((root / "reg.json").exists())
+
+    def test_catalog_install_with_release_tag_and_module_version(self):
+        builder = _load_script("_test_build_modules_r103", ROOT / "scripts/build_modules.py")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            reg_path = out / "registry.json"
+            reg = builder.build_modules(MODULES_DIR, out, reg_path, tag="v0.6.0")
+            entry = next(m for m in reg["modules"] if m["id"] == "local-rag")
+            self.assertEqual(entry["version"], "0.1.0")
+            reg_bytes = reg_path.read_bytes()
+            arc_name = entry["url"].rsplit("/", 1)[-1]
+            arc_bytes = (out / arc_name).read_bytes()
+            expected_reg_url = f"{RELEASES}/download/v0.6.0/registry.json"
+            seen = []
+
+            def fake_fetch(url, _limit):
+                seen.append(url)
+                if url == expected_reg_url:
+                    return reg_bytes
+                if url == entry["url"]:
+                    return arc_bytes
+                raise AssertionError(f"unexpected url: {url}")
+
+            res = install_extension(
+                "local-rag",
+                data_dir=root / "hub-data",
+                release_tag="v0.6.0",
+                expected_version="0.1.0",
+                expected_sha256=entry["sha256"],
+                trust=False,
+                fetch=fake_fetch,
+                notify_hub=False,
+            )
+            self.assertEqual((res["ok"], res["id"], res["version"], res["enabled"]), (True, "local-rag", "0.1.0", False))
+            self.assertEqual(seen, [expected_reg_url, entry["url"]])
 
 
 if __name__ == "__main__":

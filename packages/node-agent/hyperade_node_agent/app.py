@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from ipaddress import ip_network
 from pathlib import Path
-from secrets import token_bytes
+from secrets import token_bytes, token_hex
 from threading import TIMEOUT_MAX, Condition, Event, Lock, RLock, Thread
 from time import monotonic
 from urllib.parse import quote
@@ -243,6 +243,7 @@ class NodeApp(AgentManagement):
                  allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None,
                  custom_acp=(), embedded=False, auto_probe=True, outbox_dir=None, ephemeral_peer=None):
         self.node_id = wire.validate_node_id(node_id)
+        self.instance_id = token_hex(8)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
         self.data_dir = Path(data_dir if data_dir is not None else _default_data(node_id)).absolute()
@@ -298,15 +299,6 @@ class NodeApp(AgentManagement):
         self.mesh_artifacts = (ArtifactStore(allowed_roots, node_id=self.mesh_node_id)
                                if embedded else self.artifacts)
         self.drop_dir = Path(drop_dir if drop_dir is not None else self.data_dir / "drop").absolute()
-        if self.drop_enabled and not self.drop_dir.exists():
-            parent = next((p for p in self.drop_dir.parents if p.exists() or p.is_symlink()), None)
-            if not all(map(plain_segment, self.drop_dir.parts[1:])) or not is_plain_local(parent):
-                raise DropError(400, "Unsafe receive directory")
-            self.drop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._outbox = (Outbox(outbox_dir or self.data_dir / "outbox", self.drop_dir,
-                               sensitive_segment=sensitive_segment) if self.drop_enabled else None)
-        self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
-        self.plugins = plugins if plugins is not None else PluginRegistry()
         self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
         self._discovery_lock = RLock()
         self._agent_config = self.data_dir / "agent-config.json"
@@ -320,21 +312,30 @@ class NodeApp(AgentManagement):
         self._checkpoint_lock = Lock()
         self._checkpoint_turns, self._checkpoint_writes = set(), set()
         self._unbound_starts = 0
-        self._checkpoint_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint")
-        self.extensions = None
-        if adapters is None:
-            Thread(target=self.discover_adapters, daemon=True).start()
-        else:
-            try:
+        self._outbox = self._drops = self._checkpoint_worker = self.extensions = None
+        try:
+            if self.drop_enabled and not self.drop_dir.exists():
+                parent = next((p for p in self.drop_dir.parents if p.exists() or p.is_symlink()), None)
+                if not all(map(plain_segment, self.drop_dir.parts[1:])) or not is_plain_local(parent):
+                    raise DropError(400, "Unsafe receive directory")
+                self.drop_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._outbox = (Outbox(outbox_dir or self.data_dir / "outbox", self.drop_dir,
+                                   sensitive_segment=sensitive_segment) if self.drop_enabled else None)
+            self._drops = DropSessionStore(self.drop_dir, node_id=node_id) if self.drop_enabled else None
+            self.plugins = plugins if plugins is not None else PluginRegistry()
+            self._checkpoint_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint")
+            if adapters is not None:
                 for aid, adapter in adapters.items():
                     self._attach(aid, adapter)
-            except BaseException:
-                self.close()
-                raise
-        if self._drops is not None:
-            Thread(target=self._reap, daemon=True).start()
-        if ext_dirs and not embedded:
-            self.extensions = NodeExtensions(self, ext_dirs)
+            if ext_dirs and not embedded:
+                self.extensions = NodeExtensions(self, ext_dirs)
+            if adapters is None:
+                Thread(target=self.discover_adapters, daemon=True).start()
+            if self._drops is not None:
+                Thread(target=self._reap, daemon=True).start()
+        except BaseException:
+            self.close()
+            raise
 
     def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=None):
         """Register defaults once; subsequent rescans never replace an attached adapter."""
@@ -629,7 +630,7 @@ class NodeApp(AgentManagement):
         registry = self.extensions
         extensions = registry.snapshot() if registry is not None else {}
         with self._lock:
-            return {**self.public_health(), "icon": self.icon,
+            return {**self.public_health(), "icon": self.icon, "instance_id": self.instance_id,
                     "public_key": self.public_key, "drop_enabled": self.drop_enabled, "adapters": deepcopy({aid: row for aid, row in self._health.items() if aid not in self._retired}),
                     "extensions": extensions,
                     "capabilities": {"compute": False, "agents": bool(self._health),
@@ -1062,12 +1063,14 @@ class NodeApp(AgentManagement):
                 if canonical is not None:
                     self._turns[canonical] = seq
                 if start:
-                    result = dict(result, turn_seq=seq)
+                    result = dict(result, turn_seq=seq, node_instance_id=self.instance_id)
                     if replay is not None:
                         if ledger is None:
                             ledger = self._receipts.setdefault(adapter.id, IdempotencyLedger())
                         ledger.put(request_id, result)
                         self._pending.pop(replay).set_result(result)
+                elif isinstance(result, dict) and result.get("mode") == "restart":
+                    result = dict(result, turn_seq=seq, node_instance_id=self.instance_id)
                 self._busy.discard(key)
                 return result
         except BaseException as exc:

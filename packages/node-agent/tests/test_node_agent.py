@@ -490,7 +490,9 @@ class NodeAgentTest(unittest.TestCase):
         self.assertEqual((status, dict(headers).get("X-HyperADE-Auth-Failed")), (401, "1"))
         self.assertEqual(self.adapter.calls, [])
         self.assertEqual(self.json("POST", agents + "/turns", {"prompt": " hello ", "request_id": "r"},
-                                   session=session), (200, {"status": "started", "thread_id": "thread/one", "turn_seq": 1}))
+                                   session=session),
+                         (200, {"status": "started", "thread_id": "thread/one", "turn_seq": 1,
+                                "node_instance_id": app.instance_id}))
         self.assertEqual(self.adapter.calls[-1], TurnRequest(prompt=" hello ", request_id="r"))
         status, page = self.json("GET", agents + "/threads?cursor=a%2Bb&limit=4", session=session)
         self.assertEqual((status, page["threads"], self.adapter.calls[-1]), (200, [{"id": "thread/one"}], ("a+b", 4)))
@@ -906,6 +908,47 @@ class NodeAgentTest(unittest.TestCase):
         self.assertIn("codex", adapters)
         self.assertIn("agy-acp", adapters)
         self.assertEqual(self.adapter.health_calls, 1)
+
+    def test_init_failure_releases_drop_checkpoint_handles(self):
+        from unittest.mock import patch
+        from hyperade_node_agent import app as node_app_mod
+
+        data_dir = self.root / "r401-state"
+        drop_dir = self.root / "r401-drop"
+        first = NodeApp("desk", data_dir=data_dir, drop_dir=drop_dir, drop_enabled=True,
+                        adapters={"codex": self.adapter}, auto_probe=False)
+        try:
+            status, init_res = first.drop_init({"name": "resume.bin", "size": 10})
+            self.assertEqual(status, 201)
+            sid = init_res["session_id"]
+            import io
+            chunk_status, chunk_res = first.drop_chunk(sid, 0, 4, io.BytesIO(b"abcd"))
+            self.assertEqual((chunk_status, chunk_res["received"]), (200, 4))
+        finally:
+            first.close()
+
+        # Case 1: malformed agent-config.json fails without leaking Drop handles.
+        cfg = data_dir / "agent-config.json"
+        cfg.write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(Exception):
+            NodeApp("desk", data_dir=data_dir, drop_dir=drop_dir, drop_enabled=True,
+                    adapters={"codex": DummyAdapter(self.artifact)}, auto_probe=False)
+        cfg.unlink()
+
+        # Case 2: failure after DropSessionStore is constructed still closes it and preserves checkpoints.
+        with patch.object(node_app_mod, "PluginRegistry", side_effect=RuntimeError("boom")):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                NodeApp("desk", data_dir=data_dir, drop_dir=drop_dir, drop_enabled=True,
+                        adapters={"codex": DummyAdapter(self.artifact)}, auto_probe=False)
+
+        # Same process cleanly recovers the exact checkpoint after fixing config.
+        recovered = NodeApp("desk", data_dir=data_dir, drop_dir=drop_dir, drop_enabled=True,
+                            adapters={"codex": DummyAdapter(self.artifact)}, auto_probe=False)
+        try:
+            st, info = recovered.drop_status(sid)
+            self.assertEqual((st, info["received"]), (200, 4))
+        finally:
+            recovered.close()
 
 
 if __name__ == "__main__":

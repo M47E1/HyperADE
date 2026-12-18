@@ -30,7 +30,9 @@ import zlib
 
 from hyperade_drop.fs import Directory
 from hyperade_hub_gateway import extensions as hub_extensions
-from hyperade_hub_gateway.extensions import ExtensionStateStore, TrustRequired, extension_tree_sha256
+from hyperade_hub_gateway.extensions import (
+    ExtensionScanFailed, ExtensionStateStore, TrustRequired, extension_tree_sha256,
+)
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
@@ -45,10 +47,13 @@ from hyperade_ops_dx.ext_cli import (
     _BoundedReader,
     _download,
     check_extension,
+    disable_extension,
+    enable_extension,
     fetch_catalog,
     init_extension,
     install_extension,
     main as ext_main,
+    remove_extension,
     safe_extract,
 )
 from hyperade_ops_dx.ext_scanner import scan_extension
@@ -299,6 +304,9 @@ class ScannerTests(_TempCase):
         self.assertEqual(snap["sha256"], expected)
         self.assertNotEqual(snap["sha256"], extension_tree_sha256(ext))
         store = ExtensionStateStore(self.root / "snap-data")
+        with self.assertRaises(ExtensionScanFailed):
+            store.toggle("snap-ext", ext, {"enabled": True, "confirm_trust_sha256": snap["sha256"]})
+        (ext / "backend.py").write_text("x = 1\n", encoding="utf-8")
         with self.assertRaises(TrustRequired):
             store.toggle("snap-ext", ext, {"enabled": True, "confirm_trust_sha256": snap["sha256"]})
 
@@ -1380,7 +1388,7 @@ class InstallAndCliTests(_TempCase):
                                 fetch=self._fetcher(catalog, archive), notify_hub=False)
         self.assertFalse(res["enabled"])
         self.assertFalse(res["trusted"])
-        self.assertEqual(store.load()["demo-ext"], {"enabled": False, "trusted_sha256": ""})
+        self.assertEqual(store.load()["demo-ext"], {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
         shutil.rmtree(dest)
 
         # trust=True rolls back when files mutate between scan and store.toggle (TrustRequired).
@@ -1638,7 +1646,7 @@ class InstallAndCliTests(_TempCase):
             rc = ext_main(["--data-dir", str(data_init), "--json", "init", "existing", "--template", "api",
                            "--dir", str(data_init / "extensions" / "existing")])
         self.assertEqual(rc, 0)
-        self.assertEqual(seen_state_before_create, [{"existing": {"enabled": False, "trusted_sha256": ""}}])
+        self.assertEqual(seen_state_before_create, [{"existing": {"enabled": False, "trusted_sha256": "", "warnings_accepted": False}}])
 
         # If init_extension fails after creating files, managed dir is removed and prior state is restored.
         shutil.rmtree(data_init / "extensions" / "existing")
@@ -1832,7 +1840,8 @@ class ExtensionRouteTests(_TempCase):
         shutil.rmtree(scaf_dir)
         self._api("POST", "/api/extensions/reload", {}, 200)
         self._api("POST", "/api/extensions/scaffold", {"id": "scaf-ext", "template": "rag"}, 200)
-        self.assertEqual(ExtensionStateStore(self.data).load()["scaf-ext"], {"enabled": False, "trusted_sha256": ""})
+        self.assertEqual(ExtensionStateStore(self.data).load()["scaf-ext"],
+                         {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
         row = next(r for r in self._api("GET", "/api/extensions") if r["id"] == "scaf-ext")
         self.assertFalse(row["enabled"])
         self.assertFalse(row["trusted"])
@@ -1892,6 +1901,283 @@ class ExtensionRouteTests(_TempCase):
                 cr, _, br = _request(srv2.server_port, "POST", "/api/extensions/install", {"id": "ext-race"})
             self.assertEqual((cr, json.loads(br)["error"]), (409, "already_installed"))
             self.assertFalse((data2 / "extensions" / "ext-race").exists())
+
+
+class RemediationRegressionTests(_TempCase):
+    def setUp(self):
+        super().setUp()
+        self.data = self.root / "hub-data"
+        self.data.mkdir(mode=0o700)
+
+    def test_install_separates_release_tag_expected_version_and_sha256(self):
+        arc = _make_zip(_sample_files("local-rag", version="0.1.0"))
+        arc_sha = hashlib.sha256(arc).hexdigest()
+        tag_arc_url = RELEASES + "/download/v0.6.0/local-rag.zip"
+        latest_cat_url = RELEASES + "/latest/download/registry.json"
+        tag_cat_url = RELEASES + "/download/v0.6.0/registry.json"
+        cat_latest = _catalog_bytes(arc, ext_id="local-rag", version="0.1.0", url=DEFAULT_ARCHIVE_URL, sha=arc_sha)
+        cat_tag = _catalog_bytes(arc, ext_id="local-rag", version="0.1.0", url=tag_arc_url, sha=arc_sha)
+        seen = []
+
+        def fake_fetch(url, _limit):
+            seen.append(url)
+            if url == latest_cat_url:
+                return cat_latest
+            if url == tag_cat_url:
+                return cat_tag
+            if url in (DEFAULT_ARCHIVE_URL, tag_arc_url):
+                return arc
+            raise AssertionError(f"unexpected url: {url}")
+
+        # --version v0.6.0 selects the release tag and installs module 0.1.0 cleanly.
+        d1 = self.root / "d-tag"
+        out = io.StringIO()
+        with patch.object(ext_cli, "_download", side_effect=lambda u, l, **_: fake_fetch(u, l)), \
+                patch.object(ext_cli, "_notify_hub_reload", return_value=False), \
+                redirect_stdout(out):
+            rc = ext_main(["--data-dir", str(d1), "--json", "install", "local-rag", "--version", "v0.6.0"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["version"], "0.1.0")
+        self.assertEqual(seen, [tag_cat_url, tag_arc_url])
+
+        # Default (no --version) selects /latest/download/registry.json.
+        seen.clear()
+        d2 = self.root / "d-latest"
+        res = install_extension("local-rag", data_dir=d2, expected_version="0.1.0",
+                                expected_sha256=arc_sha.upper(), fetch=fake_fetch, notify_hub=False)
+        self.assertEqual(res["version"], "0.1.0")
+        self.assertEqual(seen, [latest_cat_url, DEFAULT_ARCHIVE_URL])
+
+        # Mismatched expected_version or expected_sha256 fails before archive download.
+        seen.clear()
+        d3 = self.root / "d-miss"
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("local-rag", data_dir=d3, release_tag="v0.6.0",
+                              expected_version="0.2.0", fetch=fake_fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (404, "version_not_found"))
+        self.assertEqual(seen, [tag_cat_url])
+
+        seen.clear()
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("local-rag", data_dir=d3, release_tag="v0.6.0",
+                              expected_sha256="0" * 64, fetch=fake_fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "sha256_mismatch"))
+        self.assertEqual(seen, [tag_cat_url])
+
+        for bad_sha in ("", "abc", "g" * 64, "a" * 63):
+            with self.assertRaises(ExtCliError) as ctx:
+                install_extension("local-rag", data_dir=d3, expected_sha256=bad_sha,
+                                  fetch=fake_fetch, notify_hub=False)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_sha256"))
+
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("local-rag", data_dir=d3, release_tag="", fetch=fake_fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_version"))
+
+    def test_protected_agent_dirs_no_write_guard(self):
+        fake_home = self.root / "fake-home"
+        fake_home.mkdir()
+        dir_a = fake_home / ("." + "claude")
+        dir_b = fake_home / ("." + "codex")
+        dir_a.mkdir()
+        dir_b.mkdir()
+        arc = _make_zip(_sample_files("demo-ext"))
+        cat = _catalog_bytes(arc)
+        env_patch = {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+        with patch.dict(os.environ, env_patch):
+            for base in (dir_a, dir_b):
+                with self.assertRaises(ExtCliError) as ctx:
+                    init_extension("demo-ext", "api", base / "demo-ext")
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+                self.assertFalse((base / "demo-ext").exists())
+
+                with self.assertRaises(ExtCliError) as ctx:
+                    install_extension("demo-ext", data_dir=base / "hub-data",
+                                      fetch=lambda u, _l: cat if u.endswith("registry.json") else arc,
+                                      notify_hub=False)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+                self.assertFalse((base / "hub-data").exists())
+
+                with self.assertRaises(ExtCliError) as ctx:
+                    safe_extract(arc, "a.zip", base)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+
+                for fn in (enable_extension, disable_extension, remove_extension):
+                    with self.assertRaises(ExtCliError) as ctx:
+                        fn("demo-ext", base, notify_hub=False)
+                    self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+
+            # CLI init with default cwd inside protected agent directory.
+            old_cwd = os.getcwd()
+            self.addCleanup(os.chdir, old_cwd)
+            os.chdir(dir_a)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = ext_main(["--data-dir", str(self.data), "--json", "init", "cwd-ext", "--template", "api"])
+            os.chdir(old_cwd)
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out.getvalue())["error"], "unsafe_directory")
+            self.assertFalse((dir_a / "cwd-ext").exists())
+
+            # Junction/symlink ancestor pointing inside protected directory is blocked.
+            alias = self.root / "alias-agent"
+            linked = False
+            if os.name == "nt":
+                proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(dir_b)],
+                                      capture_output=True)
+                linked = proc.returncode == 0
+            else:
+                try:
+                    alias.symlink_to(dir_b)
+                    linked = True
+                except (OSError, NotImplementedError):
+                    linked = False
+            if linked:
+                self.addCleanup(lambda: alias.rmdir() if os.name == "nt" and alias.exists() else alias.unlink(missing_ok=True))
+                with self.assertRaises(ExtCliError) as ctx:
+                    init_extension("sym-ext", "api", alias / "sym-ext")
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+                self.assertFalse((dir_b / "sym-ext").exists())
+
+    def test_cli_warning_gate_and_hub_reload_notifications(self):
+        warn_backend = "import urllib.request\ndef register_hub(ctx):\n    ctx.route('GET', 'ping', lambda _r: {'ok': True})\n"
+        arc = _make_zip(_sample_files("warn-ext", backend=warn_backend))
+        cat = _catalog_bytes(arc, ext_id="warn-ext")
+        fetch = lambda u, _l: cat if u.endswith("registry.json") else arc
+
+        # trust=True without accept_warnings fails cleanly with no leftovers.
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("warn-ext", data_dir=self.data, trust=True, fetch=fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "warnings_confirmation_required"))
+        self.assertTrue(ctx.exception.details["findings"])
+        self.assertFalse((self.data / "extensions" / "warn-ext").exists())
+
+        # trust=False installs disabled even with warnings.
+        hub = Gateway(data_dir=self.data, local_node=UnavailableNode())
+        server = GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)
+        with _running(server):
+            res = install_extension("warn-ext", data_dir=self.data, trust=False, fetch=fetch,
+                                    notify_hub=True, hub_port=server.server_port, hub_token=TOKEN)
+            self.assertFalse(res["enabled"])
+            self.assertTrue(res["reloaded"])
+
+            # enable without accept_warnings fails with 409 advising --accept-warnings.
+            with self.assertRaises(ExtCliError) as ctx:
+                enable_extension("warn-ext", self.data, notify_hub=True,
+                                 hub_port=server.server_port, hub_token=TOKEN)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "warnings_confirmation_required"))
+            self.assertIn("--accept-warnings", ctx.exception.message)
+            self.assertTrue(ctx.exception.details["findings"])
+            self.assertRegex(ctx.exception.details["sha256"], SHA64_RE)
+
+            # enable with accept_warnings=True succeeds and reloads Hub.
+            en = enable_extension("warn-ext", self.data, accept_warnings=True, notify_hub=True,
+                                  hub_port=server.server_port, hub_token=TOKEN)
+            self.assertTrue(en["enabled"])
+            self.assertTrue(en["reloaded"])
+            self.assertTrue(ExtensionStateStore(self.data).load()["warn-ext"]["warnings_accepted"])
+            self.assertEqual(_request(server.server_port, "GET", "/api/ext/warn-ext/ping")[0], 200)
+
+            # disable and remove notify Hub and return reloaded=True.
+            dis = disable_extension("warn-ext", self.data, notify_hub=True,
+                                    hub_port=server.server_port, hub_token=TOKEN)
+            self.assertEqual((dis["enabled"], dis["reloaded"]), (False, True))
+            self.assertEqual(_request(server.server_port, "GET", "/api/ext/warn-ext/ping")[0], 404)
+
+            rem = remove_extension("warn-ext", self.data, notify_hub=True,
+                                   hub_port=server.server_port, hub_token=TOKEN)
+            self.assertEqual((rem["removed"], rem["reloaded"]), (True, True))
+            self.assertEqual(json.loads(_request(server.server_port, "GET", "/api/extensions")[2]), [])
+
+        # Error finding blocks enable_extension with 403 extension_scan_failed.
+        bad_dir = self.data / "extensions" / "bad-ext"
+        init_extension("bad-ext", "api", bad_dir)
+        (bad_dir / "backend.py").write_text("eval('1')\n", encoding="utf-8")
+        with self.assertRaises(ExtCliError) as ctx:
+            enable_extension("bad-ext", self.data, accept_warnings=True, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "extension_scan_failed"))
+        self.assertTrue(ctx.exception.details["findings"])
+
+    def test_check_extension_isolated_static_import_check(self):
+        ext = self._scaffold("imp-ext")
+        (ext / "helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (ext / "pkg").mkdir()
+        (ext / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+        (ext / "pkg" / "mod_b.py").write_text("X = 2\n", encoding="utf-8")
+        (ext / "pkg" / "mod_a.py").write_text(
+            "from __future__ import annotations\n"
+            "import typing\n"
+            "from typing import TYPE_CHECKING\n"
+            "import helper\n"
+            "from .mod_b import X\n"
+            "if TYPE_CHECKING:\n"
+            "    import nonexistent_tc_only\n"
+            "if typing.TYPE_CHECKING:\n"
+            "    from nonexistent_tc_only2 import Thing\n"
+            "try:\n"
+            "    import nonexistent_opt_1\n"
+            "except ImportError:\n"
+            "    pass\n"
+            "try:\n"
+            "    import nonexistent_opt_2\n"
+            "except (ModuleNotFoundError, ValueError):\n"
+            "    pass\n"
+            "try:\n"
+            "    import nonexistent_opt_3\n"
+            "except Exception:\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        ok_res = check_extension(ext)
+        self.assertTrue(ok_res["ok"], ok_res["findings"])
+
+        (ext / "pkg" / "mod_a.py").write_text(
+            "import definitely_missing_pkg_999\n"
+            "from .missing_rel import nope\n"
+            "from . import missing_sibling\n"
+            "from ...escape_root import bad\n"
+            "try:\n"
+            "    import missing_uncaught\n"
+            "except ValueError:\n"
+            "    pass\n",
+            encoding="utf-8",
+        )
+        bad_res = check_extension(ext)
+        self.assertFalse(bad_res["ok"])
+        missing = [f for f in bad_res["findings"] if f["severity"] == "error" and f["code"] == "missing_import"]
+        msgs = "\n".join(f["message"] for f in missing)
+        for name in ("definitely_missing_pkg_999", ".missing_rel", ".missing_sibling", "...escape_root", "missing_uncaught"):
+            self.assertIn(name, msgs)
+
+    def test_scanner_alias_expansion_budget(self):
+        ext = self._scaffold("alias-bomb")
+        lines = ["import os", "a0 = os"]
+        for i in range(1, 1000):
+            lines.append(f"a{i} = a{i - 1}.x")
+        (ext / "backend.py").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        t0 = time.monotonic()
+        res = scan_extension(ext)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertFalse(res["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res["findings"] if f["severity"] == "error"})
+
+        # Deep single attribute chain.
+        (ext / "backend.py").write_text("import os\nx = os" + ".a" * 200 + "\n", encoding="utf-8")
+        res_deep = scan_extension(ext)
+        self.assertFalse(res_deep["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_deep["findings"] if f["severity"] == "error"})
+
+        # Cumulative per-scan budget across multiple files.
+        multi = self._scaffold("alias-multi")
+        chunk = "import os\n" + "\n".join(f"x{i} = os.sub_{i}" for i in range(40)) + "\n"
+        (multi / "a.py").write_text(chunk, encoding="utf-8")
+        (multi / "b.py").write_text(chunk, encoding="utf-8")
+        (multi / "c.py").write_text(chunk, encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_SCAN_SYMBOL_CHARS", 256):
+            res_multi = scan_extension(multi)
+        self.assertFalse(res_multi["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_multi["findings"] if f["severity"] == "error"})
 
 
 if __name__ == "__main__":

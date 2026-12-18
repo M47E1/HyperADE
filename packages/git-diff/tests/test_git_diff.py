@@ -153,28 +153,47 @@ class GitDiffTests(unittest.TestCase):
 
     def test_sensitive_direct_full_and_rename(self):
         self.init()
-        for name in (".env", "secret.key", "ordinary.txt", "rename.pem"):
+        modified = (".env", "secret.key", "ordinary.txt", "secrets.json", "sub/Secrets.JSON")
+        for name in (*modified, "rename.pem"):
             self.write(name, "fixture-before-" + name + "\n")
         self.snapshot()
-        for name in (".env", "secret.key", "ordinary.txt"):
+        for name in modified:
             self.write(name, "fixture-after-" + name + "\n")
         self.git("mv", "--", "rename.pem", "after.txt")
         self.write("new.token", "untracked private fixture\n")
+        self.write("ext-data/demo/secrets.json", "untracked private fixture\n")
+        private = (".env", "secret.key", "after.txt", "new.token", "secrets.json", "sub/Secrets.JSON",
+                   "ext-data/demo/secrets.json")
+        summary = {f["path"]: f for f in self.summary()["files"]}
         full = self.diff(include_untracked=True)
         files = {f["path"]: f for f in full["files"]}
-        for name in (".env", "secret.key", "after.txt", "new.token"):
+        for name in private:
+            self.assertTrue(summary[name]["redacted"])
             self.assertEqual((files[name]["redacted"], files[name]["diff"],
                               files[name]["additions"], files[name]["deletions"]), (True, "", 0, 0))
         self.assertEqual(files["after.txt"]["orig_path"], "rename.pem")
+        self.assertEqual(full["diff"], files["ordinary.txt"]["diff"])
         self.assertNotIn("fixture-before-rename", full["diff"])
         self.assertNotIn("fixture-after-.env", full["diff"])
         self.assertNotIn("fixture-after-secret", full["diff"])
         self.assertIn("+fixture-after-ordinary", full["diff"])
-        for name in (".env", "secret.key", "new.token", "after.txt"):
+        for name in private:
             direct = self.diff(name)
             self.assertTrue(direct["redacted"])
             self.assertEqual((direct["diff"], direct["additions"], direct["deletions"]), ("", 0, 0))
-        self.assertTrue({f["path"]: f for f in self.summary()["files"]}["after.txt"]["redacted"])
+
+    def test_rename_from_secrets_json_redacts_ordinary_destination(self):
+        self.init()
+        self.write("secrets.json", "private fixture\n")
+        self.snapshot()
+        self.git("mv", "--", "secrets.json", "ordinary.json")
+        self.assertFalse(is_sensitive_path("ordinary.json"))
+        row, = self.summary()["files"]
+        self.assertEqual((row["path"], row["orig_path"], row["redacted"]), ("ordinary.json", "secrets.json", True))
+        for result in (self.diff(), self.diff(include_untracked=True),
+                       self.diff("secrets.json"), self.diff("ordinary.json")):
+            self.assertTrue(result["redacted"])
+            self.assertEqual((result["diff"], result["additions"], result["deletions"]), ("", 0, 0))
 
     def test_notification_credentials_do_not_consume_patch_budget(self):
         self.init()
@@ -363,6 +382,7 @@ class GitDiffTests(unittest.TestCase):
 class SensitivePathsTests(unittest.TestCase):
     def test_sensitive_components(self):
         for name in (".git/config", "nested/.SSH/config", ".gnupg/data", ".env", ".env.local",
+                     "secrets.json", "sub/Secrets.JSON", "ext-data/demo/secrets.json", "Secrets.JSON. ",
                      "config/nodes.json", "config/NOTIFY.json", "config/SETUP.json", "nested/.TOKEN-001", "state_5.sqlite-wal", "nested/data.SQLITE3",
                      "x.key", "x.pem", "x.token", "x.pfx", "x.db", "x.db-wal", "x.db-shm", "x.lock",
                      "nested\\id_rsa.pub", "id_ed25519_backup", "node_modules/docs", ".scratch/results",

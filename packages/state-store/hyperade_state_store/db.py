@@ -112,6 +112,13 @@ _MIGRATIONS = (
            WHERE workspace_id LIKE '%/artifacts/%'""",
         "UPDATE outbox SET payload_json=strip_event(payload_json) WHERE payload_json LIKE '%/artifacts/%'",
     ),
+    (
+        "ALTER TABLE tasks ADD COLUMN node_generation TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE tasks ADD COLUMN revoked INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE tasks ADD COLUMN terminal_inferred INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE tasks ADD COLUMN turn_seq INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE tasks ADD COLUMN node_instance_id TEXT NOT NULL DEFAULT ''",
+    ),
 )
 
 

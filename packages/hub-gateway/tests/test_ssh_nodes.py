@@ -493,7 +493,11 @@ class SshNodeTests(unittest.TestCase):
             self.assertEqual(send("GET", "/box/reconnect")[0], 405)
             self.assertTrue(wait_until(lambda: self.hub.remote["box"].connected))
             self.assertEqual(send("GET")[1]["nodes"][0]["host"], "unknown")
-            self.assertEqual(json.loads(read_private(self.manager.path, max_bytes=8192))["nodes"], [spec])
+            saved_nodes = json.loads(read_private(self.manager.path, max_bytes=8192))["nodes"]
+            self.assertEqual(len(saved_nodes), 1)
+            saved_copy = dict(saved_nodes[0])
+            self.assertRegex(saved_copy.pop("registration_id"), r"^[0-9a-f]{32}$")
+            self.assertEqual(saved_copy, spec)
             self.assertFalse(self.hub.config.exists())
             self.assertFalse(list(self.root.rglob("peers.json")))
             self.assertFalse(list(self.root.rglob("nodes.json")))
@@ -577,7 +581,8 @@ class SshNodeTests(unittest.TestCase):
         first = self.hub.remote["box"]
         with self.hub.store.transaction() as db:
             for node in ("box", "other"):
-                tasks.start(db, (node, "codex", "thread"), {"turn_id": "one"})
+                tasks.start(db, (node, "codex", "thread"), {"turn_id": "one"},
+                            node_generation=link.spec["registration_id"] if node == "box" else None)
         reconciled = Event()
         with patch.object(self.hub, "_reconcile_task", side_effect=lambda task: reconciled.set() or True) as reconcile:
             self.actor.stdin.close()
@@ -743,3 +748,66 @@ class SshNodeTests(unittest.TestCase):
                 running(primary.tunnel_listener(0, public, Mock())) as tunnel:
             status, _, raw = request(tunnel.server_port, "GET", API + "-other", None, {"Host": public})
             self.assertNotEqual(status, 403, raw)
+
+    def test_delete_and_reuse_node_id_isolates_tasks_and_backfills_legacy(self):
+        # Legacy registry without registration_id is lazily backfilled and binds legacy tasks.
+        write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [HOST]}).encode())
+        with self.hub.store.transaction() as db:
+            tasks.start(db, ("box", "codex", "legacy"), {"turn_id": "l1"})
+        with patch.object(self.manager, "_start"):
+            self.manager.restore()
+        legacy_reg = self.manager._links["box"].spec["registration_id"]
+        self.assertRegex(legacy_reg, r"^[0-9a-f]{32}$")
+        with self.hub.store.transaction() as db:
+            self.assertEqual(tasks.pending(db, "box", node_generation=legacy_reg)[0]["thread_id"], "legacy")
+        self.manager._links.clear()
+        self.manager.path.unlink()
+        with self.hub.store.transaction() as db:
+            tasks.revoke_node(db, "box", legacy_reg)
+
+        # User-supplied registration_id on connect is rejected.
+        with self.assertRaises(ValueError):
+            self.manager.connect(dict(HOST, registration_id="a" * 32))
+
+        first = self.manager.connect(dict(HOST, host="worker"))
+        reg_a = first["registration_id"]
+        with self.hub.store.transaction() as db:
+            t_run = tasks.start(db, ("box", "codex", "run"), {"turn_id": "r1"}, node_generation=reg_a)
+            t_wait = tasks.start(db, ("box", "codex", "wait"), {"turn_id": "w1"}, node_generation=reg_a)
+            tasks.transition(db, t_wait, "WAITING_APPROVAL")
+            self.assertIsNotNone(t_run)
+        # Reconnect keeps registration_id and reconciles A's tasks.
+        reconciled = Event()
+        seen_ids = []
+
+        def track(task):
+            seen_ids.append((task["thread_id"], task["node_generation"]))
+            if len(seen_ids) >= 2:
+                reconciled.set()
+            return True
+
+        with patch.object(self.hub, "_reconcile_task", side_effect=track):
+            reconnected = self.manager.reconnect("box")
+            self.assertEqual(reconnected["registration_id"], reg_a)
+            self.assertTrue(reconciled.wait(5))
+        self.assertEqual(set(seen_ids), {("run", reg_a), ("wait", reg_a)})
+
+        # Removing host A revokes & aborts pending tasks.
+        self.manager.remove("box")
+        self.assertEqual(self.hub.list_tasks({"node_id": "box"})["tasks"], [])
+        with self.hub.store.transaction() as db:
+            rows = [r for r in tasks.list_tasks(db, node_id="box", include_revoked=True) if r["node_generation"] == reg_a]
+            self.assertEqual({r["state"] for r in rows}, {"ABORTED"})
+            self.assertEqual({r["last_error"] for r in rows}, {"node_removed"})
+
+        # Re-adding same node_id as host B issues a fresh registration_id and never reconciles A's tasks.
+        with patch.object(self.hub, "_reconcile_task", side_effect=AssertionError("stale task reconciled")):
+            second = self.manager.connect(dict(HOST, host="worker"))
+            self.assertNotEqual(second["registration_id"], reg_a)
+            self.assertTrue(wait_until(lambda: "box" in self.hub.remote and self.hub.remote["box"].connected))
+            # Even a manually passed stale task dict is dropped without reading host B.
+        with patch.object(self.hub, "read_agent", side_effect=AssertionError("queried host B")):
+            self.assertTrue(self.hub._reconcile_task(
+                dict(id=999, node_id="box", adapter_id="codex", thread_id="run",
+                     state="RUNNING", updated_at=0.0, node_generation=reg_a)))
+        self.manager.remove("box")

@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import re
 import socket
+from contextlib import nullcontext
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import SpooledTemporaryFile
@@ -28,8 +29,11 @@ from hyperade_loopback_auth import (
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_ops_dx.export_thread import export_thread
-from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS, HandoffError, decode_handoff_request
-from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
+from hyperade_ops_dx.task_handoff import (
+    HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HANDOFF_SAME_WORKSPACE_HEADER, HandoffError,
+    MAX_HANDOFF_REQUEST_BYTES, decode_handoff_request,
+)
+from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 from hyperade_qr import build_public_https_url
@@ -37,6 +41,7 @@ from hyperade_qr import build_public_https_url
 from . import __version__
 from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
+from .demo import DemoNode
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
@@ -433,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
                 return self._ephemeral(path, url)
+            epoch = hub.mode_epoch()
             # Drain a bounded request even on a denied listener. Closing with
             # unread POST bytes can reset the socket before the client sees 403.
             git_action = GIT_ACTION_ROUTE.fullmatch(path)
@@ -569,7 +575,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  git_body=git_body, export_body=export_body,
+                                  git_body=git_body, export_body=export_body, epoch=epoch,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
@@ -626,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
-                  export_body=None, access_exp=None, access_clock=None):
+                  export_body=None, access_exp=None, access_clock=None, epoch=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -716,9 +722,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(404, "not_found")
             registry = hub.extensions
             body = self._body(registry.request_limit(ext_id, relative)) if method == "POST" else None
-            hub.require_live_extensions()
-            return self._send(registry.dispatch(ext_id, method, relative, extension_query(url.query),
-                                                self.headers, body))
+            scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("extensions_disabled_in_demo", 409, "Extensions are disabled in demo mode"))
+                     if method == "POST" else nullcontext())
+            with scope:
+                hub.require_live_extensions()
+                return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
+                                                          self.headers, body))
         if method == "POST" and path == "/api/theme":
             return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
         if method == "POST" and path in ("/api/notify/config", "/api/notify/test"):
@@ -727,14 +737,14 @@ class Handler(BaseHTTPRequestHandler):
             if url.query:
                 raise ValueError("Unexpected notification query")
             raw = self._body(NOTIFY_LIMIT)
-            if hub.demo_mode:
-                return self._deny(409, "notify_disabled_in_demo")
-            if path.endswith("/config"):
-                return self._send(reply(hub.notify_store.update(object_body(raw))))
-            args = object_body(raw or b"{}")
-            if args.keys() - {"channel_id"} or "channel_id" in args and not isinstance(args["channel_id"], str):
-                raise ValueError("Expected optional channel_id")
-            return self._send(reply(hub.notify_store.test_send(args.get("channel_id"))))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("notify_disabled_in_demo", 409, "Notifications are disabled in demo mode")):
+                if path.endswith("/config"):
+                    return self._send(reply(hub.notify_store.update(object_body(raw))))
+                args = object_body(raw or b"{}")
+                if args.keys() - {"channel_id"} or "channel_id" in args and not isinstance(args["channel_id"], str):
+                    raise ValueError("Expected optional channel_id")
+                return self._send(reply(hub.notify_store.test_send(args.get("channel_id"))))
         if path == CLIPS or (method == "DELETE" and path.startswith(CLIPS + "/")):
             if url.query or url.path != path:
                 return self._deny(404, "not_found")
@@ -753,10 +763,33 @@ class Handler(BaseHTTPRequestHandler):
             self._require_json()
             args = decode_handoff_request(action, raw, hub=True)
             node_id = args.pop("node_id" if action == "prepare" else "target_node_id")
-            body = encode_json(args)
-            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-            with hub.handoff_scope(node_id, args["adapter_id"]) as node:
+            headers = {"Content-Type": "application/json"}
+            with hub.handoff_scope(node_id, args["adapter_id"], expected_epoch=epoch) as (node, node_gen):
+                if action == "prepare":
+                    headers[HANDOFF_ORIGIN_HEADER] = "1"
+                elif not args.get("use_worktree", True):
+                    handoff = args["handoff"]
+                    if not hub.verify_handoff_origin(
+                        handoff["handoff_id"], node_id, node_gen, args["workspace_id"],
+                        repo_ref=handoff["repo_ref"], patch_sha256=handoff["patch_sha256"],
+                    ):
+                        raise HandoffError(409, "worktree_isolation_required",
+                                           "Isolated worktree is required unless same-workspace reuse is verified")
+                    headers[HANDOFF_SAME_WORKSPACE_HEADER] = "1"
+                body = encode_json(args)
+                headers["Content-Length"] = str(len(body))
                 result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
+                if action == "prepare" and result[0] == 200:
+                    data = decode_json(result[2], max_bytes=MAX_HANDOFF_REQUEST_BYTES)
+                    if isinstance(data, dict):
+                        source_ws = data.pop("source_workspace_id", None) or args.get("workspace_id")
+                        handoff = data.get("handoff")
+                        if isinstance(handoff, dict) and isinstance(source_ws, str) and source_ws:
+                            hub.record_handoff_origin(
+                                handoff["handoff_id"], node_id, node_gen, source_ws, node,
+                                repo_ref=handoff.get("repo_ref"), patch_sha256=handoff.get("patch_sha256"),
+                            )
+                        result = reply(data, 200)
             return self._send(result)
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:
@@ -766,7 +799,7 @@ class Handler(BaseHTTPRequestHandler):
             if not slots.acquire(blocking=False):
                 raise AdapterError(429, "too_many_uploads", "Drop handoff workers are busy")
             try:
-                return self._send(hub.drop_handoff(args))
+                return self._send(hub.drop_handoff(args, expected_epoch=epoch))
             finally:
                 slots.release()
         if method == "POST" and path == "/api/theme/upload":
@@ -807,7 +840,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if export:
                 return self._export(parts[3], node, target, **export)
-            result = self._forward(parts[3], node, method, target, local_desktop=local_desktop, git_body=git_body)
+            result = self._forward(parts[3], node, method, target, local_desktop=local_desktop,
+                                   git_body=git_body, epoch=epoch)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -831,33 +865,47 @@ class Handler(BaseHTTPRequestHandler):
                           "Content-Disposition": f'attachment; filename="thread.{suffix}"',
                           "X-Content-Type-Options": "nosniff"}, content))
 
-    def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None):
+    def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None, epoch=None):
+        hub = self.server.gateway
+        is_write = method != "GET"
+        allow_demo = isinstance(node, DemoNode)
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
         if method == "GET" and re.fullmatch(PREFIX + r"/agents/[^/]+/(workspaces|threads(?:/[^/]+)?)", path):
-            result, _ = self.server.gateway.read_agent(node_id, node, target)
+            result, _ = hub.read_agent(node_id, node, target)
             return result
         if git_body is not None:
-            return node.request(method, target, headers, git_body)
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("git_actions_disabled_in_demo", 403, "Demo Git actions are disabled")):
+                hub._ensure_node(node_id, node)
+                return node.request(method, target, headers, git_body)
         if path.startswith(PREFIX + "/drop/download/") and (byte_range := self._one("Range")) is not None:
             headers["Range"] = byte_range
         if path == PREFIX + "/drop/outbox/share":
             self._require_json()
             body = self._body(DEFAULT_MAX_JSON_BYTES)
-            if self.server.gateway.demo_mode:
+            if hub.demo_mode:
                 raise DropError(403, "Outbox is disabled in demo mode")
-            if isinstance(node, EmbeddedNode):
-                return node.request(method, target, headers, body, allow_drop_share=local_desktop and not self._mobile())
-            if object_body(body).get("source") == "drop":
+            if not isinstance(node, EmbeddedNode) and object_body(body).get("source") == "drop":
                 raise DropError(403, "Local desktop session required")
-            return node.request(method, target, headers, body)
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("outbox_disabled_in_demo", 403, "Outbox is disabled in demo mode")):
+                hub._ensure_node(node_id, node)
+                if isinstance(node, EmbeddedNode):
+                    return node.request(method, target, headers, body, allow_drop_share=local_desktop and not self._mobile())
+                return node.request(method, target, headers, body)
         if AGENT_MANAGEMENT.fullmatch(path.removeprefix(PREFIX)):
             if method == "POST" and self._length():
                 self._require_json()
             body = self._body(SETUP_LIMIT) if method == "POST" else None
+            scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("setup_disabled_in_demo", 409, "示范模式不执行 Agent 管理"))
+                     if is_write else nullcontext())
             try:
-                with self.server.gateway.agent_setup_scope():
+                with scope, hub.agent_setup_scope():
+                    if is_write:
+                        hub._ensure_node(node_id, node)
                     result = node.request(method, target, headers, body)
             except AdapterError as exc:
                 return reply({"error": exc.code, "message": exc.message}, exc.status)
@@ -866,21 +914,31 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         node.refresh_adapters()
                     except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
-                        node.schedule_adapters(force=True, changed=self.server.gateway._mesh_changed)
-                self.server.gateway._mesh_changed()
+                        node.schedule_adapters(force=True, changed=hub._mesh_changed)
+                hub._mesh_changed()
             return result
         if path.startswith(PREFIX + "/ext/"):
             headers = {key: self._one(key) for key in node_extension_headers(self.headers)}
             body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
-            self.server.gateway.require_live_extensions()
-            return node.request(method, target, headers, body)
+            scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("extensions_disabled_in_demo", 409, "Extensions are disabled in demo mode"))
+                     if is_write else nullcontext())
+            with scope:
+                hub.require_live_extensions()
+                if is_write:
+                    hub._ensure_node(node_id, node)
+                return node.request(method, target, headers, body)
         if path != PREFIX + "/drop/chunk":
             limit = DEFAULT_MAX_JSON_BYTES
             if path == PREFIX + "/media":
                 limit = MEDIA_LIMIT
             body = self._body(limit) if method == "POST" else None
             if method == "POST" and re.fullmatch(PREFIX + r"/agents/[^/]+/(turns|threads/[^/]+/(approve|steer))", target):
-                return self.server.gateway.task_request(node_id, node, target, headers, body)
+                return hub.task_request(node_id, node, target, headers, body, expected_epoch=epoch)
+            if is_write:
+                with hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo):
+                    hub._ensure_node(node_id, node)
+                    return node.request(method, target, headers, body)
             return node.request(method, target, headers, body)
         if separator:
             raise AdapterError(400, "invalid_request", "Unexpected drop chunk query")
@@ -895,7 +953,9 @@ class Handler(BaseHTTPRequestHandler):
                 headers["X-HyperADE-Content-SHA256"] = declared
         source = ChunkInput(self.rfile, self.connection, length)
         if not isinstance(node, (RemoteNode, EphemeralNode)):
-            result = node.request(method, target, headers, source)
+            with hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo):
+                hub._ensure_node(node_id, node)
+                result = node.request(method, target, headers, source)
             if source.remaining:
                 self.close_connection = True
             return result
@@ -903,12 +963,14 @@ class Handler(BaseHTTPRequestHandler):
         if not slots.acquire(blocking=False):
             raise AdapterError(429, "too_many_uploads", "Remote Drop workers are busy")
         try:
-            return self._spool_chunk(node, method, target, headers, source, session_id, offset, length)
+            return self._spool_chunk(node, method, target, headers, source, session_id, offset, length,
+                                     hub=hub, node_id=node_id, epoch=epoch, allow_demo=allow_demo)
         finally:
             slots.release()
 
     @staticmethod
-    def _spool_chunk(node, method, target, headers, source, session_id, offset, length):
+    def _spool_chunk(node, method, target, headers, source, session_id, offset, length,
+                     *, hub=None, node_id=None, epoch=None, allow_demo=False):
         with SpooledTemporaryFile(max_size=(8 << 20) + (64 << 10)) as stream:
             digest = hashlib.sha256()
             while source.remaining:
@@ -922,7 +984,11 @@ class Handler(BaseHTTPRequestHandler):
             headers["X-HyperADE-Content-SHA256"] = content_hash
             metadata = encode_json({"session_id": session_id, "offset": offset, "length": length,
                                     "content_sha256": content_hash})
-            return node.request(method, target, headers, stream,
-                                binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
+            scope = hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo) if hub is not None else nullcontext()
+            with scope:
+                if hub is not None:
+                    hub._ensure_node(node_id, node)
+                return node.request(method, target, headers, stream,
+                                    binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
 
     do_GET = do_HEAD = do_POST = do_DELETE = _handle

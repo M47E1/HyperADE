@@ -4,17 +4,34 @@ from hashlib import sha1
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import hyperade_git_ops.checkpoint as checkpoints
 from hyperade_git_ops import (GitOpError, create_checkpoint, create_worktree, delete_worktree,
                               list_checkpoints, restore_checkpoint, snapshot_tree)
 
 THREAD = "agent/线程 [1]"
+SECRET_PATHS = ("secrets.json", "sub/Secrets.JSON", "ext-data/demo/secrets.json")
+
+
+class PathPolicyTests(unittest.TestCase):
+    def test_shared_sensitive_paths(self):
+        policy = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff" / "policy.py"
+        is_sensitive = runpy.run_path(str(policy))["is_sensitive_path"]
+        for name in (".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", *SECRET_PATHS,
+                     "Secrets.JSON", "sub\\SECRETS.JSON. ", "secrets.json/child", ".git/config", ".ssh/config",
+                     ".gnupg/data", "node_modules/lib", ".scratch/file", ".hyperade-private/file", "receipts/file",
+                     ".env.local", ".token-temp", "id_rsa.pub", "nested/id_ed25519_backup", "store.sqlite-wal",
+                     "x.key", "x.pem", "x.token", "x.pfx", "x.db", "x.db-wal", "x.db-shm", "x.lock"):
+            with self.subTest(name=name):
+                self.assertEqual((is_sensitive(name), checkpoints._protected(name)), (True, True))
+        for name in ("ordinary.json", "secrets.json.example"):
+            self.assertEqual((is_sensitive(name), checkpoints._protected(name)), (False, False))
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required")
@@ -42,6 +59,12 @@ class CheckpointTests(unittest.TestCase):
         (self.repo / ".gitignore").write_bytes(b"node_modules/\n*.ignored\n")
         self.git("add", "-A")
         self.git("commit", "-m", "initial")
+
+    def write_secrets(self):
+        for name in SECRET_PATHS:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"private fixture\n")
 
     def test_three_turns_keep_index_log_and_status_and_deduplicate(self):
         self.initial()
@@ -130,7 +153,7 @@ class CheckpointTests(unittest.TestCase):
         names += ["nested/AUTH.JSON", "sample.sqlite-wal", "temp.SQLITE3", "oauth_creds.json"]
         names += ["nested/server.KEY", "client.token", "cert.Pem", "backup.pfx", "vault.part",
                   ".env.local", ".env", "nodes.json", "notify.json", "setup.json", ".gnupg/private",
-                  "id_ed25519", "sample.db-wal", "sub/secret.token/data"]
+                  "id_ed25519", "sample.db-wal", "sub/secret.token/data", *SECRET_PATHS]
         blob = self.git("rev-parse", "HEAD:tracked")
         self.git("update-index", "--add", "--cacheinfo", "100644", blob, names[0])
         self.git("update-index", "--add", "--cacheinfo", "100644", blob, "client.token")
@@ -142,13 +165,71 @@ class CheckpointTests(unittest.TestCase):
             path.write_bytes(sentinel)
         (self.repo / "alias").hardlink_to(self.repo / names[0])
         row = create_checkpoint(self.repo, THREAD)
+        self.assertEqual(snapshot_tree(self.repo), row["tree"])
         self.assertEqual(self.git("ls-tree", "-r", "--name-only", row["tree"]).splitlines(),
                          [".gitignore", "tracked"])
         raw = b"blob %d\0" % len(sentinel) + sentinel
         digest = sha1(raw).hexdigest()
         self.assertFalse((self.repo / ".git" / "objects" / digest[:2] / digest[2:]).exists())
+        for name in SECRET_PATHS:
+            (self.repo / name).write_bytes(b"local edit")
+        self.assertIsNone(create_checkpoint(self.repo, THREAD))
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [row])
+        self.file.write_bytes(b"change to restore")
         restore_checkpoint(self.repo, THREAD, 1)
+        self.assertEqual(self.file.read_bytes(), b"original\n")
         self.assertTrue(all((self.repo / name).exists() for name in names))
+        for name in SECRET_PATHS:
+            self.assertEqual((self.repo / name).read_bytes(), b"local edit")
+
+    def test_worktree_include_never_copies_secrets_json(self):
+        self.initial()
+        self.write_secrets()
+        (self.repo / ".worktreeinclude").write_text("\n".join(SECRET_PATHS), encoding="utf-8")
+        task = create_worktree(self.repo, self.root, "test", allow_env_include=True)
+        self.assertEqual(task["skipped_files"], list(SECRET_PATHS))
+        self.assertFalse(any((Path(task["path"]) / name).exists() for name in SECRET_PATHS))
+
+    def test_legacy_secrets_json_not_counted_exposed_or_restored(self):
+        self.write_secrets()
+        self.initial()
+        legacy = self.git("rev-parse", "HEAD^{tree}")
+        clean = snapshot_tree(self.repo)
+        self.assertEqual(self.git("ls-tree", "-r", "--name-only", clean).splitlines(), [".gitignore", "tracked"])
+        added = create_checkpoint(self.repo, THREAD, base_tree=clean, tree=legacy)
+        removed = create_checkpoint(self.repo, THREAD, base_tree=legacy, tree=clean)
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [removed, added])
+        for row in (added, removed):
+            self.assertEqual((row["files_changed"], row["additions"], row["deletions"]), (0, 0, 0))
+
+        reader = Mock(_JSON_LIMIT=1 << 20, _json_size=lambda value: len(json.dumps(value)),
+                      _limit=int, relative_path=str, GitReadError=RuntimeError)
+        reader.is_sensitive_path.return_value = False
+        reader._candidates.return_value = [(name, None, False) for name in SECRET_PATHS]
+        diff = checkpoints.checkpoint_diff(self.repo, THREAD, added["seq"], reader=reader)
+        self.assertEqual([f["path"] for f in diff["files"] if f["redacted"]], list(SECRET_PATHS))
+        self.assertEqual((diff["diff"], diff["additions"], diff["deletions"]), ("", 0, 0))
+        self.assertEqual(reader._tracked_stats.call_args.args[2], {})
+        reader._tracked_patch.assert_not_called()
+
+        (self.repo / "secrets.json").write_bytes(b"local edit")
+        with self.assertRaises(GitOpError) as error:
+            restore_checkpoint(self.repo, THREAD, added["seq"])
+        self.assertEqual((error.exception.status, error.exception.code), (403, "unsafe_path"))
+        self.assertEqual((self.repo / "secrets.json").read_bytes(), b"local edit")
+        self.assertEqual(list_checkpoints(self.repo, THREAD), [removed, added])
+
+    def test_stats_skip_renames_from_and_to_secrets_json(self):
+        secret = self.repo / "secrets.json"
+        secret.write_bytes(b"rename fixture\n")
+        self.initial()
+        legacy = self.git("rev-parse", "HEAD^{tree}")
+        secret.rename(self.repo / "ordinary.json")
+        self.file.write_bytes(b"one\ntwo\n")
+        forward = create_checkpoint(self.repo, THREAD, base_tree=legacy)
+        reverse = create_checkpoint(self.repo, THREAD, base_tree=forward["tree"], tree=legacy)
+        self.assertEqual((forward["files_changed"], forward["additions"], forward["deletions"]), (1, 2, 1))
+        self.assertEqual((reverse["files_changed"], reverse["additions"], reverse["deletions"]), (1, 1, 2))
 
     def test_restore_fails_closed_on_conflict_or_failed_protection(self):
         self.initial()
@@ -174,12 +255,15 @@ class CheckpointTests(unittest.TestCase):
         self.file.mkdir()
         child = self.file / "inside"
         child.write_bytes(b"nested")
-        ignored = self.file / "keep.ignored"
-        ignored.touch()
-        with self.assertRaises(GitOpError):
-            restore_checkpoint(self.repo, THREAD, 1)
-        self.assertTrue(ignored.exists() and child.exists())
-        ignored.unlink()
+        for name in ("keep.ignored", "secrets.json"):
+            protected = self.file / name
+            protected.write_bytes(b"keep")
+            with self.assertRaises(GitOpError) as error:
+                restore_checkpoint(self.repo, THREAD, 1)
+            self.assertEqual(error.exception.code, "checkpoint_conflict")
+            self.assertEqual(protected.read_bytes(), b"keep")
+            self.assertEqual(child.read_bytes(), b"nested")
+            protected.unlink()
         undo = restore_checkpoint(self.repo, THREAD, 1)["pre_restore"]
         self.assertEqual(self.file.read_bytes(), b"original\n")
         restore_checkpoint(self.repo, THREAD, undo["seq"])

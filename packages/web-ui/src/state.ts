@@ -684,9 +684,11 @@ export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, t
   const id = getThreadState(current, threadKey(target, thread_id)).redirect ?? thread_id;
   const key = threadKey(target, id);
   const old = getThreadState(current, key);
+  if (turn_seq! < old.turnSeq!) return id;
   const newer = old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter;
+  if (newer && old.turn && turn_id !== old.turn) return id;
   const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request,
-    turn: turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1 };
+    turn: turn_id, revision: old.revision + 1 };
   if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|cancell?ed|interrupted)$/i.test(status), ++version);
   if (turn_seq !== undefined) {
     next.turnSeq = turn_seq;

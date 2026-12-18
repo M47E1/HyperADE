@@ -307,7 +307,9 @@ test('ExtensionsHub catalog installs with trust:false by default, fetches fresh 
   await setImmediate();
   tree = render();
   assert.match(textOf(tree), /Forbidden eval/);
-  assert.deepEqual(calls.at(-1).body, { id: 'rag-mod', version: '0.2.0', trust: false });
+  assert.deepEqual(calls.at(-1).body, { id: 'rag-mod', expected_version: '0.2.0', sha256: SHA_A, trust: false });
+  assert.equal('version' in calls.at(-1).body, false);
+  assert.equal('release_tag' in calls.at(-1).body, false);
 
   // Success path sends trust:false, updates list, and opening trust modal fetches /scan on demand.
   failScan = false;
@@ -331,6 +333,10 @@ test('ExtensionsHub catalog installs with trust:false by default, fetches fresh 
   find(tree, 'input').find(i => i.type === 'checkbox').onChange({ currentTarget: { checked: true } });
   tree = render();
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, false);
+  buttonText(tree, i18n.t('extTrustConfirm')).onClick();
+  await setImmediate();
+  assert.equal(calls.at(-1).url, '/api/extensions/rag-mod/toggle');
+  assert.deepEqual(calls.at(-1).body, { enabled: true, confirm_trust_sha256: SHA_A, accept_warnings: true });
 });
 
 test('ExtensionsHub trust modal handles /scan states, 409/403 re-scan, drift, and hides Remove for external extensions', async ctx => {
@@ -514,6 +520,82 @@ test('ExtensionsHub trust modal handles /scan states, 409/403 re-scan, drift, an
   assert.equal(find(tree, 'input').find(i => i.type === 'checkbox').checked, false);
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
   assert.ok(raceEnv.calls.some(c => c.url === '/api/extensions/ext-race/toggle'));
+});
+
+test('ExtensionsHub handles warnings_confirmation_required, extension_scan_failed, and installExtension payload rules', async ctx => {
+  const mk = (id, extra = {}) => ({
+    id, name: id, version: '0.1.0', target: 'hub', status: 'disabled', enabled: false,
+    trusted: true, managed: true, sha256: SHA_A, needs_trust_confirmation: false, ...extra,
+  });
+  let warnAttempts = 0;
+  mockState.resetState({ extensions: [mk('warn-legacy'), mk('err-direct')] });
+  const { calls } = setupEnv(ctx, ({ url, body }) => {
+    if (url === '/api/extensions/warn-legacy/toggle') {
+      warnAttempts++;
+      if (!body.accept_warnings) {
+        return {
+          __status: 409,
+          body: {
+            error: 'warnings_confirmation_required',
+            needs_trust_confirmation: true,
+            needs_warning_confirmation: true,
+            sha256: SHA_A,
+            findings: [{ severity: 'warning', code: 'network_import', path: 'backend.py', line: 1, message: 'Uses socket' }],
+          },
+        };
+      }
+      return { hub: [mk('warn-legacy', { enabled: true, status: 'active' }), mk('err-direct')], node: [] };
+    }
+    if (url === '/api/extensions/warn-legacy/scan') {
+      return scanOk('warn-legacy', SHA_A, {
+        findings: [{ severity: 'warning', code: 'network_import', path: 'backend.py', line: 1, message: 'Uses socket' }],
+      });
+    }
+    if (url === '/api/extensions/err-direct/toggle') {
+      return {
+        __status: 403,
+        body: {
+          error: 'extension_scan_failed',
+          findings: [{ severity: 'error', code: 'dynamic_exec', path: 'backend.py', line: 4, message: 'Forbidden exec' }],
+        },
+      };
+    }
+    if (url === '/api/extensions/install') return { ok: true };
+    return {};
+  });
+
+  const render = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: true, demo: false, epoch: 1 }));
+  const enableBtns = () => find(render(), 'button').filter(b => textOf(b.children).trim() === i18n.t('extActionEnable'));
+
+  // 409 warnings_confirmation_required opens modal, ticks warning box, sends accept_warnings: true.
+  enableBtns()[0].onClick();
+  await setImmediate();
+  await setImmediate();
+  let tree = render();
+  assert.match(textOf(find(tree, 'dialog')[0].children), /Uses socket/);
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  find(tree, 'input').find(i => i.type === 'checkbox').onChange({ currentTarget: { checked: true } });
+  tree = render();
+  buttonText(tree, i18n.t('extTrustConfirm')).onClick();
+  await setImmediate();
+  assert.equal(warnAttempts, 2);
+  assert.deepEqual(calls.at(-1).body, { enabled: true, confirm_trust_sha256: SHA_A, accept_warnings: true });
+
+  // 403 extension_scan_failed opens modal displaying findings and keeps confirm disabled.
+  enableBtns()[0].onClick();
+  await setImmediate();
+  tree = render();
+  const dlgText = textOf(find(tree, 'dialog')[0].children);
+  assert.match(dlgText, /Forbidden exec/);
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  buttonText(tree, i18n.t('cancel')).onClick();
+
+  // installExtension normalizes sha256, omits legacy version, rejects invalid sha256.
+  assert.throws(() => extApi.installExtension('local-rag', { sha256: 'bad' }));
+  await extApi.installExtension('local-rag', { release_tag: 'v0.6.0', expected_version: '0.1.0', sha256: SHA_B.toUpperCase() });
+  assert.deepEqual(calls.at(-1).body, {
+    id: 'local-rag', release_tag: 'v0.6.0', expected_version: '0.1.0', sha256: SHA_B, trust: false,
+  });
 });
 
 test('ExtensionsHub hides management controls for duplicate_id and rows missing enabled/managed booleans', async ctx => {

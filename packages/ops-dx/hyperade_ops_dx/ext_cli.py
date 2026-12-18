@@ -32,7 +32,8 @@ from hyperade_artifact_sandbox.policy import plain_segment
 from hyperade_drop import is_plain_local
 from hyperade_drop.fs import Directory
 from hyperade_hub_gateway.extensions import (
-    ExtensionStateStore, TrustRequired, _check_tree_names, _directory_path, _remove_contents, extension_tree_sha256,
+    ExtensionScanFailed, ExtensionStateStore, TrustRequired, WarningsConfirmationRequired,
+    _check_tree_names, _directory_path, _remove_contents, extension_tree_sha256,
 )
 from hyperade_hub_gateway.paths import default_data_dir
 from hyperade_hub_gateway.setup import SetupStore, merge_dirs
@@ -58,6 +59,7 @@ _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _CATALOG_REQ = frozenset({"id", "name", "version", "url", "sha256"})
 _CATALOG_OPT = frozenset({"description", "slots", "author"})
 _EXCL_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
 class ExtCliError(Exception):
@@ -92,6 +94,115 @@ def _validate_version(value: object) -> str:
     if not isinstance(value, str) or not _VERSION_RE.fullmatch(value) or ".." in value:
         raise ExtCliError(400, "invalid_version", "Invalid version tag")
     return value
+
+
+def _validate_sha256(value: object) -> str:
+    if not isinstance(value, str):
+        raise ExtCliError(400, "invalid_sha256", "Invalid SHA-256 digest")
+    normalized = value.lower()
+    if not _SHA256_RE.fullmatch(normalized):
+        raise ExtCliError(400, "invalid_sha256", "Invalid SHA-256 digest")
+    return normalized
+
+
+def _strip_win_prefix(text: str) -> str:
+    if os.name == "nt":
+        if text.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + text[8:]
+        if text.startswith("\\\\?\\"):
+            return text[4:]
+    return text
+
+
+def _win_long_path(text: str) -> str:
+    if os.name != "nt" or not text:
+        return text
+    try:
+        from ctypes import wintypes
+        fn = ctypes.windll.kernel32.GetLongPathNameW
+        fn.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        fn.restype = wintypes.DWORD
+        prefix = "\\\\?\\" if len(text) >= 248 and not text.startswith("\\\\") else ""
+        src = prefix + text
+        size = fn(src, None, 0)
+        if 0 < size <= 32768:
+            buf = ctypes.create_unicode_buffer(size)
+            if 0 < fn(src, buf, size) < size:
+                return _strip_win_prefix(buf.value)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return _strip_win_prefix(text)
+
+
+def _canon_path(raw: str | os.PathLike) -> str:
+    cur = Path(os.path.abspath(os.fspath(raw)))
+    tail: list[str] = []
+    while cur != cur.parent and not os.path.lexists(cur):
+        tail.append(cur.name)
+        cur = cur.parent
+    rcur = Path(_strip_win_prefix(os.path.realpath(str(cur))))
+    rtail: list[str] = []
+    while rcur != rcur.parent and not os.path.exists(rcur):
+        rtail.append(rcur.name)
+        rcur = rcur.parent
+    base = _win_long_path(str(rcur))
+    if rtail:
+        base = os.path.join(base, *reversed(rtail))
+    if tail:
+        base = os.path.join(base, *reversed(tail))
+    return os.path.normcase(os.path.normpath(_strip_win_prefix(base)))
+
+
+def _protected_agent_dirs() -> tuple[str, ...]:
+    candidates: list[str] = []
+    with suppress(RuntimeError, OSError):
+        candidates.append(str(Path.home()))
+    with suppress(RuntimeError, OSError):
+        exp = os.path.expanduser("~")
+        if exp and exp != "~":
+            candidates.append(exp)
+    for key in ("HOME", "USERPROFILE"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            candidates.append(val)
+    drive = os.environ.get("HOMEDRIVE", "").strip()
+    hpath = os.environ.get("HOMEPATH", "").strip()
+    if drive and hpath:
+        candidates.append(drive + hpath)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for raw_home in candidates:
+        if not raw_home or not os.path.isabs(raw_home):
+            continue
+        home_canon = _canon_path(raw_home)
+        for agent in ("claude", "codex"):
+            entry = os.path.normcase(os.path.normpath(os.path.join(home_canon, "." + agent)))
+            if entry not in seen:
+                seen.add(entry)
+                roots.append(entry)
+    return tuple(roots)
+
+
+def _reject_protected_dir(raw: str | os.PathLike) -> None:
+    roots = _protected_agent_dirs()
+    if not roots:
+        return
+
+    def _check(candidate: str | os.PathLike) -> None:
+        canon = _canon_path(candidate)
+        for root in roots:
+            if canon == root or canon.startswith(root + os.sep):
+                raise ExtCliError(403, "unsafe_directory", "Refusing to write inside a protected agent directory")
+
+    _check(raw)
+    abs_path = Path(os.path.abspath(os.fspath(raw)))
+    for anc in (*abs_path.parents, abs_path):
+        try:
+            info = anc.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR):
+            _check(anc)
 
 
 def _validate_https(url: object, allowed_hosts=None):
@@ -190,14 +301,15 @@ class _BoundedRedirect(Redirect):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
-def _resolve_registry(registry_url: str | None = None, version: str | None = None):
+def _resolve_registry(registry_url: str | None = None, release_tag: str | None = None):
     raw = registry_url if registry_url is not None else (os.environ.get(ENV_REGISTRY_URL) or None)
-    if version is not None:
-        _validate_version(version)
+    if release_tag is not None:
+        _validate_version(release_tag)
     if raw is not None:
         _, netloc = _validate_https(raw)
         return raw, frozenset({netloc})
-    suffix = f"/download/{quote(version, safe='')}/registry.json" if version is not None else "/latest/download/registry.json"
+    suffix = (f"/download/{quote(release_tag, safe='')}/registry.json"
+              if release_tag is not None else "/latest/download/registry.json")
     return RELEASES + suffix, DOWNLOAD_HOSTS
 
 
@@ -248,8 +360,8 @@ def _download(url: str, limit: int, *, allowed_hosts=DOWNLOAD_HOSTS, fetch=None)
         raise ExtCliError(502, "download_failed", "Network download failed") from None
 
 
-def fetch_catalog(registry_url: str | None = None, *, version: str | None = None, fetch=None) -> dict:
-    url, allowed = _resolve_registry(registry_url, version)
+def fetch_catalog(registry_url: str | None = None, *, release_tag: str | None = None, fetch=None) -> dict:
+    url, allowed = _resolve_registry(registry_url, release_tag)
     try:
         raw = _download(url, MAX_CATALOG_BYTES, allowed_hosts=allowed, fetch=fetch)
     except ExtCliError as exc:
@@ -389,6 +501,7 @@ def _ensure_dir(path: str | os.PathLike) -> Path:
     raw = Path(path)
     if ".." in raw.parts or not raw.name:
         raise ExtCliError(400, "unsafe_directory", "Directory path must not contain traversal")
+    _reject_protected_dir(raw)
     cur, missing = raw.absolute(), []
     while cur != cur.parent and not os.path.lexists(cur):
         missing.append(cur.name)
@@ -400,6 +513,7 @@ def _ensure_dir(path: str | os.PathLike) -> Path:
             raise ExtCliError(400, "unsafe_directory", "Disallowed directory name")
         cur = _mkdir_in(cur, name)
     with Directory(cur) as verified:
+        _reject_protected_dir(verified.path)
         return verified.path
 
 
@@ -592,6 +706,7 @@ def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id:
     dest = Path(dest_dir).absolute()
     if ".." in Path(dest_dir).parts or not is_plain_local(dest):
         raise ExtCliError(400, "unsafe_directory", "Destination must be an existing plain directory")
+    _reject_protected_dir(dest)
     remaining, entries, cap = MAX_EXTRACT_BYTES, [], MAX_EXTRACT_FILES * 2
     try:
         if lower.endswith(".zip"):
@@ -809,6 +924,7 @@ def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None)
 
 @contextmanager
 def _lock_store(store: ExtensionStateStore):
+    _reject_protected_dir(store.data)
     cm = store.lock()
     try:
         cm.__enter__()
@@ -986,7 +1102,7 @@ def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Pat
 def _save_untrusted(store: ExtensionStateStore, ext_id: str) -> None:
     with store.lock():
         state = store.load()
-        state[ext_id] = {"enabled": False, "trusted_sha256": ""}
+        state[ext_id] = {"enabled": False, "trusted_sha256": "", "warnings_accepted": False}
         raw = encode_json(state)
         if len(raw) > DEFAULT_MAX_JSON_BYTES:
             raise ValueError("Extension state too large")
@@ -1001,24 +1117,37 @@ def _restore_state(store: ExtensionStateStore, had_file: bool, prev_state: dict)
     write_private(store.path, encode_json(prev_state))
 
 
-def install_extension(ext_id: str, *, data_dir, version: str | None = None, trust: bool = False,
+def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
+                      expected_version: str | None = None, expected_sha256: str | None = None,
+                      trust: bool = False, accept_warnings: bool = False,
                       registry_url: str | None = None, fetch=None, notify_hub: bool = True,
                       hub_port: int = 18089, hub_token: str | None = None,
                       commit_lock=None, on_commit=None, external_dirs=None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(trust) is not bool:
         raise ExtCliError(400, "invalid_request", "trust must be a boolean")
-    if version is not None:
-        _validate_version(version)
+    if type(accept_warnings) is not bool:
+        raise ExtCliError(400, "invalid_request", "accept_warnings must be a boolean")
+    if release_tag is not None:
+        _validate_version(release_tag)
+    if expected_version is not None:
+        _validate_version(expected_version)
+    expected_sha = _validate_sha256(expected_sha256) if expected_sha256 is not None else None
+    _reject_protected_dir(data_dir)
     data = _ensure_dir(data_dir)
     if os.path.lexists(data / "extensions" / ext_id) or _has_external_extension(ext_id, data, external_dirs=external_dirs):
         raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
-    _, allowed = _resolve_registry(registry_url, version)
-    module = next((m for m in fetch_catalog(registry_url, version=version, fetch=fetch)["modules"] if m["id"] == ext_id), None)
+    _, allowed = _resolve_registry(registry_url, release_tag)
+    module = next(
+        (m for m in fetch_catalog(registry_url, release_tag=release_tag, fetch=fetch)["modules"] if m["id"] == ext_id),
+        None,
+    )
     if module is None:
         raise ExtCliError(404, "not_found", f"Extension '{ext_id}' not found in catalog")
-    if version is not None and module["version"] != version:
-        raise ExtCliError(404, "version_not_found", f"Extension '{ext_id}' version '{version}' not found")
+    if expected_version is not None and module["version"] != expected_version:
+        raise ExtCliError(404, "version_not_found", f"Extension '{ext_id}' version '{expected_version}' not found")
+    if expected_sha is not None and not hmac.compare_digest(module["sha256"].lower(), expected_sha):
+        raise ExtCliError(409, "sha256_mismatch", "Catalog archive SHA-256 does not match expected digest")
     archive = _download(module["url"], MAX_ARCHIVE_BYTES, allowed_hosts=allowed, fetch=fetch)
     actual_sha = hashlib.sha256(archive).hexdigest()
     if not hmac.compare_digest(actual_sha, module["sha256"]):
@@ -1043,6 +1172,21 @@ def install_extension(ext_id: str, *, data_dir, version: str | None = None, trus
                 raise ExtCliError(400, "id_mismatch", "Archive manifest ID does not match requested extension")
             if scan["manifest"]["version"] != module["version"]:
                 raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match catalog")
+            if expected_version is not None and scan["manifest"]["version"] != expected_version:
+                raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match expected version")
+            has_warnings = any(f["severity"] == "warning" for f in scan["findings"])
+            if trust and has_warnings and not accept_warnings:
+                raise ExtCliError(
+                    409,
+                    "warnings_confirmation_required",
+                    "Extension has static scan warnings; omit --trust or pass --accept-warnings",
+                    {
+                        "findings": scan["findings"],
+                        "sha256": scan["sha256"],
+                        "needs_trust_confirmation": True,
+                        "needs_warning_confirmation": True,
+                    },
+                )
             with (commit_lock or nullcontext)(), _lock_store(store):
                 if _has_external_extension(ext_id, data, external_dirs=external_dirs):
                     raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
@@ -1052,12 +1196,29 @@ def install_extension(ext_id: str, *, data_dir, version: str | None = None, trus
                     had_file = os.path.lexists(store.path)
                     prev_state = store.load()
                     if trust:
-                        store.toggle(ext_id, dest, {"enabled": True, "confirm_trust_sha256": scan["sha256"]})
+                        store.toggle(ext_id, dest, {
+                            "enabled": True,
+                            "confirm_trust_sha256": scan["sha256"],
+                            "accept_warnings": accept_warnings,
+                        })
                     else:
                         _save_untrusted(store, ext_id)
-                except TrustRequired:
+                except (TrustRequired, ExtensionScanFailed):
                     _safe_remove_dir(dest, expected_stat=dest_stat)
                     raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
+                except WarningsConfirmationRequired as exc:
+                    _safe_remove_dir(dest, expected_stat=dest_stat)
+                    raise ExtCliError(
+                        409,
+                        "warnings_confirmation_required",
+                        "Extension has static scan warnings; omit --trust or pass --accept-warnings",
+                        {
+                            "findings": exc.findings,
+                            "sha256": exc.sha256,
+                            "needs_trust_confirmation": True,
+                            "needs_warning_confirmation": True,
+                        },
+                    ) from None
                 except BaseException as exc:
                     _safe_remove_dir(dest, expected_stat=dest_stat)
                     if isinstance(exc, (OSError, ValueError)):
@@ -1163,7 +1324,9 @@ def init_extension(ext_id: str, template: str, target_dir) -> dict:
     raw = Path(target_dir)
     if ".." in raw.parts or not _safe_name(raw.name):
         raise ExtCliError(400, "unsafe_directory", "Target directory name is not allowed")
+    _reject_protected_dir(raw)
     target = raw.absolute()
+    _reject_protected_dir(target.parent)
     if not is_plain_local(target.parent):
         raise ExtCliError(400, "unsafe_directory", "Parent directory does not exist or is a link")
     if os.path.lexists(target):
@@ -1188,14 +1351,21 @@ def init_extension(ext_id: str, template: str, target_dir) -> dict:
 def check_extension(ext_dir) -> dict:
     report = scan_extension(ext_dir, collect_python=True)
     py_sources = report.pop("_python_sources", {})
-    bad = {f["path"] for f in report["findings"] if f["code"] in ("syntax_error", "invalid_utf8", "file_too_large")}
+    bad = {
+        f["path"] for f in report["findings"]
+        if f["code"] in ("syntax_error", "invalid_utf8", "file_too_large", "scan_budget_exceeded")
+    }
     py_rels = [r for r in report["files"] if r.casefold().endswith(".py") and r not in bad]
     if report["sha256"] and py_rels:
         def fail(msg: str) -> dict:
             report["findings"].append({"severity": "error", "code": "compile_failed", "path": "", "line": None, "message": msg})
             report["ok"] = False
             return report
-        payload = bytearray()
+        files_b = json.dumps(report["files"], ensure_ascii=False).encode("utf-8")
+        if 4 + len(files_b) > _MAX_COMPILE_BYTES:
+            return fail("Extension file list exceeds compile check size limit")
+        payload = bytearray(struct.pack("<I", len(files_b)))
+        payload.extend(files_b)
         for rel in py_rels:
             data = py_sources.get(rel)
             if data is None or len(data) > _MAX_SOURCE:
@@ -1207,19 +1377,96 @@ def check_extension(ext_dir) -> dict:
             payload.extend(name_b)
             payload.extend(data)
         code = (
-            "import ast, struct, sys\n"
+            "import ast, importlib.util, json, struct, sys\n"
             "s = sys.stdin.buffer\n"
             "def rd(n):\n"
             " b = s.read(n)\n"
             " if len(b) != n: raise EOFError('truncated input')\n"
             " return b\n"
+            "fl = struct.unpack('<I', rd(4))[0]\n"
+            "file_set = set(json.loads(rd(fl).decode('utf-8')))\n"
+            "local_tops = set()\n"
+            "for f in file_set:\n"
+            " if f.endswith('.py'):\n"
+            "  if '/' in f: local_tops.add(f.split('/', 1)[0])\n"
+            "  elif f != '__init__.py': local_tops.add(f[:-3])\n"
+            "spec_cache = {}\n"
+            "def has_top(top):\n"
+            " if top in local_tops: return True\n"
+            " if top in spec_cache: return spec_cache[top]\n"
+            " try:\n"
+            "  ok = importlib.util.find_spec(top) is not None\n"
+            " except (ValueError, ModuleNotFoundError):\n"
+            "  ok = False\n"
+            " spec_cache[top] = ok\n"
+            " return ok\n"
+            "CATCH = {'ImportError', 'ModuleNotFoundError', 'Exception', 'BaseException'}\n"
+            "def is_tc(t):\n"
+            " return (isinstance(t, ast.Name) and t.id == 'TYPE_CHECKING') or (isinstance(t, ast.Attribute) and t.attr == 'TYPE_CHECKING')\n"
+            "def catches_imp(hs):\n"
+            " for h in hs:\n"
+            "  if h.type is None: return True\n"
+            "  elts = h.type.elts if isinstance(h.type, ast.Tuple) else (h.type,)\n"
+            "  for e in elts:\n"
+            "   if (isinstance(e, ast.Name) and e.id in CATCH) or (isinstance(e, ast.Attribute) and e.attr in CATCH): return True\n"
+            " return False\n"
+            "try_t = (ast.Try, ast.TryStar) if hasattr(ast, 'TryStar') else (ast.Try,)\n"
+            "missing = []\n"
             "while True:\n"
             " h = s.read(8)\n"
             " if not h: break\n"
             " if len(h) != 8: raise EOFError('truncated header')\n"
             " nl, dl = struct.unpack('<II', h)\n"
             " nm = rd(nl).decode('utf-8')\n"
-            " compile(ast.parse(rd(dl), nm), nm, 'exec')\n"
+            " tree = ast.parse(rd(dl), nm)\n"
+            " compile(tree, nm, 'exec')\n"
+            " dirs = nm.split('/')[:-1]\n"
+            " st = list(reversed(tree.body))\n"
+            " while st:\n"
+            "  nd = st.pop()\n"
+            "  if isinstance(nd, ast.If) and is_tc(nd.test):\n"
+            "   st.extend(reversed(nd.orelse))\n"
+            "   continue\n"
+            "  if isinstance(nd, try_t) and catches_imp(nd.handlers):\n"
+            "   for hd in reversed(nd.handlers): st.extend(reversed(hd.body))\n"
+            "   st.extend(reversed(nd.orelse))\n"
+            "   st.extend(reversed(nd.finalbody))\n"
+            "   continue\n"
+            "  if isinstance(nd, ast.Import):\n"
+            "   ln = getattr(nd, 'lineno', None)\n"
+            "   for a in nd.names:\n"
+            "    if not has_top(a.name.split('.', 1)[0]):\n"
+            "     missing.append({'path': nm, 'line': ln, 'module': a.name})\n"
+            "  elif isinstance(nd, ast.ImportFrom):\n"
+            "   ln = getattr(nd, 'lineno', None)\n"
+            "   if nd.level > 0:\n"
+            "    up = nd.level - 1\n"
+            "    if up > len(dirs):\n"
+            "     missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + (nd.module or '')})\n"
+            "    else:\n"
+            "     base = dirs[:len(dirs) - up]\n"
+            "     if nd.module:\n"
+            "      tgt = base + nd.module.split('.')\n"
+            "      p = '/'.join(tgt)\n"
+            "      if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
+            "       missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + nd.module})\n"
+            "     else:\n"
+            "      for a in nd.names:\n"
+            "       if a.name == '*':\n"
+            "        if base and '/'.join(base) + '/__init__.py' not in file_set:\n"
+            "         missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + '*'})\n"
+            "       else:\n"
+            "        tgt = base + [a.name]\n"
+            "        p = '/'.join(tgt)\n"
+            "        if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
+            "         missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + a.name})\n"
+            "   elif nd.module:\n"
+            "    if not has_top(nd.module.split('.', 1)[0]):\n"
+            "     missing.append({'path': nm, 'line': ln, 'module': nd.module})\n"
+            "  else:\n"
+            "   ch = list(ast.iter_child_nodes(nd))\n"
+            "   if ch: st.extend(reversed(ch))\n"
+            "sys.stdout.write(json.dumps(missing))\n"
         )
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         try:
@@ -1234,6 +1481,27 @@ def check_extension(ext_dir) -> dict:
         if proc.returncode != 0:
             lines = [ln for ln in proc.stderr.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             return fail(lines[-1][:240] if lines else "Isolated AST compile check failed")
+        try:
+            raw_out = proc.stdout.decode("utf-8").strip()
+            missing = json.loads(raw_out) if raw_out else []
+            if not isinstance(missing, list):
+                raise ValueError("invalid output")
+        except (UnicodeDecodeError, ValueError):
+            return fail("Isolated import check returned invalid output")
+        seen_missing: set[tuple[str, int | None, str]] = set()
+        for item in missing:
+            if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
+                    or not isinstance(item.get("module"), str)):
+                return fail("Isolated import check returned invalid output")
+            line = item.get("line") if type(item.get("line")) is int else None
+            key = (item["path"], line, item["module"])
+            if key not in seen_missing:
+                seen_missing.add(key)
+                report["findings"].append({
+                    "severity": "error", "code": "missing_import", "path": item["path"],
+                    "line": line, "message": f"Module not available in isolated runtime: {item['module']}",
+                })
+                report["ok"] = False
     return report
 
 
@@ -1278,8 +1546,15 @@ def list_extensions(data_dir, *, remote: bool = False, registry_url: str | None 
     return {"extensions": items}
 
 
-def enable_extension(ext_id: str, data_dir) -> dict:
-    ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
+def enable_extension(ext_id: str, data_dir, *, accept_warnings: bool = False,
+                     notify_hub: bool = True, hub_port: int = 18089, hub_token: str | None = None) -> dict:
+    ext_id = _check_ext_id(ext_id)
+    if type(accept_warnings) is not bool:
+        raise ExtCliError(400, "invalid_request", "accept_warnings must be a boolean")
+    if type(notify_hub) is not bool:
+        raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
+    _reject_protected_dir(data_dir)
+    store = ExtensionStateStore(data_dir)
     path = store.managed / ext_id
     if not is_plain_local(store.data) or not is_plain_local(path):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
@@ -1288,18 +1563,44 @@ def enable_extension(ext_id: str, data_dir) -> dict:
             raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
         scan = scan_extension(path)
         if not scan["ok"]:
-            raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
-        if scan["manifest"]["id"] != ext_id:
+            raise ExtCliError(403, "extension_scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
+        if scan["manifest"] is None or scan["manifest"]["id"] != ext_id:
             raise ExtCliError(400, "id_mismatch", "Extension manifest ID mismatch")
+        if any(f["severity"] == "warning" for f in scan["findings"]) and not accept_warnings:
+            raise ExtCliError(
+                409,
+                "warnings_confirmation_required",
+                "Extension has static scan warnings; pass --accept-warnings to enable",
+                {"findings": scan["findings"], "sha256": scan["sha256"], "needs_warning_confirmation": True},
+            )
         try:
-            store.toggle(ext_id, path, {"enabled": True, "confirm_trust_sha256": scan["sha256"]})
+            store.toggle(ext_id, path, {
+                "enabled": True,
+                "confirm_trust_sha256": scan["sha256"],
+                "accept_warnings": accept_warnings,
+            })
+        except ExtensionScanFailed as exc:
+            raise ExtCliError(403, "extension_scan_failed", exc.message, {"findings": exc.findings}) from None
+        except WarningsConfirmationRequired as exc:
+            raise ExtCliError(
+                409,
+                "warnings_confirmation_required",
+                "Extension has static scan warnings; pass --accept-warnings to enable",
+                {"findings": exc.findings, "sha256": exc.sha256, "needs_warning_confirmation": True},
+            ) from None
         except (TrustRequired, ValueError, OSError):
             raise ExtCliError(409, "enable_failed", "Unable to enable extension") from None
-    return {"ok": True, "id": ext_id, "enabled": True, "trusted": True, "sha256": scan["sha256"]}
+    reloaded = _notify_hub_reload(hub_port, hub_token) if notify_hub else False
+    return {"ok": True, "id": ext_id, "enabled": True, "trusted": True, "sha256": scan["sha256"], "reloaded": reloaded}
 
 
-def disable_extension(ext_id: str, data_dir) -> dict:
-    ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
+def disable_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
+                      hub_port: int = 18089, hub_token: str | None = None) -> dict:
+    ext_id = _check_ext_id(ext_id)
+    if type(notify_hub) is not bool:
+        raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
+    _reject_protected_dir(data_dir)
+    store = ExtensionStateStore(data_dir)
     path = store.managed / ext_id
     if not is_plain_local(store.data):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
@@ -1314,11 +1615,17 @@ def disable_extension(ext_id: str, data_dir) -> dict:
             store.toggle(ext_id, path, {"enabled": False})
         except (ValueError, OSError):
             raise ExtCliError(409, "disable_failed", "Unable to disable extension") from None
-    return {"ok": True, "id": ext_id, "enabled": False}
+    reloaded = _notify_hub_reload(hub_port, hub_token) if notify_hub else False
+    return {"ok": True, "id": ext_id, "enabled": False, "reloaded": reloaded}
 
 
-def remove_extension(ext_id: str, data_dir) -> dict:
-    ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
+def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
+                     hub_port: int = 18089, hub_token: str | None = None) -> dict:
+    ext_id = _check_ext_id(ext_id)
+    if type(notify_hub) is not bool:
+        raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
+    _reject_protected_dir(data_dir)
+    store = ExtensionStateStore(data_dir)
     if not is_plain_local(store.data) or not os.path.lexists(store.managed / ext_id):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
     with _lock_store(store):
@@ -1328,7 +1635,8 @@ def remove_extension(ext_id: str, data_dir) -> dict:
             store.delete_extension(ext_id)
         except AdapterError as exc:
             raise ExtCliError(exc.status, exc.code, exc.message) from None
-    return {"ok": True, "id": ext_id, "removed": True}
+    reloaded = _notify_hub_reload(hub_port, hub_token) if notify_hub else False
+    return {"ok": True, "id": ext_id, "removed": True, "reloaded": reloaded}
 
 
 def _print_human(cmd: str, res: dict) -> None:
@@ -1347,11 +1655,11 @@ def _print_human(cmd: str, res: dict) -> None:
     elif cmd == "init":
         print(f"Created {res['id']} ({res['template']}) -> {res['path']}")
     elif cmd == "enable":
-        print(f"Enabled {res['id']} ({res['sha256'][:12]})")
+        print(f"Enabled {res['id']} ({res['sha256'][:12]}) (reloaded={res['reloaded']})")
     elif cmd == "disable":
-        print(f"Disabled {res['id']}")
+        print(f"Disabled {res['id']} (reloaded={res['reloaded']})")
     elif cmd == "remove":
-        print(f"Removed {res['id']}")
+        print(f"Removed {res['id']} (reloaded={res['reloaded']})")
 
 
 def main(argv=None) -> int:
@@ -1367,15 +1675,20 @@ def main(argv=None) -> int:
     p_list.add_argument("--registry-url", default=None)
     p_ins = sub.add_parser("install", parents=[common])
     p_ins.add_argument("id")
-    p_ins.add_argument("--version", default=None)
+    p_ins.add_argument("--version", default=None, metavar="TAG", help="Release tag (e.g. v0.6.0; default: latest)")
+    p_ins.add_argument("--module-version", default=None, metavar="VER", help="Expected module version")
     p_ins.add_argument("--trust", action="store_true")
+    p_ins.add_argument("--accept-warnings", action="store_true")
     p_ins.add_argument("--registry-url", default=None)
     p_init = sub.add_parser("init", parents=[common])
     p_init.add_argument("id")
     p_init.add_argument("--template", required=True, choices=TEMPLATES)
     p_init.add_argument("--dir", default=None)
     sub.add_parser("check", parents=[common]).add_argument("dir")
-    for name in ("enable", "disable", "remove"):
+    p_en = sub.add_parser("enable", parents=[common])
+    p_en.add_argument("id")
+    p_en.add_argument("--accept-warnings", action="store_true")
+    for name in ("disable", "remove"):
         sub.add_parser(name, parents=[common]).add_argument("id")
     args = parser.parse_args(argv)
     try:
@@ -1384,6 +1697,8 @@ def main(argv=None) -> int:
             raw_target = Path(args.dir) if args.dir else (Path.cwd() / ext_id)
             if ".." in raw_target.parts or not _safe_name(raw_target.name):
                 raise ExtCliError(400, "unsafe_directory", "Target directory name is not allowed")
+            _reject_protected_dir(raw_target)
+            _reject_protected_dir(args.data_dir)
             target = raw_target.absolute()
             store = ExtensionStateStore(args.data_dir)
             managed = store.managed
@@ -1443,11 +1758,14 @@ def main(argv=None) -> int:
 
         dispatch = {
             "list": lambda: list_extensions(args.data_dir, remote=args.remote, registry_url=args.registry_url),
-            "install": lambda: install_extension(args.id, data_dir=args.data_dir, version=args.version,
-                                                 trust=args.trust, registry_url=args.registry_url),
+            "install": lambda: install_extension(
+                args.id, data_dir=args.data_dir, release_tag=args.version,
+                expected_version=args.module_version, trust=args.trust,
+                accept_warnings=args.accept_warnings, registry_url=args.registry_url,
+            ),
             "init": _run_init,
             "check": lambda: check_extension(args.dir),
-            "enable": lambda: enable_extension(args.id, args.data_dir),
+            "enable": lambda: enable_extension(args.id, args.data_dir, accept_warnings=args.accept_warnings),
             "disable": lambda: disable_extension(args.id, args.data_dir),
             "remove": lambda: remove_extension(args.id, args.data_dir),
         }

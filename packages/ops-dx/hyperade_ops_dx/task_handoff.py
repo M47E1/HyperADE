@@ -28,8 +28,20 @@ except ModuleNotFoundError:
 MAX_HANDOFF_PATCH_BYTES = 16 << 20
 MAX_HANDOFF_REQUEST_BYTES = MAX_HANDOFF_PATCH_BYTES + (256 << 10)
 HANDOFF_LIMITS = {"prepare": 256 << 10, "apply": MAX_HANDOFF_REQUEST_BYTES}
+HANDOFF_ORIGIN_HEADER = "X-HyperADE-Handoff-Origin"
+HANDOFF_SAME_WORKSPACE_HEADER = "X-HyperADE-Handoff-Same-Workspace"
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
+_FILE_URL = re.compile(r"""(?i)\bfile://[^\s"'`<>|;,)\]}]+""")
+_UNC_PATH = re.compile(r"""(?<![A-Za-z0-9_:\\/])\\\\[^\\/\s"'`<>|;]+\\[^\s"'`<>|;,)\]}]+""")
+_DRIVE_PATH = re.compile(r"""(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'`<>|;,)\]}]+""")
+_POSIX_ROOTS = (
+    r"srv|opt|var|mnt|media|etc|root|tmp|private|Volumes|data|home|Users|"
+    r"workspace|workspaces|proc|sys|run|usr/local/var"
+)
+_POSIX_PATH = re.compile(
+    rf"""(?<![A-Za-z0-9_:/.-])/(?:(?:{_POSIX_ROOTS})/[^\s"'`<>|;,)\]}}]+|(?:root|etc|srv|tmp)(?![A-Za-z0-9_./-]))"""
+)
 
 
 class HandoffError(Exception):
@@ -38,9 +50,36 @@ class HandoffError(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def _clean(text):
+def _strip_root(text, root):
+    if root is None or not text:
+        return text
+    raw = os.fspath(root)
+    candidates = []
+    for item in (raw, os.path.abspath(raw), os.path.realpath(raw)):
+        cleaned = item.rstrip("/\\")
+        if cleaned and not re.fullmatch(r"[A-Za-z]:", cleaned) and cleaned not in candidates:
+            candidates.append(cleaned)
+    candidates.sort(key=len, reverse=True)
+    for prefix in candidates:
+        parts = [re.escape(part) for part in re.split(r"[/\\]+", prefix) if part]
+        if not parts:
+            continue
+        leading = r"\\\\+" if prefix.startswith("\\\\") else (r"[/\\]+" if prefix.startswith(("/", "\\")) else "")
+        joined = leading + r"[/\\]+".join(parts)
+        flags = re.I if os.name == "nt" or re.match(r"^[A-Za-z]:", prefix) else 0
+        pattern = rf"""(?<![A-Za-z0-9_/\\]){joined}(?:[/\\]+(?P<rel>[^\s"'`<>|;,)\]}}]*)|(?![A-Za-z0-9_.-]))"""
+        text = re.sub(pattern, lambda m: (m.group("rel") or "").replace("\\", "/").strip("/") or ".", text, flags=flags)
+    return text
+
+
+def _clean(text, root=None):
+    text = _strip_root(text, root)
     text = _NODE_ARTIFACT.sub("[attachment]", _ARTIFACT.sub("[attachment]", text))
-    return _redact(text)
+    text = _redact(text)
+    text = _FILE_URL.sub("<path>", text)
+    text = _UNC_PATH.sub("<path>", text)
+    text = _DRIVE_PATH.sub("<path>", text)
+    return _POSIX_PATH.sub("<path>", text)
 
 
 def sanitize_repo_remote(remote: str, root=None) -> str:
@@ -161,8 +200,9 @@ def _patch_bytes(patch):
 
 def _inspect(handoff, patch, root=None):
     warnings = []
+    scrub = (lambda value: _clean(value, root)) if root is not None else _clean
 
-    def field(key, text, clean=_clean):
+    def field(key, text, clean=scrub):
         result = clean(text)
         if result != text:
             warnings.append(f"Redacted {key}")
@@ -179,7 +219,7 @@ def _inspect(handoff, patch, root=None):
     paths = []
     if patch is not None:
         paths = inspect_patch_paths(patch)
-        if _clean(patch) != patch:
+        if scrub(patch) != patch:
             warnings.append("Possible secrets or private data in patch; review before sharing. Patch is unchanged.")
     return validate_handoff(clean), paths, warnings
 
@@ -233,6 +273,7 @@ def decode_handoff_request(action, body, *, hub=False):
     if prepare:
         validate_handoff_text(args)
     else:
+        args.setdefault("use_worktree", True)
         if args.get("patch") is not None:
             _patch_bytes(args["patch"])
         if hub:
@@ -276,17 +317,17 @@ def _diff(git):
     return git._exec(("-c", "core.quotePath=false", *args, "HEAD", "--"), limit=MAX_HANDOFF_PATCH_BYTES)
 
 
-def prepare_handoff(app, args):
+def prepare_handoff(app, args, *, include_workspace=False):
     aid, tid = args["adapter_id"], args["thread_id"]
     adapter = app._adapter(aid)
     thread = adapter.get_thread(tid)
     if "workspace_id" in args:
-        _, root = app._git_workspace(aid, args["workspace_id"])
+        ws, root = app._git_workspace(aid, args["workspace_id"])
     else:
         workspace = app._thread_workspace(adapter, tid, thread)
         if not workspace:
             raise HandoffError(400, "invalid_request", "Thread has no workspace; specify workspace_id")
-        _, root = workspace
+        ws, root = workspace
     turns = thread.get("turn_count")
     if turns is None:
         turns = sum(m.get("role") == "user" for m in thread.get("messages", ()))
@@ -300,7 +341,10 @@ def prepare_handoff(app, args):
                    open_questions=args.get("open_questions", []), constraints=args.get("constraints", []),
                    source_summary=dict(adapter_id=aid, turn_count=turns))
     clean, patch, warnings = redact_handoff(handoff, raw.decode() if raw else None, root=root)
-    return dict(handoff=clean, patch=patch, warnings=warnings)
+    result = dict(handoff=clean, patch=patch, warnings=warnings)
+    if include_workspace and isinstance(ws, dict) and isinstance(ws.get("id"), str):
+        result["source_workspace_id"] = ws["id"]
+    return result
 
 
 def _file_sha256(path):
@@ -395,11 +439,17 @@ def _patch_checkout(git, raw, paths):
             raise
 
 
-def apply_handoff(app, args):
+def apply_handoff(app, args, *, same_workspace_verified=False):
     # No workspace lookup, Git command or worktree allocation before integrity.
+    use_worktree = args.get("use_worktree", True)
+    if type(use_worktree) is not bool:
+        raise ValueError("Invalid handoff parameters")
     handoff = validate_handoff(args["handoff"])
     patch = args.get("patch")
     raw = verify_patch(handoff, patch)
+    if not use_worktree and not same_workspace_verified:
+        raise HandoffError(409, "worktree_isolation_required",
+                           "Isolated worktree is required unless same-workspace reuse is verified")
     aid, wid = args["adapter_id"], args["workspace_id"]
     app._require_configured(aid)
     _, root = app._git_workspace(aid, wid)
@@ -409,7 +459,7 @@ def apply_handoff(app, args):
     mismatch = repo["base_commit"] != expected["base_commit"] or origin != expected["remote"]
     if mismatch and not args.get("allow_base_mismatch"):
         raise HandoffError(409, "repo_ref_mismatch", "Workspace origin or HEAD differs from the handoff")
-    clean, paths, warnings = _inspect(handoff, patch)
+    clean, paths, warnings = _inspect(handoff, patch, root)
     if mismatch:
         warnings.append("Applying to a different origin or base commit by explicit request")
     created = None
@@ -420,12 +470,12 @@ def apply_handoff(app, args):
             raise HandoffError(409, "repo_ref_mismatch", "Workspace changed during handoff")
         git, current = _repository(actual)
         if (current["base_commit"] != repo["base_commit"]
-                or sanitize_repo_remote(current["remote"], actual) != origin):
+                or sanitize_repo_remote(current["remote"], root) != origin):
             raise HandoffError(409, "repo_ref_mismatch", "Workspace changed during handoff")
         return _patch_checkout(git, raw, paths)
 
     try:
-        if args.get("use_worktree"):
+        if use_worktree:
             task = "ho-" + clean["handoff_id"][:12].lower()
             created = app.worktrees(aid, wid, "create", task_id=task, base_ref=repo["base_commit"])
         target = created["workspace_id"] if created else wid

@@ -45,7 +45,7 @@ def _encode(event):
                       ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, approving=()):
+def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, approving=(), node_generation=None):
     """Commit the SSE body, task projection and notification without persisting artifact grants."""
     now = time() if now is None else now
     if raw is None:
@@ -65,7 +65,7 @@ def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, appr
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                      (now, event.get("node_id"), event.get("adapter_id"), event.get("thread_id"),
                       event["type"], raw, local_only, origin)).lastrowid
-    tasks.observe(db, event, seq=seq, approving=approving)
+    tasks.observe(db, event, seq=seq, approving=approving, node_generation=node_generation)
     if outbox is not None:
         outbox.put(db, dict(event, seq=seq))
     if seq % 1000 == 0:

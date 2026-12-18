@@ -99,7 +99,8 @@ class SearchTests(unittest.TestCase):
         for version in (5, 6):
             db = self.legacy_store(version)
             with db:
-                tasks.create(db, "desk", "codex", "t")
+                db.execute("""INSERT INTO tasks(node_id, adapter_id, thread_id, state, created_at, updated_at)
+                              VALUES ('desk','codex','t','IDLE',0,0)""")
                 db.execute("UPDATE tasks SET title=?, workspace_id=?, worktree_branch=?, last_error=?",
                            (url, url, url, "lost " + url))
                 db.execute("""INSERT INTO search_threads(node_id, adapter_id, thread_id, workspace_id)

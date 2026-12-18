@@ -79,7 +79,7 @@ def _protected(name):
     for part in name.replace("\\", "/").casefold().split("/"):
         part = part.rstrip(" .")
         if (part in (".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
-                     ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json")
+                     ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json")
                 or part.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))
                 or part.endswith((".key", ".pem", ".token", ".pfx", ".p12", ".db", ".db-wal",
                                   ".db-shm", ".lock", ".part"))):
@@ -176,9 +176,10 @@ def _stats(git, base, tree):
     records = iter(raw.rstrip(b"\0").split(b"\0") if raw else ())
     for record in records:
         added, removed, name = record.split(b"\t", 2)
-        if not name:  # -z emits two extra fields for a rename.
-            next(records)
-            next(records)
+        # Consume both -z rename fields before testing either path.
+        names = (name,) if name else (next(records), next(records))
+        if any(_protected(path.decode(errors="replace")) for path in names):
+            continue
         files += 1
         if added != b"-":
             additions += int(added)

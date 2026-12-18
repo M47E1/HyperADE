@@ -9,10 +9,13 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop.fs import Directory
+from hyperade_hub_gateway import extensions as hub_extensions
 from hyperade_hub_gateway.extensions import (
-    ExtensionStateStore, extension_tree_sha256, validate_context_response,
+    ExtensionStateStore, HubExtensions, extension_tree_sha256, manage_extension,
+    reload_registries, validate_context_response,
 )
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode, create_local_node
@@ -240,7 +243,7 @@ def register_hub(ctx):
         self.api("POST", BASE + "/toggle", enable)
         self.assertTrue(marker.exists())
         self.assertEqual(json.loads(read_private(self.data / "extensions.state.json", max_bytes=2048)),
-                         {"example": {"enabled": True, "trusted_sha256": original}})
+                         {"example": {"enabled": True, "trusted_sha256": original, "warnings_accepted": False}})
         self.assertEqual(request(self.server.server_port, "GET", route)[0], 200)
         for base in (HUB, NODE):
             self.assertEqual(self.api("GET", base + "version")["version"], "one")
@@ -356,15 +359,12 @@ def register_hub(ctx):
         self.assertTrue((ext / "backend.py").is_file())
 
     def test_cli_hot_reload_closes_both_and_sends_a_replayable_event(self):
-        ext = fixture(self.root, "example", target="both", backend=BACKEND)
-        self.start(ext, embedded=True)
+        ext = fixture(self.root / "cli-root", "example", target="both", backend=BACKEND)
+        self.start(self.root / "cli-root", embedded=True)
         modules = {base: self.api("GET", base + "version")["module"] for base in (HUB, NODE)}
         old = self.hub.local.app.extensions
         since = self.hub.log.cursor()
-        backend = ext / "backend.py"
-        stamp = backend.stat()
-        backend.write_text(BACKEND.replace('"one"', '"two"'), encoding="utf-8")
-        os.utime(backend, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        # Unchanged external CLI extension reloads cleanly with its initial directory SHA-256 binding.
         self.api("POST", RELOAD)
         self.assertTrue(old.closed.is_set())
         self.assertTrue((self.data / "ext" / "example" / "hub-closed").exists())
@@ -372,16 +372,43 @@ def register_hub(ctx):
         for base in (HUB, NODE):
             result = self.api("GET", base + "version")
             self.assertNotEqual(modules[base], result["module"])
-            self.assertEqual(result["version"], "two")
+            self.assertEqual(result["version"], "one")
         event, = read_events(self.server.server_port, f"/api/events?since={since}", 1)
         self.assertEqual((event["type"], event["payload"]), ("extensions.updated", {}))
-        # The first toggle is explicit consent even for legacy CLI modules.
+        # Modifying backend.py (even preserving mtime) blocks automatic reload until explicitly confirmed.
+        old2 = self.hub.local.app.extensions
+        backend = ext / "backend.py"
+        stamp = backend.stat()
+        backend.write_text(BACKEND.replace('"one"', '"two"'), encoding="utf-8")
+        os.utime(backend, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        new_sha = extension_tree_sha256(ext)
+        reloaded = self.api("POST", RELOAD)
+        self.assertTrue(old2.closed.is_set())
+        for rows in reloaded.values():
+            row, = rows
+            self.assertEqual((row["status"], row["enabled"], row["trusted"], row["sha256"], row["needs_trust_confirmation"]),
+                             ("untrusted", False, False, new_sha, True))
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+        # Explicit toggle without SHA fails with 409; confirming the new SHA enables version "two".
         prompt = self.api("POST", BASE + "/toggle", {"enabled": True}, 409)
-        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": prompt["sha256"]})
+        self.assertEqual(prompt["sha256"], new_sha)
+        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": new_sha})
+        for base in (HUB, NODE):
+            self.assertEqual(self.api("GET", base + "version")["version"], "two")
+        # Subsequent edit revokes routes on stale toggle.
         backend.write_text(BACKEND, encoding="utf-8")
         self.api("POST", BASE + "/toggle", {"enabled": True}, 409)
         for base in (HUB, NODE):
             self.api("GET", base + "version", status=404)
+        # A brand-new external extension added after startup is never implicitly loaded on reload.
+        fixture(self.root / "cli-root", "late", target="both", backend=BACKEND)
+        after_late = self.api("POST", RELOAD)
+        for rows in after_late.values():
+            late_row = next(r for r in rows if r["id"] == "late")
+            self.assertEqual((late_row["status"], late_row["enabled"], late_row["needs_trust_confirmation"]),
+                             ("disabled", False, True))
+        self.api("GET", "/api/ext/late/version", status=404)
 
     def test_delete_only_direct_managed_children(self):
         external = fixture(self.root, "external", backend=BACKEND)
@@ -414,7 +441,8 @@ def register_hub(ctx):
             self.api("DELETE", BASE, status=403)
         self.assertFalse(old_hub._contexts)
         self.assertTrue(old_node.closed.is_set())
-        self.assertEqual(ExtensionStateStore(self.data).load()["example"], {"enabled": False, "trusted_sha256": ""})
+        self.assertEqual(ExtensionStateStore(self.data).load()["example"],
+                         {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
         for base in (HUB, NODE):
             self.api("GET", base + "version", status=404)
 
@@ -534,3 +562,165 @@ def register_hub(ctx):
             self.assertEqual(self.api("GET", BASE + "/scan", status=403), {"error": "unsafe_extension_tree"})
         with directory_link(ext / "escape", external):
             self.assertEqual(self.api("GET", BASE + "/scan", status=403), {"error": "unsafe_extension_tree"})
+
+    def test_reload_single_snapshot_retries_on_drift_and_preserves_active_pair(self):
+        ext = fixture(self.managed, "example", target="both", backend=BACKEND)
+        self.start(embedded=True)
+        sha = extension_tree_sha256(ext)
+        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha})
+        self.assertEqual(self.api("GET", HUB + "version")["version"], "one")
+        self.assertEqual(self.api("GET", NODE + "version")["version"], "one")
+
+        orig_hub_init = HubExtensions.__init__
+        orig_load = ExtensionStateStore.load
+        hub_init_calls = 0
+        hub_seen_statuses = []
+        disk_loads = 0
+        lock_held_during_init = []
+
+        def spy_load(store_self):
+            nonlocal disk_loads
+            disk_loads += 1
+            return orig_load(store_self)
+
+        def drifted_hub_init(self_reg, hub, paths, *, policy):
+            nonlocal hub_init_calls
+            hub_init_calls += 1
+            held = getattr(hub_extensions._STATE_LOCK_DEPTH, "counts", {})
+            lock_held_during_init.append(bool(any(held.values())))
+            if hub_init_calls == 1:
+                # Concurrent CLI disable between NodeExtensions and HubExtensions construction.
+                ExtensionStateStore(self.data).toggle("example", ext, {"enabled": False})
+            orig_hub_init(self_reg, hub, paths, policy=policy)
+            hub_seen_statuses.append(self_reg.listing()[0]["status"])
+
+        with (patch.object(HubExtensions, "__init__", drifted_hub_init),
+              patch.object(ExtensionStateStore, "load", spy_load)):
+            result = self.api("POST", RELOAD, {})
+        self.assertEqual(hub_init_calls, 2)
+        self.assertEqual(lock_held_during_init, [False, False])
+        # First attempt saw the pre-disable snapshot for Hub (no split); retry converged both to disabled.
+        self.assertEqual(hub_seen_statuses, ["active", "disabled"])
+        self.assertEqual(result["hub"][0]["status"], "disabled")
+        self.assertEqual(result["node"][0]["status"], "disabled")
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+        # Only the concurrent toggle's load() ran; reload itself read via read_snapshot(), never load().
+        self.assertEqual(disk_loads, 1)
+
+        # Re-enable, then force continuous fingerprint drift: raises 503 and preserves active pair.
+        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha})
+        active_hub = self.hub.extensions
+        active_node = self.hub.local.app.extensions
+        counter = iter(range(100))
+        with patch.object(ExtensionStateStore, "fingerprint", lambda _self: f"drift-{next(counter)}"):
+            with self.assertRaises(AdapterError) as ctx:
+                reload_registries(self.hub, self.hub.local.app)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (503, "state_lock_timeout"))
+        self.assertIs(self.hub.extensions, active_hub)
+        self.assertIs(self.hub.local.app.extensions, active_node)
+        self.assertFalse(active_node.closed.is_set())
+        for base in (HUB, NODE):
+            self.assertEqual(self.api("GET", base + "version")["version"], "one")
+
+    def test_toggle_enforces_scan_errors_and_warning_confirmation(self):
+        warn_src = "import urllib.request\n" + BACKEND
+        ext = fixture(self.managed, "example", target="both", backend=warn_src)
+        self.start(embedded=True)
+        sha1 = extension_tree_sha256(ext)
+
+        # Invalid accept_warnings type is rejected with 400.
+        for bad in ("yes", 1, None, []):
+            self.api("POST", BASE + "/toggle", {"enabled": True, "accept_warnings": bad}, 400)
+
+        # Untrusted warned extension requires SHA first, then accept_warnings.
+        self.assertEqual(self.api("POST", BASE + "/toggle", {"enabled": True}, 409)["error"],
+                         "trust_confirmation_required")
+        warn_resp = self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha1}, 409)
+        self.assertEqual(warn_resp["error"], "warnings_confirmation_required")
+        self.assertIs(warn_resp["needs_trust_confirmation"], True)
+        self.assertIs(warn_resp["needs_warning_confirmation"], True)
+        self.assertEqual(warn_resp["sha256"], sha1)
+        self.assertTrue(any(f["severity"] == "warning" and f["code"] == "network_import" for f in warn_resp["findings"]))
+
+        # Confirming with accept_warnings=True enables and persists warnings_accepted=True.
+        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha1, "accept_warnings": True})
+        saved = ExtensionStateStore(self.data).load()["example"]
+        self.assertEqual(saved, {"enabled": True, "trusted_sha256": sha1, "warnings_accepted": True})
+
+        # Disabling and re-enabling the exact same SHA keeps warnings_accepted without re-prompting.
+        self.api("POST", BASE + "/toggle", {"enabled": False})
+        self.api("POST", BASE + "/toggle", {"enabled": True})
+        self.assertEqual(self.api("GET", HUB + "version")["version"], "one")
+
+        # Editing the warned extension to a new SHA requires accept_warnings again.
+        (ext / "backend.py").write_text(warn_src.replace('"one"', '"two"'), encoding="utf-8")
+        sha2 = extension_tree_sha256(ext)
+        self.assertEqual(
+            self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha2}, 409)["error"],
+            "warnings_confirmation_required",
+        )
+        # Old routes were revoked on drifted failed toggle.
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+
+        # Legacy entry without warnings_accepted defaults to False and requires accept_warnings.
+        store = ExtensionStateStore(self.data)
+        write_private(store.path, encode_json({"example": {"enabled": False, "trusted_sha256": sha2}}))
+        self.assertEqual(self.api("POST", BASE + "/toggle", {"enabled": True}, 409)["error"],
+                         "warnings_confirmation_required")
+        self.api("POST", BASE + "/toggle", {"enabled": True, "accept_warnings": True})
+        self.assertEqual(self.api("GET", HUB + "version")["version"], "two")
+
+        # Editing to a blocking scan error returns 403 extension_scan_failed with findings and revokes routes.
+        (ext / "backend.py").write_text("eval('1')\n" + BACKEND, encoding="utf-8")
+        sha3 = extension_tree_sha256(ext)
+        err_resp = self.api("POST", BASE + "/toggle",
+                            {"enabled": True, "confirm_trust_sha256": sha3, "accept_warnings": True}, 403)
+        self.assertEqual(err_resp["error"], "extension_scan_failed")
+        self.assertTrue(any(f["severity"] == "error" and f["code"] == "dynamic_exec" for f in err_resp["findings"]))
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+
+    def test_manage_extension_install_payload_contract(self):
+        stub = Mock()
+        stub.install_extension.return_value = {"ok": True}
+        bad_payloads = (
+            {},
+            {"id": ""},
+            {"id": "local-rag", "version": "0.1.0"},
+            {"id": "local-rag", "release_tag": ""},
+            {"id": "local-rag", "release_tag": "   "},
+            {"id": "local-rag", "release_tag": 123},
+            {"id": "local-rag", "expected_version": ""},
+            {"id": "local-rag", "expected_version": None},
+            {"id": "local-rag", "sha256": ""},
+            {"id": "local-rag", "sha256": "xyz"},
+            {"id": "local-rag", "sha256": "a" * 63},
+            {"id": "local-rag", "trust": "true"},
+            {"id": "local-rag", "trust": 1},
+            {"id": "local-rag", "accept_warnings": "true"},
+            {"id": "local-rag", "accept_warnings": 0},
+        )
+        for bad in bad_payloads:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                manage_extension(stub, "POST", "/api/extensions/install", bad)
+        stub.install_extension.assert_not_called()
+
+        status, _, body = manage_extension(stub, "POST", "/api/extensions/install", {
+            "id": "local-rag",
+            "release_tag": "v0.6.0",
+            "expected_version": "0.1.0",
+            "sha256": "A" * 64,
+            "trust": False,
+            "accept_warnings": True,
+        })
+        self.assertEqual((status, json.loads(body)), (200, {"ok": True}))
+        stub.install_extension.assert_called_once_with(
+            "local-rag",
+            release_tag="v0.6.0",
+            expected_version="0.1.0",
+            expected_sha256="A" * 64,
+            trust=False,
+            accept_warnings=True,
+        )

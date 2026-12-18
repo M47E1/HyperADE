@@ -899,3 +899,102 @@ class StateRoutes(unittest.TestCase):
                 self.assertEqual(transport.call_count, 2)
                 with hub.store.transaction() as db:
                     self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_demo_toggle_during_body_read_blocks_real_write(self):
+        from hyperade_hub_gateway.server import Handler
+
+        node = Mock(return_value=reply({"thread_id": "thread", "turn_id": "a"}))
+        with self.hub(node) as hub:
+            for path, payload in (
+                (AGENT + "/turns", {"prompt": "hi"}),
+                (AGENT + "/worktrees", {"workspace_id": "ws"}),
+            ):
+                with self.subTest(path=path):
+                    if hub.demo_mode:
+                        hub.toggle_demo(False)
+                    entered, release = Event(), Event()
+                    orig_body = Handler._body
+
+                    def paused_body(handler, limit):
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                        return orig_body(handler, limit)
+
+                    holder = {}
+
+                    def send():
+                        holder["res"] = request(self.port, "POST", path, payload)
+
+                    with patch.object(Handler, "_body", paused_body):
+                        worker = Thread(target=send)
+                        worker.start()
+                        self.assertTrue(entered.wait(5))
+                        hub.toggle_demo(True)
+                        release.set()
+                        worker.join(5)
+                    self.assertEqual(holder["res"][0], 409, holder["res"])
+                    self.assertEqual(json.loads(holder["res"][2])["error"], "demo_mode_changed")
+                    node.assert_not_called()
+
+    def test_close_blocks_late_toggle_demo_false(self):
+        from hyperade_adapter_base import AdapterError
+        from hyperade_hub_gateway import cloudflare_tunnel as cf_mod, onboarding as onb_mod
+
+        hub = Gateway(data_dir=self.root / "demo-close", demo=True)
+        hub.close()
+        with patch.object(onb_mod, "start_listener", side_effect=AssertionError("listener started")), \
+                patch.object(cf_mod.CloudflareTunnel, "start", side_effect=AssertionError("watchdog started")):
+            with self.assertRaises(AdapterError) as ctx:
+                hub.toggle_demo(False)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (503, "hub_closing"))
+            with self.assertRaises(AdapterError) as ctx2:
+                hub.attach_primary(Mock())
+            self.assertEqual((ctx2.exception.status, ctx2.exception.code), (503, "hub_closing"))
+        self.assertTrue(hub.demo_mode)
+        self.assertIsNone(hub.store)
+        with self.assertRaises(RuntimeError):
+            hub._cloudflare.start()
+
+    def test_out_of_order_receipts_preserve_newer_turn_and_install_extension_contract(self):
+        from hyperade_ops_dx import ext_cli
+
+        entered, release = Event(), Event()
+
+        def dispatch(method, target, headers, body):
+            data = json.loads(body)
+            if data["prompt"] == "A":
+                entered.set()
+                self.assertTrue(release.wait(5))
+                return reply({"thread_id": "thread", "turn_id": "a", "turn_seq": 2, "node_instance_id": "inst1"})
+            return reply({"thread_id": "thread", "turn_id": "b", "turn_seq": 3, "node_instance_id": "inst1"})
+
+        with self.hub(dispatch) as hub:
+            t_a = Thread(target=lambda: self.api("POST", AGENT + "/turns", {"prompt": "A", "thread_id": "thread"}))
+            t_a.start()
+            self.assertTrue(entered.wait(5))
+            self.api("POST", AGENT + "/turns", {"prompt": "B", "thread_id": "thread"})
+            hub.log.add(turn("approval_required", turn_id="b", request_id="r1"))
+            release.set()
+            t_a.join(5)
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("WAITING_APPROVAL", 1))
+
+            # Frozen onboarding.install_extension keyword contract with Track A.
+            captured = {}
+
+            def fake_install(ext_id, **kwargs):
+                captured["ext_id"] = ext_id
+                captured["kwargs"] = kwargs
+                with kwargs["commit_lock"]():
+                    kwargs["on_commit"]()
+                return {"id": ext_id, "installed": True}
+
+            with patch.object(ext_cli, "install_extension", fake_install):
+                res = hub.install_extension("sample-ext", release_tag="v1.0.0", expected_version="1.0.0",
+                                            expected_sha256="a" * 64, trust=True, accept_warnings=True)
+            self.assertTrue(res["reloaded"])
+            for k, v in dict(release_tag="v1.0.0", expected_version="1.0.0", expected_sha256="a" * 64,
+                             trust=True, accept_warnings=True, notify_hub=False).items():
+                self.assertEqual(captured["kwargs"][k], v)
+            with self.assertRaises(TypeError):
+                hub.install_extension("sample-ext", version="1.0.0")

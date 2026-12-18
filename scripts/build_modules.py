@@ -1,6 +1,8 @@
 """Build deterministic HyperADE extension module archives and registry.json."""
 
 import argparse
+from contextlib import suppress
+import fnmatch
 import gzip
 import hashlib
 import io
@@ -47,6 +49,10 @@ _MAX_MODULE_DIRS = 512
 _MAX_MODULE_DEPTH = 16
 _MAX_MODULE_BYTES = 16 << 20
 _DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", "peers.json", "workspaces.json"})
+_SENSITIVE_TARGET_NAMES = frozenset({
+    ".env", "secrets.json", "auth.json", "ssh-nodes.json", "extensions.state.json", "loopback.token",
+})
+_SENSITIVE_STATE_GLOB = "state" + "_*.sqlite*"
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
 _TAG_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}", re.ASCII)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", re.ASCII)
@@ -96,6 +102,119 @@ def _no_parent_parts(raw: str | os.PathLike[str], label: str) -> Path:
 
 def _is_link_or_reparse(info: os.stat_result) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE)
+
+
+def _strip_win_prefix(text: str) -> str:
+    if os.name == "nt":
+        if text.startswith("\\\\?\\UNC\\"):
+            return "\\\\" + text[8:]
+        if text.startswith("\\\\?\\"):
+            return text[4:]
+    return text
+
+
+def _win_long_path(text: str) -> str:
+    if os.name != "nt" or not text:
+        return text
+    try:
+        import ctypes
+        from ctypes import wintypes
+        fn = ctypes.windll.kernel32.GetLongPathNameW
+        fn.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+        fn.restype = wintypes.DWORD
+        prefix = "\\\\?\\" if len(text) >= 248 and not text.startswith("\\\\") else ""
+        src = prefix + text
+        size = fn(src, None, 0)
+        if 0 < size <= 32768:
+            buf = ctypes.create_unicode_buffer(size)
+            if 0 < fn(src, buf, size) < size:
+                return _strip_win_prefix(buf.value)
+    except (OSError, AttributeError, ValueError):
+        pass
+    return _strip_win_prefix(text)
+
+
+def _canon_path(raw: str | os.PathLike[str]) -> str:
+    cur = Path(os.path.abspath(os.fspath(raw)))
+    tail: list[str] = []
+    while cur != cur.parent and not os.path.lexists(cur):
+        tail.append(cur.name)
+        cur = cur.parent
+    rcur = Path(_strip_win_prefix(os.path.realpath(str(cur))))
+    rtail: list[str] = []
+    while rcur != rcur.parent and not os.path.exists(rcur):
+        rtail.append(rcur.name)
+        rcur = rcur.parent
+    base = _win_long_path(str(rcur))
+    if rtail:
+        base = os.path.join(base, *reversed(rtail))
+    if tail:
+        base = os.path.join(base, *reversed(tail))
+    return os.path.normcase(os.path.normpath(_strip_win_prefix(base)))
+
+
+def _protected_agent_dirs() -> tuple[str, ...]:
+    candidates: list[str] = []
+    with suppress(RuntimeError, OSError):
+        candidates.append(str(Path.home()))
+    with suppress(RuntimeError, OSError):
+        exp = os.path.expanduser("~")
+        if exp and exp != "~":
+            candidates.append(exp)
+    for key in ("HOME", "USERPROFILE"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            candidates.append(val)
+    drive = os.environ.get("HOMEDRIVE", "").strip()
+    hpath = os.environ.get("HOMEPATH", "").strip()
+    if drive and hpath:
+        candidates.append(drive + hpath)
+    roots: list[str] = []
+    seen: set[str] = set()
+    for raw_home in candidates:
+        if not raw_home or not os.path.isabs(raw_home):
+            continue
+        home_canon = _canon_path(raw_home)
+        for agent in ("claude", "codex"):
+            entry = os.path.normcase(os.path.normpath(os.path.join(home_canon, "." + agent)))
+            if entry not in seen:
+                seen.add(entry)
+                roots.append(entry)
+    return tuple(roots)
+
+
+def _reject_protected_path(raw: str | os.PathLike[str], label: str) -> None:
+    roots = _protected_agent_dirs()
+    if not roots:
+        return
+
+    def _check(candidate: str | os.PathLike[str]) -> None:
+        canon = _canon_path(candidate)
+        for root in roots:
+            if canon == root or canon.startswith(root + os.sep):
+                raise ValueError(f"{label} must not target a protected agent directory")
+
+    _check(raw)
+    abs_path = Path(os.path.abspath(os.fspath(raw)))
+    for anc in (*abs_path.parents, abs_path):
+        try:
+            info = anc.lstat()
+        except OSError:
+            continue
+        if _is_link_or_reparse(info):
+            _check(anc)
+
+
+def _reject_sensitive_filename(name: str, label: str) -> None:
+    folded = name.casefold()
+    if (
+        folded in _SENSITIVE_TARGET_NAMES
+        or folded.startswith(".env.")
+        or folded.endswith((".pem", ".key"))
+        or folded.startswith(("id_rsa", "id_ed25519"))
+        or fnmatch.fnmatchcase(folded, _SENSITIVE_STATE_GLOB)
+    ):
+        raise ValueError(f"{label} must not target a sensitive filename: {name!r}")
 
 
 def _validate_base_url(base_url: str | None, tag: str | None) -> str:
@@ -309,6 +428,7 @@ def _validate_module(name: str, files: dict[str, bytes]) -> tuple[dict, str]:
 
 
 def _expand_existing_prefix(path: Path) -> tuple[Path, tuple[str, ...]]:
+    _reject_protected_path(path, "output directory")
     chain = (*reversed(path.parents), path)
     missing_from = None
     for idx, part in enumerate(chain):
@@ -330,6 +450,7 @@ def _expand_existing_prefix(path: Path) -> tuple[Path, tuple[str, ...]]:
     for seg in tail:
         if not plain_segment(seg):
             raise ValueError(f"Invalid output directory segment: {seg!r}")
+    _reject_protected_path(base.joinpath(*tail), "output directory")
     return base, tail
 
 
@@ -342,14 +463,18 @@ def _ensure_plain_dir(path: Path) -> Path:
     if not is_plain_local(current):
         raise ValueError(f"Unsafe output directory: {current}")
     with Directory(current) as folder:
+        _reject_protected_path(folder.path, "output directory")
         return folder.path
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
     if not plain_segment(path.name):
         raise ValueError(f"Invalid output filename: {path.name!r}")
+    _reject_sensitive_filename(path.name, "output filename")
+    _reject_protected_path(path, "output path")
     parent = _ensure_plain_dir(path.parent)
     target = parent / path.name
+    _reject_protected_path(target, "output path")
     try:
         existing = target.lstat()
     except FileNotFoundError:
@@ -433,6 +558,11 @@ def build_modules(
         reg_path_raw = _no_parent_parts(registry_out, "registry_out")
         if not plain_segment(reg_path_raw.name):
             raise ValueError(f"Invalid output filename: {reg_path_raw.name!r}")
+        _reject_protected_path(dest_raw, "out_dir")
+        if dest_raw.name:
+            _reject_sensitive_filename(dest_raw.name, "out_dir")
+        _reject_protected_path(reg_path_raw, "registry_out")
+        _reject_sensitive_filename(reg_path_raw.name, "registry_out")
         archive_names = set(seen_archives)
 
         def _check_targets(dest: Path, reg_parent: Path) -> Path:

@@ -236,6 +236,7 @@ export default {
   "extErrUnsafeTree": "The extension directory cannot be verified safely (unsafe files, links, or missing SHA-256).",
   "extErrScanFailed": "Extension failed the static security scan.",
   "extErrTrustRequired": "Explicit SHA-256 trust confirmation is required before enabling.",
+  "extErrWarningsRequired": "Review and acknowledge the scan warnings before enabling.",
   "extErrHashMismatch": "The extension checksum does not match. Refresh and inspect before trying again.",
   "extErrInvalidContext": "The extension returned an invalid context response.",
   "extErrNotFound": "Extension not found.",

@@ -60,7 +60,8 @@ class GitActions(unittest.TestCase):
     def test_stage_all_unborn_reset_literal_filenames_and_secrets(self):
         public = ["-n", "[abc]", "a", "file #1"]
         secrets = [".env", ".env.prod", "server.KEY", "sub/credentials.json", "auth.json", "store.sqlite",
-                   "nodes.json", *(f".{agent}.json" for agent in ("claude", "codex"))]
+                   "nodes.json", "secrets.json", "sub/Secrets.JSON",
+                   *(f".{agent}.json" for agent in ("claude", "codex"))]
         for name in public + secrets:
             path = self.repo / name
             path.parent.mkdir(exist_ok=True)
@@ -79,17 +80,21 @@ class GitActions(unittest.TestCase):
         self.assertTrue(all((self.repo / name).exists() for name in public + secrets))
 
     def test_already_tracked_secret_is_not_staged_committed_or_discarded(self):
-        secret = self.repo / ".env"
-        secret.write_bytes(b"placeholder")
-        git(self.repo, "add", ".env")
-        self.error("unsafe_path", ops.commit, self.repo, "blocked")
-        self.save()
-        secret.write_bytes(b"private")
+        secrets = (".env", "secrets.json", "sub/Secrets.JSON")
+        for name in secrets:
+            secret = self.repo / name
+            secret.parent.mkdir(exist_ok=True)
+            secret.write_bytes(b"placeholder")
+            git(self.repo, "add", name)
+            self.error("unsafe_path", ops.commit, self.repo, "blocked")
+            self.save()
+            secret.write_bytes(b"private")
         self.file.write_bytes(b"public")
         ops.stage(self.repo, "*")
         self.assertEqual(git(self.repo, "diff", "--cached", "--name-only"), "tracked")
-        self.error("unsafe_path", ops.discard, self.repo, ["tracked", ".env"])
-        self.assertEqual(secret.read_bytes(), b"private")
+        for name in secrets:
+            self.error("unsafe_path", ops.discard, self.repo, ["tracked", name])
+            self.assertEqual((self.repo / name).read_bytes(), b"private")
 
     def test_no_directory_expansion_aliases_links_or_options(self):
         self.save()
@@ -333,6 +338,46 @@ class GitActions(unittest.TestCase):
         git(self.repo, "switch", "main")
         self.save(b"main\n")
 
+    def source_worktree(self):
+        self.save()
+        task = self.root / "plain task"
+        git(self.repo, "worktree", "add", "-b", "hyperade/test", str(task))
+        return task
+
+    def rejected_merge(self, code):
+        head = git(self.repo, "rev-parse", "HEAD")
+        error = self.error(code, ops.merge, self.repo, "hyperade/test")
+        self.assertEqual(error.status, 409)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), head)
+        self.assertFalse((self.repo / ".git" / "MERGE_HEAD").exists())
+        return error
+
+    def test_dirty_source_takes_precedence_over_no_new_commits(self):
+        task = self.source_worktree()
+        (task / "tracked").write_bytes(b"edited")
+        (task / "draft").write_bytes(b"untracked")
+        error = self.rejected_merge("source_worktree_dirty")
+        self.assertEqual(error.details["dirty_paths"], ["draft", "tracked"])
+
+    def test_dirty_source_omits_secrets_from_error(self):
+        task = self.source_worktree()
+        (task / "secrets.json").write_bytes(b"private")
+        (task / "ordinary.json").write_bytes(b"draft")
+        error = self.rejected_merge("source_worktree_dirty")
+        self.assertEqual(error.details["dirty_paths"], ["ordinary.json"])
+
+    def test_dirty_source_with_new_commit_cannot_merge(self):
+        task = self.source_worktree()
+        (task / "tracked").write_bytes(b"task\n")
+        ops.stage(task, "*")
+        ops.commit(task, "task")
+        (task / "tracked").write_bytes(b"unfinished")
+        self.rejected_merge("source_worktree_dirty")
+
+    def test_clean_source_without_new_commits_cannot_merge(self):
+        self.source_worktree()
+        self.rejected_merge("nothing_to_merge")
+
     def test_merge_conflict_abort_and_resolve_with_merge_commit(self):
         self.diverge()
         branch = "hyperade/test"
@@ -451,10 +496,11 @@ class GitActions(unittest.TestCase):
         result = ops.commit(task, "task")
         main, linked, branch = ops.merge_target(task, self.root)
         self.assertEqual((main, linked, branch), (self.repo, task, "hyperade/test"))
-        ops.merge(main, branch)
+        self.assertTrue(ops.merge(main, branch)["ok"])
         self.assertEqual(git(self.repo, "rev-parse", "HEAD^2"), result["head"])
         self.assertEqual(git(self.repo, "branch", "--show-current"), "main")
         self.assertEqual(self.file.read_bytes(), b"task\n")
+        self.rejected_merge("nothing_to_merge")
 
     def test_push_explicit_branch_and_upstream_never_force(self):
         self.save()

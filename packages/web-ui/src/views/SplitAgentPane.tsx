@@ -67,6 +67,7 @@ export function RaceBar({
 }) {
   const [busy, setBusy] = useState<'merge' | 'clean' | ''>('');
   const [mergeTargetBranch, setMergeTargetBranch] = useState('');
+  const [mergeDirtyPaths, setMergeDirtyPaths] = useState<string[]>();
   const [cleanOpen, setCleanOpen] = useState(false);
   const [dirtyPaths, setDirtyPaths] = useState<string[]>();
   const [modalError, setModalError] = useState('');
@@ -79,6 +80,12 @@ export function RaceBar({
   raceKeyRef.current = raceKey;
   const locked = disabled || Boolean(busy);
 
+  function closeMerge() {
+    setMergeTargetBranch('');
+    setMergeDirtyPaths(undefined);
+    setModalError('');
+  }
+
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -87,10 +94,9 @@ export function RaceBar({
   useEffect(() => {
     busyRef.current = false;
     setBusy('');
-    setMergeTargetBranch('');
+    closeMerge();
     setCleanOpen(false);
     setDirtyPaths(undefined);
-    setModalError('');
   }, [raceKey, epoch]);
 
   async function requestMerge() {
@@ -105,6 +111,7 @@ export function RaceBar({
     busyRef.current = true;
     setBusy('merge');
     setModalError('');
+    setMergeDirtyPaths(undefined);
     try {
       // Resolve the repository's true primary checkout (rows[0]), matching merge_target on the backend.
       const entries = await readWorktrees(reqTarget, reqWorkspaceId, AbortSignal.timeout(10_000));
@@ -139,19 +146,32 @@ export function RaceBar({
     busyRef.current = true;
     setBusy('merge');
     setModalError('');
+    setMergeDirtyPaths(undefined);
     setCommanderBusy(reqEpoch, reqTarget, 'git');
     let end: (() => void) | undefined;
     try {
       end = beginWrite(reqEpoch);
       const { gitActions } = await import('../gitActionsApi');
       if (!active()) return;
-      await gitActions(reqTarget, reqWorkspaceId).merge(reqBranch, reqTargetBranch);
+      const result = await gitActions(reqTarget, reqWorkspaceId).merge(reqBranch, reqTargetBranch) as
+        { ok?: boolean; merged?: boolean; already_up_to_date?: boolean } | undefined;
       if (!active()) return;
-      setMergeTargetBranch('');
+      if (!result?.ok || result.merged === false || result.already_up_to_date === true) {
+        setModalError(result?.already_up_to_date ? t('raceNothingToMerge') : t('diffAck'));
+        return;
+      }
+      closeMerge();
       onNotice(t('raceMerged', { branch: reqBranch, target: reqTargetBranch }));
     } catch (err) {
       if (!active()) return;
-      if (err instanceof ApiError && err.status === 409 && err.code === 'merge_conflict') {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'source_worktree_dirty') {
+        setModalError(t('raceMergeSourceDirty'));
+        if (Array.isArray(err.data?.dirty_paths) && err.data.dirty_paths.length) {
+          setMergeDirtyPaths(err.data.dirty_paths.slice(0, 50));
+        }
+      } else if (err instanceof ApiError && err.status === 409 && err.code === 'nothing_to_merge') {
+        setModalError(t('raceNothingToMerge'));
+      } else if (err instanceof ApiError && err.status === 409 && err.code === 'merge_conflict') {
         setModalError(t('diffConflict'));
       } else if (err instanceof ApiError && err.status === 409 && err.code === 'branch_changed') {
         setModalError(t('diffBranchChanged'));
@@ -227,12 +247,13 @@ export function RaceBar({
         }}>{t('raceClean')}</button>
       </div>
     </div>
-    {mergeTargetBranch && <Modal title={t('raceMerge')} busy={busy === 'merge'} close={() => setMergeTargetBranch('')}>
+    {mergeTargetBranch && <Modal title={t('raceMerge')} busy={busy === 'merge'} close={closeMerge}>
       <div class="stack">
         <p>{t('diffMergeConfirm', { branch: raceMeta.branch, target: mergeTargetBranch })}</p>
         {modalError && <Notice error>{modalError}</Notice>}
+        {mergeDirtyPaths && mergeDirtyPaths.length > 0 && <pre tabIndex={0}>{mergeDirtyPaths.join('\n')}</pre>}
         <div class="row wrap spread">
-          <button type="button" disabled={busy === 'merge'} onClick={() => setMergeTargetBranch('')}>{t('cancel')}</button>
+          <button type="button" disabled={busy === 'merge'} onClick={closeMerge}>{t('cancel')}</button>
           <button type="button" class="primary" disabled={locked} onClick={() => void confirmMerge()}>{t('raceMerge')}</button>
         </div>
       </div>

@@ -14,7 +14,7 @@ from .runner import AGENT_DIRS, PROTECTED_PATH, Git, GitOpError
 _TASK = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 _PREFIX = "hyperade/"
 _COPY_LIMIT = 16 << 20
-_PRIVATE = {".git", ".ssh", ".gitconfig", *AGENT_DIRS}
+_PRIVATE = {".git", ".ssh", ".gitconfig", "secrets.json", *AGENT_DIRS}
 _IDENTITY = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
              *(name + ".json" for name in AGENT_DIRS))
 
@@ -42,15 +42,20 @@ def _plain(path):
     return path
 
 
+def _worktree_fields(git):
+    listing = git.run("worktree", "list", "--porcelain", "-z")
+    for block in listing.rstrip(b"\0").split(b"\0\0"):
+        if block:
+            yield dict(line.partition(" ")[::2] for line in block.decode("utf-8").split("\0"))
+
+
 def _repository(workspace, data_dir):
     root = Path(workspace).absolute()
     if not _plain(root / ".git").exists():
         raise GitOpError(400, "not_git_repository", "Expected a Git workspace root")
     git = Git(root)
-    listing = git.run("worktree", "list", "--porcelain", "-z")
     rows = []
-    for block in listing.rstrip(b"\0").split(b"\0\0"):
-        fields = dict(line.partition(" ")[::2] for line in block.decode("utf-8").split("\0"))
+    for fields in _worktree_fields(git):
         path = Path(fields["worktree"])
         branch = fields.get("branch", "").removeprefix("refs/heads/") or None
         head = fields.get("HEAD", "")

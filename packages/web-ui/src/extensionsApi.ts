@@ -219,13 +219,26 @@ export async function fetchExtensionCatalog(signal?: AbortSignal): Promise<Exten
 
 export function installExtension(
   id: string,
-  opts?: { version?: string; trust?: boolean },
+  opts?: { release_tag?: string; expected_version?: string; sha256?: string; trust?: boolean; accept_warnings?: boolean },
   signal?: AbortSignal,
 ): Promise<InstallExtensionResponse> {
   const cleanId = safeManagedExtId(id);
-  const payload: { id: string; version?: string; trust?: boolean } = { id: decodeURIComponent(cleanId) };
-  if (opts?.version !== undefined) payload.version = opts.version;
-  payload.trust = opts?.trust === true;
+  const payload: {
+    id: string;
+    release_tag?: string;
+    expected_version?: string;
+    sha256?: string;
+    trust: boolean;
+    accept_warnings?: boolean;
+  } = { id: decodeURIComponent(cleanId), trust: opts?.trust === true };
+  if (opts?.release_tag !== undefined) payload.release_tag = opts.release_tag;
+  if (opts?.expected_version !== undefined) payload.expected_version = opts.expected_version;
+  if (opts?.sha256 !== undefined) {
+    const normalized = opts.sha256.toLowerCase();
+    if (!isValidSha256(normalized)) throw new Error(t('badId'));
+    payload.sha256 = normalized;
+  }
+  if (opts?.accept_warnings === true) payload.accept_warnings = true;
   return post<InstallExtensionResponse>('/api/extensions/install', payload, signal);
 }
 
@@ -262,14 +275,17 @@ export function saveExtensionConfig(
 
 export function toggleExtension(
   id: string,
-  body: { enabled: boolean; confirm_trust_sha256?: string },
+  body: { enabled: boolean; confirm_trust_sha256?: string; accept_warnings?: boolean },
   signal?: AbortSignal,
 ): Promise<ExtensionStateSnapshot> {
-  const payload: { enabled: boolean; confirm_trust_sha256?: string } = { enabled: Boolean(body.enabled) };
+  const payload: { enabled: boolean; confirm_trust_sha256?: string; accept_warnings?: boolean } = {
+    enabled: Boolean(body.enabled),
+  };
   if (body.confirm_trust_sha256 !== undefined) {
     if (!isValidSha256(body.confirm_trust_sha256)) throw new Error(t('badId'));
     payload.confirm_trust_sha256 = body.confirm_trust_sha256;
   }
+  if (body.accept_warnings === true) payload.accept_warnings = true;
   return post<ExtensionStateSnapshot>(`/api/extensions/${safeManagedExtId(id)}/toggle`, payload, signal);
 }
 
@@ -668,18 +684,20 @@ export function extractFindings(error: unknown): ExtensionFinding[] {
   }));
 }
 
-export function extractTrustPrompt(error: unknown): { sha256: string } | null {
+export function extractTrustPrompt(error: unknown): { sha256: string; needsWarningConfirmation?: boolean } | null {
   if (!(error instanceof ApiError) || (error.status !== 409 && error.status !== 403)) return null;
   const data = error.data && typeof error.data === 'object' ? (error.data as Record<string, unknown>) : undefined;
   const code = typeof error.code === 'string' ? error.code : '';
+  const needsWarning = data?.needs_warning_confirmation === true || code === 'warnings_confirmation_required';
   if (
     data?.needs_trust_confirmation === true ||
+    needsWarning ||
     code === 'trust_confirmation_required' ||
     code === 'trust_required' ||
     code === 'hash_mismatch'
   ) {
     const sha = typeof data?.sha256 === 'string' ? data.sha256 : '';
-    return { sha256: sha };
+    return needsWarning ? { sha256: sha, needsWarningConfirmation: true } : { sha256: sha };
   }
   return null;
 }
@@ -694,13 +712,17 @@ const SETTINGS_ERROR_KEYS: Readonly<Record<string, Key>> = {
   already_exists: 'extErrAlreadyExists',
   unsafe_extension_tree: 'extErrUnsafeTree',
   scan_failed: 'extErrScanFailed',
+  extension_scan_failed: 'extErrScanFailed',
   trust_confirmation_required: 'extErrTrustRequired',
+  warnings_confirmation_required: 'extErrWarningsRequired',
   trust_required: 'extErrTrustRequired',
   hash_mismatch: 'extErrHashMismatch',
   sha256_mismatch: 'extErrHashMismatch',
+  invalid_sha256: 'extErrHashMismatch',
   invalid_context_response: 'extErrInvalidContext',
   not_found: 'extErrNotFound',
   version_not_found: 'extErrVersionNotFound',
+  invalid_version: 'extErrVersionNotFound',
   id_mismatch: 'extErrIdMismatch',
   version_mismatch: 'extErrVersionMismatch',
   download_failed: 'extErrDownloadFailed',

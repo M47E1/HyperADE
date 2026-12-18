@@ -23,8 +23,8 @@ from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_node_agent import NodeApp, NodeServer
 from hyperade_ops_dx.task_handoff import (
-    HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES, _patch_checkout, build_relay_prompt,
-    inspect_patch_paths, redact_handoff, sanitize_repo_remote, verify_patch,
+    HANDOFF_SAME_WORKSPACE_HEADER, HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES,
+    _patch_checkout, build_relay_prompt, inspect_patch_paths, redact_handoff, sanitize_repo_remote, verify_patch,
 )
 from hyperade_protocol import encode_json, validate_handoff
 
@@ -35,6 +35,7 @@ LINK = "/api/nodes/desk/artifacts/file/private-link"
 PREPARE = dict(adapter_id="source", thread_id="one", done_items=["wrote tests"], next_step="review",
                open_questions=["why?"], constraints=["offline"], include_patch=True)
 TARGET = dict(adapter_id="target", workspace_id="dst")
+SAME_WS = {HANDOFF_SAME_WORKSPACE_HEADER: "1"}
 
 
 def record():
@@ -221,9 +222,14 @@ class TaskRelay(unittest.TestCase):
         self.addCleanup(node.close)
         return node
 
-    def call(self, action, payload, status=200):
+    def call(self, action, payload, status=200, *, headers=None, in_place=False):
         node = self.source if action == "prepare" else self.target
-        actual, _, body = node.request("POST", "/node/v1/handoff/" + action, {}, encode_json(payload))
+        hdrs = dict(SAME_WS) if in_place else {}
+        if headers:
+            hdrs.update(headers)
+        if in_place:
+            payload = payload | dict(use_worktree=False)
+        actual, _, body = node.request("POST", "/node/v1/handoff/" + action, hdrs, encode_json(payload))
         self.assertEqual(actual, status, body[:250])
         return json.loads(body)
 
@@ -241,11 +247,14 @@ class TaskRelay(unittest.TestCase):
         self.assertEqual(row["repo_ref"]["remote"], ORIGIN)
         self.assertEqual(verify_patch(row, args["patch"]), args["patch"].encode())
         result = self.call("apply", args)
-        self.assertEqual(result, dict(handoff_id=row["handoff_id"], thread_id="new", turn_id="turn",
-                                      workspace_id="dst", warnings=[]))
-        self.assertEqual((self.dst / self.name).read_bytes(), (self.src / self.name).read_bytes())
+        expected_branch = "hyperade/ho-" + row["handoff_id"][:12]
+        self.assertEqual(result["worktree_branch"], expected_branch)
+        self.assertEqual((result["handoff_id"], result["thread_id"], result["turn_id"], result["warnings"]),
+                         (row["handoff_id"], "new", "turn", []))
+        self.assertEqual((Path(result["workspace_id"]) / self.name).read_bytes(), (self.src / self.name).read_bytes())
+        self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
         turn, = self.target._adapter("target").turns
-        self.assertEqual(turn.workspace_id, "dst")
+        self.assertEqual(turn.workspace_id, result["workspace_id"])
         self.assertEqual(turn.prompt, build_relay_prompt(row))
         self.assertNotRegex(turn.prompt, "raw-transcript|never|opaque|after")
         for key in ("repo_ref", "done_items", "next_step", "open_questions", "constraints"):
@@ -276,7 +285,7 @@ class TaskRelay(unittest.TestCase):
         self.git(self.dst, "commit", "--allow-empty", "-m", "other")
         self.assertEqual(self.call("apply", args, 409)["error"], "repo_ref_mismatch")
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
-        self.assertTrue(self.call("apply", args | dict(allow_base_mismatch=True))["warnings"])
+        self.assertTrue(self.call("apply", args | dict(allow_base_mismatch=True), in_place=True)["warnings"])
         self.assertEqual((self.dst / self.name).read_bytes(), (self.src / self.name).read_bytes())
 
     def test_relative_origin_is_private_and_relative_to_checkout(self):
@@ -304,7 +313,7 @@ class TaskRelay(unittest.TestCase):
         (self.src / self.name).write_bytes(raw)
         args = self.prepare()
         args["handoff"]["next_step"] = "test APP_TOKEN=newvalue"
-        result = self.call("apply", args)
+        result = self.call("apply", args, in_place=True)
         self.assertIn("patch", str(result["warnings"]))
         self.assertIn("next_step", str(result["warnings"]))
         self.assertNotRegex(str(result), "patchvalue|newvalue")
@@ -314,7 +323,7 @@ class TaskRelay(unittest.TestCase):
     def test_busy_target_is_not_patched(self):
         args = self.prepare()
         with self.target._exclusive_workspace(self.dst):
-            self.assertEqual(self.call("apply", args, 409)["error"], "thread_busy")
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "thread_busy")
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
         self.assertFalse(self.target._adapter("target").turns)
 
@@ -324,7 +333,7 @@ class TaskRelay(unittest.TestCase):
         self.target._attach("codex", codex)
 
         def unbound(req):
-            self.assertEqual(self.call("apply", args, 409)["error"], "thread_busy")
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "thread_busy")
             self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
             return {"accepted": False}
 
@@ -337,7 +346,7 @@ class TaskRelay(unittest.TestCase):
         with patch.object(codex, "start_turn", unbound):
             self.target.start_turn("codex", {"prompt": "first"})
         with patch.object(self.target._adapter("target"), "start_turn", prepared):
-            self.call("apply", args)
+            self.call("apply", args, in_place=True)
         self.assertFalse(self.target._checkpoint_writes)
         self.assertEqual([run.root for run in self.target._checkpoint_turns], [self.dst])
 
@@ -381,7 +390,7 @@ class TaskRelay(unittest.TestCase):
             return res
 
         with patch.object(Git, "_write", race):
-            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "conflict")
         self.assertEqual((self.dst / self.name).read_bytes(), b"mine-after-apply\n")
 
     def test_concurrent_edit_between_check_and_apply_survives_git_failure(self):
@@ -394,7 +403,7 @@ class TaskRelay(unittest.TestCase):
             return write(git, argv, *a, **kw)
 
         with patch.object(Git, "_write", race):
-            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "conflict")
         self.assertEqual((self.dst / self.name).read_bytes(), b"mine\n")
         self.assertFalse(self.target._adapter("target").turns)
 
@@ -410,7 +419,7 @@ class TaskRelay(unittest.TestCase):
             return {"accepted": False}
 
         with patch.object(self.target._adapter("target"), "start_turn", reject):
-            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+            self.assertEqual(self.call("apply", args, 409, in_place=True)["error"], "conflict")
         for name in (self.name, "new"):
             self.assertEqual((self.dst / name).read_bytes(), b"edited\n")
         self.assertFalse((self.dst / "untouched").exists())
@@ -422,12 +431,12 @@ class TaskRelay(unittest.TestCase):
         args = self.prepare()
         (self.dst / self.name).write_bytes(b"conflict\n")
         (self.dst / "local").write_bytes(b"mine")
-        self.call("apply", args, 409)
+        self.call("apply", args, 409, in_place=True)
         self.assertEqual((self.dst / self.name).read_bytes(), b"conflict\n")
         self.assertFalse((self.dst / "sub").exists())
         (self.dst / self.name).write_bytes(b"before\n")
         with patch.object(self.target._adapter("target"), "start_turn", return_value={"accepted": False}):
-            self.call("apply", args, 409)
+            self.call("apply", args, 409, in_place=True)
         self.assertFalse((self.dst / "sub").exists())
         self.assertEqual((self.dst / "local").read_bytes(), b"mine")
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
@@ -546,14 +555,80 @@ class TaskRelay(unittest.TestCase):
         self.assertTrue(small["truncated"])
         self.assertLessEqual(len(small["diff"].encode()), 256 << 10)
         prepared = self.http("handoff/prepare", PREPARE | dict(node_id="source"), 200)
+        self.assertNotIn("source_workspace_id", prepared)
         self.assertGreater(prepared["handoff"]["patch_bytes"], 4 << 20)
         prepared.pop("warnings")
         local = prepared | TARGET | dict(target_node_id="target")
-        self.http("handoff/apply", local, 200)
-        self.assertEqual((self.dst / self.name).read_bytes(), data)
+        self.assertEqual(self.http("handoff/apply", local | dict(use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+        applied = self.http("handoff/apply", local, 200)
+        self.assertTrue(applied["worktree_branch"].startswith("hyperade/ho-"))
+        self.assertEqual((Path(applied["workspace_id"]) / self.name).read_bytes(), data)
+        self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
         (self.src / self.name).write_bytes(b"before\n")
         back = prepared | dict(target_node_id="source", adapter_id="source", workspace_id="src")
         result = self.http("handoff/apply", back | dict(patch=back["patch"] + "!"), 409)
         self.assertEqual(result["error"], "patch_sha256_mismatch")
-        self.http("handoff/apply", back, 200)
+        reused = self.http("handoff/apply", back | dict(use_worktree=False), 200)
+        self.assertEqual(reused["workspace_id"], "src")
+        self.assertNotIn("worktree_branch", reused)
         self.assertEqual((self.src / self.name).read_bytes(), data)
+
+    def test_private_paths_sanitized_on_prepare_and_apply_without_changing_patch(self):
+        repo_file = str(self.src / "sub" / "a.py")
+        args = self.call("prepare", PREPARE | dict(
+            done_items=[
+                f"edited {repo_file} in {self.src}",
+                r"read D:\example\repo\notes.txt",
+                r"share \\server\share\file",
+                "unix /srv/example/repo and file:///opt/secret/x",
+            ],
+            next_step="keep https://example.com/opt/x and /api/nodes/local",
+        ), 200)
+        ho = args["handoff"]
+        self.assertEqual(ho["done_items"][0], "edited sub/a.py in .")
+        self.assertEqual(ho["done_items"][1], "read <path>")
+        self.assertEqual(ho["done_items"][2], "share <path>")
+        self.assertEqual(ho["done_items"][3], "unix <path> and <path>")
+        self.assertEqual(ho["next_step"], "keep https://example.com/opt/x and /api/nodes/local")
+        self.assertEqual(verify_patch(ho, args["patch"]), args["patch"].encode())
+        # Apply also scrubs newly injected private paths before building relay prompt.
+        ho["open_questions"] = [r"D:\other\secret.txt", r"\\nas\priv\x", "/srv/private/repo", str(self.dst / "x.py")]
+        self.call("apply", TARGET | dict(handoff=ho, patch=args["patch"]), 200)
+        prompt = self.target._adapter("target").turns[-1].prompt
+        for leaked in ("D:\\\\other", "secret.txt", "nas", "priv", "/srv/private"):
+            self.assertNotIn(leaked, prompt)
+        self.assertIn("x.py", prompt)
+        self.assertIn("https://example.com/opt/x", prompt)
+        self.assertIn("/api/nodes/local", prompt)
+
+    def test_worktree_reuse_requires_server_verified_same_origin(self):
+        hub = self.hub()
+        args = self.prepare()
+        # Direct node call with use_worktree=False and no verified header is rejected.
+        self.assertEqual(self.call("apply", args | dict(use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+        # Omitted use_worktree creates an isolated hyperade/ho-* worktree.
+        res = self.call("apply", args, 200)
+        self.assertTrue(res["worktree_branch"].startswith("hyperade/ho-"))
+        self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
+        # Client cannot pass verified_same_workspace or forge the internal header via Hub.
+        unprepared = args | dict(target_node_id="target", use_worktree=False)
+        self.assertEqual(self.http("handoff/apply", unprepared | dict(verified_same_workspace=True), 400)["error"],
+                         "invalid_request")
+        self.assertEqual(self.http("handoff/apply", unprepared, 409,
+                                   headers={HEADER_TOKEN: self.token, HANDOFF_SAME_WORKSPACE_HEADER: "1"})["error"],
+                         "worktree_isolation_required")
+        # Prepare on target via Hub; wrong workspace or changed generation is rejected, exact match succeeds.
+        (self.dst / self.name).write_bytes(b"changed\n")
+        prep = self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="one",
+                                                 done_items=["ok"], next_step="go", include_patch=False), 200)
+        prep.pop("warnings")
+        other_ws = prep | dict(target_node_id="target", adapter_id="target", workspace_id="other", use_worktree=False)
+        self.assertEqual(self.http("handoff/apply", other_ws, 409)["error"], "worktree_isolation_required")
+        same = prep | dict(target_node_id="target", adapter_id="target", workspace_id="dst", use_worktree=False)
+        with patch.object(hub, "_node_generation", return_value="new-gen"):
+            self.assertEqual(self.http("handoff/apply", same, 409)["error"], "worktree_isolation_required")
+        ok = self.http("handoff/apply", same, 200)
+        self.assertEqual(ok["workspace_id"], "dst")
+        self.assertNotIn("worktree_branch", ok)
