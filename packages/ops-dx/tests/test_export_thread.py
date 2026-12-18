@@ -12,6 +12,10 @@ def steps(page):
     return json.loads(re.search(r'<script type="application/json" id="steps">(.*?)</script>', page, re.S)[1])
 
 
+def markdown(text, *, redact=True):
+    return export_thread({"messages": [{"role": "user", "text": text}]}, "markdown", redact=redact)
+
+
 class ExportTests(unittest.TestCase):
     def test_closed_multiline_secrets_and_truncated_value_share_a_message(self):
         body = ('DB_PASSWORD="first\nsecond\\"part"\nAPI_KEY=\'third\r\nfourth\'\n'
@@ -132,6 +136,77 @@ class ExportTests(unittest.TestCase):
             self.assertIn("label", md)
             self.assertEqual(md.count("&lt;img"), 2)
             self.assertIn("alt", md)
+
+    def test_markdown_preserves_closed_fences_and_shorter_nested_fences(self):
+        code = "<tag> & https://unit.test ![alt][id]"
+        for fence, body in (("```", code), ("~~~", code), ("````", f"```html\n{code}\n```\n{code}")):
+            with self.subTest(fence=fence):
+                block = f"{fence}md\n{body}\n{fence}"
+                self.assertIn(f"{block}\n&lt;after&gt;", markdown(f"{block}\n<after>"))
+
+    def test_markdown_preserves_inline_spans_but_escapes_surrounding_text(self):
+        raw = "<tag> & https://unit.test ![alt][id]"
+        escaped = "&lt;tag&gt; &amp; https&#58;//unit.test &#33;&#91;alt&#93;[id]"
+        spans = f"`{raw}` and ``a`{raw}`b``"
+        self.assertIn(f"{escaped} {spans} {escaped}", markdown(f"{raw} {spans} {raw}"))
+
+    def test_markdown_unclosed_fence_cannot_capture_next_message(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                text = f"{fence}html <img src=x> https://unit.test\n<script>\n`<ok>`"
+                md = export_thread({"messages": [
+                    {"role": "user", "text": text}, {"role": "assistant", "text": "<reply>"},
+                ]}, "markdown")
+                self.assertNotIn("<script>", md)
+                # The heading can be present in the source but still inside a Markdown fence.
+                self.assertNotRegex(md, r"(?m)^ {0,3}(?:`{3,}|~{3,})")
+                self.assertIn("html &lt;img src=x&gt; https&#58;//unit.test\n&lt;script&gt;\n`<ok>`"
+                              "\n\n## assistant\n\n&lt;reply&gt;", md)
+
+    def test_markdown_escapes_fence_info_not_code(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                md = markdown(f"{fence}html <img src=x> https://unit.test\n<img src=x>\n{fence}")
+                self.assertIn(f"{fence}html &lt;img src=x&gt; https&#58;//unit.test\n<img src=x>\n{fence}", md)
+
+    def test_markdown_redacts_inside_fences_and_at_end_of_inline_spans(self):
+        cap = "https://unit.test/api/nodes/desk/artifacts/file/desk_" + "a" * 32
+        home = "/".join(("/home", "RemoteName"))
+        for value, masked in (("SERVICE_KEY=hidden", "[REDACTED]"), ("token=hidden", "[REDACTED]"),
+                              (cap, "[attachment]"), (home, "~")):
+            with self.subTest(value=value):
+                raw, clean = f"<tag> & {value}", f"<tag> & {masked}"
+                md = markdown(f"```\n{raw}\n```\n`{raw}` <after>", redact=True)
+                self.assertNotIn(value, md)
+                self.assertIn(f"```\n{clean}\n```\n`{clean}` &lt;after&gt;", md)
+
+    def test_markdown_redaction_does_not_restore_backticks_from_secret_values(self):
+        md = markdown("SERVICE_KEY=````\nSERVICE_KEY=hidden` <script> `ok`")
+        self.assertIn("[REDACTED]\n[REDACTED] &lt;script&gt; `ok`", md)
+
+    def test_markdown_inline_redaction_cannot_unmask_rest_of_authorization_header(self):
+        md = markdown("`Authorization: Basic hidden` private-tail")
+        self.assertIn("[REDACTED]", md)
+        self.assertNotRegex(md, "hidden|private-tail")
+
+    def test_markdown_unmatched_backtick_does_not_span_lines(self):
+        md = markdown("open `\n<script> ![alt](https://unit.test)`")
+        self.assertIn("open `\n&lt;script&gt; &#33;&#91;alt&#93;(https&#58;//unit.test)`", md)
+        self.assertNotRegex(md, r"<script>|!\[|\]\(|://")
+
+    def test_markdown_long_backtick_run_is_bounded(self):
+        ticks = "`" * 10_000
+        start = perf_counter()
+        md = markdown(f"{ticks}\nliteral {ticks}")
+        self.assertLess(perf_counter() - start, 0.25)
+        self.assertIn(f"literal {ticks}", md)
+
+    def test_markdown_title_does_not_open_multiline_code(self):
+        for title in ("Notes `\n<img src=x> https://unit.test`", "Notes\n```\n<img src=x> https://unit.test\n```"):
+            with self.subTest(title=title):
+                md = export_thread({"title": title, "messages": []}, "markdown")
+                self.assertIn("&lt;img src=x&gt; https&#58;//unit.test", md)
+                self.assertNotRegex(md, r"<img|://")
 
     def test_embedded_steps_are_data_not_markup_even_without_redaction(self):
         attack = '</script><script>alert(1)</script>&\u2028\u2029'

@@ -49,18 +49,117 @@ def _body(message):
     return "\n\n".join(filter(None, (text, *tools)))
 
 
-def export_thread(thread, format, redact=True):
-    def show(value):
-        value = _ARTIFACT.sub("[attachment]", value)
-        if redact:
-            value = _redact(value)
-        if format == "markdown":
-            # Break inline links, references and their definitions, not the label text.
-            text = escape(value, quote=False).replace("![", "&#33;&#91;").replace("://", "&#58;//")
-            return re.sub(r"\](?=[(:\[])", "&#93;", text)
-        return value
+_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*?)(\r?\n|\Z)$")
+_BACKTICKS = re.compile(r"`+")
 
-    title = show(thread.get("title") or thread.get("id") or "Thread")
+
+def _escape_md(text):
+    # Break inline links, references and their definitions, not the label text.
+    text = escape(text, quote=False).replace("![", "&#33;&#91;").replace("://", "&#58;//")
+    return re.sub(r"\](?=[(:\[])", "&#93;", text)
+
+
+def _inline_spans(line):
+    runs = [(m.start(), m.end()) for m in _BACKTICKS.finditer(line)]
+    if len(runs) < 2:
+        return
+    by_len = {}
+    for start, end in runs:
+        by_len.setdefault(end - start, []).append(start)
+    pos, cursors = 0, {}
+    for start, end in runs:
+        if start < pos:
+            continue
+        length = end - start
+        positions = by_len[length]
+        idx = cursors.get(length, 0)
+        while idx < len(positions) and positions[idx] <= start:
+            idx += 1
+        if idx < len(positions):
+            close = positions[idx] + length
+            cursors[length] = idx + 1
+            yield start, close, length
+            pos = close
+
+
+def _md_inline(line):
+    out, pos = [], 0
+    for start, close, _ in _inline_spans(line):
+        out.append(_escape_md(line[pos:start]))
+        out.append(line[start:close])
+        pos = close
+    out.append(_escape_md(line[pos:]))
+    return "".join(out)
+
+
+def _restore_delimiters(value, masked, scrub):
+    # Greedy redactors can consume a closing backtick. Mask span contents first,
+    # then reapply whole-message redaction (including multiline secrets).
+    out = []
+    for line in value.splitlines(keepends=True):
+        pos = 0
+        for start, end, width in _inline_spans(line):
+            out.append(line[pos:start + width])
+            out.append(scrub(line[start + width:end - width]))
+            pos = end - width
+        out.append(line[pos:])
+    candidate = scrub("".join(out))
+    # Never restore anything other than delimiters.
+    return candidate if candidate.replace("`", "") == masked.replace("`", "") else masked
+
+
+def _opening_fence(line):
+    match = _FENCE.match(line)
+    if match and not (match[1][0] == "`" and "`" in match[2]):
+        return match
+
+
+def _md_unfenced(line):
+    # A literal opener here would turn subsequent message headings into code.
+    match = _opening_fence(line)
+    if match:
+        char = match[1][0]
+        return _escape_md(line).replace(char, "\\" + char, len(match[1]))
+    return _md_inline(line)
+
+
+def _md_safe(value):
+    out, fence, buf = [], None, []
+    for line in value.splitlines(keepends=True):
+        if fence is None:
+            match = _opening_fence(line)
+            if match:
+                fence, buf = match, [line]
+                continue
+            out.append(_md_inline(line))
+        else:
+            buf.append(line)
+            char, size = fence[1][0], len(fence[1])
+            if re.match(rf"^[ ]{{0,3}}{re.escape(char)}{{{size},}}[ \t]*(\r?\n|\Z)$", line):
+                buf[0] = buf[0][:fence.start(2)] + _escape_md(fence[2]) + fence[3]
+                out.extend(buf)
+                fence, buf = None, []
+    if buf:
+        out.extend(_md_unfenced(line) for line in buf)
+    return "".join(out)
+
+
+def export_thread(thread, format, redact=True):
+    def scrub(value):
+        value = _ARTIFACT.sub("[attachment]", value)
+        return _redact(value) if redact else value
+
+    def show(value, *, heading=False):
+        masked = scrub(value)
+        if format != "markdown":
+            return masked
+        if masked.count("`") < value.count("`"):
+            masked = _restore_delimiters(value, masked, scrub)
+        if heading:
+            return "".join(_md_unfenced(line) for line in masked.splitlines(keepends=True))
+        return _md_safe(masked)
+
+    title = show(thread.get("title") or thread.get("id") or "Thread", heading=True)
     if thread.get("truncated"):
         title += " (partial history)"
     steps = [(show(m["role"]), show(_body(m))) for m in thread["messages"]]
