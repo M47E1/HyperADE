@@ -76,7 +76,7 @@ class SchemaTests(unittest.TestCase):
                 for child in value:
                     walk(child, definitions)
 
-        names = ("nodes", "events", "drop", "mesh")
+        names = ("nodes", "events", "drop", "mesh", "handoff")
         self.assertEqual({f"{name}.schema.json" for name in names},
                          {path.name for path in (PACKAGE / "schemas").glob("*.json")})
         for name in names:

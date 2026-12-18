@@ -28,6 +28,7 @@ from hyperade_loopback_auth import (
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_ops_dx.export_thread import export_thread
+from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS, decode_handoff_request
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
@@ -47,6 +48,7 @@ from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
+_HANDOFF = {"/api/handoff/" + action: action for action in HANDOFF_LIMITS}
 _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
 UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
@@ -485,6 +487,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._deny(401, "invalid_ticket")
                     return self._send((302, {"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                              "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
+            if path in _HANDOFF and (hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer ")):
+                return self._deny(403, "forbidden")
             compute = COMPUTE_ROUTE.fullmatch(path)
             candidate = None
             if (compute and path == url.path and not url.query
@@ -724,6 +728,26 @@ class Handler(BaseHTTPRequestHandler):
                 self._require_json()
                 payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
+        if method == "POST" and path in _HANDOFF:
+            if scoped is not None or hub.demo_mode:
+                return self._deny(403, "forbidden")
+            if url.query or url.path != path:
+                raise ValueError("Unexpected handoff target")
+            action = _HANDOFF[path]
+            raw = self._body(HANDOFF_LIMITS[action])
+            self._require_json()
+            args = decode_handoff_request(action, raw, hub=True)
+            node_id = args.pop("node_id" if action == "prepare" else "target_node_id")
+            with hub.lock:
+                if hub.demo_mode:
+                    return self._deny(403, "forbidden")
+                node = hub._node(node_id, False)
+            if (node is None or isinstance(node, EphemeralNode)
+                    or isinstance(node, RemoteNode) and args["adapter_id"] not in node.adapters):
+                return self._deny(404, "not_found")
+            body = encode_json(args)
+            headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
+            return self._send(node.request(method, PREFIX + "/handoff/" + action, headers, body))
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:
                 raise ValueError("Unexpected Drop handoff query")

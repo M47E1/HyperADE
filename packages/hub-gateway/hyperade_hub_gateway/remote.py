@@ -26,6 +26,7 @@ from hyperade_mesh_auth import (
     validate_pairing_peer,
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
+from hyperade_ops_dx.task_handoff import MAX_HANDOFF_REQUEST_BYTES
 from hyperade_protocol import (
     ADAPTER_IDS,
     EVENT_VERSION,
@@ -57,6 +58,8 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "git_ops_unavailable", "git_unavailable", "git_failed", "git_timeout", "git_output_limit",
                   "unsafe_git_config", "unsafe_git_command", "unsafe_path", "not_git_repository",
                   "invalid_checkpoint", "checkpoint_not_found", "checkpoint_conflict",
+                  "sensitive_patch_file", "patch_sha256_mismatch", "repo_ref_mismatch", "patch_too_large",
+                  "payload_too_large", "turn_rejected",
                   "git_actions_local_only", "git_identity_required", "git_auth_required", "git_filter_required",
                   "detached_head",
                   "merge_conflict", "no_merge_in_progress", "merge_not_owned", "branch_changed",
@@ -373,7 +376,9 @@ class RemoteNode:
                 return reply({"error": error, **({"message": hint} if hint else {})}, status)
             if _media(response) != JSON:
                 raise ValueError("Expected node JSON")
-            value = decode_json(_bounded(response, JSON_LIMIT), max_bytes=JSON_LIMIT)
+            prepare = method == "POST" and target == PREFIX + "/handoff/prepare"
+            limit = MAX_HANDOFF_REQUEST_BYTES if prepare else JSON_LIMIT
+            value = decode_json(_bounded(response, limit), max_bytes=limit)
             if health:
                 self._validate_snapshot(value)
                 value = value["adapters"].get(health[1])

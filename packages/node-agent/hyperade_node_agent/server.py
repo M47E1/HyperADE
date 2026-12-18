@@ -13,6 +13,7 @@ from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
 from hyperade_drop.outbox import Download
 from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
+from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, encode_json,
 )
@@ -179,7 +180,10 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(*self._chunk(query))
         media = post and parts == ["media"] and not query
         public = not query and (parts == ["health"] if not post else parts in (["pair"], ["handshake"]))
-        if length > (MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES):
+        limit = MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES
+        if post and not query and len(parts) == 2 and parts[0] == "handoff":
+            limit = HANDOFF_LIMITS.get(parts[1], limit)
+        if length > limit:
             raise DropError(413, "Body exceeds size limit")
         body = self.rfile.read(length) if length else b""
         if len(body) != length:

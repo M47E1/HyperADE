@@ -40,6 +40,15 @@ from the repository root. Types are not runtime validators.
   `drop.outbox_updated`, and `extensions.updated` may omit `thread_id`. Clip replay carries metadata only.
   A turn body is `{prompt, thread_id?}`; the caller supplies node/adapter routing
   separately.
+- **Task handoff:** [v1](schemas/handoff.schema.json) carries an explicit summary,
+  never a thread transcript. POST to `/api/handoff/prepare` with `node_id` and
+  review the returned `warnings` before sending `handoff` and `patch` to
+  `/api/handoff/apply` with `target_node_id`, `adapter_id` and `workspace_id`.
+  JSON text is redacted; possible secrets in the patch are **reported, not
+  rewritten**. The digest and byte count cover the exact UTF-8 patch, not the
+  JSON encoding. No patch means a null digest and zero bytes. Prepare accepts
+  256 KiB; apply accepts 16 MiB plus 256 KiB including JSON escaping. Both
+  routes require the owner outside demo mode.
 - **Structured replies:** Keep `message.text` for plain clients. Optional `blocks`
   (256 KiB serialized UTF-8 per message) carry text, thinking, tool calls, and
   file changes; `meta` contains optional turn measurements. For `turn.block`,

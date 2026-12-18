@@ -118,6 +118,50 @@ def validate_adapter_id(value: object) -> str:
     return _text(value, "adapter ID", _NODE_ID)
 
 
+_HANDOFF_REMOTE = re.compile(r"(?![~/]|[a-z]:/|file:)(?!.*?/(?:users|home|root)/)[^\\@?#%\s\x00-\x1f]*", re.I)
+
+
+def validate_handoff_remote(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 4096 or not _HANDOFF_REMOTE.fullmatch(value):
+        raise ValueError("Invalid handoff remote")
+    return value
+
+
+def validate_handoff_text(row: dict) -> None:
+    """Shared by the prepare input (two optional lists) and the complete wire record."""
+    for field in ("done_items", "open_questions", "constraints"):
+        items = row.get(field, [])
+        if (not isinstance(items, list) or len(items) > 64
+                or any(not isinstance(s, str) or len(s) > 4096 for s in items)):
+            raise ValueError(f"Invalid {field}")
+    step = _text(row["next_step"], "next_step")
+    if not step.strip() or len(step) > 8192:
+        raise ValueError("Invalid next_step")
+
+
+def validate_handoff(value: object) -> dict:
+    row = _record(value, "handoff", "schema_version handoff_id created_at repo_ref patch_sha256 patch_bytes "
+                  "done_items next_step open_questions constraints source_summary")
+    if type(row["schema_version"]) is not int or row["schema_version"] != 1:
+        raise ValueError("Unsupported handoff version")
+    _text(row["handoff_id"], "handoff_id", re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}"))
+    date.fromisoformat(_text(row["created_at"], "created_at", _UTC)[:10])
+    repo = _record(row["repo_ref"], "repo_ref", "remote branch base_commit")
+    validate_handoff_remote(repo["remote"])
+    _text(repo["branch"], "branch", re.compile(r"(?![~/]|[A-Za-z]:/)[^\\\s\x00-\x1f]{1,1024}"))
+    _text(repo["base_commit"], "base_commit", re.compile(r"[0-9a-f]{40}"))
+    if row["patch_sha256"] is not None:
+        _text(row["patch_sha256"], "patch_sha256", re.compile(r"[0-9a-f]{64}"))
+    if type(row["patch_bytes"]) is not int or not 0 <= row["patch_bytes"] <= 16 << 20:
+        raise ValueError("Invalid patch_bytes")
+    validate_handoff_text(row)
+    source = _record(row["source_summary"], "source_summary", "adapter_id turn_count")
+    validate_adapter_id(source["adapter_id"])
+    _counts(source, "turn_count")
+    _check_unicode(row)
+    return row
+
+
 def validate_nodes_registry(value: object) -> NodesRegistry:
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:

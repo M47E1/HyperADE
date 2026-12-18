@@ -19,7 +19,7 @@ from .types import (
 )
 from .validation import (
     decode_json, encode_json, validate_adapter_id, validate_agent_event, validate_content_block, validate_message, validate_node_id,
-    validate_nodes_registry, validate_turn_request, validate_turn_seq,
+    validate_handoff, validate_nodes_registry, validate_turn_request, validate_turn_seq,
 )
 
 __all__ = [
@@ -37,5 +37,5 @@ __all__ = [
     "MeshStateResponse", "NodeCapabilities", "NodeComputeInfo", "NodeConfig", "NodeEphemeralInfo",
     "NodeKind", "NodeTransport", "NodesRegistry", "PairRequest", "PairResponse", "ProtocolError", "SlotNodeKind",
     "TurnRequest", "decode_json", "encode_json", "validate_adapter_id", "validate_agent_event", "validate_node_id",
-    "validate_content_block", "validate_message", "validate_nodes_registry", "validate_turn_request", "validate_turn_seq",
+    "validate_content_block", "validate_handoff", "validate_message", "validate_nodes_registry", "validate_turn_request", "validate_turn_seq",
 ]

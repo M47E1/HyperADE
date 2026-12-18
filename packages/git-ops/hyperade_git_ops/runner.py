@@ -89,7 +89,9 @@ class Git:
                 raise GitOpError(403, "unsafe_path", "Protected Git location")
         return self._exec(args, codes, stdin=stdin)
 
-    def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL):
+    def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL, limit=None):
+        if limit is None:
+            limit = _LIMIT
         if monotonic() >= self.deadline:
             raise GitOpError(504, "git_timeout", "Git operation timed out")
         out = None
@@ -101,14 +103,14 @@ class Git:
                 nonlocal out
                 try:
                     with process.stdout as pipe:
-                        out = pipe.read(_LIMIT + 1)
+                        out = pipe.read(limit + 1)
                 except OSError:
                     return  # Never accept a partial status as clean.
 
             reader = Thread(target=drain, daemon=True)
             reader.start()
             reader.join(max(0, self.deadline - monotonic()))
-            if out is None or len(out) > _LIMIT:
+            if out is None or len(out) > limit:
                 process.kill()
             process.wait(timeout=max(0, self.deadline - monotonic()))
         except subprocess.TimeoutExpired:
@@ -119,7 +121,7 @@ class Git:
             raise GitOpError(503, "git_unavailable", "Could not run Git") from None
         if reader.is_alive():
             raise GitOpError(504, "git_timeout", "Git operation timed out")
-        if out is not None and len(out) > _LIMIT:
+        if out is not None and len(out) > limit:
             raise GitOpError(413, "git_output_limit", "Git output exceeded the safety limit")
         if out is None or process.returncode not in codes:
             raise GitOpError(409, "git_failed", "Git operation failed")

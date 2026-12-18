@@ -32,6 +32,7 @@ from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
+from hyperade_ops_dx.task_handoff import apply_handoff, prepare_handoff
 
 from . import __version__
 from .agents import AgentManagement, _has_probe, read_agent_config
@@ -669,6 +670,9 @@ class NodeApp(AgentManagement):
                 break
         raise AdapterError(404, "not_found", "Workspace not found")
 
+    def task_handoff(self, action, payload):
+        return {"prepare": prepare_handoff, "apply": apply_handoff}[action](self, payload)
+
     def git_summary(self, adapter_id, workspace_id):
         row, path = self._git_workspace(adapter_id, workspace_id)
         try:
@@ -905,10 +909,12 @@ class NodeApp(AgentManagement):
 
         return self._write_turn(adapter, tid, None, restore)
 
-    def _start_checkpoint(self, adapter, req):
+    def _start_checkpoint(self, adapter, req, prepare_workspace=None):
         try:
             import hyperade_git_ops as ops
         except ModuleNotFoundError:
+            if prepare_workspace:
+                raise AdapterError(503, "git_ops_unavailable", "Git operations are unavailable") from None
             return adapter.start_turn(req)
 
         try:
@@ -925,6 +931,8 @@ class NodeApp(AgentManagement):
         except (AdapterError, OSError, ValueError):
             workspace = None
         if not workspace:
+            if prepare_workspace:
+                raise AdapterError(404, "not_found", "Workspace not found")
             if adapter.id != "codex":
                 return adapter.start_turn(req)
             # Codex chooses the cwd. Exclude writes until the actual binding is
@@ -956,14 +964,17 @@ class NodeApp(AgentManagement):
         with run.lock:
             self._claim_workspaces((root,), run)
             try:
-                if (root / ".git").exists():
-                    try:
-                        run.base = ops.snapshot_tree(root)
-                    except (ops.GitOpError, OSError, ValueError):
-                        _LOG.warning("Before checkpoint unavailable for %s", adapter.id)
-                result = adapter.start_turn(req)
-                run.turn_id = result.get("turn_id")
-                run.key = self._turn_key(adapter, result.get("thread_id", req.thread_id))
+                with prepare_workspace(root) if prepare_workspace else nullcontext():
+                    if (root / ".git").exists():
+                        try:
+                            run.base = ops.snapshot_tree(root)
+                        except (ops.GitOpError, OSError, ValueError):
+                            _LOG.warning("Before checkpoint unavailable for %s", adapter.id)
+                    result = adapter.start_turn(req)
+                    if prepare_workspace and (not result.get("thread_id") or result.get("accepted") is False):
+                        raise AdapterError(409, "turn_rejected", "Target adapter rejected the handoff")
+                    run.turn_id = result.get("turn_id")
+                    run.key = self._turn_key(adapter, result.get("thread_id", req.thread_id))
             except BaseException:
                 with self._checkpoint_lock:
                     self._checkpoint_turns.remove(run)
@@ -1055,7 +1066,7 @@ class NodeApp(AgentManagement):
                     self._pending.pop(replay).set_exception(exc)
             raise
 
-    def start_turn(self, adapter_id, payload):
+    def start_turn(self, adapter_id, payload, *, prepare_workspace=None):
         self._require_configured(adapter_id)
         adapter = self._adapter(adapter_id)
         expected = None
@@ -1072,7 +1083,7 @@ class NodeApp(AgentManagement):
                 with self._media_lock:
                     attachments = tuple(resolve_media(self._media, key) for key in req.media_ids)
                 turn = replace(req, attachments=attachments)
-            return self._start_checkpoint(adapter, turn)
+            return self._start_checkpoint(adapter, turn, prepare_workspace)
 
         return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
 
