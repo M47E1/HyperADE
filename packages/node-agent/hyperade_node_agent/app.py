@@ -241,7 +241,7 @@ class NodeApp(AgentManagement):
     def __init__(self, node_id="local", name="Local node", icon="chip", data_dir=None, drop_dir=None,
                  allowed_roots=None, adapters=None, private_seed=None, public_key=None,
                  allowed_cidrs=wire.DEFAULT_ALLOWED_CIDRS, drop_enabled=True, plugins=None, ext_dirs=None,
-                 custom_acp=(), embedded=False, auto_probe=True, outbox_dir=None):
+                 custom_acp=(), embedded=False, auto_probe=True, outbox_dir=None, ephemeral_peer=None):
         self.node_id = wire.validate_node_id(node_id)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
@@ -269,6 +269,11 @@ class NodeApp(AgentManagement):
         except FileNotFoundError:
             self._peers = {}
         self._keys = {wire.validate_node_id(k): mesh.parse_public_key(v["public_key"]) for k, v in self._peers.items()}
+        if ephemeral_peer is not None:
+            # Same signer ID as Gateway._self(pairing=True); never serialize this grant in _peers.
+            peer_id = "hub-" + ephemeral_peer.hex()[:24]
+            if self._keys.setdefault(peer_id, ephemeral_peer) != ephemeral_peer:
+                raise ValueError("Conflicting ephemeral peer")
         self._peer_lock = Lock()
         self._mesh_lock = RLock()
         self._on_mutual_pair = self._on_peer_revoked = None
@@ -602,7 +607,7 @@ class NodeApp(AgentManagement):
                     updated = {key: peer for key, peer in self._peers.items() if key != peer_id}
                     _write_state(self._peer_path, wire.encode_json(updated))
                     self._peers = updated
-                    self._keys.pop(peer_id, None)
+                self._keys.pop(peer_id, None)  # Includes in-memory SSH grants.
                 count = self._sessions.revoke_peer(peer_id)
             self.events.wake()
             if self._pending_pair and self._pending_pair[1] == peer_id:

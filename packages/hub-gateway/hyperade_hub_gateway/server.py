@@ -44,6 +44,7 @@ from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTB
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
+from .ssh_nodes import SSH_DELETE, SSH_ROOT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
@@ -426,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
-                or EXTENSION_DELETE.fullmatch(self.path)
+                or EXTENSION_DELETE.fullmatch(self.path) or SSH_DELETE.fullmatch(path)
             ):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
@@ -436,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
             git_action = GIT_ACTION_ROUTE.fullmatch(path)
             git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
             open_body = self._body(8192) if path == OPEN_WORKSPACE else None
+            ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
+            ssh_body = self._body(8192) if ssh and self.command == "POST" else None
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
@@ -448,7 +451,7 @@ class Handler(BaseHTTPRequestHandler):
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if tunnel:
-                if (path in _SETUP_ROUTES or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
+                if (path in _SETUP_ROUTES or path.startswith((SSH_ROOT, "/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
                                                              "/api/onboarding/cloudflare"))):
                     return self._deny(403, "local_setup_only")
                 if (path == "/api/browser/ticket" or path.startswith("/api/ephemeral/")
@@ -535,6 +538,18 @@ class Handler(BaseHTTPRequestHandler):
                     self._require_json()
                 payload = object_body(self._body(SETUP_LIMIT) or b"{}") if method == "POST" else None
                 return self._send(manage_extension(hub, self.command, path, payload))
+            if ssh:
+                if not loop or scoped is not None:
+                    return self._deny(403, "local_setup_only")
+                if hub.demo_mode:
+                    return self._deny(409, "setup_disabled_in_demo")
+                if not self._primary_local(peer):
+                    return self._deny(403, "local_setup_only")
+                if url.path != path:
+                    return self._deny(400, "invalid_request")
+                if ssh_body:
+                    self._require_json()
+                return self._send(hub.ssh_nodes.route(self.command, path, url.query, object_body(ssh_body or b"{}")))
             if share := OUTBOX_NOTIFY.fullmatch(path):
                 if hub.demo_mode:
                     return self._deny(403, "outbox_disabled_in_demo")

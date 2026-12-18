@@ -79,7 +79,7 @@ def _protected(name):
     for part in name.replace("\\", "/").casefold().split("/"):
         part = part.rstrip(" .")
         if (part in (".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
-                     ".env", "nodes.json", "notify.json", "setup.json")
+                     ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json")
                 or part.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))
                 or part.endswith((".key", ".pem", ".token", ".pfx", ".p12", ".db", ".db-wal",
                                   ".db-shm", ".lock", ".part"))):

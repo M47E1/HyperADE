@@ -42,7 +42,7 @@ def plain_segment(name):
 def sensitive_segment(name):
     name = name.casefold()
     return (
-        name in _PRIVATE or name in (".env", "nodes.json", "setup.json", "secrets.json")
+        name in _PRIVATE or name in (".env", "nodes.json", "ssh-nodes.json", "setup.json", "secrets.json")
         or name.startswith((".env.", "state.db"))
         or ".sqlite" in name or name.endswith(_SECRETS)
     )

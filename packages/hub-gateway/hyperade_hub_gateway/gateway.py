@@ -60,6 +60,7 @@ from .notify import NotifyStore
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
+from .ssh_nodes import SshNodeManager
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 from .updater import UpdateManager
@@ -309,6 +310,7 @@ class Gateway(SetupOnboarding):
                                           heartbeat_timeout_s=heartbeat_timeout_s, grace_period_s=grace_period_s,
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
+        self.ssh_nodes = SshNodeManager(self)
         self._init_setup()
         try:
             if not demo:
@@ -316,6 +318,7 @@ class Gateway(SetupOnboarding):
             self._reload_extensions()
             if not demo:
                 self._restore_host()
+                self.ssh_nodes.restore()
                 self._start_reconciliation(pending)
         except BaseException:
             self.close()
@@ -453,14 +456,14 @@ class Gateway(SetupOnboarding):
             stop.wait(0.5)
 
     def _remote_connection_changed(self, client, connected):
-        node_id = client.peer["id"]
+        node_id = client.peer.get("route_id", client.peer["id"])
         with self.lock:
             if self.demo_mode or self.closed.is_set() or client.stopped.is_set() or self.remote.get(node_id) is not client:
                 return
             self.notify_store.dispatch_event({"type": "node.online" if connected else "node.offline",
                                               "ts": utc_now(), "node_id": node_id, "adapter_id": "system",
                                               "payload": {"node_name": client.peer["name"]}})
-            if "reverse_peer_id" in client.peer:
+            if "reverse_peer_id" in client.peer or node_id in self.ssh_nodes:
                 self._mesh_changed()
 
     def _mesh_changed(self):
@@ -607,7 +610,7 @@ class Gateway(SetupOnboarding):
         node, target = self.route_node("GET", path, "")
         if node is None:
             # Paired adapters aren't routable until the authenticated snapshot arrives.
-            return node_id not in self.remote
+            return node_id not in self.remote and node_id not in self.ssh_nodes
         try:
             result, detail = self.read_agent(node_id, node, target)
             status = result[0]
@@ -704,8 +707,11 @@ class Gateway(SetupOnboarding):
                 transport="loopback", rtt_ms=0.0 if online else None,
                 configured=local_row.get("capabilities"), reported=health.get("capabilities"),
                 compute=snapshot_compute(health.get("compute")))]
-            for row in peers:
+            for row in peers + self.ssh_nodes.rows():
                 if (node := remote.get(row["id"])) is None:
+                    if row.get("transport") == "ssh":
+                        nodes.append(_node_state(dict(row, adapters=[], drop_enabled=False, online=False,
+                                                      extensions={}), transport="ssh", rtt_ms=None))
                     continue
                 online = node.connected
                 nodes.append(_node_state(dict(row, adapters=list(node.adapters.values()), drop_enabled=_drop_enabled(node),
@@ -950,7 +956,7 @@ class Gateway(SetupOnboarding):
             return AdapterError(409, "node_id_already_registered", "Node identity conflicts with a registered node")
 
         node_id = peer["id"]
-        if node_id == self.local_id or self.ephemeral.get(node_id) is not None:
+        if node_id == self.local_id or node_id in self.ssh_nodes or self.ephemeral.get(node_id) is not None:
             raise conflict()
         if reverse_id and isinstance(self.local, EmbeddedNode):
             if node_id == self.local.app.mesh_node_id or peer["public_key"] == self.local.app.public_key:
@@ -1042,6 +1048,8 @@ class Gateway(SetupOnboarding):
                 node_id = validate_node_id(node_id)
                 if node_id == self.local_id:
                     return reply({"error": "cannot_unpair_local"}, 400)
+                if node_id in self.ssh_nodes:
+                    return reply({"error": "local_setup_only"}, 403)
                 client = self.remote.get(node_id)
                 if client is None:
                     return reply({"error": "not_found"}, 404)
@@ -1089,10 +1097,12 @@ class Gateway(SetupOnboarding):
                     self._stop_host()
                     self.ephemeral.enter_demo()
                     self._reload_extensions()
+                    self.ssh_nodes.pause()
                 else:
                     self._agent_setup_cancel = Event()
                     self._reload_extensions()
                     self._restore_host()
+                    self.ssh_nodes.restore()
                     self._restore_mobile()
                     self._restore_cloudflare()
                     self._start_reconciliation(pending)
@@ -1351,6 +1361,7 @@ class Gateway(SetupOnboarding):
             self._stop_host()
         with self.log.ready:
             self.log.ready.notify_all()
+        self.ssh_nodes.close()
         self.ephemeral.close()
         self.notify_store.close()
         if hasattr(self, "extensions"):

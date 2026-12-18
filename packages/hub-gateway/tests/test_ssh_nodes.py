@@ -1,0 +1,432 @@
+"""Offline OpenSSH stand-in: execute the bootstrap and pyz, relay real loopback sockets."""
+
+import hashlib
+import io
+import json
+import os
+import runpy
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+from pathlib import Path
+from threading import Timer
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+from hyperade_adapter_base import AdapterError
+from hyperade_artifact_sandbox.policy import sensitive_segment
+from hyperade_git_diff.policy import is_sensitive_path
+from hyperade_git_ops.checkpoint import _protected
+from hyperade_hub_gateway import ssh_nodes as ssh
+from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.local import UnavailableNode
+from hyperade_hub_gateway.remote import RemoteNode
+from hyperade_hub_gateway.server import GatewayServer
+from hyperade_loopback_auth.fs import read_private, write_private
+from hyperade_mesh_auth import ClientHandshake, SessionStore, format_public_key, generate_keypair, parse_public_key
+from hyperade_node_agent import NodeApp
+from test_hub_gateway import TOKEN, request, running
+
+
+ROOT = Path(__file__).resolve().parents[3]
+BUILDER = ROOT / "scripts" / "build_node_pyz.py"
+PYTHON = [sys.executable, "-B", "-S", "-X", "utf8"]
+HOST = {"host": "build-host", "user": "dev", "port": 2222, "name": "Build", "id": "box"}
+IP = "127.0.0.1"
+API = "/api/mesh/ssh"
+
+
+def isolated_env(root):
+    # No installed agent CLIs, inherited adapter configuration or package search paths.
+    return {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP")} | {
+        k: str(root) for k in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "XDG_STATE_HOME", "PATH")}
+
+
+FAKE_SSH = r'''
+import io, json, os, runpy, select, shlex, socket, socketserver, sys
+from pathlib import Path
+from types import SimpleNamespace
+
+root = Path(__file__).parent
+for key in ("USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "XDG_STATE_HOME", "PATH"):
+    os.environ.update({key: str(root)})
+args = sys.argv[1:]
+with (root / "argv").open("a", encoding="utf-8") as log:
+    print(json.dumps(args), file=log)
+cut = args.index("--")
+options, host = args[:cut], args[cut + 1]
+if host == "unknown" and not (root / "known").exists():
+    if "StrictHostKeyChecking=accept-new" not in options:
+        sys.exit("Host key verification failed.")
+    (root / "known").touch()
+if host == "locked":
+    sys.exit("Permission denied (publickey). Private diagnostic.")
+if host == "bad" or (root / "offline").exists():
+    sys.exit("unreachable")
+
+if "-L" in options:
+    local, port, remote, dest = options[options.index("-L") + 1].split(":")
+    assert local == remote == "127.0.0.1" and "-N" in options
+    class Relay(socketserver.BaseRequestHandler):
+        def handle(self):
+            with socket.create_connection((remote, int(dest))) as upstream:
+                while True:
+                    for stream in select.select([upstream, self.request], [], [])[0]:
+                        data = stream.recv(65536)
+                        if not data:
+                            return
+                        (upstream if stream is self.request else self.request).sendall(data)
+    with socketserver.ThreadingTCPServer((local, int(port)), Relay) as server:
+        server.serve_forever()
+
+# Model how OpenSSH concatenates the remote words, not a local argv exec.
+python, *command = shlex.split(" ".join(args[cut + 2:]))
+assert python == "python3"
+if command[0] == "-c":
+    _, program, *argv = command
+    if host == "old" and "version_info" in program:
+        print((3, 8))
+        sys.exit()
+    if host == "corrupt" and "sys.stdin" in program:
+        sys.stdin = SimpleNamespace(buffer=io.BytesIO(sys.stdin.buffer.read() + b"!"))
+    sys.argv = ["-c", *argv]
+    exec(program)
+else:
+    if host == "stall":
+        (root / "starting").touch()
+        sys.stdin.read()
+        sys.exit()
+    if host == "bad-bound":
+        print('{"host":"0.0.0.0","port":22}', flush=True)
+        sys.stdin.read()
+        sys.exit()
+    path = str(Path(command[0]).expanduser())
+    sys.argv = [path, *command[1:]]
+    runpy.run_path(path, run_name="__main__")
+'''
+
+
+def wait_until(predicate, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(.025)
+    return False
+
+
+class NodeArchiveTests(unittest.TestCase):
+    def test_ephemeral_peer_revokes_without_persisting_or_issuing_code(self):
+        seed, public = generate_keypair()
+        peer = "hub-" + public.hex()[:24]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+
+            def hello():
+                offer = ClientHandshake(peer, app.mesh_node_id, seed, parse_public_key(app.public_key), SessionStore())
+                return asdict(offer.hello)
+
+            with closing(NodeApp(data_dir=root, adapters={}, ephemeral_peer=public)) as app:
+                self.assertIsNone(app.pairing_observation()[0])
+                app.accept_handshake(hello())
+                self.assertEqual(app.revoke_peer(peer)["revoked_sessions"], 1)
+                with self.assertRaises(ValueError):
+                    app.accept_handshake(hello())
+            self.assertFalse((root / "peers.json").exists())
+            with closing(NodeApp(data_dir=root, adapters={})) as app:
+                with self.assertRaises(ValueError):
+                    app.accept_handshake(hello())
+
+    def test_deterministic_cli_and_standalone_parent_grace(self):
+        build = runpy.run_path(str(BUILDER))["build_node_pyz_bytes"]
+        data, digest = build()
+        self.assertEqual(build(ROOT), (data, digest))
+        self.assertEqual(digest, hashlib.sha256(data).hexdigest())
+        with ZipFile(io.BytesIO(data)) as archive:
+            names = archive.namelist()
+            self.assertEqual(names, sorted(set(names)))
+            self.assertTrue(all(info.date_time == (2026, 1, 1, 0, 0, 0) for info in archive.infolist()))
+            self.assertIn("hyperade_git_ops/__init__.py", names)
+            self.assertIn("hyperade_ops_dx/handoff.py", names)
+            for adapter in (ROOT / "packages" / "adapters").glob("*/hyperade_adapter_*"):
+                self.assertIn(adapter.name + "/__init__.py", names)
+            for name in names:
+                self.assertTrue(name.endswith(".py"))
+                self.assertNotRegex(name, r"tests/|test_|docs/|demo-web|__pycache__|hyperade_hub_gateway")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pyz = root / "hyperade-node.pyz"
+            env = isolated_env(root)
+            subprocess.run([*PYTHON, BUILDER, "--output", pyz], check=True, env=env, timeout=15)
+            self.assertEqual(pyz.read_bytes(), data)
+            self.assertEqual(Path(str(pyz) + ".sha256").read_text().strip(), digest)
+            public = format_public_key(generate_keypair()[1])
+            cmd = [*PYTHON, pyz, "--port", "0", "--data-dir", root / "node", "--parent-stdin",
+                   "--parent-stdin-grace", "0.6", "--ephemeral-peer", public]
+            with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  cwd=root, env=env) as child:
+                timer = Timer(15, child.kill)
+                timer.start()
+                try:
+                    line = child.stdout.readline()
+                    start = time.monotonic()
+                    extra, err = child.communicate(timeout=10)
+                    elapsed = time.monotonic() - start
+                finally:
+                    timer.cancel()
+                    if child.poll() is None:
+                        child.kill()
+                self.assertEqual(child.returncode, 0, err)
+                self.assertEqual(extra, b"")
+                info = json.loads(line)
+                self.assertEqual(set(info), {"host", "port", "node_id", "public_key"})
+                self.assertEqual((info["host"], info["node_id"]), (IP, "local"))
+                self.assertGreater(info["port"], 0)
+                parse_public_key(info["public_key"])
+                self.assertGreaterEqual(elapsed, .58)
+                self.assertLess(elapsed, 6)
+            self.assertFalse((root / "node" / "peers.json").exists())
+            for flag, value in [("--parent-stdin-grace", n) for n in ("-1", "nan", "inf")] + [
+                    ("--ephemeral-peer", "not-a-key")]:
+                result = subprocess.run([*PYTHON, pyz, flag, value], env=env, cwd=root, timeout=5,
+                                        capture_output=True, stdin=subprocess.DEVNULL)
+                self.assertEqual(result.returncode, 2)
+
+    def test_config_only_literal_host_directives(self):
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "config"
+            config.write_text('Host alpha beta *.lab !no ?test -p9 "bad alias" # comment\n'
+                              '  IdentityFile ignored\n  HostName not-an-alias\n  Include ignored\n'
+                              '  Match host private\n  hOsT = beta [::1] c_3\n', encoding="utf-8")
+            opened = []
+            original = Path.open
+
+            def audit(path, *args, **kwargs):
+                opened.append(path)
+                self.assertEqual(path, config)
+                return original(path, *args, **kwargs)
+
+            with patch.object(Path, "open", audit):
+                self.assertEqual(ssh.parse_ssh_config_hosts(config), ["alpha", "beta", "[::1]", "c_3"])
+            self.assertEqual(opened, [config])
+
+
+class SshNodeTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        script = self.root / "fake_ssh.py"
+        script.write_text(FAKE_SSH, encoding="utf-8")
+        self.hub = Gateway(data_dir=self.root / "hub", local_node=UnavailableNode())
+        self.addCleanup(self.hub.close)
+        self.manager = self.hub.ssh_nodes
+        self.manager.ssh_bin = [*PYTHON, "-I", str(script)]
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / "argv").read_text(encoding="utf-8").splitlines()]
+
+    def test_reject_injection_and_non_spec_fields_before_ssh(self):
+        for key, values in {
+            "host": ("", "-oProxyCommand=x", "-V", "a\n", "user name", "a;b", "x" * 254, None,
+                     "user@-V", "user:password@host"),
+            "user": ("-V", "-l", "a@b", "", "a b", "x" * 65, False),
+            "name": ("", " ", "x" * 81, False),
+            "port": (0, -1, 65536, 3.5, True, "22", None),
+            "id": ("-bad", "Upper", "../bad", None),
+            "password": ("disallowed",), "identity_file": ("disallowed",),
+        }.items():
+            for value in values:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    self.manager.connect(HOST | {key: value})
+        with self.assertRaises(ValueError):
+            self.manager.probe(HOST, accept_new_host_key=1)
+        with self.assertRaises(AdapterError):
+            self.manager.connect(dict(HOST, id=self.hub.local_id))
+        self.assertFalse((self.root / "argv").exists())
+
+    def test_probe_policy_and_errors(self):
+        for host, code in (("old", "remote_python_too_old"), ("locked", "ssh_auth_required"),
+                           ("unknown", "unknown_host_key"), ("bad", "ssh_probe_failed")):
+            with self.subTest(host=host), self.assertRaises(AdapterError) as error:
+                self.manager.probe(dict(HOST, host=host))
+            self.assertEqual(error.exception.code, code)
+            self.assertNotIn("diagnostic", str(error.exception))
+        self.assertTrue(self.manager.probe({"host": "unknown"}, accept_new_host_key=True)["ok"])
+        first, *_, last = self.calls()
+        for option in ("BatchMode=yes", "ConnectTimeout=8", "StrictHostKeyChecking=yes"):
+            self.assertIn(option, first)
+        self.assertEqual(first[first.index("-p"):first.index("--") + 2], ["-p", "2222", "-l", "dev", "--", "old"])
+        self.assertIn("StrictHostKeyChecking=accept-new", last)
+        self.assertEqual(last[last.index("-p"):last.index("--") + 2], ["-p", "22", "--", "unknown"])
+        self.manager.ssh_bin = str(self.root / "missing.exe")
+        with self.assertRaises(AdapterError) as error:
+            self.manager.probe(HOST)
+        self.assertEqual(error.exception.code, "ssh_unavailable")
+
+    def test_upload_cache_hit_replace_and_remote_corruption(self):
+        data = bytes(range(256)) * 1024
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.root / ".cache" / "hyperade" / "agent" / (digest + ".pyz")
+        self.manager.ensure_remote_pyz(HOST, data, digest)
+        self.assertEqual(target.read_bytes(), data)
+        self.manager.ensure_remote_pyz(HOST, data, digest)
+        self.assertEqual(len(self.calls()), 3)
+        target.write_bytes(b"old")
+        with self.assertRaises(AdapterError) as error:
+            self.manager.ensure_remote_pyz(dict(HOST, host="corrupt"), data, digest)
+        self.assertEqual(error.exception.code, "ssh_checksum_mismatch")
+        self.assertEqual(target.read_bytes(), b"old")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+        self.manager.ensure_remote_pyz(HOST, data, digest)
+        self.assertEqual(target.read_bytes(), data)
+        with self.assertRaises(AdapterError):
+            self.manager.ensure_remote_pyz(HOST, data, "../invalid")
+
+    def test_bad_bound_is_not_registered_or_forwarded(self):
+        with self.assertRaises(AdapterError):
+            self.manager.connect(dict(HOST, host="bad-bound"))
+        self.assertNotIn("box", self.hub.remote)
+        self.assertFalse(self.manager.path.exists())
+        self.assertFalse(any("-L" in call for call in self.calls()))
+        self.assertEqual(self.manager._children, {})
+
+    def test_close_interrupts_pending_agent_startup(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(self.manager.connect, dict(HOST, host="stall"))
+            self.assertTrue(wait_until((self.root / "starting").exists))
+            agent, = self.manager._children
+            self.hub.close()
+            with self.assertRaises(AdapterError):
+                result.result(timeout=2)
+            self.assertIsNotNone(agent.poll())
+            self.assertFalse(self.manager._children)
+            self.assertFalse(self.manager._workers)
+            self.assertFalse(self.manager.path.exists())
+
+    def test_invalid_private_registry_cannot_start_ssh_or_be_overwritten(self):
+        raw = json.dumps({"schema": 1, "nodes": [HOST, dict(HOST, id="other", host="-V")]}).encode()
+        write_private(self.manager.path, raw)
+        self.manager.restore()
+        with self.assertRaises(AdapterError) as error:
+            self.manager.connect(HOST)
+        self.assertEqual(error.exception.code, "ssh_registry_unavailable")
+        self.assertEqual(read_private(self.manager.path, max_bytes=8192), raw)
+        self.assertFalse((self.root / "argv").exists())
+        self.assertTrue(sensitive_segment("ssh-nodes.json"))
+        self.assertTrue(is_sensitive_path("dir/SSH-NODES.json"))
+        self.assertTrue(_protected("dir/ssh-nodes.json"))
+
+    def test_owner_http_signed_routing_reconnect_and_remove(self):
+        with running(GatewayServer((IP, 0), self.hub, token=TOKEN)) as server:
+            def send(method, suffix="", body=None, **opts):
+                status, _, raw = request(server.server_port, method, API + suffix, body, **opts)
+                return status, json.loads(raw)
+
+            self.assertEqual(send("GET", auth=False)[0], 401)
+            self.assertEqual(send("GET", headers={"Forwarded": "for=client"})[0], 403)
+            self.assertEqual(send("POST", "/probe", {"host": "old"})[1]["error"], "remote_python_too_old")
+            before_add = len(self.calls())
+            with patch.object(ssh, "parse_ssh_config_hosts", return_value=["build-host"]):
+                self.assertEqual(send("GET", "/config-hosts"), (200, {"hosts": ["build-host"]}))
+            spec = dict(HOST, host="unknown")
+            status, added = send("POST", body=dict(spec, accept_new_host_key=True))
+            self.assertEqual(status, 201, added)
+            self.assertEqual(added["id"], "box")
+            self.assertTrue(wait_until(lambda: self.hub.remote["box"].connected))
+            self.assertEqual(send("GET")[1]["nodes"][0]["host"], "unknown")
+            self.assertEqual(json.loads(read_private(self.manager.path, max_bytes=8192))["nodes"], [spec])
+            self.assertFalse(self.hub.config.exists())
+            self.assertFalse(list(self.root.rglob("peers.json")))
+            self.assertFalse(list(self.root.rglob("nodes.json")))
+            state = self.hub.state()
+            row, = [row for row in state["nodes"] if row["id"] == "box"]
+            self.assertEqual((row["transport"], row["online"]), ("ssh", True))
+            self.assertFalse(row.keys() & {"host", "user"})
+            self.assertEqual(state["peers"], [])
+            client, target = self.hub.route_node("GET", "/api/nodes/box/drop/recent", "")
+            self.assertIsInstance(client, RemoteNode)
+            self.assertEqual(client.request("GET", target, {}, None)[0], 200)
+            self.assertEqual(self.hub.unpair_node("box")[0], 403)
+            old = tuple(self.manager._children)
+            self.assertEqual(len(old), 2)
+            self.assertEqual(send("POST", "/box/reconnect", {})[0], 200)
+            self.assertTrue(all(child.poll() is not None for child in old))
+            self.assertTrue(client.stopped.is_set())
+            children = tuple(self.manager._children)
+            self.assertEqual(len(children), 2)
+            self.assertEqual(send("DELETE", "/box?cleanup_remote=true")[0], 400)
+            self.assertEqual(send("DELETE", "/box?cleanup_remote=1")[0], 200)
+            self.assertTrue(all(child.poll() is not None for child in children))
+            self.assertFalse(self.manager._workers)
+            self.assertEqual(send("GET"), (200, {"nodes": []}))
+            self.assertNotIn("box", self.hub.remote)
+            self.assertFalse((self.root / ".cache" / "hyperade" / "agent").exists())
+            calls = self.calls()[before_add:]
+            self.assertEqual(sum("StrictHostKeyChecking=accept-new" in argv for argv in calls), 1)
+            for argv in calls:
+                self.assertEqual(argv[argv.index("--") + 1], "unknown")
+                if "-L" in argv:
+                    self.assertRegex(argv[argv.index("-L") + 1], r"^127\.0\.0\.1:\d+:127\.0\.0\.1:\d+$")
+                    for key in ("ExitOnForwardFailure=yes", "ServerAliveInterval=15", "ServerAliveCountMax=3"):
+                        self.assertIn(key, argv)
+                if "--ephemeral-peer" in argv:
+                    self.assertEqual(argv[argv.index("--ephemeral-peer") + 1], format_public_key(self.hub.public))
+                    self.assertEqual(argv[argv.index("--parent-stdin-grace") + 1], "120")
+
+    def test_drop_restarts_tunnel_close_and_private_restore(self):
+        node_id = self.manager.connect({"host": "worker", "name": "Worker"})["id"]
+        original = self.hub.remote[node_id]
+        children = tuple(self.manager._children)
+        tunnel, = [p for p in children if "-L" in p.args]
+        tunnel.terminate()
+        self.assertTrue(wait_until(lambda: node_id in self.hub.remote and self.hub.remote[node_id] is not original))
+        self.assertTrue(all(child.poll() is not None for child in children))
+        current = tuple(self.manager._children)
+        self.manager.close()
+        self.assertTrue(all(child.poll() is not None for child in current))
+        self.assertFalse(self.manager._workers)
+        self.assertNotIn(node_id, self.hub.remote)
+        self.assertTrue(self.manager.path.exists())
+        self.hub.ssh_nodes = ssh.SshNodeManager(self.hub, ssh_bin=self.manager.ssh_bin)
+        self.hub.ssh_nodes.restore()
+        self.assertTrue(wait_until(lambda: node_id in self.hub.remote))
+        self.hub.ssh_nodes.remove(node_id)
+        self.assertTrue(list(self.root.glob(".cache/hyperade/agent/*.pyz")))
+
+    def test_backoff_caps_and_is_cancellable(self):
+        # Exercise the supervisor's retry policy without sleeping for a minute.
+        link = ssh._Link(HOST, True)
+        with patch.object(self.manager, "_serve", side_effect=OSError), \
+                patch.object(link.stop, "wait", side_effect=[False] * 4 + [True]) as wait:
+            self.manager._supervise(link, False)
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [2, 5, 15, 30, 30])
+        write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [dict(HOST, host="old")]}).encode())
+        self.manager.restore()
+        self.assertTrue(self.manager._links["box"].ready.wait(5))
+        self.assertEqual(self.manager._links["box"].error, "remote_python_too_old")
+        self.manager.remove("box")
+        self.assertFalse(self.manager._workers)
+
+    def test_tunnel_and_demo_cannot_manage_any_ssh_route(self):
+        public = "mobile.example.test"
+        routes = (("GET", ""), ("POST", ""), ("GET", "/config-hosts"), ("POST", "/probe"),
+                  ("POST", "/box/reconnect"), ("DELETE", "/box"), ("DELETE", "/box?cleanup_remote=1"))
+        with running(GatewayServer((IP, 0), self.hub, token=TOKEN)) as primary, \
+                running(primary.tunnel_listener(0, public, Mock())) as tunnel:
+            for method, suffix in routes:
+                with self.subTest(method=method, suffix=suffix):
+                    body = HOST if method == "POST" else None
+                    status, _, raw = request(tunnel.server_port, method, API + suffix, body, {"Host": public})
+                    self.assertEqual((status, json.loads(raw)), (403, {"error": "local_setup_only"}))
+            self.hub.toggle_demo(True)
+            for method, suffix in routes:
+                with self.subTest(method=method, suffix=suffix):
+                    body = HOST if method == "POST" else None
+                    self.assertEqual(request(primary.server_port, method, API + suffix, body)[0], 409)
+            self.assertFalse((self.root / "argv").exists())
