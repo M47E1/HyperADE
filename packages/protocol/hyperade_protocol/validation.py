@@ -118,7 +118,12 @@ def validate_adapter_id(value: object) -> str:
     return _text(value, "adapter ID", _NODE_ID)
 
 
-_HANDOFF_REMOTE = re.compile(r"(?![~/]|[a-z]:/|file:)(?!.*?/(?:users|home|root)/)[^\\@?#%\s\x00-\x1f]*", re.I)
+_HANDOFF_REMOTE = re.compile(
+    r"(?!.*[\\@?#%\s\x00-\x1f])(?!.*?/(?i:users|home|root)/)"
+    r"(?:redacted:[0-9a-f]{64}"
+    r"|(?:https?|ssh|git)://(?:\[[0-9a-fA-F:.]+\]|[^:/\[\]]+)(?::[0-9]+)?(?:/.*)?"
+    r"|(?!(?i:[a-z]|file|redacted):)(?![.~-])[^/:]+:(?!//).+)?"
+)
 
 
 def validate_handoff_remote(value: object) -> str:

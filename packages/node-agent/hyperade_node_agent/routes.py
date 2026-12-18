@@ -7,7 +7,9 @@ from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox import ArtifactMissing
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
 from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
-from hyperade_ops_dx.task_handoff import HandoffError, MAX_HANDOFF_REQUEST_BYTES, decode_handoff_request
+from hyperade_ops_dx.task_handoff import (
+    HandoffError, MAX_HANDOFF_REQUEST_BYTES, apply_handoff, decode_handoff_request, prepare_handoff,
+)
 from hyperade_protocol import decode_json, encode_json, validate_adapter_id, validate_node_id, validate_turn_seq
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, validate_ext_id
 from hyperade_protocol.extensions import extension_query, extension_subpath
@@ -215,7 +217,8 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
             case "POST", ["handoff", ("prepare" | "apply") as action]:
                 try:
                     args = decode_handoff_request(action, body or b"")
-                    result = _git_reply(200, app.task_handoff, action, args)
+                    operation = prepare_handoff if action == "prepare" else apply_handoff
+                    result = _git_reply(200, operation, app, args)
                     if len(result[2]) > MAX_HANDOFF_REQUEST_BYTES:
                         return json_reply(413, {"error": "payload_too_large"})
                     return result

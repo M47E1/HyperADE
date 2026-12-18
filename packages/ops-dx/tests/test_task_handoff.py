@@ -1,5 +1,6 @@
 """Task handoff contract, isolated Git checkouts and real loopback transports."""
 
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
@@ -8,12 +9,13 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from hyperade_adapter_base import EventHub
+from hyperade_adapter_base import AdapterError, EventHub
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
+from hyperade_git_ops.runner import Git
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
 from hyperade_hub_gateway.remote import RemoteNode
@@ -21,7 +23,7 @@ from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_node_agent import NodeApp, NodeServer
 from hyperade_ops_dx.task_handoff import (
-    HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES, build_relay_prompt,
+    HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES, _patch_checkout, build_relay_prompt,
     inspect_patch_paths, redact_handoff, sanitize_repo_remote, verify_patch,
 )
 from hyperade_protocol import encode_json, validate_handoff
@@ -43,11 +45,12 @@ def record():
 
 
 class Contract(unittest.TestCase):
+    schema = json.loads((Path(__file__).resolve().parents[2] / "protocol/schemas/handoff.schema.json").read_bytes())
+
     def test_strict_closed_schema(self):
         row = record()
-        schema = json.loads((Path(__file__).resolve().parents[2] / "protocol/schemas/handoff.schema.json").read_bytes())
-        self.assertEqual(set(schema["required"]), row.keys())
-        self.assertEqual(schema["properties"]["patch_bytes"]["maximum"], MAX_HANDOFF_PATCH_BYTES)
+        self.assertEqual(set(self.schema["required"]), row.keys())
+        self.assertEqual(self.schema["properties"]["patch_bytes"]["maximum"], MAX_HANDOFF_PATCH_BYTES)
         self.assertEqual(validate_handoff(row), row)
         repo, source = row["repo_ref"], row["source_summary"]
         bad = [dict(env={}), dict(logs=[]), dict(unknown=0), dict(handoff_id="../x"), dict(schema_version=True),
@@ -86,6 +89,24 @@ class Contract(unittest.TestCase):
         self.assertEqual(sanitize_repo_remote("ssh://git@code.test/team"), "ssh://code.test/team")
         self.assertEqual(sanitize_repo_remote("user@code.test:org/r"), "code.test:org/r")
 
+    def test_remote_allowlist_matches_schema(self):
+        pattern = self.schema["properties"]["repo_ref"]["properties"]["remote"]["pattern"]
+        row = record()
+        for remote in ("", "redacted:" + "a" * 64, ORIGIN, "http://host:80", "git://host/repo",
+                       "ssh://host:2222/path", "code.test:org/repo"):
+            row["repo_ref"]["remote"] = remote
+            self.assertEqual(sanitize_repo_remote(remote), remote)
+            self.assertRegex(validate_handoff(row)["repo_ref"]["remote"], pattern)
+        for remote in ("../internal/project.git", "./repo", "repo", "dir/repo", "dir/repo:path", "C:repo",
+                       "C:/repo", WIN_HOME, "file:///repo", "ftp://host/repo", "ssh:///repo", "https://",
+                       "redacted:bad", ".host:r", "-host:r", "~host:r", "two hosts:r", r"dir\host:r"):
+            with self.subTest(remote=remote):
+                row["repo_ref"]["remote"] = remote
+                self.assertNotRegex(remote, pattern)
+                with self.assertRaises(ValueError):
+                    validate_handoff(row)
+                self.assertRegex(sanitize_repo_remote(remote), r"^redacted:[0-9a-f]{64}$")
+
     def test_patch_headers_and_modes(self):
         self.assertEqual(inspect_patch_paths("diff --git a/a b/a\n--- /dev/null\n+++ b/a\n"), ["a"])
         self.assertEqual(inspect_patch_paths(
@@ -99,9 +120,32 @@ class Contract(unittest.TestCase):
                 with self.subTest(header=header), self.assertRaises(HandoffError) as error:
                     inspect_patch_paths(header + "\n")
                 self.assertEqual((error.exception.status, error.exception.code), (400, "sensitive_patch_file"))
-        for header in ('+++ "b/\\056env"', "new file mode 120000", "index abc..def 160000"):
-            with self.assertRaises(HandoffError):
+
+    def test_only_regular_text_file_changes(self):
+        for header in ('+++ "b/\\056env"', "rename old a", "rename new b", "rename from a", "rename to b",
+                       "copy from a", "copy to b", "similarity index 100%", "dissimilarity index 80%"):
+            with self.subTest(header=header), self.assertRaises(HandoffError) as error:
                 inspect_patch_paths(header)
+            self.assertEqual(error.exception.code, "sensitive_patch_file")
+        self.assertEqual(inspect_patch_paths("index abc..def"), [])
+        for field in ("new file mode", "deleted file mode", "old mode", "new mode", "index abc..def"):
+            for mode in ("100644", "100755"):
+                self.assertEqual(inspect_patch_paths(f"{field} {mode}"), [])
+            for mode in ("120777", "120000", "160000", "0100644", "100600"):
+                with self.subTest(field=field, mode=mode), self.assertRaises(HandoffError):
+                    inspect_patch_paths(f"{field} {mode}")
+        for header in ("Binary files a/a and b/a differ", "Files a/a and b/a differ", "GIT binary patch"):
+            with self.subTest(header=header), self.assertRaises(HandoffError) as error:
+                inspect_patch_paths(header)
+            self.assertEqual(error.exception.code, "invalid_request")
+
+    def test_binary_numstat_is_rejected_before_checkout(self):
+        git = Mock()
+        for counts in (b"-\t-", b"1\t-", b"-\t1"):
+            git._write.return_value = counts + b"\tfile\0"
+            with self.assertRaises(HandoffError) as error, _patch_checkout(git, b"diff", ["file"]):
+                self.fail("unexpected checkout")
+            self.assertEqual((error.exception.status, error.exception.code), (400, "invalid_request"))
 
     def test_verify_utf8_size_and_absence(self):
         raw = "é\n".encode()
@@ -234,6 +278,16 @@ class TaskRelay(unittest.TestCase):
         self.assertTrue(self.call("apply", args | dict(allow_base_mismatch=True))["warnings"])
         self.assertEqual((self.dst / self.name).read_bytes(), (self.src / self.name).read_bytes())
 
+    def test_relative_origin_is_private_and_relative_to_checkout(self):
+        relative = "../internal/project.git"
+        for path in (self.src, self.dst):
+            self.git(path, "remote", "set-url", "origin", relative)
+        args = self.prepare()
+        origin = args["handoff"]["repo_ref"]["remote"]
+        self.assertEqual(origin, "redacted:" + sha256(str((self.src / relative).resolve()).encode()).hexdigest())
+        self.assertNotEqual(origin, sanitize_repo_remote(relative, self.dst / "nested"))
+        self.call("apply", args)
+
     def test_sensitive_on_export_and_on_validly_hashed_import(self):
         args = self.prepare()
         (self.src / ".env.local").write_bytes(b"private")
@@ -263,6 +317,29 @@ class TaskRelay(unittest.TestCase):
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
         self.assertFalse(self.target._adapter("target").turns)
 
+    def test_unbound_starts_and_handoff_preparation_exclude_each_other(self):
+        args = self.prepare()
+        codex = FakeAdapter("codex", self.dst)
+        self.target._attach("codex", codex)
+
+        def unbound(req):
+            self.assertEqual(self.call("apply", args, 409)["error"], "thread_busy")
+            self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
+            return {"accepted": False}
+
+        def prepared(req):
+            with self.assertRaises(AdapterError) as error:
+                self.target.start_turn("codex", {"prompt": "other"})
+            self.assertEqual(error.exception.code, "thread_busy")
+            return {"accepted": True, "thread_id": "new"}
+
+        with patch.object(codex, "start_turn", unbound):
+            self.target.start_turn("codex", {"prompt": "first"})
+        with patch.object(self.target._adapter("target"), "start_turn", prepared):
+            self.call("apply", args)
+        self.assertFalse(self.target._checkpoint_writes)
+        self.assertEqual([run.root for run in self.target._checkpoint_turns], [self.dst])
+
     def test_oversized_git_output_is_not_truncated_and_exported(self):
         (self.src / self.name).write_bytes(b"x" * MAX_HANDOFF_PATCH_BYTES)
         self.assertEqual(self.call("prepare", PREPARE, 413)["error"], "git_output_limit")
@@ -279,6 +356,49 @@ class TaskRelay(unittest.TestCase):
         self.assertEqual(target.turns[0].workspace_id, result["workspace_id"])
         self.assertEqual((Path(result["workspace_id"]) / self.name).read_bytes(), (self.src / self.name).read_bytes())
         self.assertEqual((self.dst / self.name).read_bytes(), b"before\n")
+
+    def test_dirty_worktree_cleanup_does_not_mask_rejected_turn(self):
+        args = self.prepare() | dict(use_worktree=True)
+        target = self.target._adapter("target")
+
+        def reject(req):
+            (Path(req.workspace_id) / "user.txt").write_bytes(b"keep")
+            return {"accepted": False}
+
+        with patch.object(target, "start_turn", reject), self.assertLogs("hyperade_ops_dx.task_handoff", "WARNING"):
+            self.assertEqual(self.call("apply", args, 409)["error"], "turn_rejected")
+        self.assertEqual((Path(target.extra()[0]["path"]) / "user.txt").read_bytes(), b"keep")
+
+    def test_concurrent_edit_between_check_and_apply_survives_git_failure(self):
+        args = self.prepare()
+        write = Git._write
+
+        def race(git, argv, *a, **kw):
+            if argv[0] == "apply" and "--check" not in argv and "--numstat" not in argv:
+                (self.dst / self.name).write_bytes(b"mine\n")
+            return write(git, argv, *a, **kw)
+
+        with patch.object(Git, "_write", race):
+            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+        self.assertEqual((self.dst / self.name).read_bytes(), b"mine\n")
+        self.assertFalse(self.target._adapter("target").turns)
+
+    def test_rollback_preserves_concurrent_edits_and_undoes_other_files(self):
+        for name in ("new", "untouched"):
+            (self.src / name).write_bytes(b"new\n")
+        self.git(self.src, "add", "--", "new", "untouched")
+        args = self.prepare()
+
+        def reject(req):
+            for name in (self.name, "new"):
+                (self.dst / name).write_bytes(b"edited\n")
+            return {"accepted": False}
+
+        with patch.object(self.target._adapter("target"), "start_turn", reject):
+            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+        for name in (self.name, "new"):
+            self.assertEqual((self.dst / name).read_bytes(), b"edited\n")
+        self.assertFalse((self.dst / "untouched").exists())
 
     def test_conflict_and_rejected_start_preserve_existing_edits(self):
         (self.src / "sub").mkdir()
@@ -353,6 +473,49 @@ class TaskRelay(unittest.TestCase):
         hub.toggle_demo(True)
         for action in ("handoff/apply", "handoff/prepare"):
             self.http(action, {}, 403)
+
+    def test_patch_over_limit_inside_valid_envelope_returns_413_before_schema(self):
+        self.hub()
+        size = MAX_HANDOFF_PATCH_BYTES + 1
+        row = record() | dict(patch_sha256="a" * 64, patch_bytes=size)
+        args = TARGET | dict(handoff=row, patch="é" * (size // 2) + "x")
+        request = args | dict(target_node_id="target")
+        self.assertLess(len(encode_json(request)), MAX_HANDOFF_REQUEST_BYTES)
+        self.assertEqual(self.call("apply", args, 413)["error"], "patch_too_large")
+        self.assertEqual(self.http("handoff/apply", request, 413)["error"], "patch_too_large")
+
+    def test_demo_transition_waits_for_dispatch_without_holding_hub_lock(self):
+        hub = self.hub()
+        args = PREPARE | dict(node_id="target", adapter_id="target", include_patch=False)
+        entered, release, toggling, done = Event(), Event(), Event(), Event()
+        request = hub.local.request
+
+        def dispatch(*a):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            self.assertFalse(hub.demo_mode)
+            return request(*a)
+
+        def toggle():
+            toggling.set()
+            hub.toggle_demo(True)
+            done.set()
+
+        with patch.object(hub.local, "request", dispatch), ThreadPoolExecutor(2) as pool:
+            post = pool.submit(self.http, "handoff/prepare", args, 200)
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(hub.lock.acquire(timeout=1))
+                hub.lock.release()
+                change = pool.submit(toggle)
+                self.assertTrue(toggling.wait(5))
+                self.assertFalse(done.wait(0.1))
+            finally:
+                release.set()
+            post.result(10)
+            change.result(10)
+        self.assertTrue(hub.demo_mode)
+        self.http("handoff/prepare", args, 403)
 
     def test_signed_remote_prepare_and_large_apply(self):
         hub = self.hub()

@@ -32,7 +32,6 @@ from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
-from hyperade_ops_dx.task_handoff import apply_handoff, prepare_handoff
 
 from . import __version__
 from .agents import AgentManagement, _has_probe, read_agent_config
@@ -670,9 +669,6 @@ class NodeApp(AgentManagement):
                 break
         raise AdapterError(404, "not_found", "Workspace not found")
 
-    def task_handoff(self, action, payload):
-        return {"prepare": prepare_handoff, "apply": apply_handoff}[action](self, payload)
-
     def git_summary(self, adapter_id, workspace_id):
         row, path = self._git_workspace(adapter_id, workspace_id)
         try:
@@ -836,17 +832,18 @@ class NodeApp(AgentManagement):
             return None
         return self._git_workspace(adapter.id, saved, by_path=True)
 
-    def _claim_workspaces(self, roots, turn=None):
+    def _claim_workspaces(self, roots, turn=None, *, prepare=False):
         def overlaps(path):
             return any(root.is_relative_to(path) or path.is_relative_to(root) for root in roots)
 
         busy = AdapterError(409, "thread_busy", "Workspace has an active turn")
+        writing = turn is None or prepare
         roots = set(roots) - {None}
         while True:
             with self._checkpoint_lock:
                 # A primary checkout can contain the node's entire worktree directory.
                 roots = {root for root in roots if roots.isdisjoint(root.parents)}
-                if (not turn and self._unbound_starts) or any(map(overlaps, self._checkpoint_writes)):
+                if (writing and self._unbound_starts) or any(map(overlaps, self._checkpoint_writes)):
                     raise busy
                 for active in self._checkpoint_turns:
                     if overlaps(active.root) or turn and turn.key and turn.key == active.key:
@@ -854,7 +851,7 @@ class NodeApp(AgentManagement):
                 else:
                     if turn:
                         self._checkpoint_turns.add(turn)
-                    else:
+                    if writing:
                         self._checkpoint_writes.update(roots)
                     return roots
                 pending = active.finishing
@@ -962,7 +959,8 @@ class NodeApp(AgentManagement):
         _, root = workspace
         run = _CheckpointTurn(adapter, root, self._turn_key(adapter, req.thread_id))
         with run.lock:
-            self._claim_workspaces((root,), run)
+            # Reserve both leases so early terminal events still see the turn.
+            self._claim_workspaces((root,), run, prepare=bool(prepare_workspace))
             try:
                 with prepare_workspace(root) if prepare_workspace else nullcontext():
                     if (root / ".git").exists():
@@ -979,6 +977,11 @@ class NodeApp(AgentManagement):
                 with self._checkpoint_lock:
                     self._checkpoint_turns.remove(run)
                 raise
+            finally:
+                if prepare_workspace:
+                    # Downgrade only after preparation (including rollback) exits.
+                    with self._checkpoint_lock:
+                        self._checkpoint_writes.remove(root)
             if not run.key or result.get("accepted") is False:
                 with self._checkpoint_lock:
                     self._checkpoint_turns.remove(run)

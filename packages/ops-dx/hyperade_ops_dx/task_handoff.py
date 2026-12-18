@@ -1,8 +1,9 @@
 """Versioned, text-only task relay. Never export a transcript or rewrite patch bytes."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,6 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from urllib.parse import urlsplit, urlunsplit
 
 from hyperade_adapter_base import utc_now
-from hyperade_adapter_base.blocks import redact
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import is_plain_local
 from hyperade_ops_dx.export_thread import _ARTIFACT, _redact
@@ -33,36 +33,43 @@ _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\
 
 
 class HandoffError(Exception):
-    def __init__(self, status, code, message, **details):
+    def __init__(self, status, code, message):
         super().__init__(message)
-        self.status, self.code, self.message, self.details = status, code, message, details
+        self.status, self.code, self.message = status, code, message
 
 
 def _clean(text):
     text = _NODE_ARTIFACT.sub("[attachment]", _ARTIFACT.sub("[attachment]", text))
-    return redact(_redact(text))
+    return _redact(text)
 
 
-def sanitize_repo_remote(remote: str) -> str:
+def sanitize_repo_remote(remote: str, root=None) -> str:
     """Keep a comparable, credential-free origin; never send a local filesystem path."""
     value = remote.strip()
     try:
         if "://" in value:
             url = urlsplit(value)
-            value = urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", ""))
+            if url.hostname:
+                value = urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", ""))
         else:
             # Git also accepts the scp-like user@host:path spelling.
-            value = re.sub(r"^[^/@\s]+@(?=[^/]+:)", "", value)
+            value = re.sub(r"^[^/@:\\\s]+@(?=[^/\\\s]+:)", "", value)
         if _clean(value) == value:
             return validate_handoff_remote(value)
     except ValueError:
         pass
-    # Distinct private origins must not all compare equal to "no origin".
+    # Resolve relative origins against their checkout, never the node's cwd.
+    if root is not None and "://" not in value:
+        value = os.path.abspath(os.path.join(root, value))
     return "redacted:" + sha256(value.encode()).hexdigest()
 
 
 def _unsafe():
     return HandoffError(400, "sensitive_patch_file", "Patch contains a sensitive or unsafe path")
+
+
+def _binary_patch():
+    return HandoffError(400, "invalid_request", "Only UTF-8 text patches are supported")
 
 
 def _check_name(name):
@@ -99,23 +106,27 @@ def inspect_patch_paths(patch: str) -> list[str]:
     """Read both sides, including mode-only changes. Never interpret shell escapes."""
     paths = {}
 
-    def add(name, *, prefixed=True):
+    def add(name):
         if name.startswith('"') and name.endswith('"'):
             name = name[1:-1]
         # C-escaped names (including octal-encoded traversal) fail closed. Our
         # own Git invocation emits UTF-8 and always uses the a/ and b/ prefixes.
-        if prefixed and name.startswith(("a/", "b/")):
+        if name.startswith(("a/", "b/")):
             name = name[2:]
         paths[_check_name(name)] = None
 
     if "\0" in patch:
-        raise HandoffError(400, "invalid_request", "Only UTF-8 text patches are supported")
+        raise _binary_patch()
     for line in _headers(patch):
-        if re.match(r"(?:new file mode|deleted file mode|old mode|new mode|index \S+)\s+0*(?:120000|160000)", line):
+        # Export uses --no-renames. Git's numstat would omit the source path.
+        if re.match(r"(?:rename|copy|(?:dis)?similarity\s+index)\b", line):
             raise _unsafe()
-        if line == "GIT binary patch" or line.startswith("Binary files ") and line.endswith(" differ"):
-            raise HandoffError(400, "invalid_request", "Only UTF-8 text patches are supported")
-        match = re.fullmatch(r"(diff --git|---|\+\+\+|(?:copy|rename) (?:from|to))[ \t]+(.*)", line)
+        mode = re.match(r"(?:(?:new file|deleted file|old|new) mode\b|index\s+\S+(?=\s))\s*(.*)", line)
+        if mode and mode[1] not in ("100644", "100755"):
+            raise _unsafe()
+        if line == "GIT binary patch" or line.startswith(("Binary files ", "Files ")) and line.endswith(" differ"):
+            raise _binary_patch()
+        match = re.fullmatch(r"(diff --git|---|\+\+\+)[ \t]+(.*)", line)
         if not match:
             continue
         header, value = match.groups()
@@ -132,12 +143,10 @@ def inspect_patch_paths(patch: str) -> list[str]:
                 raise _unsafe()
             for name in pair:
                 add(name)
-        elif header in ("---", "+++"):
+        else:
             name = value.partition("\t")[0]
             if name != "/dev/null":
                 add(name)
-        else:
-            add(value, prefixed=False)
     return list(paths)
 
 
@@ -150,7 +159,7 @@ def _patch_bytes(patch):
     return raw
 
 
-def _inspect(handoff, patch):
+def _inspect(handoff, patch, root=None):
     warnings = []
 
     def field(key, text, clean=_clean):
@@ -160,7 +169,8 @@ def _inspect(handoff, patch):
         return result
 
     repo = handoff["repo_ref"]
-    clean = dict(handoff, repo_ref=dict(repo, remote=field("repo_ref.remote", repo["remote"], sanitize_repo_remote)))
+    remote = field("repo_ref.remote", repo["remote"], lambda value: sanitize_repo_remote(value, root))
+    clean = dict(handoff, repo_ref=dict(repo, remote=remote))
     validate_handoff(clean)
     clean["repo_ref"]["branch"] = field("repo_ref.branch", repo["branch"])
     clean["next_step"] = field("next_step", handoff["next_step"])
@@ -174,10 +184,10 @@ def _inspect(handoff, patch):
     return validate_handoff(clean), paths, warnings
 
 
-def redact_handoff(handoff: dict, patch: str | None = None) -> tuple[dict, str | None, list[str]]:
+def redact_handoff(handoff: dict, patch: str | None = None, *, root=None) -> tuple[dict, str | None, list[str]]:
     if patch is not None:
         _patch_bytes(patch)
-    clean, _, warnings = _inspect(handoff, patch)
+    clean, _, warnings = _inspect(handoff, patch, root)
     return clean, patch, warnings
 
 
@@ -222,10 +232,11 @@ def decode_handoff_request(action, body, *, hub=False):
             raise ValueError("Invalid handoff identifier")
     if prepare:
         validate_handoff_text(args)
-    elif hub:
-        validate_handoff(args["handoff"])
-        if args.get("patch") is not None and not isinstance(args["patch"], str):
-            raise ValueError("Invalid patch")
+    else:
+        if args.get("patch") is not None:
+            _patch_bytes(args["patch"])
+        if hub:
+            validate_handoff(args["handoff"])
     return args
 
 
@@ -288,8 +299,18 @@ def prepare_handoff(app, args):
                    done_items=args["done_items"], next_step=args["next_step"],
                    open_questions=args.get("open_questions", []), constraints=args.get("constraints", []),
                    source_summary=dict(adapter_id=aid, turn_count=turns))
-    clean, patch, warnings = redact_handoff(handoff, raw.decode() if raw else None)
+    clean, patch, warnings = redact_handoff(handoff, raw.decode() if raw else None, root=root)
     return dict(handoff=clean, patch=patch, warnings=warnings)
+
+
+def _file_sha256(path):
+    if path is None:
+        return None
+    digest = sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(1 << 20):
+            digest.update(chunk)
+    return digest.digest()
 
 
 @contextmanager
@@ -305,39 +326,65 @@ def _patch_checkout(git, raw, paths):
         # Git's own parser must agree with our headers. Do not let Git read
         # or overwrite a link, or let a fake header select a rollback file.
         stats = git._write((*args, "--numstat", "-z", "--"), stdin=stream)
-        actual = {row.split("\t", 2)[-1] for row in stats.decode().split("\0") if row}
+        actual = set()
+        for row in filter(None, stats.decode().split("\0")):
+            added, deleted, name = row.split("\t", 2)
+            if "-" in (added, deleted):
+                raise _binary_patch()
+            actual.add(name)
         if not actual or actual != set(paths):
             raise _unsafe()
-        for name in paths:
-            _local_file(git.root, name)
-        stream.seek(0)
-        git._write((*args, "--check", "--"), stdin=stream)
         copies, missing = {}, set()
         for i, name in enumerate(paths):
             target = git.root / name
             if _local_file(git.root, name):
-                copies[target] = shutil.copy2(target, Path(folder) / str(i))
+                backup = shutil.copy2(target, Path(folder) / str(i))
             else:
-                copies[target] = None
+                backup = None
                 for parent in target.parents:
                     if parent.exists():
                         break
                     missing.add(parent)
-        stream.seek(0)
+            copies[name] = backup, _file_sha256(backup)
+        applied, after = False, {}
         try:
+            stream.seek(0)
+            git._write((*args, "--check", "--"), stdin=stream)
+            stream.seek(0)
             git._write((*args, "--"), stdin=stream)
+            applied = True
+            # An unreadable target must not prevent rollback of the other files.
+            for name in paths:
+                with suppress(HandoffError, OSError):
+                    after[name] = _file_sha256(_local_file(git.root, name))
+            if len(after) != len(copies):
+                raise HandoffError(409, "conflict", "Could not verify all patched files")
             yield
         except BaseException:
-            for target, backup in copies.items():
-                _local_file(git.root, target.relative_to(git.root).as_posix())
-                if backup is None:
-                    target.unlink(missing_ok=True)
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(backup, target)
-            for parent in sorted(missing, key=lambda p: len(p.parts), reverse=True):
-                if parent.is_dir() and not any(parent.iterdir()):
-                    parent.rmdir()
+            conflict = False
+            for name, (backup, before) in copies.items():
+                target = git.root / name
+                try:
+                    current = _file_sha256(_local_file(git.root, name))
+                    if not applied:
+                        # A failed Git invocation owns no changes we can safely undo.
+                        conflict |= current != before
+                    elif name not in after or current != after[name]:
+                        conflict = True
+                    elif backup is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(backup, target)
+                except (HandoffError, OSError):
+                    conflict = True
+            if applied:
+                for parent in sorted(missing, key=lambda p: len(p.parts), reverse=True):
+                    with suppress(OSError):
+                        if is_plain_local(parent):
+                            parent.rmdir()  # Only empty directories.
+            if conflict:
+                raise HandoffError(409, "conflict", "Workspace changed during handoff; rollback incomplete") from None
             raise
 
 
@@ -351,8 +398,8 @@ def apply_handoff(app, args):
     _, root = app._git_workspace(aid, wid)
     _, repo = _repository(root)
     expected = handoff["repo_ref"]
-    mismatch = (repo["base_commit"] != expected["base_commit"]
-                or sanitize_repo_remote(repo["remote"]) != expected["remote"])
+    origin = sanitize_repo_remote(repo["remote"], root)
+    mismatch = repo["base_commit"] != expected["base_commit"] or origin != expected["remote"]
     if mismatch and not args.get("allow_base_mismatch"):
         raise HandoffError(409, "repo_ref_mismatch", "Workspace origin or HEAD differs from the handoff")
     clean, paths, warnings = _inspect(handoff, patch)
@@ -366,7 +413,7 @@ def apply_handoff(app, args):
             raise HandoffError(409, "repo_ref_mismatch", "Workspace changed during handoff")
         git, current = _repository(actual)
         if (current["base_commit"] != repo["base_commit"]
-                or sanitize_repo_remote(current["remote"]) != sanitize_repo_remote(repo["remote"])):
+                or sanitize_repo_remote(current["remote"], actual) != origin):
             raise HandoffError(409, "repo_ref_mismatch", "Workspace changed during handoff")
         return _patch_checkout(git, raw, paths)
 
@@ -380,7 +427,10 @@ def apply_handoff(app, args):
     except BaseException:
         if created:
             # Never force deletion: a concurrent local change must survive.
-            app.worktrees(aid, wid, "delete", task_id=task, delete_branch=True)
+            try:
+                app.worktrees(aid, wid, "delete", task_id=task, delete_branch=True)
+            except Exception:
+                logging.getLogger(__name__).warning("Could not remove the failed handoff worktree")
         raise
     result = dict(handoff_id=clean["handoff_id"], workspace_id=target, thread_id=turn["thread_id"], warnings=warnings)
     if created:

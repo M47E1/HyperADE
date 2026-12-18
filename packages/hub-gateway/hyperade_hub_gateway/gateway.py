@@ -293,6 +293,7 @@ class Gateway(SetupOnboarding):
         self.log = EventLog()
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
+        self._handoff_guard = Lock()
         self._closing = False
         self.demo_mode, self.discover, self.pair = demo, discover, pair
         self._lan_source_ip = lan_source_ip
@@ -1073,7 +1074,7 @@ class Gateway(SetupOnboarding):
                 self._mesh_changed()
 
     def toggle_demo(self, enabled):
-        with self._setup_lock, self.pair_lock, self.lock:
+        with self._handoff_guard, self._setup_lock, self.pair_lock, self.lock:
             if enabled != self.demo_mode:
                 if not enabled:
                     pending = self._real()
@@ -1095,6 +1096,20 @@ class Gateway(SetupOnboarding):
                     self._restore_mobile()
                     self._restore_cloudflare()
                     self._start_reconciliation(pending)
+
+    @contextmanager
+    def handoff_scope(self, node_id, adapter_id):
+        # Dispatch cannot be cancelled once sent. Block mode changes, not
+        # registry access or setup, for the duration of the node request.
+        with self._handoff_guard:
+            with self.lock:
+                if self.demo_mode:
+                    raise AdapterError(403, "forbidden", "Handoff is disabled in demo mode")
+                node = self._node(node_id, False)
+            if (node is None or isinstance(node, EphemeralNode)
+                    or isinstance(node, RemoteNode) and adapter_id not in node.adapters):
+                raise AdapterError(404, "not_found", "Unknown handoff target")
+            yield node
 
     @contextmanager
     def agent_setup_scope(self, *, write=False):

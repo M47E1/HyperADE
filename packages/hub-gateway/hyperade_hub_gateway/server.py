@@ -28,7 +28,7 @@ from hyperade_loopback_auth import (
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_ops_dx.export_thread import export_thread
-from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS, decode_handoff_request
+from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS, HandoffError, decode_handoff_request
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
@@ -559,7 +559,7 @@ class Handler(BaseHTTPRequestHandler):
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
-        except (AdapterError, DropError) as exc:
+        except (AdapterError, DropError, HandoffError) as exc:
             return self._deny(exc.status, getattr(exc, "code", "invalid_drop"))
         except (ValueError, ParseError, CookieError):
             return self._deny(400, "invalid_request")
@@ -738,16 +738,11 @@ class Handler(BaseHTTPRequestHandler):
             self._require_json()
             args = decode_handoff_request(action, raw, hub=True)
             node_id = args.pop("node_id" if action == "prepare" else "target_node_id")
-            with hub.lock:
-                if hub.demo_mode:
-                    return self._deny(403, "forbidden")
-                node = hub._node(node_id, False)
-            if (node is None or isinstance(node, EphemeralNode)
-                    or isinstance(node, RemoteNode) and args["adapter_id"] not in node.adapters):
-                return self._deny(404, "not_found")
             body = encode_json(args)
             headers = {"Content-Type": "application/json", "Content-Length": str(len(body))}
-            return self._send(node.request(method, PREFIX + "/handoff/" + action, headers, body))
+            with hub.handoff_scope(node_id, args["adapter_id"]) as node:
+                result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
+            return self._send(result)
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:
                 raise ValueError("Unexpected Drop handoff query")
