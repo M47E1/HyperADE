@@ -9,6 +9,7 @@ from pathlib import Path
 from threading import Event, RLock
 
 from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base.discovery import running_wsl_distros
 from hyperade_mesh_auth import parse_public_key
 from hyperade_ops_dx.firewall import probe_firewall
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
@@ -181,6 +182,12 @@ class SetupOnboarding:
     def setup_state(self):
         with self._setup_lock:
             self._live_setup()
+        running = running_wsl_distros()
+        return dict(self._setup_snapshot(), wsl_running=running)
+
+    def _setup_snapshot(self):
+        with self._setup_lock:
+            self._live_setup()
             app = self.local.app if isinstance(self.local, EmbeddedNode) else None
             return {**(app.setup_state() if app else {"diagnostics": [], "custom_acp": [], "adapter_paths": {}}),
                     "ext_dirs": list(self._setup["ext_dirs"]),
@@ -238,7 +245,7 @@ class SetupOnboarding:
             self._live_setup()
             if cancel.is_set():
                 raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
-            state = self.setup_state()
+            state = self._setup_snapshot()
             return dict(state, **result)
 
     def setup_ext_dirs(self, payload):
@@ -262,7 +269,7 @@ class SetupOnboarding:
             if updated != paths:
                 self._save_setup(ext_dirs=updated)
                 self._reload_extensions_locked()
-            return self.setup_state()
+            return self._setup_snapshot()
 
     def _tail_ip(self):
         found = self.discover_nodes().get("self") or {}

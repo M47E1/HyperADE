@@ -1,14 +1,43 @@
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from hyperade_adapter_base.discovery import cli_fallbacks, find_cli, launch_executable, plain_executable
+from hyperade_adapter_base.discovery import (
+    cli_fallbacks, find_cli, launch_executable, plain_executable, running_wsl_distros,
+)
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_wsl_running_only_utf16le_and_utf8(self):
+        text = "Ubuntu-24.04\r\n\r\n测试 Linux \r\n"
+        wide = text.encode("utf-16-le")
+        for raw in (wide, b"\xff\xfe" + wide + b"\0\0", text.encode("utf-8-sig"),
+                    text.replace("\r", "\0\r").encode()):
+            with self.subTest(raw=raw), patch("os.name", "nt"), \
+                    patch("subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=raw)) as run:
+                self.assertEqual(running_wsl_distros(), ["Ubuntu-24.04", "测试 Linux"])
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args, (["wsl.exe", "--list", "--quiet", "--running"],))
+                self.assertIs(run.call_args.kwargs["shell"], False)
+                self.assertEqual(run.call_args.kwargs["timeout"], 3)
+                self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
+    def test_wsl_unavailable_never_retries_or_enters_a_distro(self):
+        with patch("os.name", "posix"), patch("subprocess.run") as run:
+            self.assertEqual(running_wsl_distros(), [])
+            run.assert_not_called()
+        for result in (FileNotFoundError(), subprocess.TimeoutExpired("wsl.exe", 3),
+                       SimpleNamespace(returncode=1, stdout=b"not installed"),
+                       SimpleNamespace(returncode=0, stdout=b"\xff")):
+            with self.subTest(result=result), patch("os.name", "nt"), \
+                    patch("subprocess.run", side_effect=[result]) as run:
+                self.assertEqual(running_wsl_distros(), [])
+                run.assert_called_once()
+
     @unittest.skipUnless(os.name == "nt", "Windows VS Code launcher")
     def test_copilot_skips_vscode_shim_during_path_discovery(self):
         with TemporaryDirectory() as folder:

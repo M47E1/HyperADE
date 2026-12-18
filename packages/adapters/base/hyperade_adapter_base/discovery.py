@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 from pathlib import Path
 
 from .protocol import AdapterError
@@ -11,6 +12,28 @@ from .protocol import AdapterError
 
 _LAUNCHERS = {".exe", ".com", ".cmd", ".bat", ".ps1"}
 UNCHANGED = object()
+
+
+def running_wsl_distros() -> list[str]:
+    """Inventory only: never enter a distribution or start its VM."""
+    if os.name != "nt":
+        return []
+    try:
+        result = subprocess.run(
+            ["wsl.exe", "--list", "--quiet", "--running"],
+            executable=os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "wsl.exe"),
+            shell=False, timeout=3, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if result.returncode or not result.stdout:
+            return []
+        raw = result.stdout
+        # Some launchers return UTF-8 lines with extra NULs rather than wide CRLF.
+        wide = raw.startswith(b"\xff\xfe") or (b"\0" in raw and b"\r\n" not in raw)
+        encoding = "utf-16-le" if wide else "utf-8-sig"
+        text = raw.decode(encoding).lstrip("\ufeff").replace("\0", "")
+        return [name for line in text.splitlines() if (name := line.strip()) and name.isprintable()]
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return []
 
 
 def local_executable_path(raw):

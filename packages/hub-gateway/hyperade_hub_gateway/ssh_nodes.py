@@ -23,6 +23,7 @@ from hyperade_adapter_base.discovery import find_cli
 from hyperade_adapter_base.process import start_process_group, terminate_process
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import format_public_key, parse_public_key
+from hyperade_ops_dx.export_thread import _redact
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_node_id
 from hyperade_state_store import events, inbox, search, tasks
 
@@ -35,18 +36,29 @@ _RESOURCE = re.compile(SSH_ROOT + r"/([a-z0-9][a-z0-9_-]{0,31})(/reconnect)?")
 _HOST = re.compile(r"[A-Za-z0-9._:@\[\]-]{1,253}")
 _USER = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _REG_ID = re.compile(r"[0-9a-f]{16,64}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_INPUT_FIELDS = {"id", "host", "port", "user", "name"}
+_STORED_FIELDS = _INPUT_FIELDS | {"registration_id", "pending_removal", "last_good_pyz_sha256"}
 _LOOPBACK = "127.0.0.1"
 _BACKOFF = (2, 5, 15, 30)
 _GRACE = 120
 _ALIVE = ("-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 _TUNNEL = ("-N", "-o", "ExitOnForwardFailure=yes", "-o", "ForwardX11=no", "-o", "Tunnel=no", *_ALIVE)
-_VERSION = "import sys; print(sys.version_info[:2])"
+_EXE_HASH = "hashlib.sha256(os.fsencode(sys.executable)).hexdigest()"
+_VERSION = f"import hashlib, os, sys; print(sys.version_info[:2]); print({_EXE_HASH})"
+_PIN = f"import hashlib, os, sys\nif {_EXE_HASH} != sys.argv.pop(1): raise SystemExit(1)\n"
+_HOME = ("printf", "'%s'", '"$HOME"')
+# None denotes the validated remote HOME, not the Hub user's home.
+_PYTHONS = ("python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3", None, "/usr/bin/python3")
+_HOME_PYTHON = "/.local/bin/python3"
 
 # OpenSSH joins the remote argv into a shell command. Quote only fixed Python
 # programs; no host, user, display name or local path ever enters those programs.
 _CACHE = """\
-import hashlib, os, secrets, stat, sys
+import hashlib, os, secrets, stat, sys, time
 from pathlib import Path
+if sys.version_info < (3, 10):
+    raise SystemExit(1)
 directory = Path.home()
 posix = os.name == "posix"
 nofollow = os.O_NOFOLLOW if posix else 0
@@ -62,7 +74,44 @@ def local(path):
         raise SystemExit(1)
     return path
 
+def opened(name, mode=os.O_RDONLY, *, base=None):
+    file = os.open(name, mode | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+                   0o600, dir_fd=fd if base is None else base)
+    info = os.fstat(file)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or posix and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
+        raise SystemExit(1)
+    return file
+
+def acquire(lock, timeout=2):
+    deadline = time.monotonic() + timeout
+    while True:
+        if posix and sys.argv[1:] == ["--watch-parent"]:
+            # A disconnected non-PTY SSH session may leave its command alive.
+            import select
+            if select.select([sys.stdin], [], [], 0)[0]:
+                raise SystemExit(1)
+        try:
+            if posix:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+                msvcrt.locking(lock, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            if not timeout:
+                return False
+            if time.monotonic() >= deadline:
+                raise SystemExit(1)
+            time.sleep(.05)
+
 for part in (".cache", "hyperade", "agent"):
+    if part == "agent":
+        # Pin the parent and lock BEFORE creating/opening the removable directory.
+        lock = "pyz.lock" if posix else local(directory / "pyz.lock")
+        cache_lock = opened(lock, os.O_RDWR | os.O_CREAT)
+        acquire(cache_lock, 5)
     directory /= part
     parent = fd
     try:
@@ -82,15 +131,6 @@ for part in (".cache", "hyperade", "agent"):
 def path(name):
     return name if posix else local(directory / name)
 
-def opened(name, mode=os.O_RDONLY, *, base=fd):
-    file = os.open(name, mode | nofollow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
-                   0o600, dir_fd=base)
-    info = os.fstat(file)
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-            or posix and (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
-        raise SystemExit(1)
-    return file
-
 def discard(name):
     try:
         os.unlink(name, dir_fd=fd)
@@ -105,13 +145,40 @@ def digest(stream):
     for block in iter(lambda: stream.read(65536), b""):
         sha.update(block)
     return sha.hexdigest()
+
+def cached():
+    try:
+        with os.fdopen(opened(target), "rb") as source:
+            return digest(source)
+    except FileNotFoundError:
+        return "missing"
 """
 _CHECK = _DIGEST + """\
-try:
-    with os.fdopen(opened(target), "rb") as source:
-        print(digest(source))
-except FileNotFoundError:
-    print("missing")
+print(cached())
+"""
+_COMPATIBLE = _DIGEST + """\
+import ast, zipfile
+# Old archives have no manifest. Inspect, but do not import, the entry point
+# and v1 route contract using the interpreter that would run this archive.
+with os.fdopen(opened(target), "rb") as source:
+    if digest(source) != expected:
+        raise SystemExit(1)
+    with zipfile.ZipFile(source) as archive:
+        for module in ("__main__", "hyperade_node_agent/__init__", "hyperade_node_agent/app",
+                       "hyperade_node_agent/server", "hyperade_mesh_auth/__init__", "hyperade_protocol/__init__"):
+            archive.getinfo(module + ".py")
+        entry = archive.read("hyperade_node_agent/__main__.py")
+        compile(entry, "__main__.py", "exec")
+        main = next(node for node in ast.parse(entry).body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        options = {n.value for n in ast.walk(main) if isinstance(n, ast.Constant)}
+        routes = ast.parse(archive.read("hyperade_node_agent/routes.py"))
+        prefix = next(n.value for n in routes.body if isinstance(n, ast.Assign)
+                      and any(isinstance(t, ast.Name) and t.id == "PREFIX" for t in n.targets))
+        if ("stop_requested" not in {arg.arg for arg in main.args.kwonlyargs}
+                or not {"--ephemeral-peer", "--parent-stdin-grace", "--node-id"} <= options
+                or not isinstance(prefix, ast.Constant) or prefix.value != "/node/v1/"):
+            raise SystemExit(1)
+print(expected)
 """
 _UPLOAD = _DIGEST + """\
 import shutil
@@ -125,7 +192,9 @@ try:
         dest.seek(0)
         if digest(dest) != expected:
             raise SystemExit(1)
-    os.replace(tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
+    # A sibling may have won between check and upload. Always drain stdin.
+    if cached() != expected:
+        os.replace(tmp, target, src_dir_fd=fd, dst_dir_fd=fd)
     print(expected)
 finally:
     discard(tmp)
@@ -133,20 +202,20 @@ finally:
 _CLEANUP = _CACHE + """\
 import errno
 names = os.listdir(fd if posix else directory)
-kept = False
+kept = set()
 for entry in names:
-    if entry.startswith("run-") and entry.endswith(".live"):
-        kept = True
-        continue
-    if entry.startswith("run-") and entry.endswith(".pyz"):
-        marker = path(entry[:-4] + ".live")
+    if entry.startswith("run-") and entry.endswith((".live", ".stopping")):
         try:
-            os.stat(marker, dir_fd=fd, follow_symlinks=False)
-            kept = True
-            continue
+            with os.fdopen(opened(path(entry)), "rb") as marker:
+                pinned = marker.read(65)
         except FileNotFoundError:
-            pass
-    discard(entry if posix else directory / entry)
+            continue
+        kept.update((entry, entry.rsplit(".", 1)[0] + ".pyz"))
+        if pinned:  # Legacy agents have an empty marker and a private run copy.
+            kept.add(pinned.decode("ascii") + ".pyz")
+for entry in names:
+    if entry not in kept:
+        discard(entry if posix else directory / entry)
 if not kept and (not posix or os.path.samestat(os.fstat(fd), os.stat("agent", dir_fd=parent, follow_symlinks=False))):
     try:
         os.rmdir("agent" if posix else directory, dir_fd=parent)
@@ -158,52 +227,39 @@ if not kept and (not posix or os.path.samestat(os.fstat(fd), os.stat("agent", di
 # The guard lives outside the removable cache. A replacement must acquire it
 # before opening Drop, even if a previous Hub vanished during the EOF grace.
 _GUARD = """\
-import time
 lock = "node-" + sys.argv[-1] + ".lock"
 guard = opened(lock if posix else local(directory.parent / lock), os.O_RDWR | os.O_CREAT, base=parent)
-def acquire():
-    deadline = time.monotonic() + 2
-    while True:
-        try:
-            if posix:
-                import fcntl
-                fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            else:
-                import msvcrt
-                msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
-            return
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise SystemExit(1)
-            time.sleep(.05)
 """
-_STOP = _CACHE + _GUARD + """\
-discard(path("run-" + sys.argv[1] + ".live"))
-acquire()
-discard(path("run-" + sys.argv[1] + ".pyz"))
+_RUN = _CACHE + _GUARD + """\
+run = "run-" + sys.argv[1]
+def forget():
+    for suffix in (".live", ".stopping", ".pyz"):
+        discard(path(run + suffix))
 """
-_AGENT_ALIVE = _CACHE + _GUARD + """\
+_STOP = _RUN + """\
+# Signal stop without unpinning the archive while the agent drains.
 try:
-    if posix:
-        import fcntl
-        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    else:
-        import msvcrt
-        msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
-    discard(path("run-" + sys.argv[1] + ".live"))
-    discard(path("run-" + sys.argv[1] + ".pyz"))
+    os.replace(path(run + ".live"), path(run + ".stopping"), src_dir_fd=fd, dst_dir_fd=fd)
+except FileNotFoundError:
+    pass
+acquire(guard)
+forget()
+"""
+_AGENT_ALIVE = _RUN + """\
+if acquire(guard, 0):
+    forget()
     print("dead")
-except OSError:
+else:
     print("alive")
 """
 _LAUNCH = _DIGEST + _GUARD + """\
 import shutil
-acquire()
+acquire(guard)
 tag = sys.argv[2]
 live = path("run-" + tag + ".live")
 tmp = path("run-" + tag + ".pyz")
-# Create the live marker before the runtime copy so concurrent cleanup cannot remove tmp first.
-os.close(opened(live, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+with os.fdopen(opened(live, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "wb") as marker:
+    marker.write(expected.encode("ascii"))
 file = None
 try:
     file = opened(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
@@ -221,15 +277,26 @@ try:
     verified = "/dev/fd/" + str(file) if posix else str(tmp)
     if posix and not os.path.samestat(os.fstat(file), os.stat(verified)):
         raise SystemExit(1)
+    # Only the per-node guard and the digest pin live for the whole session.
+    os.close(cache_lock)
     sys.argv = [verified, *sys.argv[3:]]
     sys.path.insert(0, sys.argv[0])
-    from hyperade_node_agent.__main__ import main
-    main(stop_requested=stopped)
+    try:
+        from zipimport import zipimporter
+        if not zipimporter(verified).is_package("hyperade_node_agent"):
+            raise ImportError()
+        from hyperade_node_agent.__main__ import main
+        main(stop_requested=stopped)
+    except (ImportError, SyntaxError, AttributeError, TypeError, NameError, RuntimeError):
+        # Never infer a bad version from EOF, transport, identity or state errors.
+        print("pyz_launch_failed:" + expected, flush=True)
+        raise SystemExit(70)
 finally:
     if posix and file is not None:
         os.close(file)
-    discard(live)
     discard(tmp)
+    discard(live)
+    discard(path("run-" + tag + ".stopping"))
 """
 
 
@@ -288,8 +355,8 @@ def _port(value):
     return value
 
 
-def _spec(value, *, require_name=False, allow_registration=False):
-    allowed = {"id", "host", "port", "user", "name"} | ({"registration_id", "pending_removal"} if allow_registration else set())
+def _spec(value, *, require_name=False, stored=False):
+    allowed = _STORED_FIELDS if stored else _INPUT_FIELDS
     if not isinstance(value, dict) or value.keys() - allowed:
         raise ValueError("Invalid SSH settings")
     host = value.get("host")
@@ -317,6 +384,11 @@ def _spec(value, *, require_name=False, allow_registration=False):
         if type(value["pending_removal"]) is not bool:
             raise ValueError("Invalid SSH pending removal flag")
         result["pending_removal"] = value["pending_removal"]
+    if "last_good_pyz_sha256" in value:
+        digest = value["last_good_pyz_sha256"]
+        if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            raise ValueError("Invalid SSH archive digest")
+        result["last_good_pyz_sha256"] = digest
     return result
 
 
@@ -324,14 +396,51 @@ def _error(code, status=502):
     return AdapterError(status, code, "SSH host operation failed")
 
 
-def _ssh_error(stderr, fallback):
+def _ssh_error(stderr, fallback, exit_code=None):
     detail = stderr.lower()
     if any(s in detail for s in (b"host key verification failed", b"host identification has changed",
                                  b"unknown host key", b"strict checking")):
-        return _error("unknown_host_key")
-    if any(s in detail for s in (b"permission denied", b"authentication failed", b"no supported authentication")):
-        return _error("ssh_auth_required")
-    return _error(fallback)
+        fallback = "unknown_host_key"
+    elif any(s in detail for s in (b"permission denied", b"authentication failed", b"no supported authentication")):
+        fallback = "ssh_auth_required"
+    error = _error(fallback)
+    error.exit_code = exit_code
+    error.command_missing = exit_code in (126, 127) or (
+        exit_code == 1 and b"python3" in detail and b"not found" in detail)
+    # Classify the original bytes, but retain only a sanitized, byte-bounded
+    # diagnostic. Neither the exception message nor the API includes stderr.
+    safe = _redact(stderr.decode("utf-8", "replace"))
+    safe = re.sub(r"(?:[A-Za-z]:|~)?[/\\][^\r\n]*", "[PATH]", safe)
+    error.diagnostic = safe.encode("utf-8")[:1024].decode("utf-8", "ignore")
+    return error
+
+
+def _safe_home(home):
+    return (len(home) <= 1024 and re.fullmatch(r"(?:/[A-Za-z0-9_.-]+)+", home)
+            and not {".", ".."}.intersection(home.split("/")))
+
+
+def _python_command(path, program, *args):
+    if not isinstance(path, str) or (path not in _PYTHONS and not (
+            path.endswith(_HOME_PYTHON) and _safe_home(path.removesuffix(_HOME_PYTHON)))):
+        raise _error("ssh_probe_failed")
+    return [shlex.quote(path), "-c", shlex.quote(program), *map(shlex.quote, args)]
+
+
+@dataclass(frozen=True)
+class _Interpreter:
+    path: str
+    fingerprint: str
+
+    def command(self, program, *args):
+        # Even a working PATH may change between non-interactive SSH sessions.
+        return _python_command(self.path, _PIN + program, self.fingerprint, *args)
+
+
+class _LaunchFailure(AdapterError):
+    def __init__(self, digest):
+        super().__init__(502, "ssh_agent_failed", "SSH host operation failed")
+        self.digest = digest
 
 
 @contextmanager
@@ -353,6 +462,8 @@ class _Agent:
     tag: str
     process: subprocess.Popen
     expires: float | None = None
+    digest: str | None = None
+    rolled_back: bool = False
 
 
 @dataclass
@@ -366,6 +477,9 @@ class _Link:
     online_since: float | None = None
     agent: _Agent | None = None
     channel: ExitStack = field(default_factory=ExitStack)
+    interpreter: _Interpreter | None = None
+    failed_sha: str | None = None
+    rollback_attempts: set[str] = field(default_factory=set)
 
 
 class SshNodeManager:
@@ -476,7 +590,7 @@ class SshNodeManager:
                     if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
                         seen_ids.add(row["id"])
                 for row in registry["nodes"]:
-                    spec = _spec(row, require_name=True, allow_registration=True)
+                    spec = _spec(row, require_name=True, stored=True)
                     if "registration_id" not in spec:
                         spec["registration_id"] = secrets.token_hex(16)
                         backfilled = True
@@ -542,8 +656,12 @@ class SshNodeManager:
 
     def _describe(self, link):
         client = self.hub.remote.get(link.spec["id"])
-        return dict(link.spec, transport="ssh", online=bool(client and client.connected),
-                    error=link.error[0] if link.error else None)
+        row = dict(link.spec, transport="ssh", online=bool(client and client.connected),
+                   error=link.error[0] if link.error else None)
+        row.pop("last_good_pyz_sha256", None)
+        if client and link.agent and link.agent.rolled_back:
+            row["warning"] = "pyz_rolled_back"
+        return row
 
     def _argv(self, spec, options, accept):
         if type(accept) is not bool:
@@ -600,8 +718,19 @@ class SshNodeManager:
                 if pipe is not None:
                     pipe.close()
 
-    def _run(self, spec, program, *args, link=None, accept=False, data=None, error="ssh_bootstrap_failed"):
-        command = ["python3", "-c", shlex.quote(program), *args] if program else ()
+    def _run(self, spec, program, *args, link=None, accept=False, data=None, error="ssh_bootstrap_failed",
+             interpreter=None):
+        if program is _VERSION:
+            command = _python_command(args[0], _VERSION)
+        elif program is _HOME:
+            command = _HOME
+        elif program:
+            python = interpreter or (link and link.interpreter) or self._find_python(spec, link=link)[0]
+            if program is _CLEANUP:
+                args = ("--watch-parent",)
+            command = python.command(program, *args)
+        else:
+            command = ()
         options = () if program else ("-G", *_TUNNEL)
         with self._child(spec, command, link=link, options=options, accept=accept, capture=True) as child:
             def read(pipe):
@@ -616,26 +745,50 @@ class SshNodeManager:
                 with _deadline(child, 60 if data else 15), ThreadPoolExecutor(max_workers=2) as readers:
                     stdout = readers.submit(read, child.stdout)
                     stderr = readers.submit(read, child.stderr)
-                    with child.stdin:
-                        if data:
-                            child.stdin.write(data)
+                    if program is not _CLEANUP:
+                        with child.stdin:
+                            if data:
+                                child.stdin.write(data)
                     code = child.wait()
                     diagnostic = stderr.result()
                     if code:
-                        raise _ssh_error(diagnostic, error)
-                    return stdout.result().strip()
+                        raise _ssh_error(diagnostic, error, code)
+                    output = stdout.result()
+                    return output if program is _HOME else output.strip()
             except OSError:
                 raise _error(error) from None
 
-    def probe(self, spec, accept_new_host_key=False, *, _link=None):
-        raw = self._run(_spec(spec, allow_registration=_link is not None), _VERSION, link=_link,
-                        accept=accept_new_host_key, error="ssh_probe_failed")
-        match = re.fullmatch(rb"\(([0-9]{1,3}),\s*([0-9]{1,3})\)", raw)
-        if not match:
-            raise _error("ssh_probe_failed")
-        version = tuple(map(int, match.groups()))
-        if version < (3, 10):
+    def _find_python(self, spec, *, link=None, accept=False):
+        old = False
+        for path in _PYTHONS:
+            if path is None:
+                raw = self._run(spec, _HOME, link=link, error="ssh_probe_failed")
+                if not raw.isascii() or not _safe_home(home := raw.decode("ascii")):
+                    continue
+                path = home + _HOME_PYTHON
+            try:
+                raw = self._run(spec, _VERSION, path, link=link, accept=accept if path == "python3" else False,
+                                error="ssh_probe_failed")
+            except AdapterError as exc:
+                if exc.code == "ssh_probe_failed" and getattr(exc, "command_missing", False):
+                    continue  # Command unavailable, not an SSH, host-key or authentication failure.
+                raise
+            match = re.fullmatch(rb"\(([0-9]{1,3}), *([0-9]{1,3})\)\r?\n([0-9a-f]{64})", raw)
+            if not match:
+                raise _error("ssh_probe_failed")
+            version = int(match[1]), int(match[2])
+            if version >= (3, 10):
+                return _Interpreter(path, match[3].decode("ascii")), version
+            old = True
+        if old:
             raise _error("remote_python_too_old", 400)
+        raise _error("ssh_probe_failed")
+
+    def probe(self, spec, accept_new_host_key=False, *, _link=None):
+        python, version = self._find_python(_spec(spec, stored=_link is not None),
+                                            link=_link, accept=accept_new_host_key)
+        if _link is not None:
+            _link.interpreter = python
         return {"ok": True, "python_version": list(version)}
 
     def _check_forwarding(self, link):
@@ -647,12 +800,13 @@ class SshNodeManager:
             raise _error("ssh_extra_forwarding", 400)
 
     def ensure_remote_pyz(self, spec, pyz_bytes, sha256_hex, *, _link=None):
-        spec = _spec(spec, allow_registration=_link is not None)
+        spec = _spec(spec, stored=_link is not None)
         if hashlib.sha256(pyz_bytes).hexdigest() != sha256_hex:
             raise _error("ssh_checksum_mismatch")
+        python = _link.interpreter if _link else self._find_python(spec)[0]
         expected = sha256_hex.encode("ascii")
-        if self._run(spec, _CHECK, sha256_hex, link=_link) != expected:
-            if self._run(spec, _UPLOAD, sha256_hex, link=_link, data=pyz_bytes,
+        if self._run(spec, _CHECK, sha256_hex, link=_link, interpreter=python) != expected:
+            if self._run(spec, _UPLOAD, sha256_hex, link=_link, interpreter=python, data=pyz_bytes,
                          error="ssh_checksum_mismatch") != expected:
                 raise _error("ssh_checksum_mismatch")
         return f"~/.cache/hyperade/agent/{sha256_hex}.pyz"
@@ -661,6 +815,14 @@ class SshNodeManager:
     def _bound(agent):
         with _deadline(agent, 20):
             line = agent.stdout.readline(4097)
+            failure = re.fullmatch(rb"pyz_launch_failed:([0-9a-f]{64})\r?\n", line)
+            if failure:
+                try:
+                    if agent.wait(timeout=2) == 70:
+                        raise _LaunchFailure(failure[1].decode("ascii"))
+                except subprocess.TimeoutExpired:
+                    pass
+                raise _error("ssh_agent_failed")
         if not line.endswith(b"\n"):
             raise _error("ssh_agent_failed")
         info = decode_json(line, max_bytes=4096)
@@ -679,6 +841,9 @@ class SshNodeManager:
 
     def _serve(self, link, accept):
         spec = link.spec
+        # Consume the previous strike. Any intervening outcome other than a
+        # confirmed failure of this same build breaks the consecutive streak.
+        previous, link.failed_sha = link.failed_sha, None
         if link.agent:
             self._check_forwarding(link)
             if link.agent.expires is None or monotonic() < link.agent.expires:
@@ -707,27 +872,46 @@ class SshNodeManager:
         self._check_forwarding(link)
         data, digest = self.pyz_builder()
         self.ensure_remote_pyz(spec, data, digest, _link=link)
+        try:
+            self._launch(link, digest)
+        except _LaunchFailure as exc:
+            self._live(link)
+            if exc.digest != digest:
+                raise
+            link.failed_sha = digest
+            good = spec.get("last_good_pyz_sha256")
+            if previous != digest or not good or good == digest or digest in link.rollback_attempts:
+                raise
+            link.rollback_attempts.add(digest)
+            link.failed_sha = None
+            if self._run(spec, _COMPATIBLE, good, link=link) != good.encode("ascii"):
+                raise _error("ssh_checksum_mismatch")
+            self._launch(link, good, rolled_back=True)
+        self._check_forwarding(link)
+        self._forward(link)
+
+    def _launch(self, link, digest, *, rolled_back=False):
+        spec = link.spec
         hub_key = format_public_key(self.hub.public)
         tag = secrets.token_hex(16)
-        command = ["python3", "-c", shlex.quote(_LAUNCH), digest, tag, "--host", _LOOPBACK, "--port", "0",
-                   "--parent-stdin", "--parent-stdin-grace", str(_GRACE), "--ephemeral-peer", hub_key,
-                   "--node-id", spec["id"]]
+        command = link.interpreter.command(
+            _LAUNCH, digest, tag, "--host", _LOOPBACK, "--port", "0", "--parent-stdin",
+            "--parent-stdin-grace", str(_GRACE), "--ephemeral-peer", hub_key, "--node-id", spec["id"])
         process = link.channel.enter_context(self._child(spec, command, link=link, options=_ALIVE))
         try:
             port, remote_id, key = self._bound(process)
             if remote_id != spec["id"] or key == hub_key:
                 raise _error("ssh_agent_failed")
-            link.agent = _Agent(port, key, tag, process)
-        except BaseException:
+            link.agent = _Agent(port, key, tag, process, digest=digest, rolled_back=rolled_back)
+        except BaseException as exc:
             link.channel.close()
             if not link.stop.is_set():
                 try:
                     self._run(spec, _STOP, tag, spec["id"], link=link, error="ssh_agent_busy")
                 except (AdapterError, OSError, http.client.HTTPException):
-                    pass
+                    if isinstance(exc, _LaunchFailure):
+                        raise  # Never fall back if retirement or SSH verification failed.
             raise
-        self._check_forwarding(link)
-        self._forward(link)
 
     def _forward(self, link):
         spec, agent = link.spec, link.agent
@@ -794,8 +978,22 @@ class SshNodeManager:
             if self.hub.store is not None:
                 with self.hub.store.transaction() as db:
                     pending = tasks.pending(db, node_id, node_generation=reg)
-            if not link.saved:
-                self._save(adding=link)
+            # refresh_adapters completed a pinned Mesh handshake and verified
+            # the peer ID and key in the authenticated status snapshot.
+            good = link.spec.get("last_good_pyz_sha256")
+            digest = link.agent.digest
+            if not digest or not _SHA256.fullmatch(digest):
+                raise _error("ssh_checksum_mismatch")
+            if not link.saved or digest != good:
+                link.spec["last_good_pyz_sha256"] = digest
+                try:
+                    self._save(adding=link)
+                except BaseException:
+                    if good is None:
+                        link.spec.pop("last_good_pyz_sha256")
+                    else:
+                        link.spec["last_good_pyz_sha256"] = good
+                    raise
                 link.saved = True
             self.hub.remote[node_id] = client
             if pending:
@@ -948,7 +1146,9 @@ class SshNodeManager:
                 raise _error("ssh_stopped", 409)
             if old.agent and old.agent.expires is None:
                 old.agent.expires = monotonic() + _GRACE
-            link = self._links[node_id] = _Link(old.spec, True, agent=old.agent)
+            link = self._links[node_id] = _Link(
+                old.spec, True, agent=old.agent, interpreter=old.interpreter,
+                failed_sha=old.failed_sha, rollback_attempts=old.rollback_attempts)
             self._start(link)
         return self._result(link)
 
@@ -988,9 +1188,9 @@ class SshNodeManager:
                 worker.join()
         agent, link.agent = link.agent, None
         if agent:
-            self._run(link.spec, _STOP, agent.tag, node_id, error="ssh_agent_busy")
+            self._run(link.spec, _STOP, agent.tag, node_id, interpreter=link.interpreter, error="ssh_agent_busy")
         if cleanup_remote:
-            self._run(link.spec, _CLEANUP, error="ssh_cleanup_failed")
+            self._run(link.spec, _CLEANUP, interpreter=link.interpreter, error="ssh_cleanup_failed")
         return {"removed": True, "node_id": node_id, "cleanup_remote": cleanup_remote}
 
     def pause(self, *, demo=False, deadline=None):
