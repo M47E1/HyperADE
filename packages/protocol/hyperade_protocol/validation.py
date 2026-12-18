@@ -122,7 +122,7 @@ _HANDOFF_REMOTE = re.compile(
     r"(?!.*[\\@?#%\s\x00-\x1f])(?!.*?/(?i:users|home|root)/)"
     r"(?:redacted:[0-9a-f]{64}"
     r"|(?:https?|ssh|git)://(?:\[[0-9a-fA-F:.]+\]|[^:/\[\]]+)(?::[0-9]+)?(?:/.*)?"
-    r"|(?!(?i:[a-z]|file|redacted):)(?![.~-])[^/:]+:(?!//).+)?"
+    r"|(?!(?i:[a-z]|file|redacted):)(?![.~-])[^/:]+:(?!//|:).+)?"
 )
 
 

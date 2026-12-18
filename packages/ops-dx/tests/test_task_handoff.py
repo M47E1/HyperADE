@@ -98,6 +98,7 @@ class Contract(unittest.TestCase):
             self.assertEqual(sanitize_repo_remote(remote), remote)
             self.assertRegex(validate_handoff(row)["repo_ref"]["remote"], pattern)
         for remote in ("../internal/project.git", "./repo", "repo", "dir/repo", "dir/repo:path", "C:repo",
+                       "helper::../internal/project.git", "user@helper::repo",
                        "C:/repo", WIN_HOME, "file:///repo", "ftp://host/repo", "ssh:///repo", "https://",
                        "redacted:bad", ".host:r", "-host:r", "~host:r", "two hosts:r", r"dir\host:r"):
             with self.subTest(remote=remote):
@@ -368,6 +369,20 @@ class TaskRelay(unittest.TestCase):
         with patch.object(target, "start_turn", reject), self.assertLogs("hyperade_ops_dx.task_handoff", "WARNING"):
             self.assertEqual(self.call("apply", args, 409)["error"], "turn_rejected")
         self.assertEqual((Path(target.extra()[0]["path"]) / "user.txt").read_bytes(), b"keep")
+
+    def test_concurrent_edit_right_after_apply_survives_rollback(self):
+        args = self.prepare()
+        write = Git._write
+
+        def race(git, argv, *a, **kw):
+            res = write(git, argv, *a, **kw)
+            if argv[0] == "apply" and "--check" not in argv and "--numstat" not in argv:
+                (self.dst / self.name).write_bytes(b"mine-after-apply\n")
+            return res
+
+        with patch.object(Git, "_write", race):
+            self.assertEqual(self.call("apply", args, 409)["error"], "conflict")
+        self.assertEqual((self.dst / self.name).read_bytes(), b"mine-after-apply\n")
 
     def test_concurrent_edit_between_check_and_apply_survives_git_failure(self):
         args = self.prepare()

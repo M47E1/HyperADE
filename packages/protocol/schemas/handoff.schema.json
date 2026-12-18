@@ -23,7 +23,7 @@
         "remote": {
           "type": "string", "maxLength": 4096,
           "description": "Sanitized network URL, SCP host:path, or redacted SHA-256 for a private origin. Empty if absent.",
-          "pattern": "^(?!.*[\\\\@?#%\\s\\u0000-\\u001f])(?!.*?/(?:[Uu][Ss][Ee][Rr][Ss]|[Hh][Oo][Mm][Ee]|[Rr][Oo][Oo][Tt])/)(?:redacted:[0-9a-f]{64}|(?:https?|ssh|git)://(?:\\[[0-9a-fA-F:.]+\\]|[^:/\\[\\]]+)(?::[0-9]+)?(?:/.*)?|(?!(?:[A-Za-z]|[Ff][Ii][Ll][Ee]|[Rr][Ee][Dd][Aa][Cc][Tt][Ee][Dd]):)(?![.~-])[^/:]+:(?!//).+)?$"
+          "pattern": "^(?!.*[\\\\@?#%\\s\\u0000-\\u001f])(?!.*?/(?:[Uu][Ss][Ee][Rr][Ss]|[Hh][Oo][Mm][Ee]|[Rr][Oo][Oo][Tt])/)(?:redacted:[0-9a-f]{64}|(?:https?|ssh|git)://(?:\\[[0-9a-fA-F:.]+\\]|[^:/\\[\\]]+)(?::[0-9]+)?(?:/.*)?|(?!(?:[A-Za-z]|[Ff][Ii][Ll][Ee]|[Rr][Ee][Dd][Aa][Cc][Tt][Ee][Dd]):)(?![.~-])[^/:]+:(?!//|:).+)?$"
         },
         "branch": {"type": "string", "maxLength": 1024, "pattern": "^(?![~/]|[A-Za-z]:/)[^\\\\\\s\\u0000-\\u001f]+$"},
         "base_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"}

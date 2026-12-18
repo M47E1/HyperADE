@@ -52,8 +52,8 @@ def sanitize_repo_remote(remote: str, root=None) -> str:
             if url.hostname:
                 value = urlunsplit((url.scheme, url.netloc.rsplit("@", 1)[-1], url.path, "", ""))
         else:
-            # Git also accepts the scp-like user@host:path spelling.
-            value = re.sub(r"^[^/@:\\\s]+@(?=[^/\\\s]+:)", "", value)
+            # Git also accepts the scp-like user@host:path spelling (never helper::remote).
+            value = re.sub(r"^[^/@:\\\s]+@(?=[^/\\\s:]+:(?!:))", "", value)
         if _clean(value) == value:
             return validate_handoff_remote(value)
     except ValueError:
@@ -334,11 +334,16 @@ def _patch_checkout(git, raw, paths):
             actual.add(name)
         if not actual or actual != set(paths):
             raise _unsafe()
+        stage = Path(folder) / "stage"
+        stage.mkdir()
         copies, missing = {}, set()
         for i, name in enumerate(paths):
             target = git.root / name
             if _local_file(git.root, name):
                 backup = shutil.copy2(target, Path(folder) / str(i))
+                staged = stage / name
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(backup, staged)
             else:
                 backup = None
                 for parent in target.parents:
@@ -346,19 +351,21 @@ def _patch_checkout(git, raw, paths):
                         break
                     missing.add(parent)
             copies[name] = backup, _file_sha256(backup)
-        applied, after = False, {}
+        # Compute expected post-apply digests in a private staging tree so an
+        # edit racing immediately after live `git apply` cannot mask itself.
+        stream.seek(0)
+        git.at(stage)._exec((*args, "--"), stdin=stream)
+        after = {name: _file_sha256(stage / name if (stage / name).exists() else None) for name in paths}
+        applied = False
         try:
             stream.seek(0)
             git._write((*args, "--check", "--"), stdin=stream)
             stream.seek(0)
             git._write((*args, "--"), stdin=stream)
             applied = True
-            # An unreadable target must not prevent rollback of the other files.
             for name in paths:
-                with suppress(HandoffError, OSError):
-                    after[name] = _file_sha256(_local_file(git.root, name))
-            if len(after) != len(copies):
-                raise HandoffError(409, "conflict", "Could not verify all patched files")
+                if _file_sha256(_local_file(git.root, name)) != after[name]:
+                    raise HandoffError(409, "conflict", "Could not verify all patched files")
             yield
         except BaseException:
             conflict = False
