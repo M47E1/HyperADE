@@ -33,7 +33,8 @@
         "turn.checkpoint",
         "drop.clip_added",
         "drop.outbox_updated",
-        "extensions.updated"
+        "extensions.updated",
+        "approval.external"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
@@ -41,7 +42,7 @@
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated"]}
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external"]}
     }
   },
   "else": {"required": ["thread_id"]},

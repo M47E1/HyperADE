@@ -6,7 +6,7 @@ import http.client
 import ipaddress
 import re
 import socket
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import SpooledTemporaryFile
@@ -40,6 +40,7 @@ from hyperade_qr import build_public_https_url
 
 from . import __version__
 from .access import extract_access_jwt
+from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .demo import DemoNode
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
@@ -436,8 +437,15 @@ class Handler(BaseHTTPRequestHandler):
             url = urlsplit(self.path)
             path = _request_path(url.path)
             if (url.netloc or url.scheme or not path.startswith("/") or url.fragment
-                    or self._one("Transfer-Encoding") is not None
-                    or self.command != "POST" and self._length()):
+                    or self._one("Transfer-Encoding") is not None):
+                return self._deny(400, "invalid_request")
+            content_length = self._length()
+            if self.command in ("PUT", "PATCH", "OPTIONS"):
+                if 0 < content_length <= APPROVAL_LIMIT:
+                    with suppress(OSError, ValueError, DropError):
+                        self._body(APPROVAL_LIMIT)
+                return self._deny(405, "method_not_allowed")
+            if self.command != "POST" and content_length:
                 return self._deny(400, "invalid_request")
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
             ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
@@ -507,6 +515,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send((302, {"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                              "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
             if path in _HANDOFF and (hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer ")):
+                return self._deny(403, "forbidden")
+            if ((path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"))
+                    and self._one("Authorization", "").lower().startswith("bearer ")):
+                if self.command == "POST" and 0 < content_length <= APPROVAL_LIMIT:
+                    with suppress(OSError, ValueError, DropError):
+                        self._body(APPROVAL_LIMIT)
                 return self._deny(403, "forbidden")
             compute = COMPUTE_ROUTE.fullmatch(path)
             candidate = None
@@ -659,6 +673,18 @@ class Handler(BaseHTTPRequestHandler):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
+        if path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"):
+            result = handle_approval_route(self, hub, method, path, url,
+                                           owner_on_loopback=owner_on_loopback, scoped=scoped, epoch=epoch)
+            try:
+                return self._send(result)
+            except OSError:
+                if method == "POST" and path == APPROVALS_PREFIX and result[0] == 201:
+                    with suppress(AdapterError, ValueError):
+                        created_id = object_body(result[2]).get("id")
+                        if isinstance(created_id, str):
+                            hub.approvals.cancel(created_id)
+                raise
         if path.startswith("/api/compute/"):
             match = COMPUTE_ROUTE.fullmatch(path)
             if not match or method != COMPUTE_METHODS[match[2]] or url.query or url.path != path:
@@ -1029,4 +1055,4 @@ class Handler(BaseHTTPRequestHandler):
                 return node.request(method, target, headers, stream,
                                     binding={"metadata_sha256": hashlib.sha256(metadata).hexdigest()})
 
-    do_GET = do_HEAD = do_POST = do_DELETE = _handle
+    do_GET = do_HEAD = do_POST = do_DELETE = do_PUT = do_PATCH = do_OPTIONS = _handle

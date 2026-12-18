@@ -43,6 +43,7 @@
 .setup-other-agents{padding:7px 9px;border:1px solid var(--hair);border-radius:8px}
 .setup-other-agents summary{cursor:pointer}
 .setup-other-agents .setup-agent-row{margin-top:5px}
+.mcp-config{margin:0;padding:10px 12px;border-radius:8px;background:var(--card);overflow:auto;font:12px/1.45 var(--mono);user-select:all}
 @media(max-width:640px){
   .settings-shell{grid-template-columns:minmax(0,1fr);gap:10px}
   .settings-sidebar{flex-direction:row;flex-wrap:wrap}

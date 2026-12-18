@@ -34,6 +34,7 @@ SUITES = {
     "state-store": (),
     "qr-svg": (),
     "ops-dx": (*NODE_CORE, *HUB_DX, "node-agent", "hub-gateway", *ADAPTERS),
+    "mcp-server": ("protocol", "loopback-auth", "drop-v2", "artifact-sandbox"),
 }
 
 

@@ -26,9 +26,9 @@ def add_package_paths():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [--build-ui] [{hub,node,demo,up,doctor,ext}] [args...]")
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [--build-ui] [{hub,node,demo,up,doctor,ext,mcp}] [args...]")
     parser.add_argument("--build-ui", action="store_true", help="build the Web UI before launching")
-    parser.add_argument("mode", nargs="?", default="up", choices=("hub", "node", "demo", "up", "doctor", "ext"))
+    parser.add_argument("mode", nargs="?", default="up", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp"))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments forwarded to the selected command")
     args = parser.parse_args()
     if args.build_ui:
@@ -47,6 +47,8 @@ def main():
         from hyperade_ops_dx.doctor import main as run
     elif args.mode == "ext":
         from hyperade_ops_dx.ext_cli import main as run
+    elif args.mode == "mcp":
+        from hyperade_mcp_server.__main__ import main as run
     else:
         from hyperade_hub_gateway.__main__ import main as run
     forwarded = args.args

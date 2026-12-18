@@ -251,5 +251,15 @@ export default {
   "extErrUnsafeDir": "扩展目录不安全或无法访问。",
   "extErrBusy": "扩展状态繁忙，请稍后重试。",
   "extErrStateWrite": "保存扩展状态失败。",
-  "extErrReloadFailed": "重新加载扩展失败。"
+  "extErrReloadFailed": "重新加载扩展失败。",
+  "mcpTitle": "MCP 服务器",
+  "mcpHint": "通过 stdio 将外部 MCP 客户端连接到本机 HyperADE 网关。",
+  "mcpModeLabel": "MCP 启动包类型",
+  "mcpPortable": "便携版",
+  "mcpSource": "源码版",
+  "mcpCopy": "复制 JSON",
+  "mcpCopied": "配置已复制。",
+  "mcpManual": "当前页面无法自动复制，请选中上方 JSON 手动复制。",
+  "mcpCwdNote": "请在 HyperADE 根目录运行（或在 MCP 客户端配置中将 cwd 设为该目录）。",
+  "mcpSpawnNote": "默认禁用 hyperade_spawn_worker；如需启用，请在 args 中添加 --allow-spawn。"
 };

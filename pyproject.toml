@@ -33,6 +33,7 @@ where = [
     "packages/state-store",
     "packages/qr-svg",
     "packages/ops-dx",
+    "packages/mcp-server",
 ]
 include = ["hyperade_*"]
 namespaces = false

@@ -48,9 +48,11 @@ from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import stop_listener, tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
 from hyperade_state_store import StateStore, events, search, tasks
+from hyperade_state_store.artifacts import strip_artifacts
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
 from .access import AccessVerifier
+from .approvals import ExternalApprovalStore
 from .assets import AssetCache
 from .demo import DemoNode
 from .ephemeral import EphemeralManager, EphemeralNode
@@ -375,6 +377,7 @@ class Gateway(SetupOnboarding):
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
         self.ssh_nodes = SshNodeManager(self)
+        self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
         self._init_setup()
         try:
             if not demo:
@@ -687,6 +690,26 @@ class Gateway(SetupOnboarding):
                                               "payload": {"node_name": client.peer["name"]}})
             if "reverse_peer_id" in client.peer or node_id in self.ssh_nodes:
                 self._mesh_changed()
+
+    def _publish_approval(self, item, *, notify=False, epoch=None):
+        event = {"type": "approval.external", "ts": item.get("resolved_at", item["created_at"]),
+                 "node_id": "hub", "adapter_id": "mcp", "payload": item}
+        with self.lock:
+            if (self.demo_mode or self._closing or self.closed.is_set()
+                    or (epoch is not None and not self.approvals.can_emit(item["id"], epoch=epoch, notify=False))):
+                return
+            try:
+                self._publish(event, demo=False)
+            except sqlite3.Error:
+                logger.warning("Could not persist external approval event")
+            if notify and (epoch is None or self.approvals.can_emit(item["id"], epoch=epoch, notify=True)):
+                notice = {
+                    "type": "turn.approval_required", "ts": item["created_at"], "node_id": "hub", "adapter_id": "mcp",
+                    "payload": {"approval_id": item["id"], "request_id": item["id"],
+                                "title": f"[{item['risk_level'].upper()}] {strip_artifacts(item['title'])}",
+                                "summary": strip_artifacts(item["summary"])},
+                }
+                self.notify_store.dispatch_event(notice)
 
     def _mesh_changed(self):
         try:
@@ -1602,6 +1625,8 @@ class Gateway(SetupOnboarding):
                     self.log.reset(live)
                     self.notify_store.bind_store(live)
                     self._handoff_origins.clear()
+                    if enabled:
+                        self.approvals.set_paused(True)
                     with self._mode_cv:
                         self.demo_mode = enabled
                         self._mode_epoch += 1
@@ -1663,6 +1688,7 @@ class Gateway(SetupOnboarding):
                         self._restore_cloudflare()
                         self._start_reconciliation(pending)
                         self._recovery_pending = False
+                        self.approvals.set_paused(False)
             if enabled:
                 self.ssh_nodes.pause(demo=True)
         finally:
@@ -1967,6 +1993,7 @@ class Gateway(SetupOnboarding):
             self._mode_cv.notify_all()
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
+        self.approvals.close()
         acquired = []
         wait = getattr(self, "_close_lock_timeout", 2.0) if timeout is None else max(0.0, float(timeout))
         deadline = monotonic() + wait

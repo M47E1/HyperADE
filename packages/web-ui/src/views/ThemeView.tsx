@@ -1,6 +1,6 @@
 import { t, type Locale, withScope } from '../i18n';
 import { lazy, Suspense } from 'preact/compat';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
 import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
@@ -11,7 +11,7 @@ import type { Preset, SettingsSection, SpriteMood, ThemeConfig, ThemeUploadKind 
 import type { SetupActions } from '../App';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
-import { Smartphone } from '../IconsExtra';
+import { Files, Smartphone } from '../IconsExtra';
 import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
 import { DesktopPreferences } from './DesktopPreferences';
@@ -23,6 +23,15 @@ const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const ExtensionsHub = lazy(() => import('./ExtensionsHub'));
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
+const mcpConfigs = {
+  portable: JSON.stringify({
+    mcpServers: { hyperade: { command: 'python3', args: ['hyperade.py', 'mcp'] } },
+  }, null, 2),
+  source: JSON.stringify({
+    mcpServers: { hyperade: { command: 'python3', args: ['scripts/hyperade.py', 'mcp'] } },
+  }, null, 2),
+} as const;
+type McpMode = keyof typeof mcpConfigs;
 
 export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair }: Partial<SetupActions>) {
   const settingsNav: ReadonlyArray<readonly [SettingsSection, string]> = [
@@ -47,6 +56,12 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   const [error, setError] = useState('');
   const [autoUpdate, setAutoUpdate] = useState(autoCheckUpdates);
   const [updatePreferenceError, setUpdatePreferenceError] = useState(false);
+  const [mcpMode, setMcpMode] = useState<McpMode>('portable');
+  const [mcpCopy, setMcpCopy] = useState('');
+  const mcpCopySeq = useRef(0);
+  const mcpModeRef = useRef<McpMode>(mcpMode);
+  mcpModeRef.current = mcpMode;
+  const mcpConfig = mcpConfigs[mcpMode];
   const node = nodes.find(node => node.id === selected) ?? nodes[0];
   const disabled = !ready || busy;
   const canAdd = ready && localSetup && !demo;
@@ -56,7 +71,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   useEffect(() => {
     const sync = () => setSection(settingsSectionFromHash(location.hash));
     window.addEventListener('hashchange', sync);
-    return () => window.removeEventListener('hashchange', sync);
+    return () => { mcpCopySeq.current += 1; window.removeEventListener('hashchange', sync); };
   }, []);
 
   async function change(operation: () => Promise<Partial<ThemeConfig>>, message: string) {
@@ -71,6 +86,17 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
 
   function save(patch: Partial<ThemeConfig>) {
     void change(() => writeTheme(patch), t('savedTheme'));
+  }
+
+  async function copyMcp() {
+    const mode = mcpMode;
+    const seq = ++mcpCopySeq.current;
+    try {
+      await navigator.clipboard.writeText(mcpConfig);
+      if (mcpModeRef.current === mode && mcpCopySeq.current === seq) setMcpCopy(t('mcpCopied'));
+    } catch {
+      if (mcpModeRef.current === mode && mcpCopySeq.current === seq) setMcpCopy(t('mcpManual'));
+    }
   }
 
   function upload(kind: ThemeUploadKind, file: File, nodeId?: string) {
@@ -125,6 +151,23 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
         {updatePreferenceError && <Notice error>{t('storageError')}</Notice>}
       </section>}
       <NotifyPanel demo={demo} ready={ready}/>
+      <section class="panel stack">
+        <h2>{t('mcpTitle')}</h2>
+        <p class="muted">{t('mcpHint')}</p>
+        <div class="row wrap" role="group" aria-label={t('mcpModeLabel')}>
+          {(['portable', 'source'] as const).map(mode => <button type="button" key={mode} class="pill"
+            aria-pressed={mcpMode === mode} onClick={() => { mcpCopySeq.current += 1; mcpModeRef.current = mode; setMcpMode(mode); setMcpCopy(''); }}>
+            {t(mode === 'portable' ? 'mcpPortable' : 'mcpSource')}
+          </button>)}
+        </div>
+        <pre class="mcp-config">{mcpConfig}</pre>
+        <div class="row wrap">
+          <button type="button" onClick={() => void copyMcp()}><Files size={14}/>{t('mcpCopy')}</button>
+          {mcpCopy && <small role="status" class="muted">{mcpCopy}</small>}
+        </div>
+        <small class="muted">{t('mcpCwdNote')}</small>
+        <small class="muted">{t('mcpSpawnNote')}</small>
+      </section>
     </>}
     {section === 'agents' && (localSetup || demo
       ? <SetupPanel key="agents" section="agents" ready={ready} demo={demo}/>

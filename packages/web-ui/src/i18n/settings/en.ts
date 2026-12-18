@@ -251,5 +251,15 @@ export default {
   "extErrUnsafeDir": "Extension directory is unsafe or inaccessible.",
   "extErrBusy": "Extension state is busy. Try again shortly.",
   "extErrStateWrite": "Failed to save extension state.",
-  "extErrReloadFailed": "Failed to reload extensions."
+  "extErrReloadFailed": "Failed to reload extensions.",
+  "mcpTitle": "MCP Server",
+  "mcpHint": "Connect external MCP clients to this local HyperADE Hub over stdio.",
+  "mcpModeLabel": "MCP package type",
+  "mcpPortable": "Portable",
+  "mcpSource": "Source",
+  "mcpCopy": "Copy JSON",
+  "mcpCopied": "Configuration copied.",
+  "mcpManual": "Automatic copy unavailable. Select and copy the JSON above.",
+  "mcpCwdNote": "Run from the HyperADE root directory (or set cwd in your MCP client config to that directory).",
+  "mcpSpawnNote": "hyperade_spawn_worker is off by default; add --allow-spawn to args to enable it."
 };
