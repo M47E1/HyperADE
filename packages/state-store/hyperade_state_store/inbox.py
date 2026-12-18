@@ -6,18 +6,13 @@ import re
 import secrets
 from time import time
 
+from .artifacts import strip_artifacts
+
 SOURCES = ("adapter", "mcp", "room")
 KINDS = ("approval", "question")
 STATUSES = ("pending", "resolving", "accepted", "declined", "cancelled", "needs_reconcile")
 TERMINAL_STATUSES = ("accepted", "declined", "cancelled", "needs_reconcile")
 FILTERED_PLACEHOLDER = "[Filtered: sensitive credential or login prompt]"
-
-_SAFE_ID_KEYS = frozenset({
-    "id", "request_id", "approval_id", "turn_id", "turnId", "optionId", "method",
-    "node_instance_id", "call_id", "toolCallId", "kind", "status", "filtered",
-    "isSecret", "isOther", "risk_level", "source", "epoch", "type", "seq", "ts",
-    "node_id", "adapter_id", "thread_id",
-})
 
 _SENSITIVE_KEY = re.compile(
     r"(?i)(?:^|[_-])(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|"
@@ -74,8 +69,8 @@ def sanitize_text(text, *, extra_redact=None):
     return text, False
 
 
-def sanitize_value(value, *, extra_redact=None, skip_keys=_SAFE_ID_KEYS):
-    """Recursively sanitize nested JSON-like values; return (cleaned, filtered)."""
+def sanitize_value(value, *, extra_redact=None):
+    """Check every subtree, including protocol IDs; benign scalars pass unchanged."""
     if isinstance(value, str):
         return sanitize_text(value, extra_redact=extra_redact)
     if isinstance(value, list):
@@ -86,7 +81,7 @@ def sanitize_value(value, *, extra_redact=None, skip_keys=_SAFE_ID_KEYS):
         changed = False
         out = []
         for item in value:
-            clean, hit = sanitize_value(item, extra_redact=extra_redact, skip_keys=skip_keys)
+            clean, hit = sanitize_value(item, extra_redact=extra_redact)
             if hit:
                 changed = True
             out.append(clean)
@@ -97,16 +92,12 @@ def sanitize_value(value, *, extra_redact=None, skip_keys=_SAFE_ID_KEYS):
         out = None
         for key, item in value.items():
             key_str = str(key)
-            if key_str in skip_keys:
-                if out is not None:
-                    out[key] = item
-                continue
             if secret_question and key_str in ("question", "header", "placeholder", "title", "summary") and isinstance(item, str) and item:
                 clean, hit = FILTERED_PLACEHOLDER, True
             elif _SENSITIVE_KEY.search(key_str) and isinstance(item, str) and item and item != FILTERED_PLACEHOLDER:
                 clean, hit = FILTERED_PLACEHOLDER, True
             else:
-                clean, hit = sanitize_value(item, extra_redact=extra_redact, skip_keys=skip_keys)
+                clean, hit = sanitize_value(item, extra_redact=extra_redact)
             if hit or clean is not item:
                 if out is None:
                     out = deepcopy(value)
@@ -148,7 +139,7 @@ def _normalize_options(options, options_json, *, extra_redact=None):
         filtered = True
     if not isinstance(cleaned, list):
         cleaned = [FILTERED_PLACEHOLDER]
-    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), allow_nan=False), filtered
+    return strip_artifacts(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), allow_nan=False)), filtered
 
 
 def _project(row):
@@ -178,7 +169,8 @@ def _clean_reason(reason, *, extra_redact=None):
         raise ValueError("reason must be a string")
     if len(reason) > 1000:
         raise ValueError("reason exceeds 1000 characters")
-    return sanitize_text(reason, extra_redact=extra_redact)
+    clean, hit = sanitize_text(reason, extra_redact=extra_redact)
+    return strip_artifacts(clean), hit
 
 
 def get_item(db, item_id):
@@ -199,8 +191,7 @@ def find_adapter_item(db, node_id, adapter_id, thread_id, request_id):
     row = db.execute(
         """SELECT * FROM decision_items
            WHERE source='adapter' AND node_id=? AND adapter_id=? AND thread_id=? AND request_id=?
-           ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'resolving' THEN 1 ELSE 2 END,
-                    epoch DESC, created_at DESC LIMIT 1""",
+           ORDER BY epoch DESC LIMIT 1""",
         (node_id, adapter_id, thread_id, request_id),
     ).fetchone()
     return _project(row)
@@ -227,8 +218,8 @@ def upsert_pending(db, *, source, kind, node_id, adapter_id, thread_id, request_
     clean_opts, hit_opts = _normalize_options(options, options_json, extra_redact=extra_redact)
     clean_reason, hit_reason = _clean_reason(reason, extra_redact=extra_redact)
     is_filtered = int(bool(filtered or hit_title or hit_summary or hit_opts or hit_reason))
-    norm_title = _display_text(clean_title)
-    norm_summary = _display_text(clean_summary)
+    norm_title = strip_artifacts(_display_text(clean_title))
+    norm_summary = strip_artifacts(_display_text(clean_summary))
     norm_risk = risk_level if isinstance(risk_level, str) and risk_level.strip() else "normal"
     row_id = item_id if isinstance(item_id, str) and item_id else secrets.token_hex(16)
     now = time() if created_at is None else float(created_at)
@@ -328,6 +319,26 @@ def cancel_stale_mcp(db, reason="hub_restarted", *, settled_at=None):
         """UPDATE decision_items SET status='cancelled', reason=?, settled_at=?
            WHERE source='mcp' AND status IN ('pending','resolving')""",
         (clean_reason, now),
+    ).rowcount
+
+
+def mark_stale_resolving(db, reason="hub_restarted"):
+    """An interrupted dispatch has no confirmed receipt and must not be retried."""
+    return db.execute(
+        """UPDATE decision_items SET status='needs_reconcile', reason=?, settled_at=?
+           WHERE source!='mcp' AND status='resolving'""",
+        (_clean_reason(reason)[0], time()),
+    ).rowcount
+
+
+def cancel_missing_adapter(db, node_id, adapter_id, thread_id, epoch, reason, pending_ids=(), *, before=None):
+    """Expire only pending prompts covered by this thread snapshot or turn end."""
+    keep = " AND request_id NOT IN (" + ",".join("?" for _ in pending_ids) + ")" if pending_ids else ""
+    return db.execute(
+        f"""UPDATE decision_items SET status='cancelled', reason=?, settled_at=?
+            WHERE source='adapter' AND node_id=? AND adapter_id=? AND thread_id=?
+              AND epoch<=? AND status='pending' AND (? IS NULL OR created_at<=?){keep}""",
+        (_clean_reason(reason)[0], time(), node_id, adapter_id, thread_id, epoch, before, before, *pending_ids),
     ).rowcount
 
 

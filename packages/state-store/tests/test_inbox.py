@@ -152,6 +152,55 @@ class InboxStoreTests(unittest.TestCase):
         self.assertEqual(results.count(True), 1)
         self.assertEqual(results.count(False), workers - 1)
 
+    def test_release_only_while_claimed_and_recover_interrupted_dispatch(self):
+        store = StateStore(self.root)
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            for source in ("adapter", "room", "mcp"):
+                item, _ = inbox.upsert_pending(db, source=source, kind="approval", node_id="local",
+                                               adapter_id="codex", thread_id="t", request_id="p")
+                self.assertFalse(inbox.release_claim(db, item["id"]))
+                inbox.claim_resolving(db, item["id"])
+                self.assertTrue(inbox.release_claim(db, item["id"]))
+                inbox.claim_resolving(db, item["id"])
+            self.assertEqual(inbox.mark_stale_resolving(db), 2)
+            self.assertEqual(inbox.mark_stale_resolving(db), 0)
+            self.assertEqual(inbox.cancel_stale_mcp(db), 1)
+            for row in inbox.list_items(db, "all"):
+                self.assertFalse(inbox.release_claim(db, row["id"]))
+                self.assertEqual(row["status"], "cancelled" if row["source"] == "mcp" else "needs_reconcile")
+                self.assertEqual(row["reason"], "hub_restarted")
+                self.assertIsInstance(row["settled_at"], float)
+
+    def test_identity_fields_do_not_exempt_secrets_or_nested_values(self):
+        clean = {"request_id": "r1", "turn_id": "t1", "seq": 7, "isSecret": False}
+        self.assertEqual(inbox.sanitize_value(clean), (clean, False))
+        secret = "sk-nested-credential12345"
+        for field in ("id", "optionId", "status", "kind", "type", "source", "node_id", "method"):
+            for value in (secret, [{"id": secret}], {"request_id": {"token": "hidden"}}):
+                with self.subTest(field=field, value=value):
+                    result, filtered = inbox.sanitize_value({field: value})
+                    self.assertTrue(filtered)
+                    self.assertNotIn(secret, str(result))
+                    self.assertNotIn("hidden", str(result))
+
+    def test_artifact_grants_stripped_from_all_persisted_display_fields(self):
+        store = StateStore(self.root)
+        self.addCleanup(store.close)
+        url = "https://host.test/api/nodes/n1/artifacts/html/n1_" + "a" * 32
+        with store.transaction() as db:
+            item, _ = inbox.upsert_pending(
+                db, source="adapter", kind="approval", node_id="local", adapter_id="codex",
+                thread_id="t1", request_id="p", title=url, summary=url, reason=url,
+                options=[{"optionId": "once", "name": url, "nested": [url]}],
+            )
+            self.assertEqual([item[k] for k in ("title", "summary", "reason")], ["[attachment]"] * 3)
+            self.assertEqual(item["options"][0]["nested"], ["[attachment]"])
+            self.assertNotIn("/artifacts/", item["options_json"])
+            inbox.claim_resolving(db, item["id"])
+            _, final = inbox.finalize(db, item["id"], "declined", reason="see " + url)
+            self.assertEqual(final["reason"], "see [attachment]")
+
     def test_mcp_cancelled_on_reopen_and_adapter_preserved(self):
         store = StateStore(self.root)
         with store.transaction() as db:

@@ -599,8 +599,9 @@ class Handler(BaseHTTPRequestHandler):
                                              "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
             if path in _HANDOFF and (hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer ")):
                 return self._deny(403, "forbidden")
-            if ((path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"))
-                    and self._one("Authorization", "").lower().startswith("bearer ")):
+            if ((path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/")
+                 or path == "/api/inbox" or _INBOX_RESOLVE.fullmatch(path))
+                    and self._one("Authorization", "").lower().split(None, 1)[:1] == ["bearer"]):
                 if self.command == "POST" and 0 < content_length <= APPROVAL_LIMIT:
                     with suppress(OSError, ValueError, DropError):
                         self._body(APPROVAL_LIMIT)
@@ -809,6 +810,9 @@ class Handler(BaseHTTPRequestHandler):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
+        if scoped is not None and (path == "/api/inbox" or _INBOX_RESOLVE.fullmatch(path)):
+            self._drain_reject()
+            return self._deny(403, "forbidden")
         if path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"):
             result = handle_approval_route(self, hub, method, path, url,
                                            owner_on_loopback=owner_on_loopback, scoped=scoped, epoch=epoch)
@@ -925,7 +929,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(400, "invalid_request")
             self._require_json()
             payload = object_body(self._body(16384))
-            return self._send(hub.resolve_inbox_request(inbox_match[1], payload, expected_epoch=epoch))
+            return self._send(hub.resolve_inbox_request(inbox_match[1], payload, expected_epoch=epoch,
+                                                        owner_on_loopback=owner_on_loopback))
         if method == "POST" and path == "/api/theme":
             payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             with hub.write_scope(expected_epoch=epoch, allow_demo=True):

@@ -72,6 +72,9 @@ test('ACP buttons render the summary and post exact option IDs; Pi and Codex ret
   const target = { node: 'desk', adapter: 'extra_acp-2' };
   const approval = { request_id: 'p', summary: 'Review /tmp/fixture', options: [
     { optionId: 'approve/a', name: 'Once', kind: 'allow_once' }, { optionId: 'reject/b', name: 'Never', kind: 'reject_always' },
+    { optionId: 'persist', name: 'Persistent', kind: 'allow_always' },
+    { optionId: 'forever', name: 'Forever', kind: 'allow_forever' },
+    { optionId: 'always', name: 'Always', kind: 'always' },
   ] };
   const answer = decision => answerApproval(target, 'task/a', approval.request_id, decision);
   const card = ApprovalCard({ approval, busy: false, answer });

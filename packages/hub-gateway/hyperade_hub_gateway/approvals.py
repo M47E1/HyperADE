@@ -274,12 +274,12 @@ def _err(handler, method, status, code):
 _DEMO_ERROR = ("approvals_disabled_in_demo", 409, "External approvals are disabled in demo mode")
 
 
-def _run_write(handler, hub, epoch, fn):
+def _run_write(handler, hub, epoch, fn, status=200):
     if hub.demo_mode:
         return _err(handler, "GET", 409, "approvals_disabled_in_demo")
     try:
         with hub.write_scope(expected_epoch=epoch, allow_demo=False, demo_error=_DEMO_ERROR):
-            return fn()
+            return reply(sanitize_approval_payload(fn())[0], status)
     except AdapterError as exc:
         if exc.code == "demo_mode_changed" and hub.demo_mode:
             return _err(handler, "GET", 409, "approvals_disabled_in_demo")
@@ -310,7 +310,7 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
                 return _err(handler, method, 400, "invalid_request")
             handler._require_json()
             payload = object_body(handler._body(APPROVAL_LIMIT))
-            return _run_write(handler, hub, epoch, lambda: reply(hub.approvals.create(payload), 201))
+            return _run_write(handler, hub, epoch, lambda: hub.approvals.create(payload), 201)
         return _err(handler, method, 405, "method_not_allowed")
     if len(tail) == 1:
         if method != "GET":
@@ -335,10 +335,10 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
                 handler._require_json()
                 if object_body(handler._body(1024)):
                     return _err(handler, "GET", 400, "invalid_request")
-            return _run_write(handler, hub, epoch, lambda: reply(hub.approvals.cancel(aid)))
+            return _run_write(handler, hub, epoch, lambda: hub.approvals.cancel(aid))
         handler._require_json()
         data = object_body(handler._body(APPROVAL_LIMIT))
         if data.keys() != {"decision"}:
             return _err(handler, "GET", 400, "invalid_request")
-        return _run_write(handler, hub, epoch, lambda: reply(hub.resolve_external_approval(aid, data["decision"], expected_epoch=epoch)))
+        return _run_write(handler, hub, epoch, lambda: hub.resolve_external_approval(aid, data["decision"], expected_epoch=epoch))
     return _err(handler, method, 404, "not_found")

@@ -147,7 +147,8 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
       <button type="submit" class="primary" disabled={busy || !approval.questions?.length}>{t('submitAnswer')}</button>
     </> : <div class="row wrap">
       {Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
-        typeof option?.optionId === 'string' && option.optionId && <button type="button" key={option.optionId}
+        typeof option?.optionId === 'string' && option.optionId &&
+        !['allow_always', 'allow_forever', 'always'].includes(option.kind ?? '') && <button type="button" key={option.optionId}
           class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
           onClick={() => answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
         <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>{confirm ? t('yes') : t('once')}</button>

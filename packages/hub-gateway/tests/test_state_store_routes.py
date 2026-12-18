@@ -361,9 +361,10 @@ class StateRoutes(unittest.TestCase):
                 self.assertEqual(task[key], "N/A")
             for query in ("?node_id=peer", "?adapter_id=other", "?state=DONE"):
                 self.assertEqual(self.tasks(query), [])
-            node.return_value = reply({"error": "not_found"}, 404)
+            # Only a definite pre-apply rejection is retryable; 404 ends the prompt.
+            node.return_value = reply({"error": "thread_busy"}, 409)
             answer = dict(request_id="p", decision="accept")
-            self.api("POST", AGENT + "/threads/thread/approve", answer, 404)
+            self.api("POST", AGENT + "/threads/thread/approve", answer, 409)
             self.assertEqual(self.tasks()[0]["state"], "WAITING_APPROVAL")
             node.return_value = reply({"ok": True})
             self.api("POST", AGENT + "/threads/thread/approve", answer)
@@ -499,8 +500,9 @@ class StateRoutes(unittest.TestCase):
         node = Mock()
         with self.hub(node) as hub:
             for tid, status in (("answered", 200), ("failed", 404), ("timeout", 504)):
-                node.return_value = reply({"ok": status == 200}, status)
+                node.side_effect = [reply({"id": tid}), reply({"ok": status == 200}, status)]
                 self.api("POST", AGENT + f"/threads/{tid}/approve", {"request_id": "p", "decision": "decline"}, status)
+                self.assertEqual(node.call_args.args[0], "POST")
                 hub.log.add(turn("approval_required", tid, request_id="p"))
             self.assertEqual({row["thread_id"]: row["state"] for row in self.tasks()},
                              {"answered": "RUNNING", "failed": "WAITING_APPROVAL", "timeout": "WAITING_APPROVAL"})
@@ -510,11 +512,13 @@ class StateRoutes(unittest.TestCase):
     def test_projection_failures_preserve_successful_node_results(self):
         receipt = {"ok": True, "thread_id": "thread", "mode": "restart", "turn_id": "t"}
         node = Mock(return_value=reply(receipt, 202))
-        with self.hub(node):
+        with self.hub(node) as hub:
             for path, body, projection in (
                     ("/turns", {"prompt": "first"}, "start"),
                     ("/threads/thread/steer", {"text": "again"}, "start"),
                     ("/threads/thread/approve", {"request_id": "p", "decision": "accept"}, "answer")):
+                if projection == "answer":
+                    hub.log.add(turn("approval_required", request_id="p"))
                 with (self.subTest(path=path), self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"),
                       patch.object(tasks, projection, side_effect=sqlite3.OperationalError)):
                     self.assertEqual(self.api("POST", AGENT + path, body, 202), receipt)

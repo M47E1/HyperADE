@@ -83,6 +83,8 @@ test('DecisionItemCard disables accept/answer for filtered items, hides allow_al
     options: [
       { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
       { optionId: 'always', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'forever', kind: 'allow_forever' },
+      { optionId: 'persist', kind: 'always' },
       { optionId: 'no', name: 'Reject', kind: 'reject_once' },
     ],
   });
@@ -131,13 +133,16 @@ test('inbox.updated passes the SSE allowlist and dispatches only from Hub in liv
   });
   await state.refreshMesh();
   const close = state.connectEvents(state.getState().epoch);
-  t.after(close);
+  t.after(() => { close(); controller.close(); });
   await new Promise(r => setImmediate(r));
   const counts = [];
   win.addEventListener('inbox.updated', e => counts.push(e.detail?.pending_count));
   const send = obj => controller.enqueue(encoder.encode('data: ' + JSON.stringify(obj) + '\n\n'));
   send({ seq: 1, type: 'inbox.updated', node_id: 'peer', adapter_id: 'codex', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 9 } });
-  send({ seq: 2, type: 'inbox.updated', node_id: 'hub', adapter_id: 'system', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 3 } });
+  send({ seq: 2, type: 'approval.external', node_id: 'hub', adapter_id: 'mcp', ts: '2026-12-01T00:00:00Z', payload: { status: 'pending' } });
+  // A repeated sequence must be dropped: approval.external advanced the cursor without incrementing the badge.
+  send({ seq: 2, type: 'inbox.updated', node_id: 'hub', adapter_id: 'system', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 8 } });
+  send({ seq: 3, type: 'inbox.updated', node_id: 'hub', adapter_id: 'system', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 3 } });
   await new Promise(r => setTimeout(r, 20));
   assert.deepEqual(counts, [3]);
 });

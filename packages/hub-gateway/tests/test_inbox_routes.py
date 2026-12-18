@@ -1,5 +1,6 @@
 """HTTP, concurrency, restart, and full-chain filtering tests for the Decision Inbox."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ from test_hub_gateway import TOKEN, read_events, request, running
 
 
 AGENT = "/api/nodes/local/agents/codex"
+EXTERNAL = "/api/approvals/external"
 
 
 def approval_event(request_id="req-1", *, thread_id="t1", adapter_id="codex", **payload):
@@ -210,6 +212,7 @@ class InboxRoutesTests(unittest.TestCase):
         outcomes = [
             ConnectionResetError("node disconnected"),
             TimeoutError("timed out"),
+            ValueError("malformed remote response"),
             reply({"error": "upstream"}, 503),
             AdapterError(502, "bad_gateway", "down"),
         ]
@@ -236,6 +239,166 @@ class InboxRoutesTests(unittest.TestCase):
                     self.assertEqual(inbox.get_item(db, item_id)["status"], "needs_reconcile")
             self.assertEqual(idx, len(outcomes))
             self.assertEqual(self.api("GET", "/api/inbox")["pending_count"], 0)
+
+    def test_only_definite_rejections_can_be_retried(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for code in (400, 403, 409, 422, 404, 408, 429):
+                for raises in (False, True):
+                    rid = f"p-{code}-{raises}"
+                    hub._publish(approval_event(rid), demo=False)
+                    item = self.api("GET", "/api/inbox")["items"][0]
+                    path = f"/api/inbox/{item['id']}/resolve"
+                    node.side_effect = AdapterError(code, "rejected", "test") if raises else None
+                    node.return_value = reply({"error": "rejected"}, code)
+                    result = self.api("POST", path, {"decision": "accept"}, status=code)
+                    state = "cancelled" if code == 404 else "needs_reconcile" if code in (408, 429) else "pending"
+                    self.assertEqual(result["status"], state)
+                    with hub.store.transaction() as db:
+                        row = inbox.get_item(db, item["id"])
+                        self.assertEqual(row["status"], state)
+                        if code == 404:
+                            self.assertEqual(row["reason"], "approval_not_found")
+                    node.reset_mock(side_effect=True)
+                    node.return_value = reply({"ok": True})
+                    retry = self.api("POST", path, {"decision": "decline"})
+                    self.assertEqual(retry["already_settled"], state != "pending")
+                    self.assertEqual(node.call_count, int(state == "pending"))
+
+    def test_local_unexpected_exception_is_not_a_pending_retry(self):
+        with self.hub() as hub:
+            handler = Mock(side_effect=ValueError("unexpected"))
+            item = hub.record_decision(source="room", kind="approval", node_id="local", adapter_id="room",
+                                       thread_id="t", request_id="r", handler=handler)
+            path = f"/api/inbox/{item['id']}/resolve"
+            self.assertEqual(self.api("POST", path, {"decision": "accept"}, 502)["status"], "needs_reconcile")
+            self.assertEqual(self.api("POST", path, {"decision": "accept"})["status"], "needs_reconcile")
+            handler.assert_called_once()
+            self.assertNotIn(item["id"], hub._decision_handlers)
+
+    def test_missing_mirror_uses_task_prompt_not_post_and_requires_request_id(self):
+        node = Mock(return_value=reply({"ok": True}))
+        with self.hub(node) as hub:
+            path = AGENT + "/threads/t1/approve"
+            with patch("hyperade_hub_gateway.inbox_service.observe_published"):
+                hub._publish(approval_event("s", source={"kind": [{"token": "hidden"}]}), demo=False)
+                hub._publish(approval_event("plain"), demo=False)
+                hub._publish(dict(approval_event(), type="thread.updated",
+                                  payload={"pending_approvals": [{"request_id": "s"}, {"request_id": "plain"}]}),
+                             demo=False)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+            for rid in (None, "", "unknown"):
+                self.api("POST", path, {"request_id": rid, "decision": "accept"}, 404)
+            blocked = self.api("POST", path, {"request_id": "s", "decision": "accept"}, 403)
+            self.assertEqual(blocked["error"], "filtered_decision_blocked")
+            node.assert_not_called()
+            ok = {"request_id": "plain", "decision": "accept"}
+            self.api("POST", path, ok)
+            self.assertTrue(self.api("POST", path, ok)["already_settled"])
+            node.assert_called_once()
+            rows = {r["request_id"]: r for r in hub.list_inbox({"status": "all"})["items"]}
+            self.assertTrue(rows["s"]["filtered"])
+            self.assertEqual(rows["plain"]["status"], "accepted")
+
+    def test_detail_repairs_filters_and_reconciles_only_explicit_pending_lists(self):
+        secret = "sk-live-detail-secret"
+        detail = {"id": "t/1", "pending_approvals": [
+            {"request_id": "s", "title": secret}, {"approval_id": "live"}, {"request_id": "busy"},
+        ]}
+        node = Mock(side_effect=lambda *args: reply(detail))
+        with self.hub(node) as hub:
+            path = AGENT + "/threads/t%2F1"
+            result = self.api("GET", path)
+            self.assertNotIn(secret, json.dumps(result))
+            rows = {r["request_id"]: r for r in hub.list_inbox({})["items"]}
+            self.assertEqual(set(rows), {"s", "live", "busy"})
+            self.assertTrue(rows["s"]["filtered"])
+            self.assertEqual([rows["s"][k] for k in ("node_id", "adapter_id", "thread_id", "epoch")],
+                             ["local", "codex", "t/1", 1])
+            self.api("POST", path + "/approve", {"request_id": "s", "decision": "accept"}, 403)
+            self.api("POST", path + "/approve", {"request_id": "missing", "decision": "accept"}, 404)
+            self.assertTrue(all(call.args[0] == "GET" for call in node.call_args_list))
+            del detail["pending_approvals"]
+            self.api("GET", path)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 3)
+            with hub.store.transaction() as db:
+                inbox.claim_resolving(db, rows["busy"]["id"])
+            cursor = hub.log.cursor()
+            detail["pending_approvals"] = [{"approval_id": "live"}]
+            self.api("GET", path)
+            event, = read_events(self.port, f"/api/events?since={cursor}", 1)
+            self.assertEqual((event["type"], event["payload"]["pending_count"]), ("inbox.updated", 1))
+            detail["pending_approvals"] = []
+            self.api("GET", path)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, rows["busy"]["id"])["status"], "resolving")
+                self.assertEqual(inbox.get_item(db, rows["live"]["id"])["status"], "cancelled")
+
+    def test_turn_end_and_stale_detail_cannot_cancel_a_new_turn(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for kind in ("turn.completed", "turn.failed", "turn.stopped"):
+                key = ("local", "codex", kind)
+                hub._publish(approval_event("old", thread_id=kind, turn_id="first"), demo=False)
+                def advance(*_):
+                    with hub.store.transaction() as db:
+                        tasks.start(db, key, {"turn_id": "second"}, explicit=True)
+                    hub._publish(approval_event("new", thread_id=kind, turn_id="second"), demo=False)
+                    return reply({"pending_approvals": []})
+
+                node.side_effect = advance
+                self.api("GET", AGENT + "/threads/" + kind)
+                end = dict(approval_event(thread_id=kind), type=kind, payload={"turn_id": "first"})
+                hub._publish(end, demo=False)
+                node.side_effect = None
+                node.return_value = reply({"pending_approvals": [{"request_id": "old", "turn_id": "first"}]})
+                self.api("GET", AGENT + "/threads/" + kind)
+                with hub.store.transaction() as db:
+                    current = inbox.find_adapter_item(db, *key, "new")
+                    self.assertEqual((current["status"], current["epoch"]), ("pending", 2))
+                cursor = hub.log.cursor()
+                hub._publish(dict(end, payload={"turn_id": "second"}), demo=False)
+                self.assertEqual(hub.log.cursor(), cursor + 2)
+                with hub.store.transaction() as db:
+                    for rid in ("old", "new"):
+                        item = inbox.find_adapter_item(db, *key, rid)
+                        self.assertEqual((item["status"], item["reason"]), ("cancelled", kind))
+
+    def test_acp_option_kind_is_authoritative_on_both_routes(self):
+        node = Mock(return_value=reply({"ok": True}))
+        kinds = ("allow_once", "allow", "reject_once", "reject_always", "deny", "reject",
+                 "allow_always", "allow_forever", "always")
+        options = [{"optionId": f"opt-{i}", "kind": kind} for i, kind in enumerate(kinds)]
+        with self.hub(node) as hub:
+            for legacy in (True, False):
+                for i, kind in enumerate(kinds[:6]):
+                    rid = f"acp-{legacy}-{i}"
+                    hub._publish(approval_event(rid, adapter_id="agy-acp", options=options), demo=False)
+                    item, = hub.list_inbox({})["items"]
+                    path = ("/api/nodes/local/agents/agy-acp/threads/t1/approve" if legacy
+                            else f"/api/inbox/{item['id']}/resolve")
+
+                    def choose(choice, status):
+                        option = {"optionId": choice, "kind": "allow_once"}
+                        payload = ({"request_id": rid, "decision": option} if legacy
+                                   else {"decision": "answer", "answer": option})
+                        return self.api("POST", path, payload, status)
+
+                    node.reset_mock()
+                    if i == 0:
+                        self.assertEqual(choose("unknown", 400)["error"], "invalid_request")
+                        for opt in options[6:]:
+                            self.assertEqual(choose(opt["optionId"], 403)["error"], "permanent_approval_forbidden")
+                        if not legacy:
+                            for decision, answer in (("accept", {"optionId": "opt-6"}), ("answer", "opt-6")):
+                                self.api("POST", path, {"decision": decision, "answer": answer}, 403)
+                        node.assert_not_called()
+                    choose(options[i]["optionId"], 200)
+                    node.assert_called_once()
+                    with hub.store.transaction() as db:
+                        self.assertEqual(inbox.get_item(db, item["id"])["status"],
+                                         "accepted" if kind.startswith("allow") else "declined")
 
     def test_sensitive_sample_filtered_across_db_detail_sse_notify_and_blocked(self):
         secret = "sk-live-supersecret999888"
@@ -323,6 +486,10 @@ class InboxRoutesTests(unittest.TestCase):
                 handler=lambda *_: {"reason_forwarded": True},
             )
             hub._publish(approval_event("adp-1", title="Keep me", summary="Still pending"), demo=False)
+            hub._publish(approval_event("interrupted", thread_id="t2"), demo=False)
+            with hub.store.transaction() as db:
+                interrupted = inbox.find_adapter_item(db, "local", "codex", "t2", "interrupted")
+                inbox.claim_resolving(db, interrupted["id"])
             self.assertEqual(self.api("GET", "/api/inbox")["pending_count"], 2)
 
         with self.hub(lambda *_: reply({"ok": True})) as hub:
@@ -332,6 +499,72 @@ class InboxRoutesTests(unittest.TestCase):
             with hub.store.transaction() as db:
                 row = inbox.get_item(db, mcp_item["id"])
                 self.assertEqual((row["status"], row["reason"]), ("cancelled", "hub_restarted"))
+                row = inbox.get_item(db, interrupted["id"])
+                self.assertEqual((row["status"], row["reason"]), ("needs_reconcile", "hub_restarted"))
+
+    def test_external_respond_rebuilds_missing_mirror_or_fails_closed(self):
+        prompt = {"title": "Review", "summary": "Enter your password", "risk_level": "high"}
+        with self.hub() as hub:
+            with patch("hyperade_hub_gateway.inbox_service.sync_external_approval", return_value=({}, True)):
+                aid = self.api("POST", EXTERNAL, prompt, 201)["id"]
+                path = f"{EXTERNAL}/{aid}/respond"
+                self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+                with patch.object(hub.approvals, "respond") as respond:
+                    self.assertEqual(self.api("POST", path, {"decision": "deny"}, 503)["error"], "inbox_unavailable")
+                    respond.assert_not_called()
+            self.assertEqual(self.api("POST", path, {"decision": "approve"}, 403)["error"], "filtered_decision_blocked")
+            self.assertEqual(hub.approvals.get(aid)["status"], "pending")
+            item, = hub.list_inbox({})["items"]
+            self.assertTrue(item["filtered"])
+            with patch.object(hub.approvals, "_emit"):
+                hub.approvals.cancel(aid)
+            self.assertEqual(self.api("POST", path, {"decision": "approve"}, 409)["error"], "approval_already_resolved")
+            self.assertEqual(hub.list_inbox({"status": "cancelled"})["items"][0]["id"], item["id"])
+            self.assertNotIn(item["id"], hub._decision_handlers)
+
+    def test_authoritative_cancel_wins_over_inflight_client_rejection(self):
+        entered, release = Event(), Event()
+
+        def reject(*_):
+            entered.set()
+            release.wait(5)
+            raise AdapterError(409, "conflict", "not applied")
+
+        with self.hub() as hub, ThreadPoolExecutor(max_workers=1) as pool:
+            aid = hub.approvals.create({"title": "Check", "summary": "Deploy", "risk_level": "high"})["id"]
+            item, = hub.list_inbox({})["items"]
+            path = f"/api/inbox/{item['id']}/resolve"
+            with patch.object(hub.approvals, "respond", side_effect=AdapterError(422, "invalid", "refused")):
+                self.assertEqual(self.api("POST", path, {"decision": "accept"}, 422)["status"], "pending")
+                self.assertIn(item["id"], hub._decision_handlers)
+            with patch.object(hub.approvals, "respond", side_effect=reject):
+                future = pool.submit(self.api, "POST", path, {"decision": "accept"}, 409)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    self.api("POST", f"{EXTERNAL}/{aid}/cancel", {})
+                    with hub.store.transaction() as db:
+                        self.assertEqual(inbox.get_item(db, item["id"])["status"], "cancelled")
+                finally:
+                    release.set()
+                self.assertEqual(future.result(timeout=5)["status"], "cancelled")
+            self.assertNotIn(item["id"], hub._decision_handlers)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+
+    def test_mcp_rollback_checks_authority_even_before_cancel_callback(self):
+        with self.hub() as hub:
+            aid = hub.approvals.create({"title": "Check", "summary": "Test", "risk_level": "low"})["id"]
+            item, = hub.list_inbox({})["items"]
+
+            def reject(*_):
+                with patch.object(hub.approvals, "_emit"):
+                    hub.approvals.cancel(aid)
+                raise AdapterError(409, "conflict", "not applied")
+
+            with patch.object(hub.approvals, "respond", side_effect=reject):
+                path = f"/api/inbox/{item['id']}/resolve"
+                self.assertEqual(self.api("POST", path, {"decision": "accept"}, 409)["status"], "cancelled")
+            self.assertNotIn(item["id"], hub._decision_handlers)
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
 
     def test_mcp_live_handler_and_codex_question_mapping(self):
         seen_mcp = []
@@ -399,6 +632,9 @@ class InboxRoutesTests(unittest.TestCase):
             cs = self.api("POST", "/api/approvals/external",
                           {"title": "Need key", "summary": f"Use {secret}", "risk_level": "high"}, status=201)
             sid = cs["id"]
+            self.assertTrue(cs["filtered"])
+            self.assertNotIn(secret, json.dumps(cs))
+            self.assertNotIn(secret, json.dumps(self.api("GET", EXTERNAL)))
             inbox_s = self.api("GET", "/api/inbox")["items"][0]
             self.assertTrue(inbox_s["filtered"])
             self.assertNotIn(secret, json.dumps(inbox_s))
@@ -412,7 +648,17 @@ class InboxRoutesTests(unittest.TestCase):
             self.assertNotIn(secret, out_blob)
             self.api("POST", f"/api/inbox/{inbox_s['id']}/resolve", {"decision": "accept"}, status=403)
             self.api("POST", f"/api/approvals/external/{sid}/respond", {"decision": "approve"}, status=403)
-            self.api("POST", f"/api/approvals/external/{sid}/respond", {"decision": "deny"}, status=200)
+            denied = self.api("POST", f"{EXTERNAL}/{sid}/respond", {"decision": "deny"})
+            self.assertNotIn(secret, json.dumps(denied))
+            settled = self.api("POST", f"/api/inbox/{inbox_s['id']}/resolve", {"decision": "accept"})
+            self.assertEqual(settled, {"ok": True, "already_settled": True, "status": "declined"})
+            self.assertEqual(self.api("POST", f"{EXTERNAL}/{sid}/respond", {"decision": "approve"}, 409)["error"],
+                             "approval_already_resolved")
+            cid = self.api("POST", EXTERNAL, {"title": "Cancel", "summary": secret, "risk_level": "low"}, 201)["id"]
+            for _ in range(2):
+                cancelled = self.api("POST", f"{EXTERNAL}/{cid}/cancel", {})
+                self.assertEqual(cancelled["status"], "cancelled")
+                self.assertNotIn(secret, json.dumps(cancelled))
 
 
 if __name__ == "__main__":

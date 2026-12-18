@@ -614,6 +614,8 @@ export function connectEvents(epoch: number) {
         window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));
       return;
     }
+    // MCP lifecycle frames advance the stream cursor; only inbox.updated carries the count.
+    if (type === 'approval.external') return;
     if (type === 'inbox.updated') {
       if (fromHub && !current.demo && typeof window !== 'undefined')
         window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));

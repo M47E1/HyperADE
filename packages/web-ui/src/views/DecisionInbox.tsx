@@ -85,7 +85,8 @@ export function safeChoiceOptions(item: DecisionItem): DecisionChoiceOption[] {
   const list = Array.isArray(item.options) ? item.options : [];
   return list.filter((entry): entry is DecisionChoiceOption =>
     Boolean(entry && typeof entry === 'object' && typeof (entry as DecisionChoiceOption).optionId === 'string' &&
-      (entry as DecisionChoiceOption).optionId && (entry as DecisionChoiceOption).kind !== 'allow_always'));
+      (entry as DecisionChoiceOption).optionId &&
+      !['allow_always', 'allow_forever', 'always'].includes((entry as DecisionChoiceOption).kind ?? '')));
 }
 
 export function buildAnswerPayload(
@@ -168,7 +169,7 @@ export function DecisionItemCard({
         </button>
         <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
         <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>
-      </> : choices.length > 0 ? <>
+      </> : !filtered && item.options?.length ? <>
         {choices.map(opt => <button type="button" key={opt.optionId}
           class={opt.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
           onClick={() => onSubmit('answer', { optionId: opt.optionId })}>

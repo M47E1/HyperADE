@@ -178,6 +178,10 @@ class ExternalApprovalRoutes(unittest.TestCase):
         for owner in (False, True):
             with self.subTest(owner=owner):
                 self.api("POST", body=PROMPT, status=403, auth=owner, headers=headers)
+                for method, path, body in (("GET", "/api/inbox", None),
+                                           ("POST", "/api/inbox/abc/resolve", {"decision": "accept"})):
+                    code, _, raw = request(self.primary.server_port, method, path, body, headers, auth=owner)
+                    self.assertEqual((code, json.loads(raw)), (403, {"error": "forbidden"}))
         self.assertEqual(self.api("GET"), {"approvals": []})
 
     def test_invalid_fields_risk_lengths_and_control_characters(self):
@@ -219,6 +223,31 @@ class ExternalApprovalRoutes(unittest.TestCase):
         error = self.api("POST", path + "/respond", {"decision": "approve"}, status=409)
         self.assertEqual(error["error"], "approval_already_resolved")
         self.assertEqual(self.api("GET", path), cancelled)
+
+    def test_inbox_mcp_cancel_is_loopback_only_but_owner_can_respond_remotely(self):
+        tunnel = self.tunnel()
+        headers = {"Host": TUNNEL_HOST, "Cf-Access-Jwt-Assertion": "fixture"}
+        for action, expected in (("accept", "approved"), ("decline", "denied"), ("cancel", "cancelled")):
+            aid = self.create()["id"]
+            code, _, raw = request(tunnel.server_port, "GET", "/api/inbox", headers=headers, auth=False)
+            self.assertEqual(code, 200)
+            item, = json.loads(raw)["items"]
+            path = "/api/inbox/" + item["id"] + "/resolve"
+            with patch("hyperade_state_store.inbox.claim_resolving") as claim:
+                code, _, raw = request(tunnel.server_port, "POST", path, {"decision": "cancel"}, headers, auth=False)
+                self.assertEqual((code, json.loads(raw)["error"]), (403, "local_approvals_only"))
+                code, _, raw = request(self.primary.server_port, "POST", path, {"decision": "answer", "answer": "no"})
+                self.assertEqual((code, json.loads(raw)["error"]), (400, "invalid_request"))
+                claim.assert_not_called()
+            self.assertEqual(self.hub.approvals.get(aid)["status"], "pending")
+            self.assertIn(item["id"], self.hub._decision_handlers)
+            if action == "cancel":
+                code, _, raw = request(self.primary.server_port, "POST", path, {"decision": action})
+            else:
+                code, _, raw = request(tunnel.server_port, "POST", path, {"decision": action}, headers, auth=False)
+            self.assertEqual(code, 200, raw)
+            self.assertEqual(self.hub.approvals.get(aid)["status"], expected)
+            self.assertNotIn(item["id"], self.hub._decision_handlers)
 
     def test_invalid_actions_and_queries_leave_request_pending(self):
         item = self.create()

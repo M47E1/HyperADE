@@ -407,6 +407,7 @@ class Gateway(SetupOnboarding):
             self._load_mesh_generations()
         with self.store.transaction() as db:
             inbox.cancel_stale_mcp(db)
+            inbox.mark_stale_resolving(db, reason="hub_restarted")
             pending = tasks.pending(db)
             latest = db.execute("""SELECT max(version) FROM (
                 SELECT max(read_version, metadata_version) AS version FROM search_threads
@@ -751,8 +752,9 @@ class Gateway(SetupOnboarding):
     def resolve_external_approval(self, approval_id, decision, *, expected_epoch=None):
         return inbox_service.resolve_external_approval(self, approval_id, decision, expected_epoch=expected_epoch)
 
-    def resolve_inbox_request(self, item_id, payload, *, expected_epoch=None):
-        return inbox_service.resolve_inbox_request(self, item_id, payload, expected_epoch=expected_epoch)
+    def resolve_inbox_request(self, item_id, payload, *, expected_epoch=None, owner_on_loopback=False):
+        return inbox_service.resolve_inbox_request(self, item_id, payload, expected_epoch=expected_epoch,
+                                                   owner_on_loopback=owner_on_loopback)
 
     def list_tasks(self, filters):
         if filters.keys() - {"node_id", "adapter_id", "state"}:
@@ -800,6 +802,8 @@ class Gateway(SetupOnboarding):
         # Reads and accepted receipts can share an SSE cursor, but not an update order.
         with self.lock:
             since = self.log.cursor()
+            read_started = time()
+            generation = self._node_generation(node_id)
             self._search_version += 1
             version = self._search_version
         result = node.request("GET", target, {}, None)
@@ -809,13 +813,16 @@ class Gateway(SetupOnboarding):
             data = decode_json(result[2], max_bytes=JSON_LIMIT)
         except ValueError:
             return result, None
+        result, data = inbox_service.sanitize_thread_detail(result, data)
         if rest and not search.valid_detail(data):
             return result, None
-        result, data = inbox_service.sanitize_thread_detail(result, data)
         with self.lock:
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
-                    detail = {"id": unquote(rest[0]), **data}
+                    thread = unquote(rest[0])
+                    detail = {"id": thread, **data}
+                    if self.store is not None and generation is not None and self._node_generation(node_id) == generation:
+                        inbox_service.sync_thread_detail(self, (node_id, adapter, thread), generation, detail, read_started)
                     search.update(self.store, search.index_thread, node_id, adapter, detail, since, version)
                 else:
                     rows = data.get(resource) if isinstance(data, dict) else data
@@ -867,15 +874,15 @@ class Gateway(SetupOnboarding):
         request = object_body(body)
         thread = unquote(path[-1]) if path else None
         approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
-        if approval and not isinstance(node, DemoNode) and not self.demo_mode:
-            settled = inbox_service.resolve_approve_route(
-                self, node_id, node, target, headers, body, request, expected_epoch=expected_epoch,
-            )
-            if settled is not None:
-                return settled
         with self.write_scope(expected_epoch=expected_epoch, allow_demo=isinstance(node, DemoNode)):
             self._ensure_node(node_id, node)
             with self.log.command(approval) as since:
+                if approval and not isinstance(node, DemoNode):
+                    settled = inbox_service.resolve_approve_route(
+                        self, node_id, node, target, headers, body, request, expected_epoch=expected_epoch,
+                    )
+                    if settled is not None:
+                        return settled
                 result = node.request("POST", target, headers, body)
                 if not 200 <= result[0] < 300:
                     return result
