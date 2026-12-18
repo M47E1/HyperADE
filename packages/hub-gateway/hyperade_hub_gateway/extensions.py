@@ -37,10 +37,14 @@ EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle)")
 
 
-def _check_tree_names(names):
+_DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json"})
+
+
+def _check_tree_names(names, *, allow_hidden=False):
     for name in names:
         folded = name.casefold()
-        if not plain_segment(name) or sensitive_segment(name) or folded == "notify.json" or folded.startswith(".env"):
+        if (not plain_segment(name) or sensitive_segment(name) or folded in _DENY_TREE_NAMES
+                or folded.startswith(".env") or (not allow_hidden and folded.startswith("."))):
             raise ValueError("Unsafe extension tree")
 
 
@@ -71,9 +75,11 @@ def _directory_path(path):
 
 
 def _tree_hash(root, fingerprints):
-    _check_tree_names(root.parts[1:])
+    _check_tree_names(root.parts[1:-1], allow_hidden=True)
+    _check_tree_names((root.name,))
     root = _directory_path(root)
-    _check_tree_names(root.parts[1:])  # Recheck expanded Windows short names before scanning.
+    _check_tree_names(root.parts[1:-1], allow_hidden=True)  # Recheck expanded Windows short names before scanning.
+    _check_tree_names((root.name,))
     for parent, name, directory in _tree_entries(root):
         if directory:
             continue

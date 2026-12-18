@@ -111,7 +111,8 @@ class ManifestTests(unittest.TestCase):
                 extension_tree_sha256(root)
 
     def test_hash_rejects_sensitive_entries_and_case_collisions_before_open(self):
-        names = (".ssh", ".Env", ".env.local", ".envrc", "cache.sqlite-shm", "secrets.json",
+        names = (".ssh", ".Env", ".env.local", ".envrc", ".hidden-dir", ".hidden.json", "auth.json", "ssh-nodes.json",
+                 "cache.sqlite-shm", "secrets.json",
                  "nodes.json", "setup.json", "NOTIFY.JSON", "a.key", "a.pem", "a.token", "a.pfx", ".git", "bad.")
         with (tempfile.TemporaryDirectory() as tmp, patch("os.scandir") as scan,
               patch("os.path.normcase", ntpath.normcase),
