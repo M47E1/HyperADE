@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ stdlib (0 deps)" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="Zero Docker & Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="Windows | macOS | Linux" /></a>
-  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.1-2563eb" alt="Release v0.4.1" /></a>
+  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.0-2563eb" alt="Release v0.5.0" /></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
-    <img src="docs/hero-light.png" alt="HyperADE v0.4.1 Topology War Room on desktop and mobile PWA" width="100%" />
+    <img src="docs/hero-light.png" alt="HyperADE v0.5.0 Topology War Room on desktop and mobile PWA" width="100%" />
   </picture>
 </p>
 <p align="center">
@@ -37,7 +37,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-commander-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-commander-light.png" />
-    <img src="docs/hero-commander-light.png" alt="HyperADE v0.4.1 Commander Workbench with read-only Git Diff and high-risk command approval" width="100%" />
+    <img src="docs/hero-commander-light.png" alt="HyperADE v0.5.0 Commander Workbench with read-only Git Diff and high-risk command approval" width="100%" />
   </picture>
 </p>
 <p align="center">
@@ -55,7 +55,7 @@
 
 ### How HyperADE compares
 
-| Dimension | HyperADE (`v0.4.1`) | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
+| Dimension | HyperADE (`v0.5.0`) | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Runtime & Footprint** | Pure Python 3.10+ stdlib (`0` pip deps) + `< 60 KiB` gzip Web UI + `148.5 KiB` Win WPF/WebView2 shell; zero Electron, zero Docker | Electron desktop app with embedded terminal PTY and browser preview | Electron desktop app backed by local server and shared Web UI | Docker sandbox microservice runtime + Web GUI (Agent Canvas) & K8s/cloud support |
 | **Multi-Machine & Mobile** | Symmetric Hub + Node Agent over Tailscale (6-digit pairing, Ed25519/X25519 + HMAC-SHA256) + mobile PWA (Tailscale or Cloudflare Access) | SSH worktrees to remote hosts + native iOS/Android companion apps | T3 Connect (Cloudflare tunnel), LAN, Tailscale HTTPS, SSH + Web/mobile clients | Web-first multi-machine control plane (Docker/K8s/VPC; no standalone native mobile app) |
@@ -72,7 +72,7 @@
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default); SSE replay is bounded and in memory only.
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations you configure are separate from this guarantee.
 
-## What this MIT open-core repository ships (v0.4.1)
+## What this MIT open-core repository ships (v0.5.0)
 
 The open-core repository includes **19 Python packages** (`dependencies = []`) plus `web-ui` and `desktop-shell-win`. It ships the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets, **1-click top-bar EN/ZH toggle**, **1-click top-bar minimal sprite-free toggle**, plus per-theme local wallpapers and node icons), **Extension API v1** (6 UI slot kinds mounted by `ExtensionHost`, plus bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** chunked streaming inbox with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **fail-closed high-risk command approval**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. Private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, and private mobile gateway deployments plug in externally via `--ext-dir`.
 
@@ -215,9 +215,9 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 | Measure | Result | Baseline |
 | --- | --- | --- |
-| Backend verification | **19 stdlib test suites** (`python -S`); Python 3.10+ runtime has **0 required pip packages** | v0.4.1 (`01f76bc`) |
-| Web UI unit tests | **77/77 passed** | v0.4.1 (`01f76bc`) |
-| Web UI bundle (gzip) | **41.55 KiB** entry JS + CSS · **52.79 KiB** default route · **58.79 KiB** mobile topology · **58.46 KiB** desktop cloud (all `< 60 KiB`) | v0.4.1 (`01f76bc`) |
+| Backend verification | **19 stdlib test suites** (`python -S`); Python 3.10+ runtime has **0 required pip packages** | Historical (`01f76bc`) |
+| Web UI unit tests | **77/77 passed** | Historical (`01f76bc`) |
+| Web UI bundle (gzip) | **41.55 KiB** entry JS + CSS · **52.79 KiB** default route · **58.79 KiB** mobile topology · **58.46 KiB** desktop cloud (all `< 60 KiB`) | Historical (`01f76bc`) |
 | Windows desktop package | **2.95 MiB** portable bundle, excluding system runtimes; `HyperADEShell.exe` **148.5 KiB** | Historical (`184a09c`) |
 | Mesh control-plane handshake | **13.56 ms** for a forward-secret 1-RTT Ed25519 + X25519 exchange | Historical (`184a09c`) |
 | Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256; microbenchmark, not end-to-end latency | Historical (`184a09c`) |

@@ -279,7 +279,7 @@ export default function App() {
     + (mobile ? ' is-mobile' : '') + (native ? ' desktop-shell' : '')} data-wallpaper={Boolean(wallpaper)}>
     <a href="#main" class="skip-link" onClick={event => { event.preventDefault(); document.getElementById('main')?.focus(); }}>{t('skip')}</a>
     <header class={native ? 'top native-top' : 'top'} onMouseDown={e => titleMouse(e, 'drag')} onDblClick={e => titleMouse(e, 'maximize')}>
-      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.4.1</small></a>
+      <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.5.0</small></a>
       {!mobile && nav()}
       <div class="top-right">
         {canAdd && <div class="add-menu-wrap" ref={addMenuRef}>

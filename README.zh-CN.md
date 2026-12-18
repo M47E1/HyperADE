@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ 纯标准库" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="零 Docker 零 Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="全平台支持" /></a>
-  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Release-v0.4.1-2563eb" alt="v0.4.1" /></a>
+  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.0-2563eb" alt="v0.5.0" /></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.zh-CN.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.zh-CN.png" />
-    <img src="docs/hero-light.zh-CN.png" alt="HyperADE v0.4.1 桌面端与手机 PWA 拓扑战情室" width="100%" />
+    <img src="docs/hero-light.zh-CN.png" alt="HyperADE v0.5.0 桌面端与手机 PWA 拓扑战情室" width="100%" />
   </picture>
 </p>
 <p align="center">
@@ -37,7 +37,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-commander-dark.zh-CN.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-commander-light.zh-CN.png" />
-    <img src="docs/hero-commander-light.zh-CN.png" alt="HyperADE v0.4.1 Commander 指挥台：多机对话、只读 Git Diff 与高危命令审批" width="100%" />
+    <img src="docs/hero-commander-light.zh-CN.png" alt="HyperADE v0.5.0 Commander 指挥台：多机对话、只读 Git Diff 与高危命令审批" width="100%" />
   </picture>
 </p>
 <p align="center">
@@ -55,7 +55,7 @@
 
 ### 主流方案客观对照
 
-| 维度 | HyperADE（`v0.4.1`） | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
+| 维度 | HyperADE（`v0.5.0`） | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
 | :--- | :--- | :--- | :--- | :--- |
 | **运行时与资源占用** | 纯 Python 3.10+ 标准库（`0` pip 依赖）+ `< 60 KiB` gzip Web UI + `148.5 KiB` Win WPF/WebView2 壳；零 Electron、零 Docker | Electron 桌面应用（含内置终端 PTY 与浏览器预览） | Electron 桌面应用 + 本地服务与 Web 前端 | Docker 沙箱微服务运行时 + Web GUI（Agent Canvas）及 K8s/云端部署 |
 | **多机协同与移动端** | 对称式 Hub + Node Agent，Tailscale 自动发现 + 6 位码双向配对（Ed25519/X25519 + HMAC-SHA256）+ 手机 PWA（Tailscale / Cloudflare Access） | SSH worktrees 接远端主机 + 原生 iOS/Android 伴侣 App | T3 Connect（Cloudflare 隧道）、LAN、Tailscale HTTPS、SSH + Web/移动客户端 | Web 优先的多机控制面（Docker/K8s/VPC；无独立原生手机伴侣 App） |
@@ -72,7 +72,7 @@
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）；SSE 回放仅限有界内存。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
 
-## 本仓库的 MIT 开源核心包含什么？（v0.4.1）
+## 本仓库的 MIT 开源核心包含什么？（v0.5.0）
 
 开源核心包含 **19 个零依赖 Python 包**（`dependencies = []`），另有 `web-ui` 和 `desktop-shell-win`。仓库提供对称式 Hub 与节点运行时、Windows 原生 WebView2 桌面壳、斜切战情室 Web 界面（暗夜/浅色/极客三套预设、**顶栏 EN/ZH 双语一键切换**、**顶栏极简去立绘一键开关** + 本地分主题壁纸与节点图标）、**Extension API v1**（由 `ExtensionHost` 挂载的 6 类 UI 扩展槽及有界节点遥测）、多引擎代理适配器、Tailscale 配对与组网认证（公开 `/node/v1/health` 与认证后 `/node/v1/status` 严格隔离）、**Drop v2** 流式收件与沙箱预览及 **Drop → 总指挥媒体交接**、**只读 Git Diff**、**高危命令人工审批拦截**、**7 渠道推送通知**（飞书/钉钉/企微/Telegram/Bark/ntfy/Webhook）、**移动端扫码接入**，以及可选 Cloudflare Access JWT 校验。私有 GPU 切模调度器、客服接管流程、个人简报流、CNG 设备身份与私有手机网关部署通过 `--ext-dir` 外部插件热插拔挂载。
 
@@ -212,9 +212,9 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 | 维度 | 结果 | 基线 |
 | --- | --- | --- |
-| 后端验证 | **19 套纯标准库测试**（`python -S`）；Python 3.10+ 运行时 **0 个必装 pip 包** | v0.4.1（`01f76bc`） |
-| Web UI 单测 | **77/77 通过** | v0.4.1（`01f76bc`） |
-| Web UI 体积（gzip） | 入口 JS + CSS **41.55 KiB** · 默认路由 **52.79 KiB** · 手机拓扑 **58.79 KiB** · 桌面云状 **58.46 KiB**（均 `< 60 KiB`） | v0.4.1（`01f76bc`） |
+| 后端验证 | **19 套纯标准库测试**（`python -S`）；Python 3.10+ 运行时 **0 个必装 pip 包** | 历史数据（`01f76bc`） |
+| Web UI 单测 | **77/77 通过** | 历史数据（`01f76bc`） |
+| Web UI 体积（gzip） | 入口 JS + CSS **41.55 KiB** · 默认路由 **52.79 KiB** · 手机拓扑 **58.79 KiB** · 桌面云状 **58.46 KiB**（均 `< 60 KiB`） | 历史数据（`01f76bc`） |
 | Windows 桌面便携包 | **2.95 MiB**（不含系统运行时）；`HyperADEShell.exe` **148.5 KiB** | 历史数据（`184a09c`） |
 | 组网控制面握手 | Ed25519 + X25519 **1-RTT** 前向保密握手 **13.56 ms** | 历史数据（`184a09c`） |
 | 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**，是微基准，不是端到端耗时 | 历史数据（`184a09c`） |

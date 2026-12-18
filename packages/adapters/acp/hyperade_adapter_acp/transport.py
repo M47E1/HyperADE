@@ -234,7 +234,7 @@ class AcpClient:
                     raise AdapterError(504, "timed_out", "ACP connection timed out")
                 result = conn.call("initialize", {
                     "protocolVersion": 1, "clientCapabilities": {},
-                    "clientInfo": {"name": "hyperade", "version": "0.4.1"},
+                    "clientInfo": {"name": "hyperade", "version": "0.5.0"},
                 }, remaining)
                 if not isinstance(result, dict) or result.get("protocolVersion") != 1:
                     raise AdapterError(502, "protocol_error", "ACP v1 was not negotiated")
