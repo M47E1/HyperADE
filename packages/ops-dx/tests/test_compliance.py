@@ -137,6 +137,38 @@ class BundleBudgetTests(unittest.TestCase):
             self.check()
 
 
+class ModuleUiTests(unittest.TestCase):
+    def test_module_stylesheet_rejects_left_accents_only(self):
+        with TemporaryDirectory() as folder:
+            path = Path("modules/sample/ui/style.css")
+            css = Path(folder) / path
+            css.parent.mkdir(parents=True)
+            for rule, blocked in (
+                ("border-left: 3px solid red", True),
+                ("border-inline-start: 3px solid red", True),
+                ("box-shadow: inset 3px 0 0 red", True),
+                ("position: absolute; left: 0; width: 3px; background: red", True),
+                ("background: white; border: 1px solid gray; padding-left: 8px", False),
+            ):
+                with self.subTest(rule=rule):
+                    css.write_text(f"/* card */\n.card {{ {rule}; }}", encoding="utf-8")
+                    findings = []
+                    audit.check_text(path, css.read_text(encoding="utf-8"), findings)
+                    self.assertEqual(findings, [f"{path}:2: left accent border/bar"] if blocked else [])
+
+    def test_module_ui_scope_and_nested_sources(self):
+        for ext in ("js", "mjs", "cjs", "ts", "tsx", "jsx", "html", "htm", "CSS"):
+            with self.subTest(ext=ext):
+                path = Path(f"modules/sample/ui/views/card.{ext}")
+                findings = []
+                audit.check_text(path, 'style = {borderLeft: "2px solid red"}', findings)
+                self.assertEqual(findings, [f"{path}:1: left accent border/bar"])
+        for path in ("modules/sample/example.css", "modules/sample/ui/README.md", "modules/sample/test/ui/card.js"):
+            findings = []
+            audit.check_text(Path(path), "border-left: 2px solid red", findings)
+            self.assertEqual(findings, [])
+
+
 class ZeroIntrusionTests(unittest.TestCase):
     def scan(self, rel_path: str, content: str) -> list[str]:
         findings: list[str] = []

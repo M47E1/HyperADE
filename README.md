@@ -6,16 +6,16 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT_%2B_100%25_MIT_Commercial-0f766e" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/Source-MIT-0f766e" alt="MIT source code" /></a>
   <a href="#zero-telemetry--local-first-zdr"><img src="https://img.shields.io/badge/Zero_Telemetry-Local--First_ZDR-0f766e" alt="Zero Telemetry / Local-First ZDR" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ stdlib (0 deps)" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="Zero Docker & Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="Windows | macOS | Linux" /></a>
-  <a href="https://github.com/M47E1/HyperADE/releases/latest"><img src="https://img.shields.io/badge/Release-v0.5.0-2563eb" alt="Release v0.5.0" /></a>
+  <a href="docs/smoke-checklist.md"><img src="https://img.shields.io/badge/Target-v0.6.1-2563eb" alt="v0.6.1 release target" /></a>
 </p>
 
 <p align="center">
-  <em>MIT source code; default personal bundle includes optional CC BY-NC-SA 4.0 companion sprites (1-click toggle off); <code>-commercial</code> release is 100% MIT.</em>
+  <em>Project source is MIT licensed. The <code>-commercial</code> build excludes non-commercial sprites and retains third-party notices.</em>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-light.png" />
-    <img src="docs/hero-light.png" alt="HyperADE v0.5.0 Topology War Room on desktop and mobile PWA" width="100%" />
+    <img src="docs/hero-light.png" alt="HyperADE Topology War Room on desktop and mobile PWA" width="100%" />
   </picture>
 </p>
 <p align="center">
@@ -37,11 +37,11 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/hero-commander-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/hero-commander-light.png" />
-    <img src="docs/hero-commander-light.png" alt="HyperADE v0.5.0 Commander Workbench with read-only Git Diff and high-risk command approval" width="100%" />
+    <img src="docs/hero-commander-light.png" alt="HyperADE Commander Workbench with Git Diff and a command approval prompt" width="100%" />
   </picture>
 </p>
 <p align="center">
-  <sub><strong>Commander Workbench</strong> — Steer live multi-machine sessions with per-session write leases, inspect read-only Git diffs, and gate high-risk shell commands with mandatory manual approval.</sub>
+  <sub><strong>Commander Workbench</strong> — Review unified or split Git diffs, leave inline comments and stage changes from the local desktop. Per-thread write leases guard against conflicting turns.</sub>
 </p>
 
 ---
@@ -49,34 +49,49 @@
 ## Why HyperADE?
 
 - **Zero product telemetry, no HyperADE cloud:** Run locally and pair your own devices over Tailscale. No analytics SDK, cloud relay, or cloud retention.
-- **One control plane for desktop and phone:** Follow multi-machine sessions, review read-only Git diffs, approve high-risk commands, and steer supported CLIs such as Codex, Claude Code, and Antigravity (`agy-acp`).
+- **One control plane for desktop and phone:** Follow sessions, review changes and handle approvals that the CLI exposes. High-risk requests never pass on timeout. Git write actions require the local desktop owner.
 - **Private mesh and 100 GiB Drop v2:** 1-RTT Ed25519 + X25519 pairing over Tailscale; chunked streaming transfers with resume, atomic non-overwriting writes, sandboxed HTML/image previews, and Drop → Commander media handoff.
-- **Zero-dependency native footprint:** Pure Python 3.10+ stdlib (`python -S`, 0 required pip packages), `< 60 KiB` gzip Web UI, and a `148.5 KiB` Windows WPF/WebView2 shell — no Electron, no Docker.
+- **Lightweight runtime:** Python 3.10+ standard library (`python -S`, zero required pip packages) and a Windows WPF/WebView2 shell. The Windows Lite archive target is `< 2.5 MiB`, excluding system runtimes.
 
 ### How HyperADE compares
 
-| Dimension | HyperADE (`v0.5.0`) | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
+| Dimension | HyperADE (target `v0.6.1`) | Orca (`stablyai/orca`) | T3 Code (`pingdotgg/t3code`) | OpenHands (`All-Hands-AI/OpenHands`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Runtime & Footprint** | Pure Python 3.10+ stdlib (`0` pip deps) + `< 60 KiB` gzip Web UI + `148.5 KiB` Win WPF/WebView2 shell; zero Electron, zero Docker | Electron desktop app with embedded terminal PTY and browser preview | Electron desktop app backed by local server and shared Web UI | Docker sandbox microservice runtime + Web GUI (Agent Canvas) & K8s/cloud support |
+| **Runtime & Footprint** | Python 3.10+ stdlib, Web UI and optional WPF/WebView2 shell; no Electron or Docker | Electron desktop app with embedded terminal PTY and browser preview | Electron desktop app backed by local server and shared Web UI | Docker sandbox microservice runtime + Web GUI (Agent Canvas) & K8s/cloud support |
 | **Multi-Machine & Mobile** | Symmetric Hub + Node Agent over Tailscale (6-digit pairing, Ed25519/X25519 + HMAC-SHA256) + mobile PWA (Tailscale or Cloudflare Access) | SSH worktrees to remote hosts + native iOS/Android companion apps | T3 Connect (Cloudflare tunnel), LAN, Tailscale HTTPS, SSH + Web/mobile clients | Web-first multi-machine control plane (Docker/K8s/VPC; no standalone native mobile app) |
 | **Agent Integration** | Non-invasive local CLI adapters (Codex, Claude Code, `agy-acp`, Universal ACP presets, Pi RPC, DSH, custom ACP); never reads/writes CLI auth files | Wraps existing local CLIs (Claude Code, Codex, Gemini, etc.) in parallel isolated Git worktrees | Wraps existing local CLIs with mid-thread agent switching | Built-in CodeActAgent + LiteLLM runtime; also connects external CLIs via ACP |
 | **Telemetry & Privacy** | Strict zero telemetry and local-first ZDR; no analytics SDKs or cloud relay | Collects anonymous usage analytics | Product telemetry enabled by default (PostHog/Axiom; opt-out via env var `DO_NOT_TRACK=1`) | Self-hostable / enterprise VPC capable with OpenTelemetry export |
 | **Large-File Transfer** | Built-in **Drop v2** chunked private-mesh streaming up to `100 GiB` (resumable, atomic write, sandboxed preview, Commander handoff) | Local filesystem / SSH worktrees (no standalone large-file transfer engine) | Files stay on host machine (no standalone large-file transfer protocol) | Files managed inside Docker sandbox container or mounted volumes |
-| **License & Distribution** | 1-line installers (`install.sh` / `install.ps1`), Windows/macOS/Linux prebuilt bundles; MIT source + 100% MIT `-commercial` release (optional CC BY-NC-SA 4.0 sprites 1-click off) | MIT open source + commercial Enterprise edition | MIT open source | MIT core + commercial Cloud/Enterprise tiers |
+| **License & Distribution** | MIT source; Windows/macOS/Linux `-commercial` builds omit non-commercial sprites and keep third-party notices | MIT open source + commercial Enterprise edition | MIT open source | MIT core + commercial Cloud/Enterprise tiers |
 
 ## Zero Telemetry & Local-First ZDR
 
-- **No product analytics or telemetry SDKs.** The Hub, Node Agent, and WebView2 shell do not phone home or track usage in the background. The Python 3.10+ backend runs on the standard library (`python -S`, zero required pip packages); the audited Web UI landing bundles are **under 60 KiB gzip**.
+- **No product analytics or telemetry SDKs.** The Hub, Node Agent, and WebView2 shell do not phone home or track usage in the background.
 - **CLI interfaces, not host credentials or private stores.** HyperADE drives local CLIs through supported interfaces (`codex`, `claude`, ACP, Pi RPC, `dsh`). HyperADE never reads or writes `~/.claude.json`, `~/.codex/auth.json`, or `state_*.sqlite*`. The [Artifact Sandbox](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) also blocks sensitive paths including `state_5.sqlite*`, `.env` and `.env.*`, `.key`/`.pem`/`.pfx` files, `.ssh`, and `nodes.json`.
 - **Narrow read-only exceptions.** The `ZI_LEGACY_READONLY_HOME` allowlist in [`scripts/audit_compliance.py`](scripts/audit_compliance.py) covers `.claude/local` for CLI discovery (bypass with `cli_path`), `.claude/projects` for session projection (override with `projects_dir=`), and `.codex/.codex-global-state.json` for workspace projection (use `CODEX_HOME` or `codex_home=` to select a different home). These exceptions do not allow writes or access to the forbidden files above.
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default). The Hub stores tasks, quick clips and bounded SSE replay in [local state.db](packages/state-store/README.md).
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations you configure are separate from this guarantee.
 
-## What this MIT open-core repository ships (v0.5.0)
+## v0.6.1 capability matrix
 
-The open-core repository includes **19 Python packages** (`dependencies = []`) plus `web-ui` and `desktop-shell-win`. It ships the symmetric hub and node runtime, Windows WebView2 shell, chamfered War-Room web UI (dark/light/geek presets, **1-click top-bar EN/ZH toggle**, **1-click top-bar minimal sprite-free toggle**, plus per-theme local wallpapers and node icons), **Extension API v1** (6 UI slot kinds mounted by `ExtensionHost`, plus bounded node telemetry), agent adapters, Tailscale pairing and mesh authentication (with unauthenticated `/node/v1/health` separated from authenticated `/node/v1/status`), **Drop v2** chunked streaming inbox with sandboxed previews and **Drop → Commander media handoff**, **read-only Git Diff**, **fail-closed high-risk command approval**, **7-channel notifications** (Feishu, DingTalk, WeCom, Telegram, Bark, ntfy, Webhook), **mobile QR onboarding**, and optional Cloudflare Access JWT validation. Private GPU schedulers, customer-service takeover workflows, personal briefing feeds, CNG-backed device identity, and private mobile gateway deployments plug in externally via `--ext-dir`.
+The v0.6.0 rows describe the merged baseline. The v0.6.1 rows are release targets, not a claim that the latest download includes them or that [on-device smoke tests](docs/smoke-checklist.md) have passed.
 
-Use the bundled UI to follow sessions, inspect read-only Git diffs, steer or stop supported runs, and handle approvals. Model and reasoning settings depend on the adapter; project creation and chat attachments are available. Per-thread write leases protect against conflicting writes.
+| Version | Workflow | What you can do and where it stops |
+| --- | --- | --- |
+| v0.6.0 | Commander & writable Git Diff | Search threads, export redacted Markdown/HTML, inspect checkpoints and work in isolated Git worktrees. Stage, unstage, discard/undo, commit, merge, push and open PRs from the primary loopback desktop, not mobile or a tunnel. |
+| v0.6.0 | Handoff, Split View & Fan-out | Preview a redacted task and optional patch before handing it to another agent. `patch_sha256` is an integrity check, not proof of origin. Compare 2–3 desktop panes or explicitly run one prompt on 2–3 targets in separate worktrees; each run consumes quota. |
+| v0.6.0 | [Extensions v1.2](docs/extension-agent-guide.md) | Six UI slot types, configuration, hot reload and context providers. Install [five optional modules](modules/README.md) on demand, e.g. `hyperade ext install local-rag`. Review the scan and trust the directory hash before enabling `@rag`. |
+| v0.6.0 | SSH & temporary compute | Connect via OpenSSH with a verified host key and remote Python 3.10+, or invite a Colab / RunPod worker. Quick Tunnel is optional; command execution requires opt-in. |
+| v0.6.0 | [Built-in MCP Server](packages/mcp-server/README.md) | `hyperade mcp` uses stdio by default; authenticated loopback HTTP is optional. List nodes/tasks, prepare or apply a Handoff, send a Drop or request approval. Worker spawning is off by default. |
+| v0.6.0 | Bidirectional Drop v2 | Resume uploads and download time-limited Outbox shares. `64 KiB` is the Drop engine's read/write buffer, **not** an end-to-end Hub memory limit. |
+| v0.6.1 | Inbox · Waiting for your decision | Review adapter approvals, questions and external MCP requests together. Filtered requests cannot be approved or answered. Disconnected MCP requests are cancelled, not revived after restart. |
+| v0.6.1 | Single-chat Second Look | Ask another agent to review the latest completed reply, optionally with a diff. Confirm cross-node or permission-bypass targets and separately confirm suspected sensitive diff content. Check the read-only tier below. |
+| v0.6.1 | Three-part task digest & `made` | Review a task digest and explicitly allowlisted local outputs only (up to 12 per task, 2 MiB each). Downloads recheck SHA-256. |
+| v0.6.1 | Setup & SSH/WSL hardening | Distinguish a missing CLI from a timeout or nonzero exit. The read-only Windows firewall probe needs no elevation and does not prove reachability. SSH pins the remote interpreter and restricts `.pyz` rollback. WSL discovery lists running distributions without starting stopped VMs. |
+
+**One-click Minimal mode:** In the standard build, switch from portraits to geometric badges in the top bar, next to EN/ZH. This changes the display, not which files ship.
+
+**Away from your desk?** Use [mobile QR onboarding](docs/mobile-guide.md) with Tailscale or optional Cloudflare Access. Notifications support Feishu, DingTalk, WeCom, Telegram, Bark, ntfy and webhooks.
 
 ```mermaid
 flowchart LR
@@ -90,7 +105,7 @@ flowchart LR
 
 ## 30-second Quickstart
 
-Prebuilt releases include `web-dist/` — **no Node.js and no `pip install` required**. Append `--commercial` (macOS/Linux) or `-Commercial` (Windows) for the **100% MIT** sprite-free release. The one-line installers automatically verify the downloaded archive against `SHA256SUMS.txt` before extracting it. For manual downloads, compare the file's SHA-256 hash with its entry in `SHA256SUMS.txt` (see [the verification instructions](docs/packaging.md#check-the-download-before-extracting-or-running-it)).
+Prebuilt releases include `web-dist/` — **no Node.js and no `pip install` required**. Append `--commercial` (macOS/Linux) or `-Commercial` (Windows) for the sprite-free build with third-party notices. The one-line installers automatically verify the downloaded archive against `SHA256SUMS.txt` before extracting it. For manual downloads, compare the file's SHA-256 hash with its entry in `SHA256SUMS.txt` (see [the verification instructions](docs/packaging.md#check-the-download-before-extracting-or-running-it)).
 
 ### Option 1 — macOS / Linux one-line portable install (no Node.js)
 
@@ -100,7 +115,7 @@ Requires Python 3.10+ and a POSIX shell. Installs to `~/.local/share/hyperade/cu
 # Standard personal bundle (optional sprites, 1-click toggle off in top bar)
 installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scripts/install.sh) && sh -c "$installer" --
 
-# 100% MIT commercial bundle (sprites stripped and disabled)
+# Commercial bundle (sprites excluded, third-party notices retained)
 installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scripts/install.sh) && sh -c "$installer" -- --commercial
 
 # Launch (or run hyperade up if ~/.local/bin is on PATH)
@@ -117,7 +132,7 @@ Install via PowerShell to `%LOCALAPPDATA%\HyperADE\app` (a fresh install default
 # Standard Lite (uses existing Python 3.10+ and .NET 8 Desktop Runtime x64)
 & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/M47E1/HyperADE/main/scripts/install.ps1').Content))
 
-# Self-contained Full + 100% MIT commercial build (no Python, .NET, or Node.js required)
+# Self-contained Full commercial build (no separate Python, .NET, or Node.js required)
 & ([scriptblock]::Create((Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/M47E1/HyperADE/main/scripts/install.ps1').Content)) -Edition full -Commercial
 ```
 
@@ -126,8 +141,8 @@ Install via PowerShell to `%LOCALAPPDATA%\HyperADE\app` (a fresh install default
 Prefer manual download? [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) lists eight packages:
 
 - **Windows Full and Lite Setup EXE (2):** Standard only. Run the installer directly; there is no `-commercial` Setup EXE.
-- **Windows Full and Lite portable ZIP (4):** Both come in standard and `-commercial` (100% MIT) editions. Unzip the archive and run `HyperADEShell.exe`.
-- **macOS/Linux portable `.tar.gz` (2):** Standard and `-commercial` (100% MIT). See Option 1 and [the packaging guide](docs/packaging.md).
+- **Windows Full and Lite portable ZIP (4):** Both come in standard and `-commercial` editions. Unzip the archive and run `HyperADEShell.exe`.
+- **macOS/Linux portable `.tar.gz` (2):** Standard and `-commercial`. See Option 1 and [the packaging guide](docs/packaging.md).
 
 - **Auto-detect local CLIs:** HyperADE scans `PATH` and common install locations and probes real protocol handshakes; rescan anytime without restarting the Hub.
 - **Pair two computers without a terminal:** Connect both to the same tailnet and use the 6-digit pairing dialog in **Topology** (one code pairs both ways between compatible Hubs).
@@ -140,7 +155,7 @@ With Python 3.10+ and Node.js, build the UI once:
 ```sh
 cd packages/web-ui
 npm install
-npm run build   # Use npm run build:commercial for the 100% MIT sprite-free build
+npm run build   # Use npm run build:commercial to exclude the optional sprites
 cd ../..
 python3 scripts/hyperade.py up --open
 ```
@@ -199,31 +214,39 @@ Every core building block lives in its own package and can be vendored or copied
 
 See [docs/packaging.md](docs/packaging.md) for all eight release packages, SHA-256 verification commands (`SHA256SUMS.txt`), and offline mirror setup.
 
-## Bundled adapters & verification
+## Adapter verification and Second Look guarantees
 
 | Verification tier | Adapters |
 | --- | --- |
 | Live-tested | Codex (`codex`), Claude Code (`claude-code`), Antigravity (`agy-acp`) |
-| Protocol-tested & contract-verified (not installed locally on 2026-12-19) | OpenCode (`opencode`), Gemini CLI (`gemini-cli`), Pi RPC (`pi-rpc`), DeepSeek Harness (`dsh`) |
+| Protocol and contract tests only | OpenCode (`opencode`), Gemini CLI (`gemini-cli`), Pi RPC (`pi-rpc`), DeepSeek Harness (`dsh`) |
 | Experimental ACP presets | Kimi Code (`kimi-code`), Qwen Code (`qwen-code`), Goose (`goose`), Augment Code (`auggie`), Cline (`cline`), GitHub Copilot (`copilot`) |
 
-Experimental presets are not live-tested. For custom ACP (`HYPERADE_ACP_CUSTOM`), verify the CLI's capabilities before use.
+Only the first tier reflects live CLI tests. Even there, capabilities vary: [Claude Code](packages/adapters/claude-code/README.md) does not expose interactive approval replies here. Verify custom ACP (`HYPERADE_ACP_CUSTOM`) separately.
+
+| Second Look mode | What protects the workspace? |
+| --- | --- |
+| `enforced` | The target adapter explicitly enforces read-only execution, with permission bypass off. |
+| `prompt_only` | The prompt asks for a review without edits. The target may still write files. Assume this for built-ins unless enforcement is explicitly reported. |
+
+**Contribute a live-test PR:** Use a disposable workspace and a real CLI. Include the adapter ID, OS, CLI and HyperADE versions, reproducible steps and redacted outcomes for discovery, a turn, resume, stop and approvals where supported. Mark unsupported or untested actions. Add a regression fixture if needed; omit credentials, private paths and raw transcripts.
 
 The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP configuration and capability gating. HyperADE targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents keep their native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running there. The live demo is simulated, not adapter validation.
 
 ## Verification and measurements
 
+Run the [v0.6.1 smoke checklist](docs/smoke-checklist.md) on the candidate build. The Web UI's 60 KiB gzip budget is warning-only until v1.0.0. The figures below are historical, not v0.6.1 measurements.
+
 | Measure | Result | Baseline |
 | --- | --- | --- |
 | Backend verification | **19 stdlib test suites** (`python -S`); Python 3.10+ runtime has **0 required pip packages** | Historical (`01f76bc`) |
 | Web UI unit tests | **77/77 passed** | Historical (`01f76bc`) |
-| Web UI bundle (gzip) | **41.55 KiB** entry JS + CSS · **52.79 KiB** default route · **58.79 KiB** mobile topology · **58.46 KiB** desktop cloud (all `< 60 KiB`) | Historical (`01f76bc`) |
-| Windows desktop package | **2.95 MiB** portable bundle, excluding system runtimes; `HyperADEShell.exe` **148.5 KiB** | Historical (`184a09c`) |
+| Web UI bundle (gzip) | **41.55 KiB** entry JS + CSS · **52.79 KiB** default route · **58.79 KiB** mobile topology · **58.46 KiB** desktop cloud | Historical (`01f76bc`) |
 | Mesh control-plane handshake | **13.56 ms** for a forward-secret 1-RTT Ed25519 + X25519 exchange | Historical (`184a09c`) |
 | Mesh data-plane auth | **15.5 µs/op** with stdlib HMAC-SHA256; microbenchmark, not end-to-end latency | Historical (`184a09c`) |
 | Drop v2 streaming | **2,409 MiB/s** on a local 64 MiB test | Historical (`184a09c`) |
 
 ## License & artwork notice
 
-- **Source code:** [MIT License](LICENSE).
-- **Optional companion sprites (`packages/web-ui/public/theme/sprites/`):** Enabled by default in standard non-commercial builds (1-click toggle off in the top bar or Appearance settings) and **excluded from MIT**. Derived from [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)) and original character art by **ZipZipPipe（胖次狐）** / **上善无形** — **non-commercial use only**. For commercial redistribution under MIT, build with `npm run build:commercial` or `scripts/package-win.ps1 -Commercial`, which strips all sprites and disables built-in sprite loading. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and [`packages/web-ui/public/theme/sprites/LICENSE.md`](packages/web-ui/public/theme/sprites/LICENSE.md) for full attribution.
+- **Project source:** [MIT](LICENSE). The `-commercial` build excludes non-commercial sprites and retains [third-party notices](THIRD_PARTY_NOTICES.md). Bundled dependencies and runtimes keep their own terms.
+- **Optional companion sprites:** Standard builds show them by default. They are **excluded from MIT** and for **non-commercial use only**. Derived from [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)) and original character art by **ZipZipPipe（胖次狐）** / **上善无形**. See [artwork credits](packages/web-ui/public/theme/sprites/LICENSE.md). Use `npm run build:commercial` or `scripts/package-win.ps1 -Commercial` to strip the assets and disable built-in sprite loading.

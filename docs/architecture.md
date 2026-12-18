@@ -1,4 +1,4 @@
-# HyperADE v0.5.0 architecture and security model
+# HyperADE v0.6.1 architecture and security model
 
 HyperADE separates the browser-facing gateway from the process that runs an agent. The same node contract serves a local workstation or a remote peer. **The trust boundary is the operator and their machines, not an untrusted tenant.** Pairing grants access to agent sessions and actions; it does not sandbox agent execution or override the CLI's permission policy.
 
@@ -30,36 +30,52 @@ flowchart LR
 
 ## Roles and wire boundaries
 
-- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name.
+- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor|ext|mcp` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name.
 - [**`node-agent`**](../packages/node-agent/README.md) owns adapter calls, node-wide events, incoming Drop files, and artifact grants. Run it as an HTTP service (default `127.0.0.1:18090`) or embed `NodeApp` with no listener. Its CLI runs a node, not a browser-facing Hub.
 - [**`hub-gateway`**](../packages/hub-gateway/README.md) serves the UI and API on one origin (default `127.0.0.1:18089`). It can embed the local `NodeApp`, fall back to a lightweight host, and proxy authenticated requests to other machines' Node Agents. The roles are symmetric across machines: either can run its own Hub and serve its own Node Agent. There is no automatic Hub election, Hub-to-Hub replication, or reverse grant from a one-way pairing.
 - **Events:** The Node Agent streams `GET /node/v1/events?since=N`. The Hub collects local and remote events and gives them a single sequence for `GET /api/events?since=N`. The local [state store](../packages/state-store/README.md) retains replay across Hub restarts (50,000 events or seven days, whichever comes first). On foreground or network recovery the UI reconnects immediately, refreshes the mesh and known active threads, and replays retained events when possible. An out-of-window cursor gets `409`; recovery then reconnects without that cursor. LIVE DEMO uses simulated nodes and resets the Hub event stream on mode switches.
 - **Write leases:** The Node Agent serializes writes to a thread, rejecting concurrent writes with `409 thread_busy` and outdated `expected_turn_seq` with `409 stale_turn_seq`. Starts return `turn_seq`; the UI rereads detail after steer/stop and on a conflict. This is per thread and process, not a distributed lock. An interrupted write is not silently replayed by the UI.
 - **Adapter transports:** A universal ACP stdio engine drives Antigravity, the bundled ACP presets, and custom `HYPERADE_ACP_CUSTOM` entries. Pi uses native RPC and DSH uses the headless CLI with JSON output. See the [adapter guide](adapter-guide.md) for preset IDs and verification tiers. ACP and Pi expose live approvals in thread detail so the UI can restore prompts after a disconnect.
 
-| Surface | v0.5.0 routes |
+## Route reference
+
+This covers the v0.6.0 baseline and the v0.6.1 contract for the decision inbox, task digest and outputs, Second Look, firewall diagnostics and SSH/WSL hardening. Verify those additions on the integrated build using the [smoke checklist](smoke-checklist.md). Product versions are independent of the Node protocol version.
+
+| Surface | Routes and scope |
 | --- | --- |
 | Hub bootstrap | `GET /api/health`, `POST /api/browser/ticket` |
 | Task projection | `GET /api/tasks` with optional `node_id`, `adapter_id` and `state` filters. Missing values are reported as `N/A`. |
 | Task digest | `GET /api/tasks/digest` reads only the Hub database. Up to ten tasks per section, newest updates first. Pending decisions and approval waits take precedence; running tasks without activity for over 120 seconds are stuck. The last hour of completions and aborts appears under progress and stuck respectively. Demo returns empty sections. |
-| Task outputs | Loopback owner only, no tunnel or demo. `POST /api/tasks/{id}/made` accepts `{"paths":["reports/result.txt"]}` relative to the task's registered local workspace. Up to 12 distinct paths, 2 MiB each; re-registering a path refreshes its fingerprint, not its ID. `GET` lists metadata; `GET /api/tasks/{id}/made/{artifact_id}/download` rechecks the live registration, file safety, size and SHA-256 before returning an attachment. |
+| Task outputs | Loopback owner only, no tunnel, mobile or demo. `POST /api/tasks/{id}/made` accepts `{"paths":["reports/result.txt"]}` relative to the task's registered local workspace. Up to 12 distinct paths, 2 MiB each; re-registering a path refreshes its fingerprint, not its ID. `GET` lists metadata; `GET /api/tasks/{id}/made/{artifact_id}/download` rechecks the live registration, file safety, size and SHA-256 before returning an attachment. |
 | Decision inbox | `GET /api/inbox` (`status`, `limit`) and `POST /api/inbox/{id}/resolve` (owner auth, non-demo, `<= 16 KiB` JSON body). Unified two-phase settlement with `/approve`; sensitive prompts are filtered before persistence/SSE/notify and blocked from accept/answer (`403 filtered_decision_blocked`). |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
 | Hub preferences and demo | `GET/POST /api/theme`, `POST /api/theme/upload`, `GET /theme-custom/{name}`, `POST /api/demo/toggle` |
 | Notifications and phone onboarding | `GET/POST /api/notify/config`, `POST /api/notify/test`, `GET /api/onboarding/qr` (ticket-free IP URL) |
+| External MCP approvals | `POST /api/approvals/external` (create), `GET /api/approvals/external` (pending), `GET /api/approvals/external/{id}` (optional `?wait=1`), `POST /api/approvals/external/{id}/respond` (`approve` or `deny`), `POST /api/approvals/external/{id}/cancel`. Creation and cancellation require the loopback owner. |
+| Event stream | `GET /api/events?since=N` (SSE). `approval.external` reports external approval changes; `inbox.updated` carries the pending count. Re-fetch the inbox for current decisions. |
 | Setup and Host Node (loopback owner only; blocked over tunnels) | `GET /api/setup/state`, `POST /api/setup/rescan`, `POST /api/setup/custom-acp`, `POST /api/setup/ext-dirs`, `GET /api/mesh/host-node`, `POST /api/mesh/host-node/enable`, `POST /api/mesh/host-node/code`, `POST /api/mesh/host-node/disable` |
+| Windows firewall | `GET /api/setup/firewall` (primary loopback owner only; tunnels get `403`). Read-only inbound rule hints without elevation, not a reachability check. No rule changes. |
+| SSH hosts | `GET/POST /api/mesh/ssh`, `GET /api/mesh/ssh/config-hosts`, `POST /api/mesh/ssh/probe`, `POST /api/mesh/ssh/{node_id}/reconnect`, `DELETE /api/mesh/ssh/{node_id}`. Primary loopback owner only; remote cache cleanup is opt-in. |
 | Mobile and Cloudflare onboarding (loopback owner only) | `POST /api/onboarding/mobile-access`, `GET /api/onboarding/cloudflare`, `POST /api/onboarding/cloudflare/config`, `POST /api/onboarding/cloudflare/toggle`, `POST /api/onboarding/cloudflare/rescan` |
 | Ephemeral compute and reverse tunnel | `POST /api/mesh/ephemeral-invite`, `GET /api/mesh/ephemeral/worker.py`, `POST /api/mesh/ephemeral/connect`, `POST /api/mesh/ephemeral/poll`, `POST /api/mesh/ephemeral/reply`, `POST /api/mesh/ephemeral/disconnect`, `GET /api/compute/{node_id}/v1/models`, `POST /api/compute/{node_id}/v1/chat/completions`, `GET /api/compute/{node_id}/snippet`, `POST /api/compute/{node_id}/bind` |
+| Colab / RunPod controls | `GET /api/mesh/ephemeral/quick-tunnel`, `POST /api/mesh/ephemeral/quick-tunnel/start`, `POST /api/mesh/ephemeral/quick-tunnel/stop`, `POST /api/mesh/ephemeral/{node_id}/exec`. Primary loopback desktop only. Commands require both the `exec` scope and worker opt-in. |
 | Local desktop updater (owner on a non-borrowed loopback-only listener) | `GET /api/system/update/check`, `POST /api/system/update/apply` (requires the primary token and no `Origin` header) |
 | Node bootstrap | `GET /node/v1/health` (public within the IP allowlist), `POST /node/v1/pair` (code), `POST /node/v1/handshake` (signed hello) |
 | Node session | `GET /node/v1/status`, `GET /node/v1/events`, `POST /node/v1/mesh/revoke` (authenticated peer revokes itself) |
 | Agent dispatch | Hub `/api/nodes/{id}/agents/{adapter}/…` maps to Node `/node/v1/agents/{adapter}/…`; see the [Web UI route table](../packages/web-ui/README.md) for method and suffix details |
+| Search and replay | `GET /api/search`, `POST /api/nodes/{node_id}/agents/{adapter_id}/threads/{tid}/export` (Markdown or HTML; redaction on by default in the UI). |
+| Single-chat Second Look | `POST /api/nodes/{node_id}/agents/{adapter_id}/threads/{tid}/second-look`. The URL identifies the source; the Hub starts a separate review at the selected target. No scoped tokens or demo mode. |
+| Task Handoff | `POST /api/handoff/prepare`, `POST /api/handoff/apply` → authenticated Node `/node/v1/handoff/prepare` and `/node/v1/handoff/apply`. Not the Drop media handoff. |
 | Workspace and Git | Under each agent: `GET/POST /workspaces`, `GET /git/summary` and `GET /git/diff` for a registered `workspace_id`. JSON results are bounded below 1 MiB before adding workspace fields; check `truncated` before treating a list or patch as complete. |
+| Worktrees and checkpoints | Under each agent: `GET/POST /worktrees`, `DELETE /worktrees/{task_id}`; under `/threads/{tid}`: `GET /checkpoints`, `GET /checkpoints/{seq}/diff`, `POST /checkpoints/{seq}/restore`. Restore requires the primary local desktop. |
+| Git actions | Under each agent's `/git/`: POST `stage`, `unstage`, `discard`, `discard/undo`, `commit`, `merge`, `merge/abort`, `push`, `pr`; GET `pr/status`. Primary loopback desktop owner only, not mobile, tunnel or demo. |
 | Drop and artifacts | Add to `/api/nodes/{id}` on the Hub or `/node/v1` on the Node Agent: `POST /drop/init`, `/drop/chunk`, `/drop/status`, `/drop/finish`, `/drop/cancel`; `GET /drop/recent` and `/artifacts/{kind}/{cap_id}` |
+| Shared Outbox and clips | Under `/api/nodes/{id}/drop`: `GET /outbox`, `POST /outbox/share`, `GET /download/{id}`, `POST /outbox/{id}/notify`, `DELETE /outbox/{id}`. Hub: `GET/POST /api/drop/clips`, `DELETE /api/drop/clips/{id}`. |
 | Handoff and media | `POST /api/drop/handoff` stages a named file locally via `POST /node/v1/drop/handoff` or relays it via `POST /node/v1/drop/read` and `POST /node/v1/media`. Browsers can upload to `POST /api/nodes/{id}/media`, not the raw Drop read endpoint. |
 | Opt-in extensions | `GET /api/extensions`, `GET /api/ext-assets/{ext}/ui/…`, `GET/POST /api/ext/{ext}/…` and `GET/POST /api/nodes/{id}/ext/{ext}/…` (Node `/node/v1/ext/{ext}/…`). The Hub checks browser access before serving assets, including gzip variants. |
+| Extension management | Loopback owner, non-demo: under `/api/extensions`, `GET /catalog`, `POST /install`, `POST /scaffold`, `POST /reload`, `GET /{id}/scan`, `GET/POST /{id}/config`, `POST /{id}/toggle`, `DELETE /{id}` (managed installs). |
 
-The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and `version` (0.5.0).
+The public node probe returns only `ok`, `node_id`, `name`, `protocol_version` (1) and the running build's `version`.
 The Hub requests **`GET /node/v1/status` with a session MAC** for the node identity, cached adapter details,
 extension telemetry and `drop_enabled`. It verifies the paired ID and public key before using the snapshot.
 Until then, `GET /api/mesh/state` advertises no remote engines and disables remote Drop; registry adapter
@@ -69,6 +85,15 @@ Both node modes use `<data-dir>/drop` for received files and `<data-dir>/artifac
 (relative to the Hub data directory for an embedded node). The standalone CLI accepts explicit overrides.
 Both discover Codex, Antigravity ACP and Claude Code in that order, then optional engines independently.
 The Hub's explicit Antigravity permission bypass is local to the embedded adapter and is not propagated.
+
+## Decisions, reviews and task transfer
+
+- **Decision inbox:** Claim a pending item as `resolving` in a transaction, dispatch outside that transaction, then persist the outcome. The inbox and thread approval path share the claim. Uncertain delivery goes to `needs_reconcile`, not an implicit approval or a blind retry. A filtered item can be declined or cancelled, never approved or answered, including through the external response route.
+- **[MCP Server](../packages/mcp-server/README.md):** stdio by default, optional authenticated loopback HTTP. External approvals are live, in-memory requests mirrored in the inbox by `request_id`. A long-poll timeout can return `pending`; it never grants permission. Client disconnect cancels the request. On Hub restart, pending MCP decisions are cancelled, not revived by SSE replay. A missing response is not consent.
+- **Second Look:** Review the last completed reply and optionally up to 256 KiB of diff. Only an adapter that explicitly enforces read-only execution without permission bypass qualifies for `enforced`. With `prompt_only`, the agent can still write. Cross-node or permission-bypass targets require `confirm_target`. Unsafe paths are omitted; surviving diff text is not scrubbed. Suspected secrets require a separate `confirm_sensitive` before sending.
+- **Handoff:** Inspect the redacted JSON (`repo_ref`, `done_items`, `next_step`, `patch_sha256`) and optional patch, not raw logs or environment data. The digest and byte count provide an integrity check, not sender authentication. Apply in an isolated worktree unless the same source workspace is verified.
+- **Extensions:** Catalog installs verify the archive SHA-256, scan the extracted tree (including Python AST) and start disabled by default. Review the directory hash and findings before enabling. A changed tree needs renewed trust. [Extension code](extension-agent-guide.md) runs in process; the scan is not a sandbox. For example, `@rag` queries `POST /api/ext/local-rag/context`; only attach content you intend to share with the target CLI.
+- **SSH and WSL:** Verify the OpenSSH host key before bootstrap. The Hub pins the remote Python interpreter, verifies the node archive and restricts rollback to a previously verified, compatible archive. The node listens on remote loopback behind an SSH forward. Setup lists only running WSL distributions (`wsl_running`) and never enters a stopped distribution to probe it.
 
 ## Local anti-hijack: prove the listener before sending credentials
 
@@ -91,7 +116,7 @@ This is request authentication, **not** encryption or HTTP response signing. For
 
 ## Drop v2: bounded streaming and no overwrite
 
-The receiver accepts sequential chunks at the confirmed offset: **8 MiB** by default, **16 MiB** maximum, **100 GiB** per file. The [Drop engine](../packages/drop-v2/README.md) uses **64 KiB** reads and writes (constant-size streaming memory with respect to file size). The Hub keeps standard **8 MiB** chunks in memory while hashing (avoiding temporary disk writes) and spools larger chunks up to 16 MiB; it signs the session ID, offset, length, and content digest as metadata. The Node Agent hashes bytes while writing the partial file; a mismatch does not advance the committed offset. Clients must bind destination and byte range using either signed metadata mode or signed query-parameter content mode.
+The receiver accepts sequential chunks at the confirmed offset: **8 MiB** by default, **16 MiB** maximum, **100 GiB** per file. **64 KiB** is the [Drop engine](../packages/drop-v2/README.md) read/write buffer, not an end-to-end Hub memory bound. The Hub keeps standard **8 MiB** chunks in memory while hashing (avoiding temporary disk writes) and spools larger chunks up to 16 MiB; it signs the session ID, offset, length, and content digest as metadata. The Node Agent hashes bytes while writing the partial file; a mismatch does not advance the committed offset. Clients must bind destination and byte range using either signed metadata mode or signed query-parameter content mode.
 
 `finish` exposes a name only after all declared bytes arrive. On Windows, an anchored handle-based rename does not replace an existing file; path checks reject junctions and other reparse points and verify 8.3 short-name expansion under a pinned parent. On POSIX the engine uses descriptor-relative, no-follow operations and publishes with a hard link that fails on collision, then removes the partial name. A collision gets a new name rather than overwriting the existing destination. Use a trusted local receive directory and apply quotas in the host. Atomic publication is not a power-loss durability guarantee, and a lost response does not undo a published file.
 

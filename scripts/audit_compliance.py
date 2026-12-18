@@ -134,7 +134,12 @@ def check_text(path, text, findings):
             findings.append(f"{path}:{i}: forbidden legacy/private reference")
         if FORBIDDEN_WORD.search(line):
             findings.append(f"{path}:{i}: forbidden product name")
-    if path.parts[:3] != ("packages", "web-ui", "src") or path.suffix.lower() not in {".css", ".ts", ".tsx"}:
+    web_ui = path.parts[:3] == ("packages", "web-ui", "src") and path.suffix.lower() in {".css", ".ts", ".tsx"}
+    module_ui = (
+        len(path.parts) >= 4 and path.parts[0] == "modules" and path.parts[2] == "ui"
+        and path.suffix.lower() in {".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm"}
+    )
+    if not (web_ui or module_ui):
         return
     code = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n") + " ", text, flags=re.S)
     hits = {code.count("\n", 0, m.start()) + 1 for m in ACCENT.finditer(code)}
