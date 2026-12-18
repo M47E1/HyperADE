@@ -8,6 +8,10 @@ ACP_PRESETS = {
     "gemini-cli": {"display_name": "Gemini CLI", "command": "gemini", "args": ("--acp",)},
     "kimi-code": {"display_name": "Kimi Code", "command": "kimi", "args": ("acp",), "experimental": True},
     "qwen-code": {"display_name": "Qwen Code", "command": "qwen", "args": ("--acp",), "experimental": True},
+    "goose": {"display_name": "Goose", "command": "goose", "args": ("acp",), "experimental": True},
+    "auggie": {"display_name": "Augment Code", "command": "auggie", "args": ("--acp",), "experimental": True},
+    "cline": {"display_name": "Cline", "command": "cline", "args": ("--acp",), "experimental": True},
+    "copilot": {"display_name": "GitHub Copilot", "command": "copilot", "args": ("--acp", "--stdio"), "experimental": True},
 }
 
 

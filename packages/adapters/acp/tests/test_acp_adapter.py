@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from adapter_fixtures import PipeProcess, until, write_json
 from hyperade_adapter_acp import ACP_PRESETS, AcpAdapter, load_custom_acp_presets
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
-from hyperade_protocol import validate_agent_event, validate_message
+from hyperade_protocol import ADAPTER_IDS, validate_adapter_id, validate_agent_event, validate_message
 
 
 class Peer:
@@ -90,16 +90,32 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
         adapter.list_workspaces = lambda: [{"id": "fixture", "path": str(self.root)}]
         return adapter
 
-    def test_presets_and_custom_validation(self):
-        self.assertEqual({k: (p["command"], *p["args"]) for k, p in ACP_PRESETS.items()}, {
-            "opencode": ("opencode", "acp"), "gemini-cli": ("gemini", "--acp"),
-            "kimi-code": ("kimi", "acp"), "qwen-code": ("qwen", "--acp"),
+    def test_builtin_presets(self):
+        self.assertEqual({k: (p["display_name"], p["command"], p["args"]) for k, p in ACP_PRESETS.items()}, {
+            "opencode": ("OpenCode", "opencode", ("acp",)),
+            "gemini-cli": ("Gemini CLI", "gemini", ("--acp",)),
+            "kimi-code": ("Kimi Code", "kimi", ("acp",)),
+            "qwen-code": ("Qwen Code", "qwen", ("--acp",)),
+            "goose": ("Goose", "goose", ("acp",)),
+            "auggie": ("Augment Code", "auggie", ("--acp",)),
+            "cline": ("Cline", "cline", ("--acp",)),
+            "copilot": ("GitHub Copilot", "copilot", ("--acp", "--stdio")),
         })
-        self.assertEqual({k for k, p in ACP_PRESETS.items() if p.get("experimental")}, {"kimi-code", "qwen-code"})
+        experimental = {"kimi-code", "qwen-code", "goose", "auggie", "cline", "copilot"}
+        for aid, preset in ACP_PRESETS.items():
+            with self.subTest(aid=aid):
+                self.assertEqual(validate_adapter_id(aid), aid)
+                self.assertEqual(ADAPTER_IDS.count(aid), 1)
+                self.assertIs(preset.get("experimental", False), aid in experimental)
+
+    def test_custom_validation(self):
         preset = {"id": "extra", "display_name": "Extra", "command": "extra-cli", "args": ["--acp"]}
         with patch.dict(os.environ, HYPERADE_ACP_CUSTOM=json.dumps([preset])):
             self.assertEqual(load_custom_acp_presets(os.environ["HYPERADE_ACP_CUSTOM"]),
                              [dict(preset, args=("--acp",))])
+        for aid in ACP_PRESETS:
+            with self.subTest(aid=aid), self.assertRaises(ValueError):
+                load_custom_acp_presets(json.dumps([dict(preset, id=aid)]))
         for bad in ([dict(preset, id="../bad")], [dict(preset, id="codex")], [preset, preset],
                     [dict(preset, args=["x&y"])], [dict(preset, command="./extra")], {}, [dict(preset, extra=True)]):
             with self.subTest(bad=bad), self.assertRaises(ValueError):

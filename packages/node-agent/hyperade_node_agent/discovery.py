@@ -67,6 +67,10 @@ _PROFILES = {
     "qwen-code": ("Qwen Code", "qwen", "npm install -g @qwen-code/qwen-code", "qwen"),
     "pi-rpc": ("Pi RPC", "pi", "npm install -g @mariozechner/pi-coding-agent", "pi"),
     "dsh": ("DeepSeek Harness", "dsh", "npm install -g @deepseek-ai/dsh", "dsh web"),
+    "goose": ("Goose", "goose", "", ""),
+    "auggie": ("Augment Code", "auggie", "", ""),
+    "cline": ("Cline", "cline", "", ""),
+    "copilot": ("GitHub Copilot", "copilot", "", ""),
 }
 
 

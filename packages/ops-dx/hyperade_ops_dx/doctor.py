@@ -13,13 +13,15 @@ ADAPTERS = (
     ("codex", "codex"), ("claude-code", "claude"), ("agy-acp", "agy"),
     ("opencode", "opencode"), ("gemini-cli", "gemini"), ("kimi-code", "kimi"),
     ("qwen-code", "qwen"), ("pi-rpc", "pi"), ("dsh", "dsh"),
+    ("goose", "goose"), ("auggie", "auggie"), ("cline", "cline"), ("copilot", "copilot"),
 )
 _ACCEPT_SCRIPT = (".exe", ".cmd", ".ps1")
 _ACCEPT_BATCH = (".exe", ".cmd", ".bat", ".ps1")
 _WINDOWS_SUFFIXES = {
     "claude-code": _ACCEPT_SCRIPT, "dsh": _ACCEPT_SCRIPT, "pi-rpc": _ACCEPT_BATCH,
     "opencode": _ACCEPT_BATCH, "gemini-cli": _ACCEPT_BATCH, "kimi-code": _ACCEPT_BATCH,
-    "qwen-code": _ACCEPT_BATCH,
+    "qwen-code": _ACCEPT_BATCH, "goose": _ACCEPT_BATCH, "auggie": _ACCEPT_BATCH,
+    "cline": _ACCEPT_BATCH, "copilot": _ACCEPT_BATCH,
 }
 
 

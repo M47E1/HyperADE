@@ -4,9 +4,13 @@ Start with a scripted protocol test, then integrate with a Node Agent. Launch a 
 
 ## Use the bundled transports first
 
-- **Live-tested:** Codex, Claude Code, and Antigravity (`agy-acp`).
-- **Protocol-tested and contract-verified:** OpenCode (`opencode acp`), Gemini CLI (`gemini --acp`), native Pi RPC (`pi-rpc`), and the generic DeepSeek Harness (`dsh`). These are not live CLI verification claims.
-- **Experimental ACP presets:** Kimi Code (`kimi acp`) and Qwen Code (`qwen --acp`).
+| Verification tier | Adapters |
+| --- | --- |
+| Live-tested | Codex (`codex`), Claude Code (`claude-code`), Antigravity (`agy-acp`) |
+| Protocol-tested & contract-verified (not installed locally on 2026-12-19) | OpenCode (`opencode`), Gemini CLI (`gemini-cli`), Pi RPC (`pi-rpc`), DeepSeek Harness (`dsh`) |
+| Experimental ACP presets | Kimi Code (`kimi-code`), Qwen Code (`qwen-code`), Goose (`goose`), Augment Code (`auggie`), Cline (`cline`), GitHub Copilot (`copilot`) |
+
+Only the first tier reflects live CLI verification. [DSH](../packages/adapters/dsh/README.md) uses the headless CLI with JSON output, not a desktop session.
 
 The [universal ACP engine](../packages/adapters/acp/README.md) also accepts the `HYPERADE_ACP_CUSTOM` environment variable as a JSON array, for example `[{"id":"extra-acp","display_name":"Extra ACP","command":"extra","args":["--acp"]}]`. Set it on the machine running the CLI, on an operator-controlled node. Use a distinct ID matching `^[a-z0-9][a-z0-9_-]{0,31}$`. Installed presets can be discovered automatically; `HYPERADE_ENABLE_ADAPTERS` lets the operator select IDs explicitly. The Hub gets custom IDs from the paired node's health snapshot over the protected hop and checks the pinned identity, rather than accepting IDs from browser input. No additional adapter dependency is needed in the Hub.
 

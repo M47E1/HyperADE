@@ -196,15 +196,15 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 全部 8 份安装产物、SHA-256 校验命令（`SHA256SUMS.txt`）及离线镜像配置见 [docs/packaging.md](docs/packaging.md)。
 
-## v0.2 适配器与验证范围
+## 内置适配器与验证范围
 
-| 适配器 | 验证层级 |
+| 验证层级 | 适配器 |
 | --- | --- |
-| Codex、Claude Code、Antigravity（`agy-acp`） | 已做真实 CLI 联调 |
-| 通用 ACP 引擎预设：OpenCode、Gemini CLI | 已做协议和契约验证，待真实 CLI 联调 |
-| 原生 Pi RPC（`pi-rpc`）、通用 DeepSeek Harness（`dsh`） | 已做协议和契约验证，待真实 CLI 联调 |
-| 通用 ACP 引擎预设：Kimi Code、Qwen Code | 实验性，待真实 CLI 联调 |
-| 自定义 ACP（`HYPERADE_ACP_CUSTOM`） | 自备兼容 ACP 的 CLI，使用前验证所需能力 |
+| 已做真实 CLI 联调 | Codex（`codex`）、Claude Code（`claude-code`）、Antigravity（`agy-acp`） |
+| 已做协议和契约验证（2026-12-19 本机未安装） | OpenCode（`opencode`）、Gemini CLI（`gemini-cli`）、Pi RPC（`pi-rpc`）、DeepSeek Harness（`dsh`） |
+| 实验性 ACP 预设 | Kimi Code（`kimi-code`）、Qwen Code（`qwen-code`）、Goose（`goose`）、Augment Code（`auggie`）、Cline（`cline`）、GitHub Copilot（`copilot`） |
+
+实验性预设尚未做真实 CLI 联调。自定义 ACP（`HYPERADE_ACP_CUSTOM`）需自备兼容的 CLI，使用前请验证所需能力。
 
 [适配器指南](docs/adapter-guide.md)介绍预设和自定义配置。HyperADE 面向**个人或受信任的单一操作者**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。演示模式只是模拟，不代表适配器联调结果。
 

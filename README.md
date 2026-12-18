@@ -199,15 +199,15 @@ Every core building block lives in its own package and can be vendored or copied
 
 See [docs/packaging.md](docs/packaging.md) for all eight release packages, SHA-256 verification commands (`SHA256SUMS.txt`), and offline mirror setup.
 
-## Bundled adapters & v0.2 verification
+## Bundled adapters & verification
 
-| Adapters | Verification tier |
+| Verification tier | Adapters |
 | --- | --- |
-| Codex, Claude Code, Antigravity (`agy-acp`) | Live-tested |
-| Universal ACP presets: OpenCode, Gemini CLI | Protocol-tested and contract-verified; live CLI validation pending |
-| Native Pi RPC (`pi-rpc`), generic DeepSeek Harness (`dsh`) | Protocol-tested and contract-verified; live CLI validation pending |
-| Universal ACP presets: Kimi Code, Qwen Code | Experimental; live CLI validation pending |
-| Custom ACP (`HYPERADE_ACP_CUSTOM`) | Bring your own ACP CLI; verify its capabilities before use |
+| Live-tested | Codex (`codex`), Claude Code (`claude-code`), Antigravity (`agy-acp`) |
+| Protocol-tested & contract-verified (not installed locally on 2026-12-19) | OpenCode (`opencode`), Gemini CLI (`gemini-cli`), Pi RPC (`pi-rpc`), DeepSeek Harness (`dsh`) |
+| Experimental ACP presets | Kimi Code (`kimi-code`), Qwen Code (`qwen-code`), Goose (`goose`), Augment Code (`auggie`), Cline (`cline`), GitHub Copilot (`copilot`) |
+
+Experimental presets are not live-tested. For custom ACP (`HYPERADE_ACP_CUSTOM`), verify the CLI's capabilities before use.
 
 The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP configuration and capability gating. HyperADE targets **trusted personal / single-operator machines**, not public multi-tenant hosting. Agents keep their native tool permissions. Access to Desktop or GUI history does not imply control of a turn already running there. The live demo is simulated, not adapter validation.
 

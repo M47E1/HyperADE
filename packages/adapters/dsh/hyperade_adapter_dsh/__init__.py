@@ -22,6 +22,18 @@ TOKEN = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
 TEXT_EVENTS = {"text", "delta", "assistant", "final", "completed"}
 
 
+def _session_id(frame, current):
+    for value in (frame.get("sessionId"), frame.get("session_id")):
+        if value is None:
+            continue
+        if not isinstance(value, str) or not TOKEN.fullmatch(value):
+            raise AdapterError(502, "protocol_error", "Invalid DSH session ID")
+        if current is not None and value != current:
+            raise AdapterError(502, "protocol_error", "DSH changed the session ID")
+        current = value
+    return current
+
+
 def _discover(cli_path):
     exe = find_cli("dsh", cli_path, windows_suffixes=(".exe", ".cmd", ".ps1"))
     if exe or cli_path is not None:
@@ -161,12 +173,7 @@ class DshAdapter(LocalAdapter):
                         continue
                     json_mode = True
                     with self.lock:
-                        native = frame.get("sessionId") or frame.get("session_id")
-                        if isinstance(native, str) and TOKEN.fullmatch(native):
-                            if row["native"] is None:
-                                row["native"] = native
-                            elif row["native"] != native:
-                                error = AdapterError(502, "protocol_error", "DSH changed the session ID")
+                        row["native"] = _session_id(frame, row["native"])
                         if kind == "error":
                             error = AdapterError(502, "agent_error", str(frame.get("message") or "DSH turn failed")[:2048])
                         if kind not in TEXT_EVENTS:
@@ -181,8 +188,10 @@ class DshAdapter(LocalAdapter):
                             self._delta(tid, run, text)
             if proc.wait(timeout=self.timeout):
                 error = error or AdapterError(502, "agent_error", "DSH exited unsuccessfully")
-            if json_mode and terminal is None:
-                error = error or AdapterError(502, "protocol_error", "DSH did not return a terminal event")
+            if terminal is None and (json_mode or not plain.strip()):
+                error = error or AdapterError(502, "protocol_error", "DSH returned no terminal event or plain answer")
+        except AdapterError as exc:
+            error = exc
         except (OSError, ValueError, subprocess.TimeoutExpired):
             error = AdapterError(502, "disconnected", "DSH output interrupted")
         finally:

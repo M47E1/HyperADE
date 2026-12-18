@@ -3,7 +3,10 @@
 from typing import Literal, TypedDict
 
 AdapterId = str
-BuiltinAdapterId = Literal["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"]
+BuiltinAdapterId = Literal[
+    "codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh",
+    "goose", "auggie", "cline", "copilot",
+]
 IngressMode = Literal["tailscale-direct", "cloudflare-access"]
 NodeKind = Literal["host", "ephemeral", "endpoint"]
 NodeTransport = Literal["loopback", "lan", "tailscale", "reverse_tunnel"]

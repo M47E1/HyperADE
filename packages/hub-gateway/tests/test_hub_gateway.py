@@ -1185,11 +1185,13 @@ class RemoteTests(unittest.TestCase):
 
         seed, key = generate_keypair()
         row = {"id": "desk", "public_key": format_public_key(key)}
-        reported = {"codex": {}, "pi-rpc": {}, "dsh": {}, "custom_acp": {}, "bad/id": {}, "malformed": []}
+        previous = ["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"]
+        valid = {"codex", "pi-rpc", "dsh", "goose", "custom_acp"}
+        reported = {aid: {} for aid in valid} | {"bad/id": {}, "malformed": []}
         snapshot = reply(dict(row, node_id="desk", adapters=reported))
-        for configured, expected in ((["agy-acp", "claude-code", "codex"], {"codex", "pi-rpc", "dsh", "custom_acp"}),
-                                     (list(ADAPTER_IDS), {"codex", "pi-rpc", "dsh", "custom_acp"}),
-                                     (["custom_acp"], {"custom_acp"})):
+        for configured, expected in ((["agy-acp", "claude-code", "codex"], valid), (previous, valid),
+                                     (list(ADAPTER_IDS), valid), (["custom_acp"], {"custom_acp"}),
+                                     (["codex", "dsh"], {"codex", "dsh"})):
             with self.subTest(configured=configured):
                 client = RemoteNode(dict(row, adapters=configured, drop_enabled=True), "local", seed)
                 self.addCleanup(client.close)

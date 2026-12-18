@@ -9,6 +9,19 @@ from hyperade_adapter_base.discovery import cli_fallbacks, find_cli, launch_exec
 
 
 class DiscoveryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows VS Code launcher")
+    def test_copilot_skips_vscode_shim_during_path_discovery(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            shim = root / "copilot-shim"
+            shim.mkdir()
+            (shim / "copilot.exe").touch()
+            with patch("os.get_exec_path", return_value=[str(shim), str(root)]):
+                self.assertIsNone(find_cli("copilot", windows_suffixes=(".exe",)))
+                cli = root / "copilot.exe"
+                cli.touch()
+                self.assertEqual(find_cli("copilot", windows_suffixes=(".exe",)), str(cli))
+
     @unittest.skipUnless(os.name == "nt", "Windows short path")
     def test_short_and_long_names_validate_the_same_executable(self):
         from ctypes import create_unicode_buffer, windll

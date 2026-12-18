@@ -22,7 +22,10 @@ export const ROUTE_PREFIXES = {
   "mesh": "/api/mesh"
 } as const;
 
-export const ADAPTER_IDS = ["codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"] as const;
+export const ADAPTER_IDS = [
+  "codex", "agy-acp", "claude-code", "opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh",
+  "goose", "auggie", "cline", "copilot"
+] as const;
 export const NODE_KINDS = ["host", "ephemeral", "endpoint"] as const;
 export const NODE_TRANSPORTS = ["loopback", "lan", "tailscale", "reverse_tunnel"] as const;
 export const SLOT_NODE_KINDS = ["host", "ephemeral", "endpoint", "all"] as const;

@@ -104,6 +104,8 @@ class DoctorTests(IsolatedFiles):
             "pi": (".exe", ".cmd", ".bat", ".ps1"), "gemini": (".exe", ".cmd", ".bat", ".ps1"),
             "opencode": (".exe", ".cmd", ".bat", ".ps1"), "kimi": (".exe", ".cmd", ".bat", ".ps1"),
             "qwen": (".exe", ".cmd", ".bat", ".ps1"), "codex": None, "agy": None,
+            "goose": (".exe", ".cmd", ".bat", ".ps1"), "auggie": (".exe", ".cmd", ".bat", ".ps1"),
+            "cline": (".exe", ".cmd", ".bat", ".ps1"), "copilot": (".exe", ".cmd", ".bat", ".ps1"),
         }
         self.assertEqual({call.args[0]: call.kwargs["windows_suffixes"] for call in find_cli.call_args_list},
                          expected)

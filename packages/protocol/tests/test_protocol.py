@@ -105,7 +105,8 @@ class SchemaTests(unittest.TestCase):
         self.assertFalse(p.NodeCapabilities.__required_keys__)
         self.assertTrue(all(shape == {"type": "boolean"} for shape in caps["properties"].values()))
         self.assertEqual(p.ADAPTER_IDS, ("codex", "agy-acp", "claude-code", "opencode", "gemini-cli",
-                                         "kimi-code", "qwen-code", "pi-rpc", "dsh"))
+                                         "kimi-code", "qwen-code", "pi-rpc", "dsh",
+                                         "goose", "auggie", "cline", "copilot"))
         self.assertEqual(get_args(p.BuiltinAdapterId), p.ADAPTER_IDS)
         self.assertIs(p.AdapterId, str)
         self.assertEqual(tuple(events["properties"]["type"]["enum"]), p.EVENT_TYPES)

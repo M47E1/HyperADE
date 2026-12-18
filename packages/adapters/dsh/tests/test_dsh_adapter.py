@@ -15,7 +15,8 @@ import hyperade_adapter_dsh as dsh
 class Peer:
     def __init__(self):
         self.calls, self.prompts, self.children = [], [], []
-        self.hold = self.plain = self.failure = False
+        self.hold = self.failure = False
+        self.output = None
 
     def spawn(self, argv, **options):
         self.calls.append(argv)
@@ -24,8 +25,8 @@ class Peer:
 
         def drive(src, out, stop):
             self.prompts.append(src.read())
-            if self.plain:
-                out.write(b"Plain final\n")
+            if self.output is not None:
+                out.write(self.output)
                 return
             native = argv[argv.index("--session-id") + 1] if "--session-id" in argv else f"session-{number}"
             write_json(out, type="session", sessionId=native)
@@ -69,10 +70,48 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
         until(lambda: not other.get_thread(tid)["running"])
         self.assertEqual(self.peer.calls[1][1:], ["--profile", "headless", "--json", "--session-id", "session-1"])
         self.assertEqual(self.peer.prompts[1], b"Continue")
-        self.peer.plain = True
+        self.peer.output = b"Plain final\n"
         plain = other.start_turn(TurnRequest("Plain"))["thread_id"]
         until(lambda: not other.get_thread(plain)["running"])
         self.assertEqual(other.get_thread(plain)["messages"][-1]["text"], "Plain final")
+
+    def _run_output(self, output):
+        adapter = self._contract_adapter()
+        self.peer.output = output
+        tid = adapter.start_turn(TurnRequest("Initial"))["thread_id"]
+        done, = self._contract_events(adapter, 0, 1, lambda e: e.type in ("turn.completed", "turn.failed"))
+        return adapter, tid, done
+
+    def test_empty_or_malformed_output_is_not_a_successful_turn(self):
+        for output in (b"", b" \r\n", b'{"type":"final",\n', b'{"type":"text","text":"partial"}\n'):
+            with self.subTest(output=output):
+                _, _, done = self._run_output(output)
+                self.assertEqual((done.type, done.payload.get("code")), ("turn.failed", "protocol_error"))
+
+    def test_malformed_prefix_does_not_hide_a_valid_reply(self):
+        adapter, tid, done = self._run_output(b'{"type":\n{"tag":"completed","session_id":"valid","content":"Answer"}\n')
+        self.assertEqual(done.type, "turn.completed")
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "Answer")
+
+    def test_rejects_invalid_or_changed_session_before_emitting_text(self):
+        for fields in ({"sessionId": "--bad"}, {"sessionId": ""}, {"session_id": 42}, {"sessionId": "other"},
+                       {"sessionId": "original", "session_id": "other"}):
+            with self.subTest(fields=fields):
+                frame = json.dumps(dict(type="final", text="wrong", **fields)).encode()
+                adapter, tid, done = self._run_output(b'{"type":"session","session_id":"original"}\n' + frame)
+                self.assertEqual((done.type, done.payload.get("code")), ("turn.failed", "protocol_error"))
+                self.assertFalse(any(e.type == "turn.delta" for e in self._contract_events(adapter, 0, done.seq)))
+                self.assertEqual(adapter.get_thread(tid)["messages"], [{"role": "user", "text": "Initial"}])
+                self.assertEqual(adapter.store.record(tid)["native"], "original")
+
+    def test_close_reaps_active_child(self):
+        adapter = self._contract_adapter()
+        self.peer.hold = True
+        tid = adapter.start_turn(TurnRequest("Wait"))["thread_id"]
+        self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.delta")
+        adapter.close()
+        self.assertTrue(self.peer.children[0].done.is_set())
+        self.assertFalse(adapter.get_thread(tid)["running"])
 
     def test_restart_then_stop_cleans_both_children(self):
         adapter = self._contract_adapter()

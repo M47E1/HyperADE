@@ -112,6 +112,9 @@ def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=()):
         name, suffixes = name[:-len(suffix)], (suffix,)
     cwd = os.path.normcase(os.path.realpath(os.getcwd()))
     for entry in os.get_exec_path():
+        # Do not auto-probe VS Code's Copilot launcher as a standalone ACP CLI.
+        if name.lower() == "copilot" and Path(entry).name.lower() == "copilot-shim":
+            continue
         if (Path(entry).is_absolute() and os.path.isdir(entry)
                 and os.path.normcase(os.path.realpath(entry)) != cwd):
             for suffix in suffixes:
