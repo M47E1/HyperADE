@@ -27,6 +27,7 @@ export interface PaneRetryState {
   context: string;
   id: string;
   seq?: number;
+  workspaceId?: string;
   model?: string;
   effort?: string;
 }
@@ -535,7 +536,8 @@ export default function SplitAgentPane({
   const hasExplicitWorkspace = !pane.threadId && Boolean(pane.workspaceId);
   const pickedWorkspace = workspacesReady && hasExplicitWorkspace && workspaces.some(w => w.id === pane.workspaceId)
     ? pane.workspaceId : '';
-  const workspaceMissing = !targetMissing && workspacesReady && hasExplicitWorkspace && !pickedWorkspace && !draftTree;
+  const workspaceMissing = !targetMissing && workspacesReady && hasExplicitWorkspace && !pickedWorkspace
+    && (!draftTree || !workspaces.some(w => w.id === draftTree.workspace_id));
   const source = !workspacesReady ? ''
     : hasExplicitWorkspace
       ? pickedWorkspace
@@ -665,6 +667,7 @@ export default function SplitAgentPane({
           context,
           id: newId(),
           seq: reqThreadId ? (latest.detail?.turn_seq ?? latest.turnSeq) : undefined,
+          workspaceId: workspace || undefined,
           model: '',
           effort: '',
         };
@@ -693,15 +696,13 @@ export default function SplitAgentPane({
       if (samePane()) {
         setActionError(conflict || errorText(err));
         if (conflict) {
-          if (!reqRunning) updateRetry(undefined);
+          updateRetry(undefined);
           await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
         }
       } else if (!mountedRef.current && conflict && getState().epoch === reqEpoch) {
-        if (!reqRunning) {
-          retryId.current = undefined;
-          localRef.current = { ...localRef.current, retry: undefined };
-          onClearRetryRef.current?.(reqExpected);
-        }
+        retryId.current = undefined;
+        localRef.current = { ...localRef.current, retry: undefined };
+        onClearRetryRef.current?.(reqExpected);
         if (reqThreadId && targetExistsInMesh(reqTarget)) {
           void refreshThread(reqTarget, reqThreadId, reqEpoch, AbortSignal.timeout(10_000)).catch(() => {});
         }
@@ -864,8 +865,11 @@ export default function SplitAgentPane({
           <p>{t('splitEmpty')}</p>
           {!pane.threadId && <label class="cmd-project">
             <FolderKanban size={15}/><span>{t('existingProject')}</span>
-            <select aria-label={t('pickProject')} value={workspaceMissing ? '' : pickedWorkspace} disabled={sending || !workspacesReady || !!draftTree}
-              onChange={e => onChange({ workspaceId: e.currentTarget.value })}>
+            <select aria-label={t('pickProject')} value={workspaceMissing ? '' : pickedWorkspace} disabled={sending || !workspacesReady || (!!draftTree && !workspaceMissing)}
+              onChange={e => {
+                if (workspaceMissing) { updateCreated(undefined); updateTreeTask(undefined); }
+                onChange({ workspaceId: e.currentTarget.value });
+              }}>
               {workspaceMissing
                 ? <option value="" disabled>{t('splitTargetMissingOption', { id: pane.workspaceId })}</option>
                 : <option value="">{!workspacesReady ? t('handoffLoadingWorkspaces') : workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>}

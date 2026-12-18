@@ -1122,11 +1122,13 @@ test('GitDiffModal aborts push and PR when stillValid() flips false after readGi
     if (path.includes('/git/pr/status')) return { available: true, authenticated: true };
     return { branch: 'hyperade/task', remote: 'origin', url: 'https://example.invalid/pr/1' };
   });
-  let valid = true, pending;
-  const run = job => { pending = job(); };
+  let valid = true, pending, runCalls = 0;
+  const run = job => { runCalls++; pending = job(); };
+  const target = { node: 'desk', adapter: 'codex' };
+  const tree = { branch: 'hyperade/task', task_id: 'task' };
   const view = fixture(ctx, () => GitDiffModal({
-    target: { node: 'desk', adapter: 'codex' }, workspaceId: 'ws-1', primaryId: 'ws-main',
-    tree: { branch: 'hyperade/task', task_id: 'task' }, stillValid: () => valid,
+    target, workspaceId: 'ws-1', primaryId: 'ws-main',
+    tree, stillValid: () => valid,
     run, close: () => {},
   }));
   view();
@@ -1138,6 +1140,8 @@ test('GitDiffModal aborts push and PR when stillValid() flips false after readGi
   button(view(), 'diffPush').onClick();
   find(view(), 'form')[0].onSubmit({ preventDefault() {}, currentTarget: { _fields: {} } });
   await setImmediate();
+  assert.equal(runCalls, 1);
+  assert.ok(pending);
   assert.ok(resolveSummary);
   valid = false;
   resolveSummary();
@@ -1145,10 +1149,13 @@ test('GitDiffModal aborts push and PR when stillValid() flips false after readGi
   assert.equal(calls.some(([p]) => p.endsWith('/git/push')), false);
   // PR aborted the same way.
   valid = true;
+  pending = undefined;
   resolveSummary = undefined;
   button(view(), 'diffPr').onClick();
   find(view(), 'form')[0].onSubmit({ preventDefault() {}, currentTarget: { _fields: { title: 'T', body: 'B', draft: false } } });
   await setImmediate();
+  assert.equal(runCalls, 2);
+  assert.ok(pending);
   assert.ok(resolveSummary);
   valid = false;
   resolveSummary();
@@ -1358,8 +1365,10 @@ test('CommanderView closes projectDialog and resets S2 state on target switch, i
   getAgentProps().onPaneStatus(extra.paneId, { workspaceId: 'w1', offline: false });
   getAgentProps().onPaneLocal(extra.paneId, {
     draft: 'hello ',
-    retry: { context: retryCtx, id: 'req-keep-1', model: '', effort: '' },
+    retry: { context: retryCtx, id: 'req-keep-1', workspaceId: 'w1', model: '', effort: '' },
   });
+  // Later workspace status drift must not change the workspace pinned when retry was created.
+  getAgentProps().onPaneStatus(extra.paneId, { workspaceId: 'w2', offline: false });
   getAgentProps().onClosePrimary();
   const afterPromote = getAgentProps();
   assert.equal(afterPromote.primaryPaneId, extra.paneId);

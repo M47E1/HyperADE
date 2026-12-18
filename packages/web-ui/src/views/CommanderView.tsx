@@ -655,6 +655,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setUploadScope('');
     setPatch(undefined);
     setCreated(undefined);
+    setByProject(false);
+    setRedact(true);
     setExportOpen(false);
     setGlobalSearch(false);
   }, [primaryPaneId, artifact.close]);
@@ -810,7 +812,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           workspace_id: workspace || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
-        if (retryId.current?.context !== context) retryId.current = { context, id: newId(), seq: thread ? expectedSeq() : undefined };
+        if (retryId.current?.context !== context) retryId.current = { context, id: newId(), seq: thread ? expectedSeq() : undefined, workspaceId: workspace || undefined };
         const { id: request, seq } = retryId.current;
         const readAt = eventVersion();
         const receipt = await startTurn(target, { ...body, request_id: request, expected_turn_seq: seq });
@@ -1248,7 +1250,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           disabled={splitDiffDisabled}
           busy={Boolean(splitDiffBusy) || splitDiffSending}
           stillValid={() => {
-            if (!isSplitDiffCurrent(splitDiff) || isSplitPaneOffline(splitDiff.paneId) || isPaneSending(splitDiff.paneId)) return false;
+            if (!mountedRef.current || !isSplitDiffCurrent(splitDiff) || isSplitPaneOffline(splitDiff.paneId) || isPaneSending(splitDiff.paneId)) return false;
             const state = getState();
             const sNode = state.nodes.find(r => r.id === splitDiff.target.node);
             const sAgent = sNode?.adapters.find(a => a.id === splitDiff.target.adapter);
@@ -1335,6 +1337,14 @@ export default function CommanderView() {
   epochRef.current = epoch;
   const splitDiffRef = useRef(splitDiff);
   splitDiffRef.current = splitDiff;
+  const viewMountedRef = useRef(true);
+  useEffect(() => {
+    viewMountedRef.current = true;
+    return () => {
+      viewMountedRef.current = false;
+      splitDiffRef.current = undefined;
+    };
+  }, []);
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
@@ -1405,6 +1415,7 @@ export default function CommanderView() {
   }, [focusedPaneId, visibleExtras, primaryPaneId]);
 
   const isSplitDiffCurrent = useCallback((req: SplitDiffRequest) => {
+    if (!viewMountedRef.current) return false;
     const state = getState();
     if (state.demo || state.epoch !== epochRef.current) return false;
     const curExtras = clampExtraPanes(visibleExtrasRef.current, maxColsRef.current);
@@ -1571,7 +1582,7 @@ export default function CommanderView() {
     const promotedCreated = promoted?.created?.targetKey === nextTargetKey ? promoted.created : undefined;
     const promotedTreeTask = promoted?.treeTask?.targetKey === nextTargetKey ? promoted.treeTask : undefined;
     const nextWorkspace = nextThread ? ''
-      : (first.workspaceId || (promoted?.retry && !promotedCreated ? (paneStatusRef.current[first.paneId]?.workspaceId ?? '') : ''));
+      : (first.workspaceId || (promoted?.retry && !promotedCreated ? (promoted.retry.workspaceId ?? '') : ''));
     const nextScope = JSON.stringify([first.paneId, first.nodeId, first.adapterId, nextThread, nextWorkspace]);
     const promotedDraft = promoted?.retry ? promoted.draft.trim() : (promoted?.draft ?? '');
     paneLocalRef.current.delete(primaryPaneIdRef.current);
