@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=HyperADE
+Comment=Open the local HyperADE Hub
+Exec={{COMMAND}} up --app
+Terminal=false
+Categories=Development;Utility;

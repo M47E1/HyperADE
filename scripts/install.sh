@@ -48,7 +48,10 @@ def install(root, wrapper):
     edition.add_argument("--commercial", action="store_true", default=None)
     edition.add_argument("--standard", dest="commercial", action="store_false")
     parser.add_argument("--version", metavar="TAG")
+    parser.add_argument("--from-dir", type=Path, help="offline directory with the release tarball and SHA256SUMS.txt")
     args = parser.parse_args()
+    if args.from_dir is not None and args.version is None:
+        parser.error("--from-dir requires --version")
 
     current = root / "current"
     script = b'#!/bin/sh\nexec python3 -I -S -B "$HOME/.local/share/hyperade/current/hyperade.py" "$@"\n'
@@ -65,12 +68,26 @@ def install(root, wrapper):
         sys.exit("Expected a release tag such as v0.5.0.")
     name = f"HyperADE-{tag}-{'commercial-' if commercial else ''}portable.tar.gz"
     base = f"https://github.com/M47E1/HyperADE/releases/download/{tag}/"
-    sums = download(base + "SHA256SUMS.txt").decode("ascii").splitlines()
+
+    def asset(filename):
+        if args.from_dir is None:
+            return download(base + filename)
+        path = args.from_dir.absolute() / filename
+        protected = {"." + agent for agent in ("claude", "codex")}
+        for folder in reversed(path.parents):
+            if (folder.name == ".." or folder.name.casefold() in protected
+                    or ".sqlite" in folder.name.casefold() or folder.is_symlink()):
+                sys.exit("Unsafe offline release directory.")
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            sys.exit(f"Expected a regular offline file: {filename}")
+        return path.read_bytes()
+
+    sums = asset("SHA256SUMS.txt").decode("ascii").splitlines()
     expected = [m[1].lower() for line in sums
                 if (m := re.fullmatch(r"([a-fA-F0-9]{64})[ \t]+\*?" + re.escape(name), line))]
     if len(expected) != 1:
         sys.exit(f"Missing or duplicate SHA-256 for {name}.")
-    data = download(base + name)
+    data = asset(name)
     if hashlib.sha256(data).hexdigest() != expected[0]:
         sys.exit(f"SHA-256 mismatch for {name}.")
 
@@ -106,6 +123,7 @@ def install(root, wrapper):
         (work / "current").symlink_to(release.name, target_is_directory=True)
         (work / "current").replace(current)
     print(f"Installed {name}. Start with: {wrapper} up --open")
+    print(f"Optional desktop shortcut: {wrapper} desktop install")
 
 
 try:

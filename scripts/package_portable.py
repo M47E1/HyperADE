@@ -28,8 +28,8 @@ import sys
 def main():
     if sys.version_info < (3, 10):
         sys.exit("HyperADE requires Python 3.10 or newer.")
-    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor,ext,mcp} [args...]")
-    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp"))
+    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor,ext,mcp,desktop} [args...]")
+    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp", "desktop"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     sys.dont_write_bytecode = True
@@ -42,6 +42,10 @@ def main():
         from hyperade_node_agent.__main__ import main as run
     elif args.mode == "up":
         from hyperade_ops_dx.launcher import main as run
+    elif args.mode == "desktop":
+        from hyperade_ops_dx.desktop_entry import main as run
+        # Keep the installer's atomic "current" path across upgrades.
+        return run(args.args, launcher=Path(__file__).absolute())
     elif args.mode == "doctor":
         from hyperade_ops_dx.doctor import main as run
     elif args.mode == "ext":
@@ -232,6 +236,10 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
         raise ValueError("Use a new or empty output directory")
 
     files = {Path("packages") / rel: src for rel, src in _tree(packages, commercial=commercial)}
+    if Path("packages/ops-dx/hyperade_ops_dx/desktop_entry.py") in files:
+        for name in ("linux/hyperade.desktop", "linux/hyperade-hub.service", "macos/io.hyperade.hub.plist.tmpl"):
+            rel = Path("packaging") / name
+            files[rel] = repo / rel
     if dist is not None:
         files.update((Path("web-dist") / rel, src) for rel, src in _tree(dist, commercial=commercial))
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):

@@ -26,9 +26,9 @@ def add_package_paths():
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [--build-ui] [{hub,node,demo,up,doctor,ext,mcp}] [args...]")
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [--build-ui] [{hub,node,demo,up,doctor,ext,mcp,desktop}] [args...]")
     parser.add_argument("--build-ui", action="store_true", help="build the Web UI before launching")
-    parser.add_argument("mode", nargs="?", default="up", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp"))
+    parser.add_argument("mode", nargs="?", default="up", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp", "desktop"))
     parser.add_argument("args", nargs=argparse.REMAINDER, help="arguments forwarded to the selected command")
     args = parser.parse_args()
     if args.build_ui:
@@ -36,13 +36,16 @@ def main():
             build_ui()
         except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
             parser.exit(1, f"Web UI build failed: {exc}\n")
-    if args.mode in ("doctor", "ext"):
+    if args.mode in ("doctor", "ext", "desktop"):
         sys.dont_write_bytecode = True
     add_package_paths()
     if args.mode == "node":
         from hyperade_node_agent.__main__ import main as run
     elif args.mode == "up":
         from hyperade_ops_dx.launcher import main as run
+    elif args.mode == "desktop":
+        from hyperade_ops_dx.desktop_entry import main as run
+        return run(args.args, launcher=Path(__file__).absolute())
     elif args.mode == "doctor":
         from hyperade_ops_dx.doctor import main as run
     elif args.mode == "ext":

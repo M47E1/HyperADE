@@ -3,7 +3,10 @@
 import argparse
 import http.client
 import ipaddress
+import os
 import secrets
+import shutil
+import subprocess
 import sys
 import webbrowser
 from pathlib import Path
@@ -71,6 +74,99 @@ def mint_loopback_ticket(host, port, token, *, timeout=2.0) -> str:
         conn.close()
 
 
+def _app_candidates():
+    for name, commands in (
+        ("Google Chrome", ("google-chrome", "google-chrome-stable", "chrome")),
+        ("Microsoft Edge", ("microsoft-edge", "microsoft-edge-stable", "msedge")),
+        ("Brave Browser", ("brave-browser", "brave-browser-stable", "brave")),
+    ):
+        if sys.platform == "darwin":
+            for folder in (Path("/Applications"), Path.home() / "Applications"):
+                yield str(folder / (name + ".app") / "Contents/MacOS" / name)
+        yield from commands
+
+
+def _browse(url, browser, *, app):
+    from hyperade_loopback_auth import ENV_TOKEN
+
+    # Launch errors can contain the whole command, including the one-use URL.
+    try:
+        if app:
+            env = os.environ.copy()
+            env.pop(ENV_TOKEN, None)
+            for candidate in _app_candidates():
+                executable = shutil.which(candidate)
+                if not executable:
+                    continue
+                try:
+                    subprocess.Popen([executable, "--app=" + url], shell=False, env=env,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    return
+                except OSError:
+                    continue
+        opened = browser(url)
+    except Exception:
+        raise RuntimeError("Unable to launch the browser") from None
+    if app and opened is False:
+        raise RuntimeError("No browser available to open HyperADE")
+
+
+def _ticket_url(host, port, token, *, probe=False):
+    from hyperade_qr import build_mobile_connect_url
+
+    try:
+        ticket = mint_loopback_ticket(host, port, token)
+        return build_mobile_connect_url(host, port, ticket)
+    except ConnectionRefusedError:
+        if probe:
+            return None  # Stale credential, but no listener. Normal foreground startup is safe.
+    except (OSError, RuntimeError, ValueError, http.client.HTTPException):
+        pass
+    # Never print a response body, status line or exception supplied by the peer.
+    raise RuntimeError("Hub verification or browser ticket exchange failed")
+
+
+def _reuse_app(args, browser):
+    from hyperade_drop.fs import Directory
+    from hyperade_loopback_auth import current, default_token_path
+    from hyperade_protocol import decode_json, validate_nodes_registry
+    from .desktop_entry import check_location
+
+    # Resolve the same listener as Gateway, without opening its database, loading
+    # extensions, or creating a second embedded node just to probe a running one.
+    data = Path(args.data_dir).absolute()
+    check_location(data)
+    listen = args.listen
+    if not listen:
+        config = Path(args.config).absolute() if args.config else data / "nodes.json"
+        check_location(config.parent if config.name == "nodes.json" else config)
+        try:
+            with Directory(config.parent) as parent, parent.open_read(config.name) as stream:
+                registry = validate_nodes_registry(decode_json(stream.read((1 << 20) + 1)))
+                listen = registry["hub"].get("listen")
+        except FileNotFoundError:
+            pass
+    host, port = parse_listen(listen or DEFAULT_LISTEN)
+    if not port or not _ip_literal(host).is_loopback:
+        return None
+    check_location(default_token_path().parent)
+    try:
+        token = current()
+    except FileNotFoundError:
+        from .doctor import _port_in_use
+
+        if _port_in_use(host, port):
+            raise RuntimeError("Cannot verify the existing listener without a local Hub credential") from None
+        return None
+    url = _ticket_url(host, port, token, probe=True)
+    if url is None:
+        return None
+    base = build_ingress_url(host, port)
+    _browse(url, browser, app=True)
+    return {"host": host, "port": port, "url": base, "open_url": base,
+            "qr_url": None, "qr_svg": None, "qr_svg_path": None, "warnings": []}
+
+
 def _save_qr(path, svg):
     from hyperade_artifact_sandbox.policy import sensitive_segment
     from hyperade_drop.fs import Part
@@ -95,11 +191,19 @@ def _save_qr(path, svg):
 
 def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
     desktop = getattr(args, "parent_stdin", False)
+    app = getattr(args, "app", False)
+    open_browser = open_browser if open_browser is not None else webbrowser.open
+    if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
+        raise ValueError("--qr-host and --qr-svg require --qr")
+    if app and args.qr:
+        raise ValueError("Use --open instead of --app when generating a phone QR")
+    if app and not desktop and not args.isolated_token:
+        reused = _reuse_app(args, open_browser)
+        if reused is not None:
+            return reused
     dist = args.web_dist if desktop else resolve_web_dist(args.web_dist)
     if not desktop and not args.demo and dist is None:
         raise RuntimeError("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use --demo.")
-    if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
-        raise ValueError("--qr-host and --qr-svg require --qr")
 
     from hyperade_hub_gateway.extensions import resolve_ext_dirs
     from hyperade_hub_gateway.gateway import Gateway
@@ -109,8 +213,16 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
 
     stop = stop_event if stop_event is not None else Event()
     out = out if out is not None else sys.stdout
-    open_browser = open_browser if open_browser is not None else webbrowser.open
     dirs = getattr(args, "ext_dir", None)
+    if os.name == "posix" and not args.isolated_token and not desktop:
+        from hyperade_loopback_auth import default_token_path
+        from .desktop_entry import local_directory
+
+        # On first login Gateway's recursive mkdir would otherwise create the
+        # shared token parent with the session umask (often 0755, not 0700).
+        state = default_token_path().parent
+        if Path(args.data_dir).absolute().is_relative_to(state):
+            local_directory(state, create=True)
     hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=dist, demo=args.demo,
                   ext_dirs=dirs if desktop else resolve_ext_dirs(dirs))
     server = worker = None
@@ -180,11 +292,12 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
             print(f"Warning: {warning}", file=out, flush=True)
         if qr_url:
             print(f"QR SVG: {qr_svg_path}" if qr_svg_path else qr_svg, file=out, flush=True)
-        if args.open:
+        if args.open or app:
             if loopback:
-                ticket = mint_loopback_ticket(host, server.server_port, server.token)
-                open_url = build_mobile_connect_url(host, server.server_port, ticket)
-            open_browser(open_url)
+                open_url = _ticket_url(host, server.server_port, server.token)
+            _browse(open_url, open_browser, app=app)
+            if app:
+                open_url = base_url
         while worker.is_alive() and not stop.wait(0.1):
             pass
     except KeyboardInterrupt:
@@ -216,6 +329,7 @@ def main(argv=None) -> int:
     parser.add_argument("--web-dist")
     parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
     parser.add_argument("--parent-stdin", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--app", action="store_true", help="reuse a verified local Hub and open an app window or browser")
     parser.add_argument("--qr-host", help="IP encoded in the QR code")
     parser.add_argument("--qr-svg", help="Write a new SVG file at this path")
     for flag in ("demo", "isolated-token", "open", "qr"):

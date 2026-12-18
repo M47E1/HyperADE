@@ -1,0 +1,27 @@
+require "shellwords"
+
+class Hyperade < Formula
+  desc "Local agent gateway and web UI"
+  homepage "https://github.com/M47E1/HyperADE"
+  url "https://github.com/M47E1/HyperADE/releases/download/v{{VERSION}}/HyperADE-v{{VERSION}}-commercial-portable.tar.gz"
+  version "{{VERSION}}"
+  sha256 "{{SHA256}}"
+  license "MIT"
+
+  depends_on "python@3.12"
+
+  def install
+    libexec.install Dir["*"]
+    python = Formula["python@3.12"].opt_bin/"python3.12"
+    launcher = opt_prefix/"libexec/hyperade.py"
+    (bin/"hyperade").write <<~SH
+      #!/bin/sh
+      exec #{Shellwords.join([python.to_s, "-I", "-S", "-B", launcher.to_s])} "$@"
+    SH
+    (bin/"hyperade").chmod 0755
+  end
+
+  test do
+    system bin/"hyperade", "desktop", "install", "--help"
+  end
+end
