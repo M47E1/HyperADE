@@ -7,7 +7,6 @@ from secrets import token_hex
 from urllib.parse import quote, unquote, urlencode
 
 from hyperade_adapter_base import AdapterError
-from hyperade_ops_dx.export_thread import _body
 from hyperade_ops_dx.task_handoff import HandoffError, _check_name, _clean, _headers, is_sensitive_path
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES,
@@ -27,7 +26,7 @@ _REQUIRED = frozenset(("target_adapter_id",))
 _OPTIONAL = frozenset(("target_node_id", "focus"))
 _FLAGS = frozenset(("include_diff", "confirm_sensitive", "confirm_target"))
 _ALLOWED = _REQUIRED | _OPTIONAL | _FLAGS
-_INCOMPLETE_STATUSES = frozenset(("running", "inProgress", "streaming", "pending", "incomplete"))
+_COMPLETED_STATUSES = ("completed", "done", "succeeded", "end_turn")
 _BAD_TID = re.compile(r"[%\\\x00-\x1f\x7f]")
 _HUNK_RE = re.compile(r"@@ -[0-9]+(?:,([0-9]+))? \+[0-9]+(?:,([0-9]+))? @@")
 _MODE_RE = re.compile(r"(?:(?:new file|deleted file|old|new) mode\b|index\s+\S+(?=\s))\s*(.*)")
@@ -116,39 +115,69 @@ def clip_utf8(text: str, max_bytes: int) -> tuple[str, bool]:
     return raw[:cut].decode("utf-8"), True
 
 
+def _reply_text(message: dict) -> str:
+    text = message.get("text")
+    blocks = message.get("blocks")
+    if isinstance(text, str) and text.strip():
+        # Codex synthesizes a block count for projections without an agent message.
+        if not blocks or not re.fullmatch(r"(?:(?:tool call|file change|thinking|text) × \d+(?: · |$))+", text):
+            return text
+    if not isinstance(blocks, list):
+        return ""
+    return "".join(b["text"] for b in blocks if isinstance(b, dict)
+                   and b.get("kind", b.get("type")) == "text" and isinstance(b.get("text"), str))
+
+
+def _completion(row: dict) -> bool | None:
+    statuses = [row[key] for key in ("status", "turn_status") if key in row]
+    if (any(status not in _COMPLETED_STATUSES for status in statuses)
+            or row.get("final") is False or row.get("completed") is False
+            or any(row.get(key) is True for key in ("running", "streaming", "failed", "cancelled", "canceled"))):
+        return False
+    if statuses or row.get("final") is True or row.get("completed") is True:
+        return True
+    return None
+
+
 def extract_latest_reply(detail: dict) -> str:
-    """Return the text of the latest completed/final assistant message, if any."""
+    """Only the last assistant row in a closed turn can be its final reply."""
     messages = detail.get("messages")
     if not isinstance(messages, list):
         return ""
-    running = detail.get("running") is True
-    last_index = len(messages) - 1
-    for index in range(last_index, -1, -1):
-        message = messages[index]
-        if not isinstance(message, dict) or message.get("role") != "assistant":
+    latest = candidate = ""
+    turn_id = None
+    confirmed = False
+    blocked = False
+    for message in messages:
+        if not isinstance(message, dict):
+            blocked = True
             continue
-        if message.get("status") in _INCOMPLETE_STATUSES:
-            continue
-        if message.get("final") is False or message.get("completed") is False:
-            continue
-        if (running and index == last_index
-                and message.get("status") != "completed" and message.get("final") is not True):
-            continue
-        raw_text = message.get("text")
-        raw_blocks = message.get("blocks")
-        safe_blocks = []
-        if isinstance(raw_blocks, list):
-            for block in raw_blocks:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("kind") == "text" and isinstance(block.get("text"), str):
-                    safe_blocks.append({"kind": "text", "text": block["text"]})
-                elif block.get("kind") == "tool_call" and isinstance(block.get("summary"), str):
-                    safe_blocks.append({"kind": "tool_call", "summary": block["summary"]})
-        text = _body({"text": raw_text if isinstance(raw_text, str) else "", "blocks": safe_blocks})
-        if text.strip():
-            return text
-    return ""
+        # Built-in projections can split one turn into many rows without turn IDs.
+        current = message.get("turn_id")
+        boundary = current != turn_id if current and turn_id else message.get("role") == "user"
+        if boundary:
+            if candidate and not blocked:
+                latest = candidate
+            candidate = ""
+            turn_id = None
+            blocked = False
+        turn_id = current or turn_id
+        state = _completion(message)
+        # A draft row can precede a final answer. A failed turn cannot.
+        if state is False and (message.get("role") != "assistant" or "turn_status" in message
+                               or message.get("status") in ("failed", "cancelled", "canceled", "interrupted", "aborted")
+                               or any(message.get(key) is True for key in ("failed", "cancelled", "canceled"))):
+            blocked = True
+        if message.get("role") == "assistant":
+            text = _reply_text(message) if state is not False else ""
+            candidate = text if text.strip() else ""
+            confirmed = state is True
+
+    state = _completion(detail)
+    if (candidate and not blocked and state is not False
+            and (detail.get("running") is False or state is True or confirmed)):
+        return candidate
+    return latest
 
 
 def _is_safe_diff_path(name: str, *, strip_prefix: bool = False) -> bool:
@@ -387,6 +416,21 @@ def _adapter_metadata(node, adapter_id: str):
     return None, False
 
 
+def _target_snapshot(instance, metadata):
+    if not isinstance(instance, str) or not instance.strip() or not isinstance(metadata, dict):
+        return None
+    return instance, metadata.get("skip_permissions"), metadata.get("read_only_mode"), metadata.get("capabilities")
+
+
+def _live_target(node, adapter_id):
+    # refresh_adapters validates the paired identity and applies the adapter allowlist.
+    try:
+        instance, adapters = node.refresh_adapters()
+        return _target_snapshot(instance, adapters.get(adapter_id))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, http.client.HTTPException, AdapterError):
+        return None
+
+
 def _target_workspace(source_node_id, target_node_id, source_adapter_id, target_adapter_id,
                       target_node, source_ws_id, source_root, running, json_limit) -> str | None:
     if running or target_node_id != source_node_id or not source_ws_id:
@@ -452,6 +496,10 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
         with hub.lock:
             source_node = hub._node(source_node_id, False)
             target_node = hub._node(target_node_id, False)
+            remote = not isinstance(target_node, EmbeddedNode)
+            if remote:
+                target_identity = hub._node_identity(target_node_id, target_node)
+                cached_instance = getattr(target_node, "snapshot_instance_id", None)
         for node in (source_node, target_node):
             if isinstance(node, UnavailableNode):
                 raise AdapterError(503, "node_agent_unavailable", "Local node agent is unavailable")
@@ -463,13 +511,12 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             raise AdapterError(404, "not_found", "Unknown adapter")
 
         cross_node = target_node_id != source_node_id
-        skip_local = (target_adapter_id == "agy-acp" and isinstance(target_node, EmbeddedNode)
-                      and getattr(target_node.app, "_skip_agy_permissions", False) is True)
-        skip_meta = (target_adapter_id == "agy-acp" and isinstance(target_meta, dict)
-                     and (target_meta.get("skip_permissions") is True
-                          or (isinstance(target_meta.get("capabilities"), dict)
-                              and target_meta["capabilities"].get("approvals") is False)))
-        skip_active = skip_permissions_enabled() or skip_local or skip_meta
+        # Remote status does not attest that AGY permission bypass is disabled.
+        skip_active = skip_permissions_enabled() or (target_adapter_id == "agy-acp" and (
+            remote or getattr(target_node.app, "_skip_agy_permissions", False) is True
+            or target_meta.get("skip_permissions") is True
+            or (isinstance(target_meta.get("capabilities"), dict) and target_meta["capabilities"].get("approvals") is False)
+        ))
         if (cross_node or skip_active) and not args["confirm_target"]:
             reason = (
                 "cross_node_and_skip_permissions" if cross_node and skip_active
@@ -477,7 +524,19 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             )
             return reply({"error": "target_confirmation_required", "reason": reason}, 409)
 
-        read_only_mode = classify_read_only_mode(target_adapter_id, target_meta, skip_permissions=skip_active)
+        def target_changed():
+            return reply({"error": "target_confirmation_required", "reason": "target_changed"}, 409)
+
+        expected_session = None
+        if remote:
+            cached = _target_snapshot(cached_instance, target_meta)
+            snapshot = _live_target(target_node, target_adapter_id)
+            expected_session = getattr(target_node, "sid", None)
+            if not target_identity or not expected_session or not snapshot or snapshot != cached:
+                return target_changed()
+            read_only_mode = "prompt_only"
+        else:
+            read_only_mode = classify_read_only_mode(target_adapter_id, target_meta, skip_permissions=skip_active)
 
         thread_target = f"{PREFIX}/agents/{source_adapter_id}/threads/{quote(tid, safe='')}"
         try:
@@ -492,6 +551,8 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             return read_result
         if not isinstance(detail, dict):
             raise AdapterError(502, "invalid_node_response", "Invalid source thread response")
+        if remote and not cross_node and detail.get("node_instance_id") != snapshot[0]:
+            return target_changed()
 
         source_ws_id = detail.get("workspace_id") if isinstance(detail.get("workspace_id"), str) and detail.get("workspace_id") else None
         source_root = None
@@ -576,11 +637,21 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             prompt_kwargs, diff_text, diff_truncated, "sl-" + token_hex(16), target_ws_id,
         )
         turn_headers = {"Content-Type": JSON, "Content-Length": str(len(turn_body))}
+        if remote:
+            if _live_target(target_node, target_adapter_id) != snapshot:
+                return target_changed()
+            with hub.lock:
+                if hub._node_identity(target_node_id) != target_identity:
+                    return target_changed()
         try:
             turn_status, turn_resp_headers, turn_raw = hub.task_request(
                 target_node_id, target_node, f"{PREFIX}/agents/{target_adapter_id}/turns",
-                turn_headers, turn_body, expected_epoch=expected_epoch,
+                turn_headers, turn_body, expected_epoch=expected_epoch, expected_session=expected_session,
             )
+        except AdapterError as exc:
+            if remote and exc.code == "node_changed":
+                return target_changed()
+            raise
         except (OSError, http.client.HTTPException):
             raise AdapterError(502, "node_transport_failed", "Failed to start review thread") from None
         except (ValueError, TypeError, KeyError, AttributeError):
@@ -595,6 +666,8 @@ def run_second_look(hub, node_id: str, adapter_id: str, raw_tid: str, body: byte
             raise AdapterError(502, "invalid_node_response", "Invalid review turn receipt") from None
         if not isinstance(receipt, dict) or receipt.get("accepted") is False:
             raise AdapterError(409, "turn_rejected", "Target adapter rejected the review turn")
+        if remote and receipt.get("node_instance_id") != snapshot[0]:
+            return target_changed()
         review_thread_id = receipt.get("thread_id")
         if not isinstance(review_thread_id, str) or not review_thread_id.strip():
             raise AdapterError(502, "invalid_node_response", "Target adapter did not return a thread ID")

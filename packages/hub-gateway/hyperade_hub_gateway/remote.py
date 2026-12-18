@@ -181,6 +181,7 @@ class RemoteNode:
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
         # Registry adapter IDs are a routing policy, not installation evidence.
         self.adapters = {}
+        self.snapshot_instance_id = None
         self.extensions = {}
         self.drop_enabled = False
         self.capabilities: NodeCapabilities = {}
@@ -256,8 +257,10 @@ class RemoteNode:
             return session
 
     @contextmanager
-    def _signed(self, method, target, headers, body, *, binding=None, pool=True):
+    def _signed(self, method, target, headers, body, *, binding=None, pool=True, expected_session=None):
         session = self._session()
+        if expected_session is not None and session.session_id != expected_session:
+            raise AdapterError(409, "node_changed", "Target session changed")
         chunk = method == "POST" and target.partition("?")[0] == PREFIX + "/drop/chunk"
         for attempt in range(2):
             auth = (sign_session_request(session, method, target, **binding) if binding else
@@ -269,6 +272,9 @@ class RemoteNode:
                     yield response
                     return
                 _bounded(response, 4096)
+            # A pinned write must never be replayed against a restarted node.
+            if expected_session is not None:
+                raise AdapterError(409, "node_changed", "Target session expired")
             session = self._session(session.session_id)
 
     def _download(self, target, headers):
@@ -292,7 +298,7 @@ class RemoteNode:
             # Only locally constructed attachment headers cross the browser boundary.
             return status, safe, Download(stack.pop_all(), response, length)
 
-    def request(self, method, target, headers, body, *, binding=None, metadata=False):
+    def request(self, method, target, headers, body, *, binding=None, metadata=False, expected_session=None):
         if method == "GET" and target.startswith(PREFIX + "/drop/download/"):
             return self._download(target, headers)
         health = re.fullmatch(PREFIX + r"/agents/([^/]+)/health", target.partition("?")[0]) if method == "GET" else None
@@ -308,7 +314,7 @@ class RemoteNode:
             auth = sign_session_request(session, method, target, b"")
             exchange = self._exchange(method, target, headers=headers | auth, pool=False, timeout=3)
         else:
-            exchange = self._signed(method, target, headers, body, binding=binding)
+            exchange = self._signed(method, target, headers, body, binding=binding, expected_session=expected_session)
         with exchange as response:
             if method == "POST" and target == PREFIX + "/drop/read" and response.status == 200:
                 incoming = response.headers
@@ -402,7 +408,7 @@ class RemoteNode:
 
     def refresh_adapters(self, *, metadata=False):
         with self._snapshot_lock:
-            self._refresh_adapters(metadata)
+            return self._refresh_adapters(metadata)
 
     def _refresh_adapters(self, metadata):
         with self._pool_lock:
@@ -432,12 +438,14 @@ class RemoteNode:
                 except (ValueError, TypeError):
                     continue
         self.adapters, self.extensions = adapters, extensions
+        self.snapshot_instance_id = value.get("instance_id")
         self.drop_enabled = value.get("drop_enabled") is True
         self.capabilities = snapshot_capabilities(value.get("capabilities"))
         self.compute = snapshot_compute(value.get("compute"))
         with self._pool_lock:
             if self.connected and self._connection_epoch == epoch:
                 self.rtt_ms = rtt_ms
+        return self.snapshot_instance_id, adapters
 
     def schedule_adapters(self, *, force=False, changed=None):
         with self._refresh_lock:

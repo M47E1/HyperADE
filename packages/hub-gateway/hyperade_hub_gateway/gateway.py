@@ -877,7 +877,7 @@ class Gateway(SetupOnboarding):
             return seen
         return current_id
 
-    def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None):
+    def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
         request = object_body(body)
@@ -892,7 +892,8 @@ class Gateway(SetupOnboarding):
                     )
                     if settled is not None:
                         return settled
-                result = node.request("POST", target, headers, body)
+                options = {"expected_session": expected_session} if expected_session is not None else {}
+                result = node.request("POST", target, headers, body, **options)
                 if not 200 <= result[0] < 300:
                     return result
                 receipt = None

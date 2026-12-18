@@ -15,7 +15,7 @@ from hyperade_adapter_base import EventHub
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
-from hyperade_hub_gateway.server import GatewayServer
+from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_node_agent import NodeApp, NodeServer
 from test_hub_gateway import TOKEN, request, running
@@ -119,10 +119,12 @@ class SecondLookRouteTests(unittest.TestCase):
             self.stack.enter_context(patch(target, ("127.0.0.0/8",)))
         peer_repo = self.root / "peer-repo"
         peer_repo.mkdir()
-        peer_adapter = _make_adapter("peer", "claude-code", peer_repo)
+        peer_adapter = _make_adapter("peer", "claude-code", peer_repo, capabilities={"read_only_enforced": True})
+        self.peer_agy = _make_adapter("peer", "agy-acp", peer_repo, capabilities={"approvals": True})
         peer_app = NodeApp("peer", data_dir=self.root / "peer", private_seed=os.urandom(32), drop_enabled=False,
-                           adapters={"claude-code": peer_adapter}, auto_probe=False,
+                           adapters={"claude-code": peer_adapter, "agy-acp": self.peer_agy}, auto_probe=False,
                            allowed_cidrs=("127.0.0.0/8",), embedded=False)
+        self.peer_app = peer_app
         peer_server = self.stack.enter_context(running(NodeServer(peer_app, port=0)))
         self._call("POST", "/api/mesh/pair", 201, {
             "tailscale_ip": "127.0.0.1", "port": peer_server.server_port,
@@ -132,14 +134,19 @@ class SecondLookRouteTests(unittest.TestCase):
         return peer_adapter
 
     def test_demo_auth_tunnel_and_input_guards(self):
+        oversized = {"target_adapter_id": "claude-code", "focus": "a" * 17000}
         self._start(demo=True)
         demo_path = "/api/nodes/workstation-1/agents/codex/threads/t1/second-look"
         self.assertEqual(self._call("POST", demo_path, 403, {"target_adapter_id": "claude-code"})["error"], "forbidden")
+        self.assertEqual(self._call("POST", demo_path, 403, oversized)["error"], "forbidden")
 
         # Live server guards: unauthenticated, bearer token, tunnel listener, query, content-type, >16 KiB, traversal.
         self._start()
         path = f"{BASE}/t1/second-look"
         self.assertEqual(request(self.port, "POST", path, {"target_adapter_id": "claude-code"}, auth=False)[0], 401)
+        self.assertEqual(request(self.port, "POST", path, oversized, auth=False)[0], 401)
+        self.assertEqual(self._call("POST", path, 403, oversized,
+                                   headers={"Authorization": "Bearer scoped-token"})["error"], "forbidden")
         self.assertEqual(
             self._call("POST", path, 403, {"target_adapter_id": "claude-code"},
                        headers={"Authorization": "Bearer scoped-token"})["error"],
@@ -156,25 +163,20 @@ class SecondLookRouteTests(unittest.TestCase):
         finally:
             conn.close()
 
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
-        try:
-            oversized = b'{"target_adapter_id":"claude-code","focus":"' + (b"a" * 17000) + b'"}'
-            conn.request("POST", path, oversized,
-                         {HEADER_TOKEN: TOKEN, "Content-Type": "application/json", "Host": f"127.0.0.1:{self.port}"})
-            self.assertEqual(conn.getresponse().status, 413)
-        finally:
-            conn.close()
+        boundary = b'{"target_adapter_id":"claude-code"}'.ljust(16 << 10)
+        with patch.object(Handler, "_body", autospec=True, side_effect=Handler._body) as read:
+            self._call("POST", path, 201, boundary, headers={"Content-Type": "application/json"})
+            self.assertEqual([call.args[1] for call in read.call_args_list], [16 << 10])
+        self._call("POST", path, 413, boundary + b" ", headers={"Content-Type": "application/json"})
 
         verifier = Mock()
         verifier.verify_exp.return_value = 9_999_999_999
         tunnel = self.stack.enter_context(running(self.server.tunnel_listener(0, "hub.example.invalid", verifier)))
-        conn = HTTPConnection("127.0.0.1", tunnel.server_port, timeout=5)
-        try:
-            conn.request("POST", path, b'{"target_adapter_id":"claude-code"}',
-                         {"Host": "hub.example.invalid", "Content-Type": "application/json"})
-            self.assertEqual(conn.getresponse().status, 403)
-        finally:
-            conn.close()
+        with patch.object(Handler, "_body", autospec=True, side_effect=Handler._body) as read:
+            for body in ({"target_adapter_id": "claude-code"}, oversized):
+                res = self._call("POST", path, 403, body, headers={"Host": "hub.example.invalid"}, port=tunnel.server_port)
+                self.assertEqual(res["error"], "ingress_denied")
+            read.assert_not_called()
 
     def test_encoded_tid_redaction_read_only_modes_and_worktree_untouched(self):
         self._start()
@@ -192,6 +194,7 @@ class SecondLookRouteTests(unittest.TestCase):
             "messages": [
                 {"role": "assistant", "text": "Done using Bearer reply_secret_token"},
                 {"role": "user", "text": "Wait"},
+                {"role": "assistant", "text": "interim commentary", "final": True},
                 {"role": "assistant", "text": "partial unfinished text"},
             ],
         }
@@ -209,6 +212,8 @@ class SecondLookRouteTests(unittest.TestCase):
         req = claude._captured[0]
         self.assertIsNone(req.thread_id)
         self.assertIn("value = 2", req.prompt)
+        self.assertIn("Done using", req.prompt)
+        self.assertNotIn("interim commentary", req.prompt)
         self.assertNotIn("partial unfinished text", req.prompt)
         for leaked in ("reply_secret_token", "sk-focus_secret_12345", "env_modified_secret", "key_modified_secret"):
             self.assertNotIn(leaked, req.prompt)
@@ -231,7 +236,10 @@ class SecondLookRouteTests(unittest.TestCase):
         self.local_adapters["codex"].get_thread.return_value = {
             "id": "t-sec",
             "workspace_id": str(self.repo),
-            "messages": [{"role": "assistant", "text": "Updated config"}],
+            "running": False,
+            "messages": [{"role": "assistant", "text": "Updated config", "blocks": [
+                {"kind": "tool_call", "summary": "run internal/path", "output": "tool response"},
+            ]}],
         }
         blocked = self._call("POST", f"{BASE}/t-sec/second-look", 409, {"target_adapter_id": "claude-code"})
         self.assertEqual(blocked["error"], "sensitive_confirmation_required")
@@ -244,7 +252,10 @@ class SecondLookRouteTests(unittest.TestCase):
             "target_adapter_id": "claude-code", "include_diff": False,
         })
         self.assertEqual(no_diff["review_adapter_id"], "claude-code")
-        self.assertNotIn("supersecretvalue", self.local_adapters["claude-code"]._captured[-1].prompt)
+        prompt = self.local_adapters["claude-code"]._captured[-1].prompt
+        self.assertIn("Updated config", prompt)
+        for leaked in ("supersecretvalue", "run internal/path", "tool response"):
+            self.assertNotIn(leaked, prompt)
 
         # confirm_sensitive=True proceeds with exact unmodified diff bytes.
         confirmed = self._call("POST", f"{BASE}/t-sec/second-look", 201, {
@@ -260,6 +271,7 @@ class SecondLookRouteTests(unittest.TestCase):
         codex = self.local_adapters["codex"]
         codex.get_thread.return_value = {
             "id": "t-x",
+            "running": False,
             "workspace_id": str(self.repo),
             "messages": [{"role": "assistant", "text": "Ready for cross-node review"}],
         }
@@ -291,6 +303,8 @@ class SecondLookRouteTests(unittest.TestCase):
             "target_node_id": "peer", "target_adapter_id": "claude-code", "confirm_target": True,
         })
         self.assertEqual((ok_peer["review_node_id"], ok_peer["review_adapter_id"]), ("peer", "claude-code"))
+        self.assertEqual(ok_peer["read_only_mode"], "prompt_only")
+        self.assertIn("prompt-only", peer_adapter._captured[0].prompt)
         self.assertEqual(len(peer_adapter._captured), 1)
         self.assertIsNone(peer_adapter._captured[0].workspace_id)
         self.assertIsNone(peer_adapter._captured[0].thread_id)
@@ -299,10 +313,66 @@ class SecondLookRouteTests(unittest.TestCase):
         # Oversized reply sets truncated=True.
         codex.get_thread.return_value = {
             "id": "t-big",
+            "running": False,
             "messages": [{"role": "assistant", "text": "r" * 40000}],
         }
         big = self._call("POST", f"{BASE}/t-big/second-look", 201, {"target_adapter_id": "claude-code"})
         self.assertTrue(big["truncated"])
+
+    def test_remote_same_node_agy_requires_confirmation_even_with_cached_approvals(self):
+        self._start()
+        source = self._pair_peer()
+        path = "/api/nodes/peer/agents/claude-code/threads/t/second-look"
+        args = {"target_adapter_id": "agy-acp", "include_diff": False}
+        self.assertEqual(self._call("POST", path, 409, args),
+                         {"error": "target_confirmation_required", "reason": "skip_permissions"})
+        source.get_thread.assert_not_called()
+        self.peer_agy.start_turn.assert_not_called()
+        args["confirm_target"] = True
+        stale = {"id": "t", "messages": [], "node_instance_id": "retired"}
+        with patch.object(self.peer_app, "get_thread", return_value=stale):
+            self.assertEqual(self._call("POST", path, 409, args)["reason"], "target_changed")
+        self.peer_agy.start_turn.assert_not_called()
+        self.assertEqual(self._call("POST", path, 201, args)["read_only_mode"], "prompt_only")
+        self.peer_agy.start_turn.assert_called_once()
+
+    def test_remote_snapshot_and_instance_changes_abort_before_dispatch(self):
+        self._start()
+        # Keep background SSE refreshes from racing the deliberately stale snapshot.
+        self.stack.enter_context(patch("hyperade_hub_gateway.remote.RemoteNode.schedule_adapters"))
+        peer = self._pair_peer()
+        remote = self.hub.remote["peer"]
+        args = {"target_node_id": "peer", "target_adapter_id": "claude-code", "confirm_target": True}
+
+        def rejected():
+            self.assertEqual(self._call("POST", f"{BASE}/t/second-look", 409, args),
+                             {"error": "target_confirmation_required", "reason": "target_changed"})
+            peer.start_turn.assert_not_called()
+
+        remote.adapters["claude-code"]["skip_permissions"] = True
+        rejected()
+        with patch.object(remote, "refresh_adapters", side_effect=OSError):
+            rejected()
+        with patch.object(self.hub, "_node_identity", side_effect=["generation-a", "generation-b"]):
+            rejected()
+
+        def restart(_):
+            self.peer_app.instance_id = "new-instance"
+            return {"id": "t", "messages": [], "running": False}
+
+        self.local_adapters["codex"].get_thread.side_effect = restart
+        rejected()
+
+        # Even after the last status check a rejected session cannot trigger a replay.
+        dispatch = self.hub.task_request
+
+        def expire(*args, **kwargs):
+            self.peer_app._sessions.revoke(remote.sid)
+            return dispatch(*args, **kwargs)
+
+        with patch.object(self.hub, "task_request", side_effect=expire) as send:
+            rejected()
+            send.assert_called_once()
 
 
 if __name__ == "__main__":

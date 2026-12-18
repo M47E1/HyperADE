@@ -109,30 +109,55 @@ class SecondLookUnitTests(unittest.TestCase):
             "enforced",
         )
 
-    def test_extract_latest_reply_skips_incomplete_and_uses_blocks(self):
+    def test_extract_latest_reply_skips_the_whole_running_turn(self):
         detail = {
             "running": True,
             "messages": [
+                {"role": "assistant", "text": "earlier commentary"},
                 {"role": "assistant", "text": "first completed"},
                 {"role": "user", "text": "next"},
+                {"role": "assistant", "text": "interim", "status": "completed", "final": True},
                 {"role": "assistant", "text": "still streaming"},
+                {"role": "system", "text": "notice"},
             ],
         }
         self.assertEqual(extract_latest_reply(detail), "first completed")
+        self.assertEqual(extract_latest_reply(dict(detail, messages=detail["messages"][3:])), "")
+        by_id = [
+            {"role": "assistant", "turn_id": "one", "text": "done"},
+            {"role": "assistant", "turn_id": "two", "text": "analysis"},
+            {"role": "assistant", "turn_id": "two", "text": "answer", "completed": True},
+        ]
+        self.assertEqual(extract_latest_reply({"running": True, "messages": by_id}), "done")
+        self.assertEqual(extract_latest_reply({"running": False, "messages": by_id}), "answer")
 
-        detail_status = {
-            "running": False,
-            "messages": [
-                {"role": "assistant", "text": "", "blocks": [
-                    {"kind": "text", "text": "from block"},
-                    {"kind": "tool_call", "summary": "ran tests"},
-                ]},
-                {"role": "assistant", "text": "partial", "status": "inProgress"},
-                {"role": "assistant", "text": "draft", "final": False},
-            ],
-        }
-        self.assertEqual(extract_latest_reply(detail_status), "from block\n\nran tests")
-        self.assertEqual(extract_latest_reply({"messages": [{"role": "user", "text": "hi"}]}), "")
+    def test_extract_latest_reply_never_falls_back_to_an_interim_row(self):
+        rows = [{"role": "assistant", "text": "previous"}, {"role": "user", "text": "next"},
+                {"role": "assistant", "text": "interim"}]
+        last = {"role": "assistant", "text": "answer"}
+        for flags in ({"status": "failed"}, {"status": "cancelled"}, {"turn_status": "canceled"},
+                      {"status": "inProgress"}, {"status": "streaming"}, {"completed": False},
+                      {"final": False}, {"streaming": True}, {"failed": True}, {"cancelled": True}):
+            with self.subTest(flags=flags):
+                self.assertEqual(extract_latest_reply({"running": False, "messages": rows + [last | flags]}), "previous")
+                self.assertEqual(extract_latest_reply({"running": False, "messages": rows + [last]} | flags), "previous")
+        self.assertEqual(extract_latest_reply({"messages": [last]}), "")
+        self.assertEqual(extract_latest_reply({"messages": [dict(last, status="completed")]}), "answer")
+        self.assertEqual(extract_latest_reply({"running": False, "messages": [
+            dict(last, text="draft", final=False), dict(last, status="completed"),
+        ]}), "answer")
+        self.assertEqual(extract_latest_reply({"running": False, "messages": rows + [dict(last, text="")]}), "previous")
+
+    def test_extract_latest_reply_uses_only_plain_text(self):
+        tool = {"kind": "tool_call", "summary": "run private/path", "output": "private output"}
+        blocks = [{"kind": "text", "text": "from "}, tool, {"kind": "thinking", "text": "private thought"},
+                  {"type": "text", "text": "block"}, {"type": "tool_result", "text": "private result"}]
+        for text, parts, expected in (("", blocks, "from block"), ("answer", blocks, "answer"),
+                                      ("", [tool], ""), ("tool call × 1", [tool], "")):
+            row = {"role": "assistant", "text": text, "blocks": parts}
+            actual = extract_latest_reply({"running": False, "messages": [row]})
+            self.assertEqual(actual, expected)
+            self.assertNotIn("private", actual)
 
     def test_clip_utf8_preserves_multibyte_boundaries(self):
         text = "abc\U0001F680def"  # rocket is 4 bytes

@@ -541,11 +541,10 @@ class Handler(BaseHTTPRequestHandler):
             ssh_body = self._body(8192) if ssh and self.command == "POST" else None
             quick_tunnel = path in (QUICK_TUNNEL, QUICK_TUNNEL + "/start", QUICK_TUNNEL + "/stop")
             ephem_exec = EPHEMERAL_EXEC_ROUTE.fullmatch(path)
-            qt_body = exec_body = None
-            deferred_body = (quick_tunnel or ephem_exec) and self.command == "POST"
-            export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             sl_match = THREAD_SECOND_LOOK.fullmatch(url.path) if self.command == "POST" else None
-            sl_body = self._body(SECOND_LOOK_LIMIT) if sl_match else None
+            qt_body = exec_body = None
+            deferred_body = (quick_tunnel or ephem_exec or sl_match) and self.command == "POST"
+            export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             made = MADE_ROUTE.fullmatch(path)
             if made and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()
@@ -570,9 +569,11 @@ class Handler(BaseHTTPRequestHandler):
                     if deferred_body:
                         self._drain_reject()
                     return self._deny(403, "local_setup_only")
-                if (sl_body is not None or path == "/api/browser/ticket"
+                if (sl_match or path == "/api/browser/ticket"
                         or path.startswith(("/api/ephemeral/", EPHEMERAL_API))
                         or path in REVERSE_ROUTES or path == INVITE):
+                    if sl_match:
+                        self._drain_reject()
                     return self._deny(403, "ingress_denied")
                 access = srv.tunnel_access
                 access_exp = self._tunnel_exp(access)
@@ -641,9 +642,13 @@ class Handler(BaseHTTPRequestHandler):
                 access = hub.access
                 access_exp = access.verify_exp(self._one("Cf-Access-Jwt-Assertion"))
                 if access_exp is None:
+                    if sl_match:
+                        self._drain_reject()
                     return self._deny(401, "authentication_required")
             elif not tunnel and not self._owner(peer, token):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
+                    if sl_match:
+                        self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if made:
@@ -763,7 +768,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  git_body=git_body, export_body=export_body, sl_req=(sl_match, sl_body) if sl_match else None, epoch=epoch,
+                                  git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
@@ -824,7 +829,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
-                  export_body=None, sl_req=None, access_exp=None, access_clock=None, epoch=None):
+                  export_body=None, sl_match=None, access_exp=None, access_clock=None, epoch=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -983,14 +988,15 @@ class Handler(BaseHTTPRequestHandler):
                      if method != "GET" else nullcontext())
             with scope:
                 return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
-        if sl_req is not None:
+        if sl_match:
             if scoped is not None or hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer "):
+                self._drain_reject()
                 return self._deny(403, "forbidden")
             if url.query:
                 raise ValueError("Unexpected second-look query")
+            raw = self._body(SECOND_LOOK_LIMIT)
             self._require_json()
-            match, raw = sl_req
-            return self._send(hub.second_look(match[1], match[2], match[3], raw, expected_epoch=epoch))
+            return self._send(hub.second_look(*sl_match.groups(), raw, expected_epoch=epoch))
         if method == "POST" and path in _HANDOFF:
             if scoped is not None or hub.demo_mode:
                 return self._deny(403, "forbidden")

@@ -37,6 +37,7 @@ export function classifyAdapterReadOnly(adapter?: AdapterLike): ReadOnlyMode {
 }
 
 export function secondLookTargetReasonKey(reason?: string): Key {
+  if (reason === 'target_changed') return 'secondLookConfirmChanged';
   if (reason === 'cross_node_and_skip_permissions') return 'secondLookConfirmBoth';
   if (reason === 'skip_permissions') return 'secondLookConfirmSkipPerm';
   return 'secondLookConfirmCrossNode';
@@ -144,7 +145,7 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
   const diffScope = JSON.stringify([targetNodeId, targetAdapterId, includeDiff]);
   const isCrossNode = Boolean(targetNodeId && targetNodeId !== source.nodeId);
   const isAgySkip = Boolean(
-    selectedAdapter && selectedAdapter.id === 'agy-acp' && selectedAdapter.capabilities?.approvals === false,
+    selectedAdapter?.id === 'agy-acp' && (selectedNode?.id !== selfId || selectedAdapter.capabilities?.approvals === false),
   );
   const serverTargetReason = targetPrompt?.scope === targetScope ? targetPrompt.reason : undefined;
   const needsTargetConfirm = Boolean(targetValid && (isCrossNode || isAgySkip || targetPrompt?.scope === targetScope));
@@ -155,7 +156,7 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
           : undefined
   );
   const sensitiveWarnings = sensitivePrompt?.scope === diffScope ? sensitivePrompt.warnings : undefined;
-  const readOnlyMode = classifyAdapterReadOnly(selectedAdapter as AdapterLike | undefined);
+  const readOnlyMode = selectedNode?.id === selfId ? classifyAdapterReadOnly(selectedAdapter) : 'prompt_only';
   const focusCount = [...focus].length;
   const canSubmit = !demo && !submitting && targetValid && !result
     && (!needsTargetConfirm || confirmTarget)

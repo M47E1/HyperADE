@@ -94,8 +94,53 @@ const MessageRow = memo(({ message, target, label, preview, streaming = false, o
     {onSecondLook && message.role === 'assistant' && !streaming && <div class="row wrap" style={{ marginTop: 6 }}><button type="button" class="war-mini-btn" onClick={onSecondLook}><Search size={12}/>{t('secondLookOpen')}</button></div>}</div>
 </article>);
 
-const EarlierMessages = memo(({ rows, ...props }: RowProps & { rows: Message[] }) =>
-  <>{rows.map((message, i) => <MessageRow key={message.id ?? i} message={message} {...props}/>)}</>);
+const EarlierMessages = memo(({ rows, lastReply, onSecondLook, ...props }: RowProps & { rows: Message[]; lastReply: number }) =>
+  <>{rows.map((message, i) => <MessageRow key={message.id ?? i} message={message} {...props}
+    onSecondLook={i === lastReply ? onSecondLook : undefined}/>)}</>);
+
+type ReplyFlags = {
+  turn_id?: string; status?: string; turn_status?: string; final?: boolean; completed?: boolean;
+  running?: boolean; streaming?: boolean; failed?: boolean; cancelled?: boolean; canceled?: boolean;
+};
+
+// Match extract_latest_reply on the detail, never on merged streaming deltas.
+function secondLookReplyIndex(detail: ReplyFlags & { messages: (Message & ReplyFlags)[] }, running: boolean) {
+  function completion(row: ReplyFlags) {
+    const statuses = [row.status, row.turn_status].filter(s => s !== undefined);
+    if (statuses.some(s => !['completed', 'done', 'succeeded', 'end_turn'].includes(s))
+        || row.final === false || row.completed === false || row.running || row.streaming
+        || row.failed || row.cancelled || row.canceled) return false;
+    if (statuses.length || row.final === true || row.completed === true) return true;
+  }
+  function plainBlock(b: { kind?: string; type?: string; text?: string }) {
+    return (b.kind ?? b.type) === 'text' && typeof b.text === 'string' && b.text.trim();
+  }
+  let latest = -1, candidate = -1, visible = -1;
+  let turnId: string | undefined, confirmed = false, blocked = false;
+  for (const row of detail.messages) {
+    if (row.turn_id && turnId ? row.turn_id !== turnId : row.role === 'user') {
+      if (!blocked && candidate >= 0) latest = candidate;
+      candidate = -1;
+      turnId = undefined;
+      blocked = false;
+    }
+    turnId = row.turn_id || turnId;
+    const state = completion(row);
+    if (state === false && (row.role !== 'assistant' || row.turn_status !== undefined
+        || ['failed', 'cancelled', 'canceled', 'interrupted', 'aborted'].includes(row.status ?? '')
+        || row.failed || row.cancelled || row.canceled)) blocked = true;
+    const text = row.text?.trim();
+    if (text || row.blocks?.length) visible++; // splitHistory omits empty rows.
+    if (row.role === 'assistant') {
+      const countOnly = row.blocks?.length && /^(?:(?:tool call|file change|thinking|text) × \d+(?: · |$))+$/.test(row.text);
+      candidate = state !== false && ((text && !countOnly) || row.blocks?.some(plainBlock)) ? visible : -1;
+      confirmed = state === true;
+    }
+  }
+  const state = completion(detail);
+  return candidate >= 0 && !running && !blocked && state !== false && (detail.running === false || state || confirmed)
+    ? candidate : latest;
+}
 
 export function ModelPicker({ catalog, model, effort, disabled, change }: ModelChoice & {
   catalog: ModelCatalog; disabled: boolean; change: (choice: ModelChoice) => void;
@@ -654,7 +699,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setPatch({ ...request, scope: diffScope });
     }, [diffScope, onCloseSplitDiff]) };
   const diffOpen = patch?.scope === diffScope;
-  const lastReply = !demo && thread && !blocked && onOpenSecondLook ? rows.reduce((n, m, i) => (m.role === 'assistant' && !(running && i === rows.length - 1) ? i : n), -1) : -1;
+  const lastReply = useMemo(() => !demo && thread && !blocked && onOpenSecondLook && live.detail && !live.error
+    ? secondLookReplyIndex(live.detail, running || !final) : -1,
+    [demo, thread, blocked, onOpenSecondLook, live.detail, live.error, running, final]);
   const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
@@ -1378,9 +1425,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 disabled={blocked} onClick={openProject}><Plus size={15}/></button>}
             </label>}
           </div>}
-          <EarlierMessages key={key} rows={earlier} {...rowProps}/>
+          <EarlierMessages key={key} rows={earlier} {...rowProps} lastReply={lastReply} onSecondLook={openSecondLook}/>
           {rows.map((message, index) => <MessageRow key={key + ':' + (earlier.length + index)} streaming={running && index === rows.length - 1}
-            message={message} {...rowProps} onSecondLook={index === lastReply ? openSecondLook : undefined}/>)}
+            message={message} {...rowProps} onSecondLook={earlier.length + index === lastReply ? openSecondLook : undefined}/>)}
           {thread && !demo && <TurnDiff key={key + ':diff'} target={target} thread={thread} event={live.checkpoint}
             seq={seq ?? (final && !running ? projected : undefined)} running={running} revision={live.revision}
             recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={rowProps.openDiff}
@@ -1990,10 +2037,17 @@ export default function CommanderView() {
   const handleOpenSecondLook = useCallback((res: SecondLookResponse, mode: 'jump' | 'split') => {
     setSecondLookSource(undefined);
     const threadId = canonicalThread(getState(), { node: res.review_node_id, adapter: res.review_adapter_id }, res.review_thread_id);
-    if (mode !== 'split' || maxColsRef.current < 2) { setPrimaryRace(undefined); selectCommander({ node: res.review_node_id, adapter: res.review_adapter_id, workspace: '', thread: threadId }); return; }
-    const next: SplitPaneState = { paneId: 'pane-' + newId().slice(0, 12), nodeId: res.review_node_id, adapterId: res.review_adapter_id, threadId, workspaceId: '' };
-    setExtraPanes(prev => [...(prev.length + 1 < maxColsRef.current ? prev : prev.slice(0, Math.max(0, maxColsRef.current - 2))), next]);
-    setFocusedPaneId(next.paneId);
+    const jump = () => {
+      setPrimaryRace(undefined);
+      selectCommander({ node: res.review_node_id, adapter: res.review_adapter_id, workspace: '', thread: threadId });
+    };
+    if (mode !== 'split') return jump();
+    setExtraPanes(prev => {
+      if (prev.length + 1 >= maxColsRef.current) { jump(); return prev; }
+      const next: SplitPaneState = { paneId: 'pane-' + newId().slice(0, 12), nodeId: res.review_node_id, adapterId: res.review_adapter_id, threadId, workspaceId: '' };
+      setFocusedPaneId(next.paneId);
+      return [...prev, next];
+    });
   }, []);
 
   const handleFanoutLaunched = useCallback((panes: SplitPaneState[]) => {
@@ -2096,7 +2150,7 @@ export default function CommanderView() {
     {handoffSource && <Suspense fallback={null}><HandoffModal key={handoffSource.nodeId + ':' + handoffSource.adapterId + ':' + handoffSource.threadId}
       source={handoffSource} epoch={epoch} close={() => setHandoffSource(undefined)} onComplete={handleHandoffComplete}/></Suspense>}
     {secondLookSource && <Suspense fallback={null}><SecondLookModal key={secondLookSource.nodeId + ':' + secondLookSource.adapterId + ':' + secondLookSource.threadId}
-      source={secondLookSource} epoch={epoch} canSplit={maxCols >= 2} close={() => setSecondLookSource(undefined)} onOpenReview={handleOpenSecondLook}/></Suspense>}
+      source={secondLookSource} epoch={epoch} canSplit={visibleExtras.length + 1 < maxCols} close={() => setSecondLookSource(undefined)} onOpenReview={handleOpenSecondLook}/></Suspense>}
     {fanoutContext && <Suspense fallback={null}><FanoutModal sourceNodeId={selection.node}
       sourceWorkspaceId={fanoutContext.workspaceId || selection.workspace}
       sourceWorkspaceName={fanoutContext.workspaceName}
