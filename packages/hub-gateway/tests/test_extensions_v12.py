@@ -1,6 +1,7 @@
 import hashlib
 import ipaddress
 import json
+import ntpath
 import os
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from hyperade_artifact_sandbox.policy import sensitive_segment
+from hyperade_drop.fs import Directory
 from hyperade_hub_gateway.extensions import (
     ExtensionStateStore, extension_tree_sha256, validate_context_response,
 )
@@ -16,6 +18,7 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode, create_local_node
 from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
+from hyperade_node_agent import NodeApp
 from hyperade_protocol import (
     CONFIG_FIELD_TYPES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     encode_json, validate_extension_manifest,
@@ -93,8 +96,8 @@ class ManifestTests(unittest.TestCase):
             root = Path(tmp) / "tree"
             (root / "a").mkdir(parents=True)
             (root / "a" / "b").write_bytes(b"abc")
-            (root / "a.txt").write_bytes(b"d")
-            expected = hashlib.sha256(b"a.txt\x001\x00" + hashlib.sha256(b"d").digest()
+            (root / "a.TXT").write_bytes(b"d")
+            expected = hashlib.sha256(b"a.TXT\x001\x00" + hashlib.sha256(b"d").digest()
                                       + b"a/b\x003\x00" + hashlib.sha256(b"abc").digest()).hexdigest()
             self.assertEqual(extension_tree_sha256(root), expected)
             (root / "x.pyc").touch()
@@ -106,6 +109,22 @@ class ManifestTests(unittest.TestCase):
             os.link(root / "a.txt", Path(tmp) / "hardlink")
             with self.assertRaises(OSError):
                 extension_tree_sha256(root)
+
+    def test_hash_rejects_sensitive_entries_and_case_collisions_before_open(self):
+        names = (".ssh", ".Env", ".env.local", ".envrc", "cache.sqlite-shm", "secrets.json",
+                 "nodes.json", "setup.json", "NOTIFY.JSON", "a.key", "a.pem", "a.token", "a.pfx", ".git", "bad.")
+        with (tempfile.TemporaryDirectory() as tmp, patch("os.scandir") as scan,
+              patch("os.path.normcase", ntpath.normcase),
+              patch("hyperade_hub_gateway.extensions.is_plain_local", return_value=False) as probe):
+            # Metadata probes can open handles too. Supply only directory entries, never real secrets.
+            with self.assertRaises(ValueError):
+                extension_tree_sha256(Path(tmp) / ".ssh" / "module")
+            scan.assert_not_called()
+            for entries in [(name,) for name in names] + [("Code.py", "code.py")]:
+                scan.return_value.__enter__.return_value = [Path(name) for name in entries]
+                with self.subTest(entries=entries), self.assertRaises(ValueError):
+                    extension_tree_sha256(Path(tmp))
+            probe.assert_not_called()
 
 
 class ExtensionV12Tests(unittest.TestCase):
@@ -266,6 +285,59 @@ def register_hub(ctx):
             for rows in hub._extension_state().values():
                 self.assertEqual([row["status"] for row in rows], ["untrusted"])
 
+    def test_cli_module_does_not_authorize_separately_discovered_gui_child(self):
+        parent = fixture(self.root, "parent", target="both", backend=BACKEND)
+        child = parent / "example"
+        with private_directory(child, create=True):
+            write_private(child / "extension.json", encode_json(dict(MANIFEST, backend="backend.py")))
+            write_private(child / "backend.py", BACKEND.encode())
+        self.start(parent, embedded=True)
+        state = self.api("POST", "/api/setup/ext-dirs", {"action": "add", "path": str(child)})
+        for rows in state["extensions"].values():
+            self.assertEqual({r["id"]: r["status"] for r in rows}, {"parent": "active", "example": "disabled"})
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+
+    def test_pinned_names_follow_windows_case_without_changing_the_hash(self):
+        ext = fixture(self.managed, "example", backend=BACKEND)
+        (ext / "Mixed.txt").write_bytes(b"data")
+        digest = extension_tree_sha256(ext)
+        self.start()
+        with patch("os.path.normcase", ntpath.normcase):
+            self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": digest})
+            # Model a case-insensitive reader even on a case-sensitive test filesystem.
+            _, read = self.hub.extensions.policy.checked(ext, lambda path, limit: b"data"[:limit])
+            self.assertEqual(read(ext / "MIXED.txt", 4), b"data")
+            with self.assertRaises(OSError):
+                read(ext / "mixed.txt", 3)
+
+    def test_embedded_node_defers_code_execution_but_standalone_still_loads(self):
+        source = 'from pathlib import Path\n(Path(__file__).parents[1] / "imported").touch()\n' + BACKEND
+        ext = fixture(self.root, "example", target="node", backend=source)
+        with closing(create_local_node(self.data, adapters={}, ext_dirs=(ext,))) as node:
+            self.assertIsNone(node.app.extensions)
+            self.assertFalse((self.root / "imported").exists())
+        with closing(NodeApp(data_dir=self.root / "standalone", adapters={}, ext_dirs=(ext,))) as app:
+            self.assertEqual(app.extensions.listing()[0]["status"], "active")
+            self.assertTrue((self.root / "imported").exists())
+
+    def test_explicit_stale_or_null_confirmation_cannot_reuse_a_valid_pin(self):
+        ext = fixture(self.managed, "example", backend=BACKEND)
+        self.start()
+        path = BASE + "/toggle"
+        self.api("POST", path, {"enabled": True, "confirm_trust_sha256": extension_tree_sha256(ext)})
+        self.api("POST", path, {"enabled": False, "confirm_trust_sha256": "0" * 64}, 409)
+        self.assertEqual(self.api("GET", HUB + "version")["version"], "one")
+        self.api("POST", path, {"enabled": False})
+        for invalid in (False, 1, [], "a" * 63, "A" * 64, "g" * 64):
+            self.api("POST", path, {"enabled": True, "confirm_trust_sha256": invalid}, 400)
+        for stale in (None, "0" * 64):
+            result = self.api("POST", path, {"enabled": True, "confirm_trust_sha256": stale}, 409)
+            self.assertEqual(result["error"], "trust_confirmation_required")
+        self.api("GET", HUB + "version", status=404)
+        self.api("POST", path, {"enabled": True})
+        self.assertEqual(self.api("GET", HUB + "version")["version"], "one")
+
     def test_gui_node_only_module_is_listed_but_needs_consent_and_cannot_be_deleted(self):
         ext = self.root / "gui"
         with private_directory(ext, create=True):
@@ -325,25 +397,58 @@ def register_hub(ctx):
         self.assertTrue((external / "backend.py").is_file())
         self.assertEqual([row["id"] for row in self.api("GET", "/api/extensions")], ["external"])
 
+    def test_delete_checks_identity_before_cleanup_and_reloads_after_failure(self):
+        ext = fixture(self.managed, "example", target="both", backend=BACKEND)
+        self.start(embedded=True)
+        enable = {"enabled": True, "confirm_trust_sha256": extension_tree_sha256(ext)}
+        self.api("POST", BASE + "/toggle", enable)
+        with (patch.object(Directory, "same_location", side_effect=OSError("moved")),
+              patch("hyperade_hub_gateway.extensions._remove_contents") as remove):
+            self.api("DELETE", BASE, status=403)
+            remove.assert_not_called()
+        self.api("POST", BASE + "/toggle", enable)
+        old_hub, old_node = self.hub.extensions, self.hub.local.app.extensions
+        with patch("hyperade_hub_gateway.extensions._remove_contents", side_effect=OSError("busy")):
+            self.api("DELETE", BASE, status=403)
+        self.assertFalse(old_hub._contexts)
+        self.assertTrue(old_node.closed.is_set())
+        self.assertEqual(ExtensionStateStore(self.data).load()["example"], {"enabled": False, "trusted_sha256": ""})
+        for base in (HUB, NODE):
+            self.api("GET", base + "version", status=404)
+
     def test_context_bounds_shape_redaction_and_other_routes(self):
         ext = fixture(self.root, "example", context_provider=PROVIDER, backend="""
+import json
 def register_hub(ctx):
     def context(req):
-        if req.body == b"bad":
+        query = json.loads(req.body)["query"]
+        if query == "bad":
             return {"items": [{"title": 42}]}
         return {"items": [{"title": "T", "source": "S", "snippet": "é" * 16383},
-                          {"title": "", "source": "", "snippet": "!" if req.body == b"over" else ""}]}
+                          {"title": "", "source": "", "snippet": "!" if query == "over" else ""}]}
     ctx.route("POST", "context", context)
     ctx.route("POST", "raw", lambda req: {"size": len(req.body)})
 """)
         self.start(ext)
         path = HUB + "context"
-        body = b"x" * MAX_CONTEXT_REQ_BYTES
+        payload = {"query": "", "workspace_id": "docs", "max_items": 100}
+        payload["query"] = "x" * (MAX_CONTEXT_REQ_BYTES - len(encode_json(payload)))
+        body = encode_json(payload)
+        self.assertEqual(len(body), MAX_CONTEXT_REQ_BYTES)
         self.assertEqual(len(self.api("POST", path, body)["items"][0]["snippet"]), 16383)
-        self.api("POST", path, body + b"!", 413)
+        ctx = self.hub.extensions._contexts["example"]
+        with patch.object(ctx, "_dispatch", wraps=ctx._dispatch) as dispatch:
+            self.api("POST", path, body + b" ", 413)
+            for invalid in (b"not-json", b"[]", {}, {"query": ""}, {"query": " "}, {"query": 1},
+                            {"query": "q", "extra": 1}, {"query": "q", "workspace_id": ""},
+                            {"query": "q", "workspace_id": None},
+                            *({"query": "q", "max_items": n} for n in (True, 0, 101, 1.5, "1"))):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(self.api("POST", path, invalid, 400), {"error": "invalid_request"})
+            dispatch.assert_not_called()
         self.assertEqual(self.api("POST", HUB + "raw", body + b"!"), {"size": len(body) + 1})
-        for payload in (b"bad", b"over"):
-            self.assertEqual(self.api("POST", path, payload, 502), {"error": "invalid_context_response"})
+        for query in ("bad", "over"):
+            self.assertEqual(self.api("POST", path, {"query": query}, 502), {"error": "invalid_context_response"})
         item = {"title": "T", "source": "S", "snippet": "Bearer fixture"}
         for bad in ([], {}, {"items": {}}, {"items": [None]}, {"items": [dict(item, extra="x")]},
                     {"items": [dict(item, source=42)]}, {"items": [], "extra": "x"}):

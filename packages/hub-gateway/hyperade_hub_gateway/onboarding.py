@@ -1,6 +1,7 @@
 """Loopback owner setup and the lifetime of optional private listeners."""
 
 import os
+from contextlib import contextmanager
 from hashlib import sha256
 from copy import deepcopy
 from dataclasses import asdict
@@ -59,29 +60,35 @@ class SetupOnboarding:
 
     def _reload_extensions(self):
         with self._setup_lock:
-            reload_registries(self, self.local.app if isinstance(self.local, EmbeddedNode) else None)
+            self._reload_extensions_locked()
+
+    def _reload_extensions_locked(self):
+        reload_registries(self, self.local.app if isinstance(self.local, EmbeddedNode) else None)
+
+    @contextmanager
+    def _extension_access(self, *, write=False):
+        with self._setup_lock:
+            self._live_setup(write=write)
+            yield self.extensions.policy
 
     def reload_extensions(self):
-        with self._setup_lock:
-            self._live_setup()
-            self._reload_extensions()
+        with self._extension_access():
+            self._reload_extensions_locked()
             return self._extension_state()
 
     def extension_config(self, ext_id, values=None):
-        with self._setup_lock:
-            self._live_setup(write=values is not None)
-            return self.extensions.policy.config(ext_id, values)
+        with self._extension_access(write=values is not None) as policy:
+            return policy.config(ext_id, values)
 
     def toggle_extension(self, ext_id, body):
-        with self._setup_lock:
-            self._live_setup(write=True)
-            return self.extensions.policy.toggle(ext_id, body, self.reload_extensions)
+        with self._extension_access(write=True) as policy:
+            policy.toggle(ext_id, body, self._reload_extensions_locked)
+            return self._extension_state()
 
     def delete_extension(self, ext_id):
-        with self._setup_lock:
-            self._live_setup(write=True)
-            self.extensions.policy.delete(ext_id)
-            return self.reload_extensions()
+        with self._extension_access(write=True) as policy:
+            policy.delete(ext_id, self._reload_extensions_locked)
+            return self._extension_state()
 
     def _extension_state(self):
         app = self.local.app if isinstance(self.local, EmbeddedNode) else None
@@ -147,7 +154,7 @@ class SetupOnboarding:
                 raise ValueError("Invalid extension directory action")
             if updated != paths:
                 self._save_setup(ext_dirs=updated)
-                self._reload_extensions()
+                self._reload_extensions_locked()
             return self.setup_state()
 
     def _tail_ip(self):

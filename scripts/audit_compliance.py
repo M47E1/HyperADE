@@ -21,10 +21,10 @@ SKIP = {".git", "node_modules", "dist", "bin", "obj", "__pycache__", ".venv"}
 PRIVATE = re.compile(
     r"signal" r"[-_ ]?link|nappa" r"[-_ ]?bags|(?<!\d)40" r"90(?!\d)|tab" r"let|strata" r"[-_ ]?qwen"
     r"|\b[a-z]:[/\\]+users[/\\]+[^/\\\s]+|(?<![a-z0-9.-])/(?:users|home)/[^/\s]+"
-    r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+|(?:^|[/\\])secrets\.json$", re.IGNORECASE
+    r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(
-    r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
+    r"(?:nodes|notify|setup|secrets)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
     r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
 )
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)

@@ -326,7 +326,7 @@ class NodeApp(AgentManagement):
                 raise
         if self._drops is not None:
             Thread(target=self._reap, daemon=True).start()
-        if ext_dirs:
+        if ext_dirs and not embedded:
             self.extensions = NodeExtensions(self, ext_dirs)
 
     def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=None):

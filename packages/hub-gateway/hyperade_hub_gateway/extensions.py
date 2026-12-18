@@ -1,6 +1,7 @@
 """Hub extension lifecycle and authenticated, confined UI assets."""
 
 import gzip
+import hmac
 import os
 import re
 from copy import deepcopy
@@ -36,11 +37,21 @@ EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle)")
 
 
+def _check_tree_names(names):
+    for name in names:
+        folded = name.casefold()
+        if not plain_segment(name) or sensitive_segment(name) or folded == "notify.json" or folded.startswith(".env"):
+            raise ValueError("Unsafe extension tree")
+
+
 def _tree_entries(root, *, include_cache=False):
     """Yield plain children in postorder. Never descend through a directory alias."""
     with Directory(root) as parent:
         with os.scandir(parent.scan_path) as entries:
             names = [entry.name for entry in entries]
+        _check_tree_names(names)
+        if len({os.path.normcase(name) for name in names}) != len(names):
+            raise ValueError("Ambiguous extension path")
         for name in names:
             path = root / name
             if is_plain_local(path):
@@ -60,7 +71,9 @@ def _directory_path(path):
 
 
 def _tree_hash(root, fingerprints):
+    _check_tree_names(root.parts[1:])
     root = _directory_path(root)
+    _check_tree_names(root.parts[1:])  # Recheck expanded Windows short names before scanning.
     for parent, name, directory in _tree_entries(root):
         if directory:
             continue
@@ -134,22 +147,30 @@ class ExtensionStateStore:
         if (not isinstance(body, dict) or body.keys() - {"enabled", "confirm_trust_sha256"}
                 or type(body.get("enabled")) is not bool):
             raise ValueError("Invalid extension toggle")
+        supplied = "confirm_trust_sha256" in body
+        confirmation = body.get("confirm_trust_sha256")
+        if confirmation is not None and (not isinstance(confirmation, str)
+                                         or not re.fullmatch(r"[0-9a-f]{64}", confirmation)):
+            raise ValueError("Invalid extension hash")
         state = self.load()
         previous = state.get(validate_ext_id(ext_id), {})
         trusted = previous.get("trusted_sha256", "")
-        if body["enabled"]:
+        if body["enabled"] or supplied:
             try:
                 current = extension_tree_sha256(path)
             except (OSError, ValueError):
                 current = ""
-            if not current or (current != trusted and body.get("confirm_trust_sha256") != current):
-                raise TrustRequired(current, previous.get("enabled", False))
-            trusted = current
+            expected = confirmation if supplied else trusted
+            if not current or expected is None or not hmac.compare_digest(expected, current):
+                raise TrustRequired(current, previous.get("enabled", False) and current != trusted)
+            if body["enabled"]:
+                trusted = current
         state[ext_id] = {"enabled": body["enabled"], "trusted_sha256": trusted}
         write_private(self.path, _private_bytes(state))
 
-    def delete_extension(self, ext_id):
+    def delete_extension(self, ext_id, *, reload=None):
         root = self.managed / validate_ext_id(ext_id)
+        revoked = False
         try:
             with Directory(self.managed) as parent:
                 with Directory(root) as child:
@@ -163,11 +184,15 @@ class ExtensionStateStore:
                     # Reinstalling, or finding an external namesake, must not inherit consent.
                     state[ext_id] = {"enabled": False, "trusted_sha256": ""}
                     write_private(self.path, _private_bytes(state))
-                    _remove_contents(root)
+                    revoked = True
                     child.same_location()
+                    _remove_contents(root)
                 os.rmdir(root if os.name == "nt" else ext_id, dir_fd=parent.fd)
         except (OSError, ValueError):
             raise AdapterError(403, "forbidden", "Only plain managed extensions can be removed") from None
+        finally:
+            if revoked and reload is not None:
+                reload()
 
     def _config_paths(self, ext_id):
         root = self.data / "ext-data" / validate_ext_id(ext_id)
@@ -298,6 +323,19 @@ def node_extension_headers(headers):
             or (key.lower().startswith("x-") and not key.lower().startswith("x-hyperade-"))}
 
 
+def _valid_context_request(body):
+    try:
+        value = decode_json(body, max_bytes=MAX_CONTEXT_REQ_BYTES)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(value, dict):
+        return False
+    count = value.pop("max_items", 1)
+    return (type(count) is int and 1 <= count <= 100
+            and {"query"} <= value.keys() <= {"query", "workspace_id"}
+            and all(isinstance(text, str) and text.strip() for text in value.values()))
+
+
 def validate_context_response(status, headers, body) -> tuple[int, dict, bytes]:
     """Budget decoded UTF-8 text, not JSON delimiters or escape sequences."""
     try:
@@ -337,17 +375,20 @@ class _LoadPolicy:
 
     def checked(self, root, read):
         local, read = self._check(root, read)
+        # Bind consent to the discovery pass, not to a module's parent directory.
+        explicit = Path(root).absolute() in self._cli
 
         def verified(file, limit):
             raw = read(file, limit)
             if file.name == "extension.json":
-                self._manifests[file.parent] = (len(raw), sha256(raw).digest())
+                self._manifests[file.parent] = explicit, (len(raw), sha256(raw).digest())
             # Bind executed bytes and subsequent UI reads to the approved tree,
             # even if a file is replaced after the decision but before the read.
             for parent in file.parents:
-                if parent in self._pins:
-                    key = file.relative_to(parent).as_posix()
-                    if self._pins[parent].get(key) != (len(raw), sha256(raw).digest()):
+                pins = self._pins.get(os.path.normcase(parent))
+                if pins is not None:
+                    key = os.path.normcase(file.relative_to(parent))
+                    if pins.get(key) != (len(raw), sha256(raw).digest()):
                         raise OSError("Extension changed after confirmation")
                     break
             return raw
@@ -356,15 +397,16 @@ class _LoadPolicy:
     def should_load(self, ext_id, path, manifest):
         if ext_id in self.catalog and self.catalog[ext_id][0] != path:
             return False, {"status": "error", "error": "duplicate_id"}
+        explicit, fingerprint = self._manifests[path]
         # An ACL-checked GUI directory with a declaration only has no executable surface.
-        explicit = path in self._cli or path.parent in self._cli or not ({"backend", "ui"} & manifest.keys())
+        declaration_only = not ({"backend", "ui"} & manifest.keys())
         fingerprints = {}
         allowed, meta = trust_check(ext_id, path, manifest, self.store,
-                                    explicit=explicit, fingerprints=fingerprints)
+                                    explicit=explicit or declaration_only, fingerprints=fingerprints)
         if allowed and meta["trusted"]:
-            if self._manifests[path] != fingerprints.get("extension.json"):
+            if fingerprint != fingerprints.get("extension.json"):
                 raise OSError("Manifest changed during discovery")
-            self._pins[path] = fingerprints
+            self._pins[os.path.normcase(path)] = {os.path.normcase(k): v for k, v in fingerprints.items()}
         self.catalog[ext_id] = path, manifest
         return allowed, meta
 
@@ -389,13 +431,13 @@ class _LoadPolicy:
             if exc.refresh:
                 reload()
             raise
-        return reload()
+        reload()
 
-    def delete(self, ext_id):
+    def delete(self, ext_id, reload):
         path, _ = self.lookup(ext_id)
         if path != self.store.managed / ext_id:
             raise AdapterError(403, "forbidden", "Cannot remove external extensions")
-        self.store.delete_extension(ext_id)
+        self.store.delete_extension(ext_id, reload=reload)
 
 
 class HubExtensionContext(ExtensionContext):
@@ -452,6 +494,8 @@ class HubExtensions(ExtensionRegistry):
         provider = method == "POST" and self._context_route(ext_id, subpath)
         if provider and body and len(body) > MAX_CONTEXT_REQ_BYTES:
             return reply({"error": "payload_too_large"}, 413)
+        if provider and not _valid_context_request(body):
+            return reply({"error": "invalid_request"}, 400)
         result = super().dispatch(ext_id, method, subpath, query, headers, body)
         return validate_context_response(*result) if provider else result
 
