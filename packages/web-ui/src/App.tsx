@@ -10,7 +10,7 @@ import { useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
 import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
-  syncTab, useStore, waitingElsewhere } from './state';
+  selectCommander, syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
 import type { CoreTab, Tab, ThemeConfig } from './types';
 import { Notice, themeAsset } from './uiCore';
@@ -34,6 +34,20 @@ const PairModal = lazy(() => withScope('modals', import('./views/PairModal')));
 const SshModal = lazy(() => withScope('modals', import('./views/SshModal')));
 const HubConnection = lazy(() => import('./views/HubConnection'));
 const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
+const DecisionInbox = lazy(() => withScope('modals', import('./views/DecisionInbox')));
+
+function notifyCount(pending_count: number) {
+  window.dispatchEvent(new CustomEvent('inbox.updated', { detail: { pending_count } }));
+}
+
+export function pushTarget(hash: unknown) {
+  if (hash === '#inbox') return 'inbox';
+  if (typeof hash !== 'string') return;
+  const match = /^#commander\?node=([a-z0-9][a-z0-9_-]{0,31})&adapter=([a-z0-9][a-z0-9_-]{0,31})&thread=([A-Za-z0-9][A-Za-z0-9_-]{0,47})$/.exec(hash);
+  const sensitive = /ticket|token|authorization|cookie|password|passwd|passphrase|secret|key|bearer|session[_-]?id|\b(?:sk-|gh[pousr]_|eyJ)[\w-]+|[0-9a-f]{32}/i;
+  if (!match || match.slice(1).some(id => sensitive.test(id))) return;
+  return { node: match[1], adapter: match[2], thread: match[3], workspace: '' };
+}
 
 export interface SetupActions {
   onAddCompute: () => void;
@@ -127,6 +141,7 @@ export default function App() {
   const [themeError, setThemeError] = useState('');
   const [opening, setOpening] = useState(!location.hash || location.hash === '#');
   const [palette, setPalette] = useState(false);
+  const [inbox, setInbox] = useState(false);
   const [addMenu, setAddMenu] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
   const addTrigger = useRef<HTMLButtonElement>(null);
@@ -192,10 +207,23 @@ export default function App() {
   }
 
   function syncRoute() {
-    const { nodes, theme, demo } = getState();
+    const { nodes, theme, demo, mesh, meshError, switching } = getState();
     const hash = location.hash;
-    const next = hash === '#mesh' || (demo && hash.startsWith('#ext/'))
+    let next = hash === '#mesh' || (demo && hash.startsWith('#ext/'))
       ? '#topology' : homeHash(hash, theme.start_tab, nodes.length);
+    if (hash === '#inbox' || hash.startsWith('#commander?')) {
+      if (!mesh || meshError || switching) return;
+      const target = pushTarget(hash);
+      next = '#topology';
+      if (!demo && target) {
+        setInbox(target === 'inbox');
+        if (target !== 'inbox' && nodes.some(node => node.id === target.node &&
+            node.adapters.some(agent => agent.id === target.adapter))) {
+          selectCommander({ ...target, intent: 'chat' });
+          next = '#commander';
+        }
+      }
+    }
     if (hash !== next) history.replaceState(history.state, '', next);
     syncTab();
     setOpening(false);
@@ -235,6 +263,7 @@ export default function App() {
   }, [opening]);
   useEffect(() => {
     if (demo && location.hash.startsWith('#ext/')) syncRoute();
+    if (demo) setInbox(false);
   }, [demo]);
   useEffect(() => {
     if (connection !== 'live' || !getState().extensionsError) return;
@@ -344,12 +373,15 @@ export default function App() {
         </ViewBoundary>}
     </main>
     {mobile && nav(true)}
+    {inbox && ready && !demo && !switching && <Suspense fallback={null}>
+      <DecisionInbox revision={pending} onCount={notifyCount} close={() => setInbox(false)}/>
+    </Suspense>}
     {palette && !switching && <Suspense fallback={null}>
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
         setup={canAdd ? setupActions : undefined} slots={navSlots}/>
     </Suspense>}
     {canAdd && <Suspense fallback={null}>
-      {!onboarded && <OnboardingModal open={!dialog} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
+      {!onboarded && <OnboardingModal open={!dialog && !inbox} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
         onLoadPlugin={() => { if (!onboarded) finishOnboarding(); openExtensionSetup(); }}/>}

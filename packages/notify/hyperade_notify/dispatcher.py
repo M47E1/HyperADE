@@ -12,7 +12,7 @@ from .events import NotifyMessage, normalize_agent_event
 
 class NotifyDispatcher:
     def __init__(self, channels, *, max_queue=128, dedup_ttl=30.0, min_interval=0.0,
-                 timeout=5.0, transport=None, clock=time.monotonic):
+                 timeout=5.0, transport=None, clock=time.monotonic, push_sender=None):
         if (type(max_queue) is not int or max_queue < 1
                 or not all(math.isfinite(x) and x >= 0 for x in (dedup_ttl, min_interval, timeout))
                 or timeout == 0):
@@ -25,13 +25,14 @@ class NotifyDispatcher:
         self._dedup_limit = min(4096, max(128, max_queue * 4))
         self._ttl, self._interval, self._timeout = dedup_ttl, min_interval, timeout
         self._transport = default_transport if transport is None else transport
+        self._push_sender = push_sender
         self._clock = clock
         self._cv = threading.Condition()
         self._queue = deque()
         self.outbox = None
         self._poll = False
         self._seen = OrderedDict()
-        self._last = [None] * len(self._channels)
+        self._last = OrderedDict()
         self._active = self._closed = self._cancel_pending = False
         self._stats = dict(enqueued=0, ignored=0, dropped=0, deduplicated=0,
                            rate_limited=0, sent=0, failed=0)
@@ -81,20 +82,33 @@ class NotifyDispatcher:
             if len(self._seen) > self._dedup_limit:
                 self._seen.popitem(last=False)
         success = True
-        destinations = range(len(self._channels)) if channel is None else (channel,)
+        destinations = (channel,)
+        if channel is None:
+            push_ids = getattr(self.outbox, "push_ids", ()) if self._push_sender else ()
+            destinations = (*range(len(self._channels)), *push_ids)
         for index in destinations:
             try:
                 now = self._clock()
-                last = self._last[index]
+                last = self._last.get(index)
                 if self._interval and last is not None and now - last < self._interval:
                     self._inc("rate_limited")
                     continue
-                request = format_request(self._channels[index], message)
+                push = isinstance(index, str)
+                if not push:
+                    request = format_request(self._channels[index], message)
                 with self._cv:
                     if self._cancel_pending:
                         return False
                 self._last[index] = now
-                self._transport(request, timeout=self._timeout)
+                self._last.move_to_end(index)
+                if len(self._last) > self._dedup_limit:
+                    self._last.popitem(last=False)
+                if push:
+                    if self._push_sender(index, message) is False:
+                        self._inc("ignored")
+                        continue
+                else:
+                    self._transport(request, timeout=self._timeout)
             except Exception:
                 success = False
                 if channel is not None:

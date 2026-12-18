@@ -172,6 +172,12 @@ _MIGRATIONS = (
         """CREATE INDEX decisions_pending_thread ON decision_items(node_id, adapter_id, thread_id)
            WHERE status='pending'""",
     ),
+    (
+        """CREATE TABLE push_subscriptions (
+            subscription_id TEXT PRIMARY KEY NOT NULL, endpoint TEXT NOT NULL UNIQUE,
+            p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL
+        )""",
+    ),
 )
 
 

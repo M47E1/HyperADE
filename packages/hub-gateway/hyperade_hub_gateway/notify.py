@@ -1,5 +1,6 @@
 """Private notification preferences and bounded event delivery."""
 
+import hashlib
 import logging
 import os
 import re
@@ -7,18 +8,20 @@ import secrets
 import sqlite3
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from threading import Lock
 from unicodedata import category
 from urllib.parse import unquote_plus
 
 from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base.blocks import redact
 from hyperade_drop.fs import Directory
-from hyperade_loopback_auth.fs import write_private
-from hyperade_notify import NotifyDispatcher, NotifyMessage
+from hyperade_loopback_auth.fs import private_directory, read_private, write_private
+from hyperade_notify import NotifyDispatcher, NotifyMessage, normalize_agent_event, webpush
 from hyperade_notify.channels import NotifyDeliveryError, default_transport, format_request, redacted_config
 from hyperade_protocol import decode_json, encode_json
-from hyperade_state_store.events import Outbox
+from hyperade_state_store import inbox, push
 
 from .assets import safe_read
 
@@ -35,6 +38,32 @@ _SAMPLE = NotifyMessage("turn.completed", "HyperADE notification test", "This is
 _DROP_CREDENTIAL = re.compile(
     r"(?:ticket|token|authorization|password|passwd|pwd|secret|key|cookie|session[_-]?id)\s*[:=]"
     r"|bearer\s+|[a-f0-9]{64}|eyJ[\w-]+\.[\w-]+\.", re.I)
+
+
+def _clean_push(message):
+    def clean(text):
+        if _DROP_CREDENTIAL.search(unquote_plus(text)) or inbox.contains_sensitive(text, extra_redact=redact):
+            return ""
+        return text
+
+    return replace(message, title=clean(message.title), body=clean(message.body))
+
+
+def _push_event(event):
+    # Do not persist a second copy of tool arguments, raw errors, transcripts or request IDs.
+    raw = event.get("payload")
+    raw = raw if isinstance(raw, dict) else {}
+    message = normalize_agent_event(event)
+    summary = raw.get("summary") or raw.get("body")
+    message = replace(message, body=summary if isinstance(summary, str) and len(summary) <= 1500 else "")
+    safe = webpush.notification(_clean_push(message))
+    identity = "request_id" if message.event_type == "turn.approval_required" else "turn_id"
+    payload = {"title": safe["title"], "body": safe["body"],
+               identity: hashlib.sha256(repr(message.dedup_key).encode()).hexdigest()}
+    item = {"type": message.event_type, "payload": payload}
+    if safe["url"] != "#inbox":
+        item.update(node_id=message.node_id, adapter_id=message.adapter_id, thread_id=message.thread_id)
+    return item
 
 
 def _channel(entry, *, stored=False):
@@ -120,6 +149,8 @@ class NotifyStore:
         self._transport = default_transport if transport is None else transport
         self._lock, self._closed = Lock(), False
         self._store = None
+        self._push_ids = ()
+        self._vapid_path = self.root / ".hyperade-private" / "vapid.key"
         try:
             path = self.root / _FILENAME
             path.lstat()
@@ -136,15 +167,108 @@ class NotifyStore:
 
     def bind_store(self, store):
         with self._lock:
+            ids = ()
+            if store is not None:
+                with store.transaction() as db:
+                    ids = push.ids(db)
             self._store = store
-            self._bind_outbox(*self._state)
+            self._set_push(ids if ids and webpush.is_available() else (), rebind=True)
+
+    def _set_push(self, ids, *, rebind=False):
+        # Under the subscription lock. Do not restart a live worker or invalidate
+        # other destinations' in-flight rows when one browser joins or leaves.
+        self._push_ids = ids
+        cfg, active = self._state
+        if not ids and not (cfg["enabled"] and cfg["channels"]):
+            if active:
+                active.close(timeout=0, drop_pending=True)
+            self._state = cfg, None
+        elif rebind or not active:
+            active = active or self._dispatcher(cfg)
+            self._state = cfg, active
+            self._bind_outbox(cfg, active)
+        else:
+            active.outbox.push_ids = ids
+            active.wake()
 
     def _bind_outbox(self, cfg, active):
         if active is not None:
             # Channel indices are meaningful only for this ordered subscription.
-            destinations = ",".join(row["id"] for row in cfg["channels"])
+            channels = cfg["channels"] if cfg["enabled"] else []
+            destinations = ",".join(row["id"] for row in channels)
             kind = "notify:" + destinations + ":" + ",".join(sorted(cfg["events"]))
-            active.bind_outbox(Outbox(self._store, kind, len(cfg["channels"])) if self._store else None)
+            queue = None
+            if self._store:
+                queue = push.NotificationQueue(self._store, kind, len(channels), _push_event)
+                queue.push_ids = self._push_ids
+            active.bind_outbox(queue)
+
+    def _vapid(self, *, create=False):
+        if self._closed or self._store is None:
+            raise AdapterError(503, "notify_unavailable", "Notification store unavailable")
+        with private_directory(self._vapid_path.parent, create=create):
+            try:
+                return read_private(self._vapid_path, max_bytes=4096)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                pem = webpush.generate_vapid_key()
+                write_private(self._vapid_path, pem)
+                return pem
+
+    def push_key(self):
+        with self._lock:
+            return webpush.vapid_public_key(self._vapid(create=True))
+
+    def subscribe_push(self, payload):
+        values = webpush.validate_subscription(payload)
+        with self._lock:
+            webpush.vapid_public_key(self._vapid(create=True))
+            with self._store.transaction() as db:
+                try:
+                    key = push.subscribe(db, *values)
+                except OverflowError:
+                    raise AdapterError(409, "push_limit", "Too many push subscriptions") from None
+                ids = push.ids(db)
+            self._set_push(ids)
+            return key
+
+    def unsubscribe_push(self, key):
+        with self._lock:
+            if self._closed or self._store is None:
+                return False
+            with self._store.transaction() as db:
+                if not push.remove(db, key):
+                    return False
+                ids = push.ids(db)
+            self._set_push(ids)
+            return True
+
+    def _send_push(self, key, message):
+        with self._lock:
+            store = self._store
+            if self._closed or key not in self._push_ids or message.event_type not in self._state[0]["events"]:
+                return False
+            with store.transaction() as db:
+                subscription = push.get(db, key)
+            if not subscription:
+                return False
+            pem = self._vapid()
+        # No lock or SQLite transaction during DNS, signing, TLS or the POST.
+        try:
+            status = webpush.send(subscription, pem, _clean_push(message))
+        except NotifyDeliveryError as exc:
+            if exc.status != 410:
+                raise
+            status = exc.status
+        if status == 410:
+            self.unsubscribe_push(key)
+            return False
+        if not 200 <= status < 300:
+            raise NotifyDeliveryError(status=status)
+        with store.transaction() as db:
+            push.mark_used(db, key)
+        return True
 
     def _send(self, request, *, timeout):
         try:
@@ -155,8 +279,9 @@ class NotifyStore:
             raise NotifyDeliveryError("Notification delivery failed") from None
 
     def _dispatcher(self, cfg):
-        if cfg["enabled"] and cfg["channels"]:
-            return NotifyDispatcher([row["config"] for row in cfg["channels"]], transport=self._send,
+        channels = cfg["channels"] if cfg["enabled"] else []
+        if channels or self._push_ids:
+            return NotifyDispatcher([row["config"] for row in channels], transport=self._send, push_sender=self._send_push,
                                     min_interval=cfg["min_interval"], dedup_ttl=cfg["dedup_ttl"])
         return None
 
@@ -247,7 +372,7 @@ class NotifyStore:
         cfg, active = self._state
         if not cfg["channels"]:
             raise AdapterError(409, "notify_no_channels", "No notification channels configured")
-        if active is None:
+        if not cfg["enabled"] or active is None:
             raise AdapterError(409, "notify_disabled", "Notifications are disabled")
         name = "".join(c if c.isprintable() or c == "\u200d" else " " for c in name)
         if _DROP_CREDENTIAL.search(unquote_plus(name)):

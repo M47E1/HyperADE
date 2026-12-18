@@ -31,6 +31,7 @@ class SummaryAndMadeTests(unittest.TestCase):
         self.addCleanup(store.close)
         return store
 
+    @patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:10])
     def test_empty_v10_scopes_no_task_foreign_key_and_restart(self):
         with closing(StateStore(self.root)) as store, store.transaction() as db:
             self.assertEqual(summary.digest(db, now=NOW),
@@ -48,6 +49,7 @@ class SummaryAndMadeTests(unittest.TestCase):
                 self.assertEqual(made.list_items(db, room), [item])
                 self.assertEqual(db.execute("SELECT count(*) FROM schema_version").fetchone()[0], 10)
 
+    @patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:10])
     def test_v9_upgrade_preserves_inbox_and_tasks(self):
         with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:9]):
             with closing(StateStore(self.root)) as store, store.transaction() as db:

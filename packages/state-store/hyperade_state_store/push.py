@@ -1,0 +1,85 @@
+"""Private Web Push destinations and per-device durable delivery, owned by the Hub."""
+
+import json
+import secrets
+from time import time
+
+from .events import Outbox
+
+_LIMIT = 32
+_PREFIX = "webpush:"
+
+
+def ids(db):
+    return tuple(row[0] for row in db.execute("SELECT subscription_id FROM push_subscriptions ORDER BY rowid"))
+
+
+def get(db, subscription_id):
+    return db.execute("SELECT * FROM push_subscriptions WHERE subscription_id=?", (subscription_id,)).fetchone()
+
+
+def remove(db, subscription_id):
+    db.execute("DELETE FROM outbox WHERE kind=?", (_PREFIX + subscription_id,))
+    return db.execute("DELETE FROM push_subscriptions WHERE subscription_id=?", (subscription_id,)).rowcount == 1
+
+
+def mark_used(db, subscription_id):
+    db.execute("UPDATE push_subscriptions SET last_used_at=? WHERE subscription_id=?", (time(), subscription_id))
+
+
+def subscribe(db, endpoint, p256dh, auth):
+    """Repeating a registration is idempotent. New keys must not inherit old pending sends or a late 410."""
+    key = "psub-" + secrets.token_hex(16)
+    # Take the SQLite writer lock before checking capacity, including across Hub processes.
+    inserted = db.execute("""INSERT INTO push_subscriptions(subscription_id, endpoint, p256dh, auth, created_at)
+                             SELECT ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM push_subscriptions) < ?
+                             ON CONFLICT(endpoint) DO NOTHING""", (key, endpoint, p256dh, auth, time(), _LIMIT))
+    if inserted.rowcount:
+        return key
+    old = db.execute("SELECT * FROM push_subscriptions WHERE endpoint=?", (endpoint,)).fetchone()
+    if old is None:
+        raise OverflowError("Too many push subscriptions")
+    if (old["p256dh"], old["auth"]) == (p256dh, auth):
+        return old["subscription_id"]
+    remove(db, old["subscription_id"])
+    db.execute("INSERT INTO push_subscriptions VALUES (?, ?, ?, ?, ?, NULL)", (key, endpoint, p256dh, auth, time()))
+    return key
+
+
+class NotificationQueue(Outbox):
+    """Preserve existing channel indices and retries; push rows belong to one opaque ID, never a list slot."""
+
+    push_ids = ()
+
+    def __init__(self, store, kind, channels, project):
+        super().__init__(store, kind, channels)
+        self.project = project
+
+    def put(self, db, event):
+        if self.channels:
+            super().put(db, event)
+        if self.push_ids:
+            safe = self.project(event)
+            for key in self.push_ids:
+                Outbox(self.store, _PREFIX + key).put(db, safe)
+
+    def next(self):
+        keys = self.push_ids
+        if not keys:
+            return super().next()
+        kinds = (self.kind, *(_PREFIX + key for key in keys))
+        slots = ",".join("?" for _ in kinds)
+        with self.store.transaction() as db:
+            row = db.execute(f"""SELECT id, kind, payload_json FROM outbox
+                                WHERE kind IN ({slots}) AND status='pending' AND next_retry_at<=?
+                                ORDER BY id LIMIT 1""", (*kinds, time())).fetchone()
+            if row:
+                item = json.loads(row["payload_json"])
+                if row["kind"] != self.kind:
+                    item["_channel"] = row["kind"].removeprefix(_PREFIX)
+                return row["id"], item
+
+    def discard(self, db):
+        super().discard(db)
+        for key in self.push_ids:
+            Outbox(self.store, _PREFIX + key).discard(db)

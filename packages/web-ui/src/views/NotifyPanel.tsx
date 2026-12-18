@@ -1,9 +1,63 @@
-import { t } from '../i18n';
+import { t, type Key } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { errorText } from '../api';
 import { readNotifyConfig, testNotify, writeNotifyConfig } from '../routeApi';
 import type { NotifyChannelType, NotifyConfig, NotifyEventType } from '../types';
 import { Notice } from '../ui';
+import { disablePush, enablePush, preparePush, pushError, pushSupport, type PushState } from '../webpush';
+
+function WebPushSettings({ active }: { active: boolean }) {
+  const [browser, setBrowser] = useState<PushState>();
+  const [status, setStatus] = useState<Key>();
+  const [busy, setBusy] = useState(false);
+  const [attempt, retry] = useState(0);
+
+  useEffect(() => {
+    setBrowser(undefined);
+    const unsupported = pushSupport();
+    setStatus(unsupported);
+    if (!active || unsupported) return;
+    const abort = new AbortController();
+    void preparePush(abort.signal).then(value => {
+      if (!abort.signal.aborted) setBrowser(value);
+    }).catch(error => { if (!abort.signal.aborted) setStatus(pushError(error)); });
+    return () => abort.abort();
+  }, [active, attempt]);
+
+  async function toggle() {
+    if (!active || busy || !browser) return;
+    setBusy(true);
+    setStatus(undefined);
+    try {
+      if (browser.id) {
+        await disablePush(browser);
+        setBrowser({ ...browser, id: undefined });
+      } else {
+        const id = await enablePush(browser);
+        if (id) setBrowser({ ...browser, id });
+        else setStatus(pushSupport() ?? 'pushPermission');
+      }
+    } catch (error) { setStatus(pushError(error)); }
+    finally { setBusy(false); }
+  }
+
+  const blocked = status === 'pushDenied' || status === 'pushCrypto' || status === 'pushUnsupported' || status === 'pushInsecure';
+  return <section class="stack">
+    <div class="row spread wrap">
+      <h3>{t('webPush')}</h3>
+      {browser && !blocked && <button type="button" role="switch" aria-checked={!!browser.id}
+        aria-label={t('webPush')} disabled={!active || busy} onClick={() => void toggle()}>
+        {t(browser.id ? 'pushDisable' : 'pushEnable')}
+      </button>}
+      {active && !browser && status === 'pushFailed' && <button type="button"
+        onClick={() => retry(attempt + 1)}>{t('pushRetry')}</button>}
+    </div>
+    <p class="muted">{t('pushHint')}</p>
+    {active && <div role="status" aria-live="polite">
+      {t(status ?? (!browser || busy ? 'pushChecking' : browser.id ? 'pushOn' : 'pushOff'))}
+    </div>}
+  </section>;
+}
 
 export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) {
   const EVENTS: [NotifyEventType, string][] = [
@@ -94,6 +148,7 @@ export function NotifyPanel({ demo, ready }: { demo: boolean; ready: boolean }) 
     </div>
     <p class="muted">{t('notifyHint')}</p>
     {demo && <Notice>{t('notifyDemo')}</Notice>}
+    <WebPushSettings active={ready && !demo}/>
     {error && <Notice error>{error}</Notice>}
     {notice && <Notice>{notice}</Notice>}
     {cfg && <>

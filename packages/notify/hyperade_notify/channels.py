@@ -6,6 +6,8 @@ import http.client
 import ipaddress
 import json
 import re
+import socket
+import ssl
 import time
 from dataclasses import asdict, dataclass, field
 from urllib.error import HTTPError
@@ -29,6 +31,10 @@ _RESERVED_HEADERS = frozenset((
 
 class NotifyDeliveryError(RuntimeError):
     """A delivery failed; its endpoint and response are intentionally not included."""
+
+    def __init__(self, message="Notification delivery failed", *, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -188,6 +194,73 @@ def _format(cfg, message, now):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+# Older Python releases classify some special-use and transition ranges as global.
+_SPECIAL = tuple(map(ipaddress.ip_network, (
+    "192.0.0.0/24", "192.88.99.0/24", "2001::/23", "2002::/16", "3fff::/20",
+)))
+_UNICAST_V6 = ipaddress.ip_network("2000::/3")
+
+
+def _public_ip(value):
+    ip = ipaddress.ip_address(value)
+    if (not ip.is_global or ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+            or ip.is_multicast or ip.is_reserved or any(ip in net for net in _SPECIAL)
+            or ip.version == 6 and (ip not in _UNICAST_V6 or ip.scope_id is not None)):
+        raise ValueError("Expected public push address")
+    return ip
+
+
+def resolve_push_endpoint(url):
+    parts = _url(url, False)
+    host = parts.hostname
+    if len(url) > 3072 or host.rstrip(".").split(".")[-1] in ("localhost", "local"):
+        raise ValueError("Invalid push endpoint")
+    try:
+        literal = ipaddress.ip_address(host)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        _public_ip(host)
+    try:
+        records = socket.getaddrinfo(host, parts.port or 443, type=socket.SOCK_STREAM)
+    except OSError:
+        raise ValueError("Cannot resolve push endpoint") from None
+    if not records:
+        raise ValueError("Cannot resolve push endpoint")
+    for family, _, _, _, addr in records:
+        if family not in (socket.AF_INET, socket.AF_INET6) or addr[1] != (parts.port or 443):
+            raise ValueError("Invalid push address")
+        _public_ip(addr[0])
+    return parts, records[0][0], records[0][4]
+
+
+def push_transport(request, *, timeout=10.0):
+    """One direct TLS POST. Pin the checked numeric address, not a second lookup of the name."""
+    try:
+        parts, family, addr = resolve_push_endpoint(request.url)
+        context = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=timeout, context=context)
+        conn.auto_open = False
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as raw:
+                raw.settimeout(timeout)
+                raw.connect(addr)
+                peer = raw.getpeername()
+                if _public_ip(peer[0]) != _public_ip(addr[0]) or peer[1] != addr[1]:
+                    raise ValueError("Unexpected push peer")
+                conn.sock = context.wrap_socket(raw, server_hostname=parts.hostname)
+                target = urlunsplit(("", "", parts.path or "/", parts.query, ""))
+                conn.request("POST", target, request.body, request.headers)
+                with conn.getresponse() as response:
+                    if not 200 <= response.status < 300:
+                        raise NotifyDeliveryError(status=response.status)
+                    return response.status
+        finally:
+            conn.close()
+    except (OSError, ValueError, TypeError, http.client.HTTPException):
+        raise NotifyDeliveryError() from None
 
 
 def default_transport(request, *, timeout=5.0):

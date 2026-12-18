@@ -77,7 +77,7 @@ class AssetCache:
                     data = safe_read(path, min(8 << 20, budget))
                 except (OSError, ValueError):
                     continue
-                mime = TEXT_TYPES.get(path.suffix.lower())
+                mime = "application/javascript" if url == "/sw.js" else TEXT_TYPES.get(path.suffix.lower())
                 zipped = gzip.compress(data, compresslevel=6, mtime=0) if mime else None
                 mime = mime or mimetypes.guess_type(name)[0] or "application/octet-stream"
                 budget -= len(data) + len(zipped or b"")

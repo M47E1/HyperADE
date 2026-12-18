@@ -6,6 +6,7 @@ import http.client
 import ipaddress
 import re
 import socket
+import sqlite3
 from contextlib import nullcontext, suppress
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,6 +28,7 @@ from hyperade_loopback_auth import (
     proof,
 )
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
+from hyperade_notify import webpush
 from hyperade_ephemeral_worker.worker import (
     API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, EXEC_REQUEST_LIMIT, endpoint_parts,
 )
@@ -63,6 +65,8 @@ COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
 _HANDOFF = {"/api/handoff/" + action: action for action in HANDOFF_LIMITS}
 _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
+_PUSH = "/api/notify/webpush/"
+_PUSH_DELETE = re.compile(_PUSH + r"subscribe/([A-Za-z0-9_-]{1,80})")
 _INBOX_RESOLVE = re.compile(r"/api/inbox/([A-Za-z0-9_-]{1,128})/resolve")
 UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
@@ -530,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
             ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
-                or EXTENSION_DELETE.fullmatch(self.path) or ssh
+                or EXTENSION_DELETE.fullmatch(self.path) or _PUSH_DELETE.fullmatch(self.path) or ssh
             ):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
@@ -628,7 +632,7 @@ class Handler(BaseHTTPRequestHandler):
                     with suppress(OSError, ValueError, DropError):
                         self._body(APPROVAL_LIMIT)
                 return self._deny(403, "forbidden")
-            if quick_tunnel or ephem_exec:
+            if quick_tunnel or ephem_exec or path.startswith(_PUSH):
                 auth_header = self._one("Authorization", "").strip()
                 if auth_header and auth_header.split(None, 1)[0].lower() == "bearer":
                     self._drain_reject()
@@ -843,6 +847,49 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(reply({"error": "invalid_setup", "message": "本机设置格式不正确。"}, 400))
         return self._send(reply(result))
 
+    def _webpush(self, method, path, url, scoped, epoch):
+        hub = self.server.gateway
+        deletion = _PUSH_DELETE.fullmatch(path)
+        expected = "DELETE" if deletion else {_PUSH + "key": "GET", _PUSH + "subscribe": "POST"}.get(path)
+        if scoped is not None:
+            self._drain_reject()
+            return self._deny(403, "forbidden")
+        if hub.demo_mode:
+            self._drain_reject()
+            return self._deny(409, "notify_disabled_in_demo")
+        if url.query or url.path != path:
+            self._drain_reject()
+            return self._deny(400, "invalid_request")
+        if method != expected:
+            self._drain_reject()
+            return self._deny(405, "method_not_allowed") if expected else self._deny(404, "not_found")
+        try:
+            if not webpush.is_available():
+                raise webpush.CryptoUnavailableError()
+            if method == "POST":
+                if self._length() > 4096:
+                    self._drain_reject()
+                    return self._deny(413, "payload_too_large")
+                self._require_json()
+                payload = object_body(self._body(4096))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("notify_disabled_in_demo", 409, "Notifications are disabled in demo mode")):
+                store = hub.notify_store
+                if method == "GET":
+                    result = reply({"public_key": store.push_key()})
+                elif method == "POST":
+                    result = reply({"subscription_id": store.subscribe_push(payload)}, 201)
+                elif store.unsubscribe_push(deletion[1]):
+                    result = reply({"ok": True})
+                else:
+                    return self._deny(404, "not_found")
+        except webpush.CryptoUnavailableError:
+            self._drain_reject()
+            return self._deny(501, "optional_crypto_required")
+        except (sqlite3.Error, OSError):
+            return self._deny(503, "notify_unavailable")
+        return self._send(result)
+
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
                   export_body=None, sl_match=None, access_exp=None, access_clock=None, epoch=None):
         hub = self.server.gateway
@@ -855,6 +902,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(handle_composer_route(self, hub, method, path, url, owner_on_loopback, scoped, epoch))
         if scoped is not None and FILES_ROUTE.fullmatch(path):
             return self._deny(403, "forbidden")
+        if path.startswith(_PUSH):
+            return self._webpush(method, path, url, scoped, epoch)
         if path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"):
             result = handle_approval_route(self, hub, method, path, url,
                                            owner_on_loopback=owner_on_loopback, scoped=scoped, epoch=epoch)

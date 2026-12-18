@@ -9,7 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_state_store import InvalidTransitionError, StateStore, events, tasks
+from hyperade_state_store import InvalidTransitionError, StateStore, events, push, tasks
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
 
@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 11)))
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 12)))
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":
@@ -64,6 +64,31 @@ class StoreTests(unittest.TestCase):
                 else:
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.restart()
+
+    def test_push_v10_upgrade_limit_and_rotation(self):
+        from unittest.mock import patch
+        from hyperade_state_store import db as store_db
+
+        with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:10]):
+            legacy = StateStore(self.root / "legacy")
+            with legacy.transaction() as db:
+                task = tasks.create(db, *KEY)
+            legacy.close()
+        store = StateStore(self.root / "legacy")
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT id FROM tasks").fetchone()[0], task)
+            for i in range(32):
+                sid = push.subscribe(db, f"https://push.example/{i}", "public", "secret")
+            self.assertRegex(sid, r"^psub-[0-9a-f]{32}$")
+            self.assertEqual(push.subscribe(db, "https://push.example/31", "public", "secret"), sid)
+            with self.assertRaises(OverflowError):
+                push.subscribe(db, "https://push.example/32", "public", "secret")
+            new = push.subscribe(db, "https://push.example/31", "new", "secret")
+            self.assertNotEqual(sid, new)
+            self.assertFalse(push.remove(db, sid))
+            self.assertIsNone(push.get(db, new)["last_used_at"])
+            self.assertEqual(len(push.ids(db)), 32)
 
     def test_all_transitions_and_explicit_restarts(self):
         allowed = {"IDLE": {"RUNNING"}, "RUNNING": {"WAITING_APPROVAL", "DONE", "ABORTED"},
