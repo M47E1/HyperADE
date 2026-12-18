@@ -67,28 +67,37 @@ jobs:
             artifact=HyperADE-v0.0.0-commercial-portable.tar.gz
             cp "$smoke/dist/HyperADE-portable.tar.gz" "$smoke/$artifact"
             sed "s/HyperADE-portable.tar.gz/$artifact/" "$smoke/dist/SHA256SUMS.txt" > "$smoke/SHA256SUMS.txt"
-            export HOME="$smoke/home" XDG_DATA_HOME="$smoke/data" XDG_CONFIG_HOME="$smoke/config"
-            sh scripts/install.sh --from-dir "$smoke" --version v0.0.0 --commercial
-            "$HOME/.local/bin/hyperade" desktop install --service
-            if [[ "$RUNNER_OS" == Linux ]]; then
-              entry="$XDG_DATA_HOME/applications/hyperade.desktop"
-              unit="$XDG_CONFIG_HOME/systemd/user/hyperade-hub.service"
-            else
-              entry="$HOME/Applications/HyperADE.command"
-              unit="$HOME/Library/LaunchAgents/io.hyperade.hub.plist"
-            fi
-            test -f "$entry"
-            test -f "$unit"
-            grep -Fq '/current/hyperade.py' "$entry"
-            "$HOME/.local/bin/hyperade" desktop remove --service
-            test ! -e "$entry"
-            test ! -e "$unit"
-            printf 'tamper' >> "$smoke/$artifact"
-            if sh scripts/install.sh --from-dir "$smoke" --version v0.0.0 --commercial 2>"$smoke/error"; then
-              echo "Installer accepted a corrupt archive" >&2
-              exit 1
-            fi
-            grep -Fq 'SHA-256 mismatch' "$smoke/error"
+            (
+              # Keep the matrix bin directory (including uv's python3) before switching HOME.
+              py_dir=$("${python_cmd[@]}" -B -S -c 'import os, sys; print(os.path.dirname(sys.executable))')
+              py_version=$("${python_cmd[@]}" --version)
+              test -x "$py_dir/python3"
+              PATH="$py_dir:$PATH"
+              export HOME="$smoke/home" XDG_DATA_HOME="$smoke/data" XDG_CONFIG_HOME="$smoke/config"
+              test "$(command -v python3)" = "$py_dir/python3"
+              test "$(python3 --version)" = "$py_version"
+              sh scripts/install.sh --from-dir "$smoke" --version v0.0.0 --commercial
+              "$HOME/.local/bin/hyperade" desktop install --service
+              if [[ "$RUNNER_OS" == Linux ]]; then
+                entry="$XDG_DATA_HOME/applications/hyperade.desktop"
+                unit="$XDG_CONFIG_HOME/systemd/user/hyperade-hub.service"
+              else
+                entry="$HOME/Applications/HyperADE.command"
+                unit="$HOME/Library/LaunchAgents/io.hyperade.hub.plist"
+              fi
+              test -f "$entry"
+              test -f "$unit"
+              grep -Fq '/current/hyperade.py' "$entry"
+              "$HOME/.local/bin/hyperade" desktop remove --service
+              test ! -e "$entry"
+              test ! -e "$unit"
+              printf 'tamper' >> "$smoke/$artifact"
+              if sh scripts/install.sh --from-dir "$smoke" --version v0.0.0 --commercial 2>"$smoke/error"; then
+                echo "Installer accepted a corrupt archive" >&2
+                exit 1
+              fi
+              grep -Fq 'SHA-256 mismatch' "$smoke/error"
+            )
           fi
 
   web-ui:

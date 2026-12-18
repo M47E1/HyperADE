@@ -192,10 +192,11 @@ class AppTests(IsolatedHome):
         for choice in ("google-chrome", "microsoft-edge", "brave-browser", None):
             with (self.subTest(choice=choice), patch.object(sys, "platform", "linux"),
                   patch.dict(os.environ, {ENV_TOKEN: "a" * 64}), patch("shutil.which") as which,
-                  patch.object(subprocess, "Popen") as spawn):
+                  patch.object(subprocess, "Popen") as spawn, patch.object(subprocess, "run") as fallback):
                 browser = Mock()
                 which.side_effect = lambda name: "/bin/my browser" if name == choice else None
                 launcher._browse(url, browser, app=True)
+                fallback.assert_not_called()
                 names = [call.args[0] for call in which.call_args_list]
                 self.assertEqual(names[0], "google-chrome")
                 if choice in ("brave-browser", None):
@@ -211,6 +212,50 @@ class AppTests(IsolatedHome):
                     browser.assert_called_once_with(url)
                     spawn.assert_not_called()
 
+    def test_default_browser_isolated_for_open_and_app_fallback(self):
+        token = "a" * 64
+        url = "http://127.0.0.1:1234/?ticket=" + "b" * 64
+
+        def invoke(*args, **kwargs):
+            self.assertEqual(os.environ[ENV_TOKEN], token)  # Even while spawning the child.
+            return SimpleNamespace(returncode=0)
+
+        for app, executable in ((False, None), (True, None), (True, "/bin/chrome")):
+            with (self.subTest(app=app, executable=executable), patch.dict(os.environ, {ENV_TOKEN: token}),
+                  patch("webbrowser.open") as default, patch("shutil.which", return_value=executable),
+                  patch.object(subprocess, "Popen", side_effect=OSError) as spawn,
+                  patch.object(subprocess, "run", side_effect=invoke) as run):
+                launcher._browse(url, default if executable else None, app=app)
+                default.assert_not_called()
+                self.assertEqual(spawn.called, bool(executable))
+                run.assert_called_once()
+                argv, options = run.call_args.args[0], run.call_args.kwargs
+                self.assertEqual(argv[0], sys.executable)
+                self.assertIn("webbrowser.open(sys.stdin.read())", argv[-1])
+                self.assertNotIn("ticket=", " ".join(argv))
+                self.assertEqual(options["input"], url)
+                self.assertNotIn(ENV_TOKEN, options["env"])
+                self.assertIs(options["shell"], False)
+                self.assertEqual(options["timeout"], 15)
+                self.assertEqual((options["stdout"], options["stderr"]), (subprocess.DEVNULL,) * 2)
+
+    def test_reuse_checks_verified_mode_before_requesting_a_ticket(self):
+        token = "a" * 64
+        for demo, health in ((True, b'{"demo_mode":false}'), (False, b'{"demo_mode":true}'),
+                             (True, b'{"demo_mode":1}'), (True, b'{}')):
+            with (self.subTest(demo=demo, health=health), patch("hyperade_loopback_auth.current", return_value=token),
+                  patch("hyperade_loopback_auth.verify_peer", return_value=health) as proof,
+                  patch("http.client.HTTPConnection") as conn, patch.object(launcher, "_browse") as browse,
+                  patch("hyperade_hub_gateway.gateway.Gateway") as create, redirect_stderr(io.StringIO()) as err):
+                args = ["--app", "--listen", launcher.DEFAULT_LISTEN]
+                self.assertEqual(launcher.main(args + (["--demo"] if demo else [])), 2)
+                self.assertIn("expected demo mode" if demo else "expected live mode", err.getvalue())
+                proof.assert_called_once_with(conn.return_value, token, host=launcher.DEFAULT_LISTEN)
+                conn.return_value.request.assert_not_called()
+                conn.return_value.close.assert_called_once()
+                create.assert_not_called()
+                browse.assert_not_called()
+
     def test_real_hub_reused_without_duplicate_startup(self):
         token = "a" * 64
         hub = Gateway(data_dir=self.home / "running", demo=True)
@@ -224,13 +269,14 @@ class AppTests(IsolatedHome):
                       patch("hyperade_loopback_auth.verify_peer", wraps=verify_peer) as proof,
                       patch("hyperade_hub_gateway.gateway.Gateway") as create,
                       patch.object(launcher, "resolve_web_dist", return_value=None),
-                      patch("shutil.which", return_value=None), patch("webbrowser.open") as browser,
+                      patch("shutil.which", return_value=None),
+                      patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as browser,
                       redirect_stdout(log), redirect_stderr(log)):
-                    self.assertEqual(launcher.main(["--app", "--listen", listen]), 0)
+                    self.assertEqual(launcher.main(["--app", "--demo", "--listen", listen]), 0)
                     create.assert_not_called()
                     proof.assert_called_once()
                     browser.assert_called_once()
-                url = urlsplit(browser.call_args.args[0])
+                url = urlsplit(browser.call_args.kwargs["input"])
                 self.assertEqual(url.netloc, listen)
                 self.assertRegex(url.query, r"^ticket=[a-f0-9]{64}$")
                 self.assertNotIn(token, log.getvalue() + url.query)
@@ -251,12 +297,12 @@ class AppTests(IsolatedHome):
         config = self.home / "nodes.json"
         config.write_text(json.dumps({"schema": 1, "nodes": [], "hub": {
             "ingress_mode": "tailscale-direct", "listen": "127.0.0.1:6171"}}), encoding="utf-8")
-        args = SimpleNamespace(config=config, listen=None, data_dir=self.home)
+        args = SimpleNamespace(config=config, listen=None, data_dir=self.home, demo=False)
         with (patch("hyperade_loopback_auth.current", return_value="a" * 64),
               patch.object(launcher, "mint_loopback_ticket", side_effect=ConnectionRefusedError()) as mint):
             browser = Mock()
             self.assertIsNone(launcher._reuse_app(args, browser))
-            mint.assert_called_once_with("127.0.0.1", 6171, "a" * 64)
+            mint.assert_called_once_with("127.0.0.1", 6171, "a" * 64, expected_demo=False)
             browser.assert_not_called()
 
     def test_no_credential_never_trusts_an_occupied_port(self):
@@ -274,7 +320,7 @@ class AppTests(IsolatedHome):
             with (patch("hyperade_loopback_auth.current", return_value="a" * 64),
                   patch.object(launcher, "mint_loopback_ticket", side_effect=[result]),
                   patch("hyperade_hub_gateway.gateway.Gateway") as gateway, patch("shutil.which", return_value=None),
-                  patch("webbrowser.open", side_effect=OSError("ticket=" + secret)) as browser,
+                  patch.object(subprocess, "run", side_effect=OSError("ticket=" + secret)) as browser,
                   redirect_stdout(log), redirect_stderr(log)):
                 self.assertEqual(launcher.main(["--app", "--listen", launcher.DEFAULT_LISTEN]), 2)
                 gateway.assert_not_called()
@@ -297,7 +343,8 @@ class AppTests(IsolatedHome):
     def test_first_login_creates_private_state_before_gateway(self):
         stop = Event()
         stop.set()
-        with (patch("shutil.which", return_value=None), patch("webbrowser.open") as browser,
+        with (patch("shutil.which", return_value=None),
+              patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as browser,
               patch.object(launcher, "Event", return_value=stop), redirect_stdout(io.StringIO())):
             self.assertEqual(launcher.main(["--app", "--demo", "--listen", "127.0.0.1:0"]), 0)
         browser.assert_called_once()
@@ -359,6 +406,15 @@ class DistributionTests(IsolatedHome):
         self.assertRegex(smoke, r'"\$\{python_cmd\[@\]\}" .*scripts/build_node_pyz\.py --output .*\.pyz')
         self.assertIn('node.pyz" --help', smoke)
         self.assertIn("bash -n scripts/install.sh", smoke)
-        self.assertIn("sh scripts/install.sh --from-dir", smoke)
+        subshell = smoke.split("\n            (\n")[1].split("\n            )\n")[0]
+        setup, install = subshell.split('export HOME="$smoke/home"')
+        self.assertIn('py_dir=$("${python_cmd[@]}"', setup)
+        self.assertIn("os.path.dirname(sys.executable)", setup)
+        self.assertIn('py_version=$("${python_cmd[@]}" --version)', setup)
+        self.assertLess(setup.index('test -x "$py_dir/python3"'), setup.index('PATH="$py_dir:$PATH"'))
+        self.assertEqual(install.count("sh scripts/install.sh --from-dir"), 2)
+        checks = install.split("sh scripts/install.sh --from-dir")[0]
+        self.assertIn('test "$(command -v python3)" = "$py_dir/python3"', checks)
+        self.assertIn('test "$(python3 --version)" = "$py_version"', checks)
         self.assertIn("SHA256SUMS.txt", smoke)
         self.assertNotIn("--enable-service", smoke)

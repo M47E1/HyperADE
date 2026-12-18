@@ -51,7 +51,11 @@ def build_ingress_url(host, port, *, scheme="http") -> str:
     return build_mobile_connect_url(host, port, scheme=scheme)
 
 
-def mint_loopback_ticket(host, port, token, *, timeout=2.0) -> str:
+class _HubModeMismatch(RuntimeError):
+    """The verified Hub is not in the requested mode."""
+
+
+def mint_loopback_ticket(host, port, token, *, timeout=2.0, expected_demo=None) -> str:
     from hyperade_loopback_auth import HEADER_TOKEN, checked, verify_peer
 
     ip = _ip_literal(host)
@@ -60,7 +64,15 @@ def mint_loopback_ticket(host, port, token, *, timeout=2.0) -> str:
     authority = _authority(ip, port)
     conn = http.client.HTTPConnection(str(ip), port, timeout=timeout)
     try:
-        verify_peer(conn, token, host=authority)  # Pins the proven socket; auto-reconnect is disabled.
+        body = verify_peer(conn, token, host=authority)  # Pins the proven socket; auto-reconnect is disabled.
+        if expected_demo is not None:
+            from hyperade_protocol import decode_json
+
+            health = decode_json(body)
+            if not isinstance(health, dict) or health.get("demo_mode") is not expected_demo:
+                mode = "demo" if expected_demo else "live"
+                raise _HubModeMismatch(f"Cannot reuse the existing Hub: expected {mode} mode. "
+                                       "Check --demo or choose another --listen address.")
         conn.request("POST", "/api/browser/ticket", headers={"Host": authority, HEADER_TOKEN: token})
         with conn.getresponse() as response:
             if (response.status != 200 or response.headers.get_all("Content-Length") != ["64"]
@@ -91,35 +103,47 @@ def _browse(url, browser, *, app):
 
     # Launch errors can contain the whole command, including the one-use URL.
     try:
+        clean_env = os.environ.copy()
+        clean_env.pop(ENV_TOKEN, None)
         if app:
-            env = os.environ.copy()
-            env.pop(ENV_TOKEN, None)
             for candidate in _app_candidates():
                 executable = shutil.which(candidate)
                 if not executable:
                     continue
                 try:
-                    subprocess.Popen([executable, "--app=" + url], shell=False, env=env,
+                    subprocess.Popen([executable, "--app=" + url], shell=False, env=clean_env,
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     return
                 except OSError:
                     continue
-        opened = browser(url)
+        if browser is None or browser is webbrowser.open:
+            # Isolate the default handler without changing the Hub's environment or putting the URL in argv.
+            result = subprocess.run(
+                [sys.executable, "-I", "-B", "-S", "-X", "utf8", "-c",
+                 "import sys, webbrowser; raise SystemExit(0 if webbrowser.open(sys.stdin.read()) else 1)"],
+                input=url, encoding="utf-8", env=clean_env, shell=False, timeout=15,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            opened = result.returncode == 0
+        else:
+            opened = browser(url)
     except Exception:
         raise RuntimeError("Unable to launch the browser") from None
     if app and opened is False:
         raise RuntimeError("No browser available to open HyperADE")
 
 
-def _ticket_url(host, port, token, *, probe=False):
+def _ticket_url(host, port, token, *, expected_demo=None):
     from hyperade_qr import build_mobile_connect_url
 
     try:
-        ticket = mint_loopback_ticket(host, port, token)
+        ticket = mint_loopback_ticket(host, port, token, expected_demo=expected_demo)
         return build_mobile_connect_url(host, port, ticket)
     except ConnectionRefusedError:
-        if probe:
+        if expected_demo is not None:
             return None  # Stale credential, but no listener. Normal foreground startup is safe.
+    except _HubModeMismatch:
+        raise
     except (OSError, RuntimeError, ValueError, http.client.HTTPException):
         pass
     # Never print a response body, status line or exception supplied by the peer.
@@ -158,7 +182,7 @@ def _reuse_app(args, browser):
         if _port_in_use(host, port):
             raise RuntimeError("Cannot verify the existing listener without a local Hub credential") from None
         return None
-    url = _ticket_url(host, port, token, probe=True)
+    url = _ticket_url(host, port, token, expected_demo=args.demo)
     if url is None:
         return None
     base = build_ingress_url(host, port)
@@ -192,7 +216,6 @@ def _save_qr(path, svg):
 def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
     desktop = getattr(args, "parent_stdin", False)
     app = getattr(args, "app", False)
-    open_browser = open_browser if open_browser is not None else webbrowser.open
     if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
         raise ValueError("--qr-host and --qr-svg require --qr")
     if app and args.qr:
