@@ -220,7 +220,9 @@ def _parse_json_feed(raw, fallback_source):
         raw_id = entry.get("id")
         if isinstance(raw_id, str):
             entry_id = raw_id
-        elif isinstance(raw_id, (int, float)) and not isinstance(raw_id, bool) and math.isfinite(raw_id):
+        elif isinstance(raw_id, int) and not isinstance(raw_id, bool):
+            entry_id = str(raw_id)
+        elif isinstance(raw_id, float) and math.isfinite(raw_id):
             entry_id = str(raw_id)
         else:
             entry_id = ""
@@ -450,7 +452,7 @@ def register_hub(ctx):
             if code in ("unsupported_encoding", "unsupported_xml_encoding"):
                 return [], f"{host}: unsupported feed encoding"
             return [], f"{host}: invalid feed format"
-        except (ET.ParseError, UnicodeDecodeError, TypeError, KeyError, LookupError, AttributeError, RecursionError):
+        except (ET.ParseError, UnicodeDecodeError, TypeError, KeyError, LookupError, AttributeError, RecursionError, OverflowError):
             return [], f"{host}: malformed feed"
 
     def on_close():
@@ -485,7 +487,7 @@ def register_hub(ctx):
             except (
                 ET.ParseError, UnicodeDecodeError, ValueError, TypeError,
                 KeyError, LookupError, AttributeError, OSError, HTTPException,
-                RecursionError,
+                RecursionError, OverflowError,
             ):
                 fetched, err = [], f"{parts.hostname or 'feed'}: failed to parse feed"
             if err:

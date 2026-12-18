@@ -1,5 +1,5 @@
 const SYNC_EVENT = "hm-openai-compute-updated";
-let globalSyncSeq = 0;
+let nextOpSeq = 0;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -11,9 +11,8 @@ function el(tag, className, text) {
 export function mount(slot, container, api) {
   let disposed = false;
   let configured = false;
-  let reqSeq = 0;
+  let appliedSeq = 0;
   let activeProbeSeq = 0;
-  let lastSyncSeq = 0;
   const kind = typeof slot === "string" ? slot : slot?.kind;
   const compact = kind === "topology_node_card";
   const maxChips = compact ? 6 : 16;
@@ -90,20 +89,24 @@ export function mount(slot, container, api) {
     if (typeof api.notifyLayout === "function") api.notifyLayout();
   }
 
-  function broadcast(data) {
-    const syncSeq = ++globalSyncSeq;
-    lastSyncSeq = syncSeq;
-    window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: { seq: syncSeq, data } }));
+  function apply(seq, data, sync = false) {
+    if (disposed || seq <= appliedSeq) return false;
+    appliedSeq = seq;
+    render(data);
+    if (sync) {
+      window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: { seq, data } }));
+    }
+    return true;
   }
 
   async function loadCached() {
-    const seq = ++reqSeq;
+    const seq = ++nextOpSeq;
     try {
       const data = await api.fetchExt("models");
-      if (disposed || seq !== reqSeq) return;
-      render(data);
+      apply(seq, data, false);
     } catch {
-      if (!disposed && seq === reqSeq) {
+      if (!disposed && seq > appliedSeq) {
+        appliedSeq = seq;
         badge.textContent = "Error";
         badge.dataset.tone = "bad";
         meta.textContent = "Could not read cached model status.";
@@ -112,7 +115,7 @@ export function mount(slot, container, api) {
   }
 
   probeBtn.addEventListener("click", async () => {
-    const seq = ++reqSeq;
+    const seq = ++nextOpSeq;
     const probeSeq = ++activeProbeSeq;
     probeBtn.disabled = true;
     badge.textContent = "Probing...";
@@ -123,14 +126,11 @@ export function mount(slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (disposed || seq !== reqSeq) return;
-      render(data);
-      broadcast(data);
+      apply(seq, data, true);
     } catch (err) {
-      if (disposed || seq !== reqSeq) return;
+      if (disposed || seq <= appliedSeq) return;
       if (err && err.data && typeof err.data === "object") {
-        render(err.data);
-        broadcast(err.data);
+        apply(seq, err.data, true);
       } else {
         await loadCached();
       }
@@ -144,9 +144,8 @@ export function mount(slot, container, api) {
     const detail = event?.detail;
     if (!detail || typeof detail !== "object") return;
     const seq = detail.seq;
-    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= lastSyncSeq) return;
-    lastSyncSeq = seq;
-    reqSeq += 1;
+    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= appliedSeq) return;
+    appliedSeq = seq;
     render(detail.data);
   };
   window.addEventListener(SYNC_EVENT, onSync);
@@ -154,7 +153,7 @@ export function mount(slot, container, api) {
   void loadCached();
   return () => {
     disposed = true;
-    reqSeq += 1;
+    appliedSeq = Number.POSITIVE_INFINITY;
     activeProbeSeq += 1;
     window.removeEventListener(SYNC_EVENT, onSync);
     container.replaceChildren();

@@ -508,6 +508,14 @@ class DemoModulesCatalogTests(unittest.TestCase):
             "https://example.test/a/../b",
             "https://example.test:notaport",
             f"https://user:{secret_tok}@example.test/dl",
+            "https://bad|host:443/",
+            "https://bad host/",
+            "https://[fe80::1%25eth0]:443/",
+            "https://[127.0.0.1]/",
+            "https://-bad.test/",
+            "https://bad-.test/",
+            "https://example.test../",
+            "https://a..b/",
         )
         for bad in bad_urls:
             with self.assertRaises(ValueError, msg=f"Expected rejection for {bad!r}") as cm:
@@ -515,7 +523,11 @@ class DemoModulesCatalogTests(unittest.TestCase):
             msg = str(cm.exception)
             self.assertNotIn(secret_tok, msg)
             self.assertNotIn("notaport", msg)
+            self.assertNotIn("bad|host", msg)
             self.assertIsNone(cm.exception.__cause__)
+        for good in ("https://[::1]:443/", "https://127.0.0.1:443/dl", "https://example.test./"):
+            reg = builder.build_modules(MODULES_DIR, base_url=good, check=True)
+            self.assertTrue(reg["modules"][0]["url"].startswith(good.rstrip("/") + "/"))
 
     def test_build_modules_rejects_denied_names_bounds_and_top_links(self):
         builder = _load_script("_test_build_modules_hygiene", ROOT / "scripts/build_modules.py")
@@ -618,13 +630,20 @@ class DemoModulesCatalogTests(unittest.TestCase):
                     self.assertEqual((st, data["error"]), (400, "invalid_auth_header"), f"hdr={hdr!r}")
                 ctx.config["auth_header"] = "X-Api-Key"
 
-                for prefix in ("Bearer\r\n", "Bearer\n", "Bearer\x00", "Bearer\x7f", " Bearer "):
+                for prefix in (
+                    "Bearer\r\n", "Bearer\n", "Bearer\x00", "Bearer\x7f", " Bearer ",
+                    "Bearer  ", "Bearer\t", "Bearer\u00a0", " ", "\u00a0Bearer",
+                ):
                     ctx.config["auth_prefix"] = prefix
                     st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/health"})
                     self.assertEqual((st, data["error"]), (400, "invalid_auth_prefix"), f"prefix={prefix!r}")
+                for ok_prefix in ("Bearer ", "Bearer", ""):
+                    ctx.config["auth_prefix"] = ok_prefix
+                    st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/health"})
+                    self.assertEqual(st, 200, f"ok_prefix={ok_prefix!r}, data={data}")
                 ctx.config["auth_prefix"] = ""
 
-                for key in ("sk\r\n1", "sk\n1", "sk\x001", "sk\x851", " sk", "sk "):
+                for key in ("sk\r\n1", "sk\n1", "sk\x001", "sk\x851", " sk", "sk ", "sk\u00a0", "\u00a0sk", "sk\u0100"):
                     ctx.config["api_key"] = key
                     st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/health"})
                     self.assertEqual((st, data["error"]), (400, "invalid_api_key"), f"key={key!r}")
@@ -693,7 +712,8 @@ class DemoModulesCatalogTests(unittest.TestCase):
                     '{"data": [{"id": "llama3.2"}, '
                     f'{{"id": "m-{oai_secret}"}}, '
                     '{"id": "e-\\u0073k-local-echo-9988"}, '
-                    f'{{"id": "{"a" * 150}{oai_secret}"}}]}}'
+                    f'{{"id": "{"a" * 150}{oai_secret}"}}, '
+                    '{"id": "pct-sk-local%2decho-99%388"}]}'
                 ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -710,10 +730,12 @@ class DemoModulesCatalogTests(unittest.TestCase):
                 st, _, data, raw = _call(ctx, "POST", "probe")
                 self.assertEqual(st, 200)
                 self.assertNotIn(oai_secret.encode("utf-8"), raw)
+                self.assertNotIn(b"sk-loc", raw)
                 self.assertNotIn(b"sk-local-echo", raw)
                 self.assertIn("llama3.2", data["models"])
                 self.assertIn("m-[REDACTED]", data["models"])
                 self.assertIn("e-[REDACTED]", data["models"])
+                self.assertIn("pct-[REDACTED]", data["models"])
             finally:
                 ctx._close()
 
@@ -768,12 +790,17 @@ class DemoModulesCatalogTests(unittest.TestCase):
             finally:
                 ctx._close()
 
-            # Oversized read.json is safely ignored by bounded fd reader.
-            (Path(data_dir) / "read.json").write_bytes(b"[" + b" " * (70 << 10) + b"]")
+            # Oversized read.json containing a real read ID is safely ignored by bounded fd reader.
+            good_id = hashlib.sha256(b"https://example.test/good").hexdigest()
+            (Path(data_dir) / "read.json").write_bytes(
+                f'["{good_id}"'.encode("utf-8") + b" " * (70 << 10) + b"]"
+            )
             ctx2 = _mount_backend("info-feed", data_dir=Path(data_dir), config={"feed_urls": f"{base}/good"})
             try:
                 st, _, data, _ = _call(ctx2, "POST", "refresh")
                 self.assertEqual((st, data["unread"]), (200, 1))
+                self.assertEqual(data["items"][0]["id"], good_id)
+                self.assertFalse(data["items"][0]["read"])
             finally:
                 ctx2._close()
 
@@ -893,13 +920,17 @@ class DemoModulesCatalogTests(unittest.TestCase):
                 self.assertEqual(st, 200)
                 raw_total = sum(len(v.encode("utf-8")) for item in data["items"] for v in item.values())
                 redacted_total = sum(len(host_redact(v).encode("utf-8")) for item in data["items"] for v in item.values())
+                self.assertLessEqual(raw_total, 28 * 1024)
+                self.assertLessEqual(redacted_total, 28 * 1024)
                 self.assertLessEqual(raw_total, 32768)
                 self.assertLessEqual(redacted_total, 32768)
                 vst, _, vbody = validate_context_response(st, hdrs, raw)
                 self.assertEqual(vst, 200)
                 vitems = json.loads(vbody)["items"]
                 self.assertEqual(len(vitems), 1)
-                self.assertLessEqual(sum(len(v.encode("utf-8")) for v in vitems[0].values()), 32768)
+                vtotal = sum(len(v.encode("utf-8")) for v in vitems[0].values())
+                self.assertLessEqual(vtotal, 28 * 1024)
+                self.assertLessEqual(vtotal, 32768)
             finally:
                 ctx._close()
 
@@ -1057,6 +1088,407 @@ console.log("UI_RACE_OK");
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertIn("UI_RACE_OK", proc.stdout)
+
+    def test_api_connector_percent_redaction_and_non_finite_json(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                routes = {
+                    "/json": (
+                        "application/vnd.demo%2fke%79+json",
+                        b'{"a":"demo%2fkey","b":"demo%2Fkey","c":"demo%2fke%79","demo%2fkey":"k"}',
+                    ),
+                    "/raw": (
+                        "text/plain",
+                        b"plain demo/key low demo%2fkey up demo%2Fkey mix demo%2fke%79 esc demo%2\\u0066key",
+                    ),
+                    "/space": (
+                        "application/vnd.demo+key",
+                        b'{"p":"demo+key","q":"demo%20key"}',
+                    ),
+                    "/inf": (
+                        "application/json",
+                        b'{"n": 1e400, "s": "demo%2fkey"}',
+                    ),
+                    "/inftop": (
+                        "application/json",
+                        b"1e400",
+                    ),
+                    "/ctcase": (
+                        "application/vnd.%44emo%2f%4bey",
+                        b"ok",
+                    ),
+                }
+                ctype, payload = routes[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        with _local_server(Handler) as base:
+            ctx = _mount_backend("api-connector", config={"base_url": base, "api_key": "demo/key"})
+            try:
+                for route in ("/json", "/raw", "/inf"):
+                    st, _, data, raw = _call(ctx, "POST", "request", body={"method": "GET", "path": route})
+                    self.assertEqual(st, 200, f"route={route}, data={data}")
+                    low = raw.lower()
+                    for needle in (b"demo/key", b"demo%2fkey", b"demo%2fke%79", b"demo%2\\u0066key"):
+                        self.assertNotIn(needle, low, f"route={route} leaked {needle!r}")
+                    self.assertIn("[REDACTED]", data["body"])
+                st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/json"})
+                self.assertNotIn("demo", data["content_type"].lower())
+                self.assertIn("[REDACTED]", data["content_type"])
+                inner = json.loads(data["body"])
+                self.assertEqual(inner, {"a": "[REDACTED]", "b": "[REDACTED]", "c": "[REDACTED]", "[REDACTED]": "k"})
+
+                st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/inftop"})
+                self.assertEqual((st, data["body"]), (200, "1e400"))
+
+                ctx.config["api_key"] = "Demo/Key"
+                st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/ctcase"})
+                self.assertEqual(st, 200)
+                self.assertNotIn("demo", data["content_type"].lower())
+                self.assertIn("[REDACTED]", data["content_type"])
+
+                ctx.config["api_key"] = "demo key"
+                st, _, data, raw = _call(ctx, "POST", "request", body={"method": "GET", "path": "/space"})
+                self.assertEqual(st, 200)
+                self.assertNotIn(b"demo", raw.lower())
+                self.assertEqual(json.loads(data["body"]), {"p": "[REDACTED]", "q": "[REDACTED]"})
+            finally:
+                ctx._close()
+
+    def test_webhook_inbox_non_dict_roots_and_escape_redaction(self):
+        secret = "demo/key"
+        ctx = _mount_backend("webhook-inbox", config={"signing_secret": secret})
+        try:
+            payloads = (
+                b'["demo\\/key"]',
+                b'"demo\\u002fkey"',
+                b"true",
+                b"null",
+                b"42",
+                b'[1e400, "demo\\u002fkey"]',
+                b'["demo\\/key", "demo\\u002fkey"',
+            )
+            for body in payloads:
+                sig = "sha256=" + hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+                st, _, data, _ = _call(ctx, "POST", "ingest", body=body, headers={"X-Webhook-Signature-256": sig})
+                self.assertEqual((st, data["accepted"]), (202, True), f"body={body!r}")
+            st, _, evs, raw = _call(ctx, "GET", "events")
+            self.assertEqual(st, 200)
+            self.assertEqual(len(evs["events"]), len(payloads))
+            low = raw.lower()
+            for needle in (b"demo/key", b"demo\\/key", b"demo\\u002fkey", b"demo"):
+                self.assertNotIn(needle, low)
+            previews = [ev["payload_preview"] for ev in evs["events"]]
+            self.assertIn("true", previews)
+            self.assertIn("null", previews)
+            self.assertIn("42", previews)
+            self.assertGreaterEqual(sum("[REDACTED]" in p for p in previews), 4)
+        finally:
+            ctx._close()
+
+    def test_info_feed_huge_int_id_and_overflow_isolation(self):
+        huge_id = str(10 ** 400)
+        huge_feed = f'{{"items":[{{"id":{huge_id},"title":"HugeInt"}}]}}'.encode("utf-8")
+        good = b'<?xml version="1.0" encoding="UTF-8"?><rss><channel><item><title>GoodAfterHuge</title><link>https://example.test/g2</link></item></channel></rss>'
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                ctype, payload = ("application/feed+json", huge_feed) if self.path == "/huge" else ("application/rss+xml", good)
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        with TemporaryDirectory() as data_dir, _local_server(Handler) as base:
+            ctx = _mount_backend("info-feed", data_dir=Path(data_dir), config={"feed_urls": f"{base}/huge\n{base}/good"})
+            try:
+                st, _, data, _ = _call(ctx, "POST", "refresh")
+                self.assertEqual(st, 200)
+                titles = {item["title"] for item in data["items"]}
+                self.assertEqual(titles, {"HugeInt", "GoodAfterHuge"})
+                self.assertEqual(data["errors"], [])
+            finally:
+                ctx._close()
+
+            mod = _load_script("_test_info_feed_ovf", MODULES_DIR / "info-feed/backend.py")
+            ctx_ovf = _StubContext("info-feed", MODULES_DIR / "info-feed", data_dir=Path(data_dir), config={"feed_urls": f"{base}/huge\n{base}/good"})
+            mod.register_hub(ctx_ovf)
+            ctx_ovf._activate()
+            try:
+                with mock.patch.object(mod, "_parse_json_feed", side_effect=OverflowError("boom")):
+                    st, _, data, _ = _call(ctx_ovf, "POST", "refresh")
+                self.assertEqual(st, 200)
+                self.assertEqual([item["title"] for item in data["items"]], ["GoodAfterHuge"])
+                self.assertEqual(len(data["errors"]), 1)
+            finally:
+                ctx_ovf._close()
+
+    def test_openai_compute_get_models_mid_probe_does_not_invalidate(self):
+        b_entered = threading.Event()
+        release_b = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                auth = self.headers.get("Authorization") or ""
+                if auth == "Bearer B":
+                    b_entered.set()
+                    release_b.wait(timeout=5)
+                    models = [{"id": "model-b"}]
+                else:
+                    models = [{"id": "model-a"}]
+                raw = json.dumps({"data": models}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *_args):
+                pass
+
+        with _local_server(Handler) as base:
+            ctx = _mount_backend("openai-compute", config={"base_url": f"{base}/v1", "api_key": "A"})
+            try:
+                st, _, data, _ = _call(ctx, "POST", "probe")
+                self.assertEqual((st, data["models"]), (200, ["model-a"]))
+
+                ctx.config["api_key"] = "B"
+                res_b = {}
+
+                def _probe_b():
+                    res_b["val"] = _call(ctx, "POST", "probe")
+
+                t = threading.Thread(target=_probe_b)
+                t.start()
+                self.assertTrue(b_entered.wait(timeout=5))
+
+                st_mid, _, mid, _ = _call(ctx, "GET", "models")
+                self.assertEqual((st_mid, mid["checked"], mid["models"]), (200, False, []))
+
+                release_b.set()
+                t.join(timeout=5)
+                self.assertFalse(t.is_alive())
+                self.assertEqual((res_b["val"][0], res_b["val"][2]["online"], res_b["val"][2]["models"]), (200, True, ["model-b"]))
+
+                st_after, _, after, _ = _call(ctx, "GET", "models")
+                self.assertEqual((st_after, after["checked"], after["online"], after["models"]), (200, True, True, ["model-b"]))
+            finally:
+                release_b.set()
+                ctx._close()
+
+    def test_local_rag_host_first_redact_and_invalid_api_key(self):
+        rag_mod = _load_script("_test_local_rag_b7", MODULES_DIR / "local-rag/backend.py")
+        with mock.patch.object(rag_mod, "_SECRET_RE") as fake_re:
+            out = rag_mod._redact_text("token=secret123")
+            self.assertEqual(out, "[REDACTED]")
+            fake_re.sub.assert_not_called()
+
+        ctx = _mount_backend("local-rag", config={"endpoint_url": "http://127.0.0.1:9/query", "api_key": ""})
+        try:
+            for bad_key in (" sk", "sk ", "sk\u00a0", "sk\r\n1", "sk\u0100", " ", 123):
+                ctx.config["api_key"] = bad_key
+                st, _, data, _ = _call(ctx, "POST", "context", body={"query": "hi"})
+                self.assertEqual((st, data["error"]), (400, "invalid_config"), f"bad_key={bad_key!r}")
+        finally:
+            ctx._close()
+
+    def test_module_uis_dual_slot_ordering_and_mutation_serialization(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        script = r"""
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+
+class Node extends EventTarget {
+  constructor(tag) {
+    super();
+    this.tagName = tag.toUpperCase();
+    this.className = "";
+    this.textContent = "";
+    this.hidden = false;
+    this.disabled = false;
+    this.dataset = {};
+    this.children = [];
+    this.value = "";
+    this.type = "";
+    this.href = "";
+  }
+  append(...items) {
+    for (const item of items) { item.parent = this; this.children.push(item); }
+  }
+  replaceChildren(...items) {
+    this.children = [];
+    this.append(...items);
+  }
+  remove() {
+    if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this);
+  }
+  setAttribute(k, v) { this[k] = v; }
+  querySelectorAll(sel) {
+    const cls = sel.startsWith(".") ? sel.slice(1) : null;
+    const tag = cls ? null : sel.toUpperCase();
+    const out = [];
+    for (const c of this.children) {
+      if ((cls && c.className.split(/\s+/).includes(cls)) || (tag && c.tagName === tag)) out.push(c);
+      out.push(...c.querySelectorAll(sel));
+    }
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  click() { this.dispatchEvent(new Event("click")); }
+}
+globalThis.document = { createElement: (t) => new Node(t) };
+globalThis.window = new EventTarget();
+const flush = async () => { for (let i = 0; i < 12; i++) await Promise.resolve(); };
+const defer = () => { let r, j; const p = new Promise((res, rej) => { r = res; j = rej; }); return { p, r, j }; };
+const base = process.argv[1];
+
+// B9a: dual-slot openai-compute initiation ordering (both return orders -> B wins on both slots).
+for (const bFirst of [false, true]) {
+  const mod = await import(pathToFileURL(base + "/openai-compute/ui/index.js").href + `?case=${bFirst ? 2 : 1}`);
+  const dInitA = defer(), dInitB = defer(), dProbeA = defer(), dProbeB = defer();
+  const cA = new Node("div"), cB = new Node("div");
+  const unA = mod.mount("fleet_compute_card", cA, { fetchExt: (p) => (p === "models" ? dInitA.p : dProbeA.p) });
+  const unB = mod.mount("topology_node_card", cB, { fetchExt: (p) => (p === "models" ? dInitB.p : dProbeB.p) });
+  dInitA.r({ configured: true, checked: false, host: "h", models: [], model_count: 0 });
+  dInitB.r({ configured: true, checked: false, host: "h", models: [], model_count: 0 });
+  await flush();
+  cA.querySelector(".hm-oai-btn").click(); // earlier seq
+  cB.querySelector(".hm-oai-btn").click(); // later seq
+  const payA = { configured: true, checked: true, online: true, host: "A", models: ["mA"], model_count: 1 };
+  const payB = { configured: true, checked: true, online: true, host: "B", models: ["mB"], model_count: 1 };
+  if (bFirst) {
+    dProbeB.r(payB);
+    await flush();
+    dProbeA.r(payA);
+    await flush();
+  } else {
+    dProbeA.r(payA);
+    await flush();
+    dProbeB.r(payB);
+    await flush();
+  }
+  assert.equal(cA.querySelector(".hm-oai-chip").textContent, "mB");
+  assert.equal(cB.querySelector(".hm-oai-chip").textContent, "mB");
+  unA();
+  unB();
+}
+
+// B9b-1: info-feed two concurrent markRead serialize FIFO and end in authoritative state.
+{
+  const mod = await import(pathToFileURL(base + "/info-feed/ui/index.js").href + "?case=b9b");
+  const state = [
+    { id: "i1", title: "One", read: false },
+    { id: "i2", title: "Two", read: false },
+    { id: "i3", title: "Three", read: false },
+  ];
+  const log = [];
+  const pending = new Map();
+  let badges = 0;
+  let initDone = false;
+  const c = new Node("div");
+  const un = mod.mount("nav_tab", c, {
+    fetchExt: (p, opts) => {
+      if (p === "items") {
+        log.push("GET:items");
+        const snap = () => ({ configured: true, unread: state.filter(x => !x.read).length, errors: [], items: state.map(x => ({ ...x })) });
+        if (!initDone) { initDone = true; return Promise.resolve(snap()); }
+        return Promise.resolve(snap());
+      }
+      const body = JSON.parse(opts.body);
+      const key = `POST:${p}:${body.id || "all"}`;
+      log.push(key);
+      const d = defer();
+      pending.set(key, { d, body });
+      return d.p;
+    },
+    notifyBadges: () => { badges += 1; },
+  });
+  await flush();
+  const btns = c.querySelectorAll(".hm-feed-mark");
+  assert.equal(btns.length, 3);
+  btns[0].click();
+  btns[1].click();
+  await flush();
+  // Second POST must not start until first POST settles.
+  assert.deepEqual(log, ["GET:items", "POST:read:i1"]);
+  state[0].read = true;
+  pending.get("POST:read:i1").d.r({ unread: 2, count: 2 });
+  await flush();
+  assert.deepEqual(log, ["GET:items", "POST:read:i1", "POST:read:i2"]);
+  state[1].read = true;
+  pending.get("POST:read:i2").d.r({ unread: 1, count: 1 });
+  await flush();
+  assert.deepEqual(log, ["GET:items", "POST:read:i1", "POST:read:i2", "GET:items"]);
+  assert.equal(c.querySelector(".hm-feed-pill").textContent, "1 unread");
+  assert.equal(c.querySelectorAll(".hm-feed-mark").length, 1);
+  assert.equal(badges, 1);
+  un();
+}
+
+// B9b-2: webhook-inbox clear + markRead serialize FIFO and end in authoritative state.
+{
+  const mod = await import(pathToFileURL(base + "/webhook-inbox/ui/index.js").href + "?case=b9b");
+  let events = [
+    { id: "e1", summary: "First", read: false },
+    { id: "e2", summary: "Second", read: false },
+  ];
+  const log = [];
+  const pending = new Map();
+  let badges = 0;
+  const c = new Node("div");
+  const un = mod.mount("nav_tab", c, {
+    fetchExt: (p, opts) => {
+      if (p === "events") {
+        log.push("GET:events");
+        return Promise.resolve({ configured: true, unread: events.filter(x => !x.read).length, events: events.map(x => ({ ...x })) });
+      }
+      const key = p === "clear" ? "POST:clear" : `POST:read:${JSON.parse(opts.body).id}`;
+      log.push(key);
+      const d = defer();
+      pending.set(key, d);
+      return d.p;
+    },
+    notifyBadges: () => { badges += 1; },
+  });
+  await flush();
+  const markBtn = c.querySelector(".hm-hook-mark");
+  const clearBtn = c.querySelector(".hm-hook-btn-danger");
+  clearBtn.click();
+  markBtn.click();
+  await flush();
+  assert.deepEqual(log, ["GET:events", "POST:clear"]);
+  events = [];
+  pending.get("POST:clear").r({ unread: 0, count: 0 });
+  await flush();
+  assert.deepEqual(log, ["GET:events", "POST:clear", "POST:read:e1"]);
+  pending.get("POST:read:e1").r({ unread: 0, count: 0 });
+  await flush();
+  assert.deepEqual(log, ["GET:events", "POST:clear", "POST:read:e1", "GET:events"]);
+  assert.equal(c.querySelector(".hm-hook-pill").textContent, "0 unread");
+  assert.equal(clearBtn.disabled, true);
+  assert.equal(badges, 1);
+  un();
+}
+console.log("UI_ORDER_OK");
+"""
+        proc = subprocess.run(
+            [node, "--input-type=module", "-e", script, str(MODULES_DIR)],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertIn("UI_ORDER_OK", proc.stdout)
 
 
 if __name__ == "__main__":

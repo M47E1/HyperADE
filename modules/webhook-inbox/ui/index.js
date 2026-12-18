@@ -46,10 +46,12 @@ export function mount(slot, container, api) {
   }
 
   let disposed = false;
-  let reqSeq = 0;
+  let loadSeq = 0;
   let renderSeq = 0;
-  let readAllOpSeq = 0;
-  let clearOpSeq = 0;
+  let mutEpoch = 0;
+  let latestMutId = 0;
+  let pendingMuts = 0;
+  let mutChain = Promise.resolve();
   let currentUnread = 0;
   let currentEventCount = 0;
   const root = el("section", "hm-hook");
@@ -86,12 +88,52 @@ export function mount(slot, container, api) {
   root.append(head, warn, note, empty, list);
   container.replaceChildren(root);
 
+  function syncButtons() {
+    const busy = pendingMuts > 0;
+    readAllBtn.disabled = busy || currentUnread === 0;
+    clearBtn.disabled = busy || currentEventCount === 0;
+  }
+
   function setUnread(n) {
     const safe = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
     currentUnread = safe;
     unreadPill.textContent = `${safe} unread`;
     unreadPill.dataset.active = safe > 0 ? "1" : "0";
-    readAllBtn.disabled = safe === 0;
+    syncButtons();
+  }
+
+  function enqueueMutation(fn) {
+    const myMutId = ++latestMutId;
+    mutEpoch += 1;
+    pendingMuts += 1;
+    syncButtons();
+    const step = async () => {
+      try {
+        if (disposed) return;
+        await fn(myMutId);
+      } finally {
+        pendingMuts -= 1;
+        if (!disposed) syncButtons();
+      }
+    };
+    const run = mutChain.then(step, step);
+    mutChain = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async function syncAfterMutation(myMutId) {
+    loadSeq += 1;
+    try {
+      const data = await api.fetchExt("events");
+      if (disposed || myMutId !== latestMutId) return true;
+      loadSeq += 1;
+      empty.textContent = "No webhook events received yet.";
+      render(data);
+      api.notifyBadges();
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function render(data) {
@@ -101,7 +143,6 @@ export function mount(slot, container, api) {
     currentEventCount = events.length;
     warn.hidden = configured;
     setUnread(data?.unread ?? 0);
-    clearBtn.disabled = events.length === 0;
     empty.hidden = events.length > 0;
     list.replaceChildren();
 
@@ -125,25 +166,25 @@ export function mount(slot, container, api) {
       if (!ev.read) {
         const btn = el("button", "hm-hook-mark", "Mark read");
         btn.type = "button";
-        btn.addEventListener("click", async () => {
-          const seq = ++reqSeq;
+        btn.addEventListener("click", () => {
           btn.disabled = true;
-          try {
-            const res = await api.fetchExt("read", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ id: ev.id }),
-            });
-            if (disposed || myRender !== renderSeq) return;
-            card.dataset.read = "1";
-            btn.remove();
-            const badge = tags.querySelector(".hm-hook-badge");
-            if (badge) badge.remove();
-            if (seq === reqSeq) setUnread(res?.unread ?? 0);
-            api.notifyBadges();
-          } catch {
-            if (!disposed && myRender === renderSeq) btn.disabled = false;
-          }
+          void enqueueMutation(async (myMutId) => {
+            let ok = true;
+            try {
+              await api.fetchExt("read", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ id: ev.id }),
+              });
+            } catch {
+              ok = false;
+            }
+            if (!ok && !disposed && myRender === renderSeq) btn.disabled = false;
+            if (!disposed && myMutId === latestMutId) {
+              const synced = await syncAfterMutation(myMutId);
+              if (!synced && !disposed && myRender === renderSeq) btn.disabled = false;
+            }
+          });
         });
         foot.append(btn);
       }
@@ -154,15 +195,16 @@ export function mount(slot, container, api) {
   }
 
   async function load(notify = false) {
-    const seq = ++reqSeq;
+    const snap = mutEpoch;
+    const myLoad = ++loadSeq;
     try {
       const data = await api.fetchExt("events");
-      if (disposed || seq !== reqSeq) return;
+      if (disposed || pendingMuts > 0 || snap !== mutEpoch || myLoad !== loadSeq) return;
       empty.textContent = "No webhook events received yet.";
       render(data);
       if (notify) api.notifyBadges();
     } catch {
-      if (!disposed && seq === reqSeq) {
+      if (!disposed && pendingMuts === 0 && snap === mutEpoch && myLoad === loadSeq) {
         empty.hidden = currentEventCount > 0;
         empty.textContent = "Could not load webhook events.";
       }
@@ -171,51 +213,47 @@ export function mount(slot, container, api) {
 
   refreshBtn.addEventListener("click", () => void load(true));
 
-  readAllBtn.addEventListener("click", async () => {
-    const seq = ++reqSeq;
-    const opSeq = ++readAllOpSeq;
-    readAllBtn.disabled = true;
-    try {
-      await api.fetchExt("read", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ all: true }),
-      });
-      if (disposed || seq !== reqSeq) return;
-      await load(true);
-    } catch {
-      // Handled in finally using the latest unread count.
-    } finally {
-      if (!disposed && opSeq === readAllOpSeq) readAllBtn.disabled = currentUnread === 0;
-    }
+  readAllBtn.addEventListener("click", () => {
+    void enqueueMutation(async (myMutId) => {
+      try {
+        await api.fetchExt("read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ all: true }),
+        });
+      } catch {
+        // Re-sync below to reflect authoritative server state.
+      }
+      if (!disposed && myMutId === latestMutId) {
+        await syncAfterMutation(myMutId);
+      }
+    });
   });
 
-  clearBtn.addEventListener("click", async () => {
-    const seq = ++reqSeq;
-    const opSeq = ++clearOpSeq;
-    clearBtn.disabled = true;
-    try {
-      await api.fetchExt("clear", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: "{}",
-      });
-      if (disposed || seq !== reqSeq) return;
-      await load(true);
-    } catch {
-      // Handled in finally using the latest event count.
-    } finally {
-      if (!disposed && opSeq === clearOpSeq) clearBtn.disabled = currentEventCount === 0;
-    }
+  clearBtn.addEventListener("click", () => {
+    void enqueueMutation(async (myMutId) => {
+      try {
+        await api.fetchExt("clear", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+      } catch {
+        // Re-sync below to reflect authoritative server state.
+      }
+      if (!disposed && myMutId === latestMutId) {
+        await syncAfterMutation(myMutId);
+      }
+    });
   });
 
   void load(false);
   return () => {
     disposed = true;
-    reqSeq += 1;
+    mutEpoch += 1;
+    latestMutId += 1;
+    loadSeq += 1;
     renderSeq += 1;
-    readAllOpSeq += 1;
-    clearOpSeq += 1;
     container.replaceChildren();
   };
 }

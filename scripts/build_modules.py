@@ -4,6 +4,7 @@ import argparse
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -49,6 +50,35 @@ _DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", "peers.js
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
 _TAG_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}", re.ASCII)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", re.ASCII)
+_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+
+
+def _is_valid_host(host: str, netloc: str) -> bool:
+    if not host or "%" in host:
+        return False
+    if "[" in netloc or "]" in netloc:
+        if not netloc.startswith("[") or ":" not in host:
+            return False
+        end = netloc.find("]")
+        tail = netloc[end + 1:]
+        if end <= 1 or (tail and (not tail.startswith(":") or not tail[1:].isdigit())):
+            return False
+        try:
+            ipaddress.IPv6Address(host)
+            return True
+        except ValueError:
+            return False
+    if ":" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    candidate = host[:-1] if host.endswith(".") else host
+    if not candidate or len(candidate) > 253 or candidate.endswith("."):
+        return False
+    return all(_HOST_LABEL_RE.fullmatch(label) is not None for label in candidate.split("."))
 
 
 def _no_parent_parts(raw: str | os.PathLike[str], label: str) -> Path:
@@ -92,7 +122,7 @@ def _validate_base_url(base_url: str | None, tag: str | None) -> str:
         raise ValueError("Base URL must use the lowercase https scheme")
     if "@" in parts.netloc or parts.username is not None or parts.password is not None:
         raise ValueError("Base URL must not contain embedded credentials")
-    if not parts.hostname or port == 0:
+    if not parts.hostname or port == 0 or not _is_valid_host(parts.hostname, parts.netloc):
         raise ValueError("Base URL must include a valid host and non-zero port")
     if parts.query or parts.fragment:
         raise ValueError("Base URL must not contain a query string or fragment")

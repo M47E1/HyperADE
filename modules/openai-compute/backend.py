@@ -4,6 +4,7 @@ import hashlib
 from http.client import HTTPException
 import json
 import math
+import re
 import threading
 import time
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
@@ -12,6 +13,7 @@ _MAX_RESP_BYTES = 1 << 20
 _MAX_MODELS = 200
 _DEFAULT_LABEL = "Local / OpenAI API"
 _DEFAULT_TIMEOUT = 5.0
+_UNSET = object()
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -78,12 +80,52 @@ def _read_limited(stream, limit, deadline):
             raise ValueError("response_too_large")
 
 
-def _redact_secret(text, secret):
+def _hex_pat(byte):
+    hi, lo = f"{byte:02x}"
+    hp = f"[{hi}{hi.upper()}]" if hi.isalpha() else hi
+    lp = f"[{lo}{lo.upper()}]" if lo.isalpha() else lo
+    return f"%{hp}{lp}"
+
+
+def _compile_pct_re(secret):
+    if not secret:
+        return None
+    raw = secret.encode("utf-8")
+    if not (1 <= len(raw) <= 4096):
+        return None
+    parts = []
+    for ch in secret:
+        code = ord(ch)
+        if ch == " ":
+            parts.append(r"(?: |\+|%20)")
+        elif 0x21 <= code <= 0x7E:
+            parts.append(f"(?:{re.escape(ch)}|{_hex_pat(code)})")
+        else:
+            pct = "".join(_hex_pat(b) for b in ch.encode("utf-8"))
+            parts.append(f"(?:{re.escape(ch)}|{pct})")
+    try:
+        return re.compile("".join(parts))
+    except re.error:
+        return None
+
+
+def _redact_secret(text, secret, pct_re=_UNSET):
     if not secret or not text:
         return text
     variants = {secret, urlparse.quote(secret, safe=""), urlparse.quote_plus(secret)}
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
+    if "%" in text or (" " in secret and "+" in text):
+        pat = _compile_pct_re(secret) if pct_re is _UNSET else pct_re
+        if pat is not None:
+            text = pat.sub("[REDACTED]", text)
+        else:
+            decoders = (urlparse.unquote, urlparse.unquote_plus) if " " in secret else (urlparse.unquote,)
+            for fn in decoders:
+                unq = fn(text, errors="replace")
+                if secret in unq:
+                    text = unq.replace(secret, "[REDACTED]")
+                    break
     return text
 
 
@@ -103,6 +145,7 @@ def _extract_models(doc, secret):
     if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
         return None
     models, seen = [], set()
+    pct_re = _compile_pct_re(secret) if secret else None
     for entry in doc["data"]:
         if len(models) >= _MAX_MODELS:
             break
@@ -113,7 +156,7 @@ def _extract_models(doc, secret):
             continue
         cleaned = mid.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8").strip()
         if secret and cleaned:
-            cleaned = _redact_secret(cleaned, secret)
+            cleaned = _redact_secret(cleaned, secret, pct_re)
         cleaned = cleaned[:160]
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
@@ -135,16 +178,14 @@ def register_hub(ctx):
     probe_gen = 0
     closed = False
 
-    def _clear_locked():
-        state.update(fp=None, checked=False, online=False, latency_ms=None, models=[], error="")
+    def _clear_locked(fp=None):
+        state.update(fp=fp, checked=False, online=False, latency_ms=None, models=[], error="")
 
     def _snapshot_locked(cfg, valid, fp, *, invalidate=True):
-        nonlocal probe_gen
         label = _clean_label(cfg.get("provider_label"))
         if valid is None:
             if invalidate and state["fp"] is not None:
-                probe_gen += 1
-                _clear_locked()
+                _clear_locked(None)
             return {
                 "configured": False,
                 "label": label,
@@ -158,9 +199,8 @@ def register_hub(ctx):
             }
         _, parts = valid
         same = state["fp"] is not None and fp is not None and state["fp"] == fp
-        if not same and invalidate and state["fp"] is not None:
-            probe_gen += 1
-            _clear_locked()
+        if not same and invalidate:
+            _clear_locked(fp)
         models = list(state["models"]) if same else []
         return {
             "configured": True,
@@ -224,6 +264,8 @@ def register_hub(ctx):
                 snap = _snapshot_locked(cfg, None, None, invalidate=False)
                 snap["error"] = "base_url_not_configured"
                 return 503, snap
+            if state["fp"] != fp:
+                _clear_locked(fp)
             probe_gen += 1
             gen = probe_gen
         base_url, parts = valid

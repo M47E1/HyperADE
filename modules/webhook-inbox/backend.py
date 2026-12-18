@@ -17,6 +17,11 @@ _MAX_REQ_BYTES = 16 << 10
 _RING_CAP = 100
 _SIG_RE = re.compile(r"^sha256=([0-9a-fA-F]{64})\Z")
 _SIG_HEADERS = ("x-hub-signature-256", "x-webhook-signature-256")
+_JSON_ESC_RE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_JSON_ESC_MAP = {
+    '\\"': '"', "\\\\": "\\", "\\/": "/", "\\b": "\b",
+    "\\f": "\f", "\\n": "\n", "\\r": "\r", "\\t": "\t",
+}
 
 
 def _reject_constant(token):
@@ -36,23 +41,97 @@ def _redact_secret(text, secret):
         secret,
         json.dumps(secret, ensure_ascii=True)[1:-1],
         json.dumps(secret, ensure_ascii=False)[1:-1],
+        secret.replace("/", "\\/"),
     }
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
     return text
 
 
+def _decode_json_escapes(text):
+    def _sub(match):
+        tok = match.group(0)
+        if tok.startswith("\\u"):
+            return chr(int(tok[2:], 16))
+        return _JSON_ESC_MAP[tok]
+
+    return _JSON_ESC_RE.sub(_sub, text).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _redact_raw_text(text, secret):
+    if not secret or not text:
+        return text
+    out = _redact_secret(text, secret)
+    if "\\" in out:
+        decoded = _decode_json_escapes(out)
+        if decoded != out:
+            redacted = _redact_secret(decoded, secret)
+            if redacted != decoded:
+                out = redacted
+    return out
+
+
+def _redact_json_value(value, secret):
+    def _clean_str(item):
+        safe = item.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
+        return _redact_raw_text(safe, secret) if secret else safe
+
+    def _check_scalar(item):
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("non_finite_json_number")
+        return item
+
+    if isinstance(value, str):
+        return _clean_str(value)
+    if not isinstance(value, (dict, list)):
+        return _check_scalar(value)
+    root = {} if isinstance(value, dict) else []
+    stack = [(value, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, dict):
+            for k, v in src.items():
+                nk = _clean_str(k) if isinstance(k, str) else k
+                if isinstance(v, str):
+                    dst[nk] = _clean_str(v)
+                elif isinstance(v, dict):
+                    child = {}
+                    dst[nk] = child
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst[nk] = child
+                    stack.append((v, child))
+                else:
+                    dst[nk] = _check_scalar(v)
+        else:
+            for v in src:
+                if isinstance(v, str):
+                    dst.append(_clean_str(v))
+                elif isinstance(v, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst.append(child)
+                    stack.append((v, child))
+                else:
+                    dst.append(_check_scalar(v))
+    return root
+
+
 def _clean_text(value, limit, secret):
     if not isinstance(value, str):
         return ""
     text = value.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
-    text = _redact_secret(text, secret)
+    text = _redact_raw_text(text, secret)
     return " ".join(text.split())[:limit]
 
 
 def _trunc_utf8(text, limit, secret):
     cleaned = text.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
-    cleaned = _redact_secret(cleaned, secret)
+    cleaned = _redact_raw_text(cleaned, secret)
     raw = cleaned.encode("utf-8")
     if len(raw) <= limit:
         return cleaned
@@ -92,11 +171,19 @@ def _verify_signature(headers, raw_body, secret):
 def _summarize(headers, raw_body, secret):
     event = headers.get("x-github-event") or headers.get("x-webhook-event") or ""
     source = headers.get("x-webhook-source") or ""
-    try:
-        doc = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_constant) if raw_body else None
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        doc = None
-    if isinstance(doc, dict):
+    has_json = False
+    doc = None
+    formatted = ""
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_constant)
+            doc = _redact_json_value(parsed, secret)
+            formatted = json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            has_json = False
+        else:
+            has_json = True
+    if has_json and isinstance(doc, dict):
         if not event:
             for key in ("event", "type", "topic"):
                 if isinstance(doc.get(key), str) and doc[key].strip():
@@ -117,9 +204,13 @@ def _summarize(headers, raw_body, secret):
         if not summary:
             keys = [str(k) for k in list(doc.keys())[:6]]
             summary = f"JSON keys: {', '.join(keys)}" if keys else "Empty JSON object"
-        preview = _trunc_utf8(json.dumps(doc, ensure_ascii=False, indent=2), _MAX_PREVIEW_BYTES, secret)
+        preview = _trunc_utf8(formatted, _MAX_PREVIEW_BYTES, secret)
+    elif has_json:
+        summary = " ".join(formatted.split())[:160] or "(empty body)"
+        preview = _trunc_utf8(formatted, _MAX_PREVIEW_BYTES, secret)
     else:
-        text = raw_body.decode("utf-8", errors="replace")
+        text = raw_body.decode("utf-8", errors="replace").replace("\x00", "")
+        text = _redact_raw_text(text, secret)
         summary = " ".join(text.split())[:160] or "(empty body)"
         preview = _trunc_utf8(text, _MAX_PREVIEW_BYTES, secret)
     return (

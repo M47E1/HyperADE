@@ -35,6 +35,7 @@ _JSON_ESC_MAP = {
     '\\"': '"', "\\\\": "\\", "\\/": "/", "\\b": "\b",
     "\\f": "\f", "\\n": "\n", "\\r": "\r", "\\t": "\t",
 }
+_UNSET = object()
 
 
 def _has_ctrl(value):
@@ -122,13 +123,14 @@ def _validate_auth(cfg):
             or lower.startswith(_FORBIDDEN_HEADER_PREFIXES)):
         return None, None, "invalid_auth_header"
     prefix = cfg.get("auth_prefix", _DEFAULT_PREFIX)
-    if (not isinstance(prefix, str) or len(prefix) > 64 or prefix.startswith(" ")
-            or _has_ctrl(prefix) or any(ord(c) > 0xFF for c in prefix)):
+    if not isinstance(prefix, str) or len(prefix) > 64:
         return None, None, "invalid_auth_prefix"
-    value = f"{prefix}{raw_key}"
-    if value != value.strip() or _has_ctrl(value):
-        return None, None, "invalid_api_key"
-    return header, value, ""
+    if prefix:
+        prefix_core = prefix[:-1] if prefix.endswith(" ") else prefix
+        if (not prefix_core or prefix[0].isspace() or prefix_core != prefix_core.strip()
+                or _has_ctrl(prefix) or any(ord(c) > 0xFF or (c.isspace() and c != " ") for c in prefix)):
+            return None, None, "invalid_auth_prefix"
+    return header, f"{prefix}{raw_key}", ""
 
 
 def _clamp_timeout(value):
@@ -154,7 +156,36 @@ def _read_limited(stream, limit, deadline):
     return bytes(buf), truncated
 
 
-def _redact_plain(text, secret):
+def _hex_pat(byte):
+    hi, lo = f"{byte:02x}"
+    hp = f"[{hi}{hi.upper()}]" if hi.isalpha() else hi
+    lp = f"[{lo}{lo.upper()}]" if lo.isalpha() else lo
+    return f"%{hp}{lp}"
+
+
+def _compile_pct_re(secret):
+    if not secret:
+        return None
+    raw = secret.encode("utf-8")
+    if not (1 <= len(raw) <= 4096):
+        return None
+    parts = []
+    for ch in secret:
+        code = ord(ch)
+        if ch == " ":
+            parts.append(r"(?: |\+|%20)")
+        elif 0x21 <= code <= 0x7E:
+            parts.append(f"(?:{re.escape(ch)}|{_hex_pat(code)})")
+        else:
+            pct = "".join(_hex_pat(b) for b in ch.encode("utf-8"))
+            parts.append(f"(?:{re.escape(ch)}|{pct})")
+    try:
+        return re.compile("".join(parts))
+    except re.error:
+        return None
+
+
+def _redact_plain(text, secret, pct_re=_UNSET):
     if not secret or not text:
         return text
     variants = {
@@ -167,6 +198,17 @@ def _redact_plain(text, secret):
     }
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
+    if "%" in text or (" " in secret and "+" in text):
+        pat = _compile_pct_re(secret) if pct_re is _UNSET else pct_re
+        if pat is not None:
+            text = pat.sub("[REDACTED]", text)
+        else:
+            decoders = (urlparse.unquote, urlparse.unquote_plus) if " " in secret else (urlparse.unquote,)
+            for fn in decoders:
+                unq = fn(text, errors="replace")
+                if secret in unq:
+                    text = unq.replace(secret, "[REDACTED]")
+                    break
     return text
 
 
@@ -180,26 +222,33 @@ def _decode_json_escapes(text):
     return _JSON_ESC_RE.sub(_sub, text).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
-def _redact_text(text, secret):
+def _redact_text(text, secret, pct_re=_UNSET):
     if not secret or not text:
         return text
-    out = _redact_plain(text, secret)
+    out = _redact_plain(text, secret, pct_re)
     if "\\" in out:
         decoded = _decode_json_escapes(out)
-        if secret in decoded:
-            out = _redact_plain(decoded, secret)
+        if decoded != out:
+            redacted = _redact_plain(decoded, secret, pct_re)
+            if redacted != decoded:
+                out = redacted
     return out
 
 
-def _redact_json_value(value, secret):
+def _redact_json_value(value, secret, pct_re=_UNSET):
     def _clean_str(item):
         safe = item.encode("utf-8", errors="replace").decode("utf-8")
-        return _redact_plain(safe, secret) if secret else safe
+        return _redact_text(safe, secret, pct_re) if secret else safe
+
+    def _check_scalar(item):
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("non_finite_json_number")
+        return item
 
     if isinstance(value, str):
         return _clean_str(value)
     if not isinstance(value, (dict, list)):
-        return value
+        return _check_scalar(value)
     root = {} if isinstance(value, dict) else []
     stack = [(value, root)]
     while stack:
@@ -218,7 +267,7 @@ def _redact_json_value(value, secret):
                     dst[nk] = child
                     stack.append((v, child))
                 else:
-                    dst[nk] = v
+                    dst[nk] = _check_scalar(v)
         else:
             for v in src:
                 if isinstance(v, str):
@@ -232,7 +281,7 @@ def _redact_json_value(value, secret):
                     dst.append(child)
                     stack.append((v, child))
                 else:
-                    dst.append(v)
+                    dst.append(_check_scalar(v))
     return root
 
 
@@ -250,29 +299,28 @@ def _clean_content_type(raw_header, secret):
     if secret:
         lower_secret = secret.lower()
         lower = _redact_plain(lower, lower_secret)
-        if "%" in lower:
-            unquoted = urlparse.unquote(lower, errors="replace").lower()
-            if lower_secret in unquoted:
-                lower = _redact_plain(unquoted, lower_secret)
+        if "%" in lower or (" " in lower_secret and "+" in lower):
+            for fn in (urlparse.unquote, urlparse.unquote_plus):
+                unquoted = fn(lower, errors="replace").lower()
+                if lower_secret in unquoted:
+                    lower = _redact_plain(unquoted, lower_secret)
+                    break
     return lower[:256]
 
 
-def _preview(raw, secret, was_truncated):
+def _preview(raw, secret, was_truncated, pct_re=_UNSET):
     text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
     if not was_truncated:
         try:
             parsed = json.loads(text, parse_constant=_reject_constant)
-        except (ValueError, RecursionError):
-            parsed = None
-            is_json = False
-        else:
-            is_json = True
-        if is_json:
-            cleaned = _redact_json_value(parsed, secret)
+            cleaned = _redact_json_value(parsed, secret, pct_re)
             formatted = json.dumps(cleaned, ensure_ascii=False, indent=2, allow_nan=False)
-            formatted = _redact_plain(formatted, secret)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            formatted = _redact_plain(formatted, secret, pct_re)
             return _trunc_utf8(formatted, _MAX_RESP_BYTES)
-    redacted = _redact_text(text, secret)
+    redacted = _redact_text(text, secret, pct_re)
     clipped, clipped_trunc = _trunc_utf8(redacted, _MAX_RESP_BYTES)
     return clipped, was_truncated or clipped_trunc
 
@@ -337,6 +385,7 @@ def register_hub(ctx):
         if auth_err:
             return 400, {"error": auth_err, "message": "Configured auth_header, auth_prefix, or api_key is not allowed."}
         secret = cfg.get("api_key") if isinstance(cfg.get("api_key"), str) else ""
+        pct_re = _compile_pct_re(secret) if secret else None
         headers = {
             "Accept": "application/json, text/plain;q=0.9, */*;q=0.5",
             "User-Agent": "HyperADE-API-Connector/0.1",
@@ -371,7 +420,7 @@ def register_hub(ctx):
                 body_bytes, truncated = b"", False
             finally:
                 exc.close()
-            text, truncated = _preview(body_bytes, secret, truncated)
+            text, truncated = _preview(body_bytes, secret, truncated, pct_re)
             if truncated:
                 text += "\n... [truncated at 256 KiB]"
             return 200, {"status": code, "ok": False, "content_type": ctype, "body": text}
@@ -379,7 +428,7 @@ def register_hub(ctx):
             return 502, {"error": "upstream_timeout", "message": "Upstream API request timed out."}
         except (urlerror.URLError, HTTPException, OSError):
             return 502, {"error": "upstream_unreachable", "message": "Could not reach configured API endpoint."}
-        text, truncated = _preview(body_bytes, secret, truncated)
+        text, truncated = _preview(body_bytes, secret, truncated, pct_re)
         if truncated:
             text += "\n... [truncated at 256 KiB]"
         return 200, {"status": status, "ok": 200 <= status < 300, "content_type": ctype, "body": text}

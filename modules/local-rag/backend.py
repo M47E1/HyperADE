@@ -85,10 +85,9 @@ def _clamp_timeout(value):
 
 
 def _redact_text(text):
-    out = _SECRET_RE.sub("[REDACTED]", text)
     if _host_redact is not None:
-        out = _host_redact(out)
-    return out
+        return _host_redact(text)
+    return _SECRET_RE.sub("[REDACTED]", text)
 
 
 def _clean_text(value, secret):
@@ -253,12 +252,13 @@ def register_hub(ctx):
         url, parts = valid
         host = _format_host(parts)
         raw_key = cfg.get("api_key")
-        api_key = (
-            raw_key
-            if isinstance(raw_key, str) and raw_key and raw_key == raw_key.strip()
-            and not any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or ord(c) > 0xFF for c in raw_key)
-            else ""
-        )
+        if raw_key in (None, ""):
+            api_key = ""
+        elif (isinstance(raw_key, str) and raw_key == raw_key.strip()
+              and not any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F or ord(c) > 0xFF for c in raw_key)):
+            api_key = raw_key
+        else:
+            return 400, {"error": "invalid_config", "message": "Configured api_key is invalid."}
         timeout = _clamp_timeout(cfg.get("timeout_sec"))
         headers = {
             "Accept": "application/json",
