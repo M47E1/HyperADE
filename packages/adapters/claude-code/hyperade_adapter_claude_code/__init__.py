@@ -136,9 +136,10 @@ class ClaudeCodeAdapter:
                     cwd = self._workspaces(rows)[req.workspace_id]["path"]
                 except KeyError as exc:
                     raise AdapterError(404, "not_found", "Claude Code workspace not found") from exc
+            history = previous.get("messages", [])
             row = {"id": key, "title": previous.get("title") or title(req.prompt), "cwd": cwd,
-                   "running": True, "updated_at": stamp(), "messages": previous.get("messages", [])[-127:] +
-                   [{"role": "user", "text": req.prompt}]}
+                   "running": True, "updated_at": stamp(), "truncated": previous.get("truncated", False) or len(history) > 127,
+                   "messages": history[-127:] + [{"role": "user", "text": req.prompt}]}
         try:
             argv = self._command(key, resume, req)
             child = start_process_group(self._spawn, argv, cwd=cwd, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)

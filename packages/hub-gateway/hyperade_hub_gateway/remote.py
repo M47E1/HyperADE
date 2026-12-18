@@ -67,6 +67,11 @@ def reply(data, status=200):
     return status, {"Content-Type": JSON, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}, encode_json(data)
 
 
+def adapter_allowlist(adapters):
+    configured = set(adapters)
+    return None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
+
+
 def _bounded(response, limit):
     size = response.length
     if size is not None and (size < 0 or size > limit):
@@ -178,8 +183,7 @@ class RemoteNode:
         self.connected = False
         self._connection_epoch = 0
         self._on_connection_change = on_connection_change
-        configured = set(peer["adapters"])
-        self.allowlist = None if configured in (LEGACY_ADAPTERS, set(ADAPTER_IDS)) else configured
+        self.allowlist = adapter_allowlist(peer["adapters"])
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
         self._idle, self._active, self.stopped = [], set(), Event()

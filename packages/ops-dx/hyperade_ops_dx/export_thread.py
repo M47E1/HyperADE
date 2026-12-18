@@ -9,13 +9,17 @@ from string import Template
 from hyperade_adapter_base.blocks import redact as redact_credentials
 
 _ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/api/nodes/[^/\s]+/artifacts/[^/\s]+/[^\s<>"')\]]+""")
-_HOME = re.compile(r'(?i)(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+[^/\\\r\n"<>:]+(?=[/\\]|$)')
-_PEM = re.compile(r"-----BEGIN [ A-Z0-9-]*PRIVATE KEY-----.*?(?:-----END [ A-Z0-9-]*PRIVATE KEY-----|\Z)", re.I | re.S)
+_NAME = r"""(?:[^\s/\\'"<>:|;&]|'(?=\w))+"""
+_HOME = re.compile(
+    rf"""(?i)(?<![/\\])(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+{_NAME}(?:(?:[ \t]+{_NAME})+(?=[/\\'"]))?"""
+)
+_PEM = re.compile(r"-----BEGIN [ A-Z0-9-]{0,64}PRIVATE KEY-----.*?(?:-----END [ A-Z0-9-]{0,64}PRIVATE KEY-----|\Z)", re.I | re.S)
 _SECRET = re.compile(
     r"""(?aix)
     \bauthorization[ \t]*:[^\r\n]+
-    | \b[\w-]+_(?:key|token|secret|password)[ \t]*=[ \t]*
-      (?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|(?:bearer[ \t]+)?[^\s;]+)
+    | (?<![\w-])(?:[\w-]+_(?:key|token|secret|password)|hyperade_session)[ \t]*=[ \t]*
+      (?:"(?:\\[^\r\n]?|[^"\\\r\n])*"?|'(?:\\[^\r\n]?|[^'\\\r\n])*'?|(?:bearer[ \t]+)?[^\s;]+)
+    | [?&]ticket=[^\s&#"']+
     | \bbearer[ \t]+[^\s,'";]+
     | \b(?:sk-|gh[po]_|github_pat_|AIza|xoxb-)[\w.+/=-]+
     """
@@ -28,7 +32,7 @@ def _redact(text):
     for key in ("HOME", "USERPROFILE"):
         prefix = os.environ.get(key, "").rstrip("/\\")
         if prefix:
-            pattern = r"[/\\]+".join(map(re.escape, re.split(r"[/\\]", prefix)))
+            pattern = r"(?<![/\\])" + r"[/\\]+".join(map(re.escape, re.split(r"[/\\]+", prefix)))
             flags = re.I if os.name == "nt" or re.match(r"^[A-Za-z]:", prefix) else 0
             text = re.sub(pattern + r"(?![\w.-])", "~", text, flags=flags)
     return _HOME.sub("~", text)
@@ -47,8 +51,9 @@ def export_thread(thread, format, redact=True):
         if redact:
             value = _redact(value)
         if format == "markdown":
-            # Preserve ordinary formatting without allowing embedded resources.
-            return escape(value, quote=False).replace("![", "&#33;&#91;")
+            # Break inline links, references and their definitions, not the label text.
+            text = escape(value, quote=False).replace("![", "&#33;&#91;").replace("://", "&#58;//")
+            return re.sub(r"\](?=[(:\[])", "&#93;", text)
         return value
 
     title = show(thread.get("title") or thread.get("id") or "Thread")

@@ -8,6 +8,8 @@ from pathlib import Path
 from threading import Lock
 from time import time
 
+from . import search
+
 _MIGRATIONS = (
     (
         """CREATE TABLE tasks (
@@ -78,6 +80,20 @@ _MIGRATIONS = (
             turn TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, seq INTEGER NOT NULL
         )""",
     ),
+    (
+        "ALTER TABLE search_threads ADD COLUMN metadata_version INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE search_workspaces ADD COLUMN read_version INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE messages_index ADD COLUMN ahead INTEGER NOT NULL DEFAULT 0",
+        # Rebuild the derived index after removing old artifact grants.
+        "DROP TRIGGER IF EXISTS messages_ai",
+        "DROP TRIGGER IF EXISTS messages_ad",
+        "DROP TRIGGER IF EXISTS messages_au",
+        *(f"UPDATE {table} SET {column}=strip_artifacts({column}) WHERE {column} LIKE '%/artifacts/%'"
+          for table, column in (("messages_index", "body"), ("search_fragments", "body"),
+                                ("search_threads", "title"), ("search_threads", "workspace_name"),
+                                ("search_workspaces", "name"), ("tasks", "title"),
+                                ("events", "payload_json"), ("outbox", "payload_json"))),
+    ),
 )
 
 
@@ -109,6 +125,7 @@ def _private_file(path):
 
 
 def _migrate(db):
+    db.create_function("strip_artifacts", 1, search.strip_artifacts)
     db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
     current = db.execute("SELECT coalesce(max(version), 0) FROM schema_version").fetchone()[0]
@@ -124,6 +141,8 @@ def _migrate(db):
 def _configure_search(db):
     # Keep the ordinary table authoritative if a database moves between SQLite builds.
     available = any(row[0] == "fts5" for row in db.execute("PRAGMA module_list"))
+    if available:
+        db.create_function("fts_text", 1, search.fts_text)
     installed = db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone()
     if available == bool(installed):
         return
@@ -131,10 +150,13 @@ def _configure_search(db):
         for name in ("messages_ai", "messages_ad", "messages_au"):
             db.execute("DROP TRIGGER " + name)
         return
-    db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
-                  USING fts5(body, content='messages_index', content_rowid='id', tokenize='unicode61')""")
-    insert = "INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);"
-    delete = "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, old.body);"
+    db.execute("DROP TABLE IF EXISTS messages_fts")
+    db.execute("""CREATE VIEW IF NOT EXISTS search_content AS
+                  SELECT id, fts_text(body) AS body FROM messages_index""")
+    db.execute("""CREATE VIRTUAL TABLE messages_fts
+                  USING fts5(body, content='search_content', content_rowid='id', tokenize='unicode61')""")
+    insert = "INSERT INTO messages_fts(rowid, body) VALUES (new.id, fts_text(new.body));"
+    delete = "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, fts_text(old.body));"
     db.execute(f"CREATE TRIGGER messages_ai AFTER INSERT ON messages_index BEGIN {insert} END")
     db.execute(f"CREATE TRIGGER messages_ad AFTER DELETE ON messages_index BEGIN {delete} END")
     db.execute(f"CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages_index BEGIN {delete} {insert} END")

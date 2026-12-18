@@ -5,6 +5,7 @@ import json
 from time import time
 
 from . import tasks
+from .search import stream_grant, strip_artifacts
 
 MAX_EVENTS = 50_000
 MAX_AGE = 7 * 86400
@@ -40,7 +41,7 @@ def reset(db, minimum):
 
 
 def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, approving=()):
-    """Commit the exact SSE body, task projection and optional notification together."""
+    """Commit the SSE body, task projection and notification without persisting artifact grants."""
     now = time() if now is None else now
     if raw is None:
         raw = json.dumps({k: v for k, v in event.items() if k != "seq"},
@@ -52,6 +53,11 @@ def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, appr
         origin = hashlib.sha256(f"{event['seq']}:{raw}".encode()).digest()
         if db.execute("SELECT 1 FROM events WHERE origin=?", (origin,)).fetchone():
             return None
+    safe = strip_artifacts(raw)
+    if grant := stream_grant(event):
+        safe = safe.replace(grant[0], "[attachment]")
+    if safe != raw:
+        raw, event = safe, json.loads(safe)
     seq = db.execute("""INSERT INTO events(ts, node_id, adapter_id, thread_id, type, payload_json, local_only, origin)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                      (now, event.get("node_id"), event.get("adapter_id"), event.get("thread_id"),

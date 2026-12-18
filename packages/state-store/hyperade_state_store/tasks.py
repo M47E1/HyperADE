@@ -4,6 +4,8 @@ import json
 import logging
 from time import time
 
+from .search import strip_artifacts
+
 _ALLOWED = {
     "IDLE": {"RUNNING"},
     "RUNNING": {"WAITING_APPROVAL", "DONE", "ABORTED"},
@@ -88,6 +90,7 @@ def _approval_id(payload):
 def _metadata(db, task_id, payload):
     fields = [_text(payload, k) for k in ("workspace_id", "worktree_branch", "title")]
     if any(fields):
+        fields = [strip_artifacts(value) if value else None for value in fields]
         db.execute("""UPDATE tasks SET workspace_id=coalesce(?, workspace_id),
                       worktree_branch=coalesce(?, worktree_branch), title=coalesce(?, title) WHERE id=?""",
                    (*fields, task_id))

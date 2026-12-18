@@ -328,12 +328,28 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
                             b"x" * (620 << 10) + b"\n" + ndjson(assistant("long", "m", "Tail")))
         with patch("hyperade_adapter_claude_code._projection.monotonic", return_value=10) as clock:
             self.assertEqual(adapter.get_thread("long")["title"], "First prompt")
+            self.assertTrue(adapter.get_thread("long")["truncated"])
             self.assertEqual(adapter.get_thread("long")["messages"][-1]["text"], "Tail")
             with session.open("ab") as out:
                 out.write(ndjson(assistant("long", "next", "Appended")))
             self.assertEqual(adapter.get_thread("long")["messages"][-1]["text"], "Tail")
             clock.return_value = 13
             self.assertEqual(adapter.get_thread("long")["messages"][-1]["text"], "Appended")
+
+    def test_projection_marks_only_clipped_histories_including_on_resume(self):
+        adapter, root, _ = self.make_fixture()
+        project = root / "projects" / "sample"
+        project.mkdir(parents=True)
+        for size in (128, 129):
+            (project / f"{size}.jsonl").write_bytes(b"".join(
+                ndjson({"type": "user", "message": {"content": str(i)}}) for i in range(size)))
+        self.assertFalse(adapter.get_thread("128").get("truncated"))
+        detail = adapter.get_thread("129")
+        self.assertTrue(detail["truncated"])
+        self.assertEqual(len(detail["messages"]), 128)
+        adapter.start_turn(TurnRequest(prompt="continue", thread_id="128"))
+        self.events_through(adapter, "turn.completed")
+        self.assertTrue(adapter.get_thread("128")["truncated"])
 
     def test_sampling_gap_never_joins_unrelated_replies(self):
         adapter, root, _ = self.make_fixture()

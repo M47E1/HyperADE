@@ -7,10 +7,36 @@ from collections import Counter
 from itertools import groupby
 
 logger = logging.getLogger(__name__)
+_ARTIFACT = re.compile(
+    r"""(?i)(?:https?://[^/\s"\\]+)?/api/nodes/[^/\s"\\]+/artifacts/[^/\s"\\]+/(?:\[attachment\]|[^\s<>"'\\)\]]+)"""
+    r"|\[attachment\][0-9a-f]{32}"
+)
+_GRANT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}_[0-9a-f]{32}\b")
+_CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
 _KEY = "node_id=? AND adapter_id=? AND thread_id=?"
 _PUT = """INSERT INTO messages_index(thread, slot, body, seq) VALUES (?, ?, ?, ?)
           ON CONFLICT(thread, slot) DO UPDATE SET body=excluded.body, seq=excluded.seq
           WHERE body != excluded.body"""
+
+
+def strip_artifacts(text):
+    return _ARTIFACT.sub("[attachment]", text) if "/" in text or "[attachment]" in text else text
+
+
+def stream_grant(event):
+    """A frame boundary can fall between an artifact path and its grant."""
+    payload = event.get("payload")
+    if isinstance(payload, dict) and event["type"] == "turn.block":
+        payload = payload.get("block")
+    if isinstance(payload, dict):
+        text = payload.get("delta") or payload.get("text")
+        if isinstance(text, str):
+            return _GRANT.match(text)
+
+
+def fts_text(text):
+    # Split adjoining Han and Latin tokens with ASCII unit separators (31) in FTS only.
+    return text if text.isascii() else _CJK.sub(r"\037\g<0>\037", text)
 
 
 def update(store, project, *args):
@@ -18,13 +44,23 @@ def update(store, project, *args):
     try:
         with store.transaction() as db:
             project(db, *args)
-    except sqlite3.Error:
+    except (sqlite3.Error, TypeError, ValueError, AttributeError, KeyError):
         logger.warning("Could not update the search index")
+
+
+def valid_rows(rows):
+    return isinstance(rows, list) and all(isinstance(row, dict) for row in rows)
+
+
+def valid_detail(data):
+    return (isinstance(data, dict) and valid_rows(data.get("messages", []))
+            and valid_rows(data.get("pending_approvals") or [])
+            and all(valid_rows(m.get("blocks") or []) for m in data.get("messages", [])))
 
 
 def _text(row, field):
     value = row.get(field)
-    return value if isinstance(value, str) else ""
+    return strip_artifacts(value) if isinstance(value, str) else ""
 
 
 def _workspace_key(value):
@@ -40,15 +76,20 @@ def _header(db, thread, title, workspace, name):
     db.execute(_PUT, (thread, "meta", "\n".join(filter(None, (title, name))), 0))
 
 
-def index_workspaces(db, node, adapter, workspaces):
+def index_workspaces(db, node, adapter, workspaces, version=0):
     for ws in workspaces:
         name = _text(ws, "name")
         for value in {_text(ws, "id"), _text(ws, "path")} - {""}:
             key = node, adapter, _workspace_key(value)
-            db.execute("INSERT OR REPLACE INTO search_workspaces VALUES (?, ?, ?, ?)", (*key, name))
+            changed = db.execute("""INSERT INTO search_workspaces VALUES (?, ?, ?, ?, ?)
+                                    ON CONFLICT DO UPDATE SET name=excluded.name, read_version=excluded.read_version
+                                    WHERE read_version<=excluded.read_version""", (*key, name, version))
+            if not changed.rowcount:
+                continue
             for row in db.execute("""SELECT id, title FROM search_threads
-                                     WHERE node_id=? AND adapter_id=? AND workspace_id=? AND workspace_name IS NOT ?""",
-                                  (*key, name)).fetchall():
+                                     WHERE node_id=? AND adapter_id=? AND workspace_id=? AND workspace_name IS NOT ?
+                                     AND (workspace_name IS NULL OR metadata_version<=?)""",
+                                  (*key, name, version)).fetchall():
                 _header(db, row["id"], row["title"], key[2], name)
 
 
@@ -92,7 +133,9 @@ def _merge(db, old, current):
         db.execute(_PUT, (dst, slot, body, item["seq"]))
     if not current["title"] and old["title"]:
         _header(db, dst, old["title"], old["workspace_id"], old["workspace_name"])
-    db.execute("UPDATE search_threads SET read_version=max(read_version, ?) WHERE id=?", (old["read_version"], dst))
+    db.execute("""UPDATE search_threads SET read_version=max(read_version, ?),
+                  metadata_version=max(metadata_version, ?) WHERE id=?""",
+               (old["read_version"], old["metadata_version"], dst))
     db.execute("DELETE FROM search_threads WHERE id=?", (src,))
 
 
@@ -115,29 +158,30 @@ def _thread(db, key, fields, version=None):
         db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id) VALUES (?, ?, ?)", key)
         row = db.execute("SELECT * FROM search_threads WHERE " + _KEY, key).fetchone()
     thread = row["id"]
-    if version is not None:
-        if row["read_version"] > version:
-            return None
-        db.execute("UPDATE search_threads SET read_version=? WHERE id=?", (version, thread))
     if not fields.keys() & {"title", "workspace_id", "workspace_name"}:
         return row
+    if version is not None:
+        if row["metadata_version"] > version:
+            return row
+        db.execute("UPDATE search_threads SET metadata_version=? WHERE id=?", (version, thread))
     title = _text(fields, "title") if "title" in fields else row["title"]
     workspace = _workspace_key(_text(fields, "workspace_id")) if "workspace_id" in fields else row["workspace_id"]
     name = _text(fields, "workspace_name")
-    if workspace and not name:
-        ws = db.execute("SELECT name FROM search_workspaces WHERE node_id=? AND adapter_id=? AND workspace_id=?",
-                        (*key[:2], workspace)).fetchone()
-        if ws:
-            name = ws[0]
     if not name and workspace == row["workspace_id"]:
         name = row["workspace_name"]
+    if workspace:
+        ws = db.execute("SELECT name, read_version FROM search_workspaces WHERE node_id=? AND adapter_id=? AND workspace_id=?",
+                        (*key[:2], workspace)).fetchone()
+        if ws and (not name or version is not None and ws["read_version"] > version):
+            name = ws["name"]
     _header(db, thread, title, workspace, name)
     return row
 
 
-def index_list(db, node, adapter, rows):
+def index_list(db, node, adapter, rows, version=None):
     for row in rows:
-        index_thread(db, node, adapter, row)
+        if tid := _text(row, "id"):
+            _thread(db, (node, adapter, tid), row, version)
 
 
 def _snapshot(messages, turn):
@@ -152,20 +196,24 @@ def _snapshot(messages, turn):
         blocks = message.get("blocks") or []
         text = ""
         if role in ("user", "assistant"):
-            text = _text(message, "text") or "".join(_text(b, "text") for b in blocks if b.get("kind") == "text")
-        tools = [b for b in blocks if b.get("kind") == "tool_call" and _text(b, "summary")]
+            text = _text(message, "text") or strip_artifacts(
+                "".join(_text(b, "text") for b in blocks if b.get("kind") == "text"))
+        tools = [(_text(b, "call_id"), summary) for b in blocks
+                 if b.get("kind") == "tool_call" and (summary := _text(b, "summary"))]
         if i < start:
-            if body := "\n".join(filter(None, (text, *(b["summary"] for b in tools)))):
-                pending[str(i)] = body
+            # Match live reply and tool slots independently, including on a partial read.
+            for body in (text, *(summary for _, summary in tools)):
+                if body:
+                    pending[str(len(pending))] = body
             continue
         if role == "user" and text:
             pending["user:" + turn] = text
         elif text and not (blocks and re.fullmatch(r"[\w ]+ × \d+(?: · [\w ]+ × \d+)*", text)):
             reply.append(text)  # Don't splice block-count placeholders into the stream.
-        for b in tools:
-            pending[f"tool:{turn}:{_text(b, 'call_id')}"] = b["summary"]
+        for call_id, summary in tools:
+            pending[f"tool:{turn}:{call_id}"] = summary
     if reply:
-        pending["reply:" + turn] = "".join(reply)
+        pending["reply:" + turn] = strip_artifacts("".join(reply))
     return pending
 
 
@@ -173,28 +221,37 @@ def index_thread(db, node, adapter, detail, since=None, version=None):
     tid = _text(detail, "id")
     if not tid:
         return
-    row = _thread(db, (node, adapter, tid), detail, since if version is None else version)
-    if not row or "messages" not in detail:
-        return  # A list item refreshes metadata only.
+    version = since if version is None else version
+    row = _thread(db, (node, adapter, tid), detail, version)
+    if "messages" not in detail:
+        return
     thread = row["id"]
+    if version is not None:
+        if row["read_version"] > version:
+            return
+        db.execute("UPDATE search_threads SET read_version=? WHERE id=?", (version, thread))
     flush(db)
     turn = row["active_turn"] if detail.get("running") else None
     pending = _snapshot(detail["messages"], turn)
-    existing = db.execute("""SELECT slot, body, seq FROM messages_index
+    existing = db.execute("""SELECT slot, body, seq, ahead FROM messages_index
                              WHERE thread=? AND slot!='meta'""", (thread,)).fetchall()
+    reply = "reply:" + turn if turn is not None else None
+    observed = 0
     truncated = detail.get("truncated")
     # A read can already contain a live frame that raced it. A truncated suffix
     # has no absolute offsets, so match all retained occurrences in that case.
     retained = Counter()
     obsolete = []
-    for slot, body, seq in existing:
+    for slot, body, seq, ahead in existing:
+        if slot == reply and pending.get(slot, "").startswith(body):
+            observed = len(body) - ahead
         newer = since is not None and seq > since
         if newer or truncated:
             retained[body] += 1
             if not slot.isdigit() and (newer or not pending.get(slot, "").startswith(body)):
                 pending.pop(slot, None)
             continue
-        if turn is not None and slot == "reply:" + turn and body.startswith(pending.get(slot, "")):
+        if slot == reply and body.startswith(pending.get(slot, "")):
             pending.pop(slot, None)
         elif slot not in pending:
             if turn is not None and (slot == "user:" + turn or slot.startswith(f"tool:{turn}:")):
@@ -214,6 +271,10 @@ def index_thread(db, node, adapter, detail, since=None, version=None):
                 pending[f"partial:{len(existing)}:{slot}"] = pending.pop(slot)
     db.executemany("DELETE FROM messages_index WHERE thread=? AND slot=?", obsolete)
     db.executemany(_PUT, ((thread, slot, body, 0) for slot, body in pending.items()))
+    if reply in pending:
+        # Detail may see a suffix before its SSE frames reach the Hub.
+        db.execute("UPDATE messages_index SET ahead=? WHERE thread=? AND slot=?",
+                   (len(pending[reply]) - observed, thread, reply))
 
 
 def flush(db):
@@ -223,40 +284,56 @@ def flush(db):
         return
     for (thread, turn), frames in groupby(rows, lambda r: (r["thread"], r["turn"])):
         slot = "reply:" + turn
-        previous = db.execute("SELECT body, echo FROM messages_index WHERE thread=? AND slot=?",
+        previous = db.execute("SELECT body, echo, ahead FROM messages_index WHERE thread=? AND slot=?",
                               (thread, slot)).fetchone()
-        body, echo = previous or ("", None)
+        body, echo, ahead = previous or ("", None, 0)
+        observed = len(body) - ahead
         parts = [body]
         # Adapters emit a rich block followed by its legacy delta. Remember the
         # unmatched suffix across checkpoints: the last block may have been clipped.
-        mirror = body[-echo:] if echo else ""
+        mirror = body[observed - echo:observed] if echo else ""
         for frame in frames:
             kind, text = frame["kind"], frame["body"]
             if kind == "turn.block":
-                if echo is not None or "".join(parts) != text:
-                    parts.append(text)
+                repeated = echo is None and "".join(parts) == text
                 mirror, echo = text, len(text)
+                if repeated:
+                    observed = len(body)
+                    continue
             elif kind == "turn.delta":
-                parts.append(text.removeprefix(mirror))
+                text = text.removeprefix(mirror)
                 mirror = ""
                 if echo:
                     echo = 0
             else:
-                parts, echo = [text], None
-        db.execute(_PUT, (thread, slot, "".join(parts), frame["seq"]))
-        db.execute("UPDATE messages_index SET echo=?, seq=? WHERE thread=? AND slot=?",
-                   (echo, frame["seq"], thread, slot))
+                parts, echo, mirror, observed = [text], None, "", len(body)
+                continue
+            if observed < len(body):
+                if body.startswith(text, observed):
+                    observed += len(text)
+                    continue
+                # The first snapshot can include history from before we subscribed.
+                offset = body.rfind(text, observed) if observed == 0 else -1
+                if offset >= 0:
+                    observed = offset + len(text)
+                    continue
+                text = text.removeprefix(body[observed:])
+                observed = len(body)
+            parts.append(text)
+        db.execute(_PUT, (thread, slot, strip_artifacts("".join(parts)), frame["seq"]))
+        db.execute("UPDATE messages_index SET echo=?, ahead=?, seq=? WHERE thread=? AND slot=?",
+                   (echo, len(body) - observed, frame["seq"], thread, slot))
     db.execute("DELETE FROM search_fragments")
 
 
-def index_event(db, event, seq):
+def index_event(db, event, seq, version=None):
     kind, payload = event["type"], event.get("payload", {})
     if kind not in ("thread.updated", "turn.started", "turn.delta", "turn.block", "turn.completed"):
         return
     key = tuple(_text(event, k) for k in ("node_id", "adapter_id", "thread_id"))
     if not all(key) or not isinstance(payload, dict):
         return
-    row = _thread(db, key, payload)
+    row = _thread(db, key, payload, version)
     thread = row["id"]
     if kind == "thread.updated":
         return
@@ -264,6 +341,8 @@ def index_event(db, event, seq):
     if kind == "turn.started":
         turn = turn or _text(payload, "request_id") or f"seq:{seq}"
         _set_turn(db, row, turn)
+        if version is not None:
+            db.execute("UPDATE search_threads SET read_version=max(read_version, ?) WHERE id=?", (version, thread))
         if prompt := _text(payload, "prompt"):
             db.execute(_PUT, (thread, "user:" + turn, prompt, seq))
         return
@@ -286,6 +365,7 @@ def index_event(db, event, seq):
     else:
         text = _text(payload, "text")
     if text:
+        text = _GRANT.sub("[attachment]", text)
         db.execute("INSERT INTO search_fragments VALUES (?, ?, ?, ?, ?)", (thread, turn, kind, text, seq))
 
 
@@ -296,30 +376,42 @@ def query(db, q, *, node_id=None, adapter_id=None, limit=30, nodes=None):
     flush(db)
     # One quoted FTS phrase, never a user-supplied expression. unicode61 treats
     # whole CJK runs as tokens, so use literal substring matching for those.
-    fts = not re.search(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]", q) and db.execute(
+    fts = not _CJK.search(q) and db.execute(
         "SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone()
     if fts:
         source = "messages_fts JOIN messages_index m ON m.id=messages_fts.rowid"
         where = "messages_fts MATCH ?"
         params = ['"' + q.replace('"', '""') + '"']
-        snippet = "snippet(messages_fts, 0, '', '', ' … ', 18)"
+        # Locate the actual FTS hit even when punctuation or diacritics differ.
+        # Strip the inserted token separators before measuring the original offset.
+        position = "instr(replace(highlight(messages_fts, 0, char(1), ''), char(31), ''), char(1))"
         order = "messages_fts.rowid"
     else:
         source = "messages_index m"
         where = "m.body LIKE ? ESCAPE '!'"
-        params = ["%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"]
-        snippet = "substr(m.body, max(1, instr(lower(m.body), lower(?)) - 60), 240)"
-        params.insert(0, q)
+        params = [q, "%" + q.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"]
+        position = "instr(lower(m.body), lower(?))"
         order = "m.id"
     for field, value in (("node_id", node_id), ("adapter_id", adapter_id)):
         if value:
             where += f" AND t.{field}=?"
             params.append(value)
     if nodes is not None:
-        where += " AND t.node_id IN (" + ",".join("?" for _ in nodes) + ")"
-        params.extend(nodes)
+        permitted = []
+        for node, adapters in nodes.items():
+            if adapters is None:
+                permitted.append("t.node_id=?")
+                params.append(node)
+            elif adapters:
+                marks = ",".join("?" for _ in adapters)
+                permitted.append(f"(t.node_id=? AND t.adapter_id IN ({marks}))")
+                params.extend((node, *adapters))
+        if not permitted:
+            return []
+        where += " AND (" + " OR ".join(permitted) + ")"
+    margin = max(0, (240 - len(q)) // 2)
     rows = db.execute(f"""SELECT t.node_id, t.adapter_id, t.thread_id, t.title, t.workspace_name,
-                                 substr({snippet}, 1, 240) AS snippet
+                                 substr(m.body, max(1, min(length(m.body)-239, {position} - {margin})), 240) AS snippet
                           FROM {source} JOIN search_threads t ON t.id=m.thread
                           WHERE {where} ORDER BY {order} DESC LIMIT ?""", (*params, limit))
     return [dict(row) for row in rows]

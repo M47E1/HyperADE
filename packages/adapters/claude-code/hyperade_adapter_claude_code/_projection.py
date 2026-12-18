@@ -67,7 +67,7 @@ def workspace(path):
     return {"id": key, "name": Path(path).name or path, "path": path}
 def session(path, *, detail=True):
     modified, lines = sample_lines(path, 64 << 10, 448 << 10)
-    name, cwd, messages = None, None, deque(maxlen=128)
+    name, cwd, messages = None, None, deque(maxlen=129)
     reply, answer = Reply(), ""
     for raw in lines:
         if not detail and name and cwd:
@@ -109,7 +109,7 @@ def session(path, *, detail=True):
     if reply:
         messages.append(reply.message(answer))
     item = dict(id=path.stem, title=name or title(""), running=False, updated_at=stamp(modified), cwd=cwd)
-    return dict(item, messages=list(messages)) if detail else item
+    return dict(item, messages=list(messages)[-128:], truncated=None in lines or len(messages) > 128) if detail else item
 
 class Projection(TranscriptIndex):
     def read(self, thread_id=None):

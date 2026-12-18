@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,36 @@ def steps(page):
 
 
 class ExportTests(unittest.TestCase):
+    def test_clipped_secrets_session_cookie_and_browser_tickets(self):
+        title = ('Deploy DB_PASSWORD="first second ' + "x" * 80)[:80]
+        body = "\n".join(["APP_SECRET='open quoted secret", "still visible",
+                          "hyperade_session=sessionvalue; Path=/", "https://unit.test/?ticket=firstticket&x=1",
+                          "https://unit.test/?x=1&ticket=otherticket"])
+        thread = {"title": title, "messages": [{"role": "user", "text": body}]}
+        for fmt in ("markdown", "html"):
+            clean = export_thread(thread, fmt)
+            raw = export_thread(thread, fmt, redact=False)
+            for value in ("first second", "quoted secret", "sessionvalue", "firstticket", "otherticket"):
+                self.assertNotIn(value, clean)
+                self.assertIn(value, raw)
+            self.assertIn("still visible", clean)
+
+    def test_home_at_quote_space_and_line_boundaries(self):
+        win = "\\".join(("C:", "Users", "RemoteName"))
+        unix = "/".join(("/home", "alice"))
+        text = f'cwd="{win}"\ncd "{unix}"\ncd {unix} && ls /tmp\ncd {unix}\nnext'
+        text += f"\ncd '{win} Cooper'\ncd {unix}O'Connor"
+        thread = {"messages": [{"role": "user", "text": text}]}
+        self.assertEqual(steps(export_thread(thread, "html"))[0][1],
+                         'cwd="~"\ncd "~"\ncd ~ && ls /tmp\ncd ~\nnext\ncd \'~\'\ncd ~')
+
+    def test_separator_runs_do_not_restart_a_greedy_match(self):
+        text = "/" * 8000 + "\n" + "\\" * 8000 + "\n" + "x-" * 8000 + "-----BEGIN " * 800
+        start = perf_counter()
+        md = export_thread({"messages": [{"role": "user", "text": text}]}, "markdown")
+        self.assertLess(perf_counter() - start, 0.25)
+        self.assertIn(text, md)
+
     @patch.dict(os.environ, HOME="/profiles/example", USERPROFILE=r"D:\Test Profiles\Example")
     def test_default_redaction_in_both_formats_and_explicit_opt_out(self):
         secrets = [
@@ -72,10 +103,13 @@ class ExportTests(unittest.TestCase):
 
     def test_markdown_preserves_text_but_not_embedded_images_or_html(self):
         attack = '![alt](https://unit.test/a) ![ref][id] <img src="x"> <script>alert(1)</script>'
+        attack += '\n[plain](https://unit.test) [label][id] [id][]\n[id]: https://unit.test'
         for redact in (True, False):
             md = export_thread({"title": attack, "messages": [{"role": "user", "text": attack}]},
                                "markdown", redact)
-            self.assertNotRegex(md, r"!\[|<img|<script")
+            self.assertNotRegex(md, r"!\[|<img|<script|\][(:\[]|https?://")
+            self.assertIn("plain", md)
+            self.assertIn("label", md)
             self.assertEqual(md.count("&lt;img"), 2)
             self.assertIn("alt", md)
 

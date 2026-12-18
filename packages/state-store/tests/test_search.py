@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_state_store import search
+from hyperade_state_store import events, search
 from hyperade_state_store.db import _MIGRATIONS, _migrate
 
 
@@ -62,6 +62,115 @@ class SearchTests(unittest.TestCase):
             search.index_event(db, dict(node_id="desk", adapter_id="codex", thread_id="t",
                                         type="turn.delta", payload=dict(text="house")), 2)
             self.assertEqual(len(search.query(db, "lighthouse")), 1)
+
+    def test_v5_index_rebuilt_without_capabilities_and_with_script_boundaries(self):
+        db = self.legacy_store(5)
+        with db:
+            db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id) VALUES ('desk','codex','t')")
+            db.execute("INSERT INTO messages_index(thread, slot, body) VALUES (1, '0', ?)",
+                       ("使用Codex查看 /api/nodes/desk/artifacts/file/oldgrant",))
+        with db:
+            _migrate(db)
+            self.assertFalse(search.query(db, "oldgrant"))
+            self.assertEqual(search.query(db, "Codex")[0]["snippet"], "使用Codex查看 [attachment]")
+
+    def test_capabilities_stripped_before_snapshot_stream_and_tool_dedup(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+        url = "https://unit.test/api/nodes/desk/artifacts/html/desk_"
+        first, second = url + "a" * 32, url + "b" * 32
+        for kind, payload in [
+            ("started", dict(prompt="inspect " + first)),
+            ("delta", dict(delta="reply " + first)),
+            ("block", dict(block=dict(kind="tool_call", call_id="tool", summary="preview " + first))),
+        ]:
+            event = dict(key, type="turn." + kind, payload=dict(turn_id="run", **payload))
+            search.index_event(db, event, events.append(db, event))
+        self.assertNotIn("desk_" + "a" * 32, "\n".join(db.iterdump()))
+        detail = dict(id="t", title="title " + second, workspace_name="area " + second, truncated=True,
+                      messages=[dict(role="user", text="inspect " + second),
+                                dict(role="assistant", text="reply " + second,
+                                     blocks=[dict(kind="tool_call", summary="preview " + second)])])
+        search.index_thread(db, "desk", "codex", detail)
+        for term in ("inspect", "reply", "preview", "title", "area"):
+            hit, = search.query(db, term)
+            self.assertIn("[attachment]", hit["snippet"])
+            self.assertNotIn("desk_", str(hit))
+        self.assertFalse(search.query(db, "artifacts"))
+        self.assertNotIn("desk_" + "b" * 32, "\n".join(db.iterdump()))
+
+    def test_attachment_grant_split_across_frames(self):
+        path = "/api/nodes/desk/artifacts/file/"
+        for offset in (0, len("desk_")):
+            db = self.database()
+            grant = "desk_" + "a" * 32
+            for chunk in ("report " + path + grant[:offset], grant[offset:]):
+                event = dict(node_id="desk", adapter_id="codex", thread_id="t",
+                             type="turn.delta", payload=dict(delta=chunk))
+                search.index_event(db, event, events.append(db, event))
+                search.flush(db)
+            self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment]")
+            self.assertNotIn(grant, "\n".join(db.iterdump()))
+
+    def test_newer_metadata_does_not_prevent_older_detail_from_filling_the_body(self):
+        db = self.database()
+        key = db, "desk", "codex"
+        search.index_list(*key, [dict(id="t", title="newtitle", workspace_id="ws", workspace_name="latest")], version=4)
+        search.index_workspaces(*key, [dict(id="ws", name="oldname")], version=2)
+        search.index_list(*key, [dict(id="t", title="newtitle")], version=4)
+        self.assertTrue(search.query(db, "latest"))
+        search.index_workspaces(*key, [dict(id="ws", name="newname")], version=5)
+        search.index_workspaces(*key, [dict(id="ws", name="stale")], version=2)
+        search.index_list(*key, [dict(id="t", title="stale", workspace_name="stale")], version=3)
+        search.index_thread(*key, dict(id="t", title="stale", messages=[dict(role="user", text="body")]), version=1)
+        hit, = search.query(db, "body")
+        self.assertEqual((hit["title"], hit["workspace_name"]), ("newtitle", "newname"))
+        self.assertFalse(search.query(db, "stale"))
+
+    def test_running_snapshot_ahead_of_stream_consumes_only_the_delayed_chunks(self):
+        for rich, prior in ((False, False), (False, True), (True, True)):
+            db = self.database()
+            key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+
+            def emit(seq, text):
+                if rich:
+                    block = dict(kind="text", text=text)
+                    search.index_event(db, dict(key, type="turn.block", payload=dict(block=block)), seq)
+                    search.flush(db)
+                search.index_event(db, dict(key, type="turn.delta", payload=dict(text=text)), seq + 1)
+                search.flush(db)
+            if prior:
+                emit(1, "light")
+            detail = dict(id="t", running=True, messages=[dict(role="assistant", text="lighthouse")])
+            search.index_thread(db, "desk", "codex", detail, since=2)
+            emit(3, "ho")
+            emit(5, "use")
+            self.assertEqual(search.query(db, "lighthouse")[0]["snippet"], "lighthouse")
+            emit(7, "house")
+            self.assertEqual(search.query(db, "lighthousehouse")[0]["snippet"], "lighthousehouse")
+
+    def test_mixed_script_matches_and_long_snippets_center_on_the_hit(self):
+        for factory in (sqlite3.Connection, WithoutFts):
+            db = self.database(factory)
+            body = "start " + "长" * 500 + "使用Codex查看" + "文" * 500
+            search.index_thread(db, "desk", "codex", dict(id="t", messages=[dict(role="user", text=body)]))
+            sql = []
+            db.set_trace_callback(sql.append)
+            hit, = search.query(db, "codex")
+            if any(r[0] == "fts5" for r in db.execute("PRAGMA module_list")):
+                self.assertIn(" MATCH ", "\n".join(sql))
+            self.assertEqual(len(hit["snippet"]), 240)
+            self.assertEqual(hit["snippet"].index("Codex"), 117)
+            self.assertIn("使用Codex查看", search.query(db, "使用Codex")[0]["snippet"])
+
+    def test_fts_snippet_uses_token_match_not_just_literal_substring(self):
+        db = self.database()
+        if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+            self.skipTest("SQLite build has no FTS5")
+        body = "x " * 400 + "Codex-UI café" + " y" * 400
+        search.index_thread(db, "desk", "codex", dict(id="t", messages=[dict(role="user", text=body)]))
+        for q in ("Codex UI", "cafe"):
+            self.assertIn("Codex-UI café", search.query(db, q)[0]["snippet"])
 
     def test_index_fields_refresh_and_filters(self):
         db = self.database()

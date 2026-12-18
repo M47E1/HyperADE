@@ -57,8 +57,9 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node, object_body
 from .notify import NotifyStore
-from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node,
-                     reply, snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
+from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
+                     drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
+                     valid_media_mime, validate_reverse_peer)
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 from .updater import UpdateManager
@@ -287,7 +288,7 @@ class Gateway(SetupOnboarding):
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
         self.store = self._reconciler = None
-        self._read_version = 0
+        self._search_version = 0
         self._reconcile_pending, self._reconcile_wake = {}, Event()
         self.log = EventLog()
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
@@ -328,8 +329,10 @@ class Gateway(SetupOnboarding):
             self.notify_store.bind_store(self.store)
         with self.store.transaction() as db:
             pending = tasks.pending(db)
-            latest = db.execute("SELECT coalesce(max(read_version), 0) FROM search_threads").fetchone()[0]
-            self._read_version = max(self._read_version, latest)
+            latest = db.execute("""SELECT max(version) FROM (
+                SELECT max(read_version, metadata_version) AS version FROM search_threads
+                UNION ALL SELECT read_version FROM search_workspaces)""").fetchone()[0]
+            self._search_version = max(self._search_version, latest or 0)
         if self.local is None:
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         if isinstance(self.local, EmbeddedNode):
@@ -493,18 +496,26 @@ class Gateway(SetupOnboarding):
         with self.lock:
             if self.demo_mode or not q.strip():
                 return {"results": []}
-            nodes = {self.local_id, *self.remote, *(peer["id"] for peer in self._peers())}
+            # Adapter discovery may be empty while a paired node is offline.
+            nodes = {peer["id"]: adapter_allowlist(peer.get("adapters", ADAPTER_IDS)) for peer in self._peers()}
+            for key, client in self.remote.items():
+                allowed = getattr(client, "allowlist", None)
+                if nodes.get(key) is None:
+                    nodes[key] = allowed
+                elif allowed is not None:
+                    nodes[key] &= allowed
+            nodes[self.local_id] = None
             with self.store.transaction() as db:
                 return {"results": search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)}
 
     def read_agent(self, node_id, node, target):
         """Read a thread, thread page or workspace list through the authorized Node route."""
         adapter, resource, *rest = target.partition("?")[0].removeprefix(PREFIX + "/agents/").split("/")
-        # Concurrent HTTP reads can start at the very same SSE cursor.
+        # Reads and accepted receipts can share an SSE cursor, but not an update order.
         with self.lock:
             since = self.log.cursor()
-            self._read_version += 1
-            version = self._read_version
+            self._search_version += 1
+            version = self._search_version
         result = node.request("GET", target, {}, None)
         if result[0] != 200:
             return result, None
@@ -512,16 +523,18 @@ class Gateway(SetupOnboarding):
             data = decode_json(result[2], max_bytes=JSON_LIMIT)
         except ValueError:
             return result, None
+        if rest and not search.valid_detail(data):
+            return result, None
         with self.lock:
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
                     detail = {"id": unquote(rest[0]), **data}
                     search.update(self.store, search.index_thread, node_id, adapter, detail, since, version)
-                elif resource == "threads":
-                    search.update(self.store, search.index_list, node_id, adapter, data.get("threads", []))
                 else:
-                    rows = data if isinstance(data, list) else data.get("workspaces", [])
-                    search.update(self.store, search.index_workspaces, node_id, adapter, rows)
+                    rows = data.get(resource) if isinstance(data, dict) else data
+                    if search.valid_rows(rows):
+                        project = search.index_list if resource == "threads" else search.index_workspaces
+                        search.update(self.store, project, node_id, adapter, rows, version)
         return result, data
 
     def task_request(self, node_id, node, target, headers, body):
@@ -542,6 +555,8 @@ class Gateway(SetupOnboarding):
                     if action == "steer" and receipt.get("mode") != "restart":
                         return result
                     key = node_id, adapter, receipt.get("thread_id", thread)
+                    self._search_version += 1
+                    version = self._search_version
                     for name in ("workspace_id", "request_id"):
                         if name in request:
                             receipt[name] = request[name]
@@ -552,7 +567,7 @@ class Gateway(SetupOnboarding):
                     elif tasks.start(db, key, receipt, explicit=True, since=since) is not None:
                         event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
                                      payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
-                        return event, since
+                        return event, since, version
 
                 try:
                     self.log.project(project)

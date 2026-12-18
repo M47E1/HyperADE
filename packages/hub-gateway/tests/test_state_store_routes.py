@@ -140,6 +140,83 @@ class StateRoutes(unittest.TestCase):
                 self.api("POST", path + "/export", {"format": "html"}, 502)
             self.assertTrue(self.search("newest"))
 
+    def test_malformed_reads_do_not_replace_the_index_or_kill_reconciliation(self):
+        path = AGENT + "/threads/thread"
+        node = Mock(return_value=reply(dict(messages=[dict(role="user", text="original")])))
+        with self.hub(node) as hub:
+            self.api("GET", path)
+            for data in ([], None, {"messages": {}}, {"messages": [None]}, {"messages": [{"blocks": [1]}]}):
+                node.return_value = reply(data)
+                self.assertEqual(self.api("GET", path), data)
+                self.api("POST", path + "/export", {"format": "html"}, 502)
+            self.assertTrue(self.search("original"))
+            hub.log.add(turn("started"))
+            with hub.store.transaction() as db:
+                pending = tasks.pending(db)
+            retry, done = Event(), Event()
+            reconcile = hub._reconcile_task
+
+            def observe(task):
+                result = reconcile(task)
+                (done if result else retry).set()
+                return result
+
+            with patch.object(hub, "_reconcile_task", observe):
+                hub._start_reconciliation(pending)
+                self.assertTrue(retry.wait(2))
+                node.return_value = reply(dict(messages=[], running=False))
+                with (patch.object(search, "index_thread", side_effect=TypeError("invalid row")),
+                      self.assertLogs("hyperade_state_store.search", "WARNING")):
+                    hub._reconcile_wake.set()
+                    self.assertTrue(done.wait(2))
+                self.assertTrue(hub._reconciler.is_alive())
+                self.assertEqual(self.tasks()[0]["state"], "DONE")
+
+    def test_receipt_wins_over_a_detail_read_started_before_submission_at_same_cursor(self):
+        def handle(method, *_):
+            if method == "POST":
+                return reply(dict(thread_id="thread", turn_id="new"))
+            self.api("POST", AGENT + "/turns", {"prompt": "newprompt"})
+            return reply(dict(id="thread", messages=[]))
+
+        with self.hub(handle) as hub:
+            hub.read_agent("local", hub.local, PREFIX + "/agents/codex/threads/thread")
+            self.assertEqual(hub.log.cursor(), 0)
+            self.assertEqual(len(self.search("newprompt")), 1)
+
+    def test_list_and_workspace_http_reads_have_independent_ordering(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for resource, old, new in (
+                    ("threads", {"threads": [{"id": "t", "title": "oldtitle"}]},
+                     {"threads": [{"id": "t", "title": "newtitle", "workspace_id": "ws"}]}),
+                    ("workspaces", [{"id": "ws", "name": "oldname"}], [{"id": "ws", "name": "newname"}])):
+                def delayed(*args):
+                    node.side_effect = None
+                    node.return_value = reply(new)
+                    self.api("GET", AGENT + "/" + resource)
+                    return reply(old)
+
+                node.side_effect = delayed
+                hub.read_agent("local", hub.local, PREFIX + "/agents/codex/" + resource)
+            self.assertFalse(self.search("oldtitle"))
+            self.assertFalse(self.search("oldname"))
+            self.assertEqual(self.search("newtitle")[0]["workspace_name"], "newname")
+
+    def test_remote_adapter_policy_applies_before_limit_even_while_offline(self):
+        with self.hub() as hub:
+            hub.remote["desk"] = Mock(allowlist={"codex"}, adapters={})
+            hub.registry["nodes"].append(dict(id="offline", adapters=["claude-code"]))
+            with hub.store.transaction() as db:
+                for node, adapter in (("local", "custom"), ("desk", "codex"), ("offline", "claude-code"),
+                                      ("desk", "claude-code"), ("offline", "codex")):
+                    search.index_thread(db, node, adapter, dict(id="t", title="needle"))
+            self.assertEqual([(r["node_id"], r["adapter_id"]) for r in self.search("needle", limit=3)],
+                             [("offline", "claude-code"), ("desk", "codex"), ("local", "custom")])
+            self.assertFalse(self.search("needle", node_id="offline", adapter_id="codex"))
+            hub.remote["desk"].allowlist = set()
+            self.assertFalse(self.search("needle", node_id="desk"))
+
     def test_stream_batches_and_turn_end_flush_off_the_publish_thread(self):
         flushed, writers = Event(), []
         flush = search.flush
@@ -172,7 +249,7 @@ class StateRoutes(unittest.TestCase):
                 peer = {"id": node, "reverse_peer_id": "paired-" + node}
                 hub.registry["nodes"].append(peer)
                 if node == "desk":
-                    hub.remote[node] = Mock(peer=peer)
+                    hub.remote[node] = Mock(peer=peer, allowlist=None)
                     hub.remote[node].revoke.return_value = True
             with hub.store.transaction() as db:
                 for node in ("local", "desk", "offline", "removed"):
