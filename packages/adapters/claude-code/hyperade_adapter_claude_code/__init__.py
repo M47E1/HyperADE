@@ -199,7 +199,7 @@ class ClaudeCodeAdapter:
                 run.ready.set()
         event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
-            subtype, index = event.get("type"), event.get("index", 0)
+            subtype, index = event.get("type"), event.get("index")
             if (subtype == "message_start" and isinstance(msg := event.get("message"), dict)
                     and ("id" not in msg or isinstance(msg["id"], str) and msg["id"])):
                 run.partial.clear()
@@ -207,7 +207,7 @@ class ClaudeCodeAdapter:
             if subtype not in ("content_block_start", "content_block_delta") or type(index) is not int or index < 0:
                 return
             block = obj(event.get("content_block" if subtype == "content_block_start" else "delta"))
-            if not isinstance(block.get("type"), str): return
+            if block.get("type") not in ("text", "text_delta", "thinking", "thinking_delta", "tool_use", "tool_result"): return
             field = block["type"].removesuffix("_delta")
             if field in ("text", "thinking") and not isinstance(block.get(field), str): return
             run.block, content = index, [block]

@@ -411,6 +411,8 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
             dict(kind="content_block_delta", index=False, delta=noise),
             dict(kind="content_block_delta", index=-1, delta=noise),
             dict(kind="content_block_delta", index=0, delta=[]),
+            dict(kind="content_block_delta", index=0, delta={"type": ""}),
+            dict(kind="content_block_start", content_block={"type": "text", "text": ""}),
             dict(kind="content_block_delta", index=0, delta={"type": "text_delta", "text": None}),
             dict(kind="content_block_start", index=0, content_block={"type": "thinking", "thinking": 1}),
             dict(kind="content_block_delta", index=0, content_block=noise),
