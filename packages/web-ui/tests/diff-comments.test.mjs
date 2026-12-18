@@ -389,7 +389,8 @@ test('Commander verifies the primary session before switching and only populates
       const getThreadState = () => ({detail: {workspace_id: actual}});
       let thread = 'child', draft, patch, chosen;
       const choose = (id, workspace) => { chosen = [id, workspace]; thread = id; selection.workspace = workspace; };
-      const setActionError = () => {}, setMedia = setActionError, setMediaError = setActionError;
+      const setActionError = () => {}, setMedia = setActionError, setMediaError = setActionError, clearContexts = setActionError;
+      const pendingExtPrompt = { current: '' }, demo = false;
       const setDraft = value => draft = value, setPatch = value => patch = value;
       ${source.slice(source.indexOf('  async function openPrimary('), source.indexOf('  const renderThreadRow'))}
       if (!await openPrimary('primary', prompt)) return false;

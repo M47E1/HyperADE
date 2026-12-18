@@ -5,14 +5,13 @@ import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
 import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
 import { isNative } from '../native';
-import { getState, mutateTheme, refreshExtensions, useStore } from '../state';
+import { getState, mutateTheme, useStore } from '../state';
 import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteModels } from '../types';
 import type { Preset, SettingsSection, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import type { SetupActions } from '../App';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
 import { Portrait } from '../hud';
-import { RefreshButton } from '../RefreshButton';
-import { RefreshCw, Smartphone } from '../IconsExtra';
+import { Smartphone } from '../IconsExtra';
 import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
 import { DesktopPreferences } from './DesktopPreferences';
@@ -21,6 +20,7 @@ import './theme.css';
 
 const QrModal = lazy(() => withScope('modals', import('./QrModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
+const ExtensionsHub = lazy(() => import('./ExtensionsHub'));
 const choices = Object.keys(presets) as Preset[];
 const accept = 'image/png,image/jpeg,image/webp';
 
@@ -31,9 +31,6 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
   ];
   const theme = useStore(state => state.theme);
   const nodes = useStore(state => state.nodes);
-  const extensions = useStore(state => state.extensions);
-  const extensionsError = useStore(state => state.extensionsError);
-  const extensionsLoading = useStore(state => state.extensionsLoading);
   const demo = useStore(state => state.demo);
   const ready = useStore(state => Boolean(state.mesh));
   const localSetup = useStore(state => state.mesh?.local_setup === true);
@@ -233,20 +230,9 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
     </>}
     {section === 'extensions' && <>
     {(localSetup || demo) && <SetupPanel key="extensions" section="extensions" ready={ready} demo={demo}/>}
-    <section class="panel stack">
-      <header class="row spread wrap"><h2>{t('apiTitle')}</h2>{!demo && <RefreshButton disabled={extensionsLoading || !ready}
-        onClick={() => void refreshExtensions()}><RefreshCw size={13}/>{extensionsLoading ? t('readingData') : t('readAgain')}</RefreshButton>}</header>
-      {demo ? <Notice>{t('demoExtensions')}</Notice> : <>
-        {extensionsError && <Notice error>{extensionsError}</Notice>}
-        {extensions.length ? <div class="extension-table"><table><thead><tr><th>{t('extension')}</th><th>{t('slots')}</th><th>{t('status')}</th></tr></thead>
-          <tbody>{extensions.map((ext,index) => <tr key={ext.id + '/' + index}>
-            <td><strong>{ext.name}</strong><br/><small>{ext.id} · {ext.version || '—'}</small></td>
-            <td>{ext.target} · {ext.ui?.slots?.length ?? 0}</td>
-            <td><span class={'badge ' + (ext.status === 'error' ? 'danger' : 'good')}>{ext.status === 'error' ? t('loadFailed') : t('enabled')}</span>
-              {ext.status === 'error' && ext.error && <code>{ext.error}</code>}</td>
-          </tr>)}</tbody></table></div> : !extensionsLoading && !extensionsError && <p class="muted">{t('noExtensions')}</p>}
-      </>}
-    </section>
+    <Suspense fallback={null}>
+      <ExtensionsHub ready={ready} localSetup={localSetup} demo={demo} epoch={epoch}/>
+    </Suspense>
     </>}
       </div>
     </div>

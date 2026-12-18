@@ -142,9 +142,9 @@ test('a lost create receipt is reconciled before retry; a failed start keeps the
     const noop = () => {}, batch = {}, pinned = {}, retryId = {}, treeTask = {}, newId = () => 'request-' + ++serial;
     export async function send(target, thread, draftTree, isolated, model, effort) {
       const live = { detail: { workspace_id: 'isolated' } }, selection = { workspace: 'base' };
-      const canSend = true, isCurrent = () => true, running = false, scope = 'draft', draft = 'hello', attachments = [];
+      const canSend = true, isCurrent = () => true, running = false, scope = 'draft', draft = 'hello', attachments = [], attachedContexts = [];
       const isolate = !thread && isolated && !draftTree, source = 'base', expectedSeq = () => 3;
-      const getState = () => ({epoch:1}), epoch = 1, supportsModels = false, eventVersion = noop;
+      const getState = () => ({epoch:1}), epoch = 1, supportsModels = false, eventVersion = noop, extMod = undefined, clearContexts = noop;
       const setCreated = value => { created = value; }, refreshWorkspaces = noop, setMedia = noop, setMediaError = noop, choose = noop, setDraft = noop;
       const saveReceipt = (_, receipt) => receipt.thread_id;
       let pending;

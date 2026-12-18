@@ -1190,10 +1190,12 @@ const cmdDeps = {
   './WorktreeBadge': data(`import { ctrl } from ${JSON.stringify(cmdControlUrl)}; export const isolationHint = () => "", useIsolation = () => [ctrl.isolated, v => { ctrl.isolated = v; }], useRepository = (t, id) => { ctrl.repoCalls.push([t.node, t.adapter, id]); return [{ git: true }, () => {}]; }, WorktreeBadge = "div";`),
   './UsageBadge': data('export default "div";'),
 };
+const extApiStubUrl = await moduleUrl('extensionsApi.ts', { './api': apiUrl });
 const { default: CommanderView, AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', cmdDeps, src =>
   src.replace('function AgentPane(', 'export function AgentPane(')
     .replace("import '../ops.css';", '')
-    .replace("import '../replyReader.css';", ''),
+    .replace("import '../replyReader.css';", '')
+    .replace("import('../extensionsApi')", `import(${JSON.stringify(extApiStubUrl)})`),
 ));
 
 test('CommanderView closes projectDialog and resets S2 state on target switch, isolates treeTask on first render, blocks busy closePrimary, and guards same-tuple uploads/receipts', async ctx => {

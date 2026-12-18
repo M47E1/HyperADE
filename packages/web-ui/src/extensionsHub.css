@@ -1,0 +1,34 @@
+.ext-hub{display:grid;gap:12px}
+.ext-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;padding:4px;border:1px solid var(--hair);background:var(--bg);clip-path:var(--chamfer-8)}
+.ext-tabs button{border:1px solid transparent;background:transparent;color:var(--muted);clip-path:var(--chamfer-4);min-height:32px;padding:5px 10px;font-weight:600}
+.ext-tabs button[aria-selected=true]{background:var(--card);border-color:var(--hair);color:var(--ink);font-weight:750}
+.ext-list{display:grid;gap:10px}
+.ext-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.ext-card{display:grid;gap:8px;padding:12px;background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-8);min-width:0}
+.ext-card-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.ext-card-title{display:grid;gap:2px;min-width:0}
+.ext-card-title strong{font-size:14px;overflow-wrap:anywhere}
+.ext-meta{font:12px/1.4 var(--mono);color:var(--muted);overflow-wrap:anywhere}
+.ext-desc{margin:0;font-size:13px;color:var(--ink);overflow-wrap:anywhere}
+.ext-note{margin:0;font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.ext-slots{display:flex;flex-wrap:wrap;gap:5px}
+.ext-slot-tag{font:600 10px/1.2 var(--mono);padding:2px 6px;background:var(--panel);color:var(--muted);clip-path:var(--chamfer-4)}
+.ext-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.ext-sha{display:block;padding:6px 8px;background:var(--panel);font:11px/1.4 var(--mono);color:var(--ink);overflow-wrap:anywhere;word-break:break-all;clip-path:var(--chamfer-4)}
+.ext-findings{display:grid;gap:6px;padding:10px;background:var(--panel);border:1px solid var(--hair);clip-path:var(--chamfer-8)}
+.ext-finding{display:grid;gap:3px;padding:6px 8px;background:var(--card);clip-path:var(--chamfer-4);font-size:12px;overflow-wrap:anywhere}
+.ext-finding-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.ext-files{margin:0;padding:8px 10px 8px 24px;max-height:140px;overflow:auto;background:var(--panel);font:11px/1.5 var(--mono);color:var(--muted);clip-path:var(--chamfer-4)}
+.ext-config-form{display:grid;gap:12px}
+.ext-secret-row{display:flex;gap:6px;align-items:center}
+.ext-secret-row input{flex:1;min-width:0}
+.ext-field-err{font-size:12px;color:var(--bad)}
+.ext-field-hint{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.ext-build{display:grid;gap:12px}
+.ext-build textarea{width:100%;min-height:76px;resize:vertical;font-family:var(--ui)}
+.ext-build textarea.ext-doc-input{min-height:110px;font:12px/1.45 var(--mono)}
+.ext-copy-fallback{display:block;margin-top:4px;padding:6px 8px;background:var(--panel);font:11px/1.4 var(--mono);overflow-wrap:anywhere;clip-path:var(--chamfer-4)}
+.ext-danger-btn{color:var(--bad)}
+@media (max-width:640px){
+  .ext-tabs{grid-template-columns:minmax(0,1fr)}
+}

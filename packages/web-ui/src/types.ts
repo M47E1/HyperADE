@@ -290,13 +290,51 @@ export interface ExtensionSlot {
   order?: number;
   badge_endpoint?: string;
 }
+export type ExtensionConfigFieldType = 'url' | 'string' | 'number' | 'boolean' | 'select' | 'secret';
+export type ExtensionConfigOption = string | { value: string; label: string };
+export interface ExtensionConfigField {
+  key: string;
+  label: string;
+  type: ExtensionConfigFieldType;
+  required?: boolean;
+  default?: string | number | boolean;
+  options?: ExtensionConfigOption[];
+  description?: string;
+}
+export interface ContextProvider {
+  id: string;
+  label: string;
+  trigger: string;
+  description: string;
+  endpoint: string;
+}
+export interface ExtensionFinding {
+  severity: 'error' | 'warning' | 'info' | string;
+  code: string;
+  path: string;
+  line: number | null;
+  message: string;
+}
+export type ExtensionStatus = 'active' | 'error' | 'disabled' | 'untrusted';
 export interface ExtensionEntry {
   id: string;
   name: string;
   version: string;
   target: 'hub' | 'node' | 'both';
-  status?: 'active' | 'error';
+  status?: ExtensionStatus;
   error?: string;
+  description?: string;
+  author?: string;
+  permissions_note?: string;
+  enabled?: boolean;
+  trusted?: boolean;
+  managed?: boolean;
+  sha256?: string;
+  needs_trust_confirmation?: boolean;
+  config_schema?: ExtensionConfigField[];
+  context_provider?: ContextProvider;
+  files?: string[];
+  findings?: ExtensionFinding[];
   ui?: { entry: string; style?: string; slots: ExtensionSlot[] };
 }
 

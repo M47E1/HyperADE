@@ -5,6 +5,10 @@ import { ApiError, errorText, post } from '../api';
 import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
+import type * as ExtensionsApi from '../extensionsApi';
+import type { ActiveContextProvider, AttachedContext, TriggerMatch } from '../extensionsApi';
+let extApiPromise: Promise<typeof ExtensionsApi> | undefined;
+const loadExtApi = () => (extApiPromise ??= import('../extensionsApi').catch(err => { extApiPromise = undefined; throw err; }));
 import { Sparkles, Square, X } from '../icons';
 import { ArrowLeft, ArrowLeftRight, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Network, Paperclip, Plus, RefreshCw, Route, Save, Search } from '../IconsExtra';
 import { Art } from '../Art';
@@ -209,6 +213,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const live = useStore(state => getThreadState(state, key));
   const knownRunning = useStore(state => observedRunning(state, key));
   const demo = useStore(state => state.demo);
+  const tab = useStore(state => state.tab);
   const mesh = useStore(state => state.mesh);
   const mobile = useMedia('(max-width:890px)');
   const extensions = useStore(state => state.extensions);
@@ -265,6 +270,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
+  const [extMod, setExtMod] = useState<typeof ExtensionsApi>();
+  const [extContexts, setExtContexts] = useState<{ scope: string; rows: AttachedContext[] }>();
+  const [ctxOpen, setCtxOpen] = useState(false);
+  const [ctxProviderId, setCtxProviderId] = useState('');
+  const [ctxQuery, setCtxQuery] = useState('');
+  const [ctxLoading, setCtxLoading] = useState(false);
+  const [ctxError, setCtxError] = useState('');
+  const [ctxPreviewKey, setCtxPreviewKey] = useState('');
+  const ctxAbort = useRef<AbortController>();
+  const ctxSeq = useRef(0);
+  const pendingExtPrompt = useRef('');
   const [patch, setPatch] = useState<DiffRequest & { scope: string }>();
   const primaryReview = useRef<{ thread: string; workspace: string; prompt: string }>();
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -306,7 +322,24 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const thread = selection.thread;
   const scope = JSON.stringify([primaryPaneId, target.node, target.adapter, thread, selection.workspace]);
   const attachments = media?.scope === scope ? media.rows : [];
+  const attachedContexts = !demo && extContexts?.scope === scope ? extContexts.rows : [];
   const uploading = uploadScope === scope;
+  const contextProviders = useMemo(
+    () => (demo || !extMod ? [] : extensions.filter(extMod.isExtensionContextActive)),
+    [demo, extMod, extensions],
+  );
+  const activeCtxProvider = contextProviders.find(p => p.id === ctxProviderId) ?? contextProviders[0];
+  const clearContexts = useCallback(() => {
+    ctxAbort.current?.abort();
+    ctxAbort.current = undefined;
+    ctxSeq.current++;
+    setExtContexts(undefined);
+    setCtxOpen(false);
+    setCtxQuery('');
+    setCtxLoading(false);
+    setCtxError('');
+    setCtxPreviewKey('');
+  }, []);
   const capabilities = { ...agent?.capabilities, ...health?.capabilities };
   const supportsModels = capabilities.models === true;
   const label = agentDisplay(target.adapter, agent?.display_name);
@@ -378,10 +411,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     primaryReview.current = undefined;
     const review = pending?.thread === thread && pending.workspace === selection.workspace
       && live.detail?.workspace_id === pending.workspace ? pending : undefined;
+    const extPrompt = !thread && !selection.workspace && !demo ? pendingExtPrompt.current : '';
+    pendingExtPrompt.current = '';
     setActionError('');
-    setDraft(review?.prompt ?? '');
+    setDraft(review?.prompt ?? extPrompt);
     setMedia(undefined);
     setMediaError('');
+    clearContexts();
     setPatch(review && !review.prompt ? { scope: diffScope } : undefined);
     setCreated(tree => thread && tree?.thread === thread && tree.targetKey === primaryTargetKey ? tree : undefined);
     setUploadScope('');
@@ -393,8 +429,53 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         batch.current.abort.abort();
         batch.current = undefined;
       }
+      ctxAbort.current?.abort();
+      ctxAbort.current = undefined;
+      ctxSeq.current++;
     };
   }, [scope]);
+
+  useEffect(() => {
+    let active = true;
+    const reqEpoch = epoch;
+    if (demo) {
+      pendingExtPrompt.current = '';
+      clearContexts();
+      if (extMod) extMod.consumeExtensionPrompt(-1);
+      else void loadExtApi().then(mod => { mod.consumeExtensionPrompt(-1); }).catch(() => {});
+      return () => { active = false; };
+    }
+    if (tab !== 'commander') return () => { active = false; };
+    const applyStaged = (mod: typeof ExtensionsApi) => {
+      if (!active || !mountedRef.current) return;
+      const state = getState();
+      if (state.demo || state.epoch !== reqEpoch) { mod.consumeExtensionPrompt(-1); return; }
+      if (state.tab !== 'commander' || busyForTarget(state) || promotedState) return;
+      const staged = mod.consumeExtensionPrompt(reqEpoch);
+      if (!staged) return;
+      setShowChat(true);
+      if (state.selection.thread || state.selection.workspace) {
+        pendingExtPrompt.current = staged;
+        selectCommander({ ...state.selection, workspace: '', thread: '' });
+      } else {
+        setDraft(staged);
+      }
+    };
+    if (extMod) applyStaged(extMod);
+    else void loadExtApi().then(mod => {
+      if (!active || !mountedRef.current) return;
+      setExtMod(mod);
+      applyStaged(mod);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [tab, epoch, demo]);
+
+  useEffect(() => {
+    if (!contextProviders.length) {
+      setCtxOpen(false);
+      setCtxProviderId('');
+    }
+  }, [contextProviders.length]);
 
   useEffect(() => {
     setDetailError('');
@@ -475,6 +556,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (next !== thread || ws !== selection.workspace) selectCommander({ ...target, workspace: ws, thread: next });
   };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
+  const canAttachContext = !demo && !running && !blocked && contextProviders.length > 0;
+  const triggerMatch = useMemo(
+    () => (canAttachContext && !ctxOpen && extMod ? extMod.matchContextTrigger(draft, contextProviders) : null),
+    [canAttachContext, ctxOpen, draft, contextProviders, extMod],
+  );
+  const previewContext = ctxPreviewKey ? attachedContexts.find(item => item.key === ctxPreviewKey) : undefined;
   const draftTree = !thread && !created?.thread ? created : undefined;
   const sessionTree = thread && created?.thread === thread ? created : undefined;
   const taskTargetKey = JSON.stringify([target.node, target.adapter]);
@@ -596,6 +683,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     mountedTarget.current = primaryTargetKey;
     refreshedAfterConnect.current = false;
     primaryReview.current = undefined;
+    pendingExtPrompt.current = '';
+    clearContexts();
     treeTask.current = undefined;
     retryId.current = undefined;
     uploadBatchRef.current++;
@@ -652,6 +741,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     setProjectError('');
     setMedia(undefined);
     setMediaError('');
+    clearContexts();
     setUploadScope('');
     setPatch(undefined);
     setCreated(undefined);
@@ -808,7 +898,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         }
         const workspace = thread ? live.detail?.workspace_id ?? sessionTree?.workspace_id : prepared?.workspace_id ?? source;
         const media_ids = delivered ? [] : attachments.map(row => row.media_id);
-        const body = { prompt, thread_id: thread || undefined,
+        const contextBlock = !delivered && attachedContexts.length && extMod ? extMod.formatContextBlock(attachedContexts) : '';
+        const fullPrompt = contextBlock ? `${contextBlock}\n\n${prompt}` : prompt;
+        const body = { prompt: fullPrompt, thread_id: thread || undefined,
           workspace_id: workspace || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
@@ -818,10 +910,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         const receipt = await startTurn(target, { ...body, request_id: request, expected_turn_seq: seq });
         if (!receipt?.thread_id) throw new Error(t('retryId'));
         if (getState().epoch !== epoch) return;
-        const id = saveReceipt(target, receipt, prompt, request, readAt);
+        const id = saveReceipt(target, receipt, fullPrompt, request, readAt);
         if (isCurrent()) {
           if (supportsModels && modelRefresh === 0) setModelRefresh(1);
-          if (!delivered) { setMedia(undefined); setMediaError(''); }
+          if (!delivered) { setMedia(undefined); setMediaError(''); clearContexts(); }
           if (prepared) {
             setCreated({ ...prepared, thread: id, targetKey: reqTargetKey });
             choose(id, '');
@@ -831,6 +923,60 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       delivered?.();
       if (isCurrent()) { retryId.current = undefined; if (!delivered) setDraft(''); }
     }, report);
+  }
+
+  async function fetchContext(provider: ActiveContextProvider, rawQuery: string, strip?: TriggerMatch) {
+    const query = rawQuery.trim();
+    if (!query || !canAttachContext || !isCurrent()) return;
+    ctxAbort.current?.abort();
+    const abort = new AbortController();
+    ctxAbort.current = abort;
+    const reqId = ++ctxSeq.current;
+    const reqEpoch = epoch;
+    const reqDraft = draft;
+    setCtxLoading(true);
+    setCtxError('');
+    let api: typeof ExtensionsApi | undefined = extMod;
+    try {
+      api ??= await loadExtApi();
+      if (abort.signal.aborted || ctxSeq.current !== reqId) return;
+      const res = await api.queryExtensionContext(
+        provider.id,
+        provider.context_provider.endpoint,
+        { query, workspace_id: activeWorkspaceId || undefined, max_items: 5 },
+        abort.signal,
+      );
+      if (abort.signal.aborted || ctxSeq.current !== reqId || getState().epoch !== reqEpoch || getState().demo || !isCurrent()) {
+        return;
+      }
+      if (!res.items.length) {
+        setCtxError(t('cmdCtxEmpty'));
+        return;
+      }
+      let truncated = false;
+      const mergedMod = api;
+      setExtContexts(old => {
+        const base = old?.scope === scope ? old.rows : [];
+        const merged = mergedMod.mergeAttachedContexts(base, {
+          id: provider.id,
+          trigger: provider.context_provider.trigger,
+          label: provider.context_provider.label,
+        }, res.items);
+        truncated = merged.truncated;
+        return { scope, rows: merged.rows };
+      });
+      if (truncated) setCtxError(t('cmdCtxTruncated'));
+      setCtxOpen(false);
+      setCtxQuery('');
+      if (strip) setDraft(prev => (prev === reqDraft ? api!.stripTriggerMatch(prev, strip) : prev));
+    } catch (error) {
+      if (!abort.signal.aborted && ctxSeq.current === reqId && getState().epoch === reqEpoch && !getState().demo && isCurrent()) {
+        setCtxError(api ? api.extErrorText(error, 'commander') : errorText(error));
+      }
+    } finally {
+      if (ctxAbort.current === abort) ctxAbort.current = undefined;
+      if (mountedRef.current && ctxSeq.current === reqId) setCtxLoading(false);
+    }
   }
 
   function fillPrompt(text: string) {
@@ -1160,6 +1306,74 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <button type="button" aria-label={t('dismiss')} onClick={() => { setActionError(''); setMediaError(''); }}><X size={14}/></button>
           </div>}
           {modelError && supportsModels && <small class="cmd-effort-hint" role="status">{t('modelError', { error: modelError })}</small>}
+          {ctxError && !ctxOpen && <div class="cmd-alert">
+            <span role="alert">{ctxError}</span>
+            <button type="button" aria-label={t('dismiss')} onClick={() => setCtxError('')}><X size={14}/></button>
+          </div>}
+          {triggerMatch && <div class="cmd-ctx-suggest" role="group" aria-label={t('cmdCtxSuggest')}>
+            {triggerMatch.providers.map(provider => <button key={provider.id} type="button" disabled={ctxLoading}
+              title={provider.context_provider.description || provider.context_provider.label}
+              onClick={() => {
+                if (triggerMatch.query) {
+                  void fetchContext(provider, triggerMatch.query, triggerMatch);
+                } else {
+                  setCtxProviderId(provider.id);
+                  setCtxQuery('');
+                  setCtxError('');
+                  setCtxOpen(true);
+                }
+              }}>
+              <span>{provider.context_provider.trigger}</span>
+              <small>{triggerMatch.query || provider.context_provider.label}</small>
+            </button>)}
+          </div>}
+          {ctxOpen && activeCtxProvider && <div class="cmd-ctx-pop" role="region" aria-label={t('cmdCtxAttach')}>
+            <form class="cmd-ctx-form" onSubmit={event => {
+              event.preventDefault();
+              void fetchContext(activeCtxProvider, ctxQuery);
+            }}>
+              <select aria-label={t('cmdCtxProvider')} value={activeCtxProvider.id} disabled={ctxLoading}
+                onChange={e => setCtxProviderId(e.currentTarget.value)}>
+                {contextProviders.map(provider => <option key={provider.id} value={provider.id}>
+                  {provider.context_provider.trigger} · {provider.context_provider.label}
+                </option>)}
+              </select>
+              <input type="text" aria-label={t('cmdCtxQuery')} value={ctxQuery} disabled={ctxLoading}
+                placeholder={t('cmdCtxQueryPlaceholder')}
+                onInput={e => setCtxQuery(e.currentTarget.value)}
+                onKeyDown={e => { if (e.key === 'Escape') { setCtxOpen(false); setCtxError(''); } }}/>
+              <button type="submit" class="primary" disabled={ctxLoading || !ctxQuery.trim() || !canAttachContext}>
+                {ctxLoading ? t('cmdCtxFetching') : t('cmdCtxFetch')}
+              </button>
+              <button type="button" aria-label={t('close')} onClick={() => { setCtxOpen(false); setCtxError(''); }}>
+                <X size={13}/>
+              </button>
+            </form>
+            {ctxError && <p class="cmd-ctx-err" role="alert">{ctxError}</p>}
+          </div>}
+          {attachedContexts.length > 0 && <div class="cmd-staged cmd-ctx-staged" role="group" aria-label={t('cmdCtxList')}>
+            {attachedContexts.map(item => <span key={item.key} class="cmd-staged-chip" title={`${item.trigger} · ${item.source}`}>
+              <button type="button" class="cmd-ctx-chip-btn" aria-expanded={ctxPreviewKey === item.key}
+                aria-label={t('cmdCtxPreview', { title: item.title })}
+                onClick={() => setCtxPreviewKey(cur => (cur === item.key ? '' : item.key))}>
+                <small>{item.trigger}</small><em>{item.title}</em>
+              </button>
+              <button type="button" disabled={Boolean(busy)} aria-label={t('cmdCtxRemove', { title: item.title })}
+                onClick={() => {
+                  setExtContexts(old => old?.scope === scope ? { scope, rows: old.rows.filter(row => row.key !== item.key) } : old);
+                  if (ctxPreviewKey === item.key) setCtxPreviewKey('');
+                }}>
+                <X size={12}/>
+              </button>
+            </span>)}
+          </div>}
+          {previewContext && <div class="cmd-ctx-preview" role="region" aria-label={previewContext.title}>
+            <div class="row spread wrap">
+              <strong>{previewContext.title}</strong>
+              <small class="muted">{previewContext.trigger} · {previewContext.source}</small>
+            </div>
+            <pre class="cmd-ctx-preview-body">{previewContext.snippet}</pre>
+          </div>}
           {attachments.length > 0 && <div class="cmd-staged" role="group" aria-label={t('selectedFiles')}>
             {attachments.map(row => <span key={row.media_id} class="cmd-staged-chip" title={row.name}>
               <em>{row.name}</em><small>{attachmentSize(row.size)}</small>
@@ -1178,6 +1392,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               disabled={blocked || running} change={setModelChoice}/>}
           </div>}
           <form onSubmit={event => { event.preventDefault(); send(); }}>
+            {contextProviders.length > 0 && !demo && <button type="button" class="cmd-attach cmd-ctx-btn"
+              title={t('cmdCtxAttach')} aria-label={t('cmdCtxAttach')} aria-expanded={ctxOpen}
+              disabled={!canAttachContext}
+              onClick={() => { setCtxError(''); setCtxOpen(open => !open); }}>
+              <span class="cmd-ctx-at" aria-hidden="true">@</span>
+            </button>}
             {capabilities.media && <label class="cmd-attach" title={uploading ? t('uploading') : t('addAttachment')}>
               <Paperclip size={18}/>
               <input type="file" multiple disabled={!canAttach} onChange={event => {

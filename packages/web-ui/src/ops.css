@@ -686,3 +686,15 @@ i.war-watermark{display:block;width:220px;background-size:contain;background-rep
  .cmd-split-grid{display:contents}
  .cmd-index-toggle,.cmd-fanout-btn,.cmd-split-btn,.cmd-split-pane{display:none!important}
 }
+
+.cmd-ctx-at{font:750 15px/1 var(--mono)}
+.cmd-ctx-suggest{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0 4px}
+.cmd-ctx-suggest button{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;background:var(--card);border:1px solid var(--hair);color:var(--ink);font:600 11px/1.2 var(--mono);clip-path:var(--chamfer-4)}
+.cmd-ctx-pop{display:grid;gap:6px;margin:2px 0 6px;padding:8px 10px;background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-8)}
+.cmd-ctx-form{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.cmd-ctx-form select,.cmd-ctx-form input{min-height:30px;padding:4px 8px;background:var(--bg);color:var(--ink);border:1px solid var(--hair);font-size:12px}
+.cmd-ctx-form input{flex:1 1 160px;min-width:0}
+.cmd-ctx-err{margin:0;font-size:11px;color:var(--bad);overflow-wrap:anywhere}
+.cmd-ctx-chip-btn{width:auto!important;height:auto!important;padding:0!important;background:transparent!important;clip-path:none!important;display:inline-flex!important;align-items:center;gap:4px;min-width:0;max-width:155px;color:inherit;font:inherit;text-align:start}
+.cmd-ctx-preview{display:grid;gap:4px;margin:2px 0 6px;padding:8px 10px;background:var(--card);border:1px solid var(--hair);clip-path:var(--chamfer-8);font-size:12px}
+.cmd-ctx-preview-body{margin:0;max-height:140px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.45 var(--mono);color:var(--ink);background:var(--bg);padding:6px 8px;clip-path:var(--chamfer-4)}

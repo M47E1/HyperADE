@@ -1,0 +1,494 @@
+import { ApiError, apiFetch, errorText, post } from './api';
+import { lookup, t, type Key } from './i18n';
+import type {
+  ContextProvider, ExtensionConfigField, ExtensionEntry, ExtensionFinding, SlotKind,
+} from './types';
+
+export const EXT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const SHA256_RE = /^[0-9a-f]{64}$/;
+export const RESERVED_EXT_IDS: ReadonlySet<string> = new Set(['catalog', 'install', 'scaffold', 'reload']);
+export const EXTENSION_TEMPLATES = ['rag', 'feed', 'compute', 'api'] as const;
+export type ExtensionTemplate = typeof EXTENSION_TEMPLATES[number];
+export const MAX_CONTEXT_TEXT_BYTES = 32 * 1024;
+export const MAX_API_DOC_CHARS = 8000;
+
+const UNSAFE_SUBPATH_RE = /[%\\:?#<>|"*\u0000-\u001f\u007f-\u009f]/;
+const encoder = new TextEncoder();
+
+export interface CatalogModule {
+  id: string;
+  name: string;
+  version: string;
+  url: string;
+  sha256: string;
+  description?: string;
+  slots?: SlotKind[];
+  author?: string;
+}
+
+export interface ExtensionCatalogResponse {
+  schema: 1;
+  modules: CatalogModule[];
+}
+
+export interface ExtensionStateSnapshot {
+  hub: ExtensionEntry[];
+  node?: ExtensionEntry[];
+}
+
+export interface InstallExtensionResponse {
+  ok: true;
+  id: string;
+  version: string;
+  path: string;
+  sha256: string;
+  archive_sha256?: string;
+  enabled: boolean;
+  trusted: boolean;
+  reloaded: boolean;
+  findings?: ExtensionFinding[];
+  extensions?: ExtensionStateSnapshot;
+}
+
+export interface ScaffoldExtensionResponse {
+  ok: true;
+  id: string;
+  template: ExtensionTemplate;
+  path: string;
+  files?: string[];
+  extensions?: ExtensionStateSnapshot;
+}
+
+export interface ExtensionConfigResponse {
+  values: Record<string, unknown>;
+  schema: ExtensionConfigField[];
+}
+
+export interface ContextItem {
+  title: string;
+  source: string;
+  snippet: string;
+}
+
+export interface ContextQueryRequest {
+  query: string;
+  workspace_id?: string;
+  max_items?: number;
+}
+
+export interface ContextQueryResponse {
+  items: ContextItem[];
+}
+
+export interface AttachedContext extends ContextItem {
+  key: string;
+  extId: string;
+  trigger: string;
+  label: string;
+}
+
+export type ActiveContextProvider = ExtensionEntry & { context_provider: ContextProvider };
+
+export interface TriggerMatch {
+  start: number;
+  end: number;
+  token: string;
+  query: string;
+  providers: ActiveContextProvider[];
+}
+
+export function isValidExtId(value: unknown): value is string {
+  return typeof value === 'string' && EXT_ID_RE.test(value);
+}
+
+export function isReservedExtId(value: string): boolean {
+  return RESERVED_EXT_IDS.has(value);
+}
+
+export function isValidSha256(value: unknown): value is string {
+  return typeof value === 'string' && SHA256_RE.test(value);
+}
+
+export function isSafeSubpath(value: unknown): value is string {
+  if (typeof value !== 'string' || !value || value.startsWith('/') || value.endsWith('/') || UNSAFE_SUBPATH_RE.test(value)) {
+    return false;
+  }
+  return value.split('/').every(part => Boolean(part) && part !== '.' && !part.includes('..'));
+}
+
+function safeExtId(id: string): string {
+  if (!isValidExtId(id)) throw new Error(t('badExt'));
+  return encodeURIComponent(id);
+}
+
+function safeManagedExtId(id: string): string {
+  if (!isValidExtId(id) || isReservedExtId(id)) throw new Error(t('badExt'));
+  return encodeURIComponent(id);
+}
+
+function safeEndpoint(endpoint: string): string {
+  if (!isSafeSubpath(endpoint)) throw new Error(t('badPath'));
+  return endpoint.split('/').map(encodeURIComponent).join('/');
+}
+
+export function isExtensionEnabled(ext: Pick<ExtensionEntry, 'enabled' | 'status'>): boolean {
+  return ext.enabled !== false && ext.status !== 'disabled' && ext.status !== 'untrusted';
+}
+
+export function isExtensionContextActive(ext: ExtensionEntry): ext is ActiveContextProvider {
+  const provider = ext.context_provider;
+  if (!provider || !isValidExtId(ext.id)) return false;
+  if (typeof provider.trigger !== 'string' || !provider.trigger.startsWith('@') || typeof provider.label !== 'string') {
+    return false;
+  }
+  if (!isSafeSubpath(provider.endpoint)) return false;
+  if (ext.status !== undefined) return ext.status === 'active';
+  return ext.enabled !== false;
+}
+
+export function flattenExtensionState(value: unknown): ExtensionEntry[] | undefined {
+  if (Array.isArray(value)) return value as ExtensionEntry[];
+  if (!value || typeof value !== 'object') return undefined;
+  const record = value as { hub?: unknown; node?: unknown };
+  if (!Array.isArray(record.hub)) return undefined;
+  const hub = record.hub as ExtensionEntry[];
+  const known = new Set(hub.map(row => row.id));
+  const node = Array.isArray(record.node)
+    ? (record.node as ExtensionEntry[]).filter(row => row.target === 'node' && !known.has(row.id))
+    : [];
+  return [...hub, ...node];
+}
+
+export async function fetchExtensionCatalog(signal?: AbortSignal): Promise<ExtensionCatalogResponse> {
+  const res = await apiFetch<ExtensionCatalogResponse>('/api/extensions/catalog', { signal });
+  if (!res || typeof res !== 'object' || !Array.isArray(res.modules)) {
+    throw new ApiError(502, undefined, 'invalid_catalog');
+  }
+  return res;
+}
+
+export function installExtension(
+  id: string,
+  opts?: { version?: string; trust?: boolean },
+  signal?: AbortSignal,
+): Promise<InstallExtensionResponse> {
+  const cleanId = safeManagedExtId(id);
+  const payload: { id: string; version?: string; trust?: boolean } = { id: decodeURIComponent(cleanId) };
+  if (opts?.version !== undefined) payload.version = opts.version;
+  payload.trust = opts?.trust === true;
+  return post<InstallExtensionResponse>('/api/extensions/install', payload, signal);
+}
+
+export function scaffoldExtension(
+  id: string,
+  template: ExtensionTemplate,
+  signal?: AbortSignal,
+): Promise<ScaffoldExtensionResponse> {
+  const cleanId = decodeURIComponent(safeManagedExtId(id));
+  if (!EXTENSION_TEMPLATES.includes(template)) throw new Error(t('badExt'));
+  return post<ScaffoldExtensionResponse>('/api/extensions/scaffold', { id: cleanId, template }, signal);
+}
+
+export function reloadExtensions(signal?: AbortSignal): Promise<ExtensionStateSnapshot> {
+  // Backend rejects any non-empty payload on /api/extensions/reload.
+  return apiFetch<ExtensionStateSnapshot>('/api/extensions/reload', { method: 'POST', signal });
+}
+
+export function readExtensionConfig(id: string, signal?: AbortSignal): Promise<ExtensionConfigResponse> {
+  return apiFetch<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, { signal });
+}
+
+export function saveExtensionConfig(
+  id: string,
+  values: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ExtensionConfigResponse> {
+  return post<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, values, signal);
+}
+
+export function toggleExtension(
+  id: string,
+  body: { enabled: boolean; confirm_trust_sha256?: string },
+  signal?: AbortSignal,
+): Promise<ExtensionStateSnapshot> {
+  const payload: { enabled: boolean; confirm_trust_sha256?: string } = { enabled: Boolean(body.enabled) };
+  if (body.confirm_trust_sha256 !== undefined) {
+    if (!isValidSha256(body.confirm_trust_sha256)) throw new Error(t('badId'));
+    payload.confirm_trust_sha256 = body.confirm_trust_sha256;
+  }
+  return post<ExtensionStateSnapshot>(`/api/extensions/${safeManagedExtId(id)}/toggle`, payload, signal);
+}
+
+export function deleteExtension(id: string, signal?: AbortSignal): Promise<ExtensionStateSnapshot> {
+  return apiFetch<ExtensionStateSnapshot>(`/api/extensions/${safeManagedExtId(id)}`, { method: 'DELETE', signal });
+}
+
+function validateContextItems(value: unknown): ContextItem[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new ApiError(502, undefined, 'invalid_context_response');
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 1 || keys[0] !== 'items' || !Array.isArray(obj.items)) {
+    throw new ApiError(502, undefined, 'invalid_context_response');
+  }
+  let totalBytes = 0;
+  const items: ContextItem[] = [];
+  for (const entry of obj.items) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new ApiError(502, undefined, 'invalid_context_response');
+    }
+    const row = entry as Record<string, unknown>;
+    const rowKeys = Object.keys(row);
+    if (
+      rowKeys.length !== 3 ||
+      typeof row.title !== 'string' ||
+      typeof row.source !== 'string' ||
+      typeof row.snippet !== 'string'
+    ) {
+      throw new ApiError(502, undefined, 'invalid_context_response');
+    }
+    totalBytes += utf8Bytes(row.title) + utf8Bytes(row.source) + utf8Bytes(row.snippet);
+    if (totalBytes > MAX_CONTEXT_TEXT_BYTES) {
+      throw new ApiError(502, undefined, 'invalid_context_response');
+    }
+    items.push({ title: row.title, source: row.source, snippet: row.snippet });
+  }
+  return items;
+}
+
+export async function queryExtensionContext(
+  id: string,
+  endpoint: string,
+  body: ContextQueryRequest,
+  signal?: AbortSignal,
+): Promise<ContextQueryResponse> {
+  const cleanId = safeExtId(id);
+  const cleanEndpoint = safeEndpoint(endpoint);
+  const query = body.query.trim();
+  if (!query) throw new ApiError(400, undefined, 'invalid_request');
+  const payload: ContextQueryRequest = { query };
+  const workspace = body.workspace_id?.trim();
+  if (workspace) payload.workspace_id = workspace;
+  if (body.max_items !== undefined) {
+    const count = Math.trunc(body.max_items);
+    if (Number.isFinite(count) && count >= 1 && count <= 100) payload.max_items = count;
+  }
+  const raw = await post<unknown>(`/api/ext/${cleanId}/${cleanEndpoint}`, payload, signal);
+  return { items: validateContextItems(raw) };
+}
+
+export function utf8Bytes(text: string): number {
+  return encoder.encode(text).byteLength;
+}
+
+export function contextItemBytes(item: ContextItem): number {
+  return utf8Bytes(item.title) + utf8Bytes(item.source) + utf8Bytes(item.snippet);
+}
+
+export function mergeAttachedContexts(
+  existing: readonly AttachedContext[],
+  provider: { id: string; trigger: string; label: string },
+  incoming: readonly ContextItem[],
+  maxBytes = MAX_CONTEXT_TEXT_BYTES,
+): { rows: AttachedContext[]; added: number; truncated: boolean } {
+  const seen = new Set(existing.map(item => JSON.stringify([item.extId, item.title, item.source, item.snippet])));
+  let used = existing.reduce((sum, item) => sum + contextItemBytes(item), 0);
+  const rows = existing.slice();
+  let added = 0;
+  let truncated = false;
+  for (const item of incoming) {
+    const sig = JSON.stringify([provider.id, item.title, item.source, item.snippet]);
+    if (seen.has(sig)) continue;
+    const size = contextItemBytes(item);
+    if (used + size > maxBytes) {
+      truncated = true;
+      continue;
+    }
+    seen.add(sig);
+    used += size;
+    rows.push({
+      ...item,
+      key: `${provider.id}:${rows.length}:${sig.length}:${used}`,
+      extId: provider.id,
+      trigger: provider.trigger,
+      label: provider.label,
+    });
+    added++;
+  }
+  return { rows, added, truncated };
+}
+
+export function matchContextTrigger(draft: string, providers: readonly ActiveContextProvider[]): TriggerMatch | null {
+  if (!draft || !providers.length) return null;
+  const match = /(?:^|\s)(@[a-z0-9_-]{1,31})(?:\s+([^\n]*))?$/i.exec(draft);
+  if (!match) return null;
+  const token = match[1];
+  const lower = token.toLowerCase();
+  const hasQuery = match[2] !== undefined;
+  const query = (match[2] ?? '').trim();
+  const hits = providers.filter(ext => {
+    const trigger = ext.context_provider.trigger.toLowerCase();
+    return hasQuery ? trigger === lower : trigger.startsWith(lower);
+  });
+  if (!hits.length) return null;
+  const start = match.index + (match[0].startsWith('@') ? 0 : 1);
+  return { start, end: draft.length, token, query, providers: hits };
+}
+
+export function stripTriggerMatch(draft: string, match: Pick<TriggerMatch, 'start' | 'end'>): string {
+  const before = draft.slice(0, match.start).replace(/[ \t]+$/, '');
+  const after = draft.slice(match.end).replace(/^[ \t]+/, '');
+  return before && after ? `${before} ${after}` : before || after;
+}
+
+export function formatContextBlock(attachments: readonly AttachedContext[]): string {
+  if (!attachments.length) return '';
+  let remaining = MAX_CONTEXT_TEXT_BYTES;
+  const parts: string[] = [];
+  for (const item of attachments) {
+    const size = contextItemBytes(item);
+    if (size > remaining) continue;
+    remaining -= size;
+    const header = `[${item.trigger} | ${item.title} | ${item.source}]`;
+    parts.push(`${header}\n${item.snippet}`);
+  }
+  if (!parts.length) return '';
+  return `<attached_context>\n${parts.join('\n---\n')}\n</attached_context>`;
+}
+
+let pendingPrompt: { epoch: number; prompt: string } | undefined;
+
+export function stageExtensionPrompt(epoch: number, prompt: string): void {
+  pendingPrompt = prompt ? { epoch, prompt } : undefined;
+}
+
+export function consumeExtensionPrompt(epoch: number): string {
+  const entry = pendingPrompt;
+  pendingPrompt = undefined;
+  return entry && entry.epoch === epoch ? entry.prompt : '';
+}
+
+export function buildAgentExtensionPrompt(opts: {
+  id: string;
+  template: ExtensionTemplate;
+  goal: string;
+  endpointUrl?: string;
+  apiDoc?: string;
+  scaffoldPath?: string;
+  files?: readonly string[];
+}): string {
+  const target = opts.scaffoldPath || `<hyperade-data>/extensions/${opts.id}`;
+  const lines = [
+    `Implement the HyperADE extension \`${opts.id}\` (template: \`${opts.template}\`).`,
+    `Directory: \`${target}\``,
+    opts.files?.length ? `Scaffolded files: ${opts.files.join(', ')}` : '',
+    '',
+    'Goal:',
+    opts.goal.trim(),
+  ].filter((line, index) => line !== '' || index === 3);
+
+  if (opts.endpointUrl?.trim()) {
+    lines.push('', `Target endpoint URL (store via config_schema, never hardcode secrets): ${opts.endpointUrl.trim()}`);
+  }
+  const doc = opts.apiDoc?.trim();
+  if (doc) {
+    const excerpt = doc.length > MAX_API_DOC_CHARS
+      ? `${doc.slice(0, MAX_API_DOC_CHARS)}\n...[truncated]`
+      : doc;
+    lines.push('', 'Reference API notes:', '```text', excerpt, '```');
+  }
+  lines.push(
+    '',
+    'Requirements (see `docs/extension-agent-guide.md`):',
+    '- Zero external dependencies: Python 3.10+ stdlib only (must pass under `python -S`).',
+    '- Register Hub routes in `register_hub(ctx)` and clean up resources with `ctx.on_close(fn)` (module-level `close()` is not called).',
+    '- Declare settings/secrets in `extension.json` `config_schema` and read them via `ctx.get_config()`; never read external agent config/state files, dotfiles, or `.env*`.',
+    '- UI is zero-build ES module `mount(slot, container, api)` returning an optional cleanup function; never use `innerHTML`.',
+    '- Styling: reuse HyperADE theme CSS variables (`--panel`, `--card`, `--ink`, `--muted`, `--accent`, `--hair`, `--mono`, `--chamfer-*`). Do not add vertical stripes, edge bars, or leading-edge inset shadows; use tonal fills, spacing, chamfers, or badges.',
+    `- Verify when finished with \`hyperade ext check ${opts.scaffoldPath || opts.id}\` (or \`python scripts/hyperade.py ext check ${opts.scaffoldPath || opts.id}\`). Do not auto-enable without owner review.`,
+  );
+  return lines.join('\n');
+}
+
+export function extractFindings(error: unknown): ExtensionFinding[] {
+  if (!(error instanceof ApiError) || !error.data || typeof error.data !== 'object') return [];
+  const raw = (error.data as Record<string, unknown>).findings;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ExtensionFinding => Boolean(
+    item && typeof item === 'object' &&
+    typeof (item as Record<string, unknown>).message === 'string' &&
+    typeof (item as Record<string, unknown>).severity === 'string' &&
+    typeof (item as Record<string, unknown>).code === 'string',
+  )).map(item => ({
+    severity: item.severity,
+    code: item.code,
+    path: typeof item.path === 'string' ? item.path : '',
+    line: typeof item.line === 'number' ? item.line : null,
+    message: item.message,
+  }));
+}
+
+export function extractTrustPrompt(error: unknown): { sha256: string } | null {
+  if (!(error instanceof ApiError) || (error.status !== 409 && error.status !== 403)) return null;
+  const data = error.data && typeof error.data === 'object' ? (error.data as Record<string, unknown>) : undefined;
+  const code = typeof error.code === 'string' ? error.code : '';
+  if (
+    data?.needs_trust_confirmation === true ||
+    code === 'trust_confirmation_required' ||
+    code === 'trust_required' ||
+    code === 'hash_mismatch'
+  ) {
+    const sha = typeof data?.sha256 === 'string' ? data.sha256 : '';
+    return { sha256: sha };
+  }
+  return null;
+}
+
+const SETTINGS_ERROR_KEYS: Readonly<Record<string, Key>> = {
+  local_setup_only: 'extErrLocalOnly',
+  extensions_disabled_in_demo: 'extErrDemo',
+  setup_disabled_in_demo: 'extErrDemo',
+  catalog_unavailable: 'extErrCatalogUnavailable',
+  invalid_catalog: 'extErrCatalogInvalid',
+  already_installed: 'extErrAlreadyInstalled',
+  already_exists: 'extErrAlreadyExists',
+  unsafe_extension_tree: 'extErrUnsafeTree',
+  scan_failed: 'extErrScanFailed',
+  trust_confirmation_required: 'extErrTrustRequired',
+  trust_required: 'extErrTrustRequired',
+  hash_mismatch: 'extErrHashMismatch',
+  sha256_mismatch: 'extErrHashMismatch',
+  invalid_context_response: 'extErrInvalidContext',
+  not_found: 'extErrNotFound',
+  version_not_found: 'extErrVersionNotFound',
+  id_mismatch: 'extErrIdMismatch',
+  version_mismatch: 'extErrVersionMismatch',
+  download_failed: 'extErrDownloadFailed',
+  origin_denied: 'extErrOriginDenied',
+  forbidden: 'extErrForbidden',
+  invalid_ext_id: 'extErrInvalidId',
+  invalid_template: 'extErrInvalidTemplate',
+  unsafe_directory: 'extErrUnsafeDir',
+  state_lock_timeout: 'extErrBusy',
+  state_write_failed: 'extErrStateWrite',
+  reload_failed: 'extErrReloadFailed',
+};
+
+const CONTEXT_ERROR_KEYS: Readonly<Record<string, Key>> = {
+  invalid_context_response: 'cmdCtxErrInvalid',
+  payload_too_large: 'cmdCtxErrTooLarge',
+  invalid_request: 'cmdCtxErrInvalidReq',
+  extension_error: 'cmdCtxErrFailed',
+  not_found: 'cmdCtxErrNotFound',
+  extensions_disabled_in_demo: 'cmdCtxErrDemo',
+};
+
+export function extErrorText(error: unknown, scope: 'settings' | 'commander' = 'settings'): string {
+  if (error instanceof ApiError && typeof error.code === 'string') {
+    const table = scope === 'commander' ? CONTEXT_ERROR_KEYS : SETTINGS_ERROR_KEYS;
+    const key = table[error.code];
+    if (key && lookup(key)) return t(key);
+  }
+  return errorText(error);
+}
