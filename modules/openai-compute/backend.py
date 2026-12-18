@@ -134,6 +134,73 @@ def _redact_pct_pass(text, secret_bytes, *, plus_space):
     return "".join(out)
 
 
+def _match_pct_bytes(text, pos, target):
+    end = pos + 3 * len(target)
+    if end > len(text):
+        return False
+    for idx, expected in enumerate(target):
+        off = pos + 3 * idx
+        if text[off] != "%" or text[off + 1] not in _HEX_CHARS or text[off + 2] not in _HEX_CHARS:
+            return False
+        if int(text[off + 1:off + 3], 16) != expected:
+            return False
+    return True
+
+
+def _redact_pct_nfa(text, secret, *, plus_space):
+    m = len(secret)
+    if m == 0 or not text:
+        return text
+    lit_sets = []
+    byte_sets = []
+    for ch in secret:
+        lits = {ch}
+        if plus_space and ch == " ":
+            lits.add("+")
+        lit_sets.append(lits)
+        byte_sets.append(ch.encode("utf-8"))
+    n = len(text)
+    pending = {}
+    spans = []
+    for i in range(n):
+        ch = text[i]
+        cur = pending.pop(i, None)
+        if ch in lit_sets[0] or (ch == "%" and _match_pct_bytes(text, i, byte_sets[0])):
+            if cur is None:
+                cur = {0: i}
+            elif 0 not in cur:
+                cur[0] = i
+        if not cur:
+            continue
+        for k, start in cur.items():
+            adv = []
+            if ch in lit_sets[k]:
+                adv.append(i + 1)
+            if ch == "%" and _match_pct_bytes(text, i, byte_sets[k]):
+                adv.append(i + 3 * len(byte_sets[k]))
+            nk = k + 1
+            for nxt in adv:
+                if nk == m:
+                    spans.append((start, nxt))
+                else:
+                    bucket = pending.setdefault(nxt, {})
+                    prev = bucket.get(nk)
+                    if prev is None or start < prev:
+                        bucket[nk] = start
+    if not spans:
+        return text
+    spans.sort(key=lambda pair: (pair[0], -pair[1]))
+    out = []
+    last = 0
+    for s, e in spans:
+        if s >= last:
+            out.append(text[last:s])
+            out.append("[REDACTED]")
+            last = e
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _redact_secret(text, secret):
     if not secret or not text:
         return text
@@ -141,11 +208,14 @@ def _redact_secret(text, secret):
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
     if "%" in text or (" " in secret and "+" in text):
-        secret_bytes = secret.encode("utf-8")
-        if "%" in text:
-            text = _redact_pct_pass(text, secret_bytes, plus_space=False)
-        if " " in secret and "+" in text:
-            text = _redact_pct_pass(text, secret_bytes, plus_space=True)
+        if len(secret) <= 256 and "%" in secret:
+            text = _redact_pct_nfa(text, secret, plus_space=" " in secret)
+        else:
+            secret_bytes = secret.encode("utf-8")
+            if "%" in text:
+                text = _redact_pct_pass(text, secret_bytes, plus_space=False)
+            if " " in secret and "+" in text:
+                text = _redact_pct_pass(text, secret_bytes, plus_space=True)
     return text
 
 

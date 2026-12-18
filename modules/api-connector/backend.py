@@ -166,6 +166,79 @@ def _hex_pat(byte):
 _HEX_CHARS = frozenset("0123456789abcdefABCDEF")
 
 
+def _match_pct_bytes(text, pos, target):
+    end = pos + 3 * len(target)
+    if end > len(text):
+        return False
+    for idx, expected in enumerate(target):
+        off = pos + 3 * idx
+        if text[off] != "%" or text[off + 1] not in _HEX_CHARS or text[off + 2] not in _HEX_CHARS:
+            return False
+        if int(text[off + 1:off + 3], 16) != expected:
+            return False
+    return True
+
+
+def _redact_pct_nfa(text, secret, *, plus_space, ignore_case=False):
+    m = len(secret)
+    if m == 0 or not text:
+        return text
+    lit_sets = []
+    byte_sets = []
+    for ch in secret:
+        forms = {ch}
+        if ignore_case:
+            forms.add(ch.lower())
+            forms.add(ch.upper())
+        lits = {c for c in forms if len(c) == 1}
+        if plus_space and ch == " ":
+            lits.add("+")
+        lit_sets.append(lits)
+        byte_sets.append(tuple(sorted({c.encode("utf-8") for c in forms})))
+    n = len(text)
+    pending = {}
+    spans = []
+    for i in range(n):
+        ch = text[i]
+        cur = pending.pop(i, None)
+        if ch in lit_sets[0] or (ch == "%" and any(_match_pct_bytes(text, i, b) for b in byte_sets[0])):
+            if cur is None:
+                cur = {0: i}
+            elif 0 not in cur:
+                cur[0] = i
+        if not cur:
+            continue
+        for k, start in cur.items():
+            adv = []
+            if ch in lit_sets[k]:
+                adv.append(i + 1)
+            if ch == "%":
+                for b in byte_sets[k]:
+                    if _match_pct_bytes(text, i, b):
+                        adv.append(i + 3 * len(b))
+            nk = k + 1
+            for nxt in adv:
+                if nk == m:
+                    spans.append((start, nxt))
+                else:
+                    bucket = pending.setdefault(nxt, {})
+                    prev = bucket.get(nk)
+                    if prev is None or start < prev:
+                        bucket[nk] = start
+    if not spans:
+        return text
+    spans.sort(key=lambda pair: (pair[0], -pair[1]))
+    out = []
+    last = 0
+    for s, e in spans:
+        if s >= last:
+            out.append(text[last:s])
+            out.append("[REDACTED]")
+            last = e
+    out.append(text[last:])
+    return "".join(out)
+
+
 def _redact_pct_pass(text, secret_bytes, *, plus_space, ignore_case=False):
     buf = bytearray()
     starts = []
@@ -192,10 +265,12 @@ def _redact_pct_pass(text, secret_bytes, *, plus_space, ignore_case=False):
                 ends.append(i + 1)
             i += 1
     hay = bytes(buf)
-    hay_cmp = hay.lower() if ignore_case else hay
-    needle = secret_bytes.lower() if ignore_case else secret_bytes
-    m = len(needle)
-    pos = hay_cmp.find(needle)
+    if ignore_case:
+        if secret_bytes.decode("utf-8", errors="replace").lower() in hay.decode("utf-8", errors="replace").lower():
+            return "[REDACTED]"
+        return text
+    m = len(secret_bytes)
+    pos = hay.find(secret_bytes)
     if pos < 0:
         return text
     out = []
@@ -207,7 +282,7 @@ def _redact_pct_pass(text, secret_bytes, *, plus_space, ignore_case=False):
             out.append(text[last:s])
             out.append("[REDACTED]")
             last = e
-        pos = hay_cmp.find(needle, pos + m)
+        pos = hay.find(secret_bytes, pos + m)
     out.append(text[last:])
     return "".join(out)
 
@@ -226,11 +301,14 @@ def _redact_plain(text, secret, *, ignore_case=False):
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
     if "%" in text or (" " in secret and "+" in text):
-        secret_bytes = secret.encode("utf-8")
-        if "%" in text:
-            text = _redact_pct_pass(text, secret_bytes, plus_space=False, ignore_case=ignore_case)
-        if " " in secret and "+" in text:
-            text = _redact_pct_pass(text, secret_bytes, plus_space=True, ignore_case=ignore_case)
+        if len(secret) <= 256 and ("%" in secret or ignore_case):
+            text = _redact_pct_nfa(text, secret, plus_space=" " in secret, ignore_case=ignore_case)
+        else:
+            secret_bytes = secret.encode("utf-8")
+            if "%" in text:
+                text = _redact_pct_pass(text, secret_bytes, plus_space=False, ignore_case=ignore_case)
+            if " " in secret and "+" in text:
+                text = _redact_pct_pass(text, secret_bytes, plus_space=True, ignore_case=ignore_case)
     return text
 
 

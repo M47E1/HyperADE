@@ -1503,7 +1503,7 @@ console.log("UI_ORDER_OK");
         oai_mod = _load_script("_test_oai_r1c", MODULES_DIR / "openai-compute/backend.py")
         _re.purge()
         space_secret = "demo key"
-        mixed = "x demo%20key y demo+key z"
+        mixed = "x d%65mo%20key y d%65mo+key z"
         self.assertEqual(api_mod._redact_text(mixed, space_secret), "x [REDACTED] y [REDACTED] z")
         self.assertEqual(oai_mod._redact_secret(mixed, space_secret), "x [REDACTED] y [REDACTED] z")
         slash_secret = "demo/key"
@@ -1513,14 +1513,21 @@ console.log("UI_ORDER_OK");
         ct_upper = api_mod._clean_content_type("application/vnd.%44emo%2f%4bey", slash_secret)
         self.assertNotIn("demo", ct_upper.lower())
         self.assertIn("[REDACTED]", ct_upper)
+        # B4a-2: Unicode multi-byte percent-encoded Content-Type case folding (Ékey vs %C3%89key).
+        ct_uni = api_mod._clean_content_type("application/vnd.%C3%89key", "Ékey")
+        self.assertEqual(ct_uni, "application/vnd.[REDACTED]")
+        ct_uni_lo = api_mod._clean_content_type("application/vnd.%c3%a9key", "Ékey")
+        self.assertEqual(ct_uni_lo, "application/vnd.[REDACTED]")
+        # B4a-1: literal %xx inside secret mixed with encoded slash.
+        self.assertEqual(api_mod._redact_text("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
+        self.assertEqual(oai_mod._redact_secret("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
         for cache_key in list(_re._cache):
             self.assertNotIn("demo", str(cache_key))
-        # B4a: secret containing '%' matches linearly without regex caching.
-        self.assertEqual(api_mod._redact_text("v=a%25b&w=a%b", "a%b"), "v=[REDACTED]&w=[REDACTED]")
+            self.assertNotIn("a%41", str(cache_key))
 
         # B4c: numeric webhook secret spanning 160-char summary boundary redacted before truncation.
         num_secret = "98765432109876543210"
-        pad = "a" * 150
+        pad = "a" * 144
         raw_num = json.dumps([pad, int(num_secret)]).encode("utf-8")
         wh_ctx = _mount_backend("webhook-inbox", config={"signing_secret": num_secret})
         try:
@@ -1529,8 +1536,9 @@ console.log("UI_ORDER_OK");
             self.assertEqual(st, 202)
             st, _, evs, _ = _call(wh_ctx, "GET", "events")
             self.assertEqual(st, 200)
-            self.assertNotIn("987654", evs["events"][0]["summary"])
-            self.assertNotIn("987654", evs["events"][0]["payload_preview"])
+            self.assertNotIn("9876", evs["events"][0]["summary"])
+            self.assertIn("[REDACTED]", evs["events"][0]["summary"])
+            self.assertNotIn("9876", evs["events"][0]["payload_preview"])
         finally:
             for fn in reversed(getattr(wh_ctx, "_closers", getattr(wh_ctx, "closers", ()))):
                 fn()

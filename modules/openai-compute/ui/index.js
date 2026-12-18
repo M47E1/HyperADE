@@ -10,7 +10,7 @@ function el(tag, className, text) {
 
 export function mount(slot, container, api) {
   let disposed = false;
-  let configured = false;
+  let configured = null;
   let appliedProbeSeq = 0;
   let loadSeq = 0;
   let localProbing = false;
@@ -48,7 +48,7 @@ export function mount(slot, container, api) {
     if (data.label) title.textContent = data.label;
     configured = Boolean(data.configured);
     hint.hidden = configured;
-    probeBtn.disabled = localProbing || !configured;
+    probeBtn.disabled = localProbing || configured === false;
 
     if (!configured) {
       badge.textContent = "Unconfigured";
@@ -144,7 +144,7 @@ export function mount(slot, container, api) {
     } finally {
       if (probeSeq === activeProbeSeq) {
         localProbing = false;
-        if (!disposed) probeBtn.disabled = !configured;
+        if (!disposed) probeBtn.disabled = configured === false;
       }
     }
   });
