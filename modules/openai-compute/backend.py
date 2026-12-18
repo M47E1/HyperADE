@@ -197,6 +197,8 @@ def _redact_pct_nfa(text, secret, *, plus_space):
             out.append(text[last:s])
             out.append("[REDACTED]")
             last = e
+        elif e > last:
+            last = e
     out.append(text[last:])
     return "".join(out)
 

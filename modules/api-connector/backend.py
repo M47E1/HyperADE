@@ -235,6 +235,8 @@ def _redact_pct_nfa(text, secret, *, plus_space, ignore_case=False):
             out.append(text[last:s])
             out.append("[REDACTED]")
             last = e
+        elif e > last:
+            last = e
     out.append(text[last:])
     return "".join(out)
 
@@ -403,7 +405,10 @@ def _clean_content_type(raw_header, secret):
     raw = "".join(c for c in raw if ord(c) >= 0x20 and not (0x7F <= ord(c) <= 0x9F))
     lower = raw.lower()
     if secret:
-        lower = _redact_text(lower, secret.lower(), ignore_case=True)
+        lower = _redact_text(lower, secret, ignore_case=True)
+        lo_secret = secret.lower()
+        if lo_secret != secret:
+            lower = _redact_text(lower, lo_secret, ignore_case=True)
     return lower[:256]
 
 

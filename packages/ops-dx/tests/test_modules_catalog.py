@@ -1513,14 +1513,20 @@ console.log("UI_ORDER_OK");
         ct_upper = api_mod._clean_content_type("application/vnd.%44emo%2f%4bey", slash_secret)
         self.assertNotIn("demo", ct_upper.lower())
         self.assertIn("[REDACTED]", ct_upper)
-        # B4a-2: Unicode multi-byte percent-encoded Content-Type case folding (Ékey vs %C3%89key).
+        # B4a-2: Unicode multi-byte percent-encoded Content-Type case folding (Ékey vs %C3%89key, İkey vs %C4%B0key).
         ct_uni = api_mod._clean_content_type("application/vnd.%C3%89key", "Ékey")
         self.assertEqual(ct_uni, "application/vnd.[REDACTED]")
         ct_uni_lo = api_mod._clean_content_type("application/vnd.%c3%a9key", "Ékey")
         self.assertEqual(ct_uni_lo, "application/vnd.[REDACTED]")
-        # B4a-1: literal %xx inside secret mixed with encoded slash.
+        ct_doti = api_mod._clean_content_type("application/vnd.%C4%B0key", "İkey")
+        self.assertEqual(ct_doti, "application/vnd.[REDACTED]")
+        ct_doti_lit = api_mod._clean_content_type("application/vnd.İkey", "İkey")
+        self.assertEqual(ct_doti_lit, "application/vnd.[REDACTED]")
+        # B4a-1: literal %xx inside secret mixed with encoded slash, plus overlapping NFA confluence (1a%3).
         self.assertEqual(api_mod._redact_text("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
         self.assertEqual(oai_mod._redact_secret("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
+        self.assertEqual(api_mod._redact_text("1%61%31%61%3", "1a%3"), "[REDACTED]")
+        self.assertEqual(oai_mod._redact_secret("1%61%31%61%3", "1a%3"), "[REDACTED]")
         for cache_key in list(_re._cache):
             self.assertNotIn("demo", str(cache_key))
             self.assertNotIn("a%41", str(cache_key))
@@ -1539,6 +1545,7 @@ console.log("UI_ORDER_OK");
             self.assertNotIn("9876", evs["events"][0]["summary"])
             self.assertIn("[REDACTED]", evs["events"][0]["summary"])
             self.assertNotIn("9876", evs["events"][0]["payload_preview"])
+            self.assertIn("[REDACTED]", evs["events"][0]["payload_preview"])
         finally:
             for fn in reversed(getattr(wh_ctx, "_closers", getattr(wh_ctx, "closers", ()))):
                 fn()
