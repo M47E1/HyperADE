@@ -3,17 +3,22 @@
 import ast
 import os
 import re
+from hashlib import sha256
 from pathlib import Path
 
+from hyperade_artifact_sandbox._fs import _stamp
 from hyperade_drop import is_plain_local
 from hyperade_drop.fs import Directory
-from hyperade_hub_gateway.extensions import _check_tree_names, extension_tree_sha256
+from hyperade_hub_gateway.extensions import _check_tree_names, _finalize_tree_hash
 from hyperade_protocol import decode_json
 from hyperade_protocol.extensions import extension_subpath, validate_extension_manifest
 
 _MAX_MANIFEST = 64 << 10
 _MAX_SOURCE = 4 << 20
+MAX_TREE_BYTES = 64 << 20
 _SUBPROCESS_SHELL = frozenset({"getoutput", "getstatusoutput"})
+_SUBPROCESS_POPEN = frozenset({"Popen", "run", "call", "check_call", "check_output"})
+_BUILTIN_ROOTS = frozenset({"builtins", "eval", "exec", "compile", "__import__"})
 _PATH_CALLS = frozenset({"os.path.join", "posixpath.join", "ntpath.join", "pathlib.Path", "Path"})
 
 # Denylist constants kept under _DENY_* (split literals keep audit_compliance.py clean without allowlist edits).
@@ -28,11 +33,14 @@ _DENY_STATE_RE = re.compile(r"(?i)(?:^|[^a-z0-9_])state" r"_[a-z0-9_*.-]*\.sqlit
 _DENY_HOOKS_RE = re.compile(r"(?i)(?:^|[/\\])\.git[/\\]hooks(?:$|[/\\])")
 _DENY_ENV_RE = re.compile(r"\b(?:" + "|".join(sorted(_DENY_ENV)) + r")\b")
 _ACCENT_RE = re.compile(
-    r"\b(?:border-(?:left|inline-start)(?:-(?:width|color|style))?|"
+    r"\b(?P<prop>border-(?:left|inline-start)(?:-(?:width|color|style))?|"
     r"border(?:Left|InlineStart)(?:Width|Color|Style)?)['\"]?\s*:"
     r"|\bborder-l(?:-[\w\[\]-]+)?(?=[\s'\";])"
     r"|\bbox-shadow\s*:[^;{}]*\binset\s+[1-9]\d*px\s+0(?:px)?\s+0(?:px)?\b"
     r"|\b(?:left[-_ ]accent(?:[-_ ]bar)?|accent[-_ ](?:bar|left|rail)|accentBar)\b", re.I,
+)
+_BORDER_CLEAR_RE = re.compile(
+    r"\s*['\"]?\s*(?:none|0(?:px)?)\s*(?:!important\s*)?['\"]?\s*(?=[;},)\n]|$)", re.I,
 )
 _JS_ACCENT_RE = re.compile(r"\.\s*border(?:Left|InlineStart)(?:Width|Color|Style)?\s*=")
 _LEFT_BAR_RES = (
@@ -53,6 +61,33 @@ def _read_bounded(stream, limit: int) -> bytes | None:
             return bytes(buf)
         buf.extend(chunk)
     return None
+
+
+def _read_snapshot(stream, *, limit: int | None, tree_left: int) -> tuple[str, bytes | None, int, bytes]:
+    before = os.fstat(stream.fileno())
+    if limit is not None and before.st_size > limit:
+        return "file_too_large", None, 0, b""
+    if before.st_size > tree_left:
+        return "tree_too_large", None, 0, b""
+    cap = tree_left if limit is None else min(limit, tree_left)
+    buf = bytearray() if limit is not None else None
+    digest, total = sha256(), 0
+    while True:
+        chunk = stream.read(min(65536, cap + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if limit is not None and total > limit:
+            return "file_too_large", None, 0, b""
+        if total > tree_left:
+            return "tree_too_large", None, 0, b""
+        if buf is not None:
+            buf.extend(chunk)
+        digest.update(chunk)
+    after = os.fstat(stream.fileno())
+    if total != before.st_size or stream.tell() != before.st_size or _stamp(before) != _stamp(after) or after.st_nlink != 1:
+        return "changed", None, 0, b""
+    return "ok", (bytes(buf) if buf is not None else None), before.st_size, digest.digest()
 
 
 def _denied_text(text: str) -> tuple[str, str] | None:
@@ -79,6 +114,283 @@ def _expr_parts(node: ast.AST) -> list[str]:
     return []
 
 
+class _PythonScanner(ast.NodeVisitor):
+    """Lexical, source-order AST scanner for imports, aliases, shadowing, and dangerous calls."""
+
+    def __init__(self, rel: str, add):
+        self.rel = rel
+        self.add = add
+        self.scopes: list[tuple[dict[str, str], str]] = []
+
+    def _lookup(self, name: str) -> str | None:
+        last = len(self.scopes) - 1
+        for idx in range(last, -1, -1):
+            scope, kind = self.scopes[idx]
+            if idx != last and kind == "class":
+                continue
+            if name in scope:
+                return scope[name]
+        return None
+
+    def _resolve(self, expr: ast.AST) -> str:
+        if isinstance(expr, ast.Name):
+            found = self._lookup(expr.id)
+            return found if found else expr.id
+        if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
+            base = self._resolve(expr.value)
+            return f"{base}.{expr.attr}" if base else ""
+        return ""
+
+    def _alias_value(self, expr: ast.AST) -> str:
+        cur = expr
+        while isinstance(cur, ast.Attribute):
+            cur = cur.value
+        if not isinstance(cur, ast.Name):
+            return ""
+        found = self._lookup(cur.id)
+        if found or (found is None and cur.id in _BUILTIN_ROOTS):
+            return self._resolve(expr)
+        return ""
+
+    def _bind(self, name: str, value: str, *, skip_comp: bool = False) -> None:
+        if skip_comp:
+            for scope, kind in reversed(self.scopes):
+                if kind != "comp":
+                    scope[name] = value
+                    return
+        self.scopes[-1][0][name] = value
+
+    def _shadow_target(self, target: ast.AST) -> None:
+        if isinstance(target, ast.Name):
+            self._bind(target.id, "")
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._shadow_target(elt)
+        elif isinstance(target, ast.Starred):
+            self._shadow_target(target.value)
+        else:
+            self.visit(target)
+
+    def _visit_args_outer(self, args: ast.arguments) -> list[str]:
+        for default in args.defaults:
+            self.visit(default)
+        for default in args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+        if args.vararg is not None:
+            all_args.append(args.vararg)
+        if args.kwarg is not None:
+            all_args.append(args.kwarg)
+        for arg in all_args:
+            if arg.annotation is not None:
+                self.visit(arg.annotation)
+        return [arg.arg for arg in all_args]
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.scopes.append(({}, "module"))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    def _visit_func(self, node) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        params = self._visit_args_outer(node.args)
+        if node.returns is not None:
+            self.visit(node.returns)
+        self._bind(node.name, "")
+        self.scopes.append(({p: "" for p in params}, "func"))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    visit_FunctionDef = _visit_func
+    visit_AsyncFunctionDef = _visit_func
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        params = self._visit_args_outer(node.args)
+        self.scopes.append(({p: "" for p in params}, "func"))
+        try:
+            self.visit(node.body)
+        finally:
+            self.scopes.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+        self.scopes.append(({}, "class"))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+        self._bind(node.name, "")
+
+    def _visit_comp(self, node, *elts) -> None:
+        gens = node.generators
+        self.visit(gens[0].iter)
+        self.scopes.append(({}, "comp"))
+        try:
+            for idx, gen in enumerate(gens):
+                if idx > 0:
+                    self.visit(gen.iter)
+                self._shadow_target(gen.target)
+                for cond in gen.ifs:
+                    self.visit(cond)
+            for elt in elts:
+                self.visit(elt)
+        finally:
+            self.scopes.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comp(node, node.elt)
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comp(node, node.elt)
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comp(node, node.elt)
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comp(node, node.key, node.value)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        line = getattr(node, "lineno", None)
+        for a in node.names:
+            top = a.name.split(".", 1)[0]
+            self._bind(a.asname or top, a.name if a.asname else top)
+            if top == "ctypes":
+                self.add("warning", "import_ctypes", self.rel, line, "Imports ctypes")
+            elif top in ("urllib", "socket") or a.name == "http.client" or a.name.startswith("http.client."):
+                self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {a.name}")
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        if not node.module or node.level:
+            return
+        line = getattr(node, "lineno", None)
+        mod, top = node.module, node.module.split(".", 1)[0]
+        for a in node.names:
+            if a.name != "*":
+                self._bind(a.asname or a.name, f"{mod}.{a.name}")
+            if mod == "http" and a.name == "client":
+                self.add("warning", "network_import", self.rel, line, "Imports outbound network module: http.client")
+        if top == "ctypes":
+            self.add("warning", "import_ctypes", self.rel, line, "Imports ctypes")
+        elif top in ("urllib", "socket") or mod == "http.client" or mod.startswith("http.client."):
+            self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {mod}")
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.visit(node.value)
+        rhs = self._alias_value(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self._bind(target.id, rhs)
+            else:
+                self._shadow_target(target)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
+            rhs = self._alias_value(node.value)
+            if isinstance(node.target, ast.Name):
+                self._bind(node.target.id, rhs)
+            else:
+                self._shadow_target(node.target)
+        elif not isinstance(node.target, ast.Name):
+            self.visit(node.target)
+
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        self._bind(node.target.id, self._alias_value(node.value), skip_comp=True)
+
+    def _visit_for(self, node) -> None:
+        self.visit(node.iter)
+        self._shadow_target(node.target)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    visit_For = _visit_for
+    visit_AsyncFor = _visit_for
+
+    def _visit_with(self, node) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self._shadow_target(item.optional_vars)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    visit_With = _visit_with
+    visit_AsyncWith = _visit_with
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is not None:
+            self.visit(node.type)
+        if node.name:
+            self._bind(node.name, "")
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if isinstance(node.value, (str, bytes)):
+            val = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+            if hit := _denied_text(val):
+                self.add("error", hit[0], self.rel, getattr(node, "lineno", None), hit[1])
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if isinstance(node.op, ast.Div):
+            parts = _expr_parts(node)
+            if ".git" in parts and "hooks" in parts:
+                self.add("error", "git_hooks", self.rel, getattr(node, "lineno", None), "Constructs forbidden .git/hooks path")
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        line = getattr(node, "lineno", None)
+        target = self._resolve(node.func)
+        base = target.removeprefix("builtins.")
+        if base in ("eval", "exec"):
+            self.add("error", "dynamic_exec", self.rel, line, f"Forbidden call to {base}()")
+        elif base == "compile":
+            self.add("warning", "dynamic_compile", self.rel, line, "Calls compile()")
+        elif target in ("os.system", "os.popen"):
+            self.add("error", "shell_exec", self.rel, line, f"Forbidden call to {target}()")
+        elif target.startswith("subprocess."):
+            member = target.split(".", 1)[1]
+            if member in _SUBPROCESS_SHELL:
+                self.add("error", "shell_exec", self.rel, line, f"Forbidden shell call {target}()")
+            bad_kw = any(
+                k.arg is None or (k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False))
+                for k in node.keywords
+            )
+            bad_pos = (
+                member in _SUBPROCESS_POPEN and len(node.args) >= 9
+                and not (isinstance(node.args[8], ast.Constant) and node.args[8].value is False)
+            )
+            if bad_kw or bad_pos:
+                self.add("error", "shell_true", self.rel, line, f"{target}() must not use shell=True or dynamic shell")
+        elif base == "__import__" or target == "importlib.import_module":
+            arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+            if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+                self.add("warning", "dynamic_import", self.rel, line, f"Dynamic import via {target}()")
+        if target in _PATH_CALLS or target.endswith(".joinpath"):
+            parts = _expr_parts(node)
+            if ".git" in parts and "hooks" in parts:
+                self.add("error", "git_hooks", self.rel, line, "Constructs forbidden .git/hooks path")
+        self.generic_visit(node)
+
+
 def _scan_python(rel: str, raw: bytes, add) -> None:
     try:
         text = raw.decode("utf-8")
@@ -90,71 +402,7 @@ def _scan_python(rel: str, raw: bytes, add) -> None:
         add("error", "syntax_error", rel, getattr(exc, "lineno", None), f"Syntax error: {getattr(exc, 'msg', exc)}")
         return
 
-    aliases: dict[str, str] = {}
-    for node in ast.walk(tree):
-        line = getattr(node, "lineno", None)
-        if isinstance(node, ast.Import):
-            for a in node.names:
-                top = a.name.split(".", 1)[0]
-                aliases[a.asname or top] = a.name if a.asname else top
-                if top == "ctypes":
-                    add("warning", "import_ctypes", rel, line, "Imports ctypes")
-                elif top in ("urllib", "socket") or a.name == "http.client" or a.name.startswith("http.client."):
-                    add("warning", "network_import", rel, line, f"Imports outbound network module: {a.name}")
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            mod, top = node.module, node.module.split(".", 1)[0]
-            for a in node.names:
-                if a.name != "*":
-                    aliases[a.asname or a.name] = f"{mod}.{a.name}"
-                if mod == "http" and a.name == "client":
-                    add("warning", "network_import", rel, line, "Imports outbound network module: http.client")
-            if top == "ctypes":
-                add("warning", "import_ctypes", rel, line, "Imports ctypes")
-            elif top in ("urllib", "socket") or mod == "http.client" or mod.startswith("http.client."):
-                add("warning", "network_import", rel, line, f"Imports outbound network module: {mod}")
-
-    def resolve(func: ast.AST) -> str:
-        if isinstance(func, ast.Name):
-            return aliases.get(func.id, func.id)
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-            return f"{aliases.get(func.value.id, func.value.id)}.{func.attr}"
-        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Attribute):
-            return f"{resolve(func.value)}.{func.attr}"
-        return ""
-
-    for node in ast.walk(tree):
-        line = getattr(node, "lineno", None)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
-            val = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
-            if hit := _denied_text(val):
-                add("error", hit[0], rel, line, hit[1])
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            parts = _expr_parts(node)
-            if ".git" in parts and "hooks" in parts:
-                add("error", "git_hooks", rel, line, "Constructs forbidden .git/hooks path")
-        elif isinstance(node, ast.Call):
-            target = resolve(node.func)
-            base = target.removeprefix("builtins.")
-            if base in ("eval", "exec"):
-                add("error", "dynamic_exec", rel, line, f"Forbidden call to {base}()")
-            elif base == "compile":
-                add("warning", "dynamic_compile", rel, line, "Calls compile()")
-            elif target in ("os.system", "os.popen"):
-                add("error", "shell_exec", rel, line, f"Forbidden call to {target}()")
-            elif target.startswith("subprocess."):
-                if target.split(".", 1)[1] in _SUBPROCESS_SHELL:
-                    add("error", "shell_exec", rel, line, f"Forbidden shell call {target}()")
-                if any(k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False)
-                       for k in node.keywords):
-                    add("error", "shell_true", rel, line, f"{target}() must not use shell=True or dynamic shell")
-            elif base == "__import__" or target == "importlib.import_module":
-                arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
-                if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
-                    add("warning", "dynamic_import", rel, line, f"Dynamic import via {target}()")
-            if target in _PATH_CALLS or target.endswith(".joinpath"):
-                parts = _expr_parts(node)
-                if ".git" in parts and "hooks" in parts:
-                    add("error", "git_hooks", rel, line, "Constructs forbidden .git/hooks path")
+    _PythonScanner(rel, add).visit(tree)
 
     for lineno, line_text in enumerate(text.splitlines(), 1):
         if line_text.lstrip().startswith("#"):
@@ -173,7 +421,12 @@ def _scan_ui(rel: str, raw: bytes, is_js: bool, add) -> None:
         add("error", "invalid_utf8", rel, None, f"Invalid UTF-8 encoding: {exc.reason}")
         return
     code = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n") + " ", text, flags=re.S)
-    hits = {code.count("\n", 0, m.start()) + 1 for m in _ACCENT_RE.finditer(code)}
+    hits = set()
+    for m in _ACCENT_RE.finditer(code):
+        prop = m.group("prop")
+        if prop and not prop.lower().endswith("color") and _BORDER_CLEAR_RE.match(code, m.end()):
+            continue
+        hits.add(code.count("\n", 0, m.start()) + 1)
     if is_js:
         hits.update(code.count("\n", 0, m.start()) + 1 for m in _JS_ACCENT_RE.finditer(code))
     for block in re.finditer(r"\{([^{}]*)\}", code):
@@ -183,9 +436,11 @@ def _scan_ui(rel: str, raw: bytes, is_js: bool, add) -> None:
         add("error", "left_accent_border", rel, line, "Forbidden left accent border or narrow left bar")
 
 
-def scan_extension(ext_dir: str | os.PathLike) -> dict:
+def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) -> dict:
     """Validate and statically scan an extension directory without executing it."""
     findings, seen, files = [], set(), []
+    fingerprints: dict[str, tuple[int, bytes]] = {}
+    py_sources: dict[str, bytes] = {}
 
     def add(severity: str, code: str, path: str, line: int | None, message: str) -> None:
         if (severity, code, path, line) not in seen:
@@ -194,7 +449,10 @@ def scan_extension(ext_dir: str | os.PathLike) -> dict:
 
     def fail(msg: str) -> dict:
         add("error", "unsafe_directory", "", None, msg)
-        return {"ok": False, "sha256": "", "manifest": None, "files": [], "findings": findings}
+        out = {"ok": False, "sha256": "", "manifest": None, "files": [], "findings": findings}
+        if collect_python:
+            out["_python_sources"] = {}
+        return out
 
     raw_path = Path(ext_dir)
     if ".." in raw_path.parts or not raw_path.name:
@@ -208,14 +466,16 @@ def scan_extension(ext_dir: str | os.PathLike) -> dict:
     if not is_plain_local(root):
         return fail("Extension directory does not exist or is a link")
 
-    tree_safe, manifest_raw, manifest_seen = True, None, False
+    tree_safe, manifest_raw, manifest_seen, tree_bytes = True, None, False, 0
+    root_path: Path | None = None
 
     def walk(current: Path, prefix: str) -> None:
-        nonlocal tree_safe, manifest_raw, manifest_seen
+        nonlocal tree_safe, manifest_raw, manifest_seen, tree_bytes, root_path
         try:
             with Directory(current) as parent:
                 if not prefix:
                     _check_tree_names(parent.path.parts[1:-1], allow_hidden=True)
+                    root_path = parent.path
                 _check_tree_names((parent.path.name,))
                 with os.scandir(parent.scan_path) as it:
                     names = sorted(entry.name for entry in it)
@@ -235,7 +495,10 @@ def scan_extension(ext_dir: str | os.PathLike) -> dict:
                     folded_seen.add(folded)
                     safe_names.append(name)
                 for name in safe_names:
-                    rel, child = (f"{prefix}/{name}" if prefix else name), parent.path / name
+                    child = parent.path / name
+                    rel = child.relative_to(root_path).as_posix() if root_path is not None else (
+                        f"{prefix}/{name}" if prefix else name
+                    )
                     if is_plain_local(child):
                         if name != "__pycache__":
                             walk(child, rel)
@@ -255,19 +518,35 @@ def scan_extension(ext_dir: str | os.PathLike) -> dict:
                     is_manifest = rel == "extension.json"
                     is_py = lower.endswith(".py")
                     is_ui = lower.startswith("ui/") and lower.endswith((".css", ".js", ".mjs"))
-                    if not (is_manifest or is_py or is_ui):
+                    if not (is_manifest or is_py or is_ui) and not tree_safe:
                         continue
-                    limit = _MAX_MANIFEST if is_manifest else _MAX_SOURCE
+                    limit = (_MAX_MANIFEST if is_manifest else _MAX_SOURCE) if (is_manifest or is_py or is_ui) else None
                     with parent.open_read(name) as stream:
-                        data = _read_bounded(stream, limit)
+                        status, data, size, file_digest = _read_snapshot(
+                            stream, limit=limit, tree_left=max(0, MAX_TREE_BYTES - tree_bytes),
+                        )
                     if is_manifest:
-                        manifest_seen, manifest_raw = True, data
-                    if data is None:
+                        manifest_seen = True
+                    if status == "file_too_large":
                         add("error", "file_too_large", rel, None, f"{rel} exceeds size limit")
-                    elif is_py:
-                        _scan_python(rel, data, add)
-                    elif is_ui:
-                        _scan_ui(rel, data, lower.endswith((".js", ".mjs")), add)
+                        tree_safe = False
+                    elif status == "tree_too_large":
+                        add("error", "tree_too_large", rel, None, "Extension tree exceeds total scan size limit")
+                        tree_safe = False
+                    elif status == "changed":
+                        add("error", "hash_failed", rel, None, "Extension file changed during scan")
+                        tree_safe = False
+                    else:
+                        tree_bytes += size
+                        fingerprints[rel] = (size, file_digest)
+                        if is_manifest:
+                            manifest_raw = data
+                        elif is_py and data is not None:
+                            if collect_python:
+                                py_sources[rel] = data
+                            _scan_python(rel, data, add)
+                        elif is_ui and data is not None:
+                            _scan_ui(rel, data, lower.endswith((".js", ".mjs")), add)
         except (OSError, ValueError):
             add("error", "unsafe_directory", prefix, None, "Extension directory cannot be safely traversed")
             tree_safe = False
@@ -290,11 +569,9 @@ def scan_extension(ext_dir: str | os.PathLike) -> dict:
                 if extension_subpath(ref) not in file_set:
                     add("error", code, ref, None, f"Declared file not found: {ref}")
 
-    digest = ""
-    if tree_safe:
-        try:
-            digest = extension_tree_sha256(root)
-        except (OSError, ValueError):
-            add("error", "hash_failed", "", None, "Failed to hash extension tree safely")
-    return {"ok": not any(f["severity"] == "error" for f in findings), "sha256": digest,
-            "manifest": manifest, "files": files, "findings": findings}
+    digest = _finalize_tree_hash(fingerprints) if tree_safe else ""
+    out = {"ok": not any(f["severity"] == "error" for f in findings), "sha256": digest,
+           "manifest": manifest, "files": files, "findings": findings}
+    if collect_python:
+        out["_python_sources"] = py_sources
+    return out

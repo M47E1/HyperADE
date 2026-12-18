@@ -1,7 +1,7 @@
 """Loopback owner setup and the lifetime of optional private listeners."""
 
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from copy import deepcopy
 from dataclasses import asdict
@@ -90,30 +90,79 @@ class SetupOnboarding:
             policy.delete(ext_id, self._reload_extensions_locked)
             return self._extension_state()
 
-    def install_extension(self, ext_id, *, version=None, trust=False):
-        from hyperade_ops_dx.ext_cli import install_extension
+    def _reject_external_extension(self, ext_id, policy):
+        from hyperade_ops_dx.ext_cli import ExtCliError, _has_external_extension, _is_under_dir
 
-        with self._extension_access(write=True):
+        managed = self.data / "extensions"
+        if ext_id in policy.catalog and not _is_under_dir(policy.catalog[ext_id][0], managed):
+            raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed externally")
+        app = self.local.app if isinstance(self.local, EmbeddedNode) else None
+        node_registry = app.extensions if app is not None else None
+        if node_registry is not None:
+            ctx = getattr(node_registry, "_contexts", {}).get(ext_id)
+            if ctx is not None and not _is_under_dir(ctx.ext_dir, managed):
+                raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed externally")
+            if (ext_id not in policy.catalog
+                    and any(row.get("id") == ext_id and row.get("status") != "error" for row in node_registry.listing())):
+                raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed externally")
+        cli = merge_dirs(resolve_ext_dirs(self._ext_dirs))
+        if _has_external_extension(ext_id, self.data, external_dirs=(*cli, *self._setup["ext_dirs"])):
+            raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed externally")
+
+    def install_extension(self, ext_id, *, version=None, trust=False):
+        from hyperade_ops_dx.ext_cli import _check_ext_id, install_extension
+
+        ext_id = _check_ext_id(ext_id)
+        with self._extension_access(write=True) as policy:
+            self._reject_external_extension(ext_id, policy)
             data = self.data
         state = {}
 
+        @contextmanager
+        def commit_scope():
+            with self._extension_access(write=True) as policy:
+                self._reject_external_extension(ext_id, policy)
+                try:
+                    yield
+                except BaseException:
+                    if state.get("started"):
+                        with suppress(Exception):
+                            self._reload_extensions_locked()
+                    raise
+
         def commit():
+            state["started"] = True
             self._reload_extensions_locked()
             state["extensions"] = self._extension_state()
 
         result = install_extension(
             ext_id, data_dir=data, version=version, trust=trust, notify_hub=False,
-            commit_lock=lambda: self._extension_access(write=True), on_commit=commit,
+            commit_lock=commit_scope, on_commit=commit, external_dirs=(),
         )
         return dict(result, reloaded=True, extensions=state["extensions"])
 
     def scaffold_extension(self, ext_id, template):
-        from hyperade_ops_dx.ext_cli import _check_ext_id, _ensure_child_dir, init_extension
+        from hyperade_ops_dx.ext_cli import (
+            ExtCliError, _check_ext_id, _ensure_child_dir, _safe_remove_dir, _save_untrusted, init_extension,
+        )
 
         ext_id = _check_ext_id(ext_id)
-        with self._extension_access(write=True):
-            target = _ensure_child_dir(self.data, "extensions") / ext_id
-            result = init_extension(ext_id, template, target)
+        with self._extension_access(write=True) as policy:
+            store = policy.store
+            with store.lock():
+                self._reject_external_extension(ext_id, policy)
+                target = _ensure_child_dir(self.data, "extensions") / ext_id
+                if os.path.lexists(target):
+                    raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
+                result = init_extension(ext_id, template, target)
+                try:
+                    _save_untrusted(store, ext_id)
+                except (OSError, ValueError):
+                    _safe_remove_dir(Path(result["path"]))
+                    raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
+                except BaseException:
+                    _safe_remove_dir(Path(result["path"]))
+                    raise
             self._reload_extensions_locked()
             return dict(result, extensions=self._extension_state())
 

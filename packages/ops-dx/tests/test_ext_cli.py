@@ -14,26 +14,28 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Barrier, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 import urllib.request
 import zipfile
+import zlib
 
 from hyperade_drop.fs import Directory
 from hyperade_hub_gateway import extensions as hub_extensions
-from hyperade_hub_gateway.extensions import ExtensionStateStore
+from hyperade_hub_gateway.extensions import ExtensionStateStore, TrustRequired, extension_tree_sha256
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_hub_gateway.updater import DOWNLOAD_HOSTS, RELEASES, Redirect
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_loopback_auth.fs import write_private
-from hyperade_ops_dx import ext_cli
+from hyperade_ops_dx import ext_cli, ext_scanner
 from hyperade_ops_dx.ext_cli import (
     ENV_REGISTRY_URL,
     ExtCliError,
@@ -93,12 +95,12 @@ def _make_targz(entries):
     return gzip.compress(raw.getvalue(), compresslevel=1, mtime=0)
 
 
-def _sample_files(ext_id="demo-ext", *, manifest_id=None, backend=None):
+def _sample_files(ext_id="demo-ext", *, manifest_id=None, version="0.1.0", backend=None):
     manifest = {
         "schema": 1,
         "id": manifest_id or ext_id,
         "name": "Demo Ext",
-        "version": "0.1.0",
+        "version": version,
         "target": "hub",
         "backend": "backend.py",
         "ui": {"entry": "ui/index.js", "style": "ui/style.css", "slots": [{"kind": "nav_tab"}]},
@@ -177,6 +179,7 @@ class _TempCase(unittest.TestCase):
         env_patch = patch.dict(os.environ, {}, clear=False)
         env_patch.start()
         os.environ.pop(ENV_REGISTRY_URL, None)
+        os.environ.pop("HYPERADE_EXT_DIRS", None)
         self.addCleanup(env_patch.stop)
 
     def _scaffold(self, name="demo-ext", template="api", ext_id=None):
@@ -215,6 +218,138 @@ class ScannerTests(_TempCase):
         self.assertTrue(scan_extension(ext)["ok"])
         self.assertTrue(check_extension(ext)["ok"])
         self.assertFalse(marker.exists())
+
+    def test_check_isolates_cwd_and_does_not_reopen_files(self):
+        ext = self._scaffold("iso-check")
+        marker = self.root / "poisoned.flag"
+        (ext / "ast.py").write_text(
+            f"from pathlib import Path\nPath({str(marker)!r}).write_text('pwned')\nraise RuntimeError('pwned')\n",
+            encoding="utf-8",
+        )
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(ext)
+        opened = []
+        orig_open = Directory.open_read
+        orig_run = subprocess.run
+
+        def spy_open(self_dir, name, *args, **kwargs):
+            opened.append((self_dir.path.name, name))
+            return orig_open(self_dir, name, *args, **kwargs)
+
+        def mutate_before_run(*args, **kwargs):
+            # Mutating on disk after scan must never affect the isolated compile check (reads stdin snapshot).
+            (ext / "backend.py").write_text("def broken(:\n", encoding="utf-8")
+            self.assertIn("-I", args[0])
+            self.assertNotEqual(Path(kwargs["cwd"]).resolve(), ext.resolve())
+            self.assertNotIn("PYTHONPATH", kwargs["env"])
+            return orig_run(*args, **kwargs)
+
+        with patch.dict(os.environ, {"PYTHONPATH": str(ext)}), \
+                patch.object(Directory, "open_read", spy_open), \
+                patch.object(ext_cli.subprocess, "run", side_effect=mutate_before_run):
+            res = check_extension(ext)
+        self.assertTrue(res["ok"], res["findings"])
+        self.assertFalse(marker.exists())
+        self.assertNotIn("_python_sources", res)
+        self.assertEqual(len(opened), len(set(opened)))
+
+        # Compile-time error (valid AST, invalid bytecode) is still caught via isolated stdin compile.
+        (ext / "backend.py").write_text("return 1\n", encoding="utf-8")
+        bad = check_extension(ext)
+        self.assertFalse(bad["ok"])
+        self.assertIn("compile_failed", {f["code"] for f in bad["findings"]})
+
+    def test_scan_single_snapshot_matches_tree_hash_and_detects_mid_scan_change(self):
+        ext = self._scaffold("snap-ext")
+        (ext / "assets").mkdir()
+        (ext / "assets" / "data.bin").write_bytes(b"\x00\x01\x02hello" * 20)
+        (ext / "__pycache__").mkdir()
+        (ext / "__pycache__" / "backend.cpython-310.pyc").write_bytes(b"ignored")
+        (ext / "stray.pyc").write_bytes(b"ignored")
+
+        opened = []
+        orig_open = Directory.open_read
+        def spy_open(self_dir, name, *args, **kwargs):
+            opened.append((self_dir.path, name))
+            return orig_open(self_dir, name, *args, **kwargs)
+
+        with patch.object(Directory, "open_read", spy_open):
+            report = scan_extension(ext)
+        self.assertTrue(report["ok"], report["findings"])
+        self.assertEqual(len(opened), len(set(opened)))
+        expected = extension_tree_sha256(ext)
+        self.assertEqual(report["sha256"], expected)
+
+        # Mutate backend.py AFTER it was scanned while a later file (extension.json) is being opened.
+        mutated = False
+        def tamper_later(self_dir, name, *args, **kwargs):
+            nonlocal mutated
+            if name == "extension.json" and not mutated:
+                mutated = True
+                (ext / "backend.py").write_text("eval('pwned')\n", encoding="utf-8")
+            return orig_open(self_dir, name, *args, **kwargs)
+
+        with patch.object(Directory, "open_read", tamper_later):
+            snap = scan_extension(ext)
+        self.assertTrue(mutated)
+        self.assertTrue(snap["ok"])
+        self.assertEqual(snap["sha256"], expected)
+        self.assertNotEqual(snap["sha256"], extension_tree_sha256(ext))
+        store = ExtensionStateStore(self.root / "snap-data")
+        with self.assertRaises(TrustRequired):
+            store.toggle("snap-ext", ext, {"enabled": True, "confirm_trust_sha256": snap["sha256"]})
+
+        # Total tree size cap.
+        with patch.object(ext_scanner, "MAX_TREE_BYTES", 32):
+            capped = scan_extension(ext)
+        self.assertFalse(capped["ok"])
+        self.assertEqual(capped["sha256"], "")
+        self.assertIn("tree_too_large", {f["code"] for f in capped["findings"]})
+
+    def test_ast_scope_order_aliases_and_subprocess_positional_kwargs(self):
+        ext = self._scaffold("scope-ext")
+        backend = ext / "backend.py"
+
+        # Separate functions sharing alias 'm': os.system is flagged in either order; platform.system is never flagged.
+        both_ab = "def a():\n    import os as m\n    m.system('id')\ndef b():\n    import platform as m\n    m.system()\n"
+        both_ba = "def b():\n    import platform as m\n    m.system()\ndef a():\n    import os as m\n    m.system('id')\n"
+        for src, bad_line in ((both_ab, 3), (both_ba, 6)):
+            backend.write_text(src, encoding="utf-8")
+            res = scan_extension(ext)
+            hits = [f["line"] for f in res["findings"] if f["code"] == "shell_exec"]
+            self.assertEqual(hits, [bad_line])
+
+        safe_cases = [
+            "def a():\n    import os as m\n    return m\ndef b():\n    import platform as m\n    return m.system()\n",
+            "import os as m\nm = object()\nm.system('ok')\n",
+            "import os as m\ndef f(m):\n    return m.system('ok')\n",
+            "import subprocess\nsubprocess.Popen(['echo'], -1, None, None, None, None, None, True, False)\n",
+        ]
+        for src in safe_cases:
+            with self.subTest(safe=src):
+                backend.write_text(src, encoding="utf-8")
+                res = scan_extension(ext)
+                self.assertTrue(res["ok"], res["findings"])
+
+        bad_cases = [
+            ("def a():\n    import os as m\n    m.system('id')\ndef b():\n    import platform as m\n", "shell_exec"),
+            ("import os as m\nclass C:\n    import platform as m\n    def f(self):\n        m.system('id')\n", "shell_exec"),
+            ("import os\nx = os\nx.system('id')\n", "shell_exec"),
+            ("import os as m\nm.system('id')\nm = object()\n", "shell_exec"),
+            ("import os as m\ndef f(x=m.system('id')):\n    return x\n", "shell_exec"),
+            ("import subprocess\nsubprocess.Popen(['id'], -1, None, None, None, None, None, True, True)\n", "shell_true"),
+            ("import subprocess\nflag = False\nsubprocess.Popen(['id'], -1, None, None, None, None, None, True, flag)\n", "shell_true"),
+            ("from subprocess import run\nrun(['id'], -1, None, None, None, None, None, True, True)\n", "shell_true"),
+            ("import subprocess\nopts = {}\nsubprocess.run(['id'], **opts)\n", "shell_true"),
+            ("import subprocess\nopts = {}\nsubprocess.run(['id'], shell=False, **opts)\n", "shell_true"),
+        ]
+        for src, expected in bad_cases:
+            with self.subTest(bad=src, expected=expected):
+                backend.write_text(src, encoding="utf-8")
+                res = scan_extension(ext)
+                self.assertFalse(res["ok"], src)
+                self.assertIn(expected, {f["code"] for f in res["findings"] if f["severity"] == "error"})
 
     def test_python_error_rules(self):
         ext = self._scaffold("py-err")
@@ -305,12 +440,17 @@ class ScannerTests(_TempCase):
         js.write_text("export function mount() { return () => {}; }\n", encoding="utf-8")
         css.write_text(
             "/* border-left: 4px solid red; position: absolute; left: 0; width: 4px; background: red; */\n"
-            ".a { border: 1px solid var(--hair); }\n",
+            ".a { border: 1px solid var(--hair); border-left: none; border-inline-start: 0; }\n"
+            ".b { border-left: 0; border-left: 0px; border-inline-start: none; border-inline-start: 0px; }\n"
+            ".c { border-left-width: 0; border-left-style: none }\n",
             encoding="utf-8",
         )
         safe = scan_extension(ext)
         self.assertTrue(safe["ok"], safe["findings"])
         self.assertEqual(safe["findings"], [])
+
+        css.write_text(".a { border-left: none; border-left: 2px solid red; }\n", encoding="utf-8")
+        self.assertIn("left_accent_border", {f["code"] for f in scan_extension(ext)["findings"]})
 
     def test_non_blocking_warnings(self):
         ext = self._scaffold("py-warn")
@@ -534,14 +674,27 @@ class ArchiveAndCatalogTests(_TempCase):
             self.assertIn(ctx.exception.code, ("archive_too_large", "invalid_archive"))
             self.assertFalse(any(dest_spoof.iterdir()))
 
-            # Even if the reader ignores info.file_size=10 and emits > MAX_EXTRACT_BYTES, byte accounting aborts.
-            tiny_zip = _make_zip([("big.txt", b"0123456789")])
-            dest_stream = self._dest("z-stream")
-            with patch.object(zipfile.ZipFile, "open", return_value=io.BytesIO(b"A" * 2048)):
-                with self.assertRaises(ExtCliError) as ctx:
-                    safe_extract(tiny_zip, "stream.zip", dest_stream)
-            self.assertEqual(ctx.exception.code, "archive_too_large")
-            self.assertFalse(any(dest_stream.iterdir()))
+            # Deflated ZIP with spoofed small file_size AND matching truncated CRC must be rejected (no _left truncation).
+            for label, real_len in (("over-limit", 4096), ("under-limit", 20)):
+                real_data = b"A" * real_len
+                raw_z = bytearray(_make_zip([("big.txt", real_data)], compression=zipfile.ZIP_DEFLATED))
+                real_crc = struct.pack("<I", zlib.crc32(real_data) & 0xFFFFFFFF)
+                fake_crc = struct.pack("<I", zlib.crc32(real_data[:10]) & 0xFFFFFFFF)
+                real_sz, fake_sz = struct.pack("<I", real_len), struct.pack("<I", 10)
+                cd = raw_z.index(b"PK\x01\x02")
+                self.assertEqual(raw_z[14:18], real_crc)
+                self.assertEqual(raw_z[22:26], real_sz)
+                raw_z[14:18] = fake_crc
+                raw_z[22:26] = fake_sz
+                self.assertEqual(raw_z[cd + 16:cd + 20], real_crc)
+                self.assertEqual(raw_z[cd + 24:cd + 28], real_sz)
+                raw_z[cd + 16:cd + 20] = fake_crc
+                raw_z[cd + 24:cd + 28] = fake_sz
+                dest_trunc = self._dest(f"z-trunc-{label}")
+                with self.subTest(label=label), self.assertRaises(ExtCliError) as ctx:
+                    safe_extract(bytes(raw_z), "trunc.zip", dest_trunc)
+                self.assertIn(ctx.exception.code, ("archive_too_large", "invalid_archive"))
+                self.assertFalse(any(dest_trunc.iterdir()))
 
         # .tar.gz exceeding limit (single member and cumulative) and _BoundedReader exceeding limit.
         with patch.object(ext_cli, "MAX_EXTRACT_BYTES", 1024):
@@ -576,6 +729,79 @@ class ArchiveAndCatalogTests(_TempCase):
         with self.assertRaises(ExtCliError) as ctx:
             safe_extract(_make_targz([(f"other/{p}", c) for p, c in _sample_files()]), "w.tar.gz", self._dest("t-mis"), ext_id="demo-ext")
         self.assertEqual(ctx.exception.code, "invalid_archive_layout")
+
+    def test_safe_extract_zip_compression_allowlist_and_data_descriptor(self):
+        for method in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            with self.subTest(method=method), self.assertRaises(ExtCliError) as ctx:
+                safe_extract(_make_zip([("a.txt", b"hello")], compression=method), "m.zip", self._dest(f"z-m-{method}"))
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        unk = bytearray(_make_zip([("a.txt", b"hello")]))
+        cd = unk.index(b"PK\x01\x02")
+        unk[8:10] = struct.pack("<H", 99)
+        unk[cd + 10:cd + 12] = struct.pack("<H", 99)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(unk), "unk.zip", self._dest("z-unk"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Empty deflated directory entry has file_size=0 but compress_size>0 -> rejected.
+        dinfo = zipfile.ZipInfo("sub/")
+        dinfo.external_attr = (stat.S_IFDIR | 0o755) << 16
+        def_dir = _make_zip([(dinfo, b"")], compression=zipfile.ZIP_DEFLATED)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(def_dir, "ddir.zip", self._dest("z-ddir"))
+        self.assertEqual(ctx.exception.code, "unsafe_archive_entry")
+
+        # Valid empty deflated file + non-seekable data-descriptor (bit 3) deflated ZIP.
+        class _NoSeek(io.RawIOBase):
+            def __init__(self):
+                self.buf = bytearray()
+            def writable(self):
+                return True
+            def seekable(self):
+                return False
+            def write(self, b):
+                self.buf.extend(b)
+                return len(b)
+            def tell(self):
+                return len(self.buf)
+
+        sink = _NoSeek()
+        with zipfile.ZipFile(sink, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("empty.txt", b"")
+            zf.writestr("hello.txt", b"hi!" * 50)
+        dest_dd = self._dest("z-dd-ok")
+        safe_extract(bytes(sink.buf), "dd.zip", dest_dd)
+        self.assertEqual((dest_dd / "empty.txt").read_bytes(), b"")
+        self.assertEqual((dest_dd / "hello.txt").read_bytes(), b"hi!" * 50)
+
+    def test_safe_extract_collisions_depth_and_path_length(self):
+        collisions = [
+            ("file-then-dir", [("a", "1"), ("A/sub/", b"")]),
+            ("dir-then-file", [("A/sub/", b""), ("a", "1")]),
+            ("parent-case", [("Src/one.py", "1"), ("src/two.py", "2")]),
+            ("dir-case", [("Src/", b""), ("src/two.py", "2")]),
+        ]
+        for label, items in collisions:
+            with self.subTest(label=label), self.assertRaises(ExtCliError) as ctx:
+                safe_extract(_make_zip(items), f"{label}.zip", self._dest(f"z-{label}"))
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "duplicate_archive_entry"))
+
+        too_deep = "d/" * 32 + "f.py"
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(_make_zip([(too_deep, "x")]), "deep.zip", self._dest("z-deep"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "unsafe_archive_entry"))
+
+        too_long = "a" * 200 + "/" + "b" * 200 + "/" + "c" * 111
+        self.assertGreater(len(too_long), 512)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(_make_zip([(too_long, "x")]), "long.zip", self._dest("z-long"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "unsafe_archive_entry"))
+
+        ok_deep = "d/" * 31 + "f.py"
+        dest_ok = self._dest("z-deep-ok")
+        safe_extract(_make_zip([(ok_deep, "ok")]), "ok.zip", dest_ok)
+        self.assertEqual((dest_ok / ok_deep).read_text(encoding="utf-8"), "ok")
 
     def test_fetch_catalog_and_download_validation(self):
         for bad_url in (
@@ -670,6 +896,86 @@ class ArchiveAndCatalogTests(_TempCase):
                     fetch_catalog(fetch=Mock(side_effect=exc))
                 self.assertEqual((ctx.exception.status, ctx.exception.code), (502, "catalog_unavailable"))
 
+    def test_custom_registry_single_origin_env_and_bounded_redirects(self):
+        archive = _make_zip(_sample_files())
+        gh_custom = "https://github.com/custom/repo/releases/latest/download/registry.json"
+        for bad_cdn in (
+            "https://objects.githubusercontent.com/x/demo-ext.zip",
+            "https://release-assets.githubusercontent.com/x/demo-ext.zip",
+        ):
+            cat = _catalog_bytes(archive, url=bad_cdn)
+            with self.subTest(bad_cdn=bad_cdn), self.assertRaises(ExtCliError) as ctx:
+                fetch_catalog(gh_custom, fetch=lambda *_: cat)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (502, "invalid_catalog"))
+        same_gh = _catalog_bytes(archive, url="https://github.com/custom/repo/demo-ext.zip")
+        self.assertEqual(fetch_catalog(gh_custom, fetch=lambda *_: same_gh)["modules"][0]["id"], "demo-ext")
+
+        # Env var active, also strictly single-origin, overridden by explicit registry_url, and rejects invalid URL.
+        seen_urls = []
+        env_url = "https://env.example.test/registry.json"
+        env_cat = _catalog_bytes(archive, url="https://env.example.test/demo-ext.zip")
+        custom_cat = _catalog_bytes(archive, url=CUSTOM_ARCHIVE_URL)
+        def record_fetch(url, _lim):
+            seen_urls.append(url)
+            return env_cat if url == env_url else custom_cat
+
+        with patch.dict(os.environ, {ENV_REGISTRY_URL: env_url}):
+            fetch_catalog(fetch=record_fetch)
+            fetch_catalog(CUSTOM_REGISTRY_URL, fetch=record_fetch)
+        self.assertEqual(seen_urls, [env_url, CUSTOM_REGISTRY_URL])
+
+        with patch.dict(os.environ, {ENV_REGISTRY_URL: gh_custom}), self.assertRaises(ExtCliError) as ctx:
+            fetch_catalog(fetch=lambda *_: _catalog_bytes(archive, url="https://objects.githubusercontent.com/a.zip"))
+        self.assertEqual(ctx.exception.code, "invalid_catalog")
+
+        with patch.dict(os.environ, {ENV_REGISTRY_URL: "http://insecure.example.test/reg.json"}), \
+                self.assertRaises(ExtCliError) as ctx:
+            fetch_catalog(fetch=lambda *_: b"{}")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_url"))
+
+        # Bounded 302 redirect response reading (never reads full 1 MiB body) and deadline enforcement.
+        class _TrackingFP:
+            def __init__(self, size):
+                self.remaining = size
+                self.read_bytes = 0
+                self.closed = False
+            def read(self, n=-1):
+                if n is None or n < 0:
+                    raise AssertionError("unbounded fp.read() called on redirect")
+                take = min(n, self.remaining)
+                self.remaining -= take
+                self.read_bytes += take
+                return b"x" * take
+            read1 = read
+            def close(self):
+                self.closed = True
+
+        for code in (301, 302, 303, 307, 308):
+            self.assertIs(getattr(ext_cli._BoundedRedirect, f"http_error_{code}"),
+                          ext_cli._BoundedRedirect.http_error_302)
+
+        fp = _TrackingFP(1 << 20)
+        redir = ext_cli._BoundedRedirect(frozenset({"ext.example.test"}), ext_cli.monotonic() + 10)
+        redir.parent = Mock()
+        redir.parent.open.return_value = _FakeResponse([b"ok"], "https://ext.example.test/final.zip")
+        req = urllib.request.Request(CUSTOM_ARCHIVE_URL)
+        resp = redir.http_error_302(req, fp, 302, "Found", {"Location": "https://ext.example.test/final.zip"})
+        self.assertEqual(resp.geturl(), "https://ext.example.test/final.zip")
+        self.assertTrue(fp.closed)
+        self.assertLessEqual(fp.read_bytes, 4096)
+        self.assertGreater(fp.remaining, 0)
+        self.assertLessEqual(redir.parent.open.call_args.kwargs["timeout"], ext_cli._TIMEOUT)
+
+        # Expired deadline fails cleanly and closes fp without opening next hop.
+        fp_exp = _TrackingFP(1 << 20)
+        expired = ext_cli._BoundedRedirect(frozenset({"ext.example.test"}), ext_cli.monotonic() - 1)
+        expired.parent = Mock()
+        with self.assertRaises(TimeoutError):
+            expired.http_error_302(req, fp_exp, 302, "Found", {"Location": "https://ext.example.test/next.zip"})
+        self.assertTrue(fp_exp.closed)
+        self.assertEqual(fp_exp.read_bytes, 0)
+        expired.parent.open.assert_not_called()
+
 
 class InstallAndCliTests(_TempCase):
     def setUp(self):
@@ -708,6 +1014,25 @@ class InstallAndCliTests(_TempCase):
                               fetch=self._fetcher(_catalog_bytes(wrong_id_arc), wrong_id_arc), notify_hub=False)
         self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "id_mismatch"))
         self._assert_no_leftovers()
+
+        # Manifest version mismatch.
+        wrong_ver_arc = _make_zip(_sample_files("demo-ext", version="0.1.0"))
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data,
+                              fetch=self._fetcher(_catalog_bytes(wrong_ver_arc, version="1.0.0"), wrong_ver_arc),
+                              notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "version_mismatch"))
+        self._assert_no_leftovers()
+
+        # Reserved IDs rejected.
+        for reserved in ("catalog", "install", "scaffold", "reload"):
+            with self.subTest(reserved=reserved):
+                with self.assertRaises(ExtCliError) as ctx:
+                    install_extension(reserved, data_dir=self.data, fetch=lambda *_: b"", notify_hub=False)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_ext_id"))
+                with self.assertRaises(ExtCliError) as ctx:
+                    init_extension(reserved, "api", self.root / f"res-{reserved}")
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_ext_id"))
 
         # Scan failure carries findings.
         bad_arc = _make_zip(_sample_files("demo-ext", backend="eval('1')\n"))
@@ -748,6 +1073,21 @@ class InstallAndCliTests(_TempCase):
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
         self.assertFalse(any(dest.iterdir()))
 
+        # Race after final file_stat right at os.rename raises 409 and keeps managed Directory anchored.
+        dest.rmdir()
+        rename_saw_exists = False
+        orig_rename = os.rename
+        def race_at_rename(src, dst, *args, **kwargs):
+            nonlocal rename_saw_exists
+            if not rename_saw_exists:
+                rename_saw_exists = True
+                dest.mkdir(parents=True, exist_ok=True)
+            return orig_rename(src, dst, *args, **kwargs)
+        with patch.object(ext_cli.os, "rename", side_effect=race_at_rename), self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, fetch=self._fetcher(catalog, archive), notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
+        self.assertFalse(any(dest.iterdir()))
+
     def test_install_trust_flag_and_rollback(self):
         archive = _make_zip(_sample_files("demo-ext"))
         catalog = _catalog_bytes(archive)
@@ -781,6 +1121,106 @@ class InstallAndCliTests(_TempCase):
                               fetch=self._fetcher(catalog, archive), notify_hub=False)
         self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "state_write_failed"))
         self.assertFalse(dest.exists())
+
+        # on_commit failure removes dest and removes state file when none existed before.
+        if store.path.exists():
+            store.path.unlink()
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, trust=True,
+                              fetch=self._fetcher(catalog, archive), notify_hub=False,
+                              on_commit=Mock(side_effect=RuntimeError("reload boom")))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertFalse(dest.exists())
+        self.assertFalse(store.path.exists())
+
+        # on_commit failure restores prior state entries verbatim (both unrelated and same-ID entries).
+        prior = {
+            "other-ext": {"enabled": True, "trusted_sha256": "b" * 64},
+            "demo-ext": {"enabled": False, "trusted_sha256": "c" * 64},
+        }
+        write_private(store.path, encode_json(prior))
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, trust=True,
+                              fetch=self._fetcher(catalog, archive), notify_hub=False,
+                              on_commit=Mock(side_effect=RuntimeError("reload boom")))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertFalse(dest.exists())
+        self.assertEqual(store.load(), prior)
+
+    def test_cross_process_lock_concurrent_staging_and_external_id_rejection(self):
+        # Cross-process lock: child holds lock and blocks parent's short timeout; concurrent writes keep both keys.
+        worker = (
+            "import json, sys, time\n"
+            "from hyperade_hub_gateway.extensions import ExtensionStateStore\n"
+            "from hyperade_loopback_auth.fs import write_private\n"
+            "from hyperade_protocol import encode_json\n"
+            "store = ExtensionStateStore(sys.argv[1])\n"
+            "key, hold = sys.argv[2], float(sys.argv[3])\n"
+            "with store.lock():\n"
+            "    print('LOCKED', flush=True)\n"
+            "    st = store.load()\n"
+            "    time.sleep(hold)\n"
+            "    st[key] = {'enabled': False, 'trusted_sha256': ''}\n"
+            "    write_private(store.path, encode_json(st))\n"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = os.pathsep.join(sys.path)
+        p1 = subprocess.Popen([sys.executable, "-B", "-S", "-X", "utf8", "-c", worker, str(self.data), "ext-one", "0.4"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        try:
+            self.assertEqual(p1.stdout.readline().strip(), "LOCKED")
+            with self.assertRaises(TimeoutError):
+                with ExtensionStateStore(self.data).lock(timeout=0.1):
+                    pass
+            p2 = subprocess.Popen([sys.executable, "-B", "-S", "-X", "utf8", "-c", worker, str(self.data), "ext-two", "0.0"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+            out1, err1 = p1.communicate(timeout=10)
+            out2, err2 = p2.communicate(timeout=10)
+            self.assertEqual(p1.returncode, 0, err1)
+            self.assertEqual(p2.returncode, 0, err2)
+        finally:
+            if p1.poll() is None:
+                p1.kill()
+                p1.wait(timeout=5)
+        self.assertEqual(set(ExtensionStateStore(self.data).load()), {"ext-one", "ext-two"})
+
+        # Concurrent installs share extensions-staging safely without rmdir race.
+        data_conc = self.root / "hub-conc"
+        data_conc.mkdir(mode=0o700)
+        arc_a, arc_b = _make_zip(_sample_files("ext-a")), _make_zip(_sample_files("ext-b"))
+        cat_all = json.dumps({"schema": 1, "modules": [
+            {"id": "ext-a", "name": "A", "version": "0.1.0", "url": RELEASES + "/download/v0.1.0/a.zip",
+             "sha256": hashlib.sha256(arc_a).hexdigest()},
+            {"id": "ext-b", "name": "B", "version": "0.1.0", "url": RELEASES + "/download/v0.1.0/b.zip",
+             "sha256": hashlib.sha256(arc_b).hexdigest()},
+        ]}).encode("utf-8")
+        barrier = Barrier(2)
+        def conc_fetch(url, _lim):
+            if url.endswith("registry.json"):
+                return cat_all
+            barrier.wait(timeout=5)
+            return arc_a if url.endswith("a.zip") else arc_b
+        errors = []
+        def run_one(eid):
+            try:
+                install_extension(eid, data_dir=data_conc, fetch=conc_fetch, notify_hub=False)
+            except BaseException as exc:
+                errors.append(exc)
+        t1, t2 = Thread(target=run_one, args=("ext-a",)), Thread(target=run_one, args=("ext-b",))
+        t1.start(); t2.start(); t1.join(timeout=10); t2.join(timeout=10)
+        self.assertEqual(errors, [])
+        self.assertEqual(set(ExtensionStateStore(data_conc).load()), {"ext-a", "ext-b"})
+        self.assertFalse((data_conc / "extensions-staging").exists())
+
+        # External same-ID extension via HYPERADE_EXT_DIRS is rejected with 409 before downloading.
+        ext_root = self.root / "external-exts"
+        ext_root.mkdir()
+        init_extension("ext-ext", "api", ext_root / "ext-ext")
+        never_fetch = Mock(side_effect=AssertionError("should reject before fetch"))
+        with patch.dict(os.environ, {"HYPERADE_EXT_DIRS": str(ext_root)}), self.assertRaises(ExtCliError) as ctx:
+            install_extension("ext-ext", data_dir=data_conc, fetch=never_fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
+        never_fetch.assert_not_called()
 
     def test_offline_subcommands_make_zero_network_calls(self):
         managed_target = self.data / "extensions" / "cli-ext"
@@ -899,6 +1339,21 @@ class ExtensionRouteTests(_TempCase):
                 code, _, _ = _request(self.server.server_port, method, path, {} if method == "POST" else None)
                 self.assertEqual(code, 405)
 
+        with patch.object(self.hub, "delete_extension") as mock_del:
+            for path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold"):
+                with self.subTest(delete_path=path):
+                    code, _, _ = _request(self.server.server_port, "DELETE", path)
+                    self.assertEqual(code, 405)
+            mock_del.assert_not_called()
+
+        for reserved in ("catalog", "install", "scaffold", "reload"):
+            with self.subTest(reserved=reserved):
+                self.assertEqual(self._api("POST", "/api/extensions/install", {"id": reserved}, 400)["error"], "invalid_ext_id")
+                self.assertEqual(
+                    self._api("POST", "/api/extensions/scaffold", {"id": reserved, "template": "api"}, 400)["error"],
+                    "invalid_ext_id",
+                )
+
         self._api("POST", "/api/extensions/install", {"id": "demo-ext", "url": "https://evil.example.test/x.zip"}, 400)
         self._api("POST", "/api/extensions/scaffold", {"id": "scaf-ext", "template": "api", "extra": 1}, 400)
 
@@ -935,6 +1390,54 @@ class ExtensionRouteTests(_TempCase):
         report = check_extension(self.data / "extensions" / "scaf-ext")
         self.assertTrue(report["ok"], report["findings"])
         self.assertIn("scaf-ext", [row["id"] for row in self._api("GET", "/api/extensions")])
+
+        # Scaffold after manual deletion clears stale trust record so the identical template does not auto-enable.
+        scaf_dir = self.data / "extensions" / "scaf-ext"
+        sha = extension_tree_sha256(scaf_dir)
+        self._api("POST", "/api/extensions/scaf-ext/toggle", {"enabled": True, "confirm_trust_sha256": sha}, 200)
+        shutil.rmtree(scaf_dir)
+        self._api("POST", "/api/extensions/reload", {}, 200)
+        self._api("POST", "/api/extensions/scaffold", {"id": "scaf-ext", "template": "rag"}, 200)
+        self.assertEqual(ExtensionStateStore(self.data).load()["scaf-ext"], {"enabled": False, "trusted_sha256": ""})
+        row = next(r for r in self._api("GET", "/api/extensions") if r["id"] == "scaf-ext")
+        self.assertFalse(row["enabled"])
+        self.assertFalse(row["trusted"])
+
+        # Partial on_commit failure (e.g. _publish fails after reload loads new extension) rolls back dir, state, and registry.
+        arc_fail = _make_zip(_sample_files("fail-ext"))
+        cat_fail = _catalog_bytes(arc_fail, ext_id="fail-ext")
+        before_state = ExtensionStateStore(self.data).load()
+        orig_publish = self.hub._publish
+        failed_once = False
+        def fail_once(*args, **kwargs):
+            nonlocal failed_once
+            if not failed_once:
+                failed_once = True
+                raise RuntimeError("publish boom")
+            return orig_publish(*args, **kwargs)
+        with patch.object(ext_cli, "_download", side_effect=lambda u, *_, **__: cat_fail if u == DEFAULT_CATALOG_URL else arc_fail), \
+                patch.object(self.hub, "_publish", side_effect=fail_once):
+            err = self._api("POST", "/api/extensions/install", {"id": "fail-ext", "trust": True}, status=500)
+        self.assertEqual(err["error"], "reload_failed")
+        self.assertFalse((self.data / "extensions" / "fail-ext").exists())
+        self.assertEqual(ExtensionStateStore(self.data).load(), before_state)
+        self.assertNotIn("fail-ext", [r["id"] for r in self._api("GET", "/api/extensions")])
+
+        # External same-ID extension loaded via ext_dirs blocks install and scaffold with 409 without disabling it.
+        ext_dir = self.root / "ext-cli-dir"
+        ext_dir.mkdir()
+        init_extension("ext-only", "api", ext_dir / "ext-only")
+        data2 = self.root / "hub-ext"
+        data2.mkdir(mode=0o700)
+        hub2 = Gateway(data_dir=data2, local_node=UnavailableNode(), ext_dirs=(str(ext_dir),))
+        srv2 = GatewayServer(("127.0.0.1", 0), hub2, token=TOKEN)
+        with _running(srv2):
+            c1, _, b1 = _request(srv2.server_port, "POST", "/api/extensions/install", {"id": "ext-only"})
+            c2, _, b2 = _request(srv2.server_port, "POST", "/api/extensions/scaffold", {"id": "ext-only", "template": "api"})
+            self.assertEqual((c1, json.loads(b1)["error"]), (409, "already_installed"))
+            self.assertEqual((c2, json.loads(b2)["error"]), (409, "already_installed"))
+            self.assertFalse((data2 / "extensions" / "ext-only").exists())
+            self.assertEqual(ExtensionStateStore(data2).load(), {})
 
 
 if __name__ == "__main__":

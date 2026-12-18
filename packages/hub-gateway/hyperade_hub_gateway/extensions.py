@@ -1,13 +1,19 @@
 """Hub extension lifecycle and authenticated, confined UI assets."""
 
+import ctypes
+import errno
 import gzip
 import hmac
 import os
 import re
+import stat
+import time
+import weakref
+from contextlib import contextmanager
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
-from threading import RLock
+from threading import Lock, RLock, local
 from urllib.parse import quote
 
 from hyperade_adapter_base import AdapterError, utc_now
@@ -74,6 +80,13 @@ def _directory_path(path):
         return directory.path
 
 
+def _finalize_tree_hash(fingerprints) -> str:
+    tree = sha256()
+    for name, (size, digest) in sorted(fingerprints.items()):
+        tree.update(name.encode() + b"\0" + str(size).encode("ascii") + b"\0" + digest)
+    return tree.hexdigest()
+
+
 def _tree_hash(root, fingerprints):
     _check_tree_names(root.parts[1:-1], allow_hidden=True)
     _check_tree_names((root.name,))
@@ -92,10 +105,7 @@ def _tree_hash(root, fingerprints):
                 raise OSError("Extension file changed during hashing")
         relative = (parent.path / name).relative_to(root).as_posix()
         fingerprints[relative] = before.st_size, digest.digest()
-    tree = sha256()
-    for name, (size, digest) in sorted(fingerprints.items()):
-        tree.update(name.encode() + b"\0" + str(size).encode("ascii") + b"\0" + digest)
-    return tree.hexdigest()
+    return _finalize_tree_hash(fingerprints)
 
 
 def extension_tree_sha256(ext_dir: Path) -> str:
@@ -130,14 +140,158 @@ def _remove_contents(root):
                 folder.delete_open(name, stream)
 
 
+class _LockSlot:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self):
+        self.lock = RLock()
+
+
+_STATE_LOCKS_GUARD = Lock()
+_STATE_LOCKS: weakref.WeakValueDictionary[str, _LockSlot] = weakref.WeakValueDictionary()
+_STATE_LOCK_DEPTH = local()
+
+
+def _ensure_lock_dir(path: Path) -> None:
+    if is_plain_local(path):
+        return
+    if ".." in path.parts or not path.name:
+        raise OSError("Unsafe extension state directory")
+    cur, missing = path.absolute(), []
+    while cur != cur.parent and not os.path.lexists(cur):
+        missing.append(cur.name)
+        cur = cur.parent
+    if not is_plain_local(cur):
+        raise OSError("Unsafe extension state directory")
+    for name in reversed(missing):
+        if not plain_segment(name):
+            raise OSError("Unsafe extension state directory")
+        with Directory(cur) as parent:
+            child = parent.path / name
+            try:
+                child.mkdir(mode=0o700) if os.name == "nt" else os.mkdir(name, 0o700, dir_fd=parent.fd)
+            except FileExistsError:
+                pass
+            with Directory(child) as verified:
+                cur = verified.path
+
+
+def _open_state_lock(parent: Directory, name: str) -> int:
+    if os.name == "nt":
+        import msvcrt
+        from hyperade_loopback_auth import _windows as win
+        with win._security() as security:
+            handle = win._open(
+                parent._entry(name),
+                win._READ | win._WRITE,
+                3,  # FILE_SHARE_READ | FILE_SHARE_WRITE (disallow rename/delete while open)
+                4,  # OPEN_ALWAYS
+                win._REPARSE,
+                ctypes.byref(security),
+            )
+            try:
+                win._inspect(handle)
+                win._check_private(handle, security)
+                return msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+            except BaseException:
+                win._close(handle)
+                raise
+    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent.fd)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077
+                or not os.path.samestat(info, parent.file_stat(name))):
+            raise PermissionError("Unsafe extension state lock file")
+        parent.same_location()
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _acquire_fd_lock(fd: int, timeout: float) -> None:
+    deadline, delay = time.monotonic() + timeout, 0.01
+    retry = (errno.EACCES, errno.EDEADLK, errno.EAGAIN) if os.name == "nt" else (
+        errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR
+    )
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if exc.errno not in retry:
+                raise
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for extension state lock") from None
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.05)
+
+
+def _release_fd_lock(fd: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 class ExtensionStateStore:
     """Owner-only state. Never merge a secret into the public file, even after schema changes."""
 
     def __init__(self, data_dir):
         self.data = Path(data_dir).absolute()
         self.path = self.data / "extensions.state.json"
+        self.lock_path = self.data / "extensions.state.lock"
         self.managed = self.data / "extensions"
         self._lock = RLock()
+
+    @contextmanager
+    def lock(self, timeout: float = 30.0):
+        """Serialize extension state read-modify-write across threads and processes (re-entrant per thread)."""
+        _ensure_lock_dir(self.data)
+        with Directory(self.data) as parent:
+            key = os.path.normcase(str(parent.path / self.lock_path.name))
+        with _STATE_LOCKS_GUARD:
+            slot = _STATE_LOCKS.get(key)
+            if slot is None:
+                slot = _STATE_LOCKS[key] = _LockSlot()
+        with slot.lock:
+            held = getattr(_STATE_LOCK_DEPTH, "counts", None)
+            if held is None:
+                held = _STATE_LOCK_DEPTH.counts = {}
+            if held.get(key, 0):
+                held[key] += 1
+                try:
+                    yield
+                finally:
+                    held[key] -= 1
+                    if not held[key]:
+                        del held[key]
+                return
+            with Directory(self.data) as parent:
+                fd = _open_state_lock(parent, self.lock_path.name)
+                try:
+                    _acquire_fd_lock(fd, timeout)
+                    held[key] = 1
+                    try:
+                        yield
+                    finally:
+                        del held[key]
+                        _release_fd_lock(fd)
+                finally:
+                    os.close(fd)
 
     def load(self):
         state = _read_private_object(self.path)
@@ -158,27 +312,28 @@ class ExtensionStateStore:
         if confirmation is not None and (not isinstance(confirmation, str)
                                          or not re.fullmatch(r"[0-9a-f]{64}", confirmation)):
             raise ValueError("Invalid extension hash")
-        state = self.load()
-        previous = state.get(validate_ext_id(ext_id), {})
-        trusted = previous.get("trusted_sha256", "")
-        if body["enabled"] or supplied:
-            try:
-                current = extension_tree_sha256(path)
-            except (OSError, ValueError):
-                current = ""
-            expected = confirmation if supplied else trusted
-            if not current or expected is None or not hmac.compare_digest(expected, current):
-                raise TrustRequired(current, previous.get("enabled", False) and current != trusted)
-            if body["enabled"]:
-                trusted = current
-        state[ext_id] = {"enabled": body["enabled"], "trusted_sha256": trusted}
-        write_private(self.path, _private_bytes(state))
+        with self.lock():
+            state = self.load()
+            previous = state.get(validate_ext_id(ext_id), {})
+            trusted = previous.get("trusted_sha256", "")
+            if body["enabled"] or supplied:
+                try:
+                    current = extension_tree_sha256(path)
+                except (OSError, ValueError):
+                    current = ""
+                expected = confirmation if supplied else trusted
+                if not current or expected is None or not hmac.compare_digest(expected, current):
+                    raise TrustRequired(current, previous.get("enabled", False) and current != trusted)
+                if body["enabled"]:
+                    trusted = current
+            state[ext_id] = {"enabled": body["enabled"], "trusted_sha256": trusted}
+            write_private(self.path, _private_bytes(state))
 
     def delete_extension(self, ext_id, *, reload=None):
         root = self.managed / validate_ext_id(ext_id)
         revoked = False
         try:
-            with Directory(self.managed) as parent:
+            with self.lock(), Directory(self.managed) as parent:
                 with Directory(root) as child:
                     manifest = validate_extension_manifest(decode_json(_read(root / "extension.json", 64 << 10)))
                     if child.path != parent.path / ext_id or manifest["id"] != ext_id:
@@ -587,7 +742,7 @@ def _ext_cli_error(exc):
 def manage_extension(hub, method, path, payload):
     if path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold"):
         from urllib.error import URLError
-        from hyperade_ops_dx.ext_cli import TEMPLATES, ExtCliError, fetch_catalog
+        from hyperade_ops_dx.ext_cli import TEMPLATES, ExtCliError, _check_ext_id, fetch_catalog
 
         try:
             if path == "/api/extensions/catalog":
@@ -605,14 +760,15 @@ def manage_extension(hub, method, path, payload):
                         or ("version" in payload and not isinstance(payload["version"], str))
                         or ("trust" in payload and type(payload["trust"]) is not bool)):
                     raise ValueError("Invalid install payload")
+                ext_id = _check_ext_id(payload["id"])
                 return reply(hub.install_extension(
-                    payload["id"], version=payload.get("version"), trust=payload.get("trust", False),
+                    ext_id, version=payload.get("version"), trust=payload.get("trust", False),
                 ))
             if (not isinstance(payload, dict) or payload.keys() != {"id", "template"}
                     or not isinstance(payload["id"], str) or payload["template"] not in TEMPLATES):
                 raise ValueError("Invalid scaffold payload")
-            validate_ext_id(payload["id"])
-            return reply(hub.scaffold_extension(payload["id"], payload["template"]))
+            ext_id = _check_ext_id(payload["id"])
+            return reply(hub.scaffold_extension(ext_id, payload["template"]))
         except ExtCliError as exc:
             return _ext_cli_error(exc)
         except (URLError, TimeoutError):

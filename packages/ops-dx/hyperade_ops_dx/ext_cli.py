@@ -1,26 +1,30 @@
 """HyperADE extension CLI, verified archive installer, scaffolder, and check runner."""
 
 import argparse
+import ctypes
+import errno
 import gzip
 import hashlib
 import hmac
 import http.client
 import io
 import json
+import logging
 import os
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import zipfile
 import zlib
-from contextlib import nullcontext, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 from hyperade_adapter_base import AdapterError
@@ -28,21 +32,26 @@ from hyperade_artifact_sandbox.policy import plain_segment
 from hyperade_drop import is_plain_local
 from hyperade_drop.fs import Directory
 from hyperade_hub_gateway.extensions import (
-    ExtensionStateStore, TrustRequired, _check_tree_names, _remove_contents, extension_tree_sha256,
+    ExtensionStateStore, TrustRequired, _check_tree_names, _directory_path, _remove_contents, extension_tree_sha256,
 )
 from hyperade_hub_gateway.paths import default_data_dir
+from hyperade_hub_gateway.setup import SetupStore, merge_dirs
 from hyperade_hub_gateway.updater import DOWNLOAD_HOSTS, RELEASES, Redirect, assert_url
 from hyperade_loopback_auth import DEFAULT_HOST, ENV_TOKEN, HEADER_TOKEN, checked, current, verify_peer
 from hyperade_loopback_auth.fs import write_private
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
+from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.extensions import UI_SLOT_KINDS, validate_ext_id, validate_extension_manifest
 
-from .ext_scanner import _read_bounded, scan_extension
+from .ext_scanner import _MAX_SOURCE, _read_bounded, scan_extension
 
 MAX_CATALOG_BYTES, MAX_ARCHIVE_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_FILES = 1 << 20, 16 << 20, 32 << 20, 512
+MAX_ARCHIVE_DEPTH, MAX_ARCHIVE_PATH_LEN = 32, 512
 TEMPLATES = ("rag", "feed", "compute", "api")
+RESERVED_EXT_IDS = frozenset({"catalog", "install", "scaffold", "reload"})
 ENV_REGISTRY_URL = "HYPERADE_EXT_REGISTRY_URL"
-_CHUNK, _TIMEOUT = 64 << 10, 15
+_CHUNK, _TIMEOUT, _MAX_REDIRECT_BODY, _MAX_COMPILE_BYTES = 64 << 10, 15, 4096, MAX_EXTRACT_BYTES
+_LOG = logging.getLogger(__name__)
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -71,9 +80,12 @@ class _BoundedReader:
 
 def _check_ext_id(value: object) -> str:
     try:
-        return validate_ext_id(value)
+        ext_id = validate_ext_id(value)
     except ValueError:
         raise ExtCliError(400, "invalid_ext_id", "Invalid extension ID") from None
+    if ext_id in RESERVED_EXT_IDS:
+        raise ExtCliError(400, "invalid_ext_id", f"Extension ID '{ext_id}' is reserved")
+    return ext_id
 
 
 def _validate_version(value: object) -> str:
@@ -101,13 +113,68 @@ def _validate_https(url: object, allowed_hosts=None):
     return parts, netloc
 
 
+class _BoundedRedirect(Redirect):
+    max_redirections = 5
+
+    def __init__(self, hosts, deadline: float):
+        super().__init__(hosts, True)
+        self.deadline = deadline
+        self._hops = 0
+
+    @staticmethod
+    def _drain_and_close(fp) -> None:
+        if fp is None:
+            return
+        try:
+            with suppress(OSError):
+                fp.read1(_MAX_REDIRECT_BODY) if hasattr(fp, "read1") else fp.read(_MAX_REDIRECT_BODY)
+        finally:
+            with suppress(OSError):
+                fp.close()
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        location = next((v for k, v in headers.items() if k.lower() in ("location", "uri")), None) if headers else None
+        if location is None:
+            return None
+        self._hops += 1
+        if self._hops > self.max_redirections:
+            self._drain_and_close(fp)
+            raise HTTPError(req.full_url, code, self.inf_msg + msg, headers, None)
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            if fp is not None:
+                with suppress(OSError):
+                    fp.close()
+            raise TimeoutError()
+        newurl = urljoin(req.full_url, location)
+        try:
+            new = self.redirect_request(req, fp, code, msg, headers, newurl)
+        except BaseException:
+            if fp is not None:
+                with suppress(OSError):
+                    fp.close()
+            raise
+        if new is None:
+            if fp is not None:
+                with suppress(OSError):
+                    fp.close()
+            return None
+        self._drain_and_close(fp)
+        remaining = self.deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        return self.parent.open(new, timeout=min(_TIMEOUT, remaining))
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
 def _resolve_registry(registry_url: str | None = None, version: str | None = None):
     raw = registry_url if registry_url is not None else (os.environ.get(ENV_REGISTRY_URL) or None)
     if version is not None:
         _validate_version(version)
     if raw is not None:
         _, netloc = _validate_https(raw)
-        return raw, (DOWNLOAD_HOSTS if netloc in DOWNLOAD_HOSTS else frozenset({netloc}))
+        return raw, frozenset({netloc})
     suffix = f"/download/{quote(version, safe='')}/registry.json" if version is not None else "/latest/download/registry.json"
     return RELEASES + suffix, DOWNLOAD_HOSTS
 
@@ -130,7 +197,7 @@ def _download(url: str, limit: int, *, allowed_hosts=DOWNLOAD_HOSTS, fetch=None)
     req = Request(url, headers={"User-Agent": "HyperADE-Ext", "Accept": "*/*"})
     deadline, buf = monotonic() + _TIMEOUT, bytearray()
     try:
-        with build_opener(ProxyHandler({}), Redirect(allowed_hosts, True)).open(req, timeout=_TIMEOUT) as resp:
+        with build_opener(ProxyHandler({}), _BoundedRedirect(allowed_hosts, deadline)).open(req, timeout=_TIMEOUT) as resp:
             _validate_https(resp.geturl(), allowed_hosts)
             if resp.status != 200:
                 raise ExtCliError(502, "download_failed", f"Unexpected HTTP status {resp.status}")
@@ -208,14 +275,17 @@ def _safe_name(name: str) -> bool:
 
 
 def _member_parts(raw: object, *, is_dir: bool) -> list[str]:
-    if not isinstance(raw, str) or not raw or raw.startswith("/") or "\\" in raw or ":" in raw or _CTRL_RE.search(raw):
+    if (not isinstance(raw, str) or not raw or len(raw) > MAX_ARCHIVE_PATH_LEN + int(is_dir)
+            or raw.startswith("/") or "\\" in raw or ":" in raw or _CTRL_RE.search(raw)):
         raise ExtCliError(400, "unsafe_archive_entry", "Archive contains an unsafe path")
     if is_dir and raw.endswith("/"):
         raw = raw[:-1]
     elif raw.endswith("/"):
         raise ExtCliError(400, "unsafe_archive_entry", "Archive file ends with separator")
+    if not raw or len(raw.encode("utf-8")) > MAX_ARCHIVE_PATH_LEN:
+        raise ExtCliError(400, "unsafe_archive_entry", "Archive path exceeds maximum length")
     parts = raw.split("/")
-    if not parts or any(p in ("", ".", "..") or not _safe_name(p) for p in parts):
+    if not parts or len(parts) > MAX_ARCHIVE_DEPTH or any(p in ("", ".", "..") or not _safe_name(p) for p in parts):
         raise ExtCliError(400, "unsafe_archive_entry", "Archive contains a disallowed path segment")
     return parts
 
@@ -235,20 +305,31 @@ def _plan_entries(entries: list[tuple[list[str], bool]], ext_id: str | None) -> 
                 with suppress(ValueError):
                     validate_ext_id(top)
                     strip = True
-    seen_files, seen_dirs = set(), set()
+    seen_files: set[tuple[str, ...]] = set()
+    canonical_dirs: dict[tuple[str, ...], str] = {}
     for parts, is_dir in entries:
         rel = parts[1:] if strip else parts
         if not rel:
             continue
         key = tuple(p.casefold() for p in rel)
+        for i in range(1, len(key)):
+            prefix = key[:i]
+            if prefix in seen_files:
+                raise ExtCliError(400, "duplicate_archive_entry", "Archive directory collides with file")
+            prev = canonical_dirs.get(prefix)
+            if prev is not None and prev != rel[i - 1]:
+                raise ExtCliError(400, "duplicate_archive_entry", "Archive contains conflicting directory casing")
+            canonical_dirs[prefix] = rel[i - 1]
         if is_dir:
             if key in seen_files:
                 raise ExtCliError(400, "duplicate_archive_entry", "Archive directory collides with file")
-            seen_dirs.add(key)
+            prev = canonical_dirs.get(key)
+            if prev is not None and prev != rel[-1]:
+                raise ExtCliError(400, "duplicate_archive_entry", "Archive contains conflicting directory casing")
+            canonical_dirs[key] = rel[-1]
         else:
-            if key in seen_files or key in seen_dirs or any(key[:i] in seen_files for i in range(1, len(key))):
+            if key in seen_files or key in canonical_dirs:
                 raise ExtCliError(400, "duplicate_archive_entry", "Archive contains duplicate or colliding paths")
-            seen_dirs.update(key[:i] for i in range(1, len(key)))
             seen_files.add(key)
     if not seen_files:
         raise ExtCliError(400, "empty_archive", "Archive contains no files")
@@ -320,6 +401,96 @@ def _write_stream_excl(dest: Path, parts: list[str], source, remaining: int) -> 
     return remaining
 
 
+class _BoundedZipStream:
+    """Strictly bounded STORED/DEFLATED reader straight from a ZIP member's raw payload."""
+
+    def __init__(self, comp: memoryview, info: zipfile.ZipInfo, limit: int):
+        self._comp = comp
+        self._info = info
+        self._limit = limit
+        self._pos = 0
+        self._written = 0
+        self._crc = 0
+        self._done = False
+        self._decomp = zlib.decompressobj(-zlib.MAX_WBITS) if info.compress_type == zipfile.ZIP_DEFLATED else None
+
+    def _finish(self) -> None:
+        if self._written != self._info.file_size:
+            raise ExtCliError(400, "invalid_archive", "ZIP entry size mismatch")
+        if (self._crc & 0xFFFFFFFF) != self._info.CRC:
+            raise ExtCliError(400, "invalid_archive", "ZIP entry CRC mismatch")
+        self._done = True
+
+    def read(self, size: int = _CHUNK) -> bytes:
+        if self._done:
+            return b""
+        if self._decomp is None:
+            if self._pos >= len(self._comp):
+                self._finish()
+                return b""
+            budget = min(size, len(self._comp) - self._pos, self._limit - self._written + 1)
+            chunk = bytes(self._comp[self._pos:self._pos + budget])
+            self._pos += len(chunk)
+            self._written += len(chunk)
+            if self._written > self._limit:
+                raise ExtCliError(400, "archive_too_large", "Extracted archive exceeds size limit")
+            if self._written > self._info.file_size:
+                raise ExtCliError(400, "invalid_archive", "ZIP entry exceeds declared size")
+            self._crc = zlib.crc32(chunk, self._crc)
+            return chunk
+        while True:
+            # Always keep max_length >= 1 because zlib treats 0 as unlimited.
+            budget = min(size, self._limit - self._written + 1, self._info.file_size - self._written + 1)
+            if self._decomp.unconsumed_tail:
+                out = self._decomp.decompress(self._decomp.unconsumed_tail, budget)
+            elif self._decomp.eof:
+                if self._decomp.unused_data or self._pos < len(self._comp):
+                    raise ExtCliError(400, "invalid_archive", "Trailing data in ZIP entry")
+                self._finish()
+                return b""
+            elif self._pos < len(self._comp):
+                raw = self._comp[self._pos:self._pos + _CHUNK]
+                self._pos += len(raw)
+                out = self._decomp.decompress(raw, budget)
+            else:
+                out = self._decomp.flush(budget)
+                if not out:
+                    raise ExtCliError(400, "invalid_archive", "Truncated ZIP deflate stream")
+            if out:
+                self._written += len(out)
+                if self._written > self._limit:
+                    raise ExtCliError(400, "archive_too_large", "Extracted archive exceeds size limit")
+                if self._written > self._info.file_size:
+                    raise ExtCliError(400, "invalid_archive", "ZIP entry exceeds declared size")
+                self._crc = zlib.crc32(out, self._crc)
+                return out
+
+
+def _open_zip_member(view: memoryview, info: zipfile.ZipInfo, remaining: int) -> _BoundedZipStream:
+    off = info.header_offset
+    if off < 0 or off + 30 > len(view):
+        raise ExtCliError(400, "invalid_archive", "Invalid ZIP local header offset")
+    sig, _ver, lflags, lmethod, _mt, _md, lcrc, lcsize, lfsize, fn_len, ex_len = struct.unpack_from("<4sHHHHHIIIHH", view, off)
+    if sig != b"PK\x03\x04" or lmethod != info.compress_type or (lflags & 0x1):
+        raise ExtCliError(400, "invalid_archive", "Invalid ZIP local file header")
+    data_start = off + 30 + fn_len + ex_len
+    if data_start > len(view) or info.compress_size < 0 or info.file_size < 0:
+        raise ExtCliError(400, "invalid_archive", "Invalid ZIP member bounds")
+    fname = bytes(view[off + 30:off + 30 + fn_len]).decode("utf-8" if (lflags & 0x800) else "cp437")
+    if fname != info.orig_filename:
+        raise ExtCliError(400, "invalid_archive", "ZIP local header filename mismatch")
+    has_dd = bool(lflags & 0x8)
+    if has_dd:
+        if lcsize not in (0, info.compress_size) or lfsize not in (0, info.file_size) or lcrc not in (0, info.CRC):
+            raise ExtCliError(400, "invalid_archive", "ZIP local header size mismatch")
+    elif lcsize != info.compress_size or lfsize != info.file_size or lcrc != info.CRC:
+        raise ExtCliError(400, "invalid_archive", "ZIP local header mismatch")
+    data_end = data_start + info.compress_size
+    if data_end > len(view):
+        raise ExtCliError(400, "invalid_archive", "ZIP member extends past archive end")
+    return _BoundedZipStream(view[data_start:data_end], info, remaining)
+
+
 def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id: str | None = None) -> None:
     lower = filename.lower() if isinstance(filename, str) else ""
     if not lower.endswith((".zip", ".tar.gz", ".tgz")):
@@ -330,25 +501,33 @@ def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id:
     remaining, entries, cap = MAX_EXTRACT_BYTES, [], MAX_EXTRACT_FILES * 2
     try:
         if lower.endswith(".zip"):
+            view = memoryview(archive_bytes)
             with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
                 infos = zf.infolist()
                 if len(infos) > cap:
                     raise ExtCliError(400, "too_many_files", "Archive exceeds file count limit")
                 for info in infos:
+                    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                        raise ExtCliError(400, "invalid_archive", "Unsupported ZIP compression method")
                     mode = info.external_attr >> 16
                     if (info.flag_bits & 0x1) or (mode and stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR)):
                         raise ExtCliError(400, "unsafe_archive_entry", "Archive contains encrypted or special entry")
                     is_dir = info.is_dir() or stat.S_ISDIR(mode)
-                    if is_dir and info.file_size != 0:
+                    if is_dir and (info.file_size != 0 or info.compress_size != 0):
                         raise ExtCliError(400, "unsafe_archive_entry", "Archive directory entry has unexpected payload")
+                    if info.file_size < 0 or info.compress_size < 0 or (
+                            info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size):
+                        raise ExtCliError(400, "invalid_archive", "Invalid ZIP member size")
                     if info.orig_filename != info.filename:
                         raise ExtCliError(400, "unsafe_archive_entry", "Archive contains an unsafe path")
                     entries.append((_member_parts(info.filename, is_dir=is_dir), is_dir))
                 strip = _plan_entries(entries, ext_id)
                 for info, (parts, is_dir) in zip(infos, entries):
                     if not is_dir and (rel := parts[1:] if strip else parts):
-                        with zf.open(info, "r") as src:
-                            remaining = _write_stream_excl(dest, rel, src, remaining)
+                        if info.file_size > remaining:
+                            raise ExtCliError(400, "archive_too_large", "Extracted archive exceeds size limit")
+                        src = _open_zip_member(view, info, remaining)
+                        remaining = _write_stream_excl(dest, rel, src, remaining)
             return
         tar_limit = MAX_EXTRACT_BYTES + (4 << 20)
         def open_tar():
@@ -373,7 +552,8 @@ def safe_extract(archive_bytes: bytes, filename: str, dest_dir: Path, *, ext_id:
                         remaining = _write_stream_excl(dest, rel, src, remaining)
     except ExtCliError:
         raise
-    except (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error, EOFError, OSError):
+    except (zipfile.BadZipFile, tarfile.TarError, gzip.BadGzipFile, zlib.error,
+            EOFError, OSError, NotImplementedError, struct.error, UnicodeDecodeError):
         raise ExtCliError(400, "invalid_archive", "Invalid archive") from None
 
 
@@ -410,26 +590,170 @@ def _safe_remove_dir(path: Path) -> None:
         os.rmdir(path)
 
 
+@contextmanager
+def _lock_store(store: ExtensionStateStore):
+    cm = store.lock()
+    try:
+        cm.__enter__()
+    except TimeoutError:
+        raise ExtCliError(503, "state_locked", "Timed out waiting for extension state lock") from None
+    except OSError:
+        raise ExtCliError(500, "state_write_failed", "Failed to lock extension state") from None
+    exc_info = (None, None, None)
+    try:
+        yield
+    except BaseException:
+        exc_info = sys.exc_info()
+        raise
+    finally:
+        cm.__exit__(*exc_info)
+
+
+def _is_under_dir(path: Path, base: Path) -> bool:
+    p, b = Path(path).absolute(), Path(base).absolute()
+    with suppress(OSError, ValueError):
+        if is_plain_local(b):
+            b = _directory_path(b)
+        if is_plain_local(p):
+            p = _directory_path(p)
+    return p.is_relative_to(b)
+
+
+def _manifest_matches_id(folder: Path, ext_id: str) -> bool:
+    try:
+        with Directory(folder) as d, d.open_read("extension.json") as stream:
+            raw = _read_bounded(stream, 64 << 10)
+        if raw is None:
+            return False
+        return validate_extension_manifest(decode_json(raw, max_bytes=64 << 10))["id"] == ext_id
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _has_external_extension(ext_id: str, data: Path, *, external_dirs=None) -> bool:
+    if external_dirs is None:
+        cli = resolve_ext_dirs()
+        try:
+            gui = SetupStore(data).load()["ext_dirs"]
+        except (OSError, ValueError):
+            gui = ()
+        candidates = merge_dirs(cli, gui)
+    else:
+        candidates = merge_dirs(external_dirs)
+    managed = data / "extensions"
+    for raw in candidates:
+        folder = Path(raw)
+        if ".." in folder.parts or not folder.name:
+            continue
+        folder = folder.absolute()
+        if _is_under_dir(folder, managed) or not is_plain_local(folder):
+            continue
+        try:
+            with Directory(folder) as parent, os.scandir(parent.scan_path) as it:
+                names = sorted(e.name for e in it)
+        except OSError:
+            continue
+        if "extension.json" in names:
+            if _manifest_matches_id(folder, ext_id):
+                return True
+            continue
+        for name in names:
+            child = folder / name
+            if _is_under_dir(child, managed) or not is_plain_local(child):
+                continue
+            if _manifest_matches_id(child, ext_id):
+                return True
+    return False
+
+
+def _posix_rename_noreplace(src_fd: int, src_name: str, dst_fd: int, dst_name: str) -> None:
+    if sys.platform.startswith("linux"):
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "renameat2", None)
+        if fn is not None:
+            fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            fn.restype = ctypes.c_int
+            if fn(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), 1) == 0:
+                return
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.EINVAL):
+                raise OSError(err, os.strerror(err))
+    elif sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = getattr(libc, "renameatx_np", None)
+        if fn is not None:
+            fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+            fn.restype = ctypes.c_int
+            if fn(src_fd, os.fsencode(src_name), dst_fd, os.fsencode(dst_name), 0x4) == 0:
+                return
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
+                raise OSError(err, os.strerror(err))
+    os.rename(src_name, dst_name, src_dir_fd=src_fd, dst_dir_fd=dst_fd)
+
+
+def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> Path:
+    with Directory(staged.parent) as src_parent, Directory(managed) as dst_parent:
+        src_parent.same_location()
+        dst_parent.same_location()
+        try:
+            dst_parent.file_stat(ext_id)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
+        try:
+            with Directory(src_parent.path / staged.name):
+                pass
+        except OSError:
+            raise ExtCliError(400, "unsafe_directory", "Staged extension is not a plain directory") from None
+        try:
+            if os.name == "nt":
+                os.rename(src_parent._entry(staged.name), dst_parent._entry(ext_id))
+            else:
+                _posix_rename_noreplace(src_parent.fd, staged.name, dst_parent.fd, ext_id)
+        except (FileExistsError, IsADirectoryError):
+            raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
+        except PermissionError:
+            if os.path.lexists(dst_parent._entry(ext_id)):
+                raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
+            raise
+        except OSError as exc:
+            if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.EISDIR):
+                raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
+            raise
+        return dst_parent.path / ext_id
+
+
 def _save_untrusted(store: ExtensionStateStore, ext_id: str) -> None:
-    state = store.load()
-    state[ext_id] = {"enabled": False, "trusted_sha256": ""}
-    raw = encode_json(state)
-    if len(raw) > DEFAULT_MAX_JSON_BYTES:
-        raise ValueError("Extension state too large")
-    write_private(store.path, raw)
+    with store.lock():
+        state = store.load()
+        state[ext_id] = {"enabled": False, "trusted_sha256": ""}
+        raw = encode_json(state)
+        if len(raw) > DEFAULT_MAX_JSON_BYTES:
+            raise ValueError("Extension state too large")
+        write_private(store.path, raw)
+
+
+def _restore_state(store: ExtensionStateStore, had_file: bool, prev_state: dict) -> None:
+    if not had_file:
+        with suppress(FileNotFoundError), Directory(store.data) as parent:
+            parent.unlink(store.path.name)
+        return
+    write_private(store.path, encode_json(prev_state))
 
 
 def install_extension(ext_id: str, *, data_dir, version: str | None = None, trust: bool = False,
                       registry_url: str | None = None, fetch=None, notify_hub: bool = True,
                       hub_port: int = 18089, hub_token: str | None = None,
-                      commit_lock=None, on_commit=None) -> dict:
+                      commit_lock=None, on_commit=None, external_dirs=None) -> dict:
     ext_id = _check_ext_id(ext_id)
     if type(trust) is not bool:
         raise ExtCliError(400, "invalid_request", "trust must be a boolean")
     if version is not None:
         _validate_version(version)
     data = _ensure_dir(data_dir)
-    if os.path.lexists(data / "extensions" / ext_id):
+    if os.path.lexists(data / "extensions" / ext_id) or _has_external_extension(ext_id, data, external_dirs=external_dirs):
         raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
     _, allowed = _resolve_registry(registry_url, version)
     module = next((m for m in fetch_catalog(registry_url, version=version, fetch=fetch)["modules"] if m["id"] == ext_id), None)
@@ -443,9 +767,12 @@ def install_extension(ext_id: str, *, data_dir, version: str | None = None, trus
         raise ExtCliError(409, "sha256_mismatch", "Archive SHA-256 does not match catalog")
 
     filename = urlsplit(module["url"]).path.rsplit("/", 1)[-1]
-    stage_root = _ensure_child_dir(data, "extensions-staging")
+    store = ExtensionStateStore(data)
+    with _lock_store(store):
+        stage_root = _ensure_child_dir(data, "extensions-staging")
+        tmp_ctx = TemporaryDirectory(prefix="ext-", dir=stage_root)
     try:
-        with TemporaryDirectory(prefix="ext-", dir=stage_root) as tmp:
+        with tmp_ctx as tmp:
             staged = Path(tmp) / ext_id
             staged.mkdir(mode=0o700)
             safe_extract(archive, filename, staged, ext_id=ext_id)
@@ -454,46 +781,49 @@ def install_extension(ext_id: str, *, data_dir, version: str | None = None, trus
                 raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
             if scan["manifest"]["id"] != ext_id:
                 raise ExtCliError(400, "id_mismatch", "Archive manifest ID does not match requested extension")
-            with (commit_lock or nullcontext)():
+            if scan["manifest"]["version"] != module["version"]:
+                raise ExtCliError(400, "version_mismatch", "Archive manifest version does not match catalog")
+            with (commit_lock or nullcontext)(), _lock_store(store):
+                if _has_external_extension(ext_id, data, external_dirs=external_dirs):
+                    raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
                 managed = _ensure_child_dir(data, "extensions")
-                dest = managed / ext_id
-                with Directory(managed) as parent:
-                    try:
-                        parent.file_stat(ext_id)
-                    except FileNotFoundError:
-                        pass
-                    else:
-                        raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
-                if not is_plain_local(staged):
-                    raise ExtCliError(400, "unsafe_directory", "Staged extension is not a plain directory")
+                dest = _rename_dir_noreplace(staged, managed, ext_id)
+                state_written, had_file, prev_state = False, False, {}
                 try:
-                    os.rename(staged, dest)
-                except (FileExistsError, IsADirectoryError):
-                    raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
-                except PermissionError:
-                    if os.path.lexists(dest):
-                        raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed") from None
-                    raise
-                store = ExtensionStateStore(data)
-                try:
+                    had_file = os.path.lexists(store.path)
+                    prev_state = store.load()
                     if trust:
                         store.toggle(ext_id, dest, {"enabled": True, "confirm_trust_sha256": scan["sha256"]})
                     else:
                         _save_untrusted(store, ext_id)
+                    state_written = True
+                    if on_commit is not None:
+                        on_commit()
                 except TrustRequired:
                     _safe_remove_dir(dest)
                     raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
-                except (OSError, ValueError):
+                except BaseException as exc:
                     _safe_remove_dir(dest)
-                    raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
-                except BaseException:
-                    _safe_remove_dir(dest)
+                    if state_written:
+                        try:
+                            _restore_state(store, had_file, prev_state)
+                        except Exception:
+                            _LOG.warning("Failed to restore extension state after rollback: %s", ext_id, exc_info=True)
+                        if isinstance(exc, ExtCliError):
+                            raise
+                        if isinstance(exc, Exception):
+                            raise ExtCliError(500, "reload_failed", "Failed to activate installed extension") from None
+                        raise
+                    if isinstance(exc, (OSError, ValueError)):
+                        raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
                     raise
-                if on_commit is not None:
-                    on_commit()
     finally:
         with suppress(OSError):
-            stage_root.rmdir()
+            tmp_ctx.cleanup()
+        with suppress(OSError), store.lock():
+            with Directory(data) as parent:
+                parent.same_location()
+                os.rmdir(parent._entry("extensions-staging"), dir_fd=parent.fd)
     return {
         "ok": True, "id": ext_id, "version": module["version"], "path": str(dest), "sha256": scan["sha256"],
         "archive_sha256": actual_sha, "enabled": trust, "trusted": trust,
@@ -596,7 +926,8 @@ def init_extension(ext_id: str, template: str, target_dir) -> dict:
 
 
 def check_extension(ext_dir) -> dict:
-    report = scan_extension(ext_dir)
+    report = scan_extension(ext_dir, collect_python=True)
+    py_sources = report.pop("_python_sources", {})
     bad = {f["path"] for f in report["findings"] if f["code"] in ("syntax_error", "invalid_utf8", "file_too_large")}
     py_rels = [r for r in report["files"] if r.casefold().endswith(".py") and r not in bad]
     if report["sha256"] and py_rels:
@@ -604,22 +935,44 @@ def check_extension(ext_dir) -> dict:
             report["findings"].append({"severity": "error", "code": "compile_failed", "path": "", "line": None, "message": msg})
             report["ok"] = False
             return report
+        payload = bytearray()
+        for rel in py_rels:
+            data = py_sources.get(rel)
+            if data is None or len(data) > _MAX_SOURCE:
+                return fail("Python source missing or exceeds compile check limit")
+            name_b = rel.encode("utf-8")
+            if len(payload) + 8 + len(name_b) + len(data) > _MAX_COMPILE_BYTES:
+                return fail("Python sources exceed total compile check size limit")
+            payload.extend(struct.pack("<II", len(name_b), len(data)))
+            payload.extend(name_b)
+            payload.extend(data)
+        code = (
+            "import ast, struct, sys\n"
+            "s = sys.stdin.buffer\n"
+            "def rd(n):\n"
+            " b = s.read(n)\n"
+            " if len(b) != n: raise EOFError('truncated input')\n"
+            " return b\n"
+            "while True:\n"
+            " h = s.read(8)\n"
+            " if not h: break\n"
+            " if len(h) != 8: raise EOFError('truncated header')\n"
+            " nl, dl = struct.unpack('<II', h)\n"
+            " nm = rd(nl).decode('utf-8')\n"
+            " compile(ast.parse(rd(dl), nm), nm, 'exec')\n"
+        )
+        env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         try:
-            with Directory(Path(ext_dir).absolute()) as root:
-                py_paths = [str(root.path / r) for r in py_rels]
-        except OSError:
-            return fail("Extension directory changed before compile check")
-        code = "import ast, pathlib, sys; [compile(ast.parse(pathlib.Path(p).read_bytes(), p), p, 'exec') for p in sys.argv[1:]]"
-        env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1",
-               **{k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}}
-        try:
-            proc = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", "-c", code, *py_paths],
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace", env=env, timeout=10, check=False)
+            with TemporaryDirectory(prefix="hyperade-chk-") as safe_cwd:
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", code],
+                    input=bytes(payload), cwd=safe_cwd, capture_output=True,
+                    env=env, timeout=10, check=False,
+                )
         except (subprocess.SubprocessError, OSError):
             return fail("Isolated AST compile check failed")
         if proc.returncode != 0:
-            lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+            lines = [ln for ln in proc.stderr.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             return fail(lines[-1][:240] if lines else "Isolated AST compile check failed")
     return report
 
@@ -668,44 +1021,53 @@ def list_extensions(data_dir, *, remote: bool = False, registry_url: str | None 
 def enable_extension(ext_id: str, data_dir) -> dict:
     ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
     path = store.managed / ext_id
-    if not is_plain_local(path):
+    if not is_plain_local(store.data) or not is_plain_local(path):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
-    scan = scan_extension(path)
-    if not scan["ok"]:
-        raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
-    if scan["manifest"]["id"] != ext_id:
-        raise ExtCliError(400, "id_mismatch", "Extension manifest ID mismatch")
-    try:
-        store.toggle(ext_id, path, {"enabled": True, "confirm_trust_sha256": scan["sha256"]})
-    except (TrustRequired, ValueError, OSError):
-        raise ExtCliError(409, "enable_failed", "Unable to enable extension") from None
+    with _lock_store(store):
+        if not is_plain_local(path):
+            raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
+        scan = scan_extension(path)
+        if not scan["ok"]:
+            raise ExtCliError(400, "scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
+        if scan["manifest"]["id"] != ext_id:
+            raise ExtCliError(400, "id_mismatch", "Extension manifest ID mismatch")
+        try:
+            store.toggle(ext_id, path, {"enabled": True, "confirm_trust_sha256": scan["sha256"]})
+        except (TrustRequired, ValueError, OSError):
+            raise ExtCliError(409, "enable_failed", "Unable to enable extension") from None
     return {"ok": True, "id": ext_id, "enabled": True, "trusted": True, "sha256": scan["sha256"]}
 
 
 def disable_extension(ext_id: str, data_dir) -> dict:
     ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
     path = store.managed / ext_id
-    try:
-        state = store.load()
-    except (OSError, ValueError):
-        raise ExtCliError(500, "invalid_state", "Unable to read extension state") from None
-    if not is_plain_local(path) and ext_id not in state:
+    if not is_plain_local(store.data):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
-    try:
-        store.toggle(ext_id, path, {"enabled": False})
-    except (ValueError, OSError):
-        raise ExtCliError(409, "disable_failed", "Unable to disable extension") from None
+    with _lock_store(store):
+        try:
+            state = store.load()
+        except (OSError, ValueError):
+            raise ExtCliError(500, "invalid_state", "Unable to read extension state") from None
+        if not is_plain_local(path) and ext_id not in state:
+            raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
+        try:
+            store.toggle(ext_id, path, {"enabled": False})
+        except (ValueError, OSError):
+            raise ExtCliError(409, "disable_failed", "Unable to disable extension") from None
     return {"ok": True, "id": ext_id, "enabled": False}
 
 
 def remove_extension(ext_id: str, data_dir) -> dict:
     ext_id, store = _check_ext_id(ext_id), ExtensionStateStore(data_dir)
-    if not os.path.lexists(store.managed / ext_id):
+    if not is_plain_local(store.data) or not os.path.lexists(store.managed / ext_id):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
-    try:
-        store.delete_extension(ext_id)
-    except AdapterError as exc:
-        raise ExtCliError(exc.status, exc.code, exc.message) from None
+    with _lock_store(store):
+        if not os.path.lexists(store.managed / ext_id):
+            raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
+        try:
+            store.delete_extension(ext_id)
+        except AdapterError as exc:
+            raise ExtCliError(exc.status, exc.code, exc.message) from None
     return {"ok": True, "id": ext_id, "removed": True}
 
 
@@ -757,11 +1119,21 @@ def main(argv=None) -> int:
         sub.add_parser(name, parents=[common]).add_argument("id")
     args = parser.parse_args(argv)
     try:
+        def _run_init() -> dict:
+            result = init_extension(args.id, args.template, args.dir or (Path.cwd() / args.id))
+            store = ExtensionStateStore(args.data_dir)
+            if os.path.lexists(store.path) and is_plain_local(store.data):
+                managed = _directory_path(store.managed) if is_plain_local(store.managed) else store.managed
+                if os.path.normcase(str(Path(result["path"]).parent)) == os.path.normcase(str(managed)):
+                    with _lock_store(store):
+                        _save_untrusted(store, result["id"])
+            return result
+
         dispatch = {
             "list": lambda: list_extensions(args.data_dir, remote=args.remote, registry_url=args.registry_url),
             "install": lambda: install_extension(args.id, data_dir=args.data_dir, version=args.version,
                                                  trust=args.trust, registry_url=args.registry_url),
-            "init": lambda: init_extension(args.id, args.template, args.dir or (Path.cwd() / args.id)),
+            "init": _run_init,
             "check": lambda: check_extension(args.dir),
             "enable": lambda: enable_extension(args.id, args.data_dir),
             "disable": lambda: disable_extension(args.id, args.data_dir),
