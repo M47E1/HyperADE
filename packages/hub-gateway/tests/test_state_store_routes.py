@@ -998,3 +998,156 @@ class StateRoutes(unittest.TestCase):
                 self.assertEqual(captured["kwargs"][k], v)
             with self.assertRaises(TypeError):
                 hub.install_extension("sample-ext", version="1.0.0")
+
+    def test_revb_write_scope_reentrancy_routes_close_recovery_and_instance(self):
+        import time
+        from types import SimpleNamespace
+        from hyperade_adapter_base import AdapterError
+        from hyperade_hub_gateway.remote import RemoteNode
+        from hyperade_hub_gateway.server import Handler
+        from hyperade_state_store import tasks
+
+        node = Mock(return_value=reply({"thread_id": "thread", "turn_id": "a"}))
+        with self.hub(node) as hub:
+            # #1: delayed projection with stale generation is dropped instead of resurrecting a task.
+            hub.ssh_nodes._links["box"] = SimpleNamespace(spec={"id": "box", "registration_id": "2" * 32})
+            ran = []
+            try:
+                hub.log._projections.append((lambda db: ran.append(True), "box", "1" * 32))
+                hub.log.project()
+                self.assertEqual(ran, [])
+            finally:
+                hub.ssh_nodes._links.pop("box", None)
+
+            # #4: /api/drop/clips and /api/mesh/unpair reject demo toggle during body read with 409.
+            for path, payload in (("/api/drop/clips", {"text": "hi"}), ("/api/mesh/unpair", {"node_id": "peer"})):
+                if hub.demo_mode:
+                    hub.toggle_demo(False)
+                entered, release = Event(), Event()
+                orig_body = Handler._body
+
+                def paused_body(handler, limit):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return orig_body(handler, limit)
+
+                holder = {}
+                with patch.object(Handler, "_body", paused_body):
+                    worker = Thread(target=lambda: holder.setdefault("res", request(self.port, "POST", path, payload)))
+                    worker.start()
+                    self.assertTrue(entered.wait(5))
+                    hub.toggle_demo(True)
+                    release.set()
+                    worker.join(5)
+                self.assertEqual(holder["res"][0], 409, holder["res"])
+                self.assertEqual(json.loads(holder["res"][2])["error"], "demo_mode_changed")
+            hub.toggle_demo(False)
+
+            # #4 & #5: re-entrant write_scope on same thread succeeds while toggle_demo waits; drain timeout returns 503.
+            hub._drain_timeout = 0.15
+            entered, toggled = Event(), Event()
+            err = {}
+
+            def switch():
+                try:
+                    hub.toggle_demo(True)
+                except AdapterError as exc:
+                    err["code"] = (exc.status, exc.code)
+                finally:
+                    toggled.set()
+
+            with hub.write_scope(allow_demo=False):
+                t = Thread(target=switch)
+                t.start()
+                deadline = time.monotonic() + 2
+                while not hub._mode_switching and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                with hub.write_scope(allow_demo=False):
+                    entered.set()
+                self.assertTrue(toggled.wait(2))
+                t.join(2)
+            self.assertTrue(entered.is_set())
+            self.assertEqual(err.get("code"), (503, "hub_busy"))
+            self.assertFalse(hub._mode_switching)
+            self.assertFalse(hub.demo_mode)
+            hub._drain_timeout = 10.0
+
+            # #8: _track_instance never promotes an unconfirmed receipt over a confirmed instance.
+            remote = Mock(spec=RemoteNode)
+            hub._node_instances[("peer", "")] = "i1"
+            self.assertEqual(hub._track_instance("peer", "", remote, "i2"), "i1")
+            remote.request.return_value = reply({"ok": True, "instance_id": "i2"})
+            hub.remote["peer"] = remote
+            with patch.object(hub, "_node", return_value=remote):
+                remote.request.side_effect = [
+                    reply({"thread_id": "rt", "turn_id": "t2", "turn_seq": 1, "node_instance_id": "i2"}),
+                    reply({"ok": True, "instance_id": "i1"}),  # /status rejects i2
+                ]
+                with hub.store.transaction() as db:
+                    tasks.start(db, ("peer", "codex", "rt"), {"turn_id": "t1", "turn_seq": 5, "node_instance_id": "i1"},
+                                explicit=True, live_instance="i1")
+                hub.task_request("peer", remote, "/node/v1/agents/codex/turns", {},
+                                 json.dumps({"prompt": "stale", "thread_id": "rt"}).encode())
+                with hub.store.transaction() as db:
+                    self.assertEqual(tasks.list_tasks(db, node_id="peer")[0]["node_instance_id"], "i1")
+                remote.request.side_effect = [
+                    reply({"thread_id": "rt", "turn_id": "t3", "turn_seq": 1, "node_instance_id": "i3"}),
+                    reply({"ok": True, "instance_id": "i3"}),  # /status confirms i3
+                ]
+                hub.task_request("peer", remote, "/node/v1/agents/codex/turns", {},
+                                 json.dumps({"prompt": "fresh", "thread_id": "rt"}).encode())
+                with hub.store.transaction() as db:
+                    self.assertEqual(tasks.list_tasks(db, node_id="peer")[0]["node_instance_id"], "i3")
+            del hub.remote["peer"]
+
+            # #6: exit-demo partial failure in _reload_extensions rolls back to demo and succeeds on retry.
+            hub.toggle_demo(True)
+            orig_reload = hub._reload_extensions
+            calls = [0]
+
+            def flaky_reload():
+                calls[0] += 1
+                if calls[0] == 1:
+                    raise AdapterError(503, "state_lock_timeout", "locked")
+                return orig_reload()
+
+            with patch.object(hub, "_reload_extensions", side_effect=flaky_reload):
+                with self.assertRaises(AdapterError) as ctx:
+                    hub.toggle_demo(False)
+                self.assertEqual(ctx.exception.code, "state_lock_timeout")
+                self.assertTrue(hub.demo_mode)
+                hub.toggle_demo(False)
+                self.assertFalse(hub.demo_mode)
+                self.assertFalse(hub._recovery_pending)
+
+            # #6: partial failure after _reload_extensions marks _recovery_pending so retry completes recovery.
+            hub.toggle_demo(True)
+            with patch.object(hub, "_restore_cloudflare", side_effect=RuntimeError("cf boom")):
+                with self.assertRaisesRegex(RuntimeError, "cf boom"):
+                    hub.toggle_demo(False)
+            self.assertTrue(hub._recovery_pending)
+            hub.toggle_demo(False)
+            self.assertFalse(hub._recovery_pending)
+
+        # #5: close() sets closed immediately and returns promptly even when _setup_lock is held.
+        hub2 = Gateway(data_dir=self.root / "close-fast", demo=True)
+        hub2._close_lock_timeout = 0.15
+        held, release = Event(), Event()
+
+        def hold():
+            with hub2._setup_lock:
+                held.set()
+                release.wait(5)
+
+        holder_thread = Thread(target=hold)
+        holder_thread.start()
+        self.assertTrue(held.wait(2))
+        try:
+            t0 = time.monotonic()
+            hub2.close()
+            elapsed = time.monotonic() - t0
+            self.assertTrue(hub2.closed.is_set())
+            self.assertLess(elapsed, 2.0)
+        finally:
+            release.set()
+            holder_thread.join(2)

@@ -153,6 +153,10 @@ def _canon_path(raw: str | os.PathLike) -> str:
     return os.path.normcase(os.path.normpath(_strip_win_prefix(base)))
 
 
+def _norm_logical(raw: str | os.PathLike) -> str:
+    return os.path.normcase(os.path.normpath(_strip_win_prefix(os.path.abspath(os.fspath(raw)))))
+
+
 def _protected_agent_dirs() -> tuple[str, ...]:
     candidates: list[str] = []
     with suppress(RuntimeError, OSError):
@@ -174,12 +178,19 @@ def _protected_agent_dirs() -> tuple[str, ...]:
     for raw_home in candidates:
         if not raw_home or not os.path.isabs(raw_home):
             continue
+        home_logical = _norm_logical(raw_home)
         home_canon = _canon_path(raw_home)
         for agent in ("claude", "codex"):
-            entry = os.path.normcase(os.path.normpath(os.path.join(home_canon, "." + agent)))
-            if entry not in seen:
-                seen.add(entry)
-                roots.append(entry)
+            dot = "." + agent
+            for entry in (
+                os.path.normcase(os.path.normpath(os.path.join(home_logical, dot))),
+                os.path.normcase(os.path.normpath(os.path.join(home_canon, dot))),
+                _canon_path(os.path.join(home_logical, dot)),
+                _canon_path(os.path.join(home_canon, dot)),
+            ):
+                if entry not in seen:
+                    seen.add(entry)
+                    roots.append(entry)
     return tuple(roots)
 
 
@@ -189,10 +200,10 @@ def _reject_protected_dir(raw: str | os.PathLike) -> None:
         return
 
     def _check(candidate: str | os.PathLike) -> None:
-        canon = _canon_path(candidate)
-        for root in roots:
-            if canon == root or canon.startswith(root + os.sep):
-                raise ExtCliError(403, "unsafe_directory", "Refusing to write inside a protected agent directory")
+        for resolved in (_norm_logical(candidate), _canon_path(candidate)):
+            for root in roots:
+                if resolved == root or resolved.startswith(root + os.sep):
+                    raise ExtCliError(403, "unsafe_directory", "Refusing to write inside a protected agent directory")
 
     _check(raw)
     abs_path = Path(os.path.abspath(os.fspath(raw)))
@@ -522,7 +533,13 @@ def _write_stream_excl(dest: Path, parts: list[str], source, remaining: int) -> 
     for seg in parts[:-1]:
         cur = _ensure_child_dir(cur, seg)
     name = parts[-1]
+    if not _safe_name(name):
+        raise ExtCliError(400, "unsafe_archive_entry", "Disallowed filename")
     with Directory(cur) as parent:
+        _reject_protected_dir(parent.path)
+        canon_name = os.path.basename(_canon_path(parent.path / name))
+        if canon_name and not _safe_name(canon_name):
+            raise ExtCliError(400, "unsafe_archive_entry", "Disallowed filename")
         try:
             fd = os.open(parent._entry(name), _EXCL_FLAGS, 0o600, dir_fd=parent.fd)
         except FileExistsError:
@@ -1187,50 +1204,68 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                         "needs_warning_confirmation": True,
                     },
                 )
-            with (commit_lock or nullcontext)(), _lock_store(store):
-                if _has_external_extension(ext_id, data, external_dirs=external_dirs):
-                    raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
-                managed = _ensure_child_dir(data, "extensions")
-                dest, dest_stat = _rename_dir_noreplace(staged, managed, ext_id)
-                try:
-                    had_file = os.path.lexists(store.path)
-                    prev_state = store.load()
-                    if trust:
-                        store.toggle(ext_id, dest, {
-                            "enabled": True,
-                            "confirm_trust_sha256": scan["sha256"],
-                            "accept_warnings": accept_warnings,
-                        })
-                    else:
-                        _save_untrusted(store, ext_id)
-                except (TrustRequired, ExtensionScanFailed):
-                    _safe_remove_dir(dest, expected_stat=dest_stat)
-                    raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
-                except WarningsConfirmationRequired as exc:
-                    _safe_remove_dir(dest, expected_stat=dest_stat)
-                    raise ExtCliError(
-                        409,
-                        "warnings_confirmation_required",
-                        "Extension has static scan warnings; omit --trust or pass --accept-warnings",
-                        {
-                            "findings": exc.findings,
-                            "sha256": exc.sha256,
-                            "needs_trust_confirmation": True,
-                            "needs_warning_confirmation": True,
-                        },
-                    ) from None
-                except BaseException as exc:
-                    _safe_remove_dir(dest, expected_stat=dest_stat)
-                    if isinstance(exc, (OSError, ValueError)):
-                        raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
-                    raise
+            with (commit_lock or nullcontext)():
+                with _lock_store(store):
+                    if _has_external_extension(ext_id, data, external_dirs=external_dirs):
+                        raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
+                    managed = _ensure_child_dir(data, "extensions")
+                    dest, dest_stat = _rename_dir_noreplace(staged, managed, ext_id)
+                    state_written = False
+                    try:
+                        had_file = os.path.lexists(store.path)
+                        prev_state = store.load()
+                        if trust:
+                            store.toggle(ext_id, dest, {
+                                "enabled": True,
+                                "confirm_trust_sha256": scan["sha256"],
+                                "accept_warnings": accept_warnings,
+                            })
+                        else:
+                            _save_untrusted(store, ext_id)
+                        state_written = True
+                        committed_fp = store.fingerprint()
+                    except (TrustRequired, ExtensionScanFailed):
+                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                        raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
+                    except WarningsConfirmationRequired as exc:
+                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                        raise ExtCliError(
+                            409,
+                            "warnings_confirmation_required",
+                            "Extension has static scan warnings; omit --trust or pass --accept-warnings",
+                            {
+                                "findings": exc.findings,
+                                "sha256": exc.sha256,
+                                "needs_trust_confirmation": True,
+                                "needs_warning_confirmation": True,
+                            },
+                        ) from None
+                    except BaseException as exc:
+                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                        if state_written:
+                            with suppress(Exception):
+                                _restore_state(store, had_file, prev_state)
+                        if isinstance(exc, (OSError, ValueError)):
+                            raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
+                        raise
                 if on_commit is not None:
                     try:
                         on_commit()
                     except BaseException as exc:
-                        _safe_remove_dir(dest, expected_stat=dest_stat)
                         try:
-                            _restore_state(store, had_file, prev_state)
+                            with _lock_store(store):
+                                dir_matches = False
+                                with suppress(OSError), Directory(dest.parent) as parent:
+                                    dir_matches = os.path.samestat(parent.file_stat(dest.name), dest_stat)
+                                state_matches = store.fingerprint() == committed_fp
+                                if state_matches:
+                                    if dir_matches:
+                                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                                    else:
+                                        _LOG.warning("Skipping rollback removal; directory identity changed: %s", ext_id)
+                                    _restore_state(store, had_file, prev_state)
+                                else:
+                                    _LOG.warning("Skipping rollback; extension state changed concurrently: %s", ext_id)
                         except Exception:
                             _LOG.warning("Failed to restore extension state after rollback: %s", ext_id, exc_info=True)
                         if isinstance(exc, Exception):
@@ -1323,6 +1358,9 @@ def init_extension(ext_id: str, template: str, target_dir) -> dict:
         raise ExtCliError(400, "invalid_template", f"Template must be one of: {', '.join(TEMPLATES)}")
     raw = Path(target_dir)
     if ".." in raw.parts or not _safe_name(raw.name):
+        raise ExtCliError(400, "unsafe_directory", "Target directory name is not allowed")
+    canon_name = os.path.basename(_canon_path(raw))
+    if canon_name and not _safe_name(canon_name):
         raise ExtCliError(400, "unsafe_directory", "Target directory name is not allowed")
     _reject_protected_dir(raw)
     target = raw.absolute()
@@ -1566,13 +1604,6 @@ def enable_extension(ext_id: str, data_dir, *, accept_warnings: bool = False,
             raise ExtCliError(403, "extension_scan_failed", "Extension failed static security scan", {"findings": scan["findings"]})
         if scan["manifest"] is None or scan["manifest"]["id"] != ext_id:
             raise ExtCliError(400, "id_mismatch", "Extension manifest ID mismatch")
-        if any(f["severity"] == "warning" for f in scan["findings"]) and not accept_warnings:
-            raise ExtCliError(
-                409,
-                "warnings_confirmation_required",
-                "Extension has static scan warnings; pass --accept-warnings to enable",
-                {"findings": scan["findings"], "sha256": scan["sha256"], "needs_warning_confirmation": True},
-            )
         try:
             store.toggle(ext_id, path, {
                 "enabled": True,
@@ -1628,14 +1659,24 @@ def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
     store = ExtensionStateStore(data_dir)
     if not is_plain_local(store.data) or not os.path.lexists(store.managed / ext_id):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
-    with _lock_store(store):
-        if not os.path.lexists(store.managed / ext_id):
-            raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
-        try:
-            store.delete_extension(ext_id)
-        except AdapterError as exc:
-            raise ExtCliError(exc.status, exc.code, exc.message) from None
-    reloaded = _notify_hub_reload(hub_port, hub_token) if notify_hub else False
+    revoked_persisted = False
+    reloaded = False
+
+    def _mark_revoked() -> None:
+        nonlocal revoked_persisted
+        revoked_persisted = True
+
+    try:
+        with _lock_store(store):
+            if not os.path.lexists(store.managed / ext_id):
+                raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
+            try:
+                store.delete_extension(ext_id, reload=_mark_revoked)
+            except AdapterError as exc:
+                raise ExtCliError(exc.status, exc.code, exc.message) from None
+    finally:
+        if revoked_persisted and notify_hub:
+            reloaded = _notify_hub_reload(hub_port, hub_token)
     return {"ok": True, "id": ext_id, "removed": True, "reloaded": reloaded}
 
 

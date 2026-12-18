@@ -224,6 +224,7 @@ export default function FanoutModal({
               raceId,
               taskId,
               parentWorkspaceId: target.workspaceId,
+              workspaceId: tree.workspace_id,
               branch: tree.branch,
               label: target.label,
             },

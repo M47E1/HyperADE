@@ -16,7 +16,7 @@ from urllib.request import url2pathname
 
 from . import checkpoint as cp
 from .runner import AGENT_DIRS, Git, GitOpError, _environment
-from .worktree import _allowed, _dirty, _plain, _read_file, _repository, _worktree_fields
+from .worktree import _allowed, _dirty, _is_managed, _plain, _read_file, _repository, _worktree_fields
 
 _BRANCH = re.compile(r"[\w][\w./-]{0,254}")
 _DISCARD = "git/discard"
@@ -371,20 +371,34 @@ def _rev(git, ref):
     return git.run("rev-parse", "--verify", "--quiet", "--end-of-options", ref, codes=(0, 1)).decode().strip()
 
 
-def _check_source_worktree(git, source_branch):
-    for fields in _worktree_fields(git):
+def _check_source_worktree(git, source_branch, data_dir=None):
+    rows = list(_worktree_fields(git))
+    if not rows:
+        return
+    primary_path = str(Path(rows[0]["worktree"]))
+    unverifiable = "Cannot verify source worktree cleanliness before merge"
+    for index, fields in enumerate(rows):
         if fields.get("branch") != "refs/heads/" + source_branch or "prunable" in fields:
             continue
-        source_path = _plain(Path(fields["worktree"]).absolute())
-        if not source_path.exists():
-            continue
-        if any(source_path.is_relative_to(Path.home() / name) for name in AGENT_DIRS):
-            raise GitOpError(403, "unsafe_path", "Protected workspace")
-        if not _plain(source_path / ".git").exists():
-            continue
-        source_git = git.at(source_path)
-        dirty = _dirty(source_git, False)
-        if dirty or _rev(source_git, "MERGE_HEAD"):
+        try:
+            source_path = _plain(Path(fields["worktree"]).absolute())
+            if any(source_path.is_relative_to(Path.home() / name) for name in AGENT_DIRS):
+                raise GitOpError(403, "unsafe_path", "Protected workspace")
+            if not source_path.is_dir() or not _plain(source_path / ".git").exists():
+                raise GitOpError(409, "source_worktree_dirty", unverifiable)
+            source_git = git.at(source_path)
+            row = dict(path=str(source_path), branch=source_branch)
+            managed = index != 0 and _is_managed(row, primary_path, data_dir)
+            dirty = _dirty(source_git, managed)
+            merging = bool(_rev(source_git, "MERGE_HEAD"))
+        except OSError:
+            raise GitOpError(409, "source_worktree_dirty", unverifiable) from None
+        except GitOpError as exc:
+            if exc.code in ("unsafe_path", "unsafe_git_config", "unsafe_git_command",
+                            "git_timeout", "git_output_limit", "git_unavailable", "source_worktree_dirty"):
+                raise
+            raise GitOpError(409, "source_worktree_dirty", unverifiable) from None
+        if dirty or merging:
             paths = sorted(name.decode("utf-8", "replace") for name in dirty)
             raise GitOpError(409, "source_worktree_dirty",
                              "Source worktree has uncommitted changes. Review and commit them before merging.",
@@ -402,7 +416,7 @@ def _merge_plan(git, source):
     return _changes(git, "HEAD", tree), set(conflicts)
 
 
-def merge(workspace, source_branch, *, target_branch=None, check=None):
+def merge(workspace, source_branch, *, target_branch=None, check=None, data_dir=None):
     if not _branch(source_branch).startswith("hyperade/"):
         _invalid("Expected a hyperade branch")
     git = _primary(workspace)
@@ -412,7 +426,7 @@ def merge(workspace, source_branch, *, target_branch=None, check=None):
         _invalid("Expected a different local task branch")
     if _rev(git, "MERGE_HEAD") or _staged(git):
         raise GitOpError(409, "dirty_worktree", "Finish the current changes before merging")
-    _check_source_worktree(git, source_branch)
+    _check_source_worktree(git, source_branch, data_dir)
     ahead = int(git.run("rev-list", "--count", f"HEAD..{source}").decode().strip() or "0")
     if ahead == 0:
         raise GitOpError(409, "nothing_to_merge", "Source branch has no new commits to merge.")

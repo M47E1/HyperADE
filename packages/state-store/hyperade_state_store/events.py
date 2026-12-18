@@ -52,25 +52,32 @@ def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, appr
         raw = _encode(event)
     # Nodes can replay their buffers after a Hub restart. A node sequence alone
     # isn't unique: it restarts at zero when the node process restarts.
+    gen = "" if node_generation is None else node_generation
     origin = None
     if "seq" in event and event.get("ts"):
-        origin = hashlib.sha256(f"{event['seq']}:{raw}".encode()).digest()
+        basis = f"{gen}:{event['seq']}:{raw}" if gen else f"{event['seq']}:{raw}"
+        origin = hashlib.sha256(basis.encode()).digest()
         if db.execute("SELECT 1 FROM events WHERE origin=?", (origin,)).fetchone():
             return None
     payload = clean_payload(db, event)
     if payload != event.get("payload"):
         event = dict(event, payload=payload)
         raw = _encode(event)
-    seq = db.execute("""INSERT INTO events(ts, node_id, adapter_id, thread_id, type, payload_json, local_only, origin)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+    seq = db.execute("""INSERT INTO events(ts, node_id, adapter_id, thread_id, type, payload_json,
+                                           local_only, origin, node_generation)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                      (now, event.get("node_id"), event.get("adapter_id"), event.get("thread_id"),
-                      event["type"], raw, local_only, origin)).lastrowid
+                      event["type"], raw, local_only, origin, gen)).lastrowid
     tasks.observe(db, event, seq=seq, approving=approving, node_generation=node_generation)
     if outbox is not None:
         outbox.put(db, dict(event, seq=seq))
     if seq % 1000 == 0:
         prune(db, now)
     return seq
+
+
+def purge_node(db, node_id):
+    db.execute("DELETE FROM events WHERE node_id=?", (node_id,))
 
 
 def replay(db, since, limit=32):

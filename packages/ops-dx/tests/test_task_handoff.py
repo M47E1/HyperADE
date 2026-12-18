@@ -23,7 +23,7 @@ from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
 from hyperade_node_agent import NodeApp, NodeServer
 from hyperade_ops_dx.task_handoff import (
-    HANDOFF_SAME_WORKSPACE_HEADER, HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES,
+    HandoffError, MAX_HANDOFF_PATCH_BYTES, MAX_HANDOFF_REQUEST_BYTES,
     _patch_checkout, build_relay_prompt, inspect_patch_paths, redact_handoff, sanitize_repo_remote, verify_patch,
 )
 from hyperade_protocol import encode_json, validate_handoff
@@ -35,7 +35,6 @@ LINK = "/api/nodes/desk/artifacts/file/private-link"
 PREPARE = dict(adapter_id="source", thread_id="one", done_items=["wrote tests"], next_step="review",
                open_questions=["why?"], constraints=["offline"], include_patch=True)
 TARGET = dict(adapter_id="target", workspace_id="dst")
-SAME_WS = {HANDOFF_SAME_WORKSPACE_HEADER: "1"}
 
 
 def record():
@@ -224,10 +223,10 @@ class TaskRelay(unittest.TestCase):
 
     def call(self, action, payload, status=200, *, headers=None, in_place=False):
         node = self.source if action == "prepare" else self.target
-        hdrs = dict(SAME_WS) if in_place else {}
-        if headers:
-            hdrs.update(headers)
+        hdrs = dict(headers) if headers else {}
         if in_place:
+            ho = payload["handoff"]
+            node.record_handoff_origin(ho["handoff_id"], self.dst, "local", ho["repo_ref"], ho["patch_sha256"])
             payload = payload | dict(use_worktree=False)
         actual, _, body = node.request("POST", "/node/v1/handoff/" + action, hdrs, encode_json(payload))
         self.assertEqual(actual, status, body[:250])
@@ -605,8 +604,11 @@ class TaskRelay(unittest.TestCase):
     def test_worktree_reuse_requires_server_verified_same_origin(self):
         hub = self.hub()
         args = self.prepare()
-        # Direct node call with use_worktree=False and no verified header is rejected.
+        # Direct node call with use_worktree=False (even with forged header) is rejected.
         self.assertEqual(self.call("apply", args | dict(use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+        self.assertEqual(self.call("apply", args | dict(use_worktree=False), 409,
+                                   headers={"X-HyperADE-Handoff-Same-Workspace": "1"})["error"],
                          "worktree_isolation_required")
         # Omitted use_worktree creates an isolated hyperade/ho-* worktree.
         res = self.call("apply", args, 200)
@@ -617,18 +619,90 @@ class TaskRelay(unittest.TestCase):
         self.assertEqual(self.http("handoff/apply", unprepared | dict(verified_same_workspace=True), 400)["error"],
                          "invalid_request")
         self.assertEqual(self.http("handoff/apply", unprepared, 409,
-                                   headers={HEADER_TOKEN: self.token, HANDOFF_SAME_WORKSPACE_HEADER: "1"})["error"],
+                                   headers={HEADER_TOKEN: self.token, "X-HyperADE-Handoff-Same-Workspace": "1"})["error"],
                          "worktree_isolation_required")
-        # Prepare on target via Hub; wrong workspace or changed generation is rejected, exact match succeeds.
+        # Prepare on target via Hub; wrong workspace or changed identity is rejected, exact match succeeds.
         (self.dst / self.name).write_bytes(b"changed\n")
         prep = self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="one",
                                                  done_items=["ok"], next_step="go", include_patch=False), 200)
+        self.assertNotIn("source_workspace_id", prep)
+        self.assertNotIn("source_root_sha256", prep)
         prep.pop("warnings")
         other_ws = prep | dict(target_node_id="target", adapter_id="target", workspace_id="other", use_worktree=False)
         self.assertEqual(self.http("handoff/apply", other_ws, 409)["error"], "worktree_isolation_required")
         same = prep | dict(target_node_id="target", adapter_id="target", workspace_id="dst", use_worktree=False)
-        with patch.object(hub, "_node_generation", return_value="new-gen"):
+        with patch.object(hub, "_node_identity", return_value="local:new-inst"):
             self.assertEqual(self.http("handoff/apply", same, 409)["error"], "worktree_isolation_required")
         ok = self.http("handoff/apply", same, 200)
         self.assertEqual(ok["workspace_id"], "dst")
         self.assertNotIn("worktree_branch", ok)
+
+    def test_revb_path_sanitization_and_origin_binding(self):
+        # Rev-B #10: prefixed/general/quoted paths are scrubbed; /api/users/42 and https://.../users/42 survive.
+        quoted_repo = str(self.src / "my dir" / "note.txt")
+        prep = self.call("prepare", PREPARE | dict(
+            done_items=[
+                "cwd:/srv/client/private.txt",
+                "log=/projects/acme/build.log",
+                'see "/my dir/file.txt" and \'/other dir/a.txt\' and "D:\\my dir\\file.txt"',
+                f'keep "{quoted_repo}" and ~/work/ok',
+            ],
+            next_step="keep /api/users/42 https://example.test/users/42 and https://u:p@example.test/users/42",
+        ), 200)
+        ho = prep["handoff"]
+        self.assertEqual(ho["done_items"][0], "cwd:<path>")
+        self.assertEqual(ho["done_items"][1], "log=<path>")
+        self.assertEqual(ho["done_items"][2], 'see "<path>" and \'<path>\' and "<path>"')
+        self.assertEqual(ho["done_items"][3], 'keep "my dir/note.txt" and ~/work/ok')
+        self.assertEqual(ho["next_step"],
+                         "keep /api/users/42 https://example.test/users/42 and https://example.test/users/42")
+        self.assertEqual(verify_patch(ho, prep["patch"]), prep["patch"].encode())
+
+        # Rev-B #12: prepare rejects workspace_id overriding a bound thread workspace.
+        other_repo = self.root / "other-repo"
+        shutil.copytree(self.src, other_repo)
+        src_adapter = self.source._adapter("source")
+        src_adapter.workspaces = [*src_adapter.list_workspaces(), {"id": "other", "name": "Other", "path": str(other_repo)}]
+        with patch.object(src_adapter, "list_workspaces", return_value=src_adapter.workspaces):
+            self.assertEqual(self.call("prepare", PREPARE | dict(workspace_id="other"), 409)["error"],
+                             "repo_ref_mismatch")
+
+        # Rev-B #11/#12: two adapters sharing workspace_id pointing to different roots cannot reuse in place.
+        hub = self.hub()
+        alt = FakeAdapter("alt", other_repo)
+        alt.list_workspaces = lambda: [{"id": "dst", "name": "AltDst", "path": str(other_repo)}]
+        self.target._attach("alt", alt)
+        p2 = self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="one",
+                                               done_items=["ok"], next_step="go", include_patch=False), 200)
+        p2.pop("warnings")
+        self.assertEqual(self.http("handoff/apply",
+                                   p2 | dict(target_node_id="target", adapter_id="alt",
+                                             workspace_id="dst", use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+
+        # Rev-B #12: Hub prepare missing source_workspace_id fails closed (no fallback to client workspace_id).
+        fake_resp = encode_json(dict(handoff=p2["handoff"] | dict(handoff_id="no_origin_id_1234"), patch=None, warnings=[]))
+        with patch.object(self.target, "request", return_value=(200, {"Content-Type": "application/json"}, fake_resp)):
+            self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="one",
+                                              workspace_id="dst", done_items=["ok"], next_step="go",
+                                              include_patch=False), 200)
+        self.assertEqual(self.http("handoff/apply",
+                                   dict(handoff=p2["handoff"] | dict(handoff_id="no_origin_id_1234"), patch=None,
+                                        target_node_id="target", adapter_id="target",
+                                        workspace_id="dst", use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+
+        # Rev-B #12: paired mesh unpair clears recorded handoff origins.
+        peer_node = Mock(peer={"id": "peer1", "public_key": "pk1", "name": "P1"}, adapters={"target": {}})
+        peer_node._hub_conn_id = 1
+        peer_node.revoke.return_value = True
+        hub.remote["peer1"] = peer_node
+        ident = hub._node_identity("peer1", peer_node)
+        self.assertTrue(ident.startswith("mesh:peer1:pk1:"))
+        hub.record_handoff_origin("mesh_ho_1", "peer1", ident, "ws", peer_node,
+                                  repo_ref=p2["handoff"]["repo_ref"], patch_sha256=None)
+        self.assertTrue(hub.verify_handoff_origin("mesh_ho_1", "peer1", ident, "ws",
+                                                  repo_ref=p2["handoff"]["repo_ref"], patch_sha256=None))
+        hub.unpair_node("peer1")
+        self.assertFalse(hub.verify_handoff_origin("mesh_ho_1", "peer1", ident, "ws",
+                                                   repo_ref=p2["handoff"]["repo_ref"], patch_sha256=None))

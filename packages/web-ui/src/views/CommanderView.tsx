@@ -652,21 +652,22 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
     if (primaryRaceMeta && thread) {
-      const wsId = activeWorkspaceId || primaryRaceMeta.parentWorkspaceId;
-      if (wsId) targets.push({
+      const wsId = resolveRaceWorkspace(primaryRaceMeta, activeWorkspaceId);
+      targets.push({
         key: 'primary', paneId: primaryPaneId, isPrimary: true, target, title: `${node.name} · ${label}`,
-        workspaceId: wsId, thread, raceMeta: primaryRaceMeta,
+        workspaceId: wsId, canOpenFull: Boolean(wsId && activeWorkspaceId), thread, raceMeta: primaryRaceMeta,
       });
     }
     for (const pane of extraPanes) {
       if (!pane.raceMeta) continue;
       const pNode = roster.find(r => r.id === pane.nodeId);
       const pAgent = pNode?.adapters.find(a => a.id === pane.adapterId);
-      const wsId = paneStatus[pane.paneId]?.workspaceId || pane.workspaceId || pane.raceMeta.parentWorkspaceId;
-      if (pNode && pAgent && wsId) targets.push({
+      if (!pNode || !pAgent) continue;
+      const wsId = resolveRaceWorkspace(pane.raceMeta, paneStatus[pane.paneId]?.workspaceId, pane.workspaceId);
+      targets.push({
         key: pane.paneId, paneId: pane.paneId, isPrimary: false, target: { node: pane.nodeId, adapter: pane.adapterId },
         title: `${pNode.name} · ${agentDisplay(pAgent.id, pAgent.display_name)}`,
-        workspaceId: wsId, thread: pane.threadId, raceMeta: pane.raceMeta,
+        workspaceId: wsId, canOpenFull: Boolean(wsId), thread: pane.threadId, raceMeta: pane.raceMeta,
       });
     }
     return targets;
@@ -1551,6 +1552,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </div>
       {compareOpen && canCompare && <RaceDiffCompareDialog targets={raceCompareTargets} epoch={epoch}
         close={() => setCompareOpen(false)} onOpenFull={item => {
+          if (!item.canOpenFull || !item.workspaceId) return;
           setCompareOpen(false);
           if (item.isPrimary) {
             rowProps.openDiff({});
@@ -1933,8 +1935,11 @@ export default function CommanderView() {
       workspace: nextWorkspace,
       thread: nextThread,
     });
-    setPrimaryRace(first.raceMeta && nextThread
-      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, nextThread), meta: first.raceMeta }
+    const promotedRaceMeta = nextThread
+      ? withRaceWorkspace(first, paneStatusRef.current[first.paneId]?.workspaceId)
+      : undefined;
+    setPrimaryRace(promotedRaceMeta
+      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, nextThread), meta: promotedRaceMeta }
       : undefined);
     if (splitDiffRef.current?.paneId === first.paneId) splitDiffRef.current = undefined;
     setSplitDiff(cur => (cur?.paneId === first.paneId ? undefined : cur));
@@ -1989,8 +1994,9 @@ export default function CommanderView() {
     setSplitDiff(undefined);
     setWorkspaceTick(n => n + 1);
     selectCommander({ node: first.nodeId, adapter: first.adapterId, workspace: '', thread: first.threadId });
-    setPrimaryRace(first.raceMeta
-      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, first.threadId), meta: first.raceMeta }
+    const firstRaceMeta = withRaceWorkspace(first);
+    setPrimaryRace(firstRaceMeta
+      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, first.threadId), meta: firstRaceMeta }
       : undefined);
     const clamped = clampExtraPanes(rest, maxColsRef.current);
     setExtraPanes(clamped);
@@ -2078,13 +2084,24 @@ export default function CommanderView() {
   </section>;
 }
 
+function resolveRaceWorkspace(meta: RaceMeta, ...candidates: (string | undefined)[]): string {
+  return [meta.workspaceId, ...candidates].find(id => Boolean(id && id !== meta.parentWorkspaceId)) ?? '';
+}
+
+function withRaceWorkspace(pane: SplitPaneState, resolved?: string): RaceMeta | undefined {
+  if (!pane.raceMeta) return undefined;
+  const ws = resolveRaceWorkspace(pane.raceMeta, resolved, pane.workspaceId);
+  return ws && ws !== pane.raceMeta.workspaceId ? { ...pane.raceMeta, workspaceId: ws } : pane.raceMeta;
+}
+
 type RaceCompareTarget = {
   key: string; paneId: string; isPrimary: boolean; target: AgentTarget;
-  title: string; workspaceId: string; thread: string; raceMeta: RaceMeta;
+  title: string; workspaceId: string; canOpenFull: boolean; thread: string; raceMeta: RaceMeta;
 };
 
 type RaceDiffEntry =
   | { status: 'loading' }
+  | { status: 'unresolved' }
   | { status: 'ok'; data: GitDiffResponse }
   | { status: 'error'; error: string };
 
@@ -2112,7 +2129,9 @@ function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
   useEffect(() => {
     const abort = new AbortController();
     let active = true;
-    const entries = Object.fromEntries(targets.map(item => [item.key, { status: 'loading' }] as const));
+    const entries: Record<string, RaceDiffEntry> = Object.fromEntries(
+      targets.map(item => [item.key, item.workspaceId ? { status: 'loading' } : { status: 'unresolved' }]),
+    );
     setResults({ scope: targetsKey, entries });
     async function load(item: RaceCompareTarget) {
       let entry: RaceDiffEntry;
@@ -2128,7 +2147,7 @@ function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
         setResults(prev => ({ scope: targetsKey, entries: { ...prev?.entries, [item.key]: entry } }));
       }
     }
-    for (const item of targets) void load(item);
+    for (const item of targets) if (item.workspaceId) void load(item);
     return () => { active = false; abort.abort(); };
   }, [targetsKey, epoch, refreshTick]);
 
@@ -2145,14 +2164,16 @@ function RaceDiffCompareDialog({ targets, epoch, close, onOpenFull }: {
       {targets.map(item => {
         const entry = results?.scope === targetsKey ? results.entries[item.key] : undefined;
         return <section key={item.key} data-race-compare-key={item.key}
+          data-unresolved={!item.workspaceId ? 'true' : undefined}
           style={{ border: '1px solid var(--hair)', background: 'var(--panel)', display: 'flex', flexDirection: 'column', minWidth: 0, minHeight: 0 }}>
           <div class="cmd-race-bar">
             <strong>{item.title}</strong>
             <code title={item.raceMeta.branch}>{item.raceMeta.branch}</code>
-            <button type="button" class="war-mini-btn" onClick={() => onOpenFull(item)}>{t('raceCompareOpenFull')}</button>
+            <button type="button" class="war-mini-btn" disabled={!item.canOpenFull} onClick={() => onOpenFull(item)}>{t('raceCompareOpenFull')}</button>
           </div>
           <div style={{ overflow: 'auto', padding: '10px', flex: '1 1 auto' }}>
-            {(!entry || entry.status === 'loading') && <p class="muted">{t('reading')}</p>}
+            {!item.workspaceId && <p class="muted" role="status">{t('raceCompareWorkspacePending')}</p>}
+            {item.workspaceId && (!entry || entry.status === 'loading') && <p class="muted">{t('reading')}</p>}
             {entry?.status === 'error' && <Notice error>{entry.error}</Notice>}
             {entry?.status === 'ok' && <>
               <div class="row wrap">

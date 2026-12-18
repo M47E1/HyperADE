@@ -30,7 +30,7 @@ from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SE
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
 from hyperade_ops_dx.export_thread import export_thread
 from hyperade_ops_dx.task_handoff import (
-    HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HANDOFF_SAME_WORKSPACE_HEADER, HandoffError,
+    HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HandoffError,
     MAX_HANDOFF_REQUEST_BYTES, decode_handoff_request,
 )
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json, validate_adapter_id, validate_node_id
@@ -306,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
         return (self._one("Sec-CH-UA-Mobile") == "?1"
                 or re.search(r"Mobile|Android|iPhone|iPad", self._one("User-Agent", ""), re.I))
 
-    def _update_route(self, path, url, peer):
+    def _update_route(self, path, url, peer, *, epoch=None):
         srv, hub = self.server, self.server.gateway
         if not self._primary_local(peer):
             return self._deny(403, "local_update_only")
@@ -336,17 +336,19 @@ class Handler(BaseHTTPRequestHandler):
             data = object_body(self._body(1024))
             if data.keys() != {"target_version"} or not isinstance(data["target_version"], str):
                 return self._deny(400, "invalid_request")
-            try:
-                result = hub.updater.prepare(data["target_version"], progress=lambda stage, percent:
-                                             publish("system.update_progress", {"stage": stage, "percent": percent}))
-            except ValueError as exc:
-                error = str(exc)
-                if not re.fullmatch(r"[a-z_]+", error):
-                    error = "invalid_update_artifact"
-                return self._deny(409, error)
-            if hub.demo_mode or hub.closed.is_set() or hub.log.floor != floor:
-                return self._deny(409, "update_interrupted")
-            return self._send(reply(result))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("update_interrupted", 409, "Update interrupted in demo mode")):
+                try:
+                    result = hub.updater.prepare(data["target_version"], progress=lambda stage, percent:
+                                                 publish("system.update_progress", {"stage": stage, "percent": percent}))
+                except ValueError as exc:
+                    error = str(exc)
+                    if not re.fullmatch(r"[a-z_]+", error):
+                        error = "invalid_update_artifact"
+                    return self._deny(409, error)
+                if hub.demo_mode or hub.closed.is_set() or hub.log.floor != floor:
+                    return self._deny(409, "update_interrupted")
+                return self._send(reply(result))
         return self._deny(405, "method_not_allowed")
 
     def _ephemeral(self, path, url):
@@ -408,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             local, floor = hub.local, hub.log.floor
         path = local.workspace_path(data["workspace_id"]) if isinstance(local, EmbeddedNode) else None
         # toggle_demo resets the event floor, including a round trip back to live.
-        with hub.lock:
+        with hub.write_scope(allow_demo=False, demo_error=("forbidden", 403, "Mode changed")), hub.lock:
             if hub.demo_mode or hub.log.floor != floor:
                 raise AdapterError(403, "forbidden", "Mode changed")
             if path is None:
@@ -452,7 +454,7 @@ class Handler(BaseHTTPRequestHandler):
             if peer is None:
                 return self._deny(403, "ingress_denied")
             if path.startswith(UPDATE):
-                return self._update_route(path, url, peer)
+                return self._update_route(path, url, peer, epoch=epoch)
             loop = peer.is_loopback and not tunnel
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
@@ -532,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not loop or (removal and removal[1] != hub.local_id) or not self._primary_local(peer) or self._mobile():
                     return self._deny(403, "checkpoint_restore_local_only" if restore else "worktree_force_local_only")
             if path in _SETUP_ROUTES:
-                return self._setup_route(method, path, url, loop and scoped is None)
+                return self._setup_route(method, path, url, loop and scoped is None, epoch=epoch)
             if path.startswith("/api/extensions/"):
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
@@ -543,7 +545,11 @@ class Handler(BaseHTTPRequestHandler):
                 if self._length():
                     self._require_json()
                 payload = object_body(self._body(SETUP_LIMIT) or b"{}") if method == "POST" else None
-                return self._send(manage_extension(hub, self.command, path, payload))
+                scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                         demo_error=("extensions_disabled_in_demo", 409, "Extensions are disabled in demo mode"))
+                         if self.command != "GET" else nullcontext())
+                with scope:
+                    return self._send(manage_extension(hub, self.command, path, payload))
             if ssh:
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
@@ -555,7 +561,12 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(400, "invalid_request")
                 if ssh_body:
                     self._require_json()
-                return self._send(hub.ssh_nodes.route(self.command, path, url.query, object_body(ssh_body or b"{}")))
+                payload = object_body(ssh_body or b"{}")
+                scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                         demo_error=("setup_disabled_in_demo", 409, "SSH management is disabled in demo mode"))
+                         if self.command != "GET" else nullcontext())
+                with scope:
+                    return self._send(hub.ssh_nodes.route(self.command, path, url.query, payload))
             if share := OUTBOX_NOTIFY.fullmatch(path):
                 if hub.demo_mode:
                     return self._deny(403, "outbox_disabled_in_demo")
@@ -567,7 +578,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._require_json()
                 if self.path != path or object_body(self._body(1024) or b"{}"):
                     return self._deny(400, "invalid_request")
-                return self._send(hub.notify_drop_share(*share.groups()))
+                with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("outbox_disabled_in_demo", 403, "Outbox is disabled in demo mode")):
+                    return self._send(hub.notify_drop_share(*share.groups()))
             if re.fullmatch(r"/api/nodes/[a-z0-9][a-z0-9_-]{0,31}" + AGENT_MANAGEMENT.pattern, path):
                 if hub.demo_mode and not tunnel:
                     return self._deny(409, "setup_disabled_in_demo")
@@ -589,7 +602,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             self._deny(502, "request_failed")
 
-    def _setup_route(self, method, path, url, owner_on_loopback):
+    def _setup_route(self, method, path, url, owner_on_loopback, *, epoch=None):
         hub = self.server.gateway
         if not owner_on_loopback:
             return self._deny(403, "local_setup_only")
@@ -607,22 +620,24 @@ class Handler(BaseHTTPRequestHandler):
                 if self._length():
                     self._require_json()
                 payload = object_body(self._body(SETUP_LIMIT) or b"{}")
-                if path == "/api/setup/rescan":
-                    if payload:
-                        raise ValueError("Unexpected rescan payload")
-                    result = hub.setup_rescan()
-                elif path == "/api/setup/custom-acp":
-                    result = hub.setup_custom_acp(payload)
-                elif path == "/api/setup/ext-dirs":
-                    result = hub.setup_ext_dirs(payload)
-                elif path == "/api/onboarding/mobile-access":
-                    result = hub.mobile_access(payload)
-                elif path.startswith("/api/onboarding/cloudflare/"):
-                    action = path.rsplit("/", 1)[1]
-                    result = {"config": hub.cloudflare_save_config, "toggle": hub.cloudflare_toggle,
-                              "rescan": hub.cloudflare_rescan}[action](payload)
-                else:
-                    result = hub.host_node_action(path.rsplit("/", 1)[1], payload)
+                with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("setup_disabled_in_demo", 409, "示范模式不修改本机配置。")):
+                    if path == "/api/setup/rescan":
+                        if payload:
+                            raise ValueError("Unexpected rescan payload")
+                        result = hub.setup_rescan()
+                    elif path == "/api/setup/custom-acp":
+                        result = hub.setup_custom_acp(payload)
+                    elif path == "/api/setup/ext-dirs":
+                        result = hub.setup_ext_dirs(payload)
+                    elif path == "/api/onboarding/mobile-access":
+                        result = hub.mobile_access(payload)
+                    elif path.startswith("/api/onboarding/cloudflare/"):
+                        action = path.rsplit("/", 1)[1]
+                        result = {"config": hub.cloudflare_save_config, "toggle": hub.cloudflare_toggle,
+                                  "rescan": hub.cloudflare_rescan}[action](payload)
+                    else:
+                        result = hub.host_node_action(path.rsplit("/", 1)[1], payload)
         except AdapterError as exc:
             self.close_connection = True
             return self._send(reply({"error": exc.code, "message": exc.message}, exc.status))
@@ -643,13 +658,17 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 self._require_json()
             raw = self._body(CHAT_LIMIT if match[2] == "v1/chat/completions" else 16384) if method == "POST" else b""
-            return self._send(hub.ephemeral.compute(match[1], match[2], raw, bearer=scoped))
+            scope = hub.write_scope(expected_epoch=epoch, allow_demo=True) if method == "POST" else nullcontext()
+            with scope:
+                return self._send(hub.ephemeral.compute(match[1], match[2], raw, bearer=scoped))
         if path == INVITE and method == "POST":
             if url.query or url.path != path:
                 return self._deny(400, "invalid_request")
             if self._length():
                 self._require_json()
-            return self._send(hub.ephemeral.invite(object_body(self._body(16384) or b"{}")))
+            payload = object_body(self._body(16384) or b"{}")
+            with hub.write_scope(expected_epoch=epoch, allow_demo=True):
+                return self._send(hub.ephemeral.invite(payload))
         parts = path.split("/", 5)
         node_extension = len(parts) >= 5 and parts[1:3] == ["api", "nodes"] and parts[4] == "ext"
         if path.startswith(("/api/ext/", "/api/ext-assets/")) or node_extension:
@@ -730,7 +749,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
                                                           self.headers, body))
         if method == "POST" and path == "/api/theme":
-            return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
+            payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=True):
+                return self._send(reply(hub.theme_store.preferences(payload)))
         if method == "POST" and path in ("/api/notify/config", "/api/notify/test"):
             if hub.demo_mode:
                 return self._deny(409, "notify_disabled_in_demo")
@@ -752,7 +773,11 @@ class Handler(BaseHTTPRequestHandler):
             if method == "POST":
                 self._require_json()
                 payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
-            return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
+            scope = (hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                     demo_error=("clips_disabled_in_demo", 403, "Clips are disabled in demo mode"))
+                     if method != "GET" else nullcontext())
+            with scope:
+                return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
         if method == "POST" and path in _HANDOFF:
             if scoped is not None or hub.demo_mode:
                 return self._deny(403, "forbidden")
@@ -775,14 +800,14 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         raise HandoffError(409, "worktree_isolation_required",
                                            "Isolated worktree is required unless same-workspace reuse is verified")
-                    headers[HANDOFF_SAME_WORKSPACE_HEADER] = "1"
                 body = encode_json(args)
                 headers["Content-Length"] = str(len(body))
                 result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
                 if action == "prepare" and result[0] == 200:
                     data = decode_json(result[2], max_bytes=MAX_HANDOFF_REQUEST_BYTES)
                     if isinstance(data, dict):
-                        source_ws = data.pop("source_workspace_id", None) or args.get("workspace_id")
+                        source_ws = data.pop("source_workspace_id", None)
+                        data.pop("source_root_sha256", None)
                         handoff = data.get("handoff")
                         if isinstance(handoff, dict) and isinstance(source_ws, str) and source_ws:
                             hub.record_handoff_origin(
@@ -809,7 +834,8 @@ class Handler(BaseHTTPRequestHandler):
             name = unquote(self._one("X-HyperADE-Filename", ""), errors="strict")
             upload = (name, mime, self._body(THEME_LIMIT), self._one("X-HyperADE-Theme-Kind"),
                       self._one("X-HyperADE-Node-Id"), self._one("X-HyperADE-Theme-Preset"))
-            return self._send(reply(hub.theme_store.upload(*upload), 201))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=True):
+                return self._send(reply(hub.theme_store.upload(*upload), 201))
         if method == "POST" and path == "/api/demo/toggle":
             args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             if type(args.get("enabled")) is not bool:
@@ -817,13 +843,17 @@ class Handler(BaseHTTPRequestHandler):
             hub.toggle_demo(args["enabled"])
             return self._send(reply({"enabled": args["enabled"]}))
         if method == "POST" and path == "/api/mesh/pair":
-            return self._send(hub.pair_node(object_body(self._body(DEFAULT_MAX_JSON_BYTES)),
-                                            owner_on_loopback=owner_on_loopback))
+            payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("pairing_disabled_in_demo", 409, "Pairing is disabled in demo mode")):
+                return self._send(hub.pair_node(payload, owner_on_loopback=owner_on_loopback))
         if method == "POST" and path == "/api/mesh/unpair" and not url.query:
             args = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             if args.keys() != {"node_id"}:
                 raise ValueError("Expected node_id")
-            return self._send(hub.unpair_node(args["node_id"]))
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("pairing_disabled_in_demo", 409, "Pairing is disabled in demo mode")):
+                return self._send(hub.unpair_node(args["node_id"]))
         floor = hub.log.floor
         export = None
         if export_body is not None:

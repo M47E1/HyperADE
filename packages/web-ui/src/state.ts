@@ -24,6 +24,7 @@ export interface LiveThread {
   detail?: ThreadDetail;
   detailVersion?: number;
   turnSeq?: number;
+  inst?: string;
   version: number;
   revision: number;
   running?: boolean;
@@ -665,7 +666,7 @@ export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt
   flushDeltas();
   const old = getThreadState(current, key);
   if (readAt < (old.detailVersion ?? 0)) return;
-  const next = { ...old, detail, detailVersion: readAt, turnSeq: detail?.turn_seq };
+  const next = { ...old, detail, detailVersion: readAt, turnSeq: detail?.turn_seq, inst: detail?.node_instance_id ?? old.inst };
   if (detail && old.version <= readAt) {
     next.approvals = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
     if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
@@ -679,16 +680,17 @@ export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt
 
 export function eventVersion() { flushDeltas(); return ++version; }
 
-export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, turn_seq }: TurnReceipt, prompt: string, request: string, startedAfter: number) {
+export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, turn_seq, node_instance_id: inst }: TurnReceipt, prompt: string, request: string, startedAfter: number) {
   flushDeltas();
   const id = getThreadState(current, threadKey(target, thread_id)).redirect ?? thread_id;
   const key = threadKey(target, id);
   const old = getThreadState(current, key);
-  if (turn_seq! < old.turnSeq!) return id;
-  const newer = old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter;
-  if (newer && old.turn && turn_id !== old.turn) return id;
-  const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request,
-    turn: turn_id, revision: old.revision + 1 };
+  const same = !inst || !old.inst || inst === old.inst;
+  const newer = same && (old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter);
+  const ord = turn_seq! - old.turnSeq!;
+  if (same && (ord < 0 || (ord === 0 || newer) && !(ord > 0) && turn_id && old.turn && turn_id !== old.turn)) return id;
+  const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request, inst: inst ?? old.inst,
+    turn: turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1 };
   if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|cancell?ed|interrupted)$/i.test(status), ++version);
   if (turn_seq !== undefined) {
     next.turnSeq = turn_seq;

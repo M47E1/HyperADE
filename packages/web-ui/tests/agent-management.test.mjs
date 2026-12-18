@@ -59,13 +59,14 @@ test('native executable picker only sends the fixed message and handles success 
   t.after(() => { globalThis.window = saved; });
   const jsx = import.meta.resolve('preact/jsx-runtime');
   const icons = await moduleUrl('icons.tsx', { 'preact/jsx-runtime': jsx });
-  const native = await import(await moduleUrl('native.tsx', { 'preact/jsx-runtime': jsx, './icons': icons }));
-  const picked = native.pickExecutable();
-  assert.equal(native.pickExecutable(), picked);
+  const nativeUrl = await moduleUrl('native.tsx', { 'preact/jsx-runtime': jsx, './icons': icons });
+  const picker = await import(await moduleUrl('nativePicker.ts', { './native': nativeUrl }));
+  const picked = picker.pickExecutable();
+  assert.equal(picker.pickExecutable(), picked);
   assert.deepEqual(messages, ['pick_executable']);
   window.dispatchEvent(new CustomEvent('hyperade:picked-file', { detail: { ok: true, path: 'fixture.exe' } }));
   assert.equal(await picked, 'fixture.exe');
-  const cancelled = native.pickExecutable();
+  const cancelled = picker.pickExecutable();
   window.dispatchEvent(new CustomEvent('hyperade:picked-file', { detail: { ok: false, cancelled: true } }));
   assert.equal(await cancelled, null);
 });
@@ -122,7 +123,8 @@ test('Agent polling waits for its request and discards old-node results even if 
     'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
     'preact/hooks': stub('export const { useState, useEffect } = globalThis.__agentPollFixture;'),
     '../api': apiUrl,
-    '../native': stub('export const isNative = () => false, pickExecutable = () => null;'),
+    '../native': stub('export const isNative = () => false;'),
+    '../nativePicker': stub('export const pickExecutable = () => null;'),
     '../state': stub('export const refreshMesh = () => {}, useStore = () => [];'),
     '../types': stub('export const probeLabel = {};'),
     '../ui': stub('export const Modal = () => null, Notice = () => null;'),

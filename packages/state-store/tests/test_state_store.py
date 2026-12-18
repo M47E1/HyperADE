@@ -371,3 +371,50 @@ class StoreTests(unittest.TestCase):
             row, = tasks.list_tasks(db)
             self.assertEqual((row["state"], row["turn_count"], row["node_instance_id"], row["turn_seq"]),
                              ("RUNNING", 2, "inst2", 1))
+
+    def test_revb_revoked_generation_events_reconcile_and_receipt_partition(self):
+        k = ("box", "codex", "t1")
+        with self.store.transaction() as db:
+            # #1: revoked generation cannot recreate a task even after a newer generation clears the row.
+            tasks.start(db, k, {"turn_id": "a1"}, explicit=True, node_generation="genA")
+            events.append(db, dict(node_id="box", adapter_id="codex", thread_id="t1",
+                                   type="turn.failed", payload={"turn_id": "b1"}), node_generation="genA")
+            tasks.revoke_node(db, "box", "genA")
+            self.assertIsNone(tasks.start(db, k, {"turn_id": "a2"}, explicit=True, node_generation="genA"))
+            with self.assertRaises(tasks.InvalidTransitionError):
+                tasks.create(db, *k, node_generation="genA")
+            # #3: starting genB does not replay genA's turn.failed event, even before purge_node.
+            self.assertIsNotNone(tasks.start(db, k, {"turn_id": "b1"}, explicit=True, since=0, node_generation="genB"))
+            self.assertEqual(tasks.list_tasks(db, node_id="box")[0]["state"], "RUNNING")
+            # #3: purge_node deletes all events for box.
+            events.purge_node(db, "box")
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE node_id='box'").fetchone()[0], 0)
+            # #7: reconcile returns early on mismatched turn_id before metadata/approvals/terminal.
+            snap, = tasks.pending(db, "box", node_generation="genB")
+            tasks.reconcile(db, snap, {"turn_id": "other", "running": False, "title": "stolen",
+                                       "pending_approvals": [{"request_id": "ap1"}]})
+            row, = tasks.list_tasks(db, node_id="box")
+            self.assertEqual((row["state"], row["title"]), ("RUNNING", None))
+            # #7: missing/empty node_generation never matches or supersedes a non-empty generation task.
+            tasks.reconcile(db, snap, {"running": False})
+            self.assertEqual(tasks.list_tasks(db, node_id="box")[0]["terminal_inferred"], 1)
+            events.append(db, dict(node_id="box", adapter_id="codex", thread_id="t1",
+                                   type="turn.failed", payload={"turn_id": "b1"}))
+            events.append(db, dict(node_id="box", adapter_id="codex", thread_id="t1",
+                                   type="turn.failed", payload={"turn_id": "b1"}), node_generation="")
+            self.assertEqual(tasks.list_tasks(db, node_id="box")[0]["state"], "DONE")
+            events.append(db, dict(node_id="box", adapter_id="codex", thread_id="t1",
+                                   type="turn.failed", payload={"turn_id": "b1"}), node_generation="genB")
+            self.assertEqual(tasks.list_tasks(db, node_id="box")[0]["state"], "ABORTED")
+            # 3-hop revocation: after genB is revoked too, genA is still blocked via revoked_generations.
+            tasks.revoke_node(db, "box", "genB")
+            self.assertIsNone(tasks.start(db, k, {"turn_id": "a3"}, explicit=True, node_generation="genA"))
+
+            # #8: receipt ledger is partitioned by node_instance_id for turn_seq=1 without turn_id.
+            kr = ("local", "codex", "restart")
+            self.assertIsNotNone(tasks.start(db, kr, {"turn_seq": 1, "node_instance_id": "i1"}, explicit=True))
+            self.assertIsNone(tasks.start(db, kr, {"turn_seq": 1, "node_instance_id": "i1"}, explicit=True))
+            self.assertIsNotNone(tasks.start(db, kr, {"turn_seq": 1, "node_instance_id": "i2"},
+                                             explicit=True, live_instance="i2"))
+            self.assertIsNone(tasks.start(db, kr, {"turn_seq": 1, "node_instance_id": "i2"},
+                                          explicit=True, live_instance="i2"))

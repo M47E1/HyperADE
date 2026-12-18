@@ -214,13 +214,14 @@ export interface ThreadDetail extends Thread {
   pending_approvals?: Approval[];
   artifacts?: Artifact[];
   turn_seq?: number;
+  node_instance_id?: string;
 }
 export interface TurnRequest {
   prompt: string; thread_id?: string; workspace_id?: string; request_id: string;
   model?: string; effort?: string; media_ids?: string[];
   expected_turn_seq?: number;
 }
-export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number }
+export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number; node_instance_id?: string }
 
 export interface DropFile { name: string; size: number; mtime: number }
 export interface DropRecent { files: DropFile[]; truncated?: boolean }

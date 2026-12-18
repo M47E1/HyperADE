@@ -9,7 +9,7 @@ import re
 import stat
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -44,7 +44,7 @@ EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
-_DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json"})
+_DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", ".git" + "config"})
 
 
 def _check_tree_names(names, *, allow_hidden=False):
@@ -398,12 +398,16 @@ class ExtensionStateStore:
                 expected = confirmation if supplied else trusted
                 if expected is None or not hmac.compare_digest(expected, current):
                     raise TrustRequired(current, drifted)
-                has_warnings = any(f["severity"] == "warning" for f in report["findings"])
-                already_accepted = bool(trusted and hmac.compare_digest(trusted, current) and prev_warnings_accepted)
-                if has_warnings and not (accept_warnings or already_accepted):
+                verdict, _, warnings_accepted = evaluate_extension_policy(
+                    ext_id, path, previous, accept_warnings=accept_warnings, expected_sha=current, report=report,
+                )
+                if verdict == "warnings_required":
                     raise WarningsConfirmationRequired(current, report["findings"], refresh=drifted)
+                if verdict == "scan_failed":
+                    raise ExtensionScanFailed(report["findings"], refresh=drifted)
+                if verdict != "ok":
+                    raise TrustRequired("", drifted)
                 trusted = current
-                warnings_accepted = bool(has_warnings and (accept_warnings or already_accepted))
             elif supplied:
                 try:
                     current = extension_tree_sha256(path)
@@ -540,20 +544,20 @@ def trust_check(ext_id, path, manifest, state_store, *, explicit=False, fingerpr
     managed = path.is_relative_to(root)
     if managed and path != root / ext_id:
         raise ValueError("Expected a managed extension in its own ID directory")
-    implicit = not managed and record is None and explicit
     try:
         current = _tree_hash(path, fingerprints if fingerprints is not None else {})
     except (ValueError, OSError):
-        # Legacy explicit collections can contain unrelated, inaccessible assets.
-        # They still go through the original checked readers and cannot be pinned.
         current = ""
+    # Implicit CLI loading requires a valid non-empty directory SHA-256.
+    implicit = not managed and record is None and explicit and bool(current)
     pinned = record["trusted_sha256"] if record else ""
     trusted = bool(current and current == pinned)
     enabled = record["enabled"] if record else implicit
     allowed = implicit or (enabled and trusted)
     meta = dict(enabled=enabled, trusted=trusted, managed=managed, sha256=current, needs_trust_confirmation=not trusted)
     if not allowed:
-        meta["status"] = "untrusted" if pinned and not trusted else "disabled"
+        unhashable_implicit = not managed and record is None and explicit and not current
+        meta["status"] = "untrusted" if (pinned and not trusted) or unhashable_implicit else "disabled"
     return allowed, meta
 
 
@@ -639,7 +643,7 @@ class _LoadPolicy:
         self.catalog = {}
         self._cli = {Path(p).absolute() for p in cli}
         self._check = checked_setup_extensions(set(gui) - set(cli))
-        self._manifests, self._pins = {}, {}
+        self._manifests, self._pins, self._scan_cache = {}, {}, {}
         self._snapshot = snapshot
         self._implicit_digests: dict[tuple[str, str], str] = dict(implicit_digests) if implicit_digests else {}
         self._implicit_sealed = bool(implicit_sealed)
@@ -686,18 +690,47 @@ class _LoadPolicy:
         norm_key = (ext_id, _normalized_ext_dir(path))
         if record is not None:
             self._implicit_digests.pop(norm_key, None)
+            if allowed:
+                current = meta["sha256"]
+                cache_key = (ext_id, current)
+                cached = self._scan_cache.get(cache_key)
+                if cached is None:
+                    verdict, report, _ = evaluate_extension_policy(
+                        ext_id, path, record, accept_warnings=False, expected_sha=current,
+                    )
+                    cached = (verdict, report)
+                    self._scan_cache[cache_key] = cached
+                else:
+                    verdict, report = cached
+                if verdict != "ok":
+                    allowed = False
+                    meta["trusted"] = False
+                    meta["needs_trust_confirmation"] = True
+                    meta["status"] = "untrusted"
+                    if verdict == "scan_failed":
+                        meta["error"] = "extension_scan_failed"
+                        if report is not None:
+                            meta["findings"] = report["findings"]
+                    elif verdict == "warnings_required":
+                        meta["needs_warning_confirmation"] = True
+                        if report is not None:
+                            meta["findings"] = report["findings"]
         elif explicit and not declaration_only and not meta["managed"]:
             current = meta["sha256"]
             recorded = self._implicit_digests.get(norm_key)
-            if not self._implicit_sealed:
+            if not current:
+                allowed = False
+                meta["enabled"] = False
+                meta["status"] = "untrusted"
+            elif not self._implicit_sealed:
                 if recorded is not None:
-                    if not (current and hmac.compare_digest(recorded, current)):
+                    if not hmac.compare_digest(recorded, current):
                         allowed = False
                         meta["enabled"] = False
                         meta["status"] = "untrusted"
-                elif current:
+                else:
                     self._implicit_digests[norm_key] = current
-            elif not (recorded is not None and current and hmac.compare_digest(recorded, current)):
+            elif not (recorded is not None and hmac.compare_digest(recorded, current)):
                 allowed = False
                 meta["enabled"] = False
                 meta["status"] = "untrusted" if recorded is not None else "disabled"
@@ -762,8 +795,10 @@ class HubExtensionContext(ExtensionContext):
             raise ValueError("Invalid node extension body")
         if body and len(body) > DEFAULT_MAX_JSON_BYTES:
             raise DropError(413, "Body exceeds size limit")
-        node, target = self._hub.route_node(method, f"/api/nodes/{node_id}/ext/{ext_id}/{path}", "")
-        return reply({"error": "not_found"}, 404) if node is None else node.request(method, target, headers, body)
+        scope = self._hub.write_scope(allow_demo=False) if method == "POST" else nullcontext()
+        with scope:
+            node, target = self._hub.route_node(method, f"/api/nodes/{node_id}/ext/{ext_id}/{path}", "")
+            return reply({"error": "not_found"}, 404) if node is None else node.request(method, target, headers, body)
 
 
 class HubExtensions(ExtensionRegistry):
@@ -837,20 +872,28 @@ def _collection_paths(store, cli, gui):
     return (*external, store.managed)
 
 
+def _close_pair(hub_reg, node_reg):
+    try:
+        if hub_reg is not None:
+            hub_reg.close()
+    finally:
+        if node_reg is not None:
+            node_reg.close()
+
+
 def reload_registries(hub, app):
-    """Build replacement registries from one locked state snapshot, then publish and close old ones."""
+    """Build replacement registries from one locked state snapshot, swap atomically, then close old ones."""
     old = getattr(hub, "extensions", None)
     store = old.policy.store if old is not None else ExtensionStateStore(hub.data)
     base_implicit = dict(old.policy._implicit_digests) if old is not None else {}
     base_sealed = old.policy._implicit_sealed if old is not None else False
+    attempt_sealed = False
     cli = merge_dirs(resolve_ext_dirs(hub._ext_dirs)) if not hub.demo_mode else ()
     gui = hub._setup["ext_dirs"] if not hub.demo_mode else ()
     paths = _collection_paths(store, cli, gui) if not hub.demo_mode else ()
     manage_node = app is not None and (bool(paths) or getattr(hub, "_managed_node_ext", False))
     old_node = app.extensions if manage_node else None
     use_lock = not hub.demo_mode and bool(paths)
-    new_node = None
-    new_hub = None
     for _ in range(4):
         if use_lock:
             try:
@@ -862,48 +905,51 @@ def reload_registries(hub, app):
             snapshot, fp = _EMPTY_SNAPSHOT, None
         policy = _LoadPolicy(
             store, cli, gui, snapshot=snapshot,
-            implicit_digests=dict(base_implicit), implicit_sealed=base_sealed,
+            implicit_digests=dict(base_implicit), implicit_sealed=base_sealed or attempt_sealed,
         )
         new_node = None
         new_hub = None
+        published = False
         try:
             if manage_node and paths:
                 from hyperade_node_agent.extensions import NodeExtensions
                 new_node = NodeExtensions(app, paths, checked=policy.checked, should_load=policy.should_load)
             new_hub = HubExtensions(hub, paths, policy=policy)
-        except BaseException:
-            if new_hub is not None:
-                new_hub.close()
-            if new_node is not None:
-                new_node.close()
-            raise
-        if use_lock:
-            try:
-                with store.lock():
-                    same = store.fingerprint() == fp
-            except TimeoutError:
-                new_hub.close()
-                if new_node is not None:
-                    new_node.close()
-                raise AdapterError(503, "state_lock_timeout", "Extension state is busy") from None
-            if not same:
-                new_hub.close()
-                if new_node is not None:
-                    new_node.close()
-                continue
-        if not hub.demo_mode:
-            policy.seal_implicit()
-        break
+            # Carry forward attempt-0 implicit pins across any drift retry so modified content cannot be re-claimed.
+            if not base_sealed and not attempt_sealed and not hub.demo_mode:
+                base_implicit = dict(policy._implicit_digests)
+                attempt_sealed = True
+            if use_lock:
+                try:
+                    with store.lock():
+                        same = store.fingerprint() == fp
+                        if same:
+                            if not hub.demo_mode:
+                                policy.seal_implicit()
+                            if manage_node:
+                                hub._managed_node_ext = bool(paths)
+                                app.extensions = new_node
+                            hub.extensions = new_hub
+                            published = True
+                except TimeoutError:
+                    raise AdapterError(503, "state_lock_timeout", "Extension state is busy") from None
+                if not same:
+                    continue
+            else:
+                if not hub.demo_mode:
+                    policy.seal_implicit()
+                if manage_node:
+                    hub._managed_node_ext = bool(paths)
+                    app.extensions = new_node
+                hub.extensions = new_hub
+                published = True
+            break
+        finally:
+            if not published:
+                _close_pair(new_hub, new_node)
     else:
         raise AdapterError(503, "state_lock_timeout", "Extension state changed during reload")
-    if manage_node:
-        hub._managed_node_ext = bool(paths)
-        app.extensions = new_node
-    hub.extensions = new_hub
-    if old is not None:
-        old.close()
-    if old_node is not None:
-        old_node.close()
+    _close_pair(old, old_node)
     if old is not None and not hub.demo_mode:
         hub._publish({"type": "extensions.updated", "node_id": "hub", "adapter_id": "system",
                       "ts": utc_now(), "payload": {}}, demo=False)
@@ -980,6 +1026,28 @@ def _scan_dir_report_locked(path, ext_id):
         "findings": findings,
         "ok": ok,
     }
+
+
+def evaluate_extension_policy(ext_id, path, record, *, accept_warnings=False, expected_sha=None, report=None):
+    """Evaluate static scan verdict and SHA-bound warning acceptance without mutating state."""
+    if report is None:
+        report = _scan_dir_report_locked(path, ext_id)
+    if report is None:
+        return "unsafe", None, False
+    current = report["sha256"]
+    if expected_sha is not None and not (current and hmac.compare_digest(expected_sha, current)):
+        return "unsafe", report, False
+    if not report["ok"]:
+        return "scan_failed", report, False
+    has_warnings = any(f["severity"] == "warning" for f in report["findings"])
+    if not has_warnings:
+        return "ok", report, False
+    trusted = record.get("trusted_sha256", "") if record else ""
+    prev_accepted = bool(record.get("warnings_accepted", False)) if record else False
+    already = bool(current and trusted and hmac.compare_digest(trusted, current) and prev_accepted)
+    if accept_warnings or already:
+        return "ok", report, True
+    return "warnings_required", report, False
 
 
 def _scan_extension_report(policy, ext_id):

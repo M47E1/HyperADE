@@ -24,6 +24,7 @@ export interface RaceMeta {
   raceId: string;
   taskId: string;
   parentWorkspaceId: string;
+  workspaceId?: string;
   branch: string;
   label?: string;
 }

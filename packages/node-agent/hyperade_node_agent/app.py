@@ -5,7 +5,7 @@ import os
 import re
 import stat
 import tempfile
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, suppress
@@ -79,7 +79,7 @@ def _bounded_detail(detail):
     remaining = MAX_THREAD_DETAIL - len(wire.encode_json(result))
     if remaining < 0:
         # A large non-message field (e.g. pending approvals) must not bypass the cap.
-        for key in sorted(result.keys() - {"id", "turn_seq", "messages", "truncated"},
+        for key in sorted(result.keys() - {"id", "turn_seq", "node_instance_id", "messages", "truncated"},
                           key=lambda k: len(wire.encode_json(result[k])), reverse=True):
             del result[key]
             remaining = MAX_THREAD_DETAIL - len(wire.encode_json(result))
@@ -299,7 +299,7 @@ class NodeApp(AgentManagement):
         self.mesh_artifacts = (ArtifactStore(allowed_roots, node_id=self.mesh_node_id)
                                if embedded else self.artifacts)
         self.drop_dir = Path(drop_dir if drop_dir is not None else self.data_dir / "drop").absolute()
-        self._adapters, self._health, self._lock, self._closed = {}, {}, Lock(), Event()
+        self._adapters, self._health, self._lock, self._closing, self._closed = {}, {}, Lock(), Event(), Event()
         self._discovery_lock = RLock()
         self._agent_config = self.data_dir / "agent-config.json"
         self._adapter_paths, self._custom_acp = read_agent_config(self._agent_config, custom_acp)
@@ -312,6 +312,7 @@ class NodeApp(AgentManagement):
         self._checkpoint_lock = Lock()
         self._checkpoint_turns, self._checkpoint_writes = set(), set()
         self._unbound_starts = 0
+        self._handoff_origins = OrderedDict()
         self._outbox = self._drops = self._checkpoint_worker = self.extensions = None
         try:
             if self.drop_enabled and not self.drop_dir.exists():
@@ -334,8 +335,13 @@ class NodeApp(AgentManagement):
             if self._drops is not None:
                 Thread(target=self._reap, daemon=True).start()
         except BaseException:
-            self.close()
+            with suppress(BaseException):
+                self.close()
             raise
+
+    def _is_closing(self):
+        closing = getattr(self, "_closing", None)
+        return self._closed.is_set() or (closing is not None and closing.is_set())
 
     def discover_adapters(self, *, skip_agy_permissions=False, custom_acp=None):
         """Register defaults once; subsequent rescans never replace an attached adapter."""
@@ -358,7 +364,7 @@ class NodeApp(AgentManagement):
         for aid, factory in factories.items():
             if aid in occupied:
                 continue
-            if self._closed.is_set():
+            if self._is_closing():
                 break
             try:
                 options = {}
@@ -371,7 +377,7 @@ class NodeApp(AgentManagement):
                 self._attach(aid, factory(node_id=self.node_id, **options))
             except Exception:  # noqa: BLE001 - Optional adapters fail independently.
                 _LOG.warning("Adapter discovery failed for %s", aid)
-        if not self._closed.is_set():
+        if not self._is_closing():
             for aid, adapter in optional_adapters(self.node_id, self.data_dir, occupied | factories.keys(),
                                                   custom_acp=custom_acp, adapter_paths=self._adapter_paths):
                 try:
@@ -403,6 +409,8 @@ class NodeApp(AgentManagement):
 
     def rescan_adapters(self, *, custom_acp=None, skip_agy_permissions=None, run_probes=True):
         with self._discovery_lock:
+            if self._is_closing():
+                return []
             custom_acp = self._custom_acp if custom_acp is None else custom_acp
             skip_agy_permissions = self._skip_agy_permissions if skip_agy_permissions is None else skip_agy_permissions
             with self._lock:
@@ -410,7 +418,7 @@ class NodeApp(AgentManagement):
             self._discover_adapters(skip_agy_permissions, custom_acp)
             for aid, adapter in existing:
                 with self._lock:
-                    if aid in self._retired or self._closed.is_set():
+                    if aid in self._retired or self._is_closing():
                         continue
                 try:
                     if reset_login := getattr(adapter, "reset_login_status", None):
@@ -423,6 +431,8 @@ class NodeApp(AgentManagement):
                         self._health[aid]["online"] = bool(health.get("online"))
                 except Exception:
                     _LOG.warning("Adapter health refresh failed for %s", aid)
+            if self._is_closing():
+                return []
             if run_probes:
                 self._schedule_probes(clear_status=True)
             self._agents_changed()
@@ -444,7 +454,7 @@ class NodeApp(AgentManagement):
                     if is_plain_local(Path(path)):
                         adapter.register_workspace(Path(path), is_plain_local)
                 with self._lock:
-                    if not self._closed.is_set() and aid not in self._adapters:
+                    if not self._is_closing() and aid not in self._adapters:
                         self._adapters[aid], self._health[aid] = adapter, metadata
                         Thread(target=self._relay, args=(aid, adapter), daemon=True).start()
                         return
@@ -456,15 +466,16 @@ class NodeApp(AgentManagement):
     def _relay(self, aid, adapter):
         try:
             for event in adapter.stream_events(since_seq=0):
-                if self._closed.is_set():
+                if self._is_closing():
                     break
                 if event.type in ("turn.completed", "turn.failed") and event.thread_id:
                     key = self._turn_key(adapter, event.thread_id)
                     with self._checkpoint_lock:
                         self.events.publish(aid, event)
                         for run in self._checkpoint_turns:
-                            if run.adapter is adapter and run.key in (None, key):
-                                run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run, event)
+                            if run.adapter is adapter and run.key in (None, key) and not self._is_closing():
+                                with suppress(RuntimeError):
+                                    run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run, event)
                 else:
                     self.events.publish(aid, event)
         except Exception:  # noqa: BLE001 - Isolate adapter stream failures.
@@ -474,8 +485,9 @@ class NodeApp(AgentManagement):
                 self._health[aid]["online"] = False
             with self._checkpoint_lock:
                 for run in self._checkpoint_turns:
-                    if run.adapter is adapter and not self._closed.is_set():
-                        run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run)
+                    if run.adapter is adapter and not self._is_closing():
+                        with suppress(RuntimeError):
+                            run.finishing = self._checkpoint_worker.submit(self._finish_checkpoint, run)
 
     def _reap(self):
         while not self._closed.wait(60):
@@ -614,6 +626,10 @@ class NodeApp(AgentManagement):
                 self._keys.pop(peer_id, None)  # Includes in-memory SSH grants.
                 count = self._sessions.revoke_peer(peer_id)
             self.events.wake()
+            with self._lock:
+                if origins := getattr(self, "_handoff_origins", None):
+                    for hid in [k for k, entry in origins.items() if entry[1] == peer_id]:
+                        del origins[hid]
             if self._pending_pair and self._pending_pair[1] == peer_id:
                 self._pending_pair = self._pair_receipt = None
             if notify and self._on_peer_revoked is not None:
@@ -635,6 +651,41 @@ class NodeApp(AgentManagement):
                     "extensions": extensions,
                     "capabilities": {"compute": False, "agents": bool(self._health),
                                      "drop": self.drop_enabled, "telemetry": True}}
+
+    def status(self):
+        return self.health()
+
+    @staticmethod
+    def _canonical_root(root):
+        return os.path.normcase(os.path.realpath(os.fspath(root)))
+
+    def _prune_handoff_origins(self, now):
+        for hid in [k for k, entry in self._handoff_origins.items() if entry[4] <= now]:
+            del self._handoff_origins[hid]
+
+    def record_handoff_origin(self, handoff_id, root, caller_id, repo_ref, patch_sha256):
+        if not isinstance(handoff_id, str) or not handoff_id or not isinstance(caller_id, str) or not caller_id:
+            return
+        canon = self._canonical_root(root)
+        now = monotonic()
+        with self._lock:
+            if self._closing.is_set() or self._closed.is_set():
+                return
+            self._prune_handoff_origins(now)
+            self._handoff_origins[handoff_id] = (canon, caller_id, deepcopy(repo_ref), patch_sha256, now + 3600.0)
+            self._handoff_origins.move_to_end(handoff_id)
+            while len(self._handoff_origins) > 256:
+                self._handoff_origins.popitem(last=False)
+
+    def verify_handoff_origin(self, handoff_id, root, caller_id, repo_ref, patch_sha256):
+        if not isinstance(handoff_id, str) or not handoff_id or not isinstance(caller_id, str) or not caller_id:
+            return False
+        canon = self._canonical_root(root)
+        now = monotonic()
+        with self._lock:
+            self._prune_handoff_origins(now)
+            entry = self._handoff_origins.get(handoff_id)
+            return entry is not None and entry[:4] == (canon, caller_id, repo_ref, patch_sha256)
 
     def _adapter(self, aid):
         with self._lock:
@@ -819,7 +870,8 @@ class NodeApp(AgentManagement):
             seq = self._turns.get(self._turn_key(adapter, thread_id), 0)
         thread = adapter.get_thread(thread_id)
         detail = (self.mesh_artifacts if remote else self.artifacts).project_thread(thread)
-        return _bounded_detail(dict(detail, turn_seq=seq))
+        inst = getattr(self, "instance_id", None)
+        return _bounded_detail(dict(detail, turn_seq=seq, **({"node_instance_id": inst} if inst else {})))
 
     @staticmethod
     def _turn_key(adapter, tid):
@@ -1007,7 +1059,12 @@ class NodeApp(AgentManagement):
         import hyperade_git_ops as ops
 
         # A terminal can precede the start receipt or arrive mid ACP restart.
-        with run.lock:
+        while not run.lock.acquire(timeout=0.05):
+            if self._is_closing():
+                return
+        try:
+            if self._is_closing():
+                return
             with self._checkpoint_lock:
                 if run not in self._checkpoint_turns:
                     return
@@ -1020,7 +1077,7 @@ class NodeApp(AgentManagement):
             try:
                 if not terminal:
                     keep_active = adapter.get_thread(tid).get("running") is not False
-                if keep_active or not run.base:
+                if keep_active or not run.base or self._is_closing():
                     return
                 row = ops.create_checkpoint(run.root, _checkpoint_id(run.key), "after", base_tree=run.base)
                 if row:
@@ -1034,6 +1091,8 @@ class NodeApp(AgentManagement):
                 if not keep_active:
                     with self._checkpoint_lock:
                         self._checkpoint_turns.remove(run)
+        finally:
+            run.lock.release()
 
     def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False):
         replay = (adapter.id, request_id) if request_id is not None else None
@@ -1219,10 +1278,14 @@ class NodeApp(AgentManagement):
                      "X-HyperADE-Media-Mime": mime}, raw
 
     def close(self):
+        if closing := getattr(self, "_closing", None):
+            closing.set()
         with self._lock:
             if self._closed.is_set():
                 return
             self._closed.set()
+            if (origins := getattr(self, "_handoff_origins", None)) is not None:
+                origins.clear()
             adapters = tuple(self._adapters.values())
             worker = self._probe_thread
         self.events.close()
@@ -1238,4 +1301,4 @@ class NodeApp(AgentManagement):
         if worker is not None:
             worker.join(timeout=4)
         if worker_pool := getattr(self, "_checkpoint_worker", None):
-            worker_pool.shutdown()
+            worker_pool.shutdown(wait=False, cancel_futures=True)

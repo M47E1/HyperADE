@@ -1369,6 +1369,108 @@ test('AgentPane compares race diffs concurrently, isolates results, aborts reads
   }]);
 });
 
+test('RaceDiffCompareDialog uses raceMeta.workspaceId before thread detail loads and never falls back to parentWorkspaceId', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  patchGlobal(ctx, 'localStorage', { getItem: () => null });
+  ctx.mock.method(cmdControl, 'mediaMatches', q => q.startsWith('(min-width:'));
+  let serial = 0;
+  ctx.mock.method(crypto, 'getRandomValues', bytes => bytes.fill(++serial));
+  const state = mockState.getState();
+  state.nodes.push({ id: 'lab', name: 'Lab', online: true, adapters: [{ id: 'codex' }] });
+  const calls = mockFetch(ctx, (path, method, body) => {
+    if (path.endsWith('/worktrees') && method === 'POST') {
+      return { ...body, workspace_id: 'child-' + body.task_id, branch: 'hyperade/' + body.task_id };
+    }
+    if (path.endsWith('/turns')) return { thread_id: 't-' + body.workspace_id };
+    if (path.includes('/git/diff?')) return { files: [], diff: '', additions: 0, deletions: 0 };
+    if (path.endsWith('/workspaces')) return [{ id: 'base', name: 'Base' }];
+    if (path.includes('/threads')) return { threads: [] };
+    return { online: true };
+  });
+  // FanoutModal records the created child workspaceId inside raceMeta for every launched pane.
+  const launched = [];
+  const fanout = fixture(ctx, () => FanoutModal({
+    sourceNodeId: 'desk', sourceWorkspaceId: 'base', epoch: 1, maxCols: 3,
+    onLaunched: panes => launched.push(...panes), close: () => {},
+  }));
+  const boxes = find(fanout(), 'input');
+  boxes[0].onChange();
+  boxes[1].onChange();
+  find(fanout(), 'textarea')[0].onInput({ currentTarget: { value: 'race' } });
+  await setImmediate();
+  await submit(fanout());
+  fanout.unmount();
+  assert.equal(launched.length, 2);
+  for (const item of launched) {
+    assert.equal(item.raceMeta.parentWorkspaceId, 'base');
+    assert.equal(item.raceMeta.workspaceId, item.workspaceId);
+    assert.notEqual(item.raceMeta.workspaceId, 'base');
+  }
+  // CommanderView preserves raceMeta.workspaceId on primaryRaceMeta without thread detail loaded.
+  const cmdView = fixture(ctx, CommanderView);
+  const fanoutNode = nodes(cmdView()).find(n => n.type === AgentPane);
+  fanoutNode.props.onOpenFanout({ workspaceId: 'base' });
+  const modalNode = nodes(cmdView()).find(n => n.props?.onLaunched);
+  modalNode.props.onLaunched(launched);
+  const launchedProps = nodes(cmdView()).find(n => n.type === AgentPane).props;
+  assert.equal(launchedProps.primaryRaceMeta.workspaceId, launched[0].workspaceId);
+  assert.equal(state.selection.workspace, '');
+  const diffs = () => calls.filter(([path]) => path.includes('/git/diff?')).map(([path]) => path);
+  const withMeta = fixture(ctx, () => AgentPane(launchedProps));
+  withMeta();
+  await setImmediate();
+  button(withMeta(), 'raceCompareDiffs').onClick();
+  const cmp1 = nodes(withMeta()).find(n => n.type?.name === 'RaceDiffCompareDialog');
+  const d1 = fixture(ctx, () => cmp1.type(cmp1.props));
+  const d1Tree = d1();
+  assert.deepEqual(diffs(), [
+    agent + `codex/git/diff?workspace_id=${launched[0].workspaceId}&scope=all&include_untracked=1`,
+    agent + `other/git/diff?workspace_id=${launched[1].workspaceId}&scope=all&include_untracked=1`,
+  ]);
+  assert.equal(button(find(d1Tree, 'section')[0].children, 'raceCompareOpenFull').disabled, true);
+  assert.equal(button(find(d1Tree, 'section')[1].children, 'raceCompareOpenFull').disabled, false);
+  d1.unmount();
+  withMeta.unmount();
+
+  // When raceMeta.workspaceId is absent and no child thread workspace is confirmed (or equals parentWorkspaceId), skip readGitDiff.
+  const before = calls.length;
+  state.selection = { node: 'desk', adapter: 'codex', workspace: '', thread: 't-pending' };
+  const withoutMeta = fixture(ctx, () => AgentPane({
+    ...launchedProps,
+    selection: state.selection,
+    primaryRaceMeta: { raceId: 'r', taskId: 'race-1', parentWorkspaceId: 'base', branch: 'hyperade/race-1' },
+    extraPanes: [
+      { paneId: 'p2', nodeId: 'desk', adapterId: 'other', threadId: 't2', workspaceId: 'w2',
+        raceMeta: { raceId: 'r', taskId: 'race-2', parentWorkspaceId: 'base', branch: 'hyperade/race-2' } },
+      { paneId: 'p3', nodeId: 'lab', adapterId: 'codex', threadId: 't3', workspaceId: 'base',
+        raceMeta: { raceId: 'r', taskId: 'race-3', parentWorkspaceId: 'base', branch: 'hyperade/race-3' } },
+    ],
+    paneStatus: {},
+  }));
+  withoutMeta();
+  await setImmediate();
+  button(withoutMeta(), 'raceCompareDiffs').onClick();
+  const cmp2 = nodes(withoutMeta()).find(n => n.type?.name === 'RaceDiffCompareDialog');
+  const d2 = fixture(ctx, () => cmp2.type(cmp2.props));
+  const d2Tree = d2();
+  const afterCalls = calls.slice(before).filter(([path]) => path.includes('/git/diff?')).map(([path]) => path);
+  assert.deepEqual(afterCalls, [agent + 'other/git/diff?workspace_id=w2&scope=all&include_untracked=1']);
+  const cols = find(d2Tree, 'section');
+  assert.deepEqual(cols.map(c => c['data-unresolved']), ['true', undefined, 'true']);
+  for (const idx of [0, 2]) {
+    assert.equal(find(cols[idx].children, 'p')[0].children, i18n.t('raceCompareWorkspacePending'));
+    assert.equal(button(cols[idx].children, 'raceCompareOpenFull').disabled, true);
+  }
+  button(d2Tree, 'raceCompareRefresh').onClick();
+  d2();
+  const refreshed = calls.slice(before).filter(([path]) => path.includes('/git/diff?')).map(([path]) => path);
+  assert.equal(refreshed.some(path => path.includes('workspace_id=base') || path.includes('workspace_id=&')), false);
+  assert.equal(refreshed.length, 2);
+  d2.unmount();
+  withoutMeta.unmount();
+});
+
 test('CommanderView closes projectDialog and resets S2 state on target switch, isolates treeTask on first render, blocks busy closePrimary, and guards same-tuple uploads/receipts', async ctx => {
   const storage = new Map();
   patchGlobal(ctx, 'localStorage', {

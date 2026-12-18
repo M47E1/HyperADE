@@ -10,13 +10,13 @@ import socket
 import sqlite3
 import tempfile
 from collections import OrderedDict, deque
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from itertools import islice
 from pathlib import Path
-from threading import Condition, Event, Lock, RLock, Thread
+from threading import Condition, Event, Lock, RLock, Thread, local
 from time import monotonic, time
 from urllib.parse import quote, unquote
 
@@ -45,7 +45,7 @@ from hyperade_protocol import (
 )
 from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
-from hyperade_protocol.listeners import tailnet_ipv4
+from hyperade_protocol.listeners import stop_listener, tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
 from hyperade_state_store import StateStore, events, search, tasks
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
@@ -133,11 +133,12 @@ def _node_state(row, *, transport, rtt_ms, configured=None, reported=None, compu
 
 
 class EventLog:
-    def __init__(self, store=None):
+    def __init__(self, store=None, *, generation_of=None):
         self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
         self.bytes = 0
         self.approving = []
         self._projections = deque()
+        self._generation_of = generation_of
         self.store = store
         if store is not None:
             with store.transaction() as db:
@@ -165,17 +166,29 @@ class EventLog:
     def _prefix(seq):
         return b'id: %d\ndata: {"seq":%d,' % (seq, seq)
 
-    def project(self, change=None):
+    def project(self, change=None, *, node_id=None, node_generation=None):
         """Retry confirmed receipts in order, before any later SSE frame can overtake them."""
         with self.ready:
             if change is not None:
-                self._projections.append(change)
+                self._projections.append((change, node_id, node_generation))
             while self._projections:
+                fn, pid, pgen = self._projections[0]
+                if (pid is not None and pgen is not None and self._generation_of is not None
+                        and self._generation_of(pid) != pgen):
+                    self._projections.popleft()
+                    continue
                 with self.store.transaction() as db:
-                    prompt = self._projections[0](db)
+                    prompt = fn(db)
                 self._projections.popleft()
                 if prompt:
                     search.update(self.store, search.index_event, *prompt)
+
+    def purge_projections(self, node_id, node_generation=None):
+        with self.ready:
+            self._projections = deque(
+                entry for entry in self._projections
+                if not (entry[1] == node_id and (node_generation is None or entry[2] == node_generation))
+            )
 
     def add(self, event, *, floor=None, local_only=False, outbox=None, change=None, node_generation=None):
         raw = encode_json({key: value for key, value in event.items() if key != "seq"})
@@ -292,13 +305,19 @@ class Gateway(SetupOnboarding):
         self.store = self._reconciler = None
         self._search_version = 0
         self._reconcile_pending, self._reconcile_wake = {}, Event()
-        self.log = EventLog()
+        self.log = EventLog(generation_of=self._node_generation)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._mode_cv = Condition()
+        self._write_local = local()
+        self._drain_timeout = 10.0
+        self._close_lock_timeout = 2.0
         self._active_writes = 0
         self._mode_switching = False
         self._mode_epoch = 0
+        self._recovery_pending = False
+        self._conn_seq = 0
+        self._removed_mesh_nodes = set()
         self._handoff_origins = OrderedDict()
         self._node_instances = {}
         self._retired_instances = deque(maxlen=64)
@@ -338,8 +357,8 @@ class Gateway(SetupOnboarding):
         self._load_setup()
         if self.store is None:
             self.store = StateStore(self.data)
-        if not self.demo_mode:
-            self.log = EventLog(self.store)
+        if not self.demo_mode and self.log.store is not self.store:
+            self.log = EventLog(self.store, generation_of=self._node_generation)
             self.notify_store.bind_store(self.store)
         with self.store.transaction() as db:
             pending = tasks.pending(db)
@@ -397,16 +416,53 @@ class Gateway(SetupOnboarding):
         if not node_id:
             return None
         ssh_nodes = getattr(self, "ssh_nodes", None)
-        gen = ssh_nodes.generation(node_id) if ssh_nodes is not None else None
-        return gen if gen is not None else ""
+        if ssh_nodes is not None:
+            gen = ssh_nodes.generation(node_id)
+            if gen is not None:
+                return gen
+            if node_id in ssh_nodes:
+                return None  # Pending removal: never match "" or a live generation.
+        return ""
+
+    def _node_identity(self, node_id, node=None):
+        if not node_id:
+            return None
+        if node is None:
+            node = self._node(node_id, False)
+        if node is None:
+            return None
+        if isinstance(node, EmbeddedNode):
+            return f"local:{node.app.instance_id}"
+        if node_id == self.local_id:
+            return f"local:{id(node)}"
+        gen = self._node_generation(node_id)
+        if gen:
+            return f"ssh:{node_id}:{gen}"
+        if gen is None:
+            return None
+        peer = getattr(node, "peer", None)
+        if isinstance(peer, dict) and peer.get("public_key"):
+            return f"mesh:{node_id}:{peer['public_key']}:{getattr(node, '_hub_conn_id', id(node))}"
+        return f"node:{node_id}:{id(node)}"
+
+    def purge_node_instance(self, node_id):
+        with self.lock:
+            for slot in [k for k in self._node_instances if k[0] == node_id]:
+                del self._node_instances[slot]
+            self._retired_instances = deque(
+                (item for item in self._retired_instances if item[0][0] != node_id),
+                maxlen=64,
+            )
 
     def _publish(self, event, *, demo):
         with self.lock:
             if self.demo_mode != demo or self.closed.is_set():
                 return
+            gen = None if demo else self._node_generation(event.get("node_id"))
+            if not demo and event.get("node_id") and gen is None:
+                return
             notify_store = getattr(self, "notify_store", None)
             subscription = notify_store.subscription(event) if not demo and notify_store is not None and self._live_event(event) else nullcontext()
-            gen = None if demo else self._node_generation(event.get("node_id"))
             with subscription as active:
                 added = self.log.add(event, outbox=active.outbox if active else None, node_generation=gen)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
@@ -442,8 +498,11 @@ class Gateway(SetupOnboarding):
                             with self.lock:
                                 if client is not None and self.remote.get(node_id) is not client:
                                     break
+                                gen = self._node_generation(node_id)
+                                if gen is None:
+                                    break
                                 with self.store.transaction() as db:
-                                    pending = tasks.pending(db, node_id, node_generation=self._node_generation(node_id))
+                                    pending = tasks.pending(db, node_id, node_generation=gen)
                                 self._start_reconciliation(pending)
                             gap = False
                         if client is not None and event["type"] != "mesh.updated":
@@ -565,19 +624,42 @@ class Gateway(SetupOnboarding):
                         search.update(self.store, project, node_id, adapter, rows, version)
         return result, data
 
+    @staticmethod
+    def _probe_remote_instance(node):
+        try:
+            status, _, raw = node.request("GET", PREFIX + "/status", {}, None)
+            if status != 200:
+                return None
+            data = decode_json(raw, max_bytes=JSON_LIMIT)
+        except (OSError, ValueError, TypeError, http.client.HTTPException, AdapterError):
+            return None
+        inst = data.get("instance_id") if isinstance(data, dict) else None
+        return inst if isinstance(inst, str) and inst else None
+
+    def _record_confirmed_instance(self, slot, inst):
+        current_id = self._node_instances.get(slot)
+        if current_id is not None and current_id != inst and (slot, current_id) not in self._retired_instances:
+            self._retired_instances.append((slot, current_id))
+        self._node_instances[slot] = inst
+        return inst
+
     def _track_instance(self, node_id, node_gen, node, seen):
         if isinstance(node, EmbeddedNode):
             return node.app.instance_id
-        if not isinstance(seen, str) or not seen:
-            return None
         slot = (node_id, node_gen)
+        auth = getattr(node, "instance_id", None)
+        if isinstance(auth, str) and auth:
+            return self._record_confirmed_instance(slot, auth)
         current_id = self._node_instances.get(slot)
-        if (slot, seen) in self._retired_instances:
+        if not isinstance(seen, str) or not seen:
             return current_id
-        if current_id is not None and current_id != seen:
-            self._retired_instances.append((slot, current_id))
-        self._node_instances[slot] = seen
-        return seen
+        if seen == current_id or (slot, seen) in self._retired_instances:
+            return current_id
+        # Never promote a new instance solely from an out-of-order HTTP receipt over a confirmed one.
+        if current_id is None and not isinstance(node, RemoteNode):
+            self._node_instances[slot] = seen
+            return seen
+        return current_id
 
     def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
@@ -591,22 +673,49 @@ class Gateway(SetupOnboarding):
                 result = node.request("POST", target, headers, body)
                 if not 200 <= result[0] < 300:
                     return result
+                receipt = None
+                if not approval:
+                    receipt = decode_json(result[2])
+                    if action == "steer" and receipt.get("mode") != "restart":
+                        return result
+                    for name in ("workspace_id", "request_id"):
+                        if name in request:
+                            receipt[name] = request[name]
+                need_probe = False
+                seen_inst = receipt.get("node_instance_id") if receipt is not None else None
                 with self.lock:
                     if self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node:
                         return result
                     node_gen = self._node_generation(node_id)
+                    if node_gen is None:
+                        return result
+                    if not approval:
+                        live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
+                        need_probe = (
+                            isinstance(node, RemoteNode) and isinstance(seen_inst, str) and bool(seen_inst)
+                            and live_instance != seen_inst
+                            and ((node_id, node_gen), seen_inst) not in self._retired_instances
+                        )
+                confirmed = self._probe_remote_instance(node) if need_probe else None
+                with self.lock:
+                    if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
+                            or self._node_generation(node_id) != node_gen):
+                        return result
                     live_instance = None
                     if not approval:
-                        receipt = decode_json(result[2])
-                        if action == "steer" and receipt.get("mode") != "restart":
-                            return result
+                        slot = (node_id, node_gen)
+                        if need_probe:
+                            if confirmed is not None:
+                                live_instance = self._record_confirmed_instance(slot, confirmed)
+                                if seen_inst != confirmed and (slot, seen_inst) not in self._retired_instances:
+                                    self._retired_instances.append((slot, seen_inst))
+                            else:
+                                live_instance = self._node_instances.get(slot)
+                        else:
+                            live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
                         key = node_id, adapter, receipt.get("thread_id", thread)
                         self._search_version += 1
                         version = self._search_version
-                        for name in ("workspace_id", "request_id"):
-                            if name in request:
-                                receipt[name] = request[name]
-                        live_instance = self._track_instance(node_id, node_gen, node, receipt.get("node_instance_id"))
 
                     def project(db):
                         if approval:
@@ -618,7 +727,7 @@ class Gateway(SetupOnboarding):
                             return event, since, version
 
                     try:
-                        self.log.project(project)
+                        self.log.project(project, node_id=node_id, node_generation=node_gen)
                     except sqlite3.Error:
                         logger.warning("Node command succeeded; retrying its task projection")
                         self._wake_reconciler()
@@ -656,14 +765,14 @@ class Gateway(SetupOnboarding):
         """Return False when the node cannot yet give an authoritative answer."""
         node_id, adapter = task["node_id"], task["adapter_id"]
         expected_gen = task.get("node_generation") or ""
-        with self.lock:
-            if self._node_generation(node_id) != expected_gen:
-                return True
         path = f"/api/nodes/{node_id}/agents/{adapter}/threads/" + quote(task["thread_id"], safe="")
-        node, target = self.route_node("GET", path, "")
-        if node is None:
-            # Paired adapters aren't routable until the authenticated snapshot arrives.
-            return node_id not in self.remote and node_id not in self.ssh_nodes
+        with self.lock:
+            if self.closed.is_set() or self.demo_mode or self._node_generation(node_id) != expected_gen:
+                return True
+            node, target = self.route_node("GET", path, "")
+            if node is None:
+                # Paired adapters aren't routable until the authenticated snapshot arrives.
+                return node_id not in self.remote and node_id not in self.ssh_nodes
         try:
             result, detail = self.read_agent(node_id, node, target)
             status = result[0]
@@ -718,6 +827,8 @@ class Gateway(SetupOnboarding):
         # Registry entries without hub_id were paired with the visible local ID.
         client = RemoteNode(row, row.get("hub_id", self.local_id), self.seed,
                             on_connection_change=self._remote_connection_changed)
+        self._conn_seq += 1
+        client._hub_conn_id = self._conn_seq
         self.remote[row["id"]] = client
         client.pump = Thread(target=self._pump, args=(row["id"], client.events, client), daemon=True)
         client.pump.start()
@@ -1042,6 +1153,17 @@ class Gateway(SetupOnboarding):
             self._save_registry(self.registry)
             raise
         self.registry = registry
+        replaced = previous is not None or node_id in self._removed_mesh_nodes
+        self._removed_mesh_nodes.discard(node_id)
+        if replaced:
+            self.log.purge_projections(node_id)
+            self._drop_pending_reconciliation(node_id)
+            self.purge_handoff_origins(node_id)
+            self.purge_node_instance(node_id)
+            if self.store is not None:
+                with self.store.transaction() as db:
+                    events.purge_node(db, node_id)
+                self.log.reset(self.store)
         if previous is not None:
             previous.close()
 
@@ -1124,6 +1246,17 @@ class Gateway(SetupOnboarding):
         registry = dict(self.registry, nodes=[row for row in self.registry["nodes"] if row["id"] not in node_ids])
         self._save_registry(registry)
         self.registry = registry
+        for node_id in node_ids:
+            self.log.purge_projections(node_id)
+            self._drop_pending_reconciliation(node_id)
+            self.purge_handoff_origins(node_id)
+            self.purge_node_instance(node_id)
+        if self.store is not None and node_ids:
+            with self.store.transaction() as db:
+                for node_id in node_ids:
+                    events.purge_node(db, node_id)
+            # Keep unpair's mesh.updated stream continuous; re-pairing the same node_id resets the cursor.
+            self._removed_mesh_nodes.update(node_ids)
         search.update(self.store, search.purge_nodes, node_ids)
         return [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
 
@@ -1145,15 +1278,16 @@ class Gateway(SetupOnboarding):
                 raise AdapterError(409, "node_changed", "Target node is no longer active")
 
     @contextmanager
-    def write_scope(self, *, expected_epoch=None, allow_demo=True, demo_error=None):
+    def write_scope(self, *, expected_epoch=None, allow_demo=False, demo_error=None):
         """Block mode flips while a write is dispatched without holding registry locks.
 
-        Strict lock order: _setup_lock -> pair_lock -> lock -> _mode_cv (leaf).
-        Never acquire another lock inside _mode_cv or nest write_scope calls.
+        Re-entrant on the same thread. Strict lock order: _setup_lock -> pair_lock -> lock -> _mode_cv (leaf).
         """
+        depth = getattr(self._write_local, "depth", 0)
         with self._mode_cv:
-            while self._mode_switching and not (self._closing or self.closed.is_set()):
-                self._mode_cv.wait()
+            if depth == 0:
+                while self._mode_switching and not (self._closing or self.closed.is_set()):
+                    self._mode_cv.wait()
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
             if expected_epoch is not None and self._mode_epoch != expected_epoch:
@@ -1161,19 +1295,42 @@ class Gateway(SetupOnboarding):
             if not allow_demo and self.demo_mode:
                 code, status, msg = demo_error or ("forbidden", 403, "Action is disabled in demo mode")
                 raise AdapterError(status, code, msg)
-            self._active_writes += 1
+            if depth == 0:
+                self._active_writes += 1
+        self._write_local.depth = depth + 1
         try:
             yield
         finally:
-            with self._mode_cv:
-                self._active_writes -= 1
-                if self._active_writes == 0:
-                    self._mode_cv.notify_all()
+            self._write_local.depth = depth
+            if depth == 0:
+                with self._mode_cv:
+                    self._active_writes -= 1
+                    if self._active_writes == 0:
+                        self._mode_cv.notify_all()
+
+    @contextmanager
+    def _acquire_lifecycle_locks(self, deadline):
+        acquired = []
+        try:
+            for lk in (self._setup_lock, self.pair_lock, self.lock):
+                if not lk.acquire(timeout=max(0.0, deadline - monotonic())):
+                    if self._closing or self.closed.is_set():
+                        raise AdapterError(503, "hub_closing", "Hub is shutting down")
+                    raise AdapterError(503, "hub_busy", "Hub is busy")
+                acquired.append(lk)
+            yield
+        finally:
+            for lk in reversed(acquired):
+                lk.release()
 
     def toggle_demo(self, enabled):
+        deadline = monotonic() + getattr(self, "_drain_timeout", 10.0)
         with self._mode_cv:
             while self._mode_switching and not (self._closing or self.closed.is_set()):
-                self._mode_cv.wait()
+                rem = deadline - monotonic()
+                if rem <= 0:
+                    raise AdapterError(503, "hub_busy", "Hub is busy switching modes")
+                self._mode_cv.wait(rem)
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
             self._mode_switching = True
@@ -1182,13 +1339,17 @@ class Gateway(SetupOnboarding):
                 self._agent_setup_cancel.set()
             with self._mode_cv:
                 while self._active_writes > 0 and not (self._closing or self.closed.is_set()):
-                    self._mode_cv.wait()
+                    rem = deadline - monotonic()
+                    if rem <= 0:
+                        raise AdapterError(503, "hub_busy", "In-flight write did not finish in time")
+                    self._mode_cv.wait(rem)
                 if self._closing or self.closed.is_set():
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
-            with self._setup_lock, self.pair_lock, self.lock:
+            with self._acquire_lifecycle_locks(deadline):
                 if self._closing or self.closed.is_set():
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
-                if enabled != self.demo_mode:
+                if enabled != self.demo_mode or (not enabled and self._recovery_pending):
+                    was_demo = self.demo_mode
                     if not enabled:
                         pending = self._real()
                     live = None if enabled else self.store
@@ -1199,6 +1360,7 @@ class Gateway(SetupOnboarding):
                         self.demo_mode = enabled
                         self._mode_epoch += 1
                     if enabled:
+                        self._recovery_pending = False
                         self._agent_setup_cancel.set()
                         self._stop_cloudflare()
                         self._stop_mobile()
@@ -1206,13 +1368,25 @@ class Gateway(SetupOnboarding):
                         self.ephemeral.enter_demo()
                         self._reload_extensions()
                     else:
+                        self._recovery_pending = True
                         self._agent_setup_cancel = Event()
-                        self._reload_extensions()
+                        try:
+                            self._reload_extensions()
+                        except BaseException:
+                            if was_demo:
+                                self.log.reset(None)
+                                self.notify_store.bind_store(None)
+                                with self._mode_cv:
+                                    self.demo_mode = True
+                                    self._mode_epoch += 1
+                                self._recovery_pending = False
+                            raise
                         self._restore_host()
                         self.ssh_nodes.restore()
                         self._restore_mobile()
                         self._restore_cloudflare()
                         self._start_reconciliation(pending)
+                        self._recovery_pending = False
             if enabled:
                 self.ssh_nodes.pause(demo=True)
         finally:
@@ -1226,11 +1400,11 @@ class Gateway(SetupOnboarding):
                               demo_error=("forbidden", 403, "Handoff is disabled in demo mode")):
             with self.lock:
                 node = self._node(node_id, False)
-                node_gen = self._node_generation(node_id)
-            if (node is None or isinstance(node, EphemeralNode)
+                node_identity = self._node_identity(node_id, node)
+            if (node is None or not node_identity or isinstance(node, EphemeralNode)
                     or isinstance(node, RemoteNode) and adapter_id not in node.adapters):
                 raise AdapterError(404, "not_found", "Unknown handoff target")
-            yield node, node_gen
+            yield node, node_identity
 
     def _prune_handoff_origins(self, now):
         for hid in [k for k, entry in self._handoff_origins.items() if entry[5] <= now]:
@@ -1238,10 +1412,12 @@ class Gateway(SetupOnboarding):
 
     def record_handoff_origin(self, handoff_id, node_id, node_generation, workspace_id, node, *,
                               repo_ref=None, patch_sha256=None):
+        if not node_generation or not isinstance(workspace_id, str) or not workspace_id:
+            return
         now = monotonic()
         with self.lock:
             if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
-                    or self._node_generation(node_id) != node_generation):
+                    or self._node_identity(node_id, node) != node_generation):
                 return
             self._prune_handoff_origins(now)
             self._handoff_origins[handoff_id] = (
@@ -1253,6 +1429,8 @@ class Gateway(SetupOnboarding):
 
     def verify_handoff_origin(self, handoff_id, node_id, node_generation, workspace_id, *,
                               repo_ref=None, patch_sha256=None):
+        if not node_generation or not isinstance(workspace_id, str) or not workspace_id:
+            return False
         now = monotonic()
         with self.lock:
             self._prune_handoff_origins(now)
@@ -1361,7 +1539,7 @@ class Gateway(SetupOnboarding):
             raise ValueError("Expected source_node_id, target_node_id and filename")
         source_id, target_id, filename = request["source_node_id"], request["target_node_id"], request["filename"]
         plan = plan_cross_node_handoff(source_id, target_id, filename, 0)
-        with self.write_scope(expected_epoch=expected_epoch):
+        with self.write_scope(expected_epoch=expected_epoch, allow_demo=True):
             with self.lock:
                 source, target = self._node(source_id, self.demo_mode), self._node(target_id, self.demo_mode)
             if source is None or target is None:
@@ -1493,18 +1671,40 @@ class Gateway(SetupOnboarding):
         return node, PREFIX + suffix + ("?" + query if query else "")
 
     def close(self):
-        with self._setup_lock, self.pair_lock, self.lock:
+        self.closed.set()
+        with self._mode_cv:
             if self._closing:
                 return
             self._closing = True
-            self.closed.set()
-            with self._mode_cv:
-                self._mode_cv.notify_all()
-            self._reconcile_wake.set()
-            self._agent_setup_cancel.set()
-            self._stop_cloudflare(permanent=True)
-            self._stop_mobile()
-            self._stop_host()
+            self._mode_cv.notify_all()
+        self._reconcile_wake.set()
+        self._agent_setup_cancel.set()
+        acquired = []
+        deadline = monotonic() + getattr(self, "_close_lock_timeout", 2.0)
+        for lk in (self._setup_lock, self.pair_lock, self.lock):
+            if lk.acquire(timeout=max(0.0, deadline - monotonic())):
+                acquired.append(lk)
+            else:
+                break
+        try:
+            if len(acquired) == 3:
+                self._stop_cloudflare(permanent=True)
+                self._stop_mobile()
+                self._stop_host()
+            else:
+                with suppress(BaseException):
+                    self._cloudflare.close()
+                for attr in ("_cloudflare_server", "_mobile_server", "_host_server"):
+                    server = getattr(self, attr, None)
+                    if server is not None:
+                        setattr(self, attr, None)
+                        with suppress(BaseException):
+                            if hasattr(server, "listener_closed"):
+                                server.listener_closed.set()
+                            stop_listener(server)
+        finally:
+            for lk in reversed(acquired):
+                lk.release()
         with self.log.ready:
             self.log.ready.notify_all()
         self.ssh_nodes.close()

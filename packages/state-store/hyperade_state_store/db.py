@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 import stat
 from contextlib import contextmanager
@@ -118,6 +119,11 @@ _MIGRATIONS = (
         "ALTER TABLE tasks ADD COLUMN terminal_inferred INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE tasks ADD COLUMN turn_seq INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE tasks ADD COLUMN node_instance_id TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE events ADD COLUMN node_generation TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE task_receipts ADD COLUMN node_instance_id TEXT NOT NULL DEFAULT ''",
+        """CREATE TABLE IF NOT EXISTS revoked_generations (
+            node_id TEXT NOT NULL, node_generation TEXT NOT NULL, PRIMARY KEY(node_id, node_generation)
+        )""",
     ),
 )
 
@@ -231,6 +237,18 @@ def _migrate_artifact_streams(db):
     db.execute("UPDATE messages_index SET body=strip_artifacts(body) WHERE instr(body, '[attachment]')")
 
 
+_ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN (\w+)\b")
+
+
+def _apply_v8(db):
+    for statement in _MIGRATIONS[7]:
+        if match := _ADD_COLUMN.match(statement):
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({match[1]})")}
+            if match[2] in columns:
+                continue
+        db.execute(statement)
+
+
 def _migrate(db):
     db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
     db.create_function("strip_event", 1, artifacts.strip_event)
@@ -240,11 +258,16 @@ def _migrate(db):
     if current > len(_MIGRATIONS):
         raise ValueError("State database requires a newer Hub")
     for version, statements in enumerate(_MIGRATIONS[current:], current + 1):
-        for statement in statements:
-            db.execute(statement)
+        if version == 8:
+            _apply_v8(db)
+        else:
+            for statement in statements:
+                db.execute(statement)
         if version == 7:
             _migrate_artifact_streams(db)
         db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+    if current >= 8:
+        _apply_v8(db)
     _configure_search(db)
 
 

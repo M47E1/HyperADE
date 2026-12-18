@@ -1,6 +1,7 @@
 import { t } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
-import { isNative, pickExecutable } from '../native';
+import { isNative } from '../native';
+import { pickExecutable } from '../nativePicker';
 import { refreshMesh, useStore } from '../state';
 import { probeLabel } from '../types';
 import { Modal, Notice } from '../ui';

@@ -50,7 +50,8 @@ _MAX_MODULE_DEPTH = 16
 _MAX_MODULE_BYTES = 16 << 20
 _DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", "peers.json", "workspaces.json"})
 _SENSITIVE_TARGET_NAMES = frozenset({
-    ".env", "secrets.json", "auth.json", "ssh-nodes.json", "extensions.state.json", "loopback.token",
+    ".env", "secrets.json", "auth.json", "ssh-nodes.json", "extensions.state.json",
+    "loopback.token", "notify.json", ".git" + "config",
 })
 _SENSITIVE_STATE_GLOB = "state" + "_*.sqlite*"
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
@@ -153,6 +154,10 @@ def _canon_path(raw: str | os.PathLike[str]) -> str:
     return os.path.normcase(os.path.normpath(_strip_win_prefix(base)))
 
 
+def _norm_logical(raw: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.normpath(_strip_win_prefix(os.path.abspath(os.fspath(raw)))))
+
+
 def _protected_agent_dirs() -> tuple[str, ...]:
     candidates: list[str] = []
     with suppress(RuntimeError, OSError):
@@ -174,12 +179,19 @@ def _protected_agent_dirs() -> tuple[str, ...]:
     for raw_home in candidates:
         if not raw_home or not os.path.isabs(raw_home):
             continue
+        home_logical = _norm_logical(raw_home)
         home_canon = _canon_path(raw_home)
         for agent in ("claude", "codex"):
-            entry = os.path.normcase(os.path.normpath(os.path.join(home_canon, "." + agent)))
-            if entry not in seen:
-                seen.add(entry)
-                roots.append(entry)
+            dot = "." + agent
+            for entry in (
+                os.path.normcase(os.path.normpath(os.path.join(home_logical, dot))),
+                os.path.normcase(os.path.normpath(os.path.join(home_canon, dot))),
+                _canon_path(os.path.join(home_logical, dot)),
+                _canon_path(os.path.join(home_canon, dot)),
+            ):
+                if entry not in seen:
+                    seen.add(entry)
+                    roots.append(entry)
     return tuple(roots)
 
 
@@ -189,10 +201,10 @@ def _reject_protected_path(raw: str | os.PathLike[str], label: str) -> None:
         return
 
     def _check(candidate: str | os.PathLike[str]) -> None:
-        canon = _canon_path(candidate)
-        for root in roots:
-            if canon == root or canon.startswith(root + os.sep):
-                raise ValueError(f"{label} must not target a protected agent directory")
+        for resolved in (_norm_logical(candidate), _canon_path(candidate)):
+            for root in roots:
+                if resolved == root or resolved.startswith(root + os.sep):
+                    raise ValueError(f"{label} must not target a protected agent directory")
 
     _check(raw)
     abs_path = Path(os.path.abspath(os.fspath(raw)))
@@ -215,6 +227,14 @@ def _reject_sensitive_filename(name: str, label: str) -> None:
         or fnmatch.fnmatchcase(folded, _SENSITIVE_STATE_GLOB)
     ):
         raise ValueError(f"{label} must not target a sensitive filename: {name!r}")
+
+
+def _reject_sensitive_path(path: Path, label: str) -> None:
+    if path.name:
+        _reject_sensitive_filename(path.name, label)
+    canon_name = os.path.basename(_canon_path(path))
+    if canon_name and canon_name.casefold() != path.name.casefold():
+        _reject_sensitive_filename(canon_name, label)
 
 
 def _validate_base_url(base_url: str | None, tag: str | None) -> str:
@@ -470,31 +490,49 @@ def _ensure_plain_dir(path: Path) -> Path:
 def _atomic_write(path: Path, data: bytes) -> None:
     if not plain_segment(path.name):
         raise ValueError(f"Invalid output filename: {path.name!r}")
-    _reject_sensitive_filename(path.name, "output filename")
+    _reject_sensitive_path(path, "output filename")
     _reject_protected_path(path, "output path")
     parent = _ensure_plain_dir(path.parent)
-    target = parent / path.name
-    _reject_protected_path(target, "output path")
-    try:
-        existing = target.lstat()
-    except FileNotFoundError:
-        existing = None
-    if existing is not None:
-        if _is_link_or_reparse(existing) or not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
-            raise ValueError(f"Refusing to overwrite non-plain output file: {target}")
-    tmp = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(tmp, flags, 0o644)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-        os.replace(tmp, target)
-    except BaseException:
+    with Directory(parent) as folder:
+        parent_stat = os.fstat(folder.fd) if folder.fd is not None else os.lstat(folder.scan_path)
+        folder.same_location()
+        target = folder.path / path.name
+        _reject_protected_path(target, "output path")
+        _reject_sensitive_path(target, "output filename")
         try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            existing = folder.file_stat(path.name)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if _is_link_or_reparse(existing) or not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+                raise ValueError(f"Refusing to overwrite non-plain output file: {target}")
+            if os.name == "nt":
+                from hyperade_drop.fs import _close, _win_open, _win_verify
+                handle = _win_open(target, share=3)
+                try:
+                    _, actual = _win_verify(handle, target, single=True, expand=True)
+                    _reject_sensitive_filename(actual.name, "output filename")
+                finally:
+                    _close(handle)
+        tmp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        created = False
+        try:
+            fd = os.open(folder._entry(tmp_name), flags, 0o644, dir_fd=folder.fd)
+            created = True
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+            folder.same_location()
+            cur_stat = os.fstat(folder.fd) if folder.fd is not None else os.lstat(folder.scan_path)
+            if (cur_stat.st_dev, cur_stat.st_ino) != (parent_stat.st_dev, parent_stat.st_ino):
+                raise ValueError(f"Output directory identity changed during write: {folder.path}")
+            os.replace(folder._entry(tmp_name), folder._entry(path.name),
+                       src_dir_fd=folder.fd, dst_dir_fd=folder.fd)
+        except BaseException:
+            if created:
+                with suppress(OSError):
+                    folder.unlink(tmp_name)
+            raise
 
 
 def build_modules(
@@ -559,10 +597,9 @@ def build_modules(
         if not plain_segment(reg_path_raw.name):
             raise ValueError(f"Invalid output filename: {reg_path_raw.name!r}")
         _reject_protected_path(dest_raw, "out_dir")
-        if dest_raw.name:
-            _reject_sensitive_filename(dest_raw.name, "out_dir")
+        _reject_sensitive_path(dest_raw, "out_dir")
         _reject_protected_path(reg_path_raw, "registry_out")
-        _reject_sensitive_filename(reg_path_raw.name, "registry_out")
+        _reject_sensitive_path(reg_path_raw, "registry_out")
         archive_names = set(seen_archives)
 
         def _check_targets(dest: Path, reg_parent: Path) -> Path:
@@ -582,6 +619,8 @@ def build_modules(
         dest_dir = _ensure_plain_dir(dest_raw)
         reg_parent = _ensure_plain_dir(reg_path_raw.parent)
         reg_path = _check_targets(dest_dir, reg_parent)
+        _reject_sensitive_path(dest_dir, "out_dir")
+        _reject_sensitive_path(reg_path, "registry_out")
         for archive_name, payload in artifacts:
             _atomic_write(dest_dir / archive_name, payload)
         _atomic_write(reg_path, registry_bytes)

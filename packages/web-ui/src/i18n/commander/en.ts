@@ -326,6 +326,7 @@ export default {
   "raceCompareFiles": "{count} file(s)",
   "raceCompareOpenFull": "Full diff",
   "raceCompareRefresh": "Refresh",
+  "raceCompareWorkspacePending": "Child worktree workspace is not confirmed yet.",
   "raceMerge": "Merge Winner",
   "raceMergeSourceDirty": "The winning worktree has uncommitted changes. Review and commit them before merging.",
   "raceNothingToMerge": "No new commits to merge from this branch.",

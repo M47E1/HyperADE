@@ -950,6 +950,61 @@ class NodeAgentTest(unittest.TestCase):
         finally:
             recovered.close()
 
+    def test_revb_close_unblocks_checkpoint_worker_and_preserves_init_error(self):
+        import time
+        from threading import Lock
+        from unittest.mock import patch
+        from hyperade_drop import DropSessionStore
+        from hyperade_node_agent import app as node_app_mod
+
+        # #9: get_thread exposes node_instance_id and status() delegates to health().
+        app = NodeApp("desk", data_dir=self.root / "revb-state", drop_enabled=False,
+                      adapters={"codex": self.adapter}, auto_probe=False)
+        self.addCleanup(app.close)
+        self.assertEqual(app.status()["instance_id"], app.instance_id)
+        self.adapter.threads["t1"] = {"id": "t1"}
+        detail = app.get_thread("codex", "t1")
+        self.assertEqual(detail["node_instance_id"], app.instance_id)
+
+        # #5: close() returns promptly when _finish_checkpoint is waiting on a held run.lock.
+        class _Run:
+            pass
+
+        run = _Run()
+        run.lock, run.adapter, run.key, run.turn_id, run.base, run.root = Lock(), self.adapter, ("codex", "t1"), "u1", None, self.root
+        app._checkpoint_turns.add(run)
+        run.lock.acquire()
+        try:
+            app._checkpoint_worker.submit(app._finish_checkpoint, run)
+            t0 = time.monotonic()
+            app.close()
+            self.assertLess(time.monotonic() - t0, 2.0)
+        finally:
+            run.lock.release()
+
+        # R4-01: cleanup exception inside close() never masks original __init__ exception.
+        with patch.object(node_app_mod, "PluginRegistry", side_effect=ValueError("original")), \
+                patch.object(NodeApp, "close", side_effect=RuntimeError("cleanup")):
+            with self.assertRaisesRegex(ValueError, "original"):
+                NodeApp("desk", data_dir=self.root / "revb-err", drop_enabled=False,
+                        adapters={"codex": DummyAdapter(self.artifact)}, auto_probe=False)
+
+        # R4-01: DropSessionStore.close() closes remaining parts if one part.close() raises OSError.
+        drop_dir = self.root / "revb-drop"
+        drop_dir.mkdir()
+        store = DropSessionStore(drop_dir, node_id="desk")
+        _, r1 = store.init({"name": "a.bin", "size": 4})
+        _, r2 = store.init({"name": "b.bin", "size": 4})
+        p1 = store._sessions[r1["session_id"]].part
+        orig_p1 = p1.close
+        p2 = store._sessions[r2["session_id"]].part
+        orig_close = p2.close
+        closed_second = []
+        p1.close = lambda: (orig_p1(), (_ for _ in ()).throw(OSError("bad fd")))
+        p2.close = lambda: (closed_second.append(True), orig_close())
+        store.close()
+        self.assertEqual(closed_second, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

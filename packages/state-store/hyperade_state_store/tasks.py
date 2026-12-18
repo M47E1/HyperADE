@@ -25,20 +25,34 @@ class InvalidTransitionError(ValueError):
     pass
 
 
-def _drop_revoked(db, key):
+def _is_revoked_generation(db, key, node_generation):
+    gen = "" if node_generation is None else node_generation
+    if gen and db.execute("SELECT 1 FROM revoked_generations WHERE node_id=? AND node_generation=?",
+                          (key[0], gen)).fetchone() is not None:
+        return True
+    return db.execute(f"SELECT 1 FROM tasks WHERE {_KEY} AND revoked=1 AND node_generation=?",
+                      (*key, gen)).fetchone() is not None
+
+
+def _drop_revoked(db, key, incoming_generation=""):
+    if _is_revoked_generation(db, key, incoming_generation):
+        return False
     stale = db.execute(f"SELECT id FROM tasks WHERE {_KEY} AND revoked=1", key).fetchone()
     if stale is not None:
         db.execute("DELETE FROM task_runs WHERE task_id=?", (stale["id"],))
         db.execute("DELETE FROM task_receipts WHERE task_id=?", (stale["id"],))
         db.execute("DELETE FROM tasks WHERE id=?", (stale["id"],))
+    return True
 
 
 def create(db, node_id, adapter_id, thread_id, node_generation=""):
-    _drop_revoked(db, (node_id, adapter_id, thread_id))
+    gen = "" if node_generation is None else node_generation
+    if not _drop_revoked(db, (node_id, adapter_id, thread_id), gen):
+        raise InvalidTransitionError("Cannot recreate task for revoked node generation")
     now = time()
     return db.execute(
         """INSERT INTO tasks(node_id, node_generation, adapter_id, thread_id, state, created_at, updated_at)
-           VALUES (?, ?, ?, ?, 'IDLE', ?, ?)""", (node_id, node_generation, adapter_id, thread_id, now, now)
+           VALUES (?, ?, ?, ?, 'IDLE', ?, ?)""", (node_id, gen, adapter_id, thread_id, now, now)
     ).lastrowid
 
 
@@ -49,6 +63,9 @@ def bind_node_generation(db, node_id, node_generation):
 
 
 def revoke_node(db, node_id, node_generation=""):
+    if node_generation:
+        db.execute("INSERT OR IGNORE INTO revoked_generations(node_id, node_generation) VALUES (?, ?)",
+                   (node_id, node_generation))
     now = time()
     rows = db.execute("""SELECT tasks.id, tasks.state, coalesce(started_at, created_at) AS started
                          FROM tasks LEFT JOIN task_runs ON task_id=tasks.id
@@ -108,21 +125,17 @@ def list_tasks(db, *, node_id=None, adapter_id=None, state=None, include_revoked
 
 
 def _current(db, key, node_generation=None):
-    if node_generation is None:
-        return db.execute("""SELECT tasks.*, turn_id, started_seq, approval_ids, resolved_ids FROM tasks
-                             LEFT JOIN task_runs ON task_id=id WHERE node_id=? AND adapter_id=?
-                             AND revoked=0 AND (thread_id=? OR initial_thread_id=?)""", (*key, key[2])).fetchone()
+    gen = "" if node_generation is None else node_generation
     return db.execute("""SELECT tasks.*, turn_id, started_seq, approval_ids, resolved_ids FROM tasks
                          LEFT JOIN task_runs ON task_id=id WHERE node_id=? AND adapter_id=?
                          AND node_generation=? AND revoked=0 AND (thread_id=? OR initial_thread_id=?)""",
-                      (*key[:2], node_generation, key[2], key[2])).fetchone()
+                      (*key[:2], gen, key[2], key[2])).fetchone()
 
 
 def _other_live_generation(db, key, node_generation):
-    if node_generation is None:
-        return False
+    gen = "" if node_generation is None else node_generation
     return db.execute(f"SELECT 1 FROM tasks WHERE {_KEY} AND revoked=0 AND node_generation!=?",
-                      (*key, node_generation)).fetchone() is not None
+                      (*key, gen)).fetchone() is not None
 
 
 def _text(payload, field):
@@ -150,19 +163,21 @@ def _metadata(db, task_id, payload):
 def _replay(db, key, since, *, completion_only=False, node_generation=None):
     if since is None:
         return
-    for seq, kind, raw in db.execute(f"""SELECT seq, type, payload_json FROM events WHERE seq>? AND {_KEY}
+    gen = "" if node_generation is None else node_generation
+    for seq, kind, raw in db.execute(f"""SELECT seq, type, payload_json FROM events
+                                        WHERE seq>? AND {_KEY} AND node_generation=?
                                         AND type IN ('turn.started','turn.approval_required','thread.updated',
                                                      'turn.completed','turn.failed','turn.stopped')
-                                        ORDER BY seq""", (since, *key)):
+                                        ORDER BY seq""", (since, *key, gen)):
         if not completion_only or kind == "turn.completed":
-            observe(db, json.loads(raw), seq=seq, node_generation=node_generation)
+            observe(db, json.loads(raw), seq=seq, node_generation=gen)
 
 
 def start(db, key, payload, *, explicit=False, since=None, seq=None, node_generation=None, live_instance=None):
     """SSE may beat the receipt. Only a distinct, accepted command can replace an existing turn."""
     gen = "" if node_generation is None else node_generation
-    row = _current(db, key, node_generation)
-    if not row and _other_live_generation(db, key, node_generation):
+    row = _current(db, key, gen)
+    if not row and (_other_live_generation(db, key, gen) or _is_revoked_generation(db, key, gen)):
         return None
     turn_id = _turn_id(payload)
     if explicit:
@@ -184,12 +199,18 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
             _metadata(db, task_id, payload)
         return task_id
 
-    match_seq = (turn_seq if not turn_id and not request_id
-                 and (not instance_id or not row or not row["node_instance_id"] or same_instance) else None)
+    req_match = None if turn_id else request_id
+    match_seq = turn_seq if not turn_id and not request_id else None
     # A new turn ID wins over a request ID reused after the node's cache expires.
-    if db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND
-                     (turn_id=? OR request_id=? OR turn_seq=?)""",
-                  (task_id, turn_id, None if turn_id else request_id, match_seq)).fetchone():
+    if instance_id:
+        duplicate = db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND
+                                  (turn_id=? OR (node_instance_id=? AND (request_id=? OR turn_seq=?)))""",
+                               (task_id, turn_id, instance_id, req_match, match_seq)).fetchone()
+    else:
+        duplicate = db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND
+                                  (turn_id=? OR request_id=? OR (node_instance_id='' AND turn_seq=?))""",
+                               (task_id, turn_id, req_match, match_seq)).fetchone()
+    if duplicate:
         return None  # Duplicate receipt: no new turn or prompt to project.
     if row and turn_id and row["turn_id"]:
         echo = turn_id == row["turn_id"]
@@ -203,8 +224,9 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
         if row and row["turn_id"]:
             # Also remember turns seen only via SSE, so their late frames
             # cannot bind to a new receipt that omits its turn ID.
-            db.execute("INSERT OR IGNORE INTO task_receipts(task_id, turn_count, turn_id) VALUES (?, ?, ?)",
-                       (task_id, row["turn_count"], row["turn_id"]))
+            db.execute("""INSERT OR IGNORE INTO task_receipts(task_id, turn_count, turn_id, node_instance_id)
+                          VALUES (?, ?, ?, ?)""",
+                       (task_id, row["turn_count"], row["turn_id"], row["node_instance_id"] or ""))
         if row and row["state"] in ("RUNNING", "WAITING_APPROVAL"):
             transition(db, task_id, "ABORTED")
         transition(db, task_id, "RUNNING", new_turn=True, turn_id=turn_id)
@@ -212,8 +234,10 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
                         or turn_seq is not None and turn_seq >= row["turn_seq"]):
         db.execute("UPDATE tasks SET turn_seq=?, node_instance_id=? WHERE id=?",
                    (turn_seq or 0, instance_id, task_id))
-    db.execute("""INSERT OR IGNORE INTO task_receipts(task_id, turn_count, request_id, turn_id, turn_seq)
-                  SELECT id, turn_count, ?, ?, ? FROM tasks WHERE id=?""", (request_id, turn_id, turn_seq, task_id))
+    db.execute("""INSERT OR IGNORE INTO task_receipts(
+                      task_id, turn_count, request_id, turn_id, turn_seq, node_instance_id)
+                  SELECT id, turn_count, ?, ?, ?, ? FROM tasks WHERE id=?""",
+               (request_id, turn_id, turn_seq, instance_id, task_id))
     # Match the node's bounded idempotency ledger.
     db.execute("""DELETE FROM task_receipts WHERE task_id=? AND turn_count <=
                   (SELECT turn_count-512 FROM tasks WHERE id=?)""", (task_id, task_id))
@@ -275,16 +299,18 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
         return
     payload = event.get("payload", {})
     turn_id = _turn_id(payload)
-    row = _current(db, key, node_generation)
+    gen = "" if node_generation is None else node_generation
+    row = _current(db, key, gen)
     initial = _text(payload, "initial_thread_id")
-    if not row and kind == "thread.updated" and initial and initial != key[2] and not _other_live_generation(db, key, node_generation):
-        old = _current(db, (*key[:2], initial), node_generation)
+    if not row and kind == "thread.updated" and initial and initial != key[2] and not _other_live_generation(db, key, gen):
+        old = _current(db, (*key[:2], initial), gen)
         if old and (not turn_id or not old["turn_id"] or old["turn_id"] == turn_id):
-            _drop_revoked(db, key)
+            if _is_revoked_generation(db, key, gen) or not _drop_revoked(db, key, gen):
+                return
             db.execute("UPDATE tasks SET thread_id=? WHERE id=?", (key[2], old["id"]))
             db.execute("UPDATE task_runs SET initial_thread_id=? WHERE task_id=?", (initial, old["id"]))
             _touch(db, old["id"])
-            row = _current(db, key, node_generation)
+            row = _current(db, key, gen)
     if (not row or row["state"] == "IDLE") and kind in ("turn.started", "turn.approval_required"):
         start(db, key, payload, seq=seq, node_generation=node_generation)
         row = _current(db, key, node_generation)
@@ -367,15 +393,16 @@ def reconcile(db, task, detail):
     if detail is None:
         transition(db, task["id"], "ABORTED", error="thread_not_found")
         return
+    detail_turn = _turn_id(detail)
+    if run["turn_id"] and detail_turn and detail_turn != run["turn_id"]:
+        return
     _metadata(db, task["id"], detail)
     if _observe_pending(db, run, detail):
         return
     status = detail.get("status")
-    detail_turn = _turn_id(detail)
-    same_turn = not run["turn_id"] or not detail_turn or detail_turn == run["turn_id"]
-    if same_turn and status in _FAILED:
+    if status in _FAILED:
         error = detail.get("message") or detail.get("error") or detail.get("code")
         transition(db, task["id"], "ABORTED", error=error if isinstance(error, str) else None)
-    elif detail.get("running") is False or (same_turn and status in ("completed", "done")):
-        confirmed = same_turn and status in ("completed", "done") and (not run["turn_id"] or detail_turn == run["turn_id"])
+    elif detail.get("running") is False or status in ("completed", "done"):
+        confirmed = status in ("completed", "done") and (not run["turn_id"] or detail_turn == run["turn_id"])
         transition(db, task["id"], "ABORTED" if waiting else "DONE", inferred=not waiting and not confirmed)

@@ -62,9 +62,12 @@ def _repository(workspace, data_dir):
         rows.append(dict(path=str(path), branch=branch, head=head if head.strip("0") else None))
     if not any(Path(row["path"]) == root for row in rows):
         raise GitOpError(403, "unsafe_path", "Workspace is not a registered Git worktree")
-    repo_hash = sha256(os.fsencode(os.path.normcase(rows[0]["path"]))).hexdigest()[:24]
-    directory = _plain(Path(data_dir).absolute() / "worktrees" / repo_hash)
+    directory = _plain(Path(data_dir).absolute() / "worktrees" / _repo_hash(rows[0]["path"]))
     return git, rows, directory
+
+
+def _repo_hash(primary_path):
+    return sha256(os.fsencode(os.path.normcase(primary_path))).hexdigest()[:24]
 
 
 def _baseline(path):
@@ -74,6 +77,14 @@ def _baseline(path):
 def _managed(row, directory):
     path = Path(row["path"])
     return path.parent == directory and bool(_TASK.fullmatch(path.name)) and row["branch"] == _PREFIX + path.name
+
+
+def _is_managed(row, primary_path, data_dir=None):
+    repo_hash = _repo_hash(primary_path)
+    if data_dir is not None:
+        return _managed(row, _plain(Path(data_dir).absolute() / "worktrees" / repo_hash))
+    directory = Path(row["path"]).parent
+    return directory.name == repo_hash and directory.parent.name == "worktrees" and _managed(row, directory)
 
 
 def _protected(name):

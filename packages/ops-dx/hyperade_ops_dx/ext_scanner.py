@@ -1,7 +1,6 @@
 """Static AST, tree-safety, and UI CSS scanner for HyperADE extensions."""
 
 import ast
-from bisect import bisect_right
 import os
 import re
 from hashlib import sha256
@@ -19,8 +18,11 @@ _MAX_SOURCE = 4 << 20
 MAX_TREE_BYTES = 64 << 20
 MAX_RESOLVED_LEN = 512
 MAX_ATTR_CHAIN_DEPTH = 128
-MAX_FILE_SYMBOL_CHARS = 262_144
-MAX_SCAN_SYMBOL_CHARS = 1_048_576
+MAX_FILE_SYMBOL_CHARS = 1_048_576
+MAX_SCAN_SYMBOL_CHARS = 4_194_304
+MAX_AST_NODES = 100_000
+MAX_AST_STACK = 20_000
+MAX_FINDINGS = 500
 _SUBPROCESS_SHELL = frozenset({"getoutput", "getstatusoutput"})
 _SUBPROCESS_POPEN = frozenset({"Popen", "run", "call", "check_call", "check_output"})
 _BUILTIN_ROOTS = frozenset({"builtins", "eval", "exec", "compile", "__import__"})
@@ -114,16 +116,24 @@ def _denied_text(text: str) -> tuple[str, str] | None:
 def _expr_parts(node: ast.AST, seen_div: set[int] | None = None) -> list[str]:
     parts: list[str] = []
     stack: list[ast.AST] = [node]
+    steps = 0
     while stack:
+        steps += 1
+        if steps > MAX_AST_NODES or len(stack) > MAX_AST_STACK:
+            raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner AST budget")
         cur = stack.pop()
         if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
             parts.extend(p.casefold() for p in re.split(r"[/\\]", cur.value) if p)
+            if len(parts) > MAX_AST_NODES:
+                raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner budget")
         elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
             if seen_div is not None:
                 seen_div.add(id(cur))
             stack.append(cur.right)
             stack.append(cur.left)
         elif isinstance(cur, ast.Call):
+            if len(stack) + len(cur.args) > MAX_AST_STACK:
+                raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner AST budget")
             stack.extend(reversed(cur.args))
     return parts
 
@@ -139,13 +149,20 @@ class _ScanBudgetExceeded(Exception):
 class _PythonScanner:
     """Iterative lexical, source-order AST scanner for imports, aliases, shadowing, and dangerous calls."""
 
-    def __init__(self, rel: str, add, scan_budget: list[int] | None = None):
+    def __init__(self, rel: str, add, scan_budget: list[int] | None = None, is_capped=None):
         self.rel = rel
         self.add = add
         self.scopes: list[tuple[dict[str, str], str]] = []
         self._checked_div: set[int] = set()
         self.file_chars = 0
+        self.nodes = 0
         self.scan_budget = scan_budget if scan_budget is not None else [0]
+        self._is_capped = is_capped
+
+    def _step(self, node: ast.AST | None) -> None:
+        self.nodes += 1
+        if self.nodes > MAX_AST_NODES:
+            self._exceed(node, "AST node count exceeds scanner budget")
 
     @staticmethod
     def _exceed(node: ast.AST | None, message: str, *, scan_wide: bool = False) -> None:
@@ -193,16 +210,12 @@ class _PythonScanner:
         if not attrs:
             if len(base) > MAX_RESOLVED_LEN:
                 self._exceed(expr, "Resolved expression exceeds scanner length limit")
+            self._charge(len(base), expr, "Symbol resolution exceeds scanner budget")
             return base
         total_len = len(base) + attr_chars
         if total_len > MAX_RESOLVED_LEN:
             self._exceed(expr, "Resolved expression exceeds scanner length limit")
-        if found:
-            self._charge(total_len, expr, "Symbol alias expansion exceeds scanner budget")
-        elif (self.scan_budget[0] + total_len > MAX_SCAN_SYMBOL_CHARS
-              or self.file_chars + total_len > MAX_FILE_SYMBOL_CHARS):
-            self._exceed(expr, "Symbol alias expansion exceeds scanner budget",
-                         scan_wide=self.scan_budget[0] + total_len > MAX_SCAN_SYMBOL_CHARS)
+        self._charge(total_len, expr, "Symbol resolution exceeds scanner budget")
         return base + "." + ".".join(reversed(attrs))
 
     def _alias_value(self, expr: ast.AST) -> str:
@@ -223,8 +236,7 @@ class _PythonScanner:
     def _bind(self, name: str, value: str, *, skip_comp: bool = False, node: ast.AST | None = None) -> None:
         if len(value) > MAX_RESOLVED_LEN:
             self._exceed(node, "Resolved alias exceeds scanner length limit")
-        if value:
-            self._charge(len(name) + len(value), node, "Symbol alias table exceeds scanner budget")
+        self._charge(len(name) + len(value), node, "Symbol table exceeds scanner budget")
         if skip_comp:
             for scope, kind in reversed(self.scopes):
                 if kind != "comp":
@@ -236,10 +248,13 @@ class _PythonScanner:
         steps: list[tuple[str, object]] = []
         pairs: list[tuple[ast.AST, ast.AST | None]] = [(target, value)]
         while pairs:
+            self._step(None)
             tgt, val = pairs.pop()
             if isinstance(tgt, ast.Name):
                 steps.append(("bind", (tgt.id, self._alias_value(val) if val is not None else "", tgt)))
             elif isinstance(tgt, (ast.Tuple, ast.List)):
+                if len(pairs) + len(tgt.elts) > MAX_AST_STACK:
+                    self._exceed(tgt, "AST unpacking exceeds scanner stack limit")
                 if (isinstance(val, (ast.Tuple, ast.List))
                         and len(tgt.elts) == len(val.elts)
                         and not any(isinstance(e, ast.Starred) for e in tgt.elts)
@@ -253,6 +268,8 @@ class _PythonScanner:
                 pairs.append((tgt.value, None))
             else:
                 steps.append(("node", tgt))
+            if len(steps) > MAX_AST_STACK:
+                self._exceed(tgt, "AST unpacking exceeds scanner stack limit")
         return steps
 
     @staticmethod
@@ -333,6 +350,10 @@ class _PythonScanner:
     def scan(self, tree: ast.AST) -> None:
         stack: list[tuple[str, object]] = [("node", tree)]
         while stack:
+            if len(stack) > MAX_AST_STACK:
+                self._exceed(None, "AST traversal stack exceeds scanner budget")
+            if self._is_capped is not None and self._is_capped():
+                return
             op, payload = stack.pop()
             if op == "push_scope":
                 self.scopes.append(payload)  # type: ignore[arg-type]
@@ -353,32 +374,43 @@ class _PythonScanner:
                 steps: list[tuple[str, object]] = []
                 for tgt in targets:
                     steps.extend(self._resolve_bindings(tgt, value_expr))
+                    if len(stack) + len(steps) > MAX_AST_STACK:
+                        self._exceed(tgt, "AST traversal stack exceeds scanner budget")
                 for step in reversed(steps):
                     stack.append(step)
                 continue
             node = payload
+            self._step(node if isinstance(node, ast.AST) else None)
             if isinstance(node, ast.Module):
+                if len(stack) + len(node.body) + 2 > MAX_AST_STACK:
+                    self._exceed(node, "AST traversal stack exceeds scanner budget")
                 stack.append(("pop_scope", None))
                 for stmt in reversed(node.body):
                     stack.append(("node", stmt))
                 stack.append(("push_scope", ({}, "module")))
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 outer, params = self._args_outer(node.args)
+                self._charge(sum(len(p) for p in params), node, "Symbol table exceeds scanner budget")
                 ops: list[tuple[str, object]] = [("node", d) for d in node.decorator_list]
                 ops.extend(("node", x) for x in outer)
                 if node.returns is not None:
                     ops.append(("node", node.returns))
-                ops.append(("bind", (node.name, "")))
+                ops.append(("bind", (node.name, "", node)))
                 ops.append(("push_scope", ({p: "" for p in params}, "func")))
                 ops.extend(("node", s) for s in node.body)
                 ops.append(("pop_scope", None))
+                if len(stack) + len(ops) > MAX_AST_STACK:
+                    self._exceed(node, "AST traversal stack exceeds scanner budget")
                 stack.extend(reversed(ops))
             elif isinstance(node, ast.Lambda):
                 outer, params = self._args_outer(node.args)
+                self._charge(sum(len(p) for p in params), node, "Symbol table exceeds scanner budget")
                 ops = [("node", x) for x in outer]
                 ops.append(("push_scope", ({p: "" for p in params}, "func")))
                 ops.append(("node", node.body))
                 ops.append(("pop_scope", None))
+                if len(stack) + len(ops) > MAX_AST_STACK:
+                    self._exceed(node, "AST traversal stack exceeds scanner budget")
                 stack.extend(reversed(ops))
             elif isinstance(node, ast.ClassDef):
                 ops = [("node", d) for d in node.decorator_list]
@@ -454,14 +486,20 @@ class _PythonScanner:
                 stack.append(("node", node.left))
             elif isinstance(node, ast.Call):
                 self._check_call(node)
-                for child in reversed(list(ast.iter_child_nodes(node))):
+                children = list(ast.iter_child_nodes(node))
+                if len(stack) + len(children) > MAX_AST_STACK:
+                    self._exceed(node, "AST traversal stack exceeds scanner budget")
+                for child in reversed(children):
                     stack.append(("node", child))
             elif isinstance(node, ast.AST):
-                for child in reversed(list(ast.iter_child_nodes(node))):
+                children = list(ast.iter_child_nodes(node))
+                if len(stack) + len(children) > MAX_AST_STACK:
+                    self._exceed(node, "AST traversal stack exceeds scanner budget")
+                for child in reversed(children):
                     stack.append(("node", child))
 
 
-def _scan_python(rel: str, raw: bytes, add, scan_budget: list[int] | None = None) -> bool:
+def _scan_python(rel: str, raw: bytes, add, scan_budget: list[int] | None = None, is_capped=None) -> bool:
     try:
         text = raw.decode("utf-8")
         tree = ast.parse(text, filename=rel)
@@ -473,12 +511,16 @@ def _scan_python(rel: str, raw: bytes, add, scan_budget: list[int] | None = None
         return False
 
     try:
-        _PythonScanner(rel, add, scan_budget=scan_budget).scan(tree)
+        _PythonScanner(rel, add, scan_budget=scan_budget, is_capped=is_capped).scan(tree)
     except _ScanBudgetExceeded as exc:
         add("error", "scan_budget_exceeded", rel, exc.line, exc.message)
         return exc.scan_wide
+    if is_capped is not None and is_capped():
+        return True
 
     for lineno, line_text in enumerate(text.splitlines(), 1):
+        if is_capped is not None and is_capped():
+            return True
         if line_text.lstrip().startswith("#"):
             continue
         for pat, code, msg in ((_DENY_ENV_RE, "denied_env", "References forbidden dynamic-linker environment variable"),
@@ -496,21 +538,41 @@ def _scan_ui(rel: str, raw: bytes, is_js: bool, add) -> None:
         add("error", "invalid_utf8", rel, None, f"Invalid UTF-8 encoding: {exc.reason}")
         return
     code = re.sub(r"/\*.*?\*/", lambda m: "\n" * m[0].count("\n") + " ", text, flags=re.S)
-    newlines = [m.start() for m in re.finditer("\n", code)]
-    line_of = lambda pos: bisect_right(newlines, pos - 1) + 1 if pos > 0 else 1
-    hits = set()
+    limit = MAX_FINDINGS + 1
+    offsets: list[int] = []
     for m in _ACCENT_RE.finditer(code):
         prop = m.group("prop")
         if prop and not prop.lower().endswith("color") and _BORDER_CLEAR_RE.match(code, m.end()):
             continue
-        hits.add(line_of(m.start()))
-    if is_js:
-        hits.update(line_of(m.start()) for m in _JS_ACCENT_RE.finditer(code))
-    for block in re.finditer(r"\{([^{}]*)\}", code):
-        if all(pat.search(block[1]) for pat in _LEFT_BAR_RES):
-            hits.add(line_of(block.start(1)))
-    for line in sorted(hits):
-        add("error", "left_accent_border", rel, line, "Forbidden left accent border or narrow left bar")
+        offsets.append(m.start())
+        if len(offsets) >= limit:
+            break
+    if is_js and len(offsets) < limit:
+        for m in _JS_ACCENT_RE.finditer(code):
+            offsets.append(m.start())
+            if len(offsets) >= limit:
+                break
+    if len(offsets) < limit:
+        for block in re.finditer(r"\{([^{}]*)\}", code):
+            if all(pat.search(block[1]) for pat in _LEFT_BAR_RES):
+                offsets.append(block.start(1))
+                if len(offsets) >= limit:
+                    break
+    if not offsets:
+        return
+    offsets.sort()
+    prev = 0
+    line = 1
+    last_line = 0
+    for pos in offsets:
+        line += code.count("\n", prev, pos)
+        prev = pos
+        if line != last_line:
+            last_line = line
+            add("error", "left_accent_border", rel, line, "Forbidden left accent border or narrow left bar")
+    if len(offsets) >= limit:
+        add("error", "scan_budget_exceeded", rel, last_line or None,
+            f"UI scan matches exceeded maximum limit ({MAX_FINDINGS})")
 
 
 def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) -> dict:
@@ -518,11 +580,31 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
     findings, seen, files = [], set(), []
     fingerprints: dict[str, tuple[int, bytes]] = {}
     py_sources: dict[str, bytes] = {}
+    findings_capped = False
 
     def add(severity: str, code: str, path: str, line: int | None, message: str) -> None:
-        if (severity, code, path, line) not in seen:
-            seen.add((severity, code, path, line))
-            findings.append({"severity": severity, "code": code, "path": path, "line": line, "message": message})
+        nonlocal findings_capped
+        key = (severity, code, path, line)
+        if key in seen:
+            return
+        if len(findings) >= MAX_FINDINGS:
+            if not findings_capped:
+                findings_capped = True
+                if not any(f["code"] == "scan_budget_exceeded" and f["severity"] == "error" for f in findings):
+                    entry = {
+                        "severity": "error",
+                        "code": "scan_budget_exceeded",
+                        "path": path,
+                        "line": line,
+                        "message": f"Scan findings exceeded maximum limit ({MAX_FINDINGS})",
+                    }
+                    if findings:
+                        findings[-1] = entry
+                    else:
+                        findings.append(entry)
+            return
+        seen.add(key)
+        findings.append({"severity": severity, "code": code, "path": path, "line": line, "message": message})
 
     def fail(msg: str) -> dict:
         add("error", "unsafe_directory", "", None, msg)
@@ -628,10 +710,11 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
                         elif is_py and data is not None:
                             if collect_python:
                                 py_sources[rel] = data
-                            if not py_budget_exhausted:
-                                if _scan_python(rel, data, add, scan_budget=scan_budget):
+                            if not py_budget_exhausted and not findings_capped:
+                                if _scan_python(rel, data, add, scan_budget=scan_budget,
+                                                is_capped=lambda: findings_capped):
                                     py_budget_exhausted = True
-                        elif is_ui and data is not None:
+                        elif is_ui and data is not None and not findings_capped:
                             _scan_ui(rel, data, lower.endswith((".js", ".mjs")), add)
                     if total_read > MAX_TREE_BYTES:
                         add("error", "tree_too_large", rel, None, "Extension tree exceeds total scan size limit")
@@ -662,7 +745,7 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
                     add("error", code, ref, None, f"Declared file not found: {ref}")
 
     digest = _finalize_tree_hash(fingerprints) if tree_safe else ""
-    out = {"ok": not any(f["severity"] == "error" for f in findings), "sha256": digest,
+    out = {"ok": not findings_capped and not any(f["severity"] == "error" for f in findings), "sha256": digest,
            "manifest": manifest, "files": files, "findings": findings}
     if collect_python:
         out["_python_sources"] = py_sources

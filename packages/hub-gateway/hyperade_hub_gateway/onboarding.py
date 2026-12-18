@@ -198,7 +198,13 @@ class SetupOnboarding:
     def setup_rescan(self):
         with self._setup_lock:
             self._live_setup()
-            return {"diagnostics": self._rescan(), "mesh": self.state()}
+            if not isinstance(self.local, EmbeddedNode):
+                raise AdapterError(503, "node_agent_unavailable", "本机节点组件不可用。")
+            app = self.local.app
+        diagnostics = app.rescan_adapters()
+        with self._setup_lock:
+            self._live_setup()
+            return {"diagnostics": diagnostics, "mesh": self.state()}
 
     def setup_custom_acp(self, payload):
         with self.agent_setup_scope(write=True) as cancel:
@@ -212,7 +218,11 @@ class SetupOnboarding:
                 raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
             with app._discovery_lock:
                 self._save_setup(custom_acp=app._custom_acp)
-            result = self.setup_rescan()
+        result = self.setup_rescan()
+        with self._setup_lock:
+            self._live_setup()
+            if cancel.is_set():
+                raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
             state = self.setup_state()
             return dict(state, **result)
 
@@ -259,6 +269,9 @@ class SetupOnboarding:
             self._host_server = start_listener(NodeServer(self.local.app, ip, port, owns_app=False))
         except (OSError, RuntimeError):
             raise AdapterError(503, "host_node_bind_failed", "无法启动被控监听：Tailscale 地址不可用或端口已占用。") from None
+        if self._is_closing():
+            self._stop_host()
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
 
     def _stop_host(self):
         server, self._host_server = self._host_server, None
@@ -378,7 +391,9 @@ class SetupOnboarding:
             raise ValueError("Unexpected rescan payload")
         with self._setup_lock:
             self._live_setup()
-            self._cloudflare.scan(force=True)
+        self._cloudflare.scan(force=True)
+        with self._setup_lock:
+            self._live_setup()
             return self.cloudflare_state()
 
     def _cloudflare_prerequisites(self, config, token):
@@ -407,6 +422,9 @@ class SetupOnboarding:
             raise AdapterError(503, "cloudflare_start_failed", self._cloudflare_error) from None
         self._cloudflare_server = listener
         self._cloudflare_error = None
+        if self._is_closing():
+            self._stop_cloudflare(permanent=True)
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
 
     def _stop_cloudflare(self, *, permanent=False):
         listener, self._cloudflare_server = self._cloudflare_server, None
@@ -537,6 +555,9 @@ class SetupOnboarding:
             self._mobile_server = start_listener(self._primary.mobile_listener(ip))
         except (OSError, RuntimeError):
             raise AdapterError(503, "mobile_bind_failed", "无法启动手机私网监听：Tailscale 地址不可用或端口已占用。") from None
+        if self._is_closing():
+            self._stop_mobile()
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
 
     def _stop_mobile(self):
         server, self._mobile_server = self._mobile_server, None

@@ -546,4 +546,30 @@ test('saveReceipt ignores stale turn_seq and older turn_id after newer events', 
   state.saveReceipt(target, { thread_id: 'thread', turn_id: 'old', status: 'completed', turn_seq: 1 }, 'Old', 'rOld', beforeOld);
   assert.equal(state.getThreadState(state.getState(), k2).turn, 'new');
   assert.equal(state.getThreadState(state.getState(), k2).turnSeq, undefined);
+
+  // (a) Strictly newer turn_seq is accepted even when older receipt already updated runningVersion.
+  const k3 = state.threadKey(target, 't3');
+  const before = state.eventVersion();
+  state.saveReceipt(target, { thread_id: 't3', turn_id: 'a', status: 'running', turn_seq: 2, node_instance_id: 'i1' }, 'A', 'rA', before);
+  state.saveReceipt(target, { thread_id: 't3', turn_id: 'b', status: 'running', turn_seq: 3, node_instance_id: 'i1' }, 'B', 'rB', before);
+  assert.equal(state.getThreadState(state.getState(), k3).turn, 'b');
+  assert.equal(state.getThreadState(state.getState(), k3).turnSeq, 3);
+  // Same turn_seq with different turn_id on same instance is rejected.
+  state.saveReceipt(target, { thread_id: 't3', turn_id: 'c', status: 'running', turn_seq: 3, node_instance_id: 'i1' }, 'C', 'rC', before);
+  assert.equal(state.getThreadState(state.getState(), k3).turn, 'b');
+
+  // (b) Post-restart instance (i2, turn_seq=1) is accepted after (i1, turn_seq=7).
+  const k4 = state.threadKey(target, 't4');
+  state.saveDetail(k4, { id: 't4', messages: [], turn_seq: 7, node_instance_id: 'i1' }, state.eventVersion(), state.getState().epoch);
+  state.saveReceipt(target, { thread_id: 't4', turn_id: 'fresh', status: 'running', turn_seq: 1, node_instance_id: 'i2' }, 'F', 'rF', before);
+  assert.equal(state.getThreadState(state.getState(), k4).turn, 'fresh');
+  assert.equal(state.getThreadState(state.getState(), k4).turnSeq, 1);
+
+  // (c) Receipt omitting turn_id after SSE turn.started preserves SSE turn_id and stores turn_seq.
+  const beforeSse = state.eventVersion();
+  await link.send(frame(2, 'turn.started', { turn_id: 't1' }));
+  await settle();
+  state.saveReceipt(target, { thread_id: 'thread', status: 'running', turn_seq: 4 }, 'P', 'rP', beforeSse);
+  assert.equal(state.getThreadState(state.getState(), k2).turn, 't1');
+  assert.equal(state.getThreadState(state.getState(), k2).turnSeq, 4);
 });

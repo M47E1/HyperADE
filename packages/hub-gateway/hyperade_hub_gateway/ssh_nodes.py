@@ -24,7 +24,7 @@ from hyperade_adapter_base.process import start_process_group, terminate_process
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import format_public_key, parse_public_key
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_node_id
-from hyperade_state_store import search, tasks
+from hyperade_state_store import events, search, tasks
 
 from .remote import RemoteNode, reply
 
@@ -288,7 +288,7 @@ def _port(value):
 
 
 def _spec(value, *, require_name=False, allow_registration=False):
-    allowed = {"id", "host", "port", "user", "name"} | ({"registration_id"} if allow_registration else set())
+    allowed = {"id", "host", "port", "user", "name"} | ({"registration_id", "pending_removal"} if allow_registration else set())
     if not isinstance(value, dict) or value.keys() - allowed:
         raise ValueError("Invalid SSH settings")
     host = value.get("host")
@@ -312,6 +312,10 @@ def _spec(value, *, require_name=False, allow_registration=False):
         if not isinstance(reg, str) or not _REG_ID.fullmatch(reg):
             raise ValueError("Invalid SSH registration ID")
         result["registration_id"] = reg
+    if "pending_removal" in value:
+        if type(value["pending_removal"]) is not bool:
+            raise ValueError("Invalid SSH pending removal flag")
+        result["pending_removal"] = value["pending_removal"]
     return result
 
 
@@ -378,7 +382,9 @@ class SshNodeManager:
 
     def generation(self, node_id):
         link = self._links.get(node_id)
-        return link.spec.get("registration_id", "") if link is not None else None
+        if link is None or link.spec.get("pending_removal"):
+            return None
+        return link.spec.get("registration_id", "")
 
     def _live(self, link=None):
         if self.hub.demo_mode:
@@ -397,12 +403,23 @@ class SshNodeManager:
         link = self._links[node_id] = _Link(spec, saved)
         return link
 
+    def _purge_revoked(self, node_id, reg):
+        self.hub.log.purge_projections(node_id)
+        self.hub._drop_pending_reconciliation(node_id)
+        self.hub.purge_handoff_origins(node_id)
+        self.hub.purge_node_instance(node_id)
+        if self.hub.store is not None:
+            with self.hub.store.transaction() as db:
+                tasks.revoke_node(db, node_id, reg)
+                events.purge_node(db, node_id)
+            self.hub.log.reset(self.hub.store)
+
     def restore(self):
         with self.hub.lock, self.hub.ephemeral.cv:
             if self._closed or self.hub.closed.is_set() or self.hub.demo_mode or self._links:
                 return
             self._load_error = False
-            backfilled = []
+            backfilled = False
             try:
                 self.path.lstat()
                 registry = decode_json(read_private(self.path, max_bytes=1 << 20))
@@ -414,7 +431,7 @@ class SshNodeManager:
                     spec = _spec(row, require_name=True, allow_registration=True)
                     if "registration_id" not in spec:
                         spec["registration_id"] = secrets.token_hex(16)
-                        backfilled.append((spec["id"], spec["registration_id"]))
+                        backfilled = True
                     self._reserve(spec, saved=True)
             except FileNotFoundError:
                 return
@@ -426,12 +443,25 @@ class SshNodeManager:
             if backfilled:
                 with suppress(OSError, AdapterError):
                     self._save()
-                if self.hub.store is not None:
+            # Always idempotently bind legacy empty-generation rows even if registration_id was saved earlier.
+            if self.hub.store is not None:
+                active = [(link.spec["id"], link.spec["registration_id"])
+                          for link in self._links.values() if not link.spec.get("pending_removal")]
+                if active:
                     with suppress(sqlite3.Error), self.hub.store.transaction() as db:
-                        for node_id, reg in backfilled:
+                        for node_id, reg in active:
                             tasks.bind_node_generation(db, node_id, reg)
-            for link in self._links.values():
-                self._start(link)
+            for node_id, link in list(self._links.items()):
+                if link.spec.get("pending_removal"):
+                    try:
+                        self._purge_revoked(node_id, link.spec.get("registration_id", ""))
+                        self._save(removing=link)
+                        link.saved = False
+                        del self._links[node_id]
+                    except (sqlite3.Error, OSError, AdapterError):
+                        pass  # Keep reserved until remove() succeeds.
+                else:
+                    self._start(link)
 
     def _save(self, *, adding=None, removing=None):
         data = encode_json({"schema": 1, "nodes": [link.spec for link in self._links.values()
@@ -444,7 +474,7 @@ class SshNodeManager:
         # Do not expose SSH aliases or login names through general mesh state.
         with self.hub.lock:
             return [{"id": key, "name": link.spec["name"], "transport": "ssh"}
-                    for key, link in self._links.items() if link.saved]
+                    for key, link in self._links.items() if link.saved and not link.spec.get("pending_removal")]
 
     def _describe(self, link):
         client = self.hub.remote.get(link.spec["id"])
@@ -786,7 +816,7 @@ class SshNodeManager:
             link.channel.close()
             with self.hub.lock:
                 node_id = link.spec["id"]
-                if not link.saved and self._links.get(node_id) is link:
+                if not link.saved and not link.spec.get("pending_removal") and self._links.get(node_id) is link:
                     del self._links[node_id]
                 self._workers.discard(current_thread())
                 link.ready.set()
@@ -838,7 +868,7 @@ class SshNodeManager:
     def reconnect(self, node_id):
         with self.hub.lock:
             old = self._get(node_id)
-            if not old.saved or old.stop.is_set():
+            if not old.saved or old.stop.is_set() or old.spec.get("pending_removal"):
                 raise _error("ssh_connecting", 409)
             children = self._cancel(old)
         self._terminate(children)
@@ -855,25 +885,40 @@ class SshNodeManager:
     def remove(self, node_id, cleanup_remote=False):
         if type(cleanup_remote) is not bool:
             raise ValueError("Expected a boolean cleanup decision")
-        with self.hub.lock:
-            link = self._get(node_id)
-            if link.saved:
-                self._save(removing=link)
-            children = self._cancel(link)
-            del self._links[node_id]
-            reg = link.spec.get("registration_id", "")
-            if self.hub.store is not None:
-                with self.hub.store.transaction() as db:
-                    tasks.revoke_node(db, node_id, reg)
-            self.hub._drop_pending_reconciliation(node_id)
-            self.hub.purge_handoff_origins(node_id)
-            if link.saved:
-                search.update(self.hub.store, search.purge_nodes, {node_id})
-                self.hub._mesh_changed()
-        self._terminate(children)
-        link.worker.join()
-        if link.agent:
-            self._run(link.spec, _STOP, link.agent.tag, node_id, error="ssh_agent_busy")
+        children = ()
+        worker = None
+        try:
+            with self.hub.lock:
+                link = self._get(node_id)
+                reg = link.spec.get("registration_id", "")
+                was_saved = link.saved
+                children = self._cancel(link)
+                worker = link.worker
+                link.spec["pending_removal"] = True
+                if was_saved:
+                    self._save()
+                try:
+                    self._purge_revoked(node_id, reg)
+                except BaseException:
+                    self.hub.log.purge_projections(node_id)
+                    self.hub._drop_pending_reconciliation(node_id)
+                    self.hub.purge_handoff_origins(node_id)
+                    self.hub.purge_node_instance(node_id)
+                    raise
+                if was_saved:
+                    self._save(removing=link)
+                    link.saved = False
+                del self._links[node_id]
+                if was_saved:
+                    search.update(self.hub.store, search.purge_nodes, {node_id})
+                    self.hub._mesh_changed()
+        finally:
+            self._terminate(children)
+            if worker is not None:
+                worker.join()
+        agent, link.agent = link.agent, None
+        if agent:
+            self._run(link.spec, _STOP, agent.tag, node_id, error="ssh_agent_busy")
         if cleanup_remote:
             self._run(link.spec, _CLEANUP, error="ssh_cleanup_failed")
         return {"removed": True, "node_id": node_id, "cleanup_remote": cleanup_remote}

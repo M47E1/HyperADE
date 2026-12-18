@@ -196,15 +196,10 @@ def register_hub(ctx):
             assets = ui_only / "ui"
             assets.mkdir()
             (assets / "index.js").write_text("export {};", encoding="utf-8")
-            for name in (".hidden.json", "nodes.json", "plain.txt"):
-                (assets / name).write_text("no access", encoding="utf-8")
-            with (assets / "large.png").open("wb") as stream:
-                stream.truncate((4 << 20) + 1)
             outside = root / "outside"
             outside.mkdir()
             (outside / "leak.js").write_text("no access", encoding="utf-8")
             (outside / "index.js").write_text("no access", encoding="utf-8")
-            os.link(outside / "leak.js", assets / "linked.js")
             bad_ui = fixture(root, "e-linked-ui", ui=ui)
             clean = fixture(root, "f-active", backend="""
 def register_hub(ctx):
@@ -218,15 +213,22 @@ def register_hub(ctx):
 """)
             fixture(root, "g-dup", id="f-active")
             alias = root / "linked-root"
-            with (directory_link(assets / "escape", outside), directory_link(bad_ui / "ui", outside),
-                  directory_link(alias, ui_only)):
+            with (directory_link(bad_ui / "ui", outside), directory_link(alias, ui_only)):
                 hub = Gateway(data_dir=root / "hub", local_node=UnavailableNode(), ext_dirs=(root, root / "missing", alias))
-                with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
+                for name in (".hidden.json", "nodes.json", "plain.txt"):
+                    (assets / name).write_text("no access", encoding="utf-8")
+                with (assets / "large.png").open("wb") as stream:
+                    stream.truncate((4 << 20) + 1)
+                os.link(outside / "leak.js", assets / "linked.js")
+                with directory_link(assets / "escape", outside), running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
                     port = server.server_port
                     rows = json.loads(request(port, "GET", "/api/extensions")[2])
                     self.assertEqual([row.get("error") for row in rows], [
                         "backend_import_failed", "backend_register_failed", "invalid_manifest", None,
-                        "unsafe_ui_asset", None, "duplicate_id", "unsafe_directory", "unsafe_directory"])
+                        None, None, "duplicate_id", "unsafe_directory", "unsafe_directory"])
+                    by_id = {row.get("id"): row for row in rows if row.get("id")}
+                    self.assertEqual(by_id["e-linked-ui"]["status"], "untrusted")
+                    self.assertEqual(request(port, "GET", "/api/ext-assets/e-linked-ui/ui/index.js")[0], 404)
                     self.assertNotIn(str(root), str(rows))
                     self.assertNotIn("private detail", str(rows))
                     self.assertEqual(request(port, "GET", "/api/ext/b-bad/partial")[0], 404)

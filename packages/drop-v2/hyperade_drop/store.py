@@ -317,7 +317,8 @@ class DropSessionStore:
             self._closing = True
             for sid, session in tuple(self._sessions.items()):
                 if not session.busy:
-                    self._sessions.pop(sid).part.close()
+                    with suppress(OSError):
+                        self._sessions.pop(sid).part.close()
 
     def reap(self, closing=False):
         with self._lock:

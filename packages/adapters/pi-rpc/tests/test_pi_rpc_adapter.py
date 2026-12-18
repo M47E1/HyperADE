@@ -256,6 +256,68 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
             self.assertEqual(list(adapter.sessions), [other])
             self.assertTrue(self.peer.children[0].done.is_set())
 
+    def test_fresh_rejected_prompt_closes_outside_lock_and_sweeps(self):
+        import threading
+        from hyperade_adapter_pi_rpc import _Rpc
+        adapter = self._limited(max_idle_sessions=1)
+        self.peer.reject = "prompt"
+        lock_free = []
+        orig_close = _Rpc.close
+        def probe_close(rpc_self):
+            res = []
+            def check():
+                got = adapter.lock.acquire(timeout=0.5)
+                if got: adapter.lock.release()
+                res.append(got)
+            t = threading.Thread(target=check); t.start(); t.join(2)
+            lock_free.append(res == [True])
+            return orig_close(rpc_self)
+        with patch.object(_Rpc, "close", probe_close):
+            tid = adapter.start_turn(TurnRequest("Reject"))["thread_id"]
+            until(self.peer.children[0].done.is_set)
+        until(lambda: not adapter.get_thread(tid)["running"])
+        self.assertNotIn(tid, adapter.sessions)
+        self.assertTrue(lock_free and all(lock_free), lock_free)
+
+    def test_unconfirmed_second_turn_get_state_clears_eviction_eligibility(self):
+        adapter = self._limited(max_idle_sessions=1)
+        self.peer.file = self.root / "keep.jsonl"
+        self.peer.file.touch()
+        tid = self._complete(adapter)
+        self.assertIn(tid, adapter.sessions)
+        adapter.max_idle_sessions = 0
+        self.peer.reject = "get_state"
+        self._complete(adapter, tid)
+        self.assertIn(tid, adapter.sessions)
+        self.assertIsNone(adapter.sessions[tid].session_path)
+        self.assertFalse(self.peer.children[0].done.is_set())
+
+    def test_resume_rejects_mismatched_session_file(self):
+        adapter = self._limited(max_idle_sessions=0)
+        wanted = self.root / "wanted.jsonl"
+        wrong = self.root / "wrong.jsonl"
+        wanted.touch(); wrong.touch()
+        self.peer.file = wanted
+        tid = self._complete(adapter)
+        until(self.peer.children[0].done.is_set)
+        self.peer.calls.clear()
+        def wrong_session_run(src, out, stop):
+            for raw in src:
+                msg = json.loads(raw)
+                self.peer.calls.append(msg)
+                cmd, rid = msg["type"], msg["id"]
+                data = {}
+                if cmd == "get_state":
+                    data = {"model": self.peer.model, "thinkingLevel": "low", "sessionFile": str(wrong)}
+                elif cmd == "get_available_models":
+                    data = {"models": [self.peer.model]}
+                write_json(out, type="response", id=rid, command=cmd, success=True, data=data)
+        self.peer.run = wrong_session_run
+        self._contract_error((409,), adapter.start_turn, TurnRequest("Resume", thread_id=tid))
+        self.assertNotIn("prompt", [c["type"] for c in self.peer.calls])
+        self.assertNotIn(tid, adapter.sessions)
+        until(self.peer.children[1].done.is_set)
+
     def test_models_native_steer_and_abort_with_resident_process(self):
         adapter = self._contract_adapter()
         self.peer.hold = True
@@ -329,7 +391,7 @@ class PiTests(AdapterContractMixin, unittest.TestCase):
         receipt = adapter.start_turn(TurnRequest("rejected prompt"))
         failed, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.failed")
         self.assertEqual(failed.thread_id, receipt["thread_id"])
-        until(lambda: not adapter.sessions)
+        until(lambda: not adapter.sessions and self.peer.children[-1].done.is_set())
         self.assertTrue(self.peer.children[-1].done.is_set())
 
     def test_native_image_and_file_fallback(self):

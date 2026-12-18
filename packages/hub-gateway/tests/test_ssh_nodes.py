@@ -811,3 +811,43 @@ class SshNodeTests(unittest.TestCase):
                 dict(id=999, node_id="box", adapter_id="codex", thread_id="run",
                      state="RUNNING", updated_at=0.0, node_generation=reg_a)))
         self.manager.remove("box")
+
+    def test_revb_restore_always_backfills_and_remove_failure_is_retryable(self):
+        import sqlite3
+        from hyperade_hub_gateway.remote import CursorReset
+
+        # #2: restore() backfills legacy empty-gen tasks even when registration_id is already on disk.
+        reg = "b" * 32
+        write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [dict(HOST, registration_id=reg)]}).encode())
+        with self.hub.store.transaction() as db:
+            tasks.start(db, ("box", "codex", "legacy2"), {"turn_id": "l2"})
+        with patch.object(self.manager, "_start"):
+            self.manager.restore()
+        with self.hub.store.transaction() as db:
+            self.assertEqual(tasks.pending(db, "box", node_generation=reg)[0]["thread_id"], "legacy2")
+
+        # #1/#2/#3: queue a projection, record an event + cursor, then fail revoke_node once.
+        self.hub.log.add({"type": "turn.delta", "node_id": "box", "adapter_id": "codex",
+                          "thread_id": "legacy2", "payload": {"delta": "x"}}, node_generation=reg)
+        old_cursor = self.hub.log.cursor()
+        self.hub.log._projections.append((lambda db: tasks.create(db, "box", "codex", "zombie", reg), "box", reg))
+
+        with patch.object(tasks, "revoke_node", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.manager.remove("box")
+        # Node ID remains reserved (pending_removal persisted) and queued projection was purged.
+        self.assertEqual(len(self.hub.log._projections), 0)
+        with self.assertRaises(AdapterError) as ctx:
+            self.manager.connect(dict(HOST, host="worker"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "node_id_already_registered"))
+        self.assertEqual(self.manager.rows(), [])
+        # Persisted pending_removal stays reserved across restart if revoke fails again, then cleans on retry.
+        saved = json.loads(self.manager.path.read_bytes())
+        self.assertTrue(saved["nodes"][0]["pending_removal"])
+
+        self.manager.remove("box")
+        self.assertNotIn("box", self.manager)
+        with self.hub.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM events WHERE node_id='box'").fetchone()[0], 0)
+        with self.assertRaises(CursorReset):
+            self.hub.log.read(old_cursor, Event())

@@ -378,6 +378,51 @@ class GitActions(unittest.TestCase):
         self.source_worktree()
         self.rejected_merge("nothing_to_merge")
 
+    def test_managed_source_worktreeinclude_drift_blocks_merge(self):
+        (self.repo / ".gitignore").write_bytes(b"local.cfg\n.env.dev\n")
+        (self.repo / ".worktreeinclude").write_bytes(b"local.cfg\n.env.dev\n")
+        (self.repo / "local.cfg").write_bytes(b"base\n")
+        (self.repo / ".env.dev").write_bytes(b"secret-base\n")
+        git(self.repo, "add", ".gitignore", ".worktreeinclude")
+        self.save()
+        task = Path(ops.create_worktree(self.repo, self.root, "test", allow_env_include=True)["path"])
+        (task / "tracked").write_bytes(b"task\n")
+        ops.stage(task, ["tracked"])
+        ops.commit(task, "task")
+        (task / "local.cfg").write_bytes(b"drifted\n")
+        (task / ".env.dev").write_bytes(b"secret-drifted\n")
+        error = self.rejected_merge("source_worktree_dirty")
+        self.assertEqual(error.details["dirty_paths"], ["local.cfg"])
+        (task / "local.cfg").unlink()
+        error = self.rejected_merge("source_worktree_dirty")
+        self.assertEqual(error.details["dirty_paths"], ["local.cfg"])
+        (task / "local.cfg").write_bytes(b"base\n")
+        (task / ".env.dev").write_bytes(b"secret-base\n")
+        self.assertTrue(ops.merge(self.repo, "hyperade/test")["ok"])
+
+    def test_unverifiable_non_prunable_source_worktree_blocks_merge(self):
+        task = self.source_worktree()
+        (task / "tracked").write_bytes(b"task\n")
+        ops.stage(task, ["tracked"])
+        ops.commit(task, "task")
+        expected = "Cannot verify source worktree cleanliness before merge"
+        missing = self.root / "gone-task"
+        rows = [
+            {"worktree": str(self.repo), "branch": "refs/heads/main"},
+            {"worktree": str(missing), "branch": "refs/heads/hyperade/test"},
+        ]
+        with patch.object(actions, "_worktree_fields", return_value=rows):
+            self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+        no_git = self.root / "no-git-task"
+        no_git.mkdir()
+        rows[1]["worktree"] = str(no_git)
+        with patch.object(actions, "_worktree_fields", return_value=rows):
+            self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+        rows[1]["worktree"] = str(task)
+        with patch.object(actions, "_worktree_fields", return_value=rows), \
+                patch.object(actions, "_dirty", side_effect=PermissionError("denied")):
+            self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+
     def test_merge_conflict_abort_and_resolve_with_merge_commit(self):
         self.diverge()
         branch = "hyperade/test"

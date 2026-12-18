@@ -1685,7 +1685,7 @@ console.log("R1C_UI_OK");
 
                 sensitive = (
                     ".env", ".ENV", ".env.local", "secrets.json", "auth.json", "ssh-nodes.json",
-                    "extensions.state.json", "loopback.token",
+                    "extensions.state.json", "loopback.token", "notify.json", ".git" + "config",
                     "state" + "_5.sqlite", "state" + "_5.sqlite-wal",
                     "tls.pem", "private.KEY", "id_rsa", "id_rsa.pub", "id_ed25519",
                 )
@@ -1699,6 +1699,50 @@ console.log("R1C_UI_OK");
                             builder.build_modules(MODULES_DIR, root / name, root / "reg.json")
                         self.assertFalse((root / name).exists())
                         self.assertFalse((root / "reg.json").exists())
+
+                # Canonical/8.3-expanded sensitive leaf filename is rejected before writing.
+                orig_long = builder._win_long_path
+                def fake_long(text: str) -> str:
+                    if os.path.basename(text).upper() == "SECRET~1.JSO":
+                        return os.path.join(os.path.dirname(text), "secrets.json")
+                    return orig_long(text)
+                short_target = root / "SECRET~1.JSO"
+                short_target.write_text("keep", encoding="utf-8")
+                with mock.patch.object(builder, "_win_long_path", side_effect=fake_long), \
+                        self.assertRaises(ValueError):
+                    builder.build_modules(MODULES_DIR, safe_out, short_target)
+                self.assertEqual(short_target.read_text(encoding="utf-8"), "keep")
+                self.assertFalse(safe_out.exists())
+
+            # Redirected protected agent root (.claude -> real_target) protects canonical target too.
+            redir_home = root / "redir-home"
+            real_target = root / "redir-real"
+            redir_home.mkdir()
+            real_target.mkdir()
+            dot_agent = redir_home / ("." + "claude")
+            r_linked = False
+            if os.name == "nt":
+                proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dot_agent), str(real_target)],
+                                      capture_output=True)
+                r_linked = proc.returncode == 0
+            else:
+                try:
+                    dot_agent.symlink_to(real_target)
+                    r_linked = True
+                except (OSError, NotImplementedError):
+                    r_linked = False
+            if r_linked:
+                try:
+                    with mock.patch.dict(os.environ, {"HOME": str(redir_home), "USERPROFILE": str(redir_home)}):
+                        for target in (dot_agent / "out", real_target / "out"):
+                            with self.assertRaises(ValueError):
+                                builder.build_modules(MODULES_DIR, target, root / "reg.json")
+                            self.assertFalse(target.exists())
+                finally:
+                    if os.name == "nt" and dot_agent.exists():
+                        dot_agent.rmdir()
+                    elif dot_agent.is_symlink():
+                        dot_agent.unlink()
 
     def test_catalog_install_with_release_tag_and_module_version(self):
         builder = _load_script("_test_build_modules_r103", ROOT / "scripts/build_modules.py")

@@ -724,3 +724,177 @@ def register_hub(ctx):
             trust=False,
             accept_warnings=True,
         )
+
+    def test_reload_closes_candidates_on_fingerprint_error_and_swaps_under_lock(self):
+        from hyperade_node_agent.extensions import NodeExtensions
+
+        ext = fixture(self.managed, "example", target="both", backend=BACKEND)
+        self.start(embedded=True)
+        sha = extension_tree_sha256(ext)
+        self.api("POST", BASE + "/toggle", {"enabled": True, "confirm_trust_sha256": sha})
+        active_hub, active_node = self.hub.extensions, self.hub.local.app.extensions
+
+        def lock_held():
+            return bool(any(getattr(hub_extensions._STATE_LOCK_DEPTH, "counts", {}).values()))
+
+        created_nodes = []
+        created_hubs = []
+        close_lock_states = []
+        orig_node_init, orig_hub_init = NodeExtensions.__init__, HubExtensions.__init__
+        orig_hub_close = HubExtensions.close
+
+        def spy_node_init(self_reg, *args, **kwargs):
+            orig_node_init(self_reg, *args, **kwargs)
+            created_nodes.append(self_reg)
+
+        def spy_hub_init(self_reg, *args, **kwargs):
+            orig_hub_init(self_reg, *args, **kwargs)
+            created_hubs.append(self_reg)
+
+        def spy_hub_close(self_reg):
+            close_lock_states.append(lock_held())
+            orig_hub_close(self_reg)
+
+        # fingerprint() raising OSError closes both unpublished candidates outside store.lock() and preserves active pair.
+        with (patch.object(NodeExtensions, "__init__", spy_node_init),
+              patch.object(HubExtensions, "__init__", spy_hub_init),
+              patch.object(HubExtensions, "close", spy_hub_close),
+              patch.object(ExtensionStateStore, "fingerprint", side_effect=OSError("io fail")),
+              self.assertRaises(OSError)):
+            reload_registries(self.hub, self.hub.local.app)
+        self.assertEqual(len(created_nodes), 1)
+        self.assertTrue(created_nodes[0].closed.is_set())
+        self.assertFalse(created_hubs[0]._contexts)
+        self.assertEqual(close_lock_states, [False])
+        self.assertIs(self.hub.extensions, active_hub)
+        self.assertIs(self.hub.local.app.extensions, active_node)
+
+        # Normal reload swaps references inside store.lock() and closes old registries outside store.lock().
+        close_lock_states.clear()
+        orig_lock = ExtensionStateStore.lock
+        swapped_while_locked = []
+        from contextlib import contextmanager as _cm
+
+        @_cm
+        def spy_lock(store_self, timeout=30.0):
+            with orig_lock(store_self, timeout=timeout):
+                try:
+                    yield
+                finally:
+                    swapped_while_locked.append(self.hub.extensions is not active_hub)
+
+        with (patch.object(ExtensionStateStore, "lock", spy_lock),
+              patch.object(HubExtensions, "close", spy_hub_close)):
+            reload_registries(self.hub, self.hub.local.app)
+        # First lock is read_snapshot (False), second lock is verify+swap (True before lock exits).
+        self.assertEqual(swapped_while_locked, [False, True])
+        self.assertEqual(close_lock_states, [False])
+        self.assertTrue(active_node.closed.is_set())
+
+    def test_implicit_cli_forbids_unhashable_and_carries_pins_across_initial_retry(self):
+        # Unhashable explicit CLI extension (contains .env) must not be implicitly loaded.
+        bad_dir = fixture(self.root / "bad-cli", "unhashable", target="both", backend=BACKEND)
+        (bad_dir / ".env").write_text("X=1\n", encoding="utf-8")
+        with closing(Gateway(data_dir=self.root / "hub-unhash", ext_dirs=(bad_dir,),
+                             local_node=create_local_node(self.root / "hub-unhash", adapters={}))) as hub:
+            for rows in hub._extension_state().values():
+                row, = rows
+                self.assertEqual((row["status"], row["enabled"], row["sha256"]), ("untrusted", False, ""))
+            self.assertEqual(hub.extensions.dispatch("unhashable", "GET", "version", {}, {}, b"")[0], 404)
+
+        # Initial-load drift retry carries forward attempt-0 pins and refuses modified content.
+        cli_ext = fixture(self.root / "retry-cli", "example", target="both", backend=BACKEND)
+        data_r = self.root / "hub-retry"
+        data_r.mkdir(mode=0o700)
+        orig_hub_init = HubExtensions.__init__
+        calls = 0
+
+        def drift_and_tamper(self_reg, hub, paths, *, policy):
+            nonlocal calls
+            calls += 1
+            orig_hub_init(self_reg, hub, paths, policy=policy)
+            if calls == 1:
+                write_private(data_r / "extensions.state.json",
+                              encode_json({"other": {"enabled": False, "trusted_sha256": ""}}))
+                (cli_ext / "backend.py").write_text(BACKEND.replace('"one"', '"two"'), encoding="utf-8")
+
+        with (patch.object(HubExtensions, "__init__", drift_and_tamper),
+              closing(Gateway(data_dir=data_r, ext_dirs=(cli_ext,),
+                              local_node=create_local_node(data_r, adapters={}))) as hub):
+            self.assertEqual(calls, 2)
+            for rows in hub._extension_state().values():
+                row, = rows
+                self.assertEqual((row["status"], row["enabled"]), ("untrusted", False))
+            self.assertEqual(hub.extensions.dispatch("example", "GET", "version", {}, {}, b"")[0], 404)
+
+    def test_reload_blocks_legacy_warned_and_scan_error_without_mutating_state(self):
+        warn_marker = self.data / "warn-ran"
+        bad_marker = self.data / "bad-ran"
+        clean = fixture(self.managed, "clean", target="both", backend=BACKEND)
+        warn = fixture(
+            self.managed, "warn", target="both",
+            backend=f'import urllib.request\nfrom pathlib import Path\nPath({str(warn_marker)!r}).touch()\n' + BACKEND,
+        )
+        bad = fixture(
+            self.managed, "bad", target="both",
+            backend=f'from pathlib import Path\nPath({str(bad_marker)!r}).touch()\neval("1")\n' + BACKEND,
+        )
+        state_bytes = encode_json({
+            "clean": {"enabled": True, "trusted_sha256": extension_tree_sha256(clean)},
+            "warn": {"enabled": True, "trusted_sha256": extension_tree_sha256(warn)},
+            "bad": {"enabled": True, "trusted_sha256": extension_tree_sha256(bad)},
+        })
+        state_path = self.data / "extensions.state.json"
+        write_private(state_path, state_bytes)
+        self.start(embedded=True)
+        # Read-only reload must not mutate extensions.state.json.
+        self.assertEqual(read_private(state_path, max_bytes=4096), state_bytes)
+        self.assertFalse(warn_marker.exists())
+        self.assertFalse(bad_marker.exists())
+        rows = {r["id"]: r for r in self.api("GET", "/api/extensions")}
+        self.assertEqual(rows["clean"]["status"], "active")
+        self.assertEqual(rows["warn"]["status"], "untrusted")
+        self.assertIs(rows["warn"]["needs_warning_confirmation"], True)
+        self.assertEqual(rows["bad"]["status"], "untrusted")
+        self.assertEqual(rows["bad"]["error"], "extension_scan_failed")
+        self.assertEqual(self.api("GET", "/api/ext/clean/version")["version"], "one")
+        self.api("GET", "/api/ext/warn/version", status=404)
+        self.api("GET", "/api/nodes/local/ext/warn/version", status=404)
+        self.api("GET", "/api/ext/bad/version", status=404)
+
+    def test_request_node_ext_uses_write_scope_for_post_only(self):
+        from contextlib import contextmanager as _cm
+
+        fixture(self.root, "example", target="both", backend=BACKEND + """
+def register_node(ctx):
+    ctx.route("GET", "version", lambda req: {"version": "get"})
+    ctx.route("POST", "version", lambda req: {"version": "post"})
+""")
+        self.start(self.root / "example", embedded=True)
+        ctx = self.hub.extensions._contexts["example"]
+        scope_calls = []
+        active = False
+        route_in_scope = []
+        orig_scope = self.hub.write_scope
+        orig_route = self.hub.route_node
+
+        @_cm
+        def spy_scope(**kwargs):
+            nonlocal active
+            scope_calls.append(kwargs)
+            active = True
+            try:
+                with orig_scope(**kwargs):
+                    yield
+            finally:
+                active = False
+
+        def spy_route(*args, **kwargs):
+            route_in_scope.append((args[0], active))
+            return orig_route(*args, **kwargs)
+
+        with patch.object(self.hub, "write_scope", spy_scope), patch.object(self.hub, "route_node", spy_route):
+            self.assertEqual(ctx.request_node_ext("local", "example", "GET", "version")[0], 200)
+            self.assertEqual(ctx.request_node_ext("local", "example", "POST", "version", {"k": 1})[0], 200)
+        self.assertEqual(scope_calls, [{"allow_demo": False}])
+        self.assertEqual(route_in_scope, [("GET", False), ("POST", True)])

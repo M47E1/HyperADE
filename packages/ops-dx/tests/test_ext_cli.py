@@ -2179,6 +2179,168 @@ class RemediationRegressionTests(_TempCase):
         self.assertFalse(res_multi["ok"])
         self.assertIn("scan_budget_exceeded", {f["code"] for f in res_multi["findings"] if f["severity"] == "error"})
 
+        # Unbound-root repeated calls charge budget.
+        unbound = self._scaffold("unbound-calls")
+        (unbound / "backend.py").write_text("unknown_obj.some_method()\n" * 40, encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_FILE_SYMBOL_CHARS", 128):
+            res_u = scan_extension(unbound)
+        self.assertFalse(res_u["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_u["findings"] if f["severity"] == "error"})
+
+        # Empty-value bindings and function parameters charge budget.
+        empty_b = self._scaffold("empty-binds")
+        (empty_b / "backend.py").write_text("\n".join(f"var_{i} = 1" for i in range(40)) + "\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_FILE_SYMBOL_CHARS", 64):
+            res_e = scan_extension(empty_b)
+        self.assertFalse(res_e["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_e["findings"] if f["severity"] == "error"})
+        (empty_b / "backend.py").write_text("def f(" + ", ".join(f"param_{i}" for i in range(40)) + "): pass\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_FILE_SYMBOL_CHARS", 64):
+            res_p = scan_extension(empty_b)
+        self.assertFalse(res_p["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_p["findings"] if f["severity"] == "error"})
+
+        # Wide AST triggers MAX_AST_STACK / MAX_AST_NODES.
+        wide = self._scaffold("wide-ast")
+        (wide / "backend.py").write_text("x = [" + ", ".join(["1"] * 100) + "]\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_AST_STACK", 20):
+            res_s = scan_extension(wide)
+        self.assertFalse(res_s["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_s["findings"] if f["severity"] == "error"})
+        with patch.object(ext_scanner, "MAX_AST_NODES", 20):
+            res_n = scan_extension(wide)
+        self.assertFalse(res_n["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_n["findings"] if f["severity"] == "error"})
+
+        # MAX_FINDINGS cap bounds findings and forces scan_budget_exceeded error + ok=False.
+        noisy = self._scaffold("noisy-warn")
+        (noisy / "backend.py").write_text("import socket\n" * 10, encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_FINDINGS", 3):
+            res_f = scan_extension(noisy)
+        self.assertFalse(res_f["ok"])
+        self.assertEqual(len(res_f["findings"]), 3)
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_f["findings"] if f["severity"] == "error"})
+
+        # UI incremental line counting preserves exact lines and enforces MAX_FINDINGS cap.
+        ui_ext = self._scaffold("ui-cap")
+        (ui_ext / "ui" / "style.css").write_text(
+            "/* header */\n" + "\n".join(f".c{i} {{ border-left: 2px solid red; }}" for i in range(8)) + "\n",
+            encoding="utf-8",
+        )
+        res_ui_ok = scan_extension(ui_ext)
+        self.assertEqual([f["line"] for f in res_ui_ok["findings"]], list(range(2, 10)))
+        with patch.object(ext_scanner, "MAX_FINDINGS", 4):
+            res_ui_cap = scan_extension(ui_ext)
+        self.assertFalse(res_ui_cap["ok"])
+        self.assertEqual(len(res_ui_cap["findings"]), 4)
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_ui_cap["findings"] if f["severity"] == "error"})
+
+    def test_install_on_commit_releases_lock_and_guards_concurrent_rollback(self):
+        arc = _make_zip(_sample_files("demo-ext"))
+        cat = _catalog_bytes(arc)
+        fetch = lambda u, _l: cat if u.endswith("registry.json") else arc
+        store = ExtensionStateStore(self.data)
+        lock_held_in_commit = []
+
+        def check_unlocked_and_race():
+            lock_held_in_commit.append(bool(any(getattr(hub_extensions._STATE_LOCK_DEPTH, "counts", {}).values())))
+            # Simulate a concurrent external process modifying extensions.state.json while lock is free.
+            st = store.load()
+            st["concurrent"] = {"enabled": False, "trusted_sha256": "", "warnings_accepted": False}
+            write_private(store.path, encode_json(st))
+            raise RuntimeError("reload boom")
+
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, trust=False,
+                              fetch=fetch, notify_hub=False, on_commit=check_unlocked_and_race)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertEqual(lock_held_in_commit, [False])
+        # Concurrent write is never clobbered and dest stays consistent with state.
+        self.assertIn("concurrent", store.load())
+        self.assertTrue((self.data / "extensions" / "demo-ext").is_dir())
+
+    def test_remove_partial_failure_notifies_hub_outside_lock(self):
+        ext_dir = self.data / "extensions" / "rem-ext"
+        ext_dir.parent.mkdir(parents=True)
+        init_extension("rem-ext", "api", ext_dir)
+        enable_extension("rem-ext", self.data, notify_hub=False)
+        notified = []
+
+        def spy_notify(port, token, *, timeout=2.0):
+            notified.append((port, bool(any(getattr(hub_extensions._STATE_LOCK_DEPTH, "counts", {}).values()))))
+            return True
+
+        with (patch.object(hub_extensions, "_remove_contents", side_effect=PermissionError("locked")),
+              patch.object(ext_cli, "_notify_hub_reload", side_effect=spy_notify),
+              self.assertRaises(ExtCliError) as ctx):
+            remove_extension("rem-ext", self.data, notify_hub=True, hub_port=19999)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "forbidden"))
+        self.assertEqual(notified, [(19999, False)])
+        self.assertEqual(ExtensionStateStore(self.data).load()["rem-ext"]["enabled"], False)
+
+        # Failure before state write must not trigger reload notification.
+        notified.clear()
+        with (patch.object(hub_extensions, "write_private", side_effect=OSError("disk full")),
+              patch.object(ext_cli, "_notify_hub_reload", side_effect=spy_notify),
+              self.assertRaises(ExtCliError) as ctx):
+            remove_extension("rem-ext", self.data, notify_hub=True, hub_port=19999)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "forbidden"))
+        self.assertEqual(notified, [])
+
+    def test_enable_reuses_accepted_warnings_for_same_sha(self):
+        ext_dir = self.data / "extensions" / "warn-reuse"
+        ext_dir.parent.mkdir(parents=True)
+        init_extension("warn-reuse", "api", ext_dir)
+        src = "import urllib.request\ndef register_hub(ctx):\n    ctx.route('GET', 'ping', lambda _r: {'ok': True})\n"
+        (ext_dir / "backend.py").write_text(src, encoding="utf-8")
+        with self.assertRaises(ExtCliError) as ctx:
+            enable_extension("warn-reuse", self.data, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "warnings_confirmation_required"))
+        enable_extension("warn-reuse", self.data, accept_warnings=True, notify_hub=False)
+        disable_extension("warn-reuse", self.data, notify_hub=False)
+        # Re-enabling unchanged SHA reuses stored warnings_accepted=True without needing --accept-warnings.
+        res = enable_extension("warn-reuse", self.data, accept_warnings=False, notify_hub=False)
+        self.assertTrue(res["enabled"])
+        self.assertTrue(ExtensionStateStore(self.data).load()["warn-reuse"]["warnings_accepted"])
+        # Editing to a new SHA invalidates prior warning acceptance.
+        (ext_dir / "backend.py").write_text(src + "# edit\n", encoding="utf-8")
+        with self.assertRaises(ExtCliError) as ctx:
+            enable_extension("warn-reuse", self.data, accept_warnings=False, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "warnings_confirmation_required"))
+
+    def test_redirected_protected_agent_root_and_sensitive_direct_write(self):
+        fake_home = self.root / "redir-home"
+        real_target = self.root / "redir-real"
+        fake_home.mkdir()
+        real_target.mkdir()
+        dot_agent = fake_home / ("." + "claude")
+        linked = False
+        if os.name == "nt":
+            proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dot_agent), str(real_target)],
+                                  capture_output=True)
+            linked = proc.returncode == 0
+        else:
+            try:
+                dot_agent.symlink_to(real_target)
+                linked = True
+            except (OSError, NotImplementedError):
+                linked = False
+        if linked:
+            self.addCleanup(lambda: dot_agent.rmdir() if os.name == "nt" and dot_agent.exists() else dot_agent.unlink(missing_ok=True))
+            with patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+                for target in (dot_agent / "ext-a", real_target / "ext-b"):
+                    with self.assertRaises(ExtCliError) as ctx:
+                        init_extension("ext-x", "api", target)
+                    self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+                    self.assertFalse(target.exists())
+
+        dest = self.root / "direct-write"
+        dest.mkdir()
+        for bad in (".git" + "config", "notify.json"):
+            with self.assertRaises(ExtCliError):
+                ext_cli._write_stream_excl(dest, [bad], io.BytesIO(b"x"), 1024)
+            self.assertFalse((dest / bad).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

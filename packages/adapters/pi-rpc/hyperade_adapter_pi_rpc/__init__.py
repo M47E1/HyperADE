@@ -2,16 +2,14 @@
 
 from concurrent.futures import Future, TimeoutError
 from copy import deepcopy
-import json, math, os, subprocess
-import time
+import json, math, os, subprocess, time
 from pathlib import Path
 from queue import Queue
 from threading import Lock, Thread
 from uuid import uuid4
 
 from hyperade_adapter_base import AdapterError, normalize_turn_request, strict_json_loads
-from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, launch_executable, prepare_cli_change
-from hyperade_adapter_base.discovery import require_launch_executable
+from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, launch_executable, prepare_cli_change, require_launch_executable
 from hyperade_adapter_base.probe import probe_rpc, wait_probe
 from hyperade_adapter_base.local import LocalAdapter, approval_choice
 from hyperade_adapter_base.media import prompt_images
@@ -19,10 +17,8 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.process import close_process_tree, start_process_group, terminate_process, windows_command
 from hyperade_drop import is_plain_local
 
-LIMIT, LEVELS = 4 << 20, ("off", "minimal", "low", "medium", "high")
-DEFAULT_MAX_IDLE_SESSIONS = 4
-DEFAULT_IDLE_TTL_SECONDS = 300.0
-_UI_RESPONSE = "extension_ui_response"
+LIMIT, LEVELS, _UI_RESPONSE = 4 << 20, ("off", "minimal", "low", "medium", "high"), "extension_ui_response"
+DEFAULT_MAX_IDLE_SESSIONS, DEFAULT_IDLE_TTL_SECONDS = 4, 300.0
 
 class _Rpc:
     def __init__(self, argv, cwd, spawn, event, lost, timeout):
@@ -95,16 +91,15 @@ class _Rpc:
             for _, future in pending.values(): future.set_exception(error)
             self.lost(self, error)
 
-def _resumable(path):
-    return path and Path(path).suffix == ".jsonl" and is_plain_local(Path(path), file=True)
+def _resumable(path): return path and Path(path).suffix == ".jsonl" and is_plain_local(Path(path), file=True)
+def _same_path(a, b): return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 def _model_key(model):
     return (model["provider"] + "/" + model["id"]
             if isinstance(model, dict) and all(isinstance(model.get(k), str) and model[k] for k in ("provider", "id")) else None)
 
 class PiRpcAdapter(LocalAdapter):
-    id, display_name = "pi-rpc", "Pi RPC"
-    capabilities = dict(LocalAdapter.capabilities, approvals=True)
+    id, display_name, capabilities = "pi-rpc", "Pi RPC", dict(LocalAdapter.capabilities, approvals=True)
 
     def __init__(self, node_id="local", *, cli_path=None, data_dir=None, workspace_roots=None, spawn=None, timeout=15,
                  max_idle_sessions=DEFAULT_MAX_IDLE_SESSIONS, idle_ttl_seconds=DEFAULT_IDLE_TTL_SECONDS):
@@ -140,9 +135,9 @@ class PiRpcAdapter(LocalAdapter):
         excess = max(0, idle - self.max_idle_sessions)
         return [self.sessions.pop(tid) for tid in expired + candidates[:excess]]
 
-    def _mark_idle(self, tid, rpc, row=None):
+    def _mark_idle(self, tid, rpc, *, confirmed=False, path=None):
         if self.sessions.get(tid) is rpc and not rpc.dead:
-            if row and tid not in self.rows and row["native"]: rpc.session_path = row["native"]
+            if confirmed: rpc.session_path = path if tid not in self.rows and _resumable(path) else None
             self._touch(tid, rpc)
         return self._sweep()
 
@@ -190,13 +185,16 @@ class PiRpcAdapter(LocalAdapter):
             if path is None and row["messages"]:
                 raise AdapterError(409, "session_unavailable", "Pi did not report a resumable session")
             if path and not _resumable(path): raise AdapterError(404, "not_found", "Pi session file is unavailable")
-            rpc.session_path = path
+            rpc.session_path = None
             switched = rpc.call("switch_session", sessionPath=path) if path else rpc.call("new_session")
             if switched.get("cancelled"): raise AdapterError(409, "cancelled", "Pi refused to change sessions")
             state, models = rpc.call("get_state"), rpc.call("get_available_models").get("models", [])
+            if path and (not isinstance(actual := state.get("sessionFile"), str) or not Path(actual).is_absolute() or not _resumable(actual) or not _same_path(actual, path)):
+                raise AdapterError(409, "session_mismatch", "Pi switched to a different session")
             rows = [model_row(key, m.get("name") or key, LEVELS if m.get("reasoning") else (),
                               state.get("thinkingLevel")) for m in models if (key := _model_key(m))]
             with self.lock:
+                rpc.session_path = path
                 if rows: self.model_cache = model_catalog(rows, _model_key(state.get("model")))
             return rpc, True
         except Exception:
@@ -248,7 +246,8 @@ class PiRpcAdapter(LocalAdapter):
                 self._cancel(tid, run)
                 self._finish(tid, run, exc)
                 if fresh:
-                    run["rpc"].close()
+                    if self.sessions.get(tid) is run["rpc"]: del self.sessions[tid]
+                    stale = [run["rpc"], *self._sweep()]
                 else: stale = self._mark_idle(tid, run["rpc"])
             for old in stale: old.close()
 
@@ -301,9 +300,9 @@ class PiRpcAdapter(LocalAdapter):
         with self.lock:
             if self.active.get(tid) is not run: return
             row = self.rows[tid]
-            if isinstance(path, str) and Path(path).is_absolute(): row["native"] = path
+            if saved := (path if isinstance(path, str) and Path(path).is_absolute() else None): row["native"] = saved
             self._finish(tid, run, error)
-            stale = self._mark_idle(tid, run["rpc"], row)
+            stale = self._mark_idle(tid, run["rpc"], confirmed=True, path=saved)
         for old in stale: old.close()
 
     def _lost(self, tid, rpc, error):

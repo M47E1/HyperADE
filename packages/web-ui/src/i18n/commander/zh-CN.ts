@@ -326,6 +326,7 @@ export default {
   "raceCompareFiles": "{count} 个文件",
   "raceCompareOpenFull": "查看完整 Diff",
   "raceCompareRefresh": "刷新",
+  "raceCompareWorkspacePending": "尚未确认该并行子工作树的工作区。",
   "raceMerge": "合并胜出",
   "raceMergeSourceDirty": "胜出工作树存在未提交改动，请先审阅并提交后再合并。",
   "raceNothingToMerge": "该分支没有可合并的新提交。",
