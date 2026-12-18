@@ -192,6 +192,10 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
              allow_drop_share=False, borrowed=False):
+    # Even an embedded app can also serve a paired peer. No transport route
+    # (including the generic in-process proxy) grants terminal access.
+    if parts[:1] == ["terminals"]:
+        raise AdapterError(403, "forbidden", "Terminals require the local desktop")
     remote = remote_peer is not None
 
     def drop_reply(status, receipt):

@@ -1,0 +1,432 @@
+"""Terminal protocol, bounded pumps and real local console lifecycle."""
+
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Lock, Thread
+from time import monotonic, sleep
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base.workspaces import WorkspaceCatalog
+from hyperade_drop import is_plain_local
+from hyperade_node_agent import NodeApp, terminal as term
+from hyperade_protocol import encode_json
+
+
+def workspace(case):
+    tmp = TemporaryDirectory()
+    case.addCleanup(tmp.cleanup)
+    path = Path(tmp.name).resolve()
+    if os.name == "nt" and not is_plain_local(path):
+        # Some restricted tokens cannot pin the parents of the user temp
+        # directory. The tests only need a cwd; never write into it.
+        path = Path(os.environ["SystemRoot"]) / "System32"
+    case.assertTrue(is_plain_local(path))
+    return path
+
+
+def unpack(frame):
+    event, data, *_ = frame.split(b"\n")
+    return event[7:].decode(), json.loads(data[6:])
+
+
+def input_body(data):
+    return encode_json({"data_b64": base64.b64encode(data).decode()})
+
+
+class ByteRingTests(unittest.TestCase):
+    def test_wrap_and_both_cursor_drifts(self):
+        ring = term.ByteRing(8)
+        ring.append(b"abcdef")
+        ring.append(b"ghijk")
+        self.assertEqual((ring.start_offset, ring.end_offset), (3, 11))
+        for offset in (0, 2, 3, 12, 10**19):
+            self.assertEqual(ring.read(offset), (3, b"defghijk"))
+        self.assertEqual(ring.read(8), (8, b"ijk"))
+        self.assertEqual(ring.read(11), (11, b""))
+        ring.append(bytes(range(20)))
+        self.assertEqual(ring.read(0), (23, bytes(range(12, 20))))
+        self.assertEqual(len(ring._buf), 8)
+
+
+class PausedBackend:
+    def __init__(self, *_):
+        self.reading, self.writing, self.release = Event(), Event(), Event()
+        self.written = bytearray()
+
+    def read(self):
+        self.reading.wait()
+        return b""
+
+    def write(self, data):
+        self.writing.set()
+        self.release.wait()
+        self.written.extend(data[:101])
+        return min(len(data), 101)
+
+    def exited(self):
+        return False
+
+    def terminate(self):
+        self.release.set()
+        self.reading.set()
+        return 7
+
+    def close(self):
+        pass
+
+    close_input = close_output = close_console = close
+
+
+class TerminalTests(unittest.TestCase):
+    def setUp(self):
+        self.root = workspace(self)
+        self.catalog = WorkspaceCatalog(lambda p: {"id": "fixture", "path": p})
+        self.catalog.register(self.root, is_plain_local)
+        self.adapter = SimpleNamespace(register_workspace=self.catalog.register,
+                                       list_workspaces=Mock(side_effect=AssertionError("history discovery")))
+        # Only the in-memory catalog and shutdown hooks are needed; no keys,
+        # adapter discovery, Drop store or node state on disk.
+        self.app = NodeApp.__new__(NodeApp)
+        self.app._adapters, self.app._retired = {"one": self.adapter}, set()
+        self.app._lock, self.app._closed, self.app._closing = Lock(), Event(), Event()
+        self.app.events = Mock()
+        self.app.extensions = self.app._drops = self.app._probe_thread = None
+        self.adapter.close = Mock()
+        self.now = 0
+        self.manager = self.app.terminals = term.TerminalManager(
+            self.app._terminal_workspace, idle_timeout=10, clock=lambda: self.now)
+        self.addCleanup(self.manager.close)
+        fake = patch.object(term, "_spawn", side_effect=PausedBackend)
+        self.spawn = fake.start()
+        self.addCleanup(fake.stop)
+
+    def check_error(self, status, operation, *args):
+        with self.assertRaises(AdapterError) as exc:
+            operation(*args)
+        self.assertEqual(exc.exception.status, status)
+        return exc.exception.code
+
+    def create(self):
+        return self.manager.create("fixture")["terminal_id"]
+
+    def test_workspace_must_be_live_exact_and_unique_across_catalogs(self):
+        for bad in ("", None, 12, str(self.root), "other"):
+            self.check_error(404, self.manager.create, bad)
+        self.app._retired.add("one")
+        self.check_error(404, self.create)
+        self.app._retired.clear()
+        self.app._adapters["two"] = SimpleNamespace(list_workspaces=lambda: [
+            {"id": "fixture", "path": str(self.root.parent)}])
+        self.check_error(404, self.create)
+        self.app._adapters.pop("two")
+        self.catalog.unregister(self.root)
+        self.check_error(404, self.create)
+        self.catalog.register(self.root / "nonexistent-test-worktree", lambda _: True)
+        self.check_error(404, self.create)
+        self.spawn.assert_not_called()
+        self.adapter.list_workspaces.assert_not_called()
+
+    def test_schema_and_input_limits(self):
+        request = self.manager.request
+        for args in ({"cols": 19}, {"cols": 301}, {"rows": 4}, {"rows": 101}, {"rows": 7.0},
+                     {"rows": None}, {"cols": True}, {"cwd": "."}, {"command": "other"}):
+            self.check_error(400, request, "POST", None, None, {}, encode_json(dict(workspace_id="fixture", **args)))
+        self.check_error(413, request, "POST", None, None, {}, b" " * 4097)
+        self.spawn.assert_not_called()
+        tid = self.create()
+        for args in ({"cols": 80}, {"rows": 0, "cols": 80}, {"rows": 10, "cols": "20"},
+                     {"rows": 100, "cols": 300, "extra": 1}):
+            self.check_error(400, request, "POST", tid, "resize", {}, encode_json(args))
+        for value in ("!!", "eA", "eA==\n", "aGk==", "AB==", 42, None):
+            self.check_error(400, request, "POST", tid, "input", {}, encode_json({"data_b64": value}))
+        self.check_error(413, request, "POST", tid, "input", {}, input_body(b"a" * 16385))
+        self.check_error(400, request, "POST", tid, "input", {}, b'{"data_b64":"aGk=","extra":0}')
+        self.check_error(400, request, "DELETE", tid, None, {}, b"{}")
+        self.assertEqual(request("POST", tid, "input", {}, input_body(b"a" * 16384))[0], 200)
+
+    def test_ordered_partial_writes_backpressure_and_idle_shutdown(self):
+        tid = self.create()
+        session = self.manager.get(tid)
+        backend = session.backend
+        session.send(b"A" * 512)
+        self.assertTrue(backend.writing.wait(2))
+        self.now = 9
+        for i in range(term.MAX_PENDING):
+            session.send(bytes([i]))
+        self.check_error(409, session.send, b"x")
+        backend.release.set()
+        deadline = monotonic() + 2
+        while len(backend.written) < 512 + term.MAX_PENDING and monotonic() < deadline:
+            sleep(0.01)
+        self.assertEqual(backend.written, b"A" * 512 + bytes(range(term.MAX_PENDING)))
+        self.now = 11
+        self.assertFalse(session.done.wait(0.2))
+        self.now = 19
+        self.assertTrue(session.done.wait(2))
+        self.check_error(410, session.send, b"x")
+        self.check_error(410, session.resize, 30, 10)
+        self.assertEqual(unpack(next(session.stream(0, lambda: False))), ("exit", {"code": 7, "offset": 0}))
+
+    def test_limit_includes_concurrent_start_and_close_waits_for_it(self):
+        for _ in range(3):
+            self.create()
+        starting, release = Event(), Event()
+
+        def slow(*args):
+            starting.set()
+            release.wait(3)
+            return PausedBackend()
+
+        self.spawn.side_effect = slow
+        with ThreadPoolExecutor(2) as pool:
+            creation = pool.submit(self.create)
+            self.assertTrue(starting.wait(2))
+            self.assertEqual(self.check_error(409, self.create), "terminal_limit_reached")
+            closing = pool.submit(self.app.close)
+            self.assertTrue(self.app._closed.wait(1))
+            self.assertFalse(closing.done())
+            release.set()
+            self.check_error(503, creation.result, 2)
+            closing.result(2)
+        self.assertFalse(self.manager._sessions)
+        self.check_error(503, self.create)
+
+    def test_four_live_limit_reuses_only_an_exited_slot(self):
+        ids = [self.create() for _ in range(4)]
+        self.assertEqual(self.check_error(409, self.create), "terminal_limit_reached")
+        self.manager.get(ids[1]).close()
+        self.assertNotIn(self.create(), ids)
+        self.check_error(404, self.manager.get, ids[1])
+        for tid in (ids[0], ids[2], ids[3]):
+            self.assertFalse(self.manager.get(tid).stop.is_set())
+
+    def test_overwritten_subscriber_and_future_offset_reset_to_oldest(self):
+        tid = self.create()
+        session = self.manager.get(tid)
+        payload = bytes(range(256)) * 1025
+        with session._cv:
+            session.ring.append(payload)
+        for cursor in ("0", str(len(payload) + 1)):
+            stream = self.manager.request("GET", tid, "stream", {"since": cursor}, b"")
+            self.assertEqual(unpack(next(stream)), ("dropped", {"offset": 256}))
+            name, chunk = unpack(next(stream))
+            self.assertEqual(name, "data")
+            self.assertEqual(chunk["offset"], 256 + 16384)
+            self.assertEqual(base64.b64decode(chunk["data_b64"]), payload[256:256 + 16384])
+            stream.close()
+        self.app.close()
+        self.app.events.publish.assert_not_called()
+
+
+@unittest.skipUnless(os.name == "nt", "Win32 API")
+class ConPTYStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.manager = term.TerminalManager(lambda _: self.path)
+        self.addCleanup(self.manager.close)
+        self.path = workspace(self)
+
+    def test_unsupported_does_not_consume_slot(self):
+        for fn in (None, Mock(return_value=-2147467263), Mock(return_value=0x80070032)):
+            with patch.object(term, "_create_pty", fn), self.assertRaises(AdapterError) as exc:
+                self.manager.create("fixture")
+            self.assertEqual((exc.exception.status, exc.exception.code), (501, "unsupported"))
+        self.assertEqual(self.manager._starting, 0)
+        self.assertFalse(self.manager._sessions)
+
+    def test_job_failure_kills_suspended_child_without_resume(self):
+        with (patch.object(term._winjob, "_assign", return_value=0),
+              patch.object(term._winjob, "_resume") as resume,
+              patch.object(term, "_terminate", wraps=term._terminate) as kill,
+              patch.object(term, "_close_pty", wraps=term._close_pty) as close,
+              self.assertRaises(OSError)):
+            self.manager.create("fixture")
+        resume.assert_not_called()
+        kill.assert_called_once()
+        close.assert_called_once()
+
+
+class RealTerminalTests(unittest.TestCase):
+    def setUp(self):
+        self.root = workspace(self)
+        self.catalog = WorkspaceCatalog(lambda p: {"id": "fixture", "path": p})
+        self.catalog.register(self.root, is_plain_local)
+        adapter = SimpleNamespace(register_workspace=self.catalog.register)
+        self.manager = term.TerminalManager(lambda wid: term.registered_workspace([adapter], wid))
+        self.addCleanup(self.shutdown)
+        with patch.dict(os.environ, SHELL="/bin/sh", HYPERADE_TEST_SECRET="not-for-child"):
+            status, _, raw = self.manager.request("POST", None, None, {}, b'{"workspace_id":"fixture","cols":160}')
+        self.assertEqual(status, 201)
+        result = json.loads(raw)
+        self.assertEqual(result.keys(), {"terminal_id", "cwd_name", "rows", "cols", "created_at"})
+        self.assertEqual(result["cwd_name"], self.root.name)
+        self.tid = result["terminal_id"]
+        self.assertRegex(self.tid, r"^term-[a-f0-9]{32}$")
+        self.session = self.manager.get(self.tid)
+        self.shell_exited = self.observe(self.session.backend.pid)
+
+    def shutdown(self):
+        worker = Thread(target=self.manager.close, daemon=True)
+        worker.start()
+        worker.join(6)
+        self.assertFalse(worker.is_alive(), "terminal shutdown stalled")
+
+    def observe(self, pid):
+        if os.name == "nt":
+            open_process = term._api("OpenProcess", term._H, term._D, term.w.BOOL, term._D)
+            handle = open_process(0x100000, False, pid)  # SYNCHRONIZE
+            self.assertTrue(handle)
+            self.addCleanup(term._close, handle)
+            return lambda: term._wait(handle, 3000) == 0
+
+        def exited():
+            deadline = monotonic() + 3
+            while monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return True
+                sleep(0.02)
+            return False
+        return exited
+
+    def send(self, data):
+        self.assertEqual(self.manager.request("POST", self.tid, "input", {}, input_body(data))[0], 200)
+
+    def run_python(self, code):
+        exe = f'"{sys.executable}"' if os.name == "nt" else shlex.quote(sys.executable)
+        self.send(f'{exe} -I -B -S -c "{code}"\r'.encode())
+
+    def stream(self, offset=0):
+        return self.manager.request("GET", self.tid, "stream", {"since": str(offset)}, b"")
+
+    def until(self, pattern, offset=0, timeout=10):
+        stream = self.stream(offset)
+        deadline, data = monotonic() + timeout, bytearray()
+        try:
+            for frame in stream:
+                if monotonic() >= deadline:
+                    break
+                if frame.startswith(b":"):
+                    continue
+                kind, row = unpack(frame)
+                if kind == "exit":
+                    break
+                if kind == "dropped":
+                    offset = row["offset"]
+                    data.clear()
+                    continue
+                block = base64.b64decode(row["data_b64"], validate=True)
+                self.assertLessEqual(len(block), 16384)
+                offset += len(block)
+                self.assertEqual(row["offset"], offset)
+                data.extend(block)
+                if found := re.search(pattern, data):
+                    return found, offset
+                del data[:-2048]
+        finally:
+            stream.close()
+        self.fail("expected terminal marker missing")
+
+    def test_resize_ctrl_c_reconnect_and_exit(self):
+        self.assertEqual(self.manager.request("POST", self.tid, "resize", {}, b'{"cols":150,"rows":37}')[0], 200)
+        # A test runner may itself ignore Ctrl+C; opt this foreground child
+        # into receiving it, without changing the host's control handler.
+        signals = ("import ctypes; ctypes.windll.kernel32.SetConsoleCtrlHandler(None,False); "
+                   if os.name == "nt" else "")
+        self.run_python(signals + "import os,time; assert 'HYPERADE_TEST_SECRET' not in os.environ; "
+                        "print('READY',os.getpid(),*os.get_terminal_size(),flush=True); "
+                        "[time.sleep(.05) for i in range(600)]")
+        pid, offset = self.until(rb"READY (\d+) 150 37")
+        child_exited = self.observe(int(pid[1]))
+        self.send(b"\x03")
+        self.assertTrue(child_exited())
+        self.run_python("print('RESUMED'+str(42))")
+        _, offset = self.until(b"RESUMED42", offset)
+        self.send(b"exit 17\r")
+        self.assertTrue(self.session.done.wait(5))
+        self.assertTrue(self.shell_exited())
+        kind, row = unpack(list(self.stream(offset))[-1])
+        self.assertEqual((kind, row), ("exit", {"code": 17, "offset": self.session.ring.end_offset}))
+
+    def test_large_unterminated_output_without_subscriber_then_replay(self):
+        self.run_python("import sys,time; [(sys.stdout.write('ABEF'*512),sys.stdout.flush(),time.sleep(.01)) "
+                        "for i in range(240)]; print('FINISHED'+str(7))")
+        deadline = monotonic() + 12
+        while self.session.ring.start_offset == 0 and monotonic() < deadline:
+            sleep(0.02)
+        self.assertGreater(self.session.ring.start_offset, 0)
+        stream = self.stream()
+        kind, row = unpack(next(stream))
+        self.assertEqual(kind, "dropped")
+        self.assertGreater(row["offset"], 0)
+        stream.close()
+        self.until(b"FINISHED7", row["offset"])
+        with self.session._cv:
+            self.assertEqual(self.session.ring.end_offset - self.session.ring.start_offset, 256 * 1024)
+
+    def test_delete_with_full_output_pipe_reaps_child_and_shell(self):
+        backend = self.session.backend
+        read, close = backend.read, backend.close_console
+        paused, drain, closing = Event(), Event(), Event()
+
+        def slow_reader():
+            data = read()
+            if b"ZQ" * 32 in data:
+                paused.set()
+                drain.wait(5)
+            return data
+
+        def closing_console():
+            closing.set()
+            close()
+
+        self.run_python("import os,sys,time; print('CHILD',os.getpid(),flush=True); input(); "
+                        "[sys.stdout.write('ZQ'*8192) for i in range(8192)]")
+        pid, _ = self.until(rb"CHILD (\d+)")
+        child_exited = self.observe(int(pid[1]))
+        with patch.object(backend, "read", slow_reader), patch.object(backend, "close_console", closing_console):
+            self.send(b"\r")
+            self.assertTrue(paused.wait(3))
+            sleep(0.15)  # The real producer outruns the paused OS pipe.
+            self.assertFalse(backend.exited())
+            if os.name == "nt":
+                peek = term._api("PeekNamedPipe", term.w.BOOL, term._H, term._P, term._D, term._P, term._P, term._P)
+                info = term._api("GetNamedPipeInfo", term.w.BOOL, term._H, term._P, term._P, term._P, term._P)
+                capacity, available = term._D(), term._D()
+                self.assertTrue(info(backend._out, None, None, term.c.byref(capacity), None))
+                self.assertTrue(peek(backend._out, None, 0, None, term.c.byref(available), None))
+                self.assertGreater(capacity.value, 0)
+                self.assertGreaterEqual(available.value, capacity.value)
+            result = []
+            worker = Thread(target=lambda: result.append(self.manager.request("DELETE", self.tid, None, {}, b"")),
+                            daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(closing.wait(3))
+            finally:
+                drain.set()
+            worker.join(4)
+            self.assertFalse(worker.is_alive(), "console close deadlocked on output")
+            self.assertEqual(result[0][0], 200)
+        self.assertTrue(self.shell_exited())
+        self.assertTrue(child_exited())
+        self.assertFalse(self.session._reader.is_alive())
+        self.assertFalse(self.session._writer.is_alive())
+
+    def test_close_reaps_active_process_tree(self):
+        self.run_python("import os,time; print('CHILD',os.getpid(),flush=True); time.sleep(60)")
+        pid, _ = self.until(rb"CHILD (\d+)")
+        child_exited = self.observe(int(pid[1]))
+        self.shutdown()
+        self.assertTrue(self.shell_exited())
+        self.assertTrue(child_exited())

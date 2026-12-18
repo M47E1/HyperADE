@@ -82,6 +82,9 @@ _ROUTE = re.compile(
     r"ext/[^/]+/[^?]+))"
 )
 WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
+TERMINAL_ROUTE = re.compile(_NODE + r"/terminals(?:/([^/]+)(?:/(stream|input|resize))?)?")
+TERMINAL_HEADERS = {"Content-Type": "text/event-stream", "Cache-Control": "no-store",
+                    "Connection": "close", "X-Accel-Buffering": "no"}
 OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
 OUTBOX_NOTIFY = re.compile(_NODE + r"/drop/outbox/([0-9a-f]{32})/notify")
 THREAD_EXPORT = re.compile(_NODE + r"/agents/[^/]+/threads/[^/]+/export")
@@ -1969,6 +1972,30 @@ class Gateway(SetupOnboarding):
             raise AdapterError(502, "invalid_node_response", "Invalid Drop handoff media result") from None
         return reply(dict(mode=plan["mode"], source_node_id=source_id, target_node_id=target_id,
                           media_id=key, name=filename, size=saved_size, mime=mime), 201)
+
+    def terminal_node(self, node_id):
+        with self.lock:
+            if (not self.demo_mode and node_id == self.local_id
+                    and isinstance(self.local, EmbeddedNode) and self.local.node_id == node_id):
+                return self.local
+        return None
+
+    def terminal_request(self, node, route, method, query, body, epoch, listener):
+        def stopped():
+            return (self.closed.is_set() or listener.listener_closed.is_set() or self.demo_mode
+                    or self._primary is not listener or self.mode_epoch() != epoch or self.local is not node)
+
+        # Validate again after reading the body. Only opening a cursor is in
+        # the write scope; socket writes and stream waits never hold it.
+        try:
+            with self.write_scope(expected_epoch=epoch):
+                if node is None or self.terminal_node(route[1]) is not node or stopped():
+                    raise AdapterError(403, "forbidden", "Local terminal unavailable")
+                return node.app.terminals.request(method, route[2], route[3], extension_query(query), body, stopped)
+        except AdapterError as exc:
+            if exc.code == "demo_mode_changed":
+                raise AdapterError(403, "forbidden", "Mode changed") from None
+            raise
 
     def route_node(self, method, path, query):
         checkpoint = CHECKPOINT_ROUTE.fullmatch(path)

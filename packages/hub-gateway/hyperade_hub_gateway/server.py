@@ -52,7 +52,7 @@ from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, IN
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
 from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, FILES_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
-                      THREAD_EXPORT, THREAD_SECOND_LOOK, WORKTREE_DELETE)
+                      TERMINAL_HEADERS, TERMINAL_ROUTE, THREAD_EXPORT, THREAD_SECOND_LOOK, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
@@ -519,7 +519,10 @@ class Handler(BaseHTTPRequestHandler):
                     with suppress(OSError, ValueError, DropError):
                         self._body(max(APPROVAL_LIMIT, 16384))
                 return self._deny(405, "method_not_allowed")
+            terminal = TERMINAL_ROUTE.fullmatch(path)
             if self.command != "POST" and content_length:
+                if terminal:
+                    self._drain_reject()
                 return self._deny(400, "invalid_request")
             if ephemeral_only:
                 if path in REVERSE_ROUTES:
@@ -534,6 +537,7 @@ class Handler(BaseHTTPRequestHandler):
             ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
+                or (terminal and terminal[2] and not terminal[3])
                 or EXTENSION_DELETE.fullmatch(self.path) or _PUSH_DELETE.fullmatch(self.path) or ssh
             ):
                 return self._deny(405, "method_not_allowed")
@@ -558,6 +562,10 @@ class Handler(BaseHTTPRequestHandler):
             if made and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()
                          or self._one("Authorization")):
                 self._drain_reject()
+                return self._deny(403, "forbidden")
+            if terminal and (tunnel or srv.borrowed or srv is not hub._primary or peer is None
+                             or not self._primary_local(peer) or self._mobile() or "Authorization" in self.headers):
+                self._drain_reject(DEFAULT_MAX_JSON_BYTES)
                 return self._deny(403, "forbidden")
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
                 return self._deny(403, "forbidden")
@@ -662,7 +670,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
             elif not tunnel and not self._owner(peer, token):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
-                    if sl_match or composer:
+                    if sl_match or composer or terminal:
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
@@ -674,6 +682,25 @@ class Handler(BaseHTTPRequestHandler):
                     self._drain_reject()
                     return self._deny(400, "invalid_request")
                 return self._send(handle_made(self, hub, made, epoch=epoch))
+            if terminal:
+                if scoped is not None or (node := hub.terminal_node(terminal[1])) is None:
+                    self._drain_reject(DEFAULT_MAX_JSON_BYTES)
+                    return self._deny(403, "forbidden")
+                if self.command == "POST":
+                    self._require_json()
+                body = self._body(32768 if terminal[3] == "input" else 4096)
+                result = hub.terminal_request(node, terminal, self.command, url.query, body, epoch, srv)
+                if self.command != "GET":
+                    return self._send(result)
+                self.close_connection = True
+                with suppress(OSError):
+                    self.connection.settimeout(2)
+                    self.send_response(200)
+                    for key, value in TERMINAL_HEADERS.items():
+                        self.send_header(key, value)
+                    self.end_headers()
+                    self.wfile.writelines(result)
+                return
             if open_body is not None:
                 return self._open_workspace(open_body, epoch=epoch)
             restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)

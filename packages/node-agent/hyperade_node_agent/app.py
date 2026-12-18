@@ -39,6 +39,7 @@ from .extensions import NodeExtensions
 from .plugins import PluginRegistry
 from .routes import dispatch, split_target
 from .storage import create_workspace, resolve_media
+from .terminal import TerminalManager, registered_workspace
 
 MAX_MEDIA = 25 << 20
 MAX_MEDIA_TOTAL, MAX_MEDIA_FILES = 128 << 20, 64
@@ -307,6 +308,7 @@ class NodeApp(AgentManagement):
         self._probe_locks = WeakValueDictionary()
         self._probe_generation, self._probe_thread = 0, None
         self._managed_custom, self._retired = {}, set()
+        self.terminals = TerminalManager(self._terminal_workspace)
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
         self._receipts, self._pending = {}, {}
         self._checkpoint_lock = Lock()
@@ -721,6 +723,13 @@ class NodeApp(AgentManagement):
 
         _, root = self._git_workspace(adapter_id, workspace_id)
         return suggest_files(root, q, limit)
+
+    def _terminal_workspace(self, workspace_id):
+        with self._lock:
+            if self._is_closing():
+                raise AdapterError(503, "closing", "Node is closing")
+            adapters = [a for aid, a in self._adapters.items() if aid not in self._retired]
+        return registered_workspace(adapters, workspace_id)
 
     def _git_workspace(self, adapter_id, workspace_id, *, use_default=False, by_path=False):
         if not workspace_id and not use_default:
@@ -1299,6 +1308,8 @@ class NodeApp(AgentManagement):
             adapters = tuple(self._adapters.values())
             worker = self._probe_thread
         self.events.close()
+        if terminals := getattr(self, "terminals", None):
+            terminals.close()
         if self.extensions is not None:
             self.extensions.close()
         if self._drops is not None:
