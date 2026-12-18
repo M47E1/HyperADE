@@ -83,10 +83,19 @@ class DshTests(AdapterContractMixin, unittest.TestCase):
         return adapter, tid, done
 
     def test_empty_or_malformed_output_is_not_a_successful_turn(self):
-        for output in (b"", b" \r\n", b'{"type":"final",\n', b'{"type":"text","text":"partial"}\n'):
+        for output in (b"", b" \r\n", b'{"type":"final",\n', b'{"type":"text","text":"partial"}\n',
+                       b'{"type":"final"}', b'{"type":"final","text":42}', b'{"type":"completed","text":"   "}',
+                       b'{"type":"delta","text":"hi"}\n{"type":"final","text":42}'):
             with self.subTest(output=output):
                 _, _, done = self._run_output(output)
                 self.assertEqual((done.type, done.payload.get("code")), ("turn.failed", "protocol_error"))
+
+    def test_empty_terminal_preserves_delta_text(self):
+        for terminal in (b'{"type":"completed","text":"   "}', b'{"type":"final"}', b'{"type":"final","text":null}'):
+            with self.subTest(terminal=terminal):
+                adapter, tid, done = self._run_output(b'{"type":"delta","text":"hi"}\n' + terminal)
+                self.assertEqual(done.type, "turn.completed")
+                self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], "hi")
 
     def test_malformed_prefix_does_not_hide_a_valid_reply(self):
         adapter, tid, done = self._run_output(b'{"type":\n{"tag":"completed","session_id":"valid","content":"Answer"}\n')

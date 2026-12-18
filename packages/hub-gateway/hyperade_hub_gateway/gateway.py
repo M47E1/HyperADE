@@ -1268,6 +1268,8 @@ class Gateway(SetupOnboarding):
                 return None, ""
             if isinstance(node, RemoteNode) and suffix.endswith("/probe"):
                 aid = suffix.split("/")[2]
+                if node.allowlist is not None and aid not in node.allowlist:
+                    return None, ""
                 if aid not in ADAPTER_IDS and aid not in node.adapters:
                     return None, ""
             return node, PREFIX + suffix

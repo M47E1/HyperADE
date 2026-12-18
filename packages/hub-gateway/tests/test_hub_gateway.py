@@ -1180,6 +1180,23 @@ class RemoteTests(unittest.TestCase):
             finally:
                 hub.close()
 
+    def test_remote_probe_respects_explicit_adapter_allowlist(self):
+        from hyperade_protocol import ADAPTER_IDS
+
+        seed, key = generate_keypair()
+        hub = Gateway.__new__(Gateway)
+        hub.demo_mode, hub.local_id = False, "local"
+        for configured, aid, allowed in ((["codex", "dsh"], "goose", False), (["codex", "dsh"], "codex", True),
+                                         (list(ADAPTER_IDS), "goose", True)):
+            with self.subTest(configured=configured, aid=aid):
+                row = {"id": "desk", "public_key": format_public_key(key), "adapters": configured}
+                client = RemoteNode(row, hub.local_id, seed)
+                self.addCleanup(client.close)
+                hub.remote = {"desk": client}
+                suffix = f"/agents/{aid}/probe"
+                self.assertEqual(hub.route_node("POST", "/api/nodes/desk" + suffix, ""),
+                                 (client, PREFIX + suffix) if allowed else (None, ""))
+
     def test_default_registry_lists_discover_builtin_and_custom_adapters(self):
         from hyperade_protocol import ADAPTER_IDS
 

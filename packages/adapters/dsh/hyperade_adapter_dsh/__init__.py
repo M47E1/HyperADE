@@ -147,6 +147,7 @@ class DshAdapter(LocalAdapter):
 
     def _read(self, tid, run, row):
         proc, plain, terminal, json_mode = run["proc"], bytearray(), None, False
+        saw_terminal = invalid_terminal_text = False
         drained = Event()
 
         def reap():
@@ -180,7 +181,11 @@ class DshAdapter(LocalAdapter):
                             continue
                         text = frame.get("text", frame.get("delta", frame.get("content", "")))
                         if kind in ("final", "completed"):
-                            terminal = text if isinstance(text, str) else ""
+                            saw_terminal = True
+                            if text is not None and not isinstance(text, str):
+                                invalid_terminal_text = True
+                            elif text and text.strip():
+                                terminal = text
                             if "reason" in frame and (not isinstance(reason := frame["reason"], dict)
                                                       or reason.get("kind") != "completed"):
                                 error = AdapterError(502, "agent_error", "DSH did not complete the turn")
@@ -188,8 +193,12 @@ class DshAdapter(LocalAdapter):
                             self._delta(tid, run, text)
             if proc.wait(timeout=self.timeout):
                 error = error or AdapterError(502, "agent_error", "DSH exited unsuccessfully")
-            if terminal is None and (json_mode or not plain.strip()):
-                error = error or AdapterError(502, "protocol_error", "DSH returned no terminal event or plain answer")
+            if error is None:
+                answer = (terminal or run["text"].strip()) if json_mode else plain.strip()
+                if invalid_terminal_text:
+                    error = AdapterError(502, "protocol_error", "Invalid DSH terminal text")
+                elif not answer or (json_mode and not saw_terminal):
+                    error = AdapterError(502, "protocol_error", "DSH returned no terminal event or answer")
         except AdapterError as exc:
             error = exc
         except (OSError, ValueError, subprocess.TimeoutExpired):
