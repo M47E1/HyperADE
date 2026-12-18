@@ -143,16 +143,52 @@ def _private_file(path):
 
 
 def _migrate_artifact_streams(db):
-    # A route can start with a single slash. Hub sequence preserves each
-    # thread's order even across a rename. Terminal events retire their state.
+    # A route can start with a single slash, or a v6 row may end with "[attachment]"
+    # right before a 32-hex grant fragment. Hub sequence preserves thread order.
     pending = False
+    after_att = set()
+    att_echo = {}
     for seq, raw in db.execute("""SELECT seq, payload_json FROM events WHERE seq >=
-                                  (SELECT min(seq) FROM events WHERE instr(payload_json, '/')) ORDER BY seq"""):
-        if not pending and "/" not in raw:
+                                  (SELECT min(seq) FROM events WHERE instr(payload_json, '/')
+                                   OR instr(payload_json, '[attachment]')) ORDER BY seq"""):
+        if not pending and not after_att and not att_echo and "/" not in raw and "[attachment]" not in raw:
             continue
         event = json.loads(raw)
+        orig_payload = event.get("payload")
         payload = artifacts.clean_payload(db, event)
-        if payload != event.get("payload"):
+        if isinstance(payload, dict):
+            kind = event["type"]
+            tkey = tuple(event.get(k) or "" for k in ("node_id", "adapter_id", "thread_id"))
+            turn = payload.get("turn_id") or payload.get("turnId") or ""
+            turn = turn if isinstance(turn, str) else ""
+            if kind == "thread.updated" and (initial := payload.get("initial_thread_id")):
+                after_att = {(*tkey, *s[3:]) if s[:3] == (*tkey[:2], initial) else s for s in after_att}
+                att_echo = {((*tkey, *s[3:]) if s[:3] == (*tkey[:2], initial) else s): v for s, v in att_echo.items()}
+            if kind in ("turn.started", "turn.completed", "turn.failed", "turn.stopped"):
+                drop = (lambda s: s[:3] == tkey) if (not turn and kind != "turn.started") else (lambda s: s[:3] == tkey and s[3] in (turn, ""))
+                after_att = {s for s in after_att if not drop(s)}
+                att_echo = {s: v for s, v in att_echo.items() if not drop(s)}
+            src = channel = None
+            if kind == "turn.delta":
+                src = payload.get("delta") or payload.get("text")
+                channel = "thinking" if payload.get("sessionUpdate") == "agent_thought_chunk" else "text"
+            elif kind == "turn.block" and isinstance(blk := payload.get("block"), dict):
+                src, channel = blk.get("text"), blk.get("kind")
+            if isinstance(src, str) and src:
+                skey = (*tkey, turn, channel)
+                had = any(s[:3] == tkey and s[4] == channel and (s[3] in (turn, "") or not turn) for s in after_att)
+                if kind == "turn.delta" and (prev := att_echo.pop(skey, None)) and src.startswith(prev[0]):
+                    had = prev[1]
+                cleaned = artifacts.strip_legacy_tail(src) if had else src
+                if cleaned != src:
+                    payload = artifacts._display(payload, src, cleaned)
+                if kind == "turn.block" and had:
+                    att_echo[skey] = (src, had)
+                if cleaned.endswith("[attachment]"):
+                    after_att.add(skey)
+                else:
+                    after_att = {s for s in after_att if not (s[:3] == tkey and s[4] == channel and (s[3] in (turn, "") or not turn))}
+        if payload != orig_payload:
             event["payload"] = payload
             db.execute("UPDATE events SET payload_json=? WHERE seq=?",
                        (json.dumps(event, ensure_ascii=False, separators=(",", ":")), seq))
@@ -163,22 +199,27 @@ def _migrate_artifact_streams(db):
     current = None
     for rowid, thread, turn, kind, body in db.execute("""
             SELECT rowid, thread, turn, kind, body FROM search_fragments
-            WHERE thread IN (SELECT thread FROM search_fragments WHERE instr(body, '/'))
+            WHERE thread IN (SELECT thread FROM search_fragments WHERE instr(body, '/')
+                             OR instr(body, '[attachment]'))
             ORDER BY thread, turn, seq, rowid"""):
         if current != (thread, turn) or kind == "turn.completed":
-            prefix, remaining, echo = "", 0, None
+            prefix, remaining, echo, tail_att = "", 0, None, False
         current = None if kind == "turn.completed" else (thread, turn)
         if kind == "turn.block":
-            echo = body, prefix, remaining
+            echo = body, prefix, remaining, tail_att
         elif echo:
             # The legacy delta repeats the rich block from its original boundary.
             if body.startswith(echo[0]):
-                _, prefix, remaining = echo
+                _, prefix, remaining, tail_att = echo
             echo = None
         safe, prefix, remaining = artifacts.mask_chunk(body, prefix, remaining)
+        if tail_att:
+            safe = artifacts.strip_legacy_tail(safe)
         safe = artifacts.strip_artifacts(safe)
+        tail_att = safe.endswith("[attachment]") and not remaining and not prefix
         if safe != body:
             db.execute("UPDATE search_fragments SET body=? WHERE rowid=?", (safe, rowid))
+    db.execute("UPDATE messages_index SET body=strip_artifacts(body) WHERE instr(body, '[attachment]')")
 
 
 def _migrate(db):

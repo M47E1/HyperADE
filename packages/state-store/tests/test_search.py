@@ -149,6 +149,34 @@ class SearchTests(unittest.TestCase):
                 self.assertNotIn("b" * 16, "\n".join(db.iterdump()))
                 self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment] done")
 
+    def test_v7_scrubs_v6_partially_masked_attachment_grant(self):
+        db = self.legacy_store(6)
+        key = dict(node_id="desk", adapter_id="codex", thread_id="part")
+        grant = "c" * 32
+        with db:
+            db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id, active_turn) VALUES ('desk','codex','part','r')")
+            db.execute("INSERT INTO messages_index(thread, slot, body) VALUES (1, '0', ?)", ("old [attachment]" + grant,))
+            rows = [
+                (1, "turn.delta", "report [attachment]"),
+                (2, "turn.block", grant + " done"),
+                (3, "turn.delta", grant + " done"),
+                (4, "turn.delta", " keep [attachment]"),
+                (5, "turn.delta", "hello"),
+            ]
+            for seq, kind, text in rows:
+                data = dict(block=dict(kind="text", text=text)) if kind == "turn.block" else dict(delta=text)
+                event = dict(key, type=kind, payload=dict(turn_id="r", **data))
+                db.execute("INSERT INTO events(seq, ts, type, payload_json) VALUES (?,0,?,?)", (seq, kind, json.dumps(event)))
+                db.execute("INSERT INTO search_fragments VALUES (1,'r',?,?,?)", (kind, text, seq))
+        with db:
+            _migrate(db)
+            self.assertNotIn(grant, "\n".join(db.iterdump()))
+            self.assertIn("hello", search.query(db, "report")[0]["snippet"])
+            replayed = [json.loads(r["payload_json"])["payload"] for r in events.replay(db, 0)]
+            self.assertEqual(replayed[1]["block"]["text"], " done")
+            self.assertEqual(replayed[2]["delta"], " done")
+            self.assertEqual(replayed[4]["delta"], "hello")
+
     def test_tool_name_and_approval_display_fields_do_not_change_protocol_ids(self):
         db = self.database()
         url = "/api/nodes/desk/artifacts/file/desk_" + "a" * 32

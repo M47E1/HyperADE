@@ -6,7 +6,8 @@ import re
 
 _ROUTE = r'/api/nodes/([^/\s"\\]+)/artifacts/[^/\s"\\]+/'
 _CAP = r"""(?:\[attachment\]|[^\s<>"'\\)\]]+)"""
-_ARTIFACT = re.compile(r'(?i)(?:https?://[^/\s"\\]+)?' + _ROUTE + _CAP)
+_ARTIFACT = re.compile(r'(?i)(?:https?://[^/\s"\\]+)?' + _ROUTE + _CAP + r"|\[attachment\](?:[a-z0-9_-]{0,32}_)?[0-9a-f]{32}")
+_LEGACY_TAIL = re.compile(r"^(?:[a-z0-9_-]{0,32}_)?[0-9a-f]{32}(?![a-z0-9_-])", re.I)
 _STREAM = re.compile(_ROUTE + r"([a-z0-9_-]+|\Z)", re.I)
 _ROOT = "/api/nodes/"
 _PREFIX = re.compile(r"(?:/api/nodes/[\w-]{0,32}(?:/[a-z]{0,9})?(?:/[\w-]{0,16})?|"
@@ -18,7 +19,11 @@ _DISPLAY = {"text", "delta", "content", "body", "prompt", "summary", "message", 
 
 
 def strip_artifacts(text):
-    return _ARTIFACT.sub("[attachment]", text) if "/" in text else text
+    return _ARTIFACT.sub("[attachment]", text) if "/" in text or "[attachment]" in text else text
+
+
+def strip_legacy_tail(text):
+    return _LEGACY_TAIL.sub("", text, count=1)
 
 
 def mask_chunk(text, prefix, remaining):
