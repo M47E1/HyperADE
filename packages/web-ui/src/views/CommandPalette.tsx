@@ -1,3 +1,4 @@
+import { lazy } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { SetupActions } from '../App';
 import type { extensionSlots } from '../extensions';
@@ -9,7 +10,8 @@ import { Modal } from '../ui';
 import type { SwitchProps } from './TopbarTools';
 import './commandPalette.css';
 
-type Command = { label: string; run: () => void; keywords?: string };
+const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
+type Command = { label: string; run: () => void; keywords?: string; keepOpen?: boolean };
 type Props = SwitchProps & { close: () => void; setup?: SetupActions; slots: ReturnType<typeof extensionSlots> };
 
 export function matchCommands(commands: Command[], query: string) {
@@ -30,7 +32,7 @@ export function matchCommands(commands: Command[], query: string) {
 }
 
 export function commandsFor(nodes: KnownNode[], selection: Selection, recent: Thread[], theme: ThemeConfig,
-  { chooseTheme, disabled, setup, slots }: Props, busy = false) {
+  { chooseTheme, disabled, setup, slots }: Props, busy = false, openSearch?: () => void) {
   const commands: Command[] = [];
   const add = (label: string, run: () => void, keywords?: string) => commands.push({ label, run, keywords });
   const open = (next: Selection) => {
@@ -38,6 +40,7 @@ export function commandsFor(nodes: KnownNode[], selection: Selection, recent: Th
     selectCommander(next);
     location.hash = '#commander';
   };
+  if (!busy && openSearch) commands.push({ label: t('globalSearch'), run: openSearch, keepOpen: true });
   if (selection.adapter) {
     if (!busy) add(t('paletteNew'), () => open({ ...selection, thread: '', intent: 'new' }));
     add(t('paletteDiff'), () => open({ ...selection, intent: 'diff' }));
@@ -80,9 +83,11 @@ export function commandsFor(nodes: KnownNode[], selection: Selection, recent: Th
 export default function CommandPalette(props: Props) {
   const nodes = useStore(state => state.nodes);
   const selection = useStore(state => state.selection);
+  const epoch = useStore(state => state.epoch);
   const busy = !!useStore(getCommanderBusy);
   const theme = useStore(state => state.theme);
   const [recent, setRecent] = useState<Thread[]>([]);
+  const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
   const selected = useRef<HTMLButtonElement>(null);
@@ -95,14 +100,15 @@ export default function CommandPalette(props: Props) {
       if (!controller.signal.aborted) setRecent(page.threads.slice(0, 10));
     }).catch(() => {});
     return () => controller.abort();
-  }, [node, adapter]);
-  const results = matchCommands(commandsFor(nodes, selection, recent, theme, props, busy), query);
+  }, [node, adapter, epoch]);
+  const results = matchCommands(commandsFor(nodes, selection, recent, theme, props, busy, () => setSearching(true)), query);
   const active = Math.min(index, results.length - 1);
   useEffect(() => { selected.current?.scrollIntoView({ block: 'nearest' }); }, [active, query]);
   function run(command: Command) {
-    props.close();
+    if (!command.keepOpen) props.close();
     command.run();
   }
+  if (searching) return <GlobalSearchModal key={epoch} close={props.close}/>;
   return <Modal title={t('commandPalette')} close={props.close}>
     <div class="stack command-palette">
       <input autoFocus role="combobox" aria-label={t('paletteSearch')} placeholder={t('paletteSearch')}

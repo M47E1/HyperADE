@@ -2,11 +2,11 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post } from '../api';
-import { createWorktree, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
+import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import { Sparkles, Square, X } from '../icons';
-import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Paperclip, Plus, RefreshCw, Search } from '../IconsExtra';
+import { ArrowLeft, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Network, Paperclip, Plus, RefreshCw, Save, Search } from '../IconsExtra';
 import { Art } from '../Art';
 import { ExtensionHost } from '../extensions';
 import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
@@ -20,6 +20,7 @@ import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
 import { Notice } from '../uiCore';
+import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { DiffSession } from './GitDiffModal';
@@ -31,6 +32,7 @@ const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
 const PairModal = lazy(() => withScope('modals', import('./PairModal')));
 const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
+const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
@@ -182,6 +184,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
+  const [globalSearch, setGlobalSearch] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [redact, setRedact] = useState(true);
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
   const busyForTarget = (state = getState()) => getCommanderBusy(state, target);
   const busy = useStore(busyForTarget);
@@ -284,6 +289,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   useEffect(() => {
     pinned.current = true;
+    setExportOpen(false);
     const pending = primaryReview.current;
     primaryReview.current = undefined;
     const review = pending?.thread === thread && pending.workspace === selection.workspace
@@ -532,6 +538,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (canSend) sendPrompt(draft);
   }
 
+  function exportChat(format: 'markdown' | 'html') {
+    setExportOpen(false);
+    void act('export', () => downloadThread(target, thread, format, redact));
+  }
+
   function sendPrompt(prompt: string, delivered?: () => void, report?: (message: string) => void) {
     if (!isCurrent() || (!running && batch.current?.scope === scope)) return;
     pinned.current = true;
@@ -701,6 +712,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             onClick={() => { const next = !searchOpen; setSearchOpen(next); setSearch(''); if (next) requestAnimationFrame(() => searchInput.current?.focus()); }}>
             {searchOpen ? <X size={16}/> : <Search size={16}/>}
           </button>
+          <button type="button" class="cmd-find" title={t('globalSearch')} aria-label={t('globalSearch')}
+            disabled={!!busy} onClick={() => setGlobalSearch(true)}><Network size={16}/></button>
         </div>
         <div class="cmd-viewbar" role="group" aria-label={t('groupBy')}>
           <button type="button" aria-pressed={!byProject} onClick={() => setByProject(false)}><Clock size={12}/>{t('recent')}</button>
@@ -778,6 +791,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             </select>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
+          {thread && <button type="button" class="cmd-icon-btn" title={t('exportThread')} aria-label={t('exportThread')}
+            disabled={blocked} onClick={() => { setRedact(true); setExportOpen(true); }}><Save size={16}/></button>}
           <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}</span>
         </header>
         <div class="cmd-turns" ref={feed} onScroll={event => {
@@ -922,6 +937,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </form>
     </dialog>
+    {globalSearch && <Suspense fallback={null}><GlobalSearchModal close={() => setGlobalSearch(false)}/></Suspense>}
+    {exportOpen && <Modal title={t('exportThread')} close={() => setExportOpen(false)}>
+      <div class="stack">
+        <label class="row toggle-label"><input type="checkbox" checked={redact}
+          onChange={e => setRedact(e.currentTarget.checked)}/>{t('exportRedact')}</label>
+        <div class="row wrap">
+          <button type="button" disabled={blocked} onClick={() => exportChat('markdown')}>{t('exportMarkdown')}</button>
+          <button type="button" disabled={blocked} onClick={() => exportChat('html')}>{t('exportReplay')}</button>
+        </div>
+      </div>
+    </Modal>}
     {artifact.modal}
   </>;
 }

@@ -1,4 +1,4 @@
-import { agentPath, apiFetch, post, segment, threadPath } from './api';
+import { agentPath, apiFetch, fetchApiResponse, post, segment, threadPath } from './api';
 import { t } from './i18n';
 import { readWorkspaces } from './routeApi';
 import type { AgentTarget, Checkpoint, GitDiffResponse, Workspace } from './types';
@@ -48,3 +48,15 @@ export const readCheckpointDiff = (target: AgentTarget, thread: string, seq: num
   apiFetch<Patch>(`${checkpoint(target, thread, seq)}/diff`, { signal });
 export const restoreCheckpoint = (target: AgentTarget, thread: string, seq: number) =>
   post<{ ok: boolean; seq: number; pre_restore: Checkpoint }>(`${checkpoint(target, thread, seq)}/restore`, {});
+
+export async function downloadThread(target: AgentTarget, thread: string, format: 'markdown' | 'html', redact = true) {
+  const response = await fetchApiResponse(`${threadPath(target, thread)}/export`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ format, redact }),
+  }, `text/${format}`);
+  const link = document.createElement('a');
+  const url = URL.createObjectURL(await response.blob());
+  link.href = url;
+  link.download = format === 'html' ? 'thread.html' : 'thread.md';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

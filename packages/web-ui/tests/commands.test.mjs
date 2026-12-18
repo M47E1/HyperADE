@@ -3,21 +3,28 @@ import { getEventListeners } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
+import { apiUrl, i18n, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
 
 const data = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64');
 const hooks = data(`
-  let index, slots;
-  export function fixture(render) {
+  let index, slots, effects;
+  export function fixture(render, runEffects = false) {
     const state = [];
-    return () => { index = 0; slots = state; return render(); };
+    return () => { index = 0; slots = state; effects = runEffects; return render(); };
   }
   export function useState(initial) {
     const i = index++, state = slots;
     if (!(i in state)) state[i] = initial;
     return [state[i], value => { state[i] = value; }];
   }
-  export const useRef = () => ({}), useEffect = () => {};
+  export const useRef = () => ({});
+  export function useEffect(fn, deps) {
+    if (!effects) return;
+    const i = index++, old = slots[i];
+    if (old && deps.every((d,j) => d === old.deps[j])) return;
+    old?.cleanup?.();
+    slots[i] = { deps, cleanup: fn() };
+  }
 `);
 const { fixture } = await import(hooks);
 const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
@@ -30,7 +37,7 @@ const state = data(`
 `);
 const { store } = await import(state);
 const deps = {
-  ...jsx, 'preact/hooks': hooks, '../types': typesUrl, '../state': state,
+  ...jsx, 'preact/hooks': hooks, 'preact/compat': data('export const lazy = load => load;'), '../types': typesUrl, '../state': state,
   '../ui': data('export const Modal = "dialog";'), '../icons': await moduleUrl('icons.tsx', jsx),
 };
 const { default: CommandPalette, commandsFor, matchCommands } = await import(await moduleUrl(
@@ -335,6 +342,109 @@ test('palette wraps arrow selection, handles empty search and runs Enter or Esca
   key('Enter');
   assert.deepEqual(applied, { preset: 'geek' });
   assert.equal(closed, 2);
+});
+
+test('global search is lazy from both Commander and Ctrl+K, and opens without closing its host', async () => {
+  await i18n.setLocale('en');
+  for (const name of ['CommanderView', 'CommandPalette']) {
+    const src = await readFile(new URL('../src/views/' + name + '.tsx', import.meta.url), 'utf8');
+    assert.match(src, /lazy\(\(\) => import\('\.\/GlobalSearchModal'\)\)/);
+    assert.doesNotMatch(src, /from ['"]\.\/GlobalSearchModal/);
+  }
+  Object.assign(store, { nodes, selection });
+  let closed = 0;
+  const render = fixture(() => CommandPalette({ slots: [], close: () => closed++ }));
+  const input = () => render().props.children.props.children[0].props;
+  input().onInput({ currentTarget: { value: 'global search' } });
+  input().onKeyDown({ key: 'Enter', preventDefault() {} });
+  assert.equal(closed, 0);
+  assert.match(String(render().type), /GlobalSearchModal/);
+  const key = render().key;
+  store.epoch = 1;
+  assert.notEqual(render().key, key);
+  delete store.epoch;
+  render().props.close();
+  assert.equal(closed, 1);
+});
+
+test('global search filters, cancels stale queries, navigates by key or click and requests the chat pane', async ctx => {
+  const { default: Search } = await import(await moduleUrl('views/GlobalSearchModal.tsx',
+    { ...deps, '../api': apiUrl }, source => source.replace("import './commandPalette.css';", '')));
+  await i18n.setLocale('en');
+  Object.assign(store, { nodes, selection });
+  globalThis.location = { origin: 'https://unit.test', hash: '#topology' };
+  ctx.after(() => { delete globalThis.location; delete store.commanderBusy; });
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const results = ['first', 'a/b'].map(thread_id => ({
+    node_id: 'laptop', adapter_id: 'claude-code', thread_id, title: 'Review', snippet: '<example>',
+  }));
+  const fetch = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ results }));
+  let closed = 0;
+  const render = fixture(() => Search({ close: () => closed++ }), true);
+  const controls = () => render().props.children.props.children;
+  const input = () => controls()[0].props;
+  const filter = (i, value) => controls()[1].props.children[i].props.onChange({ currentTarget: { value } });
+  const key = key => input().onKeyDown({ key, preventDefault() {} });
+  const type = value => input().onInput({ currentTarget: { value } });
+  assert.equal(input().maxLength, 256);
+  type('old');
+  render();
+  ctx.mock.timers.tick(200);
+  type('A & B');
+  filter(0, 'laptop');
+  filter(1, 'claude-code');
+  render();
+  assert.ok(fetch.mock.calls[0].arguments[1].signal.aborted);
+  ctx.mock.timers.tick(200);
+  await setImmediate();
+  assert.equal(fetch.mock.calls[1].arguments[0], '/api/search?q=A+%26+B&node_id=laptop&adapter_id=claude-code');
+  const button = controls()[2].props.children[0].props;
+  assert.equal(button.children[2].props.children, '<example>');
+  key('ArrowUp');
+  assert.equal(input()['aria-activedescendant'], 'hit-1');
+  key('ArrowDown');
+  key('ArrowDown');
+  key('Enter');
+  assert.equal(location.hash, '#commander');
+  assert.deepEqual(store.selection, { node: 'laptop', adapter: 'claude-code', workspace: '', thread: 'a/b', intent: 'chat' });
+  store.commanderBusy = 'send';
+  button.onClick();
+  assert.equal(closed, 1);
+  delete store.commanderBusy;
+  button.onClick();
+  assert.equal(store.selection.thread, 'first');
+  type('');
+  key('Enter');
+  assert.equal(closed, 2);
+  key('Escape');
+  assert.equal(closed, 3);
+});
+
+test('export downloads a redacted attachment by default, allows opt-out and revokes both blob URLs', async ctx => {
+  const { downloadThread } = await import(await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl }));
+  globalThis.location = { origin: 'https://unit.test', hash: '#commander' };
+  const clicks = [];
+  globalThis.document = { createElement(tag) {
+    assert.equal(tag, 'a');
+    return { click() { clicks.push([this.download, this.href]); } };
+  } };
+  ctx.after(() => { delete globalThis.location; delete globalThis.document; });
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const fetch = ctx.mock.method(globalThis, 'fetch', async () => new Response('exported'));
+  const revoke = ctx.mock.method(URL, 'revokeObjectURL');
+  await downloadThread(selection, 'nested/chat', 'markdown');
+  await downloadThread(selection, 'nested/chat', 'html', false);
+  for (const [i, format] of ['markdown', 'html'].entries()) {
+    const [url, init] = fetch.mock.calls[i].arguments;
+    assert.equal(url, '/api/nodes/desktop/agents/codex/threads/nested%2Fchat/export');
+    assert.equal(init.method, 'POST');
+    assert.deepEqual(JSON.parse(init.body), { format, redact: i === 0 });
+    assert.equal(clicks[i][0], i ? 'thread.html' : 'thread.md');
+    assert.match(clicks[i][1], /^blob:/);
+  }
+  ctx.mock.timers.tick(1000);
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments[0]), clicks.map(click => click[1]));
+  assert.equal(location.hash, '#commander');
 });
 
 test('usage counts observed turns once, ignores redirects and excludes old or undated events', async ctx => {

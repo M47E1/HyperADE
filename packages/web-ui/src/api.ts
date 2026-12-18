@@ -27,7 +27,7 @@ export function segment(value: string) {
   return encodeURIComponent(value);
 }
 
-async function fetchApiResponse(path: string, init: RequestInit = {}, accept = 'application/json', retry = true): Promise<Response> {
+export async function fetchApiResponse(path: string, init: RequestInit = {}, accept = 'application/json', retry = true): Promise<Response> {
   const url = new URL(path, location.origin);
   if (url.origin !== location.origin || !url.pathname.startsWith('/api/') || url.hash) {
     throw new Error(t('origin'));

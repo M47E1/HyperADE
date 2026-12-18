@@ -27,6 +27,7 @@ from hyperade_loopback_auth import (
 )
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
 from hyperade_ephemeral_worker.worker import API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, endpoint_parts
+from hyperade_ops_dx.export_thread import export_thread
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
@@ -37,7 +38,8 @@ from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
-from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY, WORKTREE_DELETE
+from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
+                      THREAD_EXPORT, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
@@ -69,7 +71,7 @@ def _request_path(raw):
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
                     and parts[6] == "threads"
-                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"]) or CHECKPOINT_ROUTE.fullmatch(raw))
+                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"], ["export"]) or CHECKPOINT_ROUTE.fullmatch(raw))
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])
@@ -431,6 +433,7 @@ class Handler(BaseHTTPRequestHandler):
             git_action = GIT_ACTION_ROUTE.fullmatch(path)
             git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
             open_body = self._body(8192) if path == OPEN_WORKSPACE else None
+            export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
                 return self._deny(403, "forbidden")
@@ -535,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  git_body=git_body,
+                                  git_body=git_body, export_body=export_body,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
@@ -592,7 +595,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
-                  access_exp=None, access_clock=None):
+                  export_body=None, access_exp=None, access_clock=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -650,6 +653,8 @@ class Handler(BaseHTTPRequestHandler):
                                              can_check_update=local_desktop)))
             if path == "/api/tasks":
                 return self._send(reply(hub.list_tasks(extension_query(url.query))))
+            if path == "/api/search":
+                return self._send(reply(hub.search(extension_query(url.query))))
             if path == "/api/extensions":
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):
@@ -740,10 +745,21 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Expected node_id")
             return self._send(hub.unpair_node(args["node_id"]))
         floor = hub.log.floor
-        node, target = hub.route_node(method, url.path, url.query)
+        export = None
+        if export_body is not None:
+            self._require_json()
+            export = object_body(export_body)
+            if (url.query or export.keys() - {"format", "redact"} or export.get("format") not in ("markdown", "html")
+                    or type(export.get("redact", True)) is not bool):
+                raise ValueError("Invalid export options")
+            node, target = hub.route_node("GET", url.path.removesuffix("/export"), "")
+        else:
+            node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
         try:
+            if export:
+                return self._export(parts[3], node, target, **export)
             result = self._forward(parts[3], node, method, target, local_desktop=local_desktop, git_body=git_body)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
@@ -756,10 +772,23 @@ class Handler(BaseHTTPRequestHandler):
                          "adapter_id": "system", "payload": {}}, floor=floor)
         return self._send(result)
 
+    def _export(self, node_id, node, target, format, redact=True):
+        result, detail = self.server.gateway.read_agent(node_id, node, target)
+        if result[0] != 200:
+            return self._send(result)
+        content = export_thread(detail, format, redact).encode()
+        suffix = "md" if format == "markdown" else "html"
+        self._send((200, {"Content-Type": f"text/{format}; charset=utf-8", "Cache-Control": "no-store",
+                          "Content-Disposition": f'attachment; filename="thread.{suffix}"',
+                          "X-Content-Type-Options": "nosniff"}, content))
+
     def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
+        if method == "GET" and re.fullmatch(PREFIX + r"/agents/[^/]+/(workspaces|threads(?:/[^/]+)?)", path):
+            result, _ = self.server.gateway.read_agent(node_id, node, target)
+            return result
         if git_body is not None:
             return node.request(method, target, headers, git_body)
         if path.startswith(PREFIX + "/drop/download/") and (byte_range := self._one("Range")) is not None:

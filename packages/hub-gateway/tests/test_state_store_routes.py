@@ -10,6 +10,7 @@ from time import monotonic, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import urlencode
 
 from hyperade_adapter_base import utc_now
 from hyperade_hub_gateway.gateway import Gateway
@@ -63,6 +64,111 @@ class StateRoutes(unittest.TestCase):
 
     def tasks(self, query=""):
         return self.api("GET", "/api/tasks" + query)["tasks"]
+
+    def search(self, q, **filters):
+        return self.api("GET", "/api/search?" + urlencode(dict(q=q, **filters)))["results"]
+
+    def test_global_search_http_reads_filters_and_literal_queries(self):
+        row = dict(id="chat", title="Beacon", workspace_id="ws")
+        node = Mock(return_value=reply({"threads": [row]}))
+        with self.hub(node):
+            self.api("GET", "/api/search?q=secret", status=401, auth=False)
+            self.api("POST", "/api/search", {}, 404)
+            for query in ("q=" + "a" * 257, "q=x&q=y", "node_id=../x", "adapter_id=a/b", "limit=oops", "extra=x"):
+                self.api("GET", "/api/search?" + query, status=400)
+            self.assertEqual(self.api("GET", "/api/search"), {"results": []})
+            self.api("GET", AGENT + "/threads?cursor=0")
+            self.assertEqual(self.search("Beacon")[0]["thread_id"], "chat")
+            node.return_value = reply([{"id": "ws", "name": "Harbor"}])
+            self.api("GET", AGENT + "/workspaces")
+            self.assertEqual(self.search("Harbor")[0]["title"], "Beacon")
+            node.return_value = reply(dict(row, messages=[dict(role="user", text=f"detail {i}") for i in range(110)]))
+            self.api("GET", AGENT + "/threads/chat")
+            for q in ('"foo OR * (', "NEAR/", "NOT", '"', "(", ")", "col:val", "title:*", "x\0y", "   "):
+                self.assertEqual(self.search(q), [])
+            self.assertEqual(len(self.search("detail")), 30)
+            self.assertEqual(len(self.search("detail", limit=999)), 100)
+            self.assertEqual(len(self.search("detail", limit=-1)), 1)
+            self.assertEqual(len(self.search("detail", node_id="local", adapter_id="codex", limit=2)), 2)
+            self.assertFalse(self.search("detail", adapter_id="other"))
+            self.assertFalse(self.search("detail", node_id="peer"))
+            self.assertEqual(node.call_count, 3)
+
+    def test_search_live_turn_and_index_failure_do_not_interrupt_dispatch(self):
+        node = Mock(return_value=reply({"thread_id": "thread", "turn_id": "one"}))
+        with self.hub(node) as hub:
+            self.api("POST", AGENT + "/turns", {"prompt": "locate the archive"})
+            hub._publish(turn("delta", turn_id="one", delta="identified"), demo=False)
+            self.assertEqual(self.search("archive")[0]["thread_id"], "thread")
+            self.assertEqual(self.search("identified")[0]["adapter_id"], "codex")
+            cursor = hub.log.cursor()
+            with (patch("hyperade_state_store.search.index_event", side_effect=sqlite3.OperationalError("busy")),
+                  self.assertLogs("hyperade_state_store.search", "WARNING")):
+                hub._publish(turn("completed", turn_id="one", text="done"), demo=False)
+                self.assertEqual(self.api("POST", AGENT + "/turns", {"prompt": "again"})["thread_id"], "thread")
+            self.assertEqual(read_events(self.port, f"/api/events?since={cursor}", 1)[0]["type"], "turn.completed")
+            with (patch("hyperade_state_store.search.index_thread", side_effect=sqlite3.OperationalError("busy")),
+                  self.assertLogs("hyperade_state_store.search", "WARNING")):
+                node.return_value = reply({"id": "thread", "messages": []})
+                self.assertEqual(self.api("GET", AGENT + "/threads/thread")["id"], "thread")
+            hub.toggle_demo(True)
+            self.assertFalse(self.search("archive"))
+            hub.toggle_demo(False)
+            self.assertTrue(self.search("archive"))
+
+    def test_same_thread_id_on_paired_node_and_other_adapter(self):
+        detail = dict(id="chat", messages=[{"role": "assistant", "text": "shared term"}])
+        with self.hub(Mock(return_value=reply(detail))) as hub:
+            remote = Mock(spec=RemoteNode, adapters={"claude-code": {"online": True}})
+            remote.request.return_value = reply(detail)
+            hub.remote["desk"] = remote
+            path = "/api/nodes/desk/agents/claude-code/threads/chat"
+            self.api("GET", AGENT + "/threads/chat")
+            self.api("GET", path)
+            self.assertEqual({(r["node_id"], r["adapter_id"]) for r in self.search("shared")},
+                             {("local", "codex"), ("desk", "claude-code")})
+            self.assertEqual(len(self.search("shared", node_id="desk", adapter_id="claude-code")), 1)
+            self.assertFalse(self.search("shared", node_id="desk", adapter_id="codex"))
+            self.api("POST", path.replace("claude-code", "codex") + "/export", {"format": "html"}, 404)
+            self.assertEqual(remote.request.call_count, 1)
+            self.assertEqual(request(self.port, "POST", path + "/export", {"format": "html"})[0], 200)
+            remote.request.assert_called_with("GET", PREFIX + "/agents/claude-code/threads/chat", {}, None)
+
+    def test_export_uses_authorized_thread_read_and_safe_attachment(self):
+        path = AGENT + "/threads/nested%2Fthread/export"
+        node = Mock(return_value=reply({"id": "nested/thread", "title": "Title",
+                                       "messages": [{"role": "user", "text": "sk-test123456"}]}))
+        with self.hub(node):
+            self.api("POST", path, {"format": "html"}, status=401, auth=False)
+            self.api("GET", path, status=404)
+            self.api("POST", path.replace("/local/", "/missing/"), {"format": "html"}, 404)
+            for body in ({}, {"format": "pdf"}, {"format": "html", "redact": 0}, {"format": "html", "extra": 1}):
+                self.api("POST", path, body, 400)
+            node.assert_not_called()
+            status, headers, data = request(self.port, "POST", path, {"format": "markdown"})
+            self.assertEqual(status, 200)
+            node.assert_called_once_with("GET", PREFIX + "/agents/codex/threads/nested%2Fthread", {}, None)
+            self.assertEqual(headers["Content-Disposition"], 'attachment; filename="thread.md"')
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertIn(b"[REDACTED]", data)
+            self.assertNotIn(b"sk-test123456", data)
+            status, headers, data = request(self.port, "POST", path, {"format": "html", "redact": False})
+            self.assertEqual(status, 200)
+            self.assertIn("text/html", headers["Content-Type"])
+            self.assertIn(b"sk-test123456", data)
+            node.return_value = reply({"error": "not_found"}, 404)
+            self.api("POST", path, {"format": "markdown"}, 404)
+
+    def test_demo_export_and_search_do_not_create_real_database(self):
+        path = "/api/nodes/workstation-1/agents/codex/threads/"
+        with self.hub(demo=True):
+            status, _, data = request(self.port, "POST", path + "release-notes/export", {"format": "html"})
+            self.assertEqual(status, 200)
+            self.assertIn(b"Prepare release notes", data)
+            self.api("POST", path + "missing/export", {"format": "html"}, 404)
+            self.api("POST", AGENT + "/threads/real/export", {"format": "html"}, 404)
+            self.assertFalse(self.search("release"))
+            self.assertFalse((self.root / "state.db").exists())
 
     def notifications(self, hub, **settings):
         with patch("hyperade_hub_gateway.notify._save"):

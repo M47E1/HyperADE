@@ -51,6 +51,22 @@ _MIGRATIONS = (
     (
         "ALTER TABLE task_runs ADD COLUMN resolved_ids TEXT NOT NULL DEFAULT '[]'",
     ),
+    (
+        """CREATE TABLE search_workspaces (
+            node_id TEXT, adapter_id TEXT, workspace_id TEXT, name TEXT NOT NULL,
+            PRIMARY KEY(node_id, adapter_id, workspace_id)
+        )""",
+        """CREATE TABLE search_threads (
+            id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, adapter_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', workspace_id TEXT, workspace_name TEXT,
+            active_turn TEXT NOT NULL DEFAULT '',
+            UNIQUE(node_id, adapter_id, thread_id)
+        )""",
+        """CREATE TABLE messages_index (
+            id INTEGER PRIMARY KEY, thread INTEGER NOT NULL REFERENCES search_threads(id) ON DELETE CASCADE,
+            slot TEXT NOT NULL, body TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0, UNIQUE(thread, slot)
+        )""",
+    ),
 )
 
 
@@ -91,6 +107,27 @@ def _migrate(db):
         for statement in statements:
             db.execute(statement)
         db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+    _configure_search(db)
+
+
+def _configure_search(db):
+    # Keep the ordinary table authoritative if a database moves between SQLite builds.
+    available = any(row[0] == "fts5" for row in db.execute("PRAGMA module_list"))
+    installed = db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone()
+    if available == bool(installed):
+        return
+    if not available:
+        for name in ("messages_ai", "messages_ad", "messages_au"):
+            db.execute("DROP TRIGGER " + name)
+        return
+    db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts
+                  USING fts5(body, content='messages_index', content_rowid='id', tokenize='unicode61')""")
+    insert = "INSERT INTO messages_fts(rowid, body) VALUES (new.id, new.body);"
+    delete = "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES ('delete', old.id, old.body);"
+    db.execute(f"CREATE TRIGGER messages_ai AFTER INSERT ON messages_index BEGIN {insert} END")
+    db.execute(f"CREATE TRIGGER messages_ad AFTER DELETE ON messages_index BEGIN {delete} END")
+    db.execute(f"CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages_index BEGIN {delete} {insert} END")
+    db.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
 
 
 class StateStore:

@@ -1,4 +1,7 @@
 .command-palette [role=listbox]{display:grid;gap:3px;max-height:48dvh;overflow:auto}
 .command-palette [role=option]{justify-content:flex-start;text-align:start;overflow-wrap:anywhere;padding:9px 12px;background:transparent}
 .command-palette [role=option]:is(:hover,[aria-selected=true]){background:var(--card);color:var(--accent-ink)}
+.global-search select{min-width:0;flex:1}
+.global-search [role=option]{display:grid;gap:3px;white-space:normal}
+.global-search small{color:var(--muted)}
 :root[data-theme=light] .command-palette [role=option][aria-selected=true]{background:color-mix(in srgb,var(--accent) 10%,var(--card));outline:1px solid var(--hair);outline-offset:-1px}

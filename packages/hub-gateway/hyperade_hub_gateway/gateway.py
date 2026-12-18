@@ -47,7 +47,7 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
-from hyperade_state_store import StateStore, events, tasks
+from hyperade_state_store import StateStore, events, search, tasks
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
 from .access import AccessVerifier
@@ -77,6 +77,7 @@ _ROUTE = re.compile(
 WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
 OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
 OUTBOX_NOTIFY = re.compile(_NODE + r"/drop/outbox/([0-9a-f]{32})/notify")
+THREAD_EXPORT = re.compile(_NODE + r"/agents/[^/]+/threads/[^/]+/export")
 CHECKPOINT_ROUTE = re.compile(
     _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
     r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
@@ -197,6 +198,8 @@ class EventLog:
             self.rows.append((seq, self._prefix(seq), raw[1:], size, local_only))
             self.bytes += size
             self.ready.notify_all()
+            if self.store and not local_only and event.get("thread_id"):
+                search.update(self.store, search.index_event, event, seq)
             return True
 
     def read(self, since, stop, *, deadline=None, clock=time, allow_local=False):
@@ -469,6 +472,42 @@ class Gateway(SetupOnboarding):
                 rows = tasks.list_tasks(db, **filters)
         return {"tasks": [{key: "N/A" if value is None else value for key, value in row.items()} for row in rows]}
 
+    def search(self, filters):
+        q = filters.get("q", "")
+        if filters.keys() - {"q", "node_id", "adapter_id", "limit"} or len(q) > 256:
+            raise ValueError("Invalid search")
+        node, adapter = filters.get("node_id"), filters.get("adapter_id")
+        if node:
+            validate_node_id(node)
+        if adapter:
+            validate_adapter_id(adapter)
+        limit = max(1, min(100, int(filters.get("limit", 30))))
+        with self.lock:
+            if self.demo_mode or not q.strip():
+                return {"results": []}
+            with self.store.transaction() as db:
+                return {"results": search.query(db, q, node_id=node, adapter_id=adapter, limit=limit)}
+
+    def read_agent(self, node_id, node, target):
+        """Read a thread, thread page or workspace list through the authorized Node route."""
+        adapter, resource, *rest = target.partition("?")[0].removeprefix(PREFIX + "/agents/").split("/")
+        since = self.log.cursor()
+        result = node.request("GET", target, {}, None)
+        if result[0] != 200:
+            return result, None
+        data = decode_json(result[2], max_bytes=JSON_LIMIT)
+        with self.lock:
+            if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
+                if rest:
+                    detail = {"id": unquote(rest[0]), **data}
+                    search.update(self.store, search.index_thread, node_id, adapter, detail, since)
+                elif resource == "threads":
+                    search.update(self.store, search.index_list, node_id, adapter, data.get("threads", []))
+                else:
+                    rows = data if isinstance(data, list) else data.get("workspaces", [])
+                    search.update(self.store, search.index_workspaces, node_id, adapter, rows)
+        return result, data
+
     def task_request(self, node_id, node, target, headers, body):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
@@ -502,6 +541,10 @@ class Gateway(SetupOnboarding):
                 except sqlite3.Error:
                     logger.warning("Node command succeeded; retrying its task projection")
                     self._wake_reconciler()
+                if not approval:
+                    event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
+                                 payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
+                    search.update(self.store, search.index_event, event, since)
         return result
 
     def _start_reconciliation(self, pending):
@@ -536,8 +579,8 @@ class Gateway(SetupOnboarding):
             # Paired adapters aren't routable until the authenticated snapshot arrives.
             return node_id not in self.remote
         try:
-            status, _, raw = node.request("GET", target, {}, None)
-            detail = decode_json(raw, max_bytes=JSON_LIMIT) if status == 200 else None
+            result, detail = self.read_agent(node_id, node, target)
+            status = result[0]
         except AdapterError as exc:
             status, detail = exc.status, None
         if status == 404 and not self._adapter_available(node, adapter):
