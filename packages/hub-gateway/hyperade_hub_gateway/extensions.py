@@ -478,7 +478,7 @@ def trust_check(ext_id, path, manifest, state_store, *, explicit=False, fingerpr
     trusted = bool(current and current == pinned)
     enabled = record["enabled"] if record else implicit
     allowed = implicit or (enabled and trusted)
-    meta = dict(enabled=enabled, trusted=trusted, sha256=current, needs_trust_confirmation=not trusted)
+    meta = dict(enabled=enabled, trusted=trusted, managed=managed, sha256=current, needs_trust_confirmation=not trusted)
     if not allowed:
         meta["status"] = "untrusted" if pinned and not trusted else "disabled"
     return allowed, meta

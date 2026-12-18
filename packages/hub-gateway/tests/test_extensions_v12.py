@@ -253,8 +253,8 @@ def register_hub(ctx):
         result = self.api("POST", RELOAD, {})
         for rows in result.values():
             row, = rows
-            self.assertEqual((row["status"], row["trusted"], row["sha256"], row["needs_trust_confirmation"]),
-                             ("untrusted", False, current, True))
+            self.assertEqual((row["status"], row["trusted"], row["managed"], row["sha256"], row["needs_trust_confirmation"]),
+                             ("untrusted", False, True, current, True))
         for payload in (enable, {"enabled": True}):
             self.api("POST", BASE + "/toggle", payload, 409)
         for base in (HUB, NODE):
