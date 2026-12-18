@@ -1,0 +1,57 @@
+# HyperADE
+
+> Local-first war room and multi-device command deck for existing AI coding CLIs (Codex, Claude Code, `agy-acp`, Universal ACP, Pi RPC, DSH). Pure Python 3.10+ stdlib (`dependencies = []`), zero telemetry, zero Docker, zero Electron, and Extension API v1.2.
+
+Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over Tailscale via 1-RTT Ed25519/X25519 and directional HMAC-SHA256. Official demo modules live under `modules/`, are not bundled into the core portable archive or installer, and are installed on demand with SHA-256 verification and explicit owner trust.
+
+## Core Docs
+
+- [README](README.md): Overview, quickstart, Tailscale pairing, standalone packages, and license notes.
+- [Architecture & Security Model](docs/architecture.md): Roles, wire boundaries, local anti-hijack handshake, mesh auth, Drop v2, Artifact Sandbox, and optional Cloudflare Access ingress.
+- [Extension Agent Guide](docs/extension-agent-guide.md): Compact (`<= 4 KiB`) AI-ready contract for `extension.json` (`schema: 1`), 6 UI slots, `config_schema`, `context_provider`, `register_hub(ctx)`, `mount(slot, container, api)`, CSS tokens, and security checklist.
+- [Adapter Guide](docs/adapter-guide.md): Built-in CLI presets, custom ACP configuration, and capability gating.
+- [Install & Packaging](docs/packaging.md): Portable and installer builds, `SHA256SUMS.txt` verification, and offline mirrors.
+- [Mobile Setup](docs/mobile-guide.md): Mobile PWA onboarding via Cloudflare Tunnel + Access or Tailscale.
+
+## Extensions & Modules
+
+- [Official Modules Overview](modules/README.md): Zero-dep/zero-build on-demand modules, planned catalog, and packaging workflow.
+- [Official Modules Registry](modules/registry.json): Machine-readable `schema: 1` module catalog.
+- [Deterministic Module Packager](scripts/build_modules.py): Stdlib packager generating deterministic `hyperade-mod-<id>-<version>.tar.gz` archives and `registry.json` (`--check` supported).
+- [Sample Extension](examples/sample-extension/README.md): Minimal reference extension (`examples/sample-extension/hello-warroom/`).
+- [Extension Protocol](packages/protocol/hyperade_protocol/extensions.py): Manifest, slot, `config_schema`, `context_provider`, and telemetry validators.
+- [Frontend Extension Host](packages/web-ui/src/extensions.tsx): `ExtensionHost`, `mount(slot, container, api)` contract, and `ExtensionAPI`.
+
+## Protocol Schemas
+
+- [Schemas Directory](packages/protocol/schemas/): JSON Schemas for wire contracts:
+  - [nodes.schema.json](packages/protocol/schemas/nodes.schema.json)
+  - [events.schema.json](packages/protocol/schemas/events.schema.json)
+  - [mesh.schema.json](packages/protocol/schemas/mesh.schema.json)
+  - [drop.schema.json](packages/protocol/schemas/drop.schema.json)
+  - [handoff.schema.json](packages/protocol/schemas/handoff.schema.json)
+
+## CLI Entrypoints
+
+Run from a source checkout via [scripts/hyperade.py](scripts/hyperade.py) (or the `hyperade` wrapper in portable builds):
+
+- `up`: Launch the local Hub and embedded Node Agent (`--open`, `--build-ui`, `--ext-dir`).
+- `hub`: Run the Hub gateway directly.
+- `node`: Run a standalone remote Node Agent.
+- `demo`: Launch the Hub in simulated demo mode (extensions disabled).
+- `doctor`: Run environment and preflight diagnostics.
+- `ext`: v0.6.0 extension CLI for scaffolding, checking, and managing modules (`init`, `check`, etc., routed through `scripts/hyperade.py` once the v0.6.0 CLI wiring lands).
+- `mcp`: v0.6.0 MCP server entrypoint (routed through `scripts/hyperade.py` once wired).
+
+## Key Scripts & Verification
+
+- [Test Runner](scripts/run_all_tests.py): Runs the stdlib Python test suites.
+- [Compliance Audit](scripts/audit_compliance.py): Checks hygiene, zero-dependency rules, zero-intrusion policy, UI left-accent restrictions, and optional `--check-bundle` gzip budget.
+- [Portable Packager](scripts/package_portable.py): Builds the core Python-only portable bundle (excludes `modules/`).
+
+## Optional
+
+- [README (简体中文)](README.zh-CN.md): Chinese documentation overview.
+- [Mobile Setup (简体中文)](docs/mobile-guide.zh-CN.md): Chinese mobile setup guide.
+- [Third-Party Notices](THIRD_PARTY_NOTICES.md): Attribution and artwork notices.
+- [License](LICENSE): MIT license for source code.

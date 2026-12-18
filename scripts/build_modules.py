@@ -1,0 +1,415 @@
+"""Build deterministic HyperADE extension module archives and registry.json."""
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import stat
+import sys
+import tarfile
+from urllib.parse import quote, urlsplit
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _bootstrap_paths() -> None:
+    packages = _REPO_ROOT / "packages"
+    existing = set(sys.path)
+    additions = [
+        str(path)
+        for base in (packages, packages / "adapters")
+        if base.is_dir()
+        for path in sorted(base.iterdir())
+        if path.is_dir() and str(path) not in existing
+    ]
+    if additions:
+        sys.path[:0] = additions
+
+
+_bootstrap_paths()
+
+from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment  # noqa: E402
+from hyperade_drop.fs import Directory, is_plain_local  # noqa: E402
+from hyperade_hub_gateway.updater import RELEASES  # noqa: E402
+from hyperade_protocol.extensions import validate_extension_manifest  # noqa: E402
+from hyperade_protocol.validation import decode_json  # noqa: E402
+
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_MAX_MANIFEST_BYTES = 64 << 10
+_DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json"})
+_TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
+_TAG_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}", re.ASCII)
+_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", re.ASCII)
+
+
+def _no_parent_parts(raw: str | os.PathLike[str], label: str) -> Path:
+    path = Path(raw)
+    if ".." in path.parts:
+        raise ValueError(f"{label} must not contain '..': {raw}")
+    return path.absolute()
+
+
+def _is_link_or_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE)
+
+
+def _validate_base_url(base_url: str | None, tag: str | None) -> str:
+    if base_url is not None and tag is not None:
+        raise ValueError("Specify either --base-url or --tag, not both")
+    if tag is not None:
+        if not isinstance(tag, str) or ".." in tag or tag in (".", "..") or not _TAG_RE.fullmatch(tag):
+            raise ValueError(f"Invalid release tag: {tag!r}")
+        url = f"{RELEASES}/download/{quote(tag, safe='.-_')}"
+    elif base_url is not None:
+        if not isinstance(base_url, str) or not base_url:
+            raise ValueError("Base URL must be a non-empty HTTPS URL")
+        url = base_url.rstrip("/")
+    else:
+        url = f"{RELEASES}/latest/download"
+    if not url or any(ord(ch) <= 32 or ord(ch) >= 127 or ch == "\\" for ch in url):
+        raise ValueError(f"Invalid base URL characters: {url!r}")
+    parts = urlsplit(url)
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid base URL port: {url!r}") from exc
+    if (
+        not url.startswith("https://")
+        or parts.scheme != "https"
+        or not parts.hostname
+        or "@" in parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+        or port == 0
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError(f"Base URL must be HTTPS with no credentials, query, or fragment: {url!r}")
+    if any(seg in (".", "..") for seg in parts.path.split("/")):
+        raise ValueError(f"Base URL path must not contain '.' or '..': {url!r}")
+    return url
+
+
+def _check_entry_name(name: str, rel: str) -> None:
+    folded = name.casefold()
+    if (
+        not plain_segment(name)
+        or name.startswith(".")
+        or sensitive_segment(name)
+        or folded in _DENY_NAMES
+        or folded.startswith(".env")
+        or folded == "__pycache__"
+        or folded.endswith((".pyc", ".pyo"))
+    ):
+        raise ValueError(f"Disallowed module entry: {rel}")
+
+
+def _collect_module_tree(mod_dir: Path, expected_name: str) -> tuple[list[str], dict[str, bytes]]:
+    dirs: list[str] = []
+    files: dict[str, bytes] = {}
+
+    def walk(current: Path, dir_name: str, prefix: str) -> None:
+        if not is_plain_local(current):
+            raise ValueError(f"Unsafe module directory: {current}")
+        with Directory(current) as folder:
+            if folder.path.name != dir_name:
+                raise ValueError(f"Directory alias or case mismatch: {current}")
+            with os.scandir(folder.scan_path) as it:
+                names = sorted(entry.name for entry in it)
+            seen: dict[str, str] = {}
+            for name in names:
+                rel = f"{prefix}/{name}" if prefix else name
+                _check_entry_name(name, rel)
+                folded = name.casefold()
+                if folded in seen:
+                    prev = f"{prefix}/{seen[folded]}" if prefix else seen[folded]
+                    raise ValueError(f"Case-folded filename collision: {prev} vs {rel}")
+                seen[folded] = name
+            for name in names:
+                rel = f"{prefix}/{name}" if prefix else name
+                info = folder.file_stat(name)
+                if _is_link_or_reparse(info):
+                    raise ValueError(f"Symlink or reparse point rejected: {rel}")
+                child = folder.path / name
+                if stat.S_ISDIR(info.st_mode):
+                    dirs.append(rel)
+                    walk(child, name, rel)
+                elif stat.S_ISREG(info.st_mode):
+                    if info.st_nlink != 1 or not is_plain_local(child, file=True):
+                        raise ValueError(f"Hardlink or non-plain file rejected: {rel}")
+                    with folder.open_read(name) as stream:
+                        files[rel] = stream.read()
+                else:
+                    raise ValueError(f"Unsupported file type rejected: {rel}")
+
+    walk(mod_dir, expected_name, "")
+    return dirs, files
+
+
+def _pack_module(ext_id: str, dirs: list[str], files: dict[str, bytes]) -> bytes:
+    entries: list[tuple[str, bytes | None]] = [
+        *((f"{ext_id}/{rel}", None) for rel in dirs),
+        *((f"{ext_id}/{rel}", raw) for rel, raw in files.items()),
+    ]
+    entries.sort(key=lambda item: item[0])
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0, compresslevel=9) as gz:
+        with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT, encoding="utf-8") as archive:
+            for arcname, raw in entries:
+                info = tarfile.TarInfo(arcname)
+                info.mtime = 0
+                info.uid = 0
+                info.gid = 0
+                info.uname = ""
+                info.gname = ""
+                info.pax_headers = {}
+                if raw is None:
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    info.size = 0
+                    archive.addfile(info)
+                else:
+                    suffix = PurePosixPath(arcname).suffix.lower()
+                    payload = raw.replace(b"\r\n", b"\n") if suffix in _TEXT_SUFFIXES else raw
+                    info.type = tarfile.REGTYPE
+                    info.mode = 0o644
+                    info.size = len(payload)
+                    archive.addfile(info, io.BytesIO(payload))
+    return buf.getvalue()
+
+
+def _discover_module_dirs(modules_dir: Path) -> tuple[Path, list[tuple[str, Path]]]:
+    if not is_plain_local(modules_dir):
+        raise ValueError(f"Missing or unsafe modules directory: {modules_dir}")
+    discovered: list[tuple[str, Path]] = []
+    with Directory(modules_dir) as root:
+        canonical_root = root.path
+        with os.scandir(root.scan_path) as it:
+            names = sorted(entry.name for entry in it)
+        for name in names:
+            if name.startswith(".") or not plain_segment(name) or sensitive_segment(name):
+                continue
+            try:
+                info = root.file_stat(name)
+            except OSError:
+                continue
+            if _is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
+                continue
+            child = canonical_root / name
+            if not is_plain_local(child):
+                continue
+            try:
+                with Directory(child) as sub:
+                    if sub.path != child or sub.path.name != name:
+                        continue
+                    with os.scandir(sub.scan_path) as sub_it:
+                        has_manifest = any(entry.name == "extension.json" for entry in sub_it)
+            except OSError:
+                continue
+            if has_manifest:
+                discovered.append((name, child))
+    return canonical_root, discovered
+
+
+def _validate_module(name: str, files: dict[str, bytes]) -> tuple[dict, str]:
+    raw_manifest = files.get("extension.json")
+    if raw_manifest is None:
+        raise ValueError(f"Missing extension.json in {name}")
+    manifest = validate_extension_manifest(decode_json(raw_manifest, max_bytes=_MAX_MANIFEST_BYTES))
+    if manifest["id"] != name:
+        raise ValueError(f"Module directory {name!r} does not match manifest id {manifest['id']!r}")
+    version = manifest["version"]
+    if ".." in version or not _VERSION_RE.fullmatch(version) or not plain_segment(version):
+        raise ValueError(f"Invalid module version for {name}: {version!r}")
+    if "backend" in manifest and manifest["backend"] not in files:
+        raise ValueError(f"Missing declared backend {manifest['backend']!r} in {name}")
+    if "ui" in manifest:
+        ui = manifest["ui"]
+        if ui["entry"] not in files:
+            raise ValueError(f"Missing declared UI entry {ui['entry']!r} in {name}")
+        if "style" in ui and ui["style"] not in files:
+            raise ValueError(f"Missing declared UI style {ui['style']!r} in {name}")
+    archive_name = f"hyperade-mod-{manifest['id']}-{version}.tar.gz"
+    if not plain_segment(archive_name):
+        raise ValueError(f"Invalid archive filename: {archive_name!r}")
+    return manifest, archive_name
+
+
+def _expand_existing_prefix(path: Path) -> tuple[Path, tuple[str, ...]]:
+    chain = (*reversed(path.parents), path)
+    missing_from = None
+    for idx, part in enumerate(chain):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            missing_from = idx
+            break
+        if _is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f"Unsafe output directory component: {part}")
+    if missing_from == 0:
+        raise ValueError(f"Missing output directory root: {path}")
+    existing = path if missing_from is None else chain[missing_from - 1]
+    if not is_plain_local(existing):
+        raise ValueError(f"Unsafe output directory: {existing}")
+    with Directory(existing) as folder:
+        base = folder.path
+    tail = () if missing_from is None else tuple(part.name for part in chain[missing_from:])
+    for seg in tail:
+        if not plain_segment(seg):
+            raise ValueError(f"Invalid output directory segment: {seg!r}")
+    return base, tail
+
+
+def _ensure_plain_dir(path: Path) -> Path:
+    base, tail = _expand_existing_prefix(path)
+    current = base
+    for seg in tail:
+        current = current / seg
+        current.mkdir(mode=0o755, exist_ok=True)
+    if not is_plain_local(current):
+        raise ValueError(f"Unsafe output directory: {current}")
+    with Directory(current) as folder:
+        return folder.path
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    if not plain_segment(path.name):
+        raise ValueError(f"Invalid output filename: {path.name!r}")
+    parent = _ensure_plain_dir(path.parent)
+    target = parent / path.name
+    try:
+        existing = target.lstat()
+    except FileNotFoundError:
+        existing = None
+    if existing is not None:
+        if _is_link_or_reparse(existing) or not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+            raise ValueError(f"Refusing to overwrite non-plain output file: {target}")
+    tmp = parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(tmp, flags, 0o644)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def build_modules(
+    modules_dir: str | os.PathLike[str] = "modules",
+    out_dir: str | os.PathLike[str] = "dist/modules",
+    registry_out: str | os.PathLike[str] = "dist/modules/registry.json",
+    *,
+    base_url: str | None = None,
+    tag: str | None = None,
+    check: bool = False,
+) -> dict:
+    """Validate and deterministically pack modules; returns the registry object."""
+    resolved_base = _validate_base_url(base_url, tag)
+    src_dir = _no_parent_parts(modules_dir, "modules_dir")
+    canonical_src, discovered = _discover_module_dirs(src_dir)
+
+    seen_ids: set[str] = set()
+    artifacts: list[tuple[str, bytes]] = []
+    entries: list[dict] = []
+
+    for name, mod_dir in discovered:
+        dirs, files = _collect_module_tree(mod_dir, name)
+        manifest, archive_name = _validate_module(name, files)
+        ext_id = manifest["id"]
+        if ext_id in seen_ids:
+            raise ValueError(f"Duplicate module id: {ext_id}")
+        seen_ids.add(ext_id)
+        payload = _pack_module(ext_id, dirs, files)
+        if check and _pack_module(ext_id, dirs, files) != payload:
+            raise ValueError(f"Non-deterministic archive output for module: {ext_id}")
+        digest = hashlib.sha256(payload).hexdigest()
+        entry: dict = {
+            "id": ext_id,
+            "name": manifest["name"],
+            "version": manifest["version"],
+            "url": f"{resolved_base}/{archive_name}",
+            "sha256": digest,
+        }
+        if manifest.get("description"):
+            entry["description"] = manifest["description"]
+        if manifest.get("author"):
+            entry["author"] = manifest["author"]
+        if "ui" in manifest:
+            slots = list(dict.fromkeys(slot["kind"] for slot in manifest["ui"]["slots"]))
+            if slots:
+                entry["slots"] = slots
+        artifacts.append((archive_name, payload))
+        entries.append(entry)
+
+    registry = {"schema": 1, "modules": entries}
+    registry_bytes = (json.dumps(registry, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+
+    if not check:
+        dest_raw = _no_parent_parts(out_dir, "out_dir")
+        reg_path_raw = _no_parent_parts(registry_out, "registry_out")
+        if not plain_segment(reg_path_raw.name):
+            raise ValueError(f"Invalid output filename: {reg_path_raw.name!r}")
+        archive_names = {archive_name.casefold() for archive_name, _ in artifacts}
+
+        def _check_targets(dest: Path, reg_parent: Path) -> Path:
+            reg = reg_parent / reg_path_raw.name
+            if dest == canonical_src or dest.is_relative_to(canonical_src) or canonical_src.is_relative_to(dest):
+                raise ValueError("out_dir must not overlap modules_dir")
+            if reg == canonical_src or (reg.is_relative_to(canonical_src) and reg_parent != canonical_src):
+                raise ValueError("registry_out must not be written inside a module subdirectory")
+            if reg_parent == dest and reg.name.casefold() in archive_names:
+                raise ValueError("registry_out collides with a generated module archive")
+            return reg
+
+        dest_base, dest_tail = _expand_existing_prefix(dest_raw)
+        reg_base, reg_tail = _expand_existing_prefix(reg_path_raw.parent)
+        _check_targets(dest_base.joinpath(*dest_tail), reg_base.joinpath(*reg_tail))
+
+        dest_dir = _ensure_plain_dir(dest_raw)
+        reg_parent = _ensure_plain_dir(reg_path_raw.parent)
+        reg_path = _check_targets(dest_dir, reg_parent)
+        for archive_name, payload in artifacts:
+            _atomic_write(dest_dir / archive_name, payload)
+        _atomic_write(reg_path, registry_bytes)
+
+    return registry
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--modules-dir", default="modules", help="Directory containing module subdirectories")
+    parser.add_argument("--out-dir", default="dist/modules", help="Output directory for .tar.gz archives")
+    parser.add_argument("--registry-out", default="dist/modules/registry.json", help="Output path for registry.json")
+    parser.add_argument("--base-url", default=None, help="HTTPS base URL where archives are hosted")
+    parser.add_argument("--tag", default=None, help="Release tag used to derive GitHub release download URL")
+    parser.add_argument("--check", action="store_true", help="Validate and verify determinism without writing")
+    args = parser.parse_args(argv)
+    try:
+        registry = build_modules(
+            args.modules_dir,
+            args.out_dir,
+            args.registry_out,
+            base_url=args.base_url,
+            tag=args.tag,
+            check=args.check,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"build_modules: {exc}", file=sys.stderr)
+        return 2
+    mode = "Checked" if args.check else "Built"
+    print(f"{mode} {len(registry['modules'])} module(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
