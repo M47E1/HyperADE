@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock
 from time import time
 
-from . import search
+from . import artifacts, search
 
 _MIGRATIONS = (
     (
@@ -91,8 +91,27 @@ _MIGRATIONS = (
         *(f"UPDATE {table} SET {column}=strip_artifacts({column}) WHERE {column} LIKE '%/artifacts/%'"
           for table, column in (("messages_index", "body"), ("search_fragments", "body"),
                                 ("search_threads", "title"), ("search_threads", "workspace_name"),
-                                ("search_workspaces", "name"), ("tasks", "title"),
-                                ("events", "payload_json"), ("outbox", "payload_json"))),
+                                ("search_workspaces", "name"), ("tasks", "title"))),
+    ),
+    (
+        "ALTER TABLE search_threads ADD COLUMN workspace_version INTEGER NOT NULL DEFAULT -1",
+        "ALTER TABLE messages_index ADD COLUMN overlap INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE messages_index ADD COLUMN mirror TEXT",
+        """UPDATE messages_index SET mirror=substr(body, length(body)-ahead-echo+1, echo)
+           WHERE echo IS NOT NULL""",
+        """CREATE TABLE artifact_streams (
+            node_id TEXT, adapter_id TEXT, thread_id TEXT, turn_id TEXT, channel TEXT,
+            prefix TEXT NOT NULL, remaining INTEGER NOT NULL,
+            block_hash BLOB, block_size INTEGER, prior_prefix TEXT, prior_remaining INTEGER,
+            PRIMARY KEY(node_id, adapter_id, thread_id, turn_id, channel)
+        )""",
+        *(f"UPDATE {table} SET {column}=strip_artifacts({column}) WHERE {column} LIKE '%/artifacts/%'"
+          for table, column in (("tasks", "title"), ("tasks", "last_error"), ("tasks", "workspace_id"),
+                                ("tasks", "worktree_branch"), ("search_threads", "workspace_id"))),
+        """UPDATE OR REPLACE search_workspaces SET workspace_id=strip_artifacts(workspace_id)
+           WHERE workspace_id LIKE '%/artifacts/%'""",
+        *(f"UPDATE {table} SET payload_json=strip_event(payload_json) WHERE payload_json LIKE '%/artifacts/%'"
+          for table in ("events", "outbox")),
     ),
 )
 
@@ -125,7 +144,8 @@ def _private_file(path):
 
 
 def _migrate(db):
-    db.create_function("strip_artifacts", 1, search.strip_artifacts)
+    db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
+    db.create_function("strip_event", 1, artifacts.strip_event)
     db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
     current = db.execute("SELECT coalesce(max(version), 0) FROM schema_version").fetchone()[0]

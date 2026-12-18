@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from pathlib import Path
 import sys
@@ -6,7 +7,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_state_store import events, search
+from hyperade_state_store import events, search, tasks
 from hyperade_state_store.db import _MIGRATIONS, _migrate
 
 
@@ -31,6 +32,7 @@ class SearchTests(unittest.TestCase):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
+        db.create_function("strip_artifacts", 1, search.strip_artifacts)
         with db:
             db.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
             for version, statements in enumerate(_MIGRATIONS[:current], 1):
@@ -74,6 +76,47 @@ class SearchTests(unittest.TestCase):
             self.assertFalse(search.query(db, "oldgrant"))
             self.assertEqual(search.query(db, "Codex")[0]["snippet"], "使用Codex查看 [attachment]")
 
+    def test_partial_refresh_recognizes_v5_combined_message_without_losing_history(self):
+        db = self.legacy_store(5)
+        with db:
+            db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id) VALUES ('desk','codex','t')")
+            db.executemany("INSERT INTO messages_index(thread, slot, body) VALUES (1, ?, ?)",
+                           [("0", "earlier"), ("1", "answer\nsurvey\ninspect")])
+        with db:
+            _migrate(db)
+            message = dict(role="assistant", text="answer", blocks=[
+                dict(kind="tool_call", summary=name) for name in ("survey", "inspect")])
+            search.index_thread(db, "desk", "codex", dict(id="t", messages=[message], running=True, truncated=True))
+            self.assertEqual(len(search.query(db, "survey")), 1)
+            for count in (1, 1, 2, 2):
+                search.index_thread(db, "desk", "codex", dict(id="t", messages=[message] * count, truncated=True))
+                self.assertEqual(len(search.query(db, "earlier")), 1)
+                for term in ("answer", "survey", "inspect"):
+                    self.assertEqual(len(search.query(db, term)), count)
+
+    def test_v7_scrubs_legacy_task_and_workspace_fields_including_v6_stores(self):
+        url = "/api/nodes/desk/artifacts/file/desk_" + "b" * 32
+        for version in (5, 6):
+            db = self.legacy_store(version)
+            with db:
+                tasks.create(db, "desk", "codex", "t")
+                db.execute("UPDATE tasks SET workspace_id=?, worktree_branch=?, last_error=?", (url, url, "lost " + url))
+                db.execute("""INSERT INTO search_threads(node_id, adapter_id, thread_id, workspace_id)
+                              VALUES ('desk','codex','t',?)""", (url,))
+                db.execute("""INSERT INTO search_workspaces(node_id, adapter_id, workspace_id, name)
+                              VALUES ('desk','codex',?,'area')""", (url,))
+                event = dict(type="turn.failed", payload=dict(error=url, turn_id="original"))
+                db.execute("INSERT INTO events(ts, type, payload_json) VALUES (0, 'turn.failed', ?)", (json.dumps(event),))
+            for _ in range(2):
+                with db:
+                    _migrate(db)
+                    row, = tasks.list_tasks(db)
+                    self.assertEqual(row["last_error"], "lost [attachment]")
+                    self.assertEqual((row["workspace_id"], row["worktree_branch"]), ("[attachment]",) * 2)
+                    self.assertEqual(json.loads(events.replay(db, 0)[0]["payload_json"])["payload"],
+                                     dict(error="[attachment]", turn_id="original"))
+                    self.assertNotIn("b" * 32, "\n".join(db.iterdump()))
+
     def test_capabilities_stripped_before_snapshot_stream_and_tool_dedup(self):
         db = self.database()
         key = dict(node_id="desk", adapter_id="codex", thread_id="t")
@@ -112,6 +155,98 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment]")
             self.assertNotIn(grant, "\n".join(db.iterdump()))
 
+    def test_every_artifact_boundary_is_safe_in_replay_mirrors_and_search(self):
+        url = "/api/nodes/desk/artifacts/file/desk_" + "0a1b2c3d" * 4
+        for kind in ("delta", "block"):
+            db = self.database()
+            for cut in range(1, len(url)):
+                key = dict(node_id="desk", adapter_id="codex", thread_id=str(cut))
+                replay = []
+                fragments = []
+                for chunk in ("report " + url[:cut], url[cut:] + " done"):
+                    block = dict(kind="text", text=chunk)
+                    data = dict(block=block) if kind == "block" else dict(delta=chunk, content=block)
+                    event = dict(key, type="turn." + kind, payload=dict(turn_id="r", **data))
+                    seq = events.append(db, event)
+                    search.index_event(db, event, seq)
+                    payload = json.loads(events.replay(db, seq - 1)[0]["payload_json"])["payload"]
+                    text = payload.get("block", payload.get("content"))["text"]
+                    if kind == "delta":
+                        self.assertEqual(payload["delta"], text)
+                    self.assertEqual(block["text"], chunk)  # live SSE stays untouched
+                    replay.append(text)
+                    fragments.extend(row[0] for row in db.execute("SELECT body FROM search_fragments"))
+                    search.flush(db)
+                for parts in (replay, fragments):
+                    self.assertIn("".join(parts), ("report [attachment] done",
+                                                  "report /api/nodes/desk/artifacts/file/[attachment] done"),
+                                  (kind, cut))
+                hit = search.query(db, "report")[0]
+                self.assertEqual(hit["snippet"], "report [attachment] done", (kind, cut))
+            self.assertNotIn("0a1b", "\n".join(db.iterdump()))
+
+    def test_artifact_state_is_scoped_to_turn_and_thread_even_one_character_at_a_time(self):
+        db = self.database()
+        url = "/api/nodes/desk/artifacts/img/desk_" + "f" * 32
+        for i, char in enumerate(url):
+            for thread, turn, text in (("a", "first", char), ("a", "second", "x"), ("b", "first", "y")):
+                event = dict(node_id="desk", adapter_id="codex", thread_id=thread, type="turn.delta",
+                             payload=dict(turn_id=turn, delta=text))
+                search.index_event(db, event, events.append(db, event))
+            if i % 3 == 0:
+                search.flush(db)
+        search.flush(db)
+        bodies = [row[0] for row in db.execute("SELECT body FROM messages_index")]
+        self.assertCountEqual(bodies, ["[attachment]", "x" * len(url), "y" * len(url)])
+        self.assertFalse(db.execute("SELECT * FROM artifact_streams").fetchall())
+
+    def test_grant_crosses_rich_echo_thread_redirect_and_optional_turn_id(self):
+        db = self.database()
+        key = dict(node_id="desk", adapter_id="claude-code", thread_id="temp")
+
+        def emit(kind, **payload):
+            event = dict(key, type=kind, payload=payload)
+            search.index_event(db, event, events.append(db, event))
+            search.flush(db)
+
+        for chunk in ("report /api/nodes/desk/artifacts/fi", "le/desk"):
+            emit("turn.block", turn_id="r", block=dict(kind="text", text=chunk))
+            emit("turn.delta", turn_id="r", text=chunk)
+        key["thread_id"] = "real"
+        emit("thread.updated", initial_thread_id="temp")
+        emit("turn.block", turn_id="r", block=dict(kind="text", text="_" + "a" * 10))
+        emit("turn.delta", delta="b" * 22 + " done")
+        hit, = search.query(db, "report")
+        self.assertEqual((hit["thread_id"], hit["snippet"]), ("real", "report [attachment] done"))
+        for token in ("a" * 10, "b" * 22):
+            self.assertNotIn(token, "\n".join(db.iterdump()))
+
+    def test_snapshot_masks_after_joining_fragments(self):
+        db = self.database()
+        parts = ("report /api/nodes/desk/artifacts/img/desk", "_" + "c" * 32)
+        blocks = [dict(kind="text", text=p) for p in parts]
+        split = [dict(role="assistant", text=p) for p in parts]
+        for running, messages in ((False, [dict(role="assistant", blocks=blocks)]), (True, split)):
+            search.index_thread(db, "desk", "codex", dict(id="t", running=running, messages=messages))
+            hit, = search.query(db, "report")
+            self.assertEqual(hit["snippet"], "report [attachment]")
+            self.assertNotIn("c" * 32, "\n".join(db.iterdump()))
+        search.index_thread(db, "desk", "codex", dict(id="t", messages=split))
+        self.assertNotIn("c" * 32, "\n".join(db.iterdump()))
+
+    def test_body_matching_a_protocol_id_does_not_break_task_completion(self):
+        db = self.database()
+        run = "run_" + "f" * 32
+        key = dict(node_id="desk", adapter_id="codex", thread_id=run)
+        events.append(db, dict(key, type="turn.started", payload=dict(turn_id=run)))
+        body = run + " /api/nodes/desk/artifacts/file/desk_" + "b" * 32
+        payload = dict(turn_id=run, request_id=run, text=body)
+        seq = events.append(db, dict(key, type="turn.completed", payload=payload))
+        saved = json.loads(events.replay(db, seq - 1)[0]["payload_json"])
+        self.assertEqual(saved["thread_id"], run)
+        self.assertEqual(saved["payload"], dict(payload, text=run + " [attachment]"))
+        self.assertEqual(tasks.list_tasks(db)[0]["state"], "DONE")
+
     def test_newer_metadata_does_not_prevent_older_detail_from_filling_the_body(self):
         db = self.database()
         key = db, "desk", "codex"
@@ -126,6 +261,36 @@ class SearchTests(unittest.TestCase):
         hit, = search.query(db, "body")
         self.assertEqual((hit["title"], hit["workspace_name"]), ("newtitle", "newname"))
         self.assertFalse(search.query(db, "stale"))
+
+    def test_id_only_thread_list_does_not_advance_the_workspace_name_version(self):
+        db = self.database()
+        key = db, "desk", "codex"
+        thread = dict(id="t", workspace_id="w", title="roadmap")
+        for version in (1, 3):
+            search.index_list(*key, [thread], version=version + 1)
+            search.index_workspaces(*key, [dict(id="w", name=f"area{version}")], version=version)
+            hit, = search.query(db, "roadmap")
+            self.assertEqual(hit["workspace_name"], f"area{version}")
+        search.index_workspaces(*key, [dict(id="w", name="area3")], version=7)
+        search.index_list(*key, [dict(thread, workspace_name="stale")], version=6)
+        self.assertFalse(search.query(db, "stale"))
+        search.index_list(*key, [dict(thread, workspace_id="other")], version=9)
+        search.index_workspaces(*key, [dict(id="other", name="otherarea")], version=5)
+        self.assertTrue(search.query(db, "otherarea"))
+        search.index_list(*key, [dict(thread, title="stale", workspace_id="other", workspace_name="updated")], version=8)
+        self.assertEqual(search.query(db, "updated")[0]["title"], "roadmap")
+
+    def test_midstream_snapshot_does_not_swallow_unanchored_real_deltas(self):
+        for first in (" ", "a", "ph", "alpha"):
+            db = self.database()
+            detail = dict(id="t", running=True, messages=[dict(role="assistant", text="alpha beta")])
+            search.index_thread(db, "desk", "codex", detail)
+            for seq, chunk in enumerate((first, "gamma"), 1):
+                search.index_event(db, dict(node_id="desk", adapter_id="codex", thread_id="t",
+                                            type="turn.delta", payload=dict(delta=chunk)), seq)
+                search.flush(db)
+            hit, = search.query(db, "gamma" if first == " " else "alpha")
+            self.assertEqual(hit["snippet"], "alpha beta" + first + "gamma")
 
     def test_running_snapshot_ahead_of_stream_consumes_only_the_delayed_chunks(self):
         for rich, prior in ((False, False), (False, True), (True, True)):

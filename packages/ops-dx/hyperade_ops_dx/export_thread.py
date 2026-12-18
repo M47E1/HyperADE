@@ -9,16 +9,19 @@ from string import Template
 from hyperade_adapter_base.blocks import redact as redact_credentials
 
 _ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/api/nodes/[^/\s]+/artifacts/[^/\s]+/[^\s<>"')\]]+""")
-_NAME = r"""(?:[^\s/\\'"<>:|;&]|'(?=\w))+"""
+_NAME = r"""(?:[^\s/\\'"<>:|]|'(?=\w))+"""
 _HOME = re.compile(
-    rf"""(?i)(?<![/\\])(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+{_NAME}(?:(?:[ \t]+{_NAME})+(?=[/\\'"]))?"""
+    rf"""(?i)(?<![/\\])(?:[a-z]:)?[/\\]+(?:users|home)[/\\]+{_NAME}"""
+    rf"""(?:(?:[ \t]+(?!&&\s){_NAME})+(?=[/\\'"]|[ \t]*(?:[\r\n]|\Z)))?"""
 )
 _PEM = re.compile(r"-----BEGIN [ A-Z0-9-]{0,64}PRIVATE KEY-----.*?(?:-----END [ A-Z0-9-]{0,64}PRIVATE KEY-----|\Z)", re.I | re.S)
+_ASSIGN = r"(?<![\w-])(?:[\w-]+_(?:key|token|secret|password)|hyperade_session)[ \t]*=[ \t]*"
+# A second assignment's opening quote must not close a clipped first value.
+_CHAR = rf"""(?:\\[\s\S]|[\r\n](?![ \t]*{_ASSIGN}["']))"""
 _SECRET = re.compile(
-    r"""(?aix)
+    rf"""(?aix)
     \bauthorization[ \t]*:[^\r\n]+
-    | (?<![\w-])(?:[\w-]+_(?:key|token|secret|password)|hyperade_session)[ \t]*=[ \t]*
-      (?:"(?:\\[^\r\n]?|[^"\\\r\n])*"?|'(?:\\[^\r\n]?|[^'\\\r\n])*'?|(?:bearer[ \t]+)?[^\s;]+)
+    | {_ASSIGN}(?:"(?:{_CHAR}|[^"\\\r\n])*"|'(?:{_CHAR}|[^'\\\r\n])*'|["'][^\r\n]*|(?:bearer[ \t]+)?[^\s;]+)
     | [?&]ticket=[^\s&#"']+
     | \bbearer[ \t]+[^\s,'";]+
     | \b(?:sk-|gh[po]_|github_pat_|AIza|xoxb-)[\w.+/=-]+
@@ -31,7 +34,8 @@ def _redact(text):
     text = redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", text)))
     for key in ("HOME", "USERPROFILE"):
         prefix = os.environ.get(key, "").rstrip("/\\")
-        if prefix:
+        # Match custom roots first, but don't shorten a longer remote username.
+        if prefix and not _HOME.fullmatch(prefix):
             pattern = r"(?<![/\\])" + r"[/\\]+".join(map(re.escape, re.split(r"[/\\]+", prefix)))
             flags = re.I if os.name == "nt" or re.match(r"^[A-Za-z]:", prefix) else 0
             text = re.sub(pattern + r"(?![\w.-])", "~", text, flags=flags)

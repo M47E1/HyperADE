@@ -5,7 +5,7 @@ import json
 from time import time
 
 from . import tasks
-from .search import stream_grant, strip_artifacts
+from .artifacts import clean_payload
 
 MAX_EVENTS = 50_000
 MAX_AGE = 7 * 86400
@@ -40,12 +40,16 @@ def reset(db, minimum):
     return seq
 
 
+def _encode(event):
+    return json.dumps({k: v for k, v in event.items() if k != "seq"},
+                      ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
 def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, approving=()):
     """Commit the SSE body, task projection and notification without persisting artifact grants."""
     now = time() if now is None else now
     if raw is None:
-        raw = json.dumps({k: v for k, v in event.items() if k != "seq"},
-                         ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        raw = _encode(event)
     # Nodes can replay their buffers after a Hub restart. A node sequence alone
     # isn't unique: it restarts at zero when the node process restarts.
     origin = None
@@ -53,11 +57,10 @@ def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, appr
         origin = hashlib.sha256(f"{event['seq']}:{raw}".encode()).digest()
         if db.execute("SELECT 1 FROM events WHERE origin=?", (origin,)).fetchone():
             return None
-    safe = strip_artifacts(raw)
-    if grant := stream_grant(event):
-        safe = safe.replace(grant[0], "[attachment]")
-    if safe != raw:
-        raw, event = safe, json.loads(safe)
+    payload = clean_payload(db, event)
+    if payload != event.get("payload"):
+        event = dict(event, payload=payload)
+        raw = _encode(event)
     seq = db.execute("""INSERT INTO events(ts, node_id, adapter_id, thread_id, type, payload_json, local_only, origin)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                      (now, event.get("node_id"), event.get("adapter_id"), event.get("thread_id"),

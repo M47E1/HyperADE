@@ -1,37 +1,20 @@
 """Best-effort search projection of Hub reads and live turns."""
 
+import json
 import logging
 import re
 import sqlite3
 from collections import Counter
 from itertools import groupby
 
+from .artifacts import clean_payload, mask_chunk, strip_artifacts
+
 logger = logging.getLogger(__name__)
-_ARTIFACT = re.compile(
-    r"""(?i)(?:https?://[^/\s"\\]+)?/api/nodes/[^/\s"\\]+/artifacts/[^/\s"\\]+/(?:\[attachment\]|[^\s<>"'\\)\]]+)"""
-    r"|\[attachment\][0-9a-f]{32}"
-)
-_GRANT = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}_[0-9a-f]{32}\b")
 _CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
 _KEY = "node_id=? AND adapter_id=? AND thread_id=?"
 _PUT = """INSERT INTO messages_index(thread, slot, body, seq) VALUES (?, ?, ?, ?)
           ON CONFLICT(thread, slot) DO UPDATE SET body=excluded.body, seq=excluded.seq
           WHERE body != excluded.body"""
-
-
-def strip_artifacts(text):
-    return _ARTIFACT.sub("[attachment]", text) if "/" in text or "[attachment]" in text else text
-
-
-def stream_grant(event):
-    """A frame boundary can fall between an artifact path and its grant."""
-    payload = event.get("payload")
-    if isinstance(payload, dict) and event["type"] == "turn.block":
-        payload = payload.get("block")
-    if isinstance(payload, dict):
-        text = payload.get("delta") or payload.get("text")
-        if isinstance(text, str):
-            return _GRANT.match(text)
 
 
 def fts_text(text):
@@ -58,9 +41,13 @@ def valid_detail(data):
             and all(valid_rows(m.get("blocks") or []) for m in data.get("messages", [])))
 
 
-def _text(row, field):
+def _string(row, field):
     value = row.get(field)
-    return strip_artifacts(value) if isinstance(value, str) else ""
+    return value if isinstance(value, str) else ""
+
+
+def _text(row, field):
+    return strip_artifacts(_string(row, field))
 
 
 def _workspace_key(value):
@@ -70,15 +57,17 @@ def _workspace_key(value):
     return value
 
 
-def _header(db, thread, title, workspace, name):
-    db.execute("UPDATE search_threads SET title=?, workspace_id=?, workspace_name=? WHERE id=?",
-               (title, workspace, name, thread))
+def _header(db, thread, title, workspace, name, workspace_version):
+    db.execute("UPDATE search_threads SET title=?, workspace_id=?, workspace_name=?, workspace_version=? WHERE id=?",
+               (title, workspace, name, workspace_version, thread))
     db.execute(_PUT, (thread, "meta", "\n".join(filter(None, (title, name))), 0))
 
 
 def index_workspaces(db, node, adapter, workspaces, version=0):
     for ws in workspaces:
         name = _text(ws, "name")
+        if not name:
+            continue
         for value in {_text(ws, "id"), _text(ws, "path")} - {""}:
             key = node, adapter, _workspace_key(value)
             changed = db.execute("""INSERT INTO search_workspaces VALUES (?, ?, ?, ?, ?)
@@ -87,16 +76,16 @@ def index_workspaces(db, node, adapter, workspaces, version=0):
             if not changed.rowcount:
                 continue
             for row in db.execute("""SELECT id, title FROM search_threads
-                                     WHERE node_id=? AND adapter_id=? AND workspace_id=? AND workspace_name IS NOT ?
-                                     AND (workspace_name IS NULL OR metadata_version<=?)""",
-                                  (*key, name, version)).fetchall():
-                _header(db, row["id"], row["title"], key[2], name)
+                                     WHERE node_id=? AND adapter_id=? AND workspace_id=? AND workspace_version<=?""",
+                                  (*key, version)).fetchall():
+                _header(db, row["id"], row["title"], key[2], name, version)
 
 
 def purge_nodes(db, nodes):
     for node in nodes:
         db.execute("DELETE FROM search_threads WHERE node_id=?", (node,))
         db.execute("DELETE FROM search_workspaces WHERE node_id=?", (node,))
+        db.execute("DELETE FROM artifact_streams WHERE node_id=?", (node,))
 
 
 def _set_turn(db, row, turn):
@@ -132,7 +121,7 @@ def _merge(db, old, current):
             continue
         db.execute(_PUT, (dst, slot, body, item["seq"]))
     if not current["title"] and old["title"]:
-        _header(db, dst, old["title"], old["workspace_id"], old["workspace_name"])
+        _header(db, dst, old["title"], old["workspace_id"], old["workspace_name"], old["workspace_version"])
     db.execute("""UPDATE search_threads SET read_version=max(read_version, ?),
                   metadata_version=max(metadata_version, ?) WHERE id=?""",
                (old["read_version"], old["metadata_version"], dst))
@@ -142,7 +131,7 @@ def _merge(db, old, current):
 def _thread(db, key, fields, version=None):
     row = db.execute("""SELECT * FROM search_threads WHERE node_id=? AND adapter_id=?
                         AND (thread_id=? OR initial_thread_id=?)""", (*key, key[2])).fetchone()
-    initial = _text(fields, "initial_thread_id")
+    initial = _string(fields, "initial_thread_id")
     # Keep resolving the old ID even when a Claude receipt arrives after the rename.
     if initial and initial != key[2] and (not row or row["initial_thread_id"] != initial):
         old = db.execute("SELECT * FROM search_threads WHERE " + _KEY, (*key[:2], initial)).fetchone()
@@ -160,54 +149,70 @@ def _thread(db, key, fields, version=None):
     thread = row["id"]
     if not fields.keys() & {"title", "workspace_id", "workspace_name"}:
         return row
+    workspace = _workspace_key(_text(fields, "workspace_id")) if "workspace_id" in fields else row["workspace_id"]
+    given = _text(fields, "workspace_name")
+    if version is not None and row["metadata_version"] > version:
+        if given and workspace == row["workspace_id"] and version >= row["workspace_version"]:
+            _header(db, thread, row["title"], workspace, given, version)
+        return row
     if version is not None:
-        if row["metadata_version"] > version:
-            return row
         db.execute("UPDATE search_threads SET metadata_version=? WHERE id=?", (version, thread))
     title = _text(fields, "title") if "title" in fields else row["title"]
-    workspace = _workspace_key(_text(fields, "workspace_id")) if "workspace_id" in fields else row["workspace_id"]
-    name = _text(fields, "workspace_name")
-    if not name and workspace == row["workspace_id"]:
-        name = row["workspace_name"]
-    if workspace:
+    # A thread list often carries only a workspace ID. It cannot date the name.
+    name, stamp = (row["workspace_name"], row["workspace_version"]) if workspace == row["workspace_id"] else (None, -1)
+    if given and (version is None or version >= stamp):
+        name = given
+        if version is not None:
+            stamp = version
+    if workspace and workspace != row["workspace_id"]:
         ws = db.execute("SELECT name, read_version FROM search_workspaces WHERE node_id=? AND adapter_id=? AND workspace_id=?",
                         (*key[:2], workspace)).fetchone()
-        if ws and (not name or version is not None and ws["read_version"] > version):
-            name = ws["name"]
-    _header(db, thread, title, workspace, name)
+        if ws and (not name or version is not None and ws["read_version"] > stamp):
+            name, stamp = ws
+    _header(db, thread, title, workspace, name, stamp)
     return row
 
 
 def index_list(db, node, adapter, rows, version=None):
     for row in rows:
-        if tid := _text(row, "id"):
+        if tid := _string(row, "id"):
             _thread(db, (node, adapter, tid), row, version)
 
 
-def _snapshot(messages, turn):
+def _snapshot(messages, turn, combined):
     # One live turn may span multiple assistant messages interleaved with tools.
     start = len(messages)
     if turn is not None:
         start = next((i for i in reversed(range(start)) if messages[i].get("role") == "user"), 0)
     pending = {}
     reply = []
+    prefix, remaining = "", 0
     for i, message in enumerate(messages):
         role = message.get("role")
         blocks = message.get("blocks") or []
         text = ""
         if role in ("user", "assistant"):
-            text = _text(message, "text") or strip_artifacts(
-                "".join(_text(b, "text") for b in blocks if b.get("kind") == "text"))
-        tools = [(_text(b, "call_id"), summary) for b in blocks
+            # A grant can span blocks or adjacent messages in a live reply.
+            text = _string(message, "text") or "".join(_string(b, "text") for b in blocks if b.get("kind") == "text")
+        if role == "user":
+            prefix, remaining = "", 0
+        elif i < start:
+            text, prefix, remaining = mask_chunk(text, prefix, remaining)
+        tools = [(_string(b, "call_id"), summary) for b in blocks
                  if b.get("kind") == "tool_call" and (summary := _text(b, "summary"))]
+        bodies = tuple(filter(None, (strip_artifacts(text), *(summary for _, summary in tools))))
+        # A v5 partial history may still have the whole message in one slot.
+        if combined and len(bodies) > 1:
+            merged = "\n".join(bodies)
+            if combined[merged]:
+                combined[merged] -= 1
+                continue
         if i < start:
-            # Match live reply and tool slots independently, including on a partial read.
-            for body in (text, *(summary for _, summary in tools)):
-                if body:
-                    pending[str(len(pending))] = body
+            for body in bodies:
+                pending[str(len(pending))] = body
             continue
         if role == "user" and text:
-            pending["user:" + turn] = text
+            pending["user:" + turn] = strip_artifacts(text)
         elif text and not (blocks and re.fullmatch(r"[\w ]+ × \d+(?: · [\w ]+ × \d+)*", text)):
             reply.append(text)  # Don't splice block-count placeholders into the stream.
         for call_id, summary in tools:
@@ -218,7 +223,7 @@ def _snapshot(messages, turn):
 
 
 def index_thread(db, node, adapter, detail, since=None, version=None):
-    tid = _text(detail, "id")
+    tid = _string(detail, "id")
     if not tid:
         return
     version = since if version is None else version
@@ -232,12 +237,13 @@ def index_thread(db, node, adapter, detail, since=None, version=None):
         db.execute("UPDATE search_threads SET read_version=? WHERE id=?", (version, thread))
     flush(db)
     turn = row["active_turn"] if detail.get("running") else None
-    pending = _snapshot(detail["messages"], turn)
     existing = db.execute("""SELECT slot, body, seq, ahead FROM messages_index
                              WHERE thread=? AND slot!='meta'""", (thread,)).fetchall()
+    truncated = detail.get("truncated")
+    combined = Counter(r["body"] for r in existing if "\n" in r["body"]) if truncated else None
+    pending = _snapshot(detail["messages"], turn, combined)
     reply = "reply:" + turn if turn is not None else None
     observed = 0
-    truncated = detail.get("truncated")
     # A read can already contain a live frame that raced it. A truncated suffix
     # has no absolute offsets, so match all retained occurrences in that case.
     retained = Counter()
@@ -273,7 +279,7 @@ def index_thread(db, node, adapter, detail, since=None, version=None):
     db.executemany(_PUT, ((thread, slot, body, 0) for slot, body in pending.items()))
     if reply in pending:
         # Detail may see a suffix before its SSE frames reach the Hub.
-        db.execute("UPDATE messages_index SET ahead=? WHERE thread=? AND slot=?",
+        db.execute("UPDATE messages_index SET ahead=?, overlap=0 WHERE thread=? AND slot=?",
                    (len(pending[reply]) - observed, thread, reply))
 
 
@@ -284,45 +290,49 @@ def flush(db):
         return
     for (thread, turn), frames in groupby(rows, lambda r: (r["thread"], r["turn"])):
         slot = "reply:" + turn
-        previous = db.execute("SELECT body, echo, ahead FROM messages_index WHERE thread=? AND slot=?",
+        previous = db.execute("SELECT body, mirror, ahead, overlap FROM messages_index WHERE thread=? AND slot=?",
                               (thread, slot)).fetchone()
-        body, echo, ahead = previous or ("", None, 0)
+        body, mirror, ahead, overlap = previous or ("", None, 0, 0)
+        # An unanchored match is provisional: keep it searchable until the
+        # incoming sequence reaches the snapshot boundary, even across flushes.
+        body, tail = body[:len(body) - overlap], body[len(body) - overlap:]
         observed = len(body) - ahead
         parts = [body]
-        # Adapters emit a rich block followed by its legacy delta. Remember the
-        # unmatched suffix across checkpoints: the last block may have been clipped.
-        mirror = body[observed - echo:observed] if echo else ""
+        # Keep the unmatched rich block itself: collapsing a split attachment
+        # changes the length of the indexed suffix before its legacy delta.
         for frame in frames:
             kind, text = frame["kind"], frame["body"]
             if kind == "turn.block":
-                repeated = echo is None and "".join(parts) == text
-                mirror, echo = text, len(text)
+                repeated = mirror is None and "".join(parts) + tail == text
+                mirror = text
                 if repeated:
-                    observed = len(body)
+                    parts.append(tail)
+                    observed, tail = len(body), ""
                     continue
-            elif kind == "turn.delta":
+            elif kind == "turn.delta" and mirror is not None:
                 text = text.removeprefix(mirror)
                 mirror = ""
-                if echo:
-                    echo = 0
-            else:
-                parts, echo, mirror, observed = [text], None, "", len(body)
+            elif kind == "turn.completed":
+                parts, mirror, observed, tail = [text], None, len(body), ""
                 continue
             if observed < len(body):
-                if body.startswith(text, observed):
+                if observed and body.startswith(text, observed):
                     observed += len(text)
                     continue
-                # The first snapshot can include history from before we subscribed.
-                offset = body.rfind(text, observed) if observed == 0 else -1
-                if offset >= 0:
-                    observed = offset + len(text)
-                    continue
+                if not observed:
+                    text, tail = tail + text, ""
+                    if body.endswith(text) and (len(text) > 1 or text == body):
+                        observed = len(body)
+                        continue
+                    if text in body:
+                        tail = text
+                        continue
                 text = text.removeprefix(body[observed:])
                 observed = len(body)
             parts.append(text)
-        db.execute(_PUT, (thread, slot, strip_artifacts("".join(parts)), frame["seq"]))
-        db.execute("UPDATE messages_index SET echo=?, ahead=?, seq=? WHERE thread=? AND slot=?",
-                   (echo, len(body) - observed, frame["seq"], thread, slot))
+        db.execute(_PUT, (thread, slot, strip_artifacts("".join(parts) + tail), frame["seq"]))
+        db.execute("UPDATE messages_index SET mirror=?, ahead=?, overlap=?, seq=? WHERE thread=? AND slot=?",
+                   (mirror, len(body) - observed, len(tail), frame["seq"], thread, slot))
     db.execute("DELETE FROM search_fragments")
 
 
@@ -330,16 +340,22 @@ def index_event(db, event, seq, version=None):
     kind, payload = event["type"], event.get("payload", {})
     if kind not in ("thread.updated", "turn.started", "turn.delta", "turn.block", "turn.completed"):
         return
-    key = tuple(_text(event, k) for k in ("node_id", "adapter_id", "thread_id"))
+    key = tuple(_string(event, k) for k in ("node_id", "adapter_id", "thread_id"))
     if not all(key) or not isinstance(payload, dict):
         return
+    if kind in ("turn.delta", "turn.block"):
+        # The durable frame already consumed the stream boundary. Standalone
+        # projections (without an event log) use the same filter exactly once.
+        saved = db.execute("SELECT payload_json FROM events WHERE seq=? AND type=? AND " + _KEY,
+                           (seq, kind, *key)).fetchone()
+        payload = json.loads(saved[0])["payload"] if saved else clean_payload(db, event)
     row = _thread(db, key, payload, version)
     thread = row["id"]
     if kind == "thread.updated":
         return
-    turn = _text(payload, "turn_id") or _text(payload, "turnId")
+    turn = _string(payload, "turn_id") or _string(payload, "turnId")
     if kind == "turn.started":
-        turn = turn or _text(payload, "request_id") or f"seq:{seq}"
+        turn = turn or _string(payload, "request_id") or f"seq:{seq}"
         _set_turn(db, row, turn)
         if version is not None:
             db.execute("UPDATE search_threads SET read_version=max(read_version, ?) WHERE id=?", (version, thread))
@@ -352,7 +368,7 @@ def index_event(db, event, seq, version=None):
     block = payload.get("block") if kind == "turn.block" else None
     if isinstance(block, dict) and block.get("kind") == "tool_call":
         if summary := _text(block, "summary"):
-            db.execute(_PUT, (thread, f"tool:{turn}:{_text(block, 'call_id')}", summary, seq))
+            db.execute(_PUT, (thread, f"tool:{turn}:{_string(block, 'call_id')}", summary, seq))
         return
     if kind == "turn.block":
         if not isinstance(block, dict) or block.get("kind") != "text":
@@ -365,7 +381,6 @@ def index_event(db, event, seq, version=None):
     else:
         text = _text(payload, "text")
     if text:
-        text = _GRANT.sub("[attachment]", text)
         db.execute("INSERT INTO search_fragments VALUES (?, ?, ?, ?, ?)", (thread, turn, kind, text, seq))
 
 

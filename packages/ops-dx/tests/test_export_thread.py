@@ -13,6 +13,26 @@ def steps(page):
 
 
 class ExportTests(unittest.TestCase):
+    def test_closed_multiline_secrets_and_truncated_value_share_a_message(self):
+        body = ('DB_PASSWORD="first\nsecond\\"part"\nAPI_KEY=\'third\r\nfourth\'\n'
+                'APP_SECRET="clipped words\nNEXT_TOKEN="hidden words"\npublic')
+        thread = {"messages": [{"role": "user", "text": body}]}
+        for fmt in ("markdown", "html"):
+            clean = export_thread(thread, fmt)
+            text = steps(clean)[0][1] if fmt == "html" else clean
+            self.assertIn("[REDACTED]\n" * 4 + "public", text)
+            self.assertNotRegex(text, "first|second|third|fourth|clipped|words")
+
+    def test_remote_home_names_at_line_and_text_end(self):
+        win = "\\".join(("C:", "Users", "Remote"))
+        custom = "/".join(("/home", "team", "member"))
+        body = f"{custom}/repo\n{win} Smith\r\n{win}&Jones;Smith\\work\n{win} A&&B  \n{win} A & B; Co"
+        thread = {"messages": [{"role": "user", "text": body}]}
+        expected = "~/repo\n~\r\n~\\work\n~  \n~"
+        with patch.dict(os.environ, HOME=custom, USERPROFILE=win):
+            self.assertEqual(steps(export_thread(thread, "html"))[0][1], expected)
+            self.assertIn(expected, export_thread(thread, "markdown"))
+
     def test_clipped_secrets_session_cookie_and_browser_tickets(self):
         title = ('Deploy DB_PASSWORD="first second ' + "x" * 80)[:80]
         body = "\n".join(["APP_SECRET='open quoted secret", "still visible",

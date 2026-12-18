@@ -4,7 +4,7 @@ import json
 import logging
 from time import time
 
-from .search import strip_artifacts
+from .artifacts import strip_artifacts
 
 _ALLOWED = {
     "IDLE": {"RUNNING"},
@@ -56,7 +56,7 @@ def transition(db, task_id, state, *, new_turn=False, turn_id=None, started_seq=
         finished, duration = now, max(0, round((now - row["started"]) * 1000))
     db.execute("""UPDATE tasks SET state=?, updated_at=max(updated_at+0.000001, ?), finished_at=?, duration_ms=?,
                   last_error=?, turn_count=turn_count+? WHERE id=?""",
-               (state, now, finished, duration, error, starting, task_id))
+               (state, now, finished, duration, strip_artifacts(error) if error else error, starting, task_id))
 
 
 def list_tasks(db, *, node_id=None, adapter_id=None, state=None):
