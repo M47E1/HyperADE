@@ -49,7 +49,9 @@ def _body(message):
     return "\n\n".join(filter(None, (text, *tools)))
 
 
-_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*?)(\r?\n|\Z)$")
+_EOL = r"\r\n|\r|\n|\Z"
+_LINES = re.compile(rf"[^\r\n]*(?:{_EOL})")
+_FENCE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})([^\r\n]*)(" + _EOL + r")$")
 _BACKTICKS = re.compile(r"`+")
 
 
@@ -69,6 +71,12 @@ def _inline_spans(line):
     pos, cursors = 0, {}
     for start, end in runs:
         if start < pos:
+            continue
+        # Backslashes escape an opener, but are literal inside a code span.
+        before = start
+        while before and line[before - 1] == "\\":
+            before -= 1
+        if (start - before) % 2:
             continue
         length = end - start
         positions = by_len[length]
@@ -96,7 +104,7 @@ def _restore_delimiters(value, masked, scrub):
     # Greedy redactors can consume a closing backtick. Mask span contents first,
     # then reapply whole-message redaction (including multiline secrets).
     out = []
-    for line in value.splitlines(keepends=True):
+    for line in _LINES.findall(value):
         pos = 0
         for start, end, width in _inline_spans(line):
             out.append(line[pos:start + width])
@@ -125,18 +133,20 @@ def _md_unfenced(line):
 
 def _md_safe(value):
     out, fence, buf = [], None, []
-    for line in value.splitlines(keepends=True):
+    for line in _LINES.findall(value):
         if fence is None:
             match = _opening_fence(line)
             if match:
-                fence, buf = match, [line]
+                char, size = match[1][0], len(match[1])
+                closing = re.compile(rf"^[ ]{{0,3}}{char}{{{size},}}[ \t]*({_EOL})$")
+                fence, buf = (match, closing), [line]
                 continue
             out.append(_md_inline(line))
         else:
             buf.append(line)
-            char, size = fence[1][0], len(fence[1])
-            if re.match(rf"^[ ]{{0,3}}{re.escape(char)}{{{size},}}[ \t]*(\r?\n|\Z)$", line):
-                buf[0] = buf[0][:fence.start(2)] + _escape_md(fence[2]) + fence[3]
+            match, closing = fence
+            if closing.match(line):
+                buf[0] = buf[0][:match.start(2)] + _escape_md(match[2]) + match[3]
                 out.extend(buf)
                 fence, buf = None, []
     if buf:
@@ -156,7 +166,7 @@ def export_thread(thread, format, redact=True):
         if masked.count("`") < value.count("`"):
             masked = _restore_delimiters(value, masked, scrub)
         if heading:
-            return "".join(_md_unfenced(line) for line in masked.splitlines(keepends=True))
+            return "".join(_md_unfenced(line) for line in _LINES.findall(masked))
         return _md_safe(masked)
 
     title = show(thread.get("title") or thread.get("id") or "Thread", heading=True)

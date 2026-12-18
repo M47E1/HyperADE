@@ -13,7 +13,8 @@ _PREFIX = re.compile(r"(?:/api/nodes/[\w-]{0,32}(?:/[a-z]{0,9})?(?:/[\w-]{0,16})
                      + "|".join(_ROOT[:n] for n in range(1, len(_ROOT))) + r")\Z", re.I)
 _THREAD = "node_id=? AND adapter_id=? AND thread_id=?"
 _DISPLAY = {"text", "delta", "content", "body", "prompt", "summary", "message", "error", "output",
-            "stdout", "stderr", "url", "path", "title", "workspace_id", "workspace_name", "worktree_branch"}
+            "stdout", "stderr", "url", "path", "title", "name", "command", "reason",
+            "workspace_id", "workspace_name", "worktree_branch"}
 
 
 def strip_artifacts(text):
@@ -87,11 +88,16 @@ def clean_payload(db, event):
     kind = event["type"]
     key = tuple(event.get(k) or "" for k in ("node_id", "adapter_id", "thread_id"))
     turn = payload.get("turn_id") or payload.get("turnId") or ""
+    if not isinstance(turn, str):
+        turn = ""
     if kind == "thread.updated" and (initial := payload.get("initial_thread_id")):
         db.execute("UPDATE OR REPLACE artifact_streams SET thread_id=? WHERE " + _THREAD,
                    (key[2], *key[:2], initial))
     if kind in ("turn.started", "turn.completed", "turn.failed", "turn.stopped"):
-        db.execute(f"DELETE FROM artifact_streams WHERE {_THREAD} AND turn_id IN (?, '')", (*key, turn))
+        if not turn and kind != "turn.started":
+            db.execute("DELETE FROM artifact_streams WHERE " + _THREAD, key)
+        else:
+            db.execute(f"DELETE FROM artifact_streams WHERE {_THREAD} AND turn_id IN (?, '')", (*key, turn))
     source = None
     if kind == "turn.delta":
         source = payload.get("delta") or payload.get("text")

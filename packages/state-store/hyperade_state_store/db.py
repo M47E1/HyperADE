@@ -1,5 +1,6 @@
 """One serialized SQLite connection per Hub. Callers own transaction boundaries."""
 
+import json
 import os
 import sqlite3
 import stat
@@ -89,9 +90,8 @@ _MIGRATIONS = (
         "DROP TRIGGER IF EXISTS messages_ad",
         "DROP TRIGGER IF EXISTS messages_au",
         *(f"UPDATE {table} SET {column}=strip_artifacts({column}) WHERE {column} LIKE '%/artifacts/%'"
-          for table, column in (("messages_index", "body"), ("search_fragments", "body"),
-                                ("search_threads", "title"), ("search_threads", "workspace_name"),
-                                ("search_workspaces", "name"), ("tasks", "title"))),
+          for table, column in (("messages_index", "body"), ("search_threads", "title"),
+                                ("search_threads", "workspace_name"), ("search_workspaces", "name"))),
     ),
     (
         "ALTER TABLE search_threads ADD COLUMN workspace_version INTEGER NOT NULL DEFAULT -1",
@@ -110,8 +110,7 @@ _MIGRATIONS = (
                                 ("tasks", "worktree_branch"), ("search_threads", "workspace_id"))),
         """UPDATE OR REPLACE search_workspaces SET workspace_id=strip_artifacts(workspace_id)
            WHERE workspace_id LIKE '%/artifacts/%'""",
-        *(f"UPDATE {table} SET payload_json=strip_event(payload_json) WHERE payload_json LIKE '%/artifacts/%'"
-          for table in ("events", "outbox")),
+        "UPDATE outbox SET payload_json=strip_event(payload_json) WHERE payload_json LIKE '%/artifacts/%'",
     ),
 )
 
@@ -143,6 +142,45 @@ def _private_file(path):
         c.windll.kernel32.LocalFree(descriptor)
 
 
+def _migrate_artifact_streams(db):
+    # A route can start with a single slash. Hub sequence preserves each
+    # thread's order even across a rename. Terminal events retire their state.
+    pending = False
+    for seq, raw in db.execute("""SELECT seq, payload_json FROM events WHERE seq >=
+                                  (SELECT min(seq) FROM events WHERE instr(payload_json, '/')) ORDER BY seq"""):
+        if not pending and "/" not in raw:
+            continue
+        event = json.loads(raw)
+        payload = artifacts.clean_payload(db, event)
+        if payload != event.get("payload"):
+            event["payload"] = payload
+            db.execute("UPDATE events SET payload_json=? WHERE seq=?",
+                       (json.dumps(event, ensure_ascii=False, separators=(",", ":")), seq))
+        pending = db.execute("SELECT 1 FROM artifact_streams LIMIT 1").fetchone() is not None
+
+    # Pending search fragments are a second copy, not more live frames.
+    # Mask them independently without advancing the replay boundary twice.
+    current = None
+    for rowid, thread, turn, kind, body in db.execute("""
+            SELECT rowid, thread, turn, kind, body FROM search_fragments
+            WHERE thread IN (SELECT thread FROM search_fragments WHERE instr(body, '/'))
+            ORDER BY thread, turn, seq, rowid"""):
+        if current != (thread, turn) or kind == "turn.completed":
+            prefix, remaining, echo = "", 0, None
+        current = None if kind == "turn.completed" else (thread, turn)
+        if kind == "turn.block":
+            echo = body, prefix, remaining
+        elif echo:
+            # The legacy delta repeats the rich block from its original boundary.
+            if body.startswith(echo[0]):
+                _, prefix, remaining = echo
+            echo = None
+        safe, prefix, remaining = artifacts.mask_chunk(body, prefix, remaining)
+        safe = artifacts.strip_artifacts(safe)
+        if safe != body:
+            db.execute("UPDATE search_fragments SET body=? WHERE rowid=?", (safe, rowid))
+
+
 def _migrate(db):
     db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
     db.create_function("strip_event", 1, artifacts.strip_event)
@@ -154,6 +192,8 @@ def _migrate(db):
     for version, statements in enumerate(_MIGRATIONS[current:], current + 1):
         for statement in statements:
             db.execute(statement)
+        if version == 7:
+            _migrate_artifact_streams(db)
         db.execute("INSERT INTO schema_version VALUES (?)", (version,))
     _configure_search(db)
 

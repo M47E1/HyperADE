@@ -283,9 +283,30 @@ def index_thread(db, node, adapter, detail, since=None, version=None):
                    (len(pending[reply]) - observed, thread, reply))
 
 
+def _suffix_overlap(body, text):
+    """Longest prefix of text at the end of body, linear even for repeated tokens."""
+    size = min(len(body), len(text))
+    suffix = body[len(body) - size:]
+    if text.startswith(suffix):
+        return size
+    fallback = [0] * size
+
+    def advance(k, char):
+        while k and text[k] != char:
+            k = fallback[k - 1]
+        return k + 1 if text[k] == char else 0
+
+    for i in range(1, size):
+        fallback[i] = advance(fallback[i - 1], text[i])
+    k = 0
+    for char in suffix:
+        k = advance(k, char)
+    return k
+
+
 def flush(db):
-    """Fold buffered frames into one FTS update per turn, in arrival order."""
-    rows = db.execute("SELECT * FROM search_fragments ORDER BY thread, turn, rowid").fetchall()
+    """Fold buffered frames into one FTS update per turn, in Hub sequence order."""
+    rows = db.execute("SELECT * FROM search_fragments ORDER BY thread, turn, seq, rowid").fetchall()
     if not rows:
         return
     for (thread, turn), frames in groupby(rows, lambda r: (r["thread"], r["turn"])):
@@ -320,14 +341,21 @@ def flush(db):
                     observed += len(text)
                     continue
                 if not observed:
-                    text, tail = tail + text, ""
+                    text = tail + text
                     if body.endswith(text) and (len(text) > 1 or text == body):
-                        observed = len(body)
+                        observed, tail = len(body), ""
                         continue
                     if text in body:
                         tail = text
                         continue
-                text = text.removeprefix(body[observed:])
+                    # A delayed chunk can cross the snapshot boundary. A lone
+                    # unanchored character may instead be new text.
+                    k = _suffix_overlap(body, text)
+                    if k > 1 or (tail and k == len(body)):
+                        text = text[k:]
+                    tail = ""
+                else:
+                    text = text.removeprefix(body[observed:])
                 observed = len(body)
             parts.append(text)
         db.execute(_PUT, (thread, slot, strip_artifacts("".join(parts) + tail), frame["seq"]))

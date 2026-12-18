@@ -150,6 +150,20 @@ class ExportTests(unittest.TestCase):
         spans = f"`{raw}` and ``a`{raw}`b``"
         self.assertIn(f"{escaped} {spans} {escaped}", markdown(f"{raw} {spans} {raw}"))
 
+    def test_markdown_backslashes_only_escape_opening_backticks(self):
+        for count in (1, 3):
+            self.assertIn("[x&#93;(doc)", markdown("\\" * count + "`[x](doc)`"))
+        for span in (r"\\`[x](doc)`", r"`[x](doc)\`"):
+            self.assertIn(span + " &lt;after&gt;", markdown(span + " <after>"))
+
+    def test_markdown_fences_only_recognize_cr_lf_and_crlf(self):
+        for end in ("\r", "\n", "\r\n"):
+            block = f"~~~{end}<code>{end}~~~{end}"
+            self.assertIn(block + "&lt;after&gt;", markdown(block + "<after>"))
+            self.assertIn("\\~\\~\\~" + end + "&lt;script&gt;", markdown("~~~" + end + "<script>"))
+        for separator in ("\x85", "\u2028", "\u2029"):
+            self.assertIn("&lt;script&gt;", markdown(f"text{separator}~~~\n<script>\n~~~"))
+
     def test_markdown_unclosed_fence_cannot_capture_next_message(self):
         for fence in ("```", "~~~"):
             with self.subTest(fence=fence):
@@ -201,12 +215,22 @@ class ExportTests(unittest.TestCase):
         self.assertLess(perf_counter() - start, 0.25)
         self.assertIn(f"literal {ticks}", md)
 
+    def test_markdown_long_fence_over_many_lines_is_bounded(self):
+        fence = "~" * 10_000
+        block = fence + "\n" + "<code>\n" * 10_000 + fence
+        start = perf_counter()
+        md = markdown(block)
+        self.assertLess(perf_counter() - start, 0.25)
+        self.assertIn(block, md)
+
     def test_markdown_title_does_not_open_multiline_code(self):
-        for title in ("Notes `\n<img src=x> https://unit.test`", "Notes\n```\n<img src=x> https://unit.test\n```"):
+        for title in ("Notes `\n<img src=x> https://unit.test`", "Notes\n```\n<img src=x> https://unit.test\n```",
+                      "Notes\r~~~\r<img src=x> https://unit.test"):
             with self.subTest(title=title):
-                md = export_thread({"title": title, "messages": []}, "markdown")
+                md = export_thread({"title": title, "messages": [{"role": "assistant", "text": "next"}]}, "markdown")
                 self.assertIn("&lt;img src=x&gt; https&#58;//unit.test", md)
-                self.assertNotRegex(md, r"<img|://")
+                self.assertNotRegex(md, r"<img|://|[\r\n] {0,3}(?:`{3,}|~{3,})")
+                self.assertIn("\n## assistant\n\nnext", md)
 
     def test_embedded_steps_are_data_not_markup_even_without_redaction(self):
         attack = '</script><script>alert(1)</script>&\u2028\u2029'

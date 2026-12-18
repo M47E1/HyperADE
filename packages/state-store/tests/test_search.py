@@ -100,7 +100,8 @@ class SearchTests(unittest.TestCase):
             db = self.legacy_store(version)
             with db:
                 tasks.create(db, "desk", "codex", "t")
-                db.execute("UPDATE tasks SET workspace_id=?, worktree_branch=?, last_error=?", (url, url, "lost " + url))
+                db.execute("UPDATE tasks SET title=?, workspace_id=?, worktree_branch=?, last_error=?",
+                           (url, url, url, "lost " + url))
                 db.execute("""INSERT INTO search_threads(node_id, adapter_id, thread_id, workspace_id)
                               VALUES ('desk','codex','t',?)""", (url,))
                 db.execute("""INSERT INTO search_workspaces(node_id, adapter_id, workspace_id, name)
@@ -111,11 +112,74 @@ class SearchTests(unittest.TestCase):
                 with db:
                     _migrate(db)
                     row, = tasks.list_tasks(db)
+                    self.assertEqual(row["title"], "[attachment]")
                     self.assertEqual(row["last_error"], "lost [attachment]")
                     self.assertEqual((row["workspace_id"], row["worktree_branch"]), ("[attachment]",) * 2)
                     self.assertEqual(json.loads(events.replay(db, 0)[0]["payload_json"])["payload"],
                                      dict(error="[attachment]", turn_id="original"))
                     self.assertNotIn("b" * 32, "\n".join(db.iterdump()))
+
+    def test_v7_scrubs_split_grants_and_keeps_only_open_boundaries(self):
+        key = dict(node_id="desk", adapter_id="codex", thread_id="open")
+        for version in (5, 6):
+            db = self.legacy_store(version)
+            with db:
+                db.execute("""INSERT INTO search_threads(node_id, adapter_id, thread_id, active_turn)
+                              VALUES ('desk','codex','open','r')""")
+                # No frame contains /artifacts/. Store a rich block and its echo out of order.
+                second = "facts/file/desk_" + "a" * 16
+                for seq, text in ((2, second), (3, second), (1, "report /api/nodes/desk/arti")):
+                    kind = "turn.block" if seq == 2 else "turn.delta"
+                    data = dict(block=dict(kind="text", text=text)) if seq == 2 else dict(delta=text)
+                    event = dict(key, type=kind, payload=dict(turn_id="r", **data))
+                    db.execute("INSERT INTO events(seq, ts, type, payload_json) VALUES (?,0,?,?)",
+                               (seq, kind, json.dumps(event)))
+                    db.execute("INSERT INTO search_fragments VALUES (1,'r',?,?,?)", (kind, text, seq))
+                for kind, payload in (("turn.delta", dict(turn_id="r", delta="/api/nodes/desk/artifacts/file/")),
+                                      ("turn.failed", {})):
+                    event = dict(key, thread_id="finished", type=kind, payload=payload)
+                    db.execute("INSERT INTO events(ts, type, payload_json) VALUES (0,?,?)", (kind, json.dumps(event)))
+            with db:
+                _migrate(db)
+                self.assertNotIn("a" * 16, "\n".join(db.iterdump()))
+                boundary, = db.execute("SELECT thread_id, remaining FROM artifact_streams")
+                self.assertEqual(tuple(boundary), ("open", 16))
+                event = dict(key, type="turn.delta", payload=dict(turn_id="r", delta="b" * 16 + " done"))
+                search.index_event(db, event, events.append(db, event))
+                self.assertNotIn("b" * 16, "\n".join(db.iterdump()))
+                self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment] done")
+
+    def test_tool_name_and_approval_display_fields_do_not_change_protocol_ids(self):
+        db = self.database()
+        url = "/api/nodes/desk/artifacts/file/desk_" + "a" * 32
+        key = dict(node_id="desk", adapter_id="acp", thread_id="t")
+        block = dict(kind="tool_call", call_id=url, name=url)
+        approval = dict(request_id=url, turn_id=url, command="open " + url, reason=url)
+        events.append(db, dict(key, type="turn.block", payload=dict(block=block)))
+        events.append(db, dict(key, type="turn.approval_required", payload=approval))
+        tool, prompt = [json.loads(row["payload_json"])["payload"] for row in events.replay(db, 0)]
+        self.assertEqual(tool["block"], dict(block, name="[attachment]"))
+        self.assertEqual(prompt, dict(approval, command="open [attachment]", reason="[attachment]"))
+
+    def test_non_string_turn_ids_are_not_bound_to_sqlite(self):
+        db = self.database()
+        for field, value in (("turn_id", ["bad"]), ("turnId", {"bad": True})):
+            event = dict(node_id="desk", adapter_id="codex", thread_id=field, type="turn.delta",
+                         payload={field: value, "delta": "/api/"})
+            events.append(db, event)
+        self.assertEqual([row[0] for row in db.execute("SELECT turn_id FROM artifact_streams")], ["", ""])
+
+    def test_terminal_without_turn_id_clears_only_its_thread(self):
+        for kind in ("turn.completed", "turn.failed", "turn.stopped"):
+            db = self.database()
+            key = dict(node_id="desk", adapter_id="codex", thread_id="t")
+            partial = dict(turn_id="prior", delta="/api/nodes/desk/artifacts/file/desk_")
+            for thread in ("t", "other"):
+                events.append(db, dict(key, thread_id=thread, type="turn.delta", payload=partial))
+            events.append(db, dict(key, type=kind, payload=dict(turn_id="")))
+            self.assertEqual([row[0] for row in db.execute("SELECT thread_id FROM artifact_streams")], ["other"])
+            seq = events.append(db, dict(key, type="turn.delta", payload=dict(delta="lighthouse")))
+            self.assertEqual(json.loads(events.replay(db, seq - 1)[0]["payload_json"])["payload"]["delta"], "lighthouse")
 
     def test_capabilities_stripped_before_snapshot_stream_and_tool_dedup(self):
         db = self.database()
@@ -182,6 +246,7 @@ class SearchTests(unittest.TestCase):
                                                   "report /api/nodes/desk/artifacts/file/[attachment] done"),
                                   (kind, cut))
                 hit = search.query(db, "report")[0]
+                self.assertEqual(hit["thread_id"], str(cut), (kind, cut))
                 self.assertEqual(hit["snippet"], "report [attachment] done", (kind, cut))
             self.assertNotIn("0a1b", "\n".join(db.iterdump()))
 
@@ -291,6 +356,19 @@ class SearchTests(unittest.TestCase):
                 search.flush(db)
             hit, = search.query(db, "gamma" if first == " " else "alpha")
             self.assertEqual(hit["snippet"], "alpha beta" + first + "gamma")
+
+    def test_buffered_deltas_cross_the_snapshot_boundary(self):
+        for body, chunks, expected in (("lighthouse", ("ho", "useful"), "lighthouseful"),
+                                       ("banana", ("nanative",), "bananative")):
+            db = self.database()
+            detail = dict(id="t", running=True, messages=[dict(role="assistant", text=body)])
+            search.index_thread(db, "desk", "codex", detail)
+            for seq, chunk in enumerate(chunks, 1):
+                search.index_event(db, dict(node_id="desk", adapter_id="codex", thread_id="t",
+                                            type="turn.delta", payload=dict(delta=chunk)), seq)
+                search.flush(db)
+            hit, = search.query(db, expected)
+            self.assertEqual(hit["snippet"], expected)
 
     def test_running_snapshot_ahead_of_stream_consumes_only_the_delayed_chunks(self):
         for rich, prior in ((False, False), (False, True), (True, True)):
