@@ -10,6 +10,7 @@ import type { UpdateCheck } from './UpdateModal';
 import './update.css';
 
 const UpdateModal = lazy(() => withScope('modals', import('./UpdateModal')));
+const DecisionInbox = lazy(() => withScope('modals', import('./DecisionInbox')));
 
 export interface SwitchProps {
   disabled: boolean;
@@ -36,11 +37,16 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
   openSettings: () => void;
 }) {
   const canCheck = useStore(state => state.mesh?.can_check_update === true && !state.switching);
+  const demo = useStore(state => state.demo === true || state.mesh?.demo_mode === true);
+  const inboxReady = useStore(state => Boolean(state.mesh) && state.demo !== true && state.mesh?.demo_mode !== true && !state.switching);
   const [open, setOpen] = useState(false);
   const [badge, setBadge] = useState('');
   const [info, setInfo] = useState<UpdateCheck>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxCount, setInboxCount] = useState(0);
+  const [inboxRev, setInboxRev] = useState(0);
   const request = useRef<AbortController>();
 
   async function check(force = false) {
@@ -75,6 +81,34 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
     };
   }, [canCheck]);
 
+  useEffect(() => {
+    if (!inboxReady) {
+      setInboxOpen(false);
+      setInboxCount(0);
+      return;
+    }
+    const abort = new AbortController();
+    const loadCount = async () => {
+      try {
+        const res = await apiFetch<{ pending_count?: unknown }>('/api/inbox?status=pending&limit=1', { signal: abort.signal });
+        if (!abort.signal.aborted && typeof res.pending_count === 'number' && Number.isFinite(res.pending_count))
+          setInboxCount(Math.max(0, Math.trunc(res.pending_count)));
+      } catch { /* Keep top bar quiet when offline; SSE or opening retries. */ }
+    };
+    const onUpdated = (event: Event) => {
+      const count = (event as CustomEvent).detail?.pending_count;
+      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) setInboxCount(count);
+      else void loadCount();
+      setInboxRev(rev => rev + 1);
+    };
+    window.addEventListener('inbox.updated', onUpdated);
+    void loadCount();
+    return () => {
+      window.removeEventListener('inbox.updated', onUpdated);
+      abort.abort();
+    };
+  }, [inboxReady]);
+
   return <>
     <div class="theme-switch" role="group" aria-label={t('themePresets')}>
       {(Object.keys(presets) as Preset[]).map(id => <button key={id} type="button" class={'theme-dot ' + id}
@@ -82,6 +116,17 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
         disabled={disabled} onClick={() => chooseTheme({ preset: id })}>{preset === id && <Check size={10}/>}</button>)}
     </div>
     {!mobile && <ThemeSwitches disabled={disabled} chooseTheme={chooseTheme}/>}
+    <button type="button" class="shell-settings shell-inbox" aria-haspopup="dialog"
+      disabled={demo || disabled}
+      title={inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle')}
+      aria-label={inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle')}
+      onClick={() => setInboxOpen(true)}>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+        <path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7m-16 0v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5m-16 0h5l2 3h2l2-3h5"/>
+      </svg>
+      {!mobile && <span>{t('inbox')}</span>}
+      {!demo && inboxCount > 0 && <span class="inbox-badge">{inboxCount > 99 ? '99+' : inboxCount}</span>}
+    </button>
     {canCheck && <button type="button" class="shell-settings shell-update" aria-haspopup="dialog"
       title={badge ? t('newVersion', { version: badge }) : t('checkUpdates')} aria-label={badge ? t('updateAvailable') : t('checkUpdates')}
       onClick={() => { setOpen(true); void check(); }}>
@@ -101,5 +146,7 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
     </button>
     {canCheck && open && <Suspense fallback={null}><UpdateModal info={info} checking={busy}
       error={error} recheck={() => void check(true)} close={() => setOpen(false)}/></Suspense>}
+    {!demo && inboxOpen && <Suspense fallback={null}><DecisionInbox revision={inboxRev}
+      onCount={setInboxCount} close={() => setInboxOpen(false)}/></Suspense>}
   </>;
 }

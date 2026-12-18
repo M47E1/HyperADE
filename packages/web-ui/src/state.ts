@@ -614,6 +614,11 @@ export function connectEvents(epoch: number) {
         window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));
       return;
     }
+    if (type === 'inbox.updated') {
+      if (fromHub && !current.demo && typeof window !== 'undefined')
+        window.dispatchEvent(new CustomEvent(type, { detail: event.payload }));
+      return;
+    }
     if (type === 'mesh.peer_paired') {
       const { challenge_id, node_id, name } = event.payload;
       if (!current.demo && fromHub && isText(challenge_id) && /^[0-9a-f]{32}$/.test(challenge_id)

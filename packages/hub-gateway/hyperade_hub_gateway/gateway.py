@@ -47,10 +47,11 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import stop_listener, tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
-from hyperade_state_store import StateStore, events, search, tasks
+from hyperade_state_store import StateStore, events, inbox, search, tasks
 from hyperade_state_store.artifacts import strip_artifacts
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
+from . import inbox_service
 from .access import AccessVerifier
 from .approvals import ExternalApprovalStore
 from .assets import AssetCache
@@ -337,6 +338,7 @@ class Gateway(SetupOnboarding):
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
+        self._decision_handlers, self._decision_handlers_lock = {}, Lock()
         self.store = self._reconciler = None
         self._search_version = 0
         self._reconcile_pending, self._reconcile_wake = {}, Event()
@@ -404,6 +406,7 @@ class Gateway(SetupOnboarding):
         with self.lock:
             self._load_mesh_generations()
         with self.store.transaction() as db:
+            inbox.cancel_stale_mcp(db)
             pending = tasks.pending(db)
             latest = db.execute("""SELECT max(version) FROM (
                 SELECT max(read_version, metadata_version) AS version FROM search_threads
@@ -481,6 +484,7 @@ class Gateway(SetupOnboarding):
                         tasks.revoke_node(db, node_id, old_gen, include_legacy=not ssh_owned)
                     if not ssh_owned:
                         events.purge_node(db, node_id)
+                        inbox.cancel_node(db, node_id)
                     db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
                 self._mesh_generations.pop(node_id, None)
                 if not ssh_owned:
@@ -571,6 +575,7 @@ class Gateway(SetupOnboarding):
                 if node_id not in self._pending_reverse_revokes:
                     self._pending_mesh_cleanup.discard(node_id)
             return
+        cancelled_inbox = 0
         with self.store.transaction() as db:
             for node_id in node_ids:
                 old_gen = self._mesh_generations.get(node_id) or ""
@@ -580,6 +585,7 @@ class Gateway(SetupOnboarding):
                         old_gen = row[0]
                 tasks.revoke_node(db, node_id, old_gen)
                 events.purge_node(db, node_id)
+                cancelled_inbox += inbox.cancel_node(db, node_id)
                 db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
         for node_id in node_ids:
             self.log.purge_node(node_id)
@@ -590,8 +596,11 @@ class Gateway(SetupOnboarding):
         search.update(self.store, search.purge_nodes, set(node_ids))
         if reset_cursor:
             self.log.reset(self.store)
+        if cancelled_inbox:
+            inbox_service.broadcast_inbox_updated(self)
 
     def _publish(self, event, *, demo):
+        event, filtered = inbox_service.sanitize_event(event)
         with self.lock:
             if self.demo_mode != demo or self.closed.is_set():
                 return
@@ -608,6 +617,8 @@ class Gateway(SetupOnboarding):
                     logger.warning("Could not persist extension update")
                     return
                 raise
+            if added and not demo and getattr(self, "store", None) is not None:
+                inbox_service.observe_published(self, event, gen, filtered=filtered)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
                                        ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
                 self._wake_reconciler()
@@ -702,12 +713,19 @@ class Gateway(SetupOnboarding):
                 self._publish(event, demo=False)
             except sqlite3.Error:
                 logger.warning("Could not persist external approval event")
+            _, filtered = inbox_service.sync_external_approval(self, item)
             if notify and (epoch is None or self.approvals.can_emit(item["id"], epoch=epoch, notify=True)):
+                raw_notice = {
+                    "approval_id": item["id"], "request_id": item["id"],
+                    "title": f"[{item['risk_level'].upper()}] {strip_artifacts(item['title'])}",
+                    "summary": strip_artifacts(item["summary"]),
+                }
+                notice_payload, _ = inbox_service.sanitize_approval_payload(raw_notice)
+                if filtered:
+                    notice_payload = dict(notice_payload, filtered=True)
                 notice = {
                     "type": "turn.approval_required", "ts": item["created_at"], "node_id": "hub", "adapter_id": "mcp",
-                    "payload": {"approval_id": item["id"], "request_id": item["id"],
-                                "title": f"[{item['risk_level'].upper()}] {strip_artifacts(item['title'])}",
-                                "summary": strip_artifacts(item["summary"])},
+                    "payload": notice_payload,
                 }
                 self.notify_store.dispatch_event(notice)
 
@@ -717,6 +735,24 @@ class Gateway(SetupOnboarding):
                            "ts": utc_now(), "payload": {}}, demo=False)
         except sqlite3.Error:
             logger.warning("Could not persist mesh update")
+
+    def list_inbox(self, filters):
+        return inbox_service.list_inbox(self, filters)
+
+    def record_decision(self, **kwargs):
+        return inbox_service.record_decision(self, **kwargs)
+
+    def cancel_decision(self, item_id=None, **kwargs):
+        return inbox_service.cancel_decision(self, item_id, **kwargs)
+
+    def resolve_decision(self, item_id, decision, **kwargs):
+        return inbox_service.resolve_decision(self, item_id, decision, **kwargs)
+
+    def resolve_external_approval(self, approval_id, decision, *, expected_epoch=None):
+        return inbox_service.resolve_external_approval(self, approval_id, decision, expected_epoch=expected_epoch)
+
+    def resolve_inbox_request(self, item_id, payload, *, expected_epoch=None):
+        return inbox_service.resolve_inbox_request(self, item_id, payload, expected_epoch=expected_epoch)
 
     def list_tasks(self, filters):
         if filters.keys() - {"node_id", "adapter_id", "state"}:
@@ -775,6 +811,7 @@ class Gateway(SetupOnboarding):
             return result, None
         if rest and not search.valid_detail(data):
             return result, None
+        result, data = inbox_service.sanitize_thread_detail(result, data)
         with self.lock:
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
@@ -830,6 +867,12 @@ class Gateway(SetupOnboarding):
         request = object_body(body)
         thread = unquote(path[-1]) if path else None
         approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
+        if approval and not isinstance(node, DemoNode) and not self.demo_mode:
+            settled = inbox_service.resolve_approve_route(
+                self, node_id, node, target, headers, body, request, expected_epoch=expected_epoch,
+            )
+            if settled is not None:
+                return settled
         with self.write_scope(expected_epoch=expected_epoch, allow_demo=isinstance(node, DemoNode)):
             self._ensure_node(node_id, node)
             with self.log.command(approval) as since:
@@ -1627,6 +1670,12 @@ class Gateway(SetupOnboarding):
                     self._handoff_origins.clear()
                     if enabled:
                         self.approvals.set_paused(True)
+                        with self._decision_handlers_lock:
+                            self._decision_handlers.clear()
+                        if self.store is not None:
+                            with suppress(sqlite3.Error):
+                                with self.store.transaction() as db:
+                                    inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
                     with self._mode_cv:
                         self.demo_mode = enabled
                         self._mode_epoch += 1
@@ -1996,6 +2045,8 @@ class Gateway(SetupOnboarding):
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()
+        with self._decision_handlers_lock:
+            self._decision_handlers.clear()
         acquired = []
         wait = getattr(self, "_close_lock_timeout", 2.0) if timeout is None else max(0.0, float(timeout))
         deadline = monotonic() + wait

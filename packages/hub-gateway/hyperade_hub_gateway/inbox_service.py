@@ -1,0 +1,653 @@
+"""Hub-side decision inbox filtering, ingestion, and two-phase settlement."""
+
+from copy import deepcopy
+import http.client
+import json
+import logging
+import socket
+import sqlite3
+from urllib.parse import quote, unquote
+
+from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_adapter_base.blocks import redact
+from hyperade_protocol import decode_json, encode_json
+from hyperade_state_store import inbox, tasks
+
+from .remote import JSON, JSON_LIMIT, PREFIX, reply
+
+logger = logging.getLogger(__name__)
+gateway_logger = logging.getLogger("hyperade_hub_gateway.gateway")
+
+_DECISIONS = ("accept", "decline", "cancel", "answer")
+_TERMINAL = {"accept": "accepted", "decline": "declined", "cancel": "cancelled", "answer": "accepted"}
+_EXT_TERMINAL = {"approved": "accepted", "denied": "declined", "cancelled": "cancelled"}
+_APPROVAL_EVENTS = frozenset({"turn.approval_required", "turn.question"})
+
+
+def sanitize_approval_payload(payload):
+    """Sanitize an approval/question payload dict; return (payload, filtered)."""
+    if not isinstance(payload, dict):
+        return payload, False
+    cleaned, hit = inbox.sanitize_value(payload, extra_redact=redact)
+    if hit:
+        if cleaned is payload:
+            cleaned = deepcopy(payload)
+        cleaned["filtered"] = True
+        return cleaned, True
+    return payload, bool(payload.get("filtered"))
+
+
+def sanitize_event(event):
+    """Sanitize approval/question events before entering SSE, SQLite, outbox, or search."""
+    if not isinstance(event, dict):
+        return event, False
+    kind = event.get("type")
+    payload = event.get("payload")
+    if (kind in _APPROVAL_EVENTS or kind == "approval.external") and isinstance(payload, dict):
+        clean, filtered = sanitize_approval_payload(payload)
+        if clean is not payload or filtered:
+            return dict(event, payload=clean), filtered
+        return event, False
+    if kind == "thread.updated" and isinstance(payload, dict) and isinstance(payload.get("pending_approvals"), list):
+        updated, changed = _sanitize_pending_list(payload["pending_approvals"])
+        if changed:
+            return dict(event, payload=dict(payload, pending_approvals=updated)), True
+    return event, False
+
+
+def _sanitize_pending_list(items):
+    changed = False
+    out = []
+    for entry in items:
+        clean, hit = sanitize_approval_payload(entry)
+        if hit or clean is not entry:
+            changed = True
+        out.append(clean)
+    return out, changed
+
+
+def sanitize_thread_detail(result, data):
+    """Sanitize pending_approvals in GET thread detail before returning or indexing."""
+    if not isinstance(data, dict) or not isinstance(data.get("pending_approvals"), list):
+        return result, data
+    updated, changed = _sanitize_pending_list(data["pending_approvals"])
+    if not changed:
+        return result, data
+    clean_data = dict(data, pending_approvals=updated)
+    raw = encode_json(clean_data)
+    headers = dict(result[1])
+    for key in list(headers):
+        if key.lower() == "content-length":
+            headers[key] = str(len(raw))
+    return (result[0], headers, raw), clean_data
+
+
+def _extract_fields(payload):
+    is_question = payload.get("method") == "item/tool/requestUserInput" or bool(payload.get("questions"))
+    kind = "question" if is_question else "approval"
+    tool = payload.get("tool_call")
+    title = (
+        payload.get("title")
+        or (tool.get("title") if isinstance(tool, dict) else None)
+        or payload.get("method")
+    )
+    summary = None
+    for key in ("summary", "message", "reason", "text", "body"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            summary = val
+            break
+    if summary is None:
+        cmd = payload.get("command")
+        if isinstance(cmd, str) and cmd.strip():
+            summary = cmd
+        elif isinstance(cmd, list) and all(isinstance(part, str) for part in cmd) and cmd:
+            summary = " ".join(cmd)
+    if summary is None and isinstance(payload.get("questions"), list):
+        for q in payload["questions"]:
+            if isinstance(q, dict) and isinstance(q.get("question"), str) and q["question"].strip():
+                summary = q["question"]
+                break
+    options = payload.get("questions") if is_question and isinstance(payload.get("questions"), list) else (
+        payload.get("options") if isinstance(payload.get("options"), list) else []
+    )
+    risk = payload.get("risk_level") if isinstance(payload.get("risk_level"), str) else "normal"
+    return kind, title, summary, options, risk
+
+
+def broadcast_inbox_updated(hub, count=None):
+    """Publish inbox.updated with current pending_count. Never call while holding DB lock."""
+    try:
+        with hub.lock:
+            if hub.demo_mode or hub.closed.is_set() or hub.store is None:
+                return
+            if count is None:
+                with hub.store.transaction() as db:
+                    count = inbox.pending_count(db)
+            hub.log.add({
+                "type": "inbox.updated", "ts": utc_now(), "node_id": "hub",
+                "adapter_id": "system", "payload": {"pending_count": int(count)},
+            })
+    except sqlite3.Error:
+        logger.warning("Could not persist inbox.updated event")
+
+
+def observe_published(hub, event, node_generation, *, filtered=False):
+    """Project an already-appended live event into decision_items and emit inbox.updated."""
+    kind = event.get("type")
+    if kind not in _APPROVAL_EVENTS and kind != "thread.updated":
+        return
+    node_id = event.get("node_id")
+    adapter_id = event.get("adapter_id")
+    thread_id = event.get("thread_id")
+    payload = event.get("payload")
+    if not (node_id and adapter_id and thread_id and isinstance(payload, dict)):
+        return
+    gen = "" if node_generation is None else node_generation
+    count = None
+    try:
+        with hub.store.transaction() as db:
+            if kind in _APPROVAL_EVENTS:
+                req_id = payload.get("request_id") or payload.get("approval_id")
+                if not isinstance(req_id, str) or not req_id:
+                    return
+                row = db.execute(
+                    """SELECT turn_count, approval_ids FROM tasks
+                       LEFT JOIN task_runs ON task_id=id
+                       WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=? AND revoked=0""",
+                    (node_id, adapter_id, thread_id, gen),
+                ).fetchone()
+                if kind == "turn.approval_required":
+                    if row is None or req_id not in json.loads(row["approval_ids"] or "[]"):
+                        return
+                    epoch = max(1, int(row["turn_count"] or 1))
+                else:
+                    epoch = payload.get("epoch") if type(payload.get("epoch")) is int and payload["epoch"] >= 1 else 1
+                item_kind, title, summary, options, risk = _extract_fields(payload)
+                _, created = inbox.upsert_pending(
+                    db, source="adapter", kind=item_kind, node_id=node_id, adapter_id=adapter_id,
+                    thread_id=thread_id, epoch=epoch, request_id=req_id, title=title, summary=summary,
+                    options=options, risk_level=risk, filtered=bool(filtered or payload.get("filtered")),
+                    extra_redact=redact,
+                )
+                if created:
+                    count = inbox.pending_count(db)
+            else:
+                resolved = payload.get("resolved_approval_id")
+                if isinstance(resolved, str) and resolved:
+                    if inbox.cancel_by_request(
+                        db, "adapter", node_id, adapter_id, thread_id, resolved,
+                        reason="resolved_upstream", include_resolving=False,
+                    ):
+                        count = inbox.pending_count(db)
+    except sqlite3.Error:
+        logger.warning("Could not update decision inbox from event")
+        return
+    if count is not None:
+        broadcast_inbox_updated(hub, count)
+
+
+def list_inbox(hub, filters):
+    if filters.keys() - {"status", "limit"}:
+        raise ValueError("Unexpected inbox filter")
+    status = filters.get("status", "pending")
+    if status != "all" and status not in inbox.STATUSES:
+        raise ValueError("Invalid inbox status")
+    raw_limit = filters.get("limit", "50")
+    if isinstance(raw_limit, bool):
+        raise ValueError("Invalid inbox limit")
+    limit = max(1, min(200, int(raw_limit)))
+    with hub.lock:
+        if hub.demo_mode or hub.store is None:
+            return {"items": [], "pending_count": 0}
+        with hub.store.transaction() as db:
+            return {
+                "items": inbox.list_items(db, status=status, limit=limit),
+                "pending_count": inbox.pending_count(db),
+            }
+
+
+def record_decision(hub, *, source, kind, node_id, adapter_id, thread_id, request_id,
+                    epoch=1, title=None, summary=None, options=None, risk_level="normal",
+                    filtered=False, reason="", handler=None):
+    with hub.lock:
+        if hub.demo_mode or hub.store is None:
+            raise AdapterError(409, "inbox_disabled_in_demo", "Decision inbox is disabled in demo mode")
+        store = hub.store
+    with store.transaction() as db:
+        item, created = inbox.upsert_pending(
+            db, source=source, kind=kind, node_id=node_id, adapter_id=adapter_id,
+            thread_id=thread_id, epoch=epoch, request_id=request_id, title=title,
+            summary=summary, options=options, risk_level=risk_level, filtered=filtered,
+            reason=reason, extra_redact=redact,
+        )
+        count = inbox.pending_count(db) if created else None
+    if handler is not None and item["status"] == "pending":
+        with hub._decision_handlers_lock:
+            hub._decision_handlers[item["id"]] = handler
+    if created:
+        broadcast_inbox_updated(hub, count)
+    return item
+
+
+def cancel_decision(hub, item_id=None, *, source=None, node_id=None, adapter_id=None,
+                    thread_id=None, request_id=None, reason="cancelled", include_resolving=False):
+    if hub.store is None:
+        return 0
+    popped_ids = []
+    with hub.store.transaction() as db:
+        if item_id is not None:
+            changed, _ = inbox.finalize(db, item_id, "cancelled", reason=reason, extra_redact=redact)
+            cancelled = 1 if changed else 0
+            popped_ids.append(item_id)
+        else:
+            if source is None or not all((node_id, adapter_id, thread_id, request_id)):
+                raise ValueError("Expected item_id or full decision request identity")
+            statuses = "('pending','resolving')" if include_resolving else "('pending')"
+            popped_ids = [
+                r["id"] for r in db.execute(
+                    f"""SELECT id FROM decision_items
+                        WHERE source=? AND node_id=? AND adapter_id=? AND thread_id=? AND request_id=?
+                          AND status IN {statuses}""",
+                    (source, node_id, adapter_id, thread_id, request_id),
+                ).fetchall()
+            ]
+            cancelled = inbox.cancel_by_request(
+                db, source, node_id, adapter_id, thread_id, request_id,
+                reason=reason, include_resolving=include_resolving,
+            )
+        count = inbox.pending_count(db) if cancelled else None
+    if popped_ids:
+        with hub._decision_handlers_lock:
+            for pid in popped_ids:
+                hub._decision_handlers.pop(pid, None)
+    if cancelled:
+        broadcast_inbox_updated(hub, count)
+    return cancelled
+
+
+def _canonical_decision(raw):
+    if raw in ("accept", "decline", "cancel"):
+        return raw
+    if isinstance(raw, dict):
+        if isinstance(raw.get("optionId"), str) and raw["optionId"]:
+            return "answer"
+        if "approved" in raw and type(raw["approved"]) is bool:
+            return "accept" if raw["approved"] else "decline"
+        return "answer"
+    raise AdapterError(400, "invalid_request", "Expected a valid approval decision")
+
+
+def _map_adapter_decision(item, decision, answer):
+    adapter = item["adapter_id"]
+    options = item.get("options") or []
+    if decision == "answer":
+        if isinstance(answer, dict):
+            if isinstance(answer.get("optionId"), str) and answer["optionId"]:
+                return {"optionId": answer["optionId"]}
+            if answer and all(
+                isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("answers"), list)
+                and all(isinstance(a, str) for a in v["answers"]) for k, v in answer.items()
+            ):
+                return {k: {"answers": list(v["answers"])} for k, v in answer.items()}
+            if isinstance(answer.get("answers"), dict):
+                return answer["answers"] if adapter == "codex" else answer
+            raise AdapterError(400, "invalid_request", "Invalid structured answer payload")
+        if isinstance(answer, str) and answer.strip():
+            if item["kind"] == "question" and adapter == "codex":
+                qid = next((o["id"] for o in options if isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"]), "answer")
+                return {qid: {"answers": [answer]}}
+            if any(isinstance(o, dict) and isinstance(o.get("optionId"), str) for o in options):
+                return {"optionId": answer}
+            return {"answers": [answer]}
+        raise AdapterError(400, "invalid_request", "Expected non-empty answer string or object")
+    if adapter == "codex" and item["kind"] == "question" and decision in ("decline", "cancel"):
+        return {o["id"]: {"answers": []} for o in options if isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"]}
+    if decision == "accept" and isinstance(answer, dict) and isinstance(answer.get("optionId"), str) and answer["optionId"]:
+        return {"optionId": answer["optionId"]}
+    return decision
+
+
+def _release(hub, item_id):
+    try:
+        with hub.store.transaction() as db:
+            inbox.release_claim(db, item_id)
+    except sqlite3.Error:
+        logger.warning("Could not release resolving claim for %s", item_id)
+
+
+def _finish(hub, item_id, status, reason):
+    count = None
+    try:
+        with hub.store.transaction() as db:
+            changed, _ = inbox.finalize(db, item_id, status, reason=reason, extra_redact=redact)
+            if changed:
+                count = inbox.pending_count(db)
+    except sqlite3.Error:
+        logger.warning("Could not finalize decision item %s", item_id)
+        return
+    if count is not None:
+        broadcast_inbox_updated(hub, count)
+
+
+def _error_code(raw, default="node_rejected"):
+    try:
+        body = decode_json(raw, max_bytes=JSON_LIMIT)
+        if isinstance(body, dict) and isinstance(body.get("error"), str) and body["error"]:
+            return body["error"]
+    except ValueError:
+        pass
+    return default
+
+
+def resolve_inbox_request(hub, item_id, payload, *, expected_epoch=None):
+    if payload.keys() - {"decision", "reason", "answer"} or "decision" not in payload:
+        raise ValueError("Expected decision and optional reason/answer")
+    decision = payload["decision"]
+    reason = payload.get("reason", "")
+    answer = payload.get("answer")
+    if decision not in _DECISIONS:
+        raise ValueError("Invalid decision")
+    if reason is not None and (not isinstance(reason, str) or len(reason) > 1000):
+        raise ValueError("reason must be a string up to 1000 characters")
+    if answer is not None and not isinstance(answer, (str, dict)):
+        raise ValueError("answer must be a string or object")
+    return resolve_decision(
+        hub, item_id, decision, reason=reason or "", answer=answer, expected_epoch=expected_epoch,
+    )
+
+
+def resolve_approve_route(hub, node_id, node, target, headers, body, request, *, expected_epoch=None):
+    """Route legacy POST .../approve through unified settlement when tracked in decision_items."""
+    if hub.store is None:
+        return None
+    req_id = request.get("request_id")
+    if not isinstance(req_id, str) or not req_id:
+        return None
+    _, adapter, *path, _ = target.removeprefix(PREFIX + "/").split("/")
+    if not path:
+        return None
+    thread = unquote(path[-1])
+    with hub.store.transaction() as db:
+        row = inbox.find_adapter_item(db, node_id, adapter, thread, req_id)
+    if row is None:
+        return None
+    raw_decision = request.get("decision")
+    canonical = _canonical_decision(raw_decision)
+    return resolve_decision(
+        hub, row["id"], canonical, expected_epoch=expected_epoch, raw_decision=raw_decision,
+        raw_body=body, node=node, target=target, headers=headers, allow_legacy_response=True,
+    )
+
+
+def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected_epoch=None,
+                     raw_decision=None, raw_body=None, node=None, target=None, headers=None,
+                     allow_legacy_response=False, mcp_handler=None):
+    """Unified two-phase settlement shared by /approve, /api/inbox/{id}/resolve, and MCP."""
+    if not isinstance(item_id, str) or not item_id:
+        raise ValueError("Invalid decision item ID")
+    if decision not in _DECISIONS:
+        raise ValueError("Invalid decision")
+    if reason is None:
+        reason = ""
+    if not isinstance(reason, str) or len(reason) > 1000:
+        raise ValueError("reason must be a string up to 1000 characters")
+    if answer is not None and not isinstance(answer, (str, dict)):
+        raise ValueError("answer must be a string or object")
+    terminal = _TERMINAL[decision]
+
+    with hub.write_scope(expected_epoch=expected_epoch, allow_demo=False,
+                         demo_error=("inbox_disabled_in_demo", 409, "Decision inbox is disabled in demo mode")):
+        if hub.store is None:
+            return reply({"error": "inbox_unavailable"}, 503)
+        # Phase 1: short SQLite transaction ONLY (no Hub lock, no network I/O).
+        wire_decision = raw_decision
+        with hub.store.transaction() as db:
+            existing = inbox.get_item(db, item_id)
+            if existing is None:
+                return reply({"error": "not_found"}, 404)
+            if existing["filtered"]:
+                has_answer = answer is not None and answer != "" and answer != {}
+                if (decision in ("accept", "answer") or has_answer
+                        or (reason and inbox.contains_sensitive(reason, extra_redact=redact))):
+                    return reply({"error": "filtered_decision_blocked"}, 403)
+            if existing["status"] != "pending":
+                return reply({"ok": True, "already_settled": True, "status": existing["status"]}, 200)
+            if existing["source"] == "adapter" and raw_decision is None:
+                wire_decision = _map_adapter_decision(existing, decision, answer)
+            claimed, item = inbox.claim_resolving(db, item_id)
+        if not claimed:
+            return reply({"ok": True, "already_settled": True, "status": item["status"]}, 200)
+
+        # Phase 2 & 3: strictly outside DB lock and Hub lock during dispatch.
+        if item["source"] == "adapter":
+            return _settle_adapter(
+                hub, item, terminal, reason, wire_decision,
+                raw_body=raw_body, node=node, target=target, headers=headers,
+                allow_legacy_response=allow_legacy_response,
+            )
+        return _settle_local_source(hub, item, decision, terminal, reason, answer, mcp_handler=mcp_handler)
+
+
+def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
+                    raw_body, node, target, headers, allow_legacy_response):
+    item_id = item["id"]
+    node_id, adapter, thread, req_id = item["node_id"], item["adapter_id"], item["thread_id"], item["request_id"]
+    with hub.lock:
+        if node is None:
+            route_path = f"/api/nodes/{node_id}/agents/{adapter}/threads/{quote(thread, safe='')}/approve"
+            node, target = hub.route_node("POST", route_path, "")
+        node_gen = hub._node_generation(node_id)
+    if node is None or node_gen is None:
+        _finish(hub, item_id, "needs_reconcile", reason or "node_unavailable")
+        return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 502)
+    try:
+        hub._ensure_node(node_id, node)
+    except AdapterError as exc:
+        _finish(hub, item_id, "needs_reconcile", reason or exc.code)
+        if allow_legacy_response:
+            raise
+        return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 502)
+
+    body = raw_body if raw_body is not None else encode_json({"request_id": req_id, "decision": wire_decision})
+    hdrs = dict(headers) if headers is not None else {"Content-Type": JSON, "Content-Length": str(len(body))}
+    approval = ((node_id, adapter, thread), req_id)
+    with hub.log.command(approval) as since:
+        try:
+            result = node.request("POST", target, hdrs, body)
+        except (TimeoutError, socket.timeout):
+            _finish(hub, item_id, "needs_reconcile", reason or "node_timeout")
+            if allow_legacy_response:
+                raise
+            return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 504)
+        except (OSError, http.client.HTTPException):
+            _finish(hub, item_id, "needs_reconcile", reason or "transport_error")
+            if allow_legacy_response:
+                raise
+            return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 502)
+        except AdapterError as exc:
+            if 400 <= exc.status < 500:
+                _release(hub, item_id)
+                if allow_legacy_response:
+                    raise
+                return reply({"error": exc.code, "status": "pending", "reason_forwarded": False}, exc.status)
+            _finish(hub, item_id, "needs_reconcile", reason or exc.code)
+            if allow_legacy_response:
+                raise
+            return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, exc.status)
+
+        status = result[0]
+        if 200 <= status < 300:
+            projected = False
+            with hub.lock:
+                same_node = (
+                    not hub.demo_mode and not hub.closed.is_set()
+                    and hub._node(node_id, False) is node and hub._node_generation(node_id) == node_gen
+                )
+                if same_node:
+                    def project(db):
+                        tasks.answer(db, *approval, since=since, node_generation=node_gen)
+                        inbox.finalize(db, item_id, terminal, reason=reason, extra_redact=redact)
+
+                    try:
+                        hub.log.project(project, node_id=node_id, node_generation=node_gen)
+                        projected = True
+                    except sqlite3.Error:
+                        gateway_logger.warning("Node command succeeded; retrying its task projection")
+                        hub._wake_reconciler()
+            if not projected:
+                _finish(hub, item_id, terminal, reason)
+            else:
+                broadcast_inbox_updated(hub)
+            if allow_legacy_response:
+                return result
+            return reply({"ok": True, "id": item_id, "status": terminal, "already_settled": False, "reason_forwarded": False}, 200)
+        if 400 <= status < 500:
+            _release(hub, item_id)
+            if allow_legacy_response:
+                return result
+            return reply({"error": _error_code(result[2]), "status": "pending", "reason_forwarded": False}, status)
+        _finish(hub, item_id, "needs_reconcile", reason or f"node_http_{status}")
+        if allow_legacy_response:
+            return result
+        return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False},
+                     status if 500 <= status <= 599 else 502)
+
+
+def _settle_local_source(hub, item, decision, terminal, reason, answer, *, mcp_handler):
+    item_id = item["id"]
+    stored_handler = None
+    with hub._decision_handlers_lock:
+        stored_handler = hub._decision_handlers.pop(item_id, None)
+    handler = mcp_handler if mcp_handler is not None else stored_handler
+    if handler is None:
+        if item["source"] == "mcp" and decision != "cancel":
+            _finish(hub, item_id, "needs_reconcile", reason or "mcp_handler_missing")
+            return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 503)
+        _finish(hub, item_id, terminal, reason)
+        return reply({"ok": True, "id": item_id, "status": terminal, "already_settled": False, "reason_forwarded": False}, 200)
+    try:
+        outcome = handler(item, decision, reason, answer)
+    except AdapterError as exc:
+        if 400 <= exc.status < 500:
+            _release(hub, item_id)
+            if stored_handler is not None:
+                with hub._decision_handlers_lock:
+                    hub._decision_handlers[item_id] = stored_handler
+            return reply({"error": exc.code, "status": "pending", "reason_forwarded": False}, exc.status)
+        _finish(hub, item_id, "needs_reconcile", reason or exc.code)
+        return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 502)
+    except (OSError, TimeoutError, http.client.HTTPException, RuntimeError):
+        _finish(hub, item_id, "needs_reconcile", reason or f"{item['source']}_dispatch_failed")
+        return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile", "reason_forwarded": False}, 502)
+    reason_forwarded = bool(outcome.get("reason_forwarded", False)) if isinstance(outcome, dict) else False
+    final_status = outcome.get("terminal", terminal) if isinstance(outcome, dict) else terminal
+    _finish(hub, item_id, final_status, reason)
+    if isinstance(outcome, dict) and outcome.get("already_settled"):
+        return reply({"ok": True, "already_settled": True, "status": final_status}, 200)
+    return reply({"ok": True, "id": item_id, "status": final_status, "already_settled": False, "reason_forwarded": reason_forwarded}, 200)
+
+
+def _mcp_already_settled(hub, approval_id):
+    try:
+        cur = hub.approvals.get(approval_id)
+        mapped = _EXT_TERMINAL.get(cur.get("status"), "cancelled")
+    except AdapterError:
+        mapped = "cancelled"
+    return {"already_settled": True, "terminal": mapped}
+
+
+def sync_external_approval(hub, item):
+    """Mirror ExternalApprovalStore lifecycle into decision_items; return (clean_item, filtered)."""
+    clean, filtered = sanitize_approval_payload(item)
+    if hub.store is None:
+        return clean, filtered
+    aid = item["id"]
+    status = item["status"]
+    try:
+        if status == "pending":
+            summary = clean.get("summary") or ""
+            cmd = clean.get("command")
+            if isinstance(cmd, str) and cmd:
+                summary = f"{summary}\n{cmd}" if summary else cmd
+
+            def _handler(_row, decision, _reason, _answer):
+                if decision == "answer":
+                    raise AdapterError(400, "invalid_request", "External approvals do not accept free-form answers")
+                try:
+                    if decision == "cancel":
+                        hub.approvals.cancel(aid)
+                    else:
+                        hub.approvals.respond(aid, "approve" if decision == "accept" else "deny")
+                except AdapterError as exc:
+                    if exc.code == "approval_already_resolved":
+                        return _mcp_already_settled(hub, aid)
+                    raise
+                return {"reason_forwarded": False}
+
+            record_decision(
+                hub, source="mcp", kind="approval", node_id="hub", adapter_id="mcp",
+                thread_id="mcp", request_id=aid, title=clean.get("title"), summary=summary,
+                risk_level=clean.get("risk_level") or "normal", filtered=filtered, handler=_handler,
+            )
+        else:
+            terminal = _EXT_TERMINAL.get(status, "cancelled")
+            if terminal == "cancelled":
+                cancel_decision(hub, source="mcp", node_id="hub", adapter_id="mcp",
+                                thread_id="mcp", request_id=aid, reason="cancelled", include_resolving=False)
+            else:
+                count = None
+                pop_id = None
+                with hub.store.transaction() as db:
+                    row = inbox.get_by_request(db, source="mcp", node_id="hub", adapter_id="mcp",
+                                               thread_id="mcp", request_id=aid)
+                    if row is not None and row["status"] == "pending":
+                        claimed, _ = inbox.claim_resolving(db, row["id"])
+                        if claimed:
+                            inbox.finalize(db, row["id"], terminal, reason=status)
+                            count = inbox.pending_count(db)
+                            pop_id = row["id"]
+                if pop_id is not None:
+                    with hub._decision_handlers_lock:
+                        hub._decision_handlers.pop(pop_id, None)
+                if count is not None:
+                    broadcast_inbox_updated(hub, count)
+    except (sqlite3.Error, AdapterError):
+        logger.warning("Could not sync external approval %s to decision inbox", aid)
+    return clean, filtered
+
+
+def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None):
+    """Route POST /api/approvals/external/{id}/respond through unified settlement."""
+    if not isinstance(decision, str) or decision not in ("approve", "deny"):
+        return hub.approvals.respond(approval_id, decision)
+    if hub.store is None:
+        return hub.approvals.respond(approval_id, decision)
+    hub.approvals.get(approval_id)
+    with hub.store.transaction() as db:
+        row = inbox.get_by_request(db, source="mcp", node_id="hub", adapter_id="mcp",
+                                   thread_id="mcp", request_id=approval_id)
+    if row is None:
+        return hub.approvals.respond(approval_id, decision)
+    canonical = "accept" if decision == "approve" else "decline"
+    box = {}
+
+    def _mcp_handler(_item, _dec, _reason, _answer):
+        try:
+            box["snapshot"] = hub.approvals.respond(approval_id, decision)
+        except AdapterError as exc:
+            if exc.code == "approval_already_resolved":
+                return _mcp_already_settled(hub, approval_id)
+            raise
+        return {"reason_forwarded": False}
+
+    status, _, raw = resolve_decision(
+        hub, row["id"], canonical, expected_epoch=expected_epoch, mcp_handler=_mcp_handler,
+    )
+    if status == 200:
+        if "snapshot" in box:
+            return box["snapshot"]
+        hub.approvals.get(approval_id)
+        raise AdapterError(409, "approval_already_resolved", "Approval is already resolved")
+    code = _error_code(raw, "forbidden")
+    raise AdapterError(status, code, code)

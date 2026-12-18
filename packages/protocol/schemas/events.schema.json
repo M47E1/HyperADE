@@ -34,7 +34,8 @@
         "drop.clip_added",
         "drop.outbox_updated",
         "extensions.updated",
-        "approval.external"
+        "approval.external",
+        "inbox.updated"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
@@ -42,7 +43,7 @@
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external"]}
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated"]}
     }
   },
   "else": {"required": ["thread_id"]},
@@ -56,6 +57,11 @@
       "files_changed": {"$ref": "#/$defs/count"},
       "additions": {"$ref": "#/$defs/count"},
       "deletions": {"$ref": "#/$defs/count"}
+    }}}}
+  }, {
+    "if": {"properties": {"type": {"const": "inbox.updated"}}},
+    "then": {"properties": {"payload": {"properties": {
+      "pending_count": {"$ref": "#/$defs/count"}
     }}}}
   }],
   "$defs": {

@@ -160,5 +160,8 @@ export default {
   "switchToChinese": "Switch to Chinese",
   "switchToEnglish": "Switch to English",
   "enShort": "EN",
-  "zhShort": "中"
+  "zhShort": "中",
+  "inbox": "Inbox",
+  "inboxTitle": "Waiting for your decision",
+  "inboxPending": "{count} waiting for your decision"
 };

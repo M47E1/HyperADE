@@ -41,6 +41,7 @@ flowchart LR
 | --- | --- |
 | Hub bootstrap | `GET /api/health`, `POST /api/browser/ticket` |
 | Task projection | `GET /api/tasks` with optional `node_id`, `adapter_id` and `state` filters. Missing values are reported as `N/A`. |
+| Decision inbox | `GET /api/inbox` (`status`, `limit`) and `POST /api/inbox/{id}/resolve` (owner auth, non-demo, `<= 16 KiB` JSON body). Unified two-phase settlement with `/approve`; sensitive prompts are filtered before persistence/SSE/notify and blocked from accept/answer (`403 filtered_decision_blocked`). |
 | Hub discovery and pairing | `GET /api/mesh/state`, `GET /api/mesh/discover`, `POST /api/mesh/pair`, `POST /api/mesh/unpair` |
 | Hub preferences and demo | `GET/POST /api/theme`, `POST /api/theme/upload`, `GET /theme-custom/{name}`, `POST /api/demo/toggle` |
 | Notifications and phone onboarding | `GET/POST /api/notify/config`, `POST /api/notify/test`, `GET /api/onboarding/qr` (ticket-free IP URL) |

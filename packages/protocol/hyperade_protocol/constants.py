@@ -57,6 +57,7 @@ EVENT_TYPES = LEGACY_EVENT_TYPES + (
     "drop.outbox_updated",
     "extensions.updated",
     "approval.external",
+    "inbox.updated",
 )
 THREAD_OPTIONAL_EVENTS = get_args(ThreadOptionalEventType)
 

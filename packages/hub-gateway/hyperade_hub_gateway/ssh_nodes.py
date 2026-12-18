@@ -24,8 +24,9 @@ from hyperade_adapter_base.process import start_process_group, terminate_process
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import format_public_key, parse_public_key
 from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_node_id
-from hyperade_state_store import events, search, tasks
+from hyperade_state_store import events, inbox, search, tasks
 
+from . import inbox_service
 from .remote import RemoteNode, reply
 
 
@@ -450,9 +451,12 @@ class SshNodeManager:
             with self.hub.store.transaction() as db:
                 tasks.revoke_node(db, node_id, reg)
                 events.purge_node(db, node_id)
+                cancelled_inbox = inbox.cancel_node(db, node_id)
             self.hub.log.purge_node(node_id)
             search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
+            if cancelled_inbox:
+                inbox_service.broadcast_inbox_updated(self.hub)
 
     def restore(self):
         with self.hub.lock, self.hub.ephemeral.cv:

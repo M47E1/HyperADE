@@ -10,6 +10,7 @@ from unicodedata import category
 
 from hyperade_adapter_base import AdapterError, utc_now
 
+from .inbox_service import sanitize_approval_payload
 from .local import object_body
 from .remote import reply
 
@@ -299,7 +300,7 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
                 return _err(handler, method, 409, "approvals_disabled_in_demo")
             if url.query:
                 return _err(handler, method, 400, "invalid_request")
-            return reply({"approvals": hub.approvals.list_pending()})
+            return reply({"approvals": [sanitize_approval_payload(row)[0] for row in hub.approvals.list_pending()]})
         if method == "POST":
             if not owner_on_loopback:
                 return _err(handler, method, 403, "local_approvals_only")
@@ -318,7 +319,7 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
             return _err(handler, method, 409, "approvals_disabled_in_demo")
         if url.query not in ("", "wait=0", "wait=1"):
             return _err(handler, method, 400, "invalid_request")
-        return reply(hub.approvals.get(tail[0], wait=url.query == "wait=1"))
+        return reply(sanitize_approval_payload(hub.approvals.get(tail[0], wait=url.query == "wait=1"))[0])
     if len(tail) == 2 and tail[1] in ("respond", "cancel"):
         aid, action = tail
         if method != "POST":
@@ -339,5 +340,5 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
         data = object_body(handler._body(APPROVAL_LIMIT))
         if data.keys() != {"decision"}:
             return _err(handler, "GET", 400, "invalid_request")
-        return _run_write(handler, hub, epoch, lambda: reply(hub.approvals.respond(aid, data["decision"])))
+        return _run_write(handler, hub, epoch, lambda: reply(hub.resolve_external_approval(aid, data["decision"], expected_epoch=epoch)))
     return _err(handler, method, 404, "not_found")

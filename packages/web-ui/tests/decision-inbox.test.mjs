@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFile } from 'node:fs/promises';
+import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
+
+function walk(node, out = []) {
+  if (!node || typeof node !== 'object') return out;
+  if (Array.isArray(node)) {
+    for (const child of node) walk(child, out);
+    return out;
+  }
+  out.push(node);
+  if (node.props?.children !== undefined) walk(node.props.children, out);
+  return out;
+}
+
+const baseItem = {
+  id: 'dec-1',
+  source: 'adapter',
+  kind: 'approval',
+  node_id: 'local',
+  adapter_id: 'codex',
+  thread_id: 't1',
+  epoch: 1,
+  request_id: 'req-1',
+  title: 'Run tests',
+  summary: 'pytest -q',
+  options_json: '[]',
+  options: [],
+  risk_level: 'normal',
+  filtered: false,
+  status: 'pending',
+  reason: '',
+  created_at: 1,
+  settled_at: 'N/A',
+};
+
+test('DecisionInbox stays lazy, inert, free of left accent borders, and has no batch approve or allow_always', async () => {
+  const read = name => readFile(new URL('../src/views/' + name, import.meta.url), 'utf8');
+  const inboxSrc = await read('DecisionInbox.tsx');
+  const inboxCss = await read('decisionInbox.css');
+  const topbarSrc = await read('TopbarTools.tsx');
+  const updateCss = await read('update.css');
+  assert.doesNotMatch(inboxSrc, /dangerouslySetInnerHTML|innerHTML|border-(?:left|inline-start)|borderLeft|borderInlineStart/i);
+  assert.doesNotMatch(inboxSrc, /approve\s*all|batch[-_ ]?approve|always allow in this room/i);
+  assert.doesNotMatch(inboxCss, /border-(?:left|inline-start)|border-l\b/i);
+  assert.doesNotMatch(updateCss, /border-(?:left|inline-start)|border-l\b/i);
+  assert.match(topbarSrc, /lazy\(\(\) => withScope\('modals', import\('\.\/DecisionInbox'\)\)\)/);
+  assert.match(topbarSrc, /disabled=\{demo \|\| disabled\}/);
+});
+
+test('DecisionItemCard disables accept/answer for filtered items, hides allow_always, and maps answers', async () => {
+  await i18n.setLocale('en');
+  const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
+  const hooks = import.meta.resolve('preact/hooks');
+  const uiStub = 'data:text/javascript,export function Modal(p){return p;}export function Notice(p){return {type:"Notice",props:p};}';
+  const mod = await import(await moduleUrl('views/DecisionInbox.tsx', {
+    ...jsx, 'preact/hooks': hooks, '../api': apiUrl, '../ui': uiStub,
+  }, src => src.replace("import './decisionInbox.css';", '')));
+
+  // Filtered approval: Accept disabled, Decline/Cancel enabled, warning notice rendered.
+  const submitted = [];
+  const filteredTree = mod.DecisionItemCard({
+    item: { ...baseItem, filtered: true, risk_level: 'high' },
+    busy: false, reason: '', freeAnswer: '', answersById: {},
+    onReason: () => {}, onFreeAnswer: () => {}, onQuestionAnswer: () => {},
+    onSubmit: (d, a) => submitted.push([d, a]),
+  });
+  const nodes = walk(filteredTree);
+  const buttons = nodes.filter(n => n.type === 'button');
+  const byLabel = Object.fromEntries(buttons.map(b => [b.props.children, b]));
+  assert.equal(byLabel.Accept.props.disabled, true);
+  assert.equal(byLabel.Decline.props.disabled, false);
+  assert.equal(byLabel.Cancel.props.disabled, false);
+  byLabel.Accept.props.onClick();
+  byLabel.Decline.props.onClick();
+  assert.deepEqual(submitted, [['decline', undefined]]);
+  assert.ok(nodes.some(n => n.props?.error === true && String(n.props.children).includes('filtered')));
+
+  // ACP allow_always options are never offered in the inbox.
+  const safe = mod.safeChoiceOptions({
+    ...baseItem,
+    options: [
+      { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+      { optionId: 'always', name: 'Allow always', kind: 'allow_always' },
+      { optionId: 'no', name: 'Reject', kind: 'reject_once' },
+    ],
+  });
+  assert.deepEqual(safe.map(o => o.optionId), ['once', 'no']);
+
+  // Question payload maps structured question IDs and free-text fallback.
+  const qItem = {
+    ...baseItem, kind: 'question',
+    options: [{ id: 'env', question: 'Environment?' }],
+  };
+  assert.equal(mod.buildAnswerPayload(qItem, '', {}), undefined);
+  assert.deepEqual(mod.buildAnswerPayload(qItem, '', { env: 'prod' }), { env: { answers: ['prod'] } });
+  assert.equal(mod.buildAnswerPayload({ ...baseItem, kind: 'question' }, '  ok  ', {}), 'ok');
+  assert.equal(mod.riskBadgeClass('critical'), 'badge danger');
+  assert.equal(mod.riskBadgeClass('medium'), 'badge warning');
+  assert.equal(mod.riskBadgeClass('normal'), 'badge');
+
+  // Filtered question disables Answer button and hides answer inputs.
+  const filteredQ = walk(mod.DecisionItemCard({
+    item: { ...qItem, filtered: true },
+    busy: false, reason: '', freeAnswer: 'x', answersById: { env: 'secret' },
+    onReason: () => {}, onFreeAnswer: () => {}, onQuestionAnswer: () => {},
+    onSubmit: () => {},
+  }));
+  const answerBtn = filteredQ.find(n => n.type === 'button' && n.props.children === 'Answer');
+  assert.equal(answerBtn.props.disabled, true);
+  assert.equal(filteredQ.filter(n => n.type === 'input').length, 1); // Only the optional reason input.
+});
+
+test('inbox.updated passes the SSE allowlist and dispatches only from Hub in live mode', async t => {
+  const win = new EventTarget();
+  Object.assign(globalThis, { window: win, location: { hash: '#topology', origin: 'http://example.test' } });
+  t.after(() => { delete globalThis.window; delete globalThis.location; });
+  const state = await import(await moduleUrl('state.ts', {
+    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+  }));
+  const encoder = new TextEncoder();
+  let controller;
+  const response = new Response(new ReadableStream({ start(c) { controller = c; } }), {
+    status: 200, headers: { 'Content-Type': 'text/event-stream' },
+  });
+  let demo = false;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.startsWith('/api/events')) return response;
+    return Response.json({ nodes: [], demo_mode: demo, event_cursor: 0 });
+  });
+  await state.refreshMesh();
+  const close = state.connectEvents(state.getState().epoch);
+  t.after(close);
+  await new Promise(r => setImmediate(r));
+  const counts = [];
+  win.addEventListener('inbox.updated', e => counts.push(e.detail?.pending_count));
+  const send = obj => controller.enqueue(encoder.encode('data: ' + JSON.stringify(obj) + '\n\n'));
+  send({ seq: 1, type: 'inbox.updated', node_id: 'peer', adapter_id: 'codex', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 9 } });
+  send({ seq: 2, type: 'inbox.updated', node_id: 'hub', adapter_id: 'system', ts: '2026-12-01T00:00:00Z', payload: { pending_count: 3 } });
+  await new Promise(r => setTimeout(r, 20));
+  assert.deepEqual(counts, [3]);
+});

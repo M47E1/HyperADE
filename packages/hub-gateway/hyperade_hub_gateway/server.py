@@ -60,6 +60,7 @@ COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
 _HANDOFF = {"/api/handoff/" + action: action for action in HANDOFF_LIMITS}
 _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
+_INBOX_RESOLVE = re.compile(r"/api/inbox/([A-Za-z0-9_-]{1,128})/resolve")
 UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
 _SETUP_ROUTES = {
@@ -878,6 +879,8 @@ class Handler(BaseHTTPRequestHandler):
                                              can_check_update=local_desktop)))
             if path == "/api/tasks":
                 return self._send(reply(hub.list_tasks(extension_query(url.query))))
+            if path == "/api/inbox":
+                return self._send(reply(hub.list_inbox(extension_query(url.query))))
             if path == "/api/search":
                 return self._send(reply(hub.search(extension_query(url.query))))
             if path == "/api/extensions":
@@ -917,6 +920,12 @@ class Handler(BaseHTTPRequestHandler):
                 hub.require_live_extensions()
                 return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
                                                           self.headers, body))
+        if method == "POST" and (inbox_match := _INBOX_RESOLVE.fullmatch(path)):
+            if url.query or url.path != path:
+                return self._deny(400, "invalid_request")
+            self._require_json()
+            payload = object_body(self._body(16384))
+            return self._send(hub.resolve_inbox_request(inbox_match[1], payload, expected_epoch=epoch))
         if method == "POST" and path == "/api/theme":
             payload = object_body(self._body(DEFAULT_MAX_JSON_BYTES))
             with hub.write_scope(expected_epoch=epoch, allow_demo=True):

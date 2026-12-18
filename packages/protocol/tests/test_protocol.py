@@ -18,7 +18,7 @@ from hyperade_protocol.listeners import BorrowedListener
 
 THREAD_OPTIONAL_EVENTS = (
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
-    "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external",
+    "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated",
 )
 
 

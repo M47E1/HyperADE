@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import Lock
 from time import time
 
-from . import artifacts, search
+from . import artifacts, inbox, search
 
 _MIGRATIONS = (
     (
@@ -129,6 +129,30 @@ _MIGRATIONS = (
         """CREATE TABLE IF NOT EXISTS node_generations (
             node_id TEXT PRIMARY KEY, generation TEXT NOT NULL
         )""",
+    ),
+    (
+        """CREATE TABLE IF NOT EXISTS decision_items (
+            id TEXT PRIMARY KEY,
+            source TEXT NOT NULL CHECK(source IN ('adapter','mcp','room')),
+            kind TEXT NOT NULL CHECK(kind IN ('approval','question')),
+            node_id TEXT NOT NULL,
+            adapter_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            epoch INTEGER NOT NULL DEFAULT 1,
+            request_id TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT 'N/A',
+            summary TEXT NOT NULL DEFAULT 'N/A',
+            options_json TEXT NOT NULL DEFAULT '[]',
+            risk_level TEXT NOT NULL DEFAULT 'normal',
+            filtered INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','resolving','accepted','declined','cancelled','needs_reconcile')),
+            reason TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL,
+            settled_at REAL,
+            UNIQUE(source, node_id, adapter_id, thread_id, epoch, request_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS decision_items_status_created ON decision_items(status, created_at DESC)",
+        "CREATE INDEX IF NOT EXISTS decision_items_node ON decision_items(node_id)",
     ),
 )
 
@@ -318,6 +342,7 @@ class StateStore:
                 db.execute("PRAGMA synchronous=NORMAL")
                 db.execute("PRAGMA foreign_keys=ON")
                 _migrate(db)
+                inbox.cancel_stale_mcp(db)
                 db.execute("DELETE FROM clips WHERE expires_at <= ?", (time(),))
         except BaseException:
             self.close()

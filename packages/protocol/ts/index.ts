@@ -49,7 +49,8 @@ export const EVENT_TYPES = [
   "drop.clip_added",
   "drop.outbox_updated",
   "extensions.updated",
-  "approval.external"
+  "approval.external",
+  "inbox.updated"
 ] as const;
 
 export const DEFAULT_LISTEN = "0.0.0.0:18089" as const;
@@ -173,7 +174,7 @@ export type TurnBlock = { turn_id: string } & (
 );
 
 type ThreadOptionalEventType = "heartbeat" | "mesh.updated" | "mesh.peer_paired"
-  | "system.update_available" | "system.update_progress" | "drop.clip_added" | "drop.outbox_updated" | "extensions.updated" | "approval.external";
+  | "system.update_available" | "system.update_progress" | "drop.clip_added" | "drop.outbox_updated" | "extensions.updated" | "approval.external" | "inbox.updated";
 
 export type AgentEvent = {
   seq: number;

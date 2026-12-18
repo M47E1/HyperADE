@@ -320,6 +320,10 @@ def validate_agent_event(value: object) -> AgentEvent:
         for key in ("seq", "files_changed", "additions", "deletions"):
             if key in payload and (type(payload[key]) is not int or payload[key] < (1 if key == "seq" else 0)):
                 raise ValueError("invalid checkpoint counter")
+    elif event["type"] == "inbox.updated":
+        payload = event["payload"]
+        if "pending_count" in payload and (type(payload["pending_count"]) is not int or payload["pending_count"] < 0):
+            raise ValueError("invalid inbox pending_count")
     return cast(AgentEvent, event)
 
 
