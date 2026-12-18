@@ -280,7 +280,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [ctxPreviewKey, setCtxPreviewKey] = useState('');
   const ctxAbort = useRef<AbortController>();
   const ctxSeq = useRef(0);
-  const pendingExtPrompt = useRef('');
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const extContextsRef = useRef(extContexts);
+  extContextsRef.current = extContexts;
+  const promotedStateRef = useRef(promotedState);
+  promotedStateRef.current = promotedState;
+  const pendingExtPrompt = useRef<{ text: string; paneId: string; targetKey: string }>();
+  const stagedDraftRef = useRef<{ text: string; paneId: string; targetKey: string }>();
+  const prevScopeRef = useRef<{ paneId: string; targetKey: string; thread: string; workspace: string }>();
+  const lastExtEpoch = useRef(epoch);
   const [patch, setPatch] = useState<DiffRequest & { scope: string }>();
   const primaryReview = useRef<{ thread: string; workspace: string; prompt: string }>();
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -333,6 +342,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     ctxAbort.current?.abort();
     ctxAbort.current = undefined;
     ctxSeq.current++;
+    extContextsRef.current = undefined;
     setExtContexts(undefined);
     setCtxOpen(false);
     setCtxQuery('');
@@ -404,15 +414,45 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     return () => { abort.abort(); moreRead.current?.abort(); };
   }, [listRefresh, recovery, listRevision, target]);
 
+  function takeScopeExtPrompt(
+    hasReview: boolean,
+    prevScope?: { paneId: string; targetKey: string; thread: string; workspace: string },
+  ): string {
+    const stagedPending = pendingExtPrompt.current;
+    pendingExtPrompt.current = undefined;
+    const stagedDraft = stagedDraftRef.current;
+    stagedDraftRef.current = undefined;
+    if (hasReview || demo || thread || promotedState) return '';
+    if (
+      stagedPending && !selection.workspace &&
+      stagedPending.paneId === primaryPaneId && stagedPending.targetKey === primaryTargetKey
+    ) {
+      stagedDraftRef.current = { text: stagedPending.text, paneId: primaryPaneId, targetKey: primaryTargetKey };
+      draftRef.current = stagedPending.text;
+      return stagedPending.text;
+    }
+    if (
+      stagedDraft && selection.workspace !== '' &&
+      prevScope?.paneId === primaryPaneId && prevScope.targetKey === primaryTargetKey &&
+      prevScope.thread === '' && prevScope.workspace === '' &&
+      stagedDraft.paneId === primaryPaneId && stagedDraft.targetKey === primaryTargetKey &&
+      draftRef.current === stagedDraft.text
+    ) {
+      return stagedDraft.text;
+    }
+    return '';
+  }
+
   useEffect(() => {
     pinned.current = true;
     setExportOpen(false);
+    const prevScope = prevScopeRef.current;
+    prevScopeRef.current = { paneId: primaryPaneId, targetKey: primaryTargetKey, thread, workspace: selection.workspace };
     const pending = primaryReview.current;
     primaryReview.current = undefined;
     const review = pending?.thread === thread && pending.workspace === selection.workspace
       && live.detail?.workspace_id === pending.workspace ? pending : undefined;
-    const extPrompt = !thread && !selection.workspace && !demo ? pendingExtPrompt.current : '';
-    pendingExtPrompt.current = '';
+    const extPrompt = takeScopeExtPrompt(Boolean(review), prevScope);
     setActionError('');
     setDraft(review?.prompt ?? extPrompt);
     setMedia(undefined);
@@ -438,8 +478,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     let active = true;
     const reqEpoch = epoch;
+    if (lastExtEpoch.current !== reqEpoch) {
+      lastExtEpoch.current = reqEpoch;
+      pendingExtPrompt.current = undefined;
+      stagedDraftRef.current = undefined;
+    }
     if (demo) {
-      pendingExtPrompt.current = '';
+      pendingExtPrompt.current = undefined;
+      stagedDraftRef.current = undefined;
       clearContexts();
       if (extMod) extMod.consumeExtensionPrompt(-1);
       else void loadExtApi().then(mod => { mod.consumeExtensionPrompt(-1); }).catch(() => {});
@@ -450,14 +496,23 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       if (!active || !mountedRef.current) return;
       const state = getState();
       if (state.demo || state.epoch !== reqEpoch) { mod.consumeExtensionPrompt(-1); return; }
-      if (state.tab !== 'commander' || busyForTarget(state) || promotedState) return;
+      const paneId = getPrimaryPaneId ? getPrimaryPaneId() : primaryPaneIdRef.current;
+      if (state.tab !== 'commander' || busyForTarget(state) || isPaneSending(paneId) || promotedStateRef.current) return;
       const staged = mod.consumeExtensionPrompt(reqEpoch);
       if (!staged) return;
       setShowChat(true);
-      if (state.selection.thread || state.selection.workspace) {
-        pendingExtPrompt.current = staged;
+      const curTargetKey = JSON.stringify([state.selection.node, state.selection.adapter]);
+      if (state.selection.thread) {
+        pendingExtPrompt.current = { text: staged, paneId, targetKey: curTargetKey };
+        stagedDraftRef.current = undefined;
         selectCommander({ ...state.selection, workspace: '', thread: '' });
+      } else if (curTargetKey !== primaryTargetKey || paneId !== primaryPaneId) {
+        pendingExtPrompt.current = { text: staged, paneId, targetKey: curTargetKey };
+        stagedDraftRef.current = undefined;
       } else {
+        pendingExtPrompt.current = undefined;
+        stagedDraftRef.current = state.selection.workspace ? undefined : { text: staged, paneId, targetKey: curTargetKey };
+        draftRef.current = staged;
         setDraft(staged);
       }
     };
@@ -683,7 +738,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     mountedTarget.current = primaryTargetKey;
     refreshedAfterConnect.current = false;
     primaryReview.current = undefined;
-    pendingExtPrompt.current = '';
+    pendingExtPrompt.current = undefined;
+    stagedDraftRef.current = undefined;
     clearContexts();
     treeTask.current = undefined;
     retryId.current = undefined;
@@ -729,6 +785,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     if (mountedPane.current === primaryPaneId) return;
     mountedPane.current = primaryPaneId;
+    pendingExtPrompt.current = undefined;
+    stagedDraftRef.current = undefined;
     uploadBatchRef.current++;
     batch.current?.abort.abort();
     batch.current = undefined;
@@ -768,6 +826,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     if (!promotedState || promotedState.seq === lastPromoteSeq.current) return;
     if (promotedState.paneId !== primaryPaneId || promotedState.scope !== scope) return;
     lastPromoteSeq.current = promotedState.seq;
+    pendingExtPrompt.current = undefined;
+    stagedDraftRef.current = undefined;
     setDraft(promotedState.draft);
     retryId.current = promotedState.retry;
     if (promotedState.retry) {
@@ -921,7 +981,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         }
       }
       delivered?.();
-      if (isCurrent()) { retryId.current = undefined; if (!delivered) setDraft(''); }
+      if (isCurrent()) { retryId.current = undefined; if (!delivered) { stagedDraftRef.current = undefined; setDraft(''); } }
     }, report);
   }
 
@@ -953,22 +1013,22 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         setCtxError(t('cmdCtxEmpty'));
         return;
       }
-      let truncated = false;
-      const mergedMod = api;
-      setExtContexts(old => {
-        const base = old?.scope === scope ? old.rows : [];
-        const merged = mergedMod.mergeAttachedContexts(base, {
-          id: provider.id,
-          trigger: provider.context_provider.trigger,
-          label: provider.context_provider.label,
-        }, res.items);
-        truncated = merged.truncated;
-        return { scope, rows: merged.rows };
-      });
-      if (truncated) setCtxError(t('cmdCtxTruncated'));
+      const base = extContextsRef.current?.scope === scope ? extContextsRef.current.rows : [];
+      const merged = api.mergeAttachedContexts(base, {
+        id: provider.id,
+        trigger: provider.context_provider.trigger,
+        label: provider.context_provider.label,
+      }, res.items);
+      const next = { scope, rows: merged.rows };
+      extContextsRef.current = next;
+      setExtContexts(next);
+      if (merged.truncated) setCtxError(t('cmdCtxTruncated'));
       setCtxOpen(false);
       setCtxQuery('');
-      if (strip) setDraft(prev => (prev === reqDraft ? api!.stripTriggerMatch(prev, strip) : prev));
+      if (strip) {
+        stagedDraftRef.current = undefined;
+        setDraft(prev => (prev === reqDraft ? api!.stripTriggerMatch(prev, strip) : prev));
+      }
     } catch (error) {
       if (!abort.signal.aborted && ctxSeq.current === reqId && getState().epoch === reqEpoch && !getState().demo && isCurrent()) {
         setCtxError(api ? api.extErrorText(error, 'commander') : errorText(error));
@@ -981,6 +1041,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   function fillPrompt(text: string) {
     if (!isCurrent() || busyForTarget()) return false;
+    stagedDraftRef.current = undefined;
     setDraft(old => old ? old + '\n\n' + text : text);
     requestAnimationFrame(() => { if (isCurrent()) composer.current?.focus(); });
     return true;
@@ -1360,7 +1421,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               </button>
               <button type="button" disabled={Boolean(busy)} aria-label={t('cmdCtxRemove', { title: item.title })}
                 onClick={() => {
-                  setExtContexts(old => old?.scope === scope ? { scope, rows: old.rows.filter(row => row.key !== item.key) } : old);
+                  const next = extContextsRef.current?.scope === scope
+                    ? { scope, rows: extContextsRef.current.rows.filter(row => row.key !== item.key) }
+                    : extContextsRef.current;
+                  extContextsRef.current = next;
+                  setExtContexts(next);
                   if (ctxPreviewKey === item.key) setCtxPreviewKey('');
                 }}>
                 <X size={12}/>
@@ -1411,7 +1476,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
                 placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
-                disabled={blocked || (running && !steer)} onInput={event => setDraft(event.currentTarget.value)}
+                disabled={blocked || (running && !steer)} onInput={event => { stagedDraftRef.current = undefined; setDraft(event.currentTarget.value); }}
                 onPaste={event => {
                   if (!canAttach || !event.clipboardData) return;
                   const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));

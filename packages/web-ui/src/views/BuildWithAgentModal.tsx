@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   buildAgentExtensionPrompt, EXTENSION_TEMPLATES, extErrorText, isReservedExtId, isValidExtId,
-  MAX_API_DOC_CHARS, scaffoldExtension, stageExtensionPrompt,
+  MAX_API_DOC_CHARS, scaffoldExtension, scheduleExtensionsRefresh, stageExtensionPrompt,
   type ExtensionTemplate, type ScaffoldExtensionResponse,
 } from '../extensionsApi';
 import { t, type Key } from '../i18n';
-import { getState, refreshExtensions } from '../state';
+import { getState, refreshExtensions, subscribeState } from '../state';
 import { Modal, Notice } from '../ui';
 
 const TEMPLATE_LABELS: Readonly<Record<ExtensionTemplate, Key>> = {
@@ -90,7 +90,7 @@ export function BuildWithAgentModal({
       });
       stageExtensionPrompt(startEpoch, prompt);
       if (onScaffolded) onScaffolded(res);
-      else void refreshExtensions();
+      else scheduleExtensionsRefresh(startEpoch, getState, refreshExtensions, subscribeState);
       if (!inline) close?.();
       location.hash = '#commander';
     } catch (err) {

@@ -52,6 +52,12 @@ const stateUrl = data(`
     nodes: defaultNodes(), threads: new Map(), busy: new Map(), running: new Map(),
   };
   export const log = { refreshes: 0, receipts: [], selections: [], controls: [] };
+  const listeners = new Set();
+  export const subscribeState = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+  export function patchState(patch) {
+    Object.assign(state, patch);
+    for (const fn of [...listeners]) fn();
+  }
   export function resetState(overrides = {}) {
     state.tab = 'commander'; state.epoch = 1; state.demo = false; state.recovery = 0;
     state.pendingApprovals = 0; state.mesh = { local_setup: true };
@@ -138,6 +144,10 @@ const { AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', {
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
+const SHA_C = 'c'.repeat(64);
+const scanOk = (id, sha256, extra = {}) => ({
+  id, name: id, version: '1.0.0', sha256, permissions_note: '', files: ['extension.json'], findings: [], ok: true, ...extra,
+});
 await i18n.setLocale('en');
 
 function patchGlobal(ctx, key, value) {
@@ -147,6 +157,10 @@ function patchGlobal(ctx, key, value) {
 }
 
 function setupEnv(ctx, handler) {
+  ctx.after(() => {
+    extApi.resetPendingExtensionRefresh();
+    extApi.consumeExtensionPrompt(-1);
+  });
   const loc = { origin: 'http://127.0.0.1:18089', hash: '#settings/extensions' };
   patchGlobal(ctx, 'location', loc);
   const calls = [];
@@ -248,7 +262,7 @@ test('ExtensionsHub never fetches catalog on installed tab; fetches on demand an
   assert.doesNotMatch(textOf(render()), /Stale2/);
 });
 
-test('ExtensionsHub catalog installs with trust:false by default, caches findings, and surfaces scan_failed', async ctx => {
+test('ExtensionsHub catalog installs with trust:false by default, fetches fresh /scan on enable, and surfaces scan_failed', async ctx => {
   mockState.resetState({ extensions: [] });
   let failScan = false;
   const { calls } = setupEnv(ctx, ({ url }) => {
@@ -265,6 +279,13 @@ test('ExtensionsHub catalog installs with trust:false by default, caches finding
         findings: [{ severity: 'warning', code: 'network_import', path: 'backend.py', line: 1, message: 'Uses urllib' }],
         extensions: { hub: [{ id: 'rag-mod', name: 'RAG Mod', version: '0.2.0', target: 'hub', status: 'disabled', enabled: false, trusted: false, managed: true, sha256: SHA_A, needs_trust_confirmation: true }], node: [] },
       };
+    }
+    if (url === '/api/extensions/rag-mod/scan') {
+      return scanOk('rag-mod', SHA_A, {
+        name: 'RAG Mod', version: '0.2.0', permissions_note: 'Calls configured RAG endpoint',
+        files: ['backend.py', 'extension.json'],
+        findings: [{ severity: 'warning', code: 'network_import', path: 'backend.py', line: 1, message: 'Uses urllib' }],
+      });
     }
     return {};
   });
@@ -288,7 +309,7 @@ test('ExtensionsHub catalog installs with trust:false by default, caches finding
   assert.match(textOf(tree), /Forbidden eval/);
   assert.deepEqual(calls.at(-1).body, { id: 'rag-mod', version: '0.2.0', trust: false });
 
-  // Success path sends trust:false, updates list, and caches warning finding for trust modal.
+  // Success path sends trust:false, updates list, and opening trust modal fetches /scan on demand.
   failScan = false;
   buttonText(tree, i18n.t('extCatInstall')).onClick();
   await setImmediate();
@@ -296,9 +317,14 @@ test('ExtensionsHub catalog installs with trust:false by default, caches finding
   tree = render();
   buttonText(tree, i18n.t('extActionEnable')).onClick();
   tree = render();
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  assert.equal(calls.filter(c => c.url === '/api/extensions/rag-mod/scan').length, 1);
+  await setImmediate();
+  tree = render();
   const dialog = find(tree, 'dialog')[0];
   assert.ok(dialog);
   assert.match(textOf(dialog.children), /Uses urllib/);
+  assert.match(textOf(dialog.children), /Calls configured RAG endpoint/);
   assert.match(textOf(dialog.children), new RegExp(SHA_A));
   // Confirm disabled until warning checkbox is ticked.
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
@@ -307,21 +333,36 @@ test('ExtensionsHub catalog installs with trust:false by default, caches finding
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, false);
 });
 
-test('ExtensionsHub trust modal handles 409/403, empty sha256, error findings, and hides Remove for external extensions', async ctx => {
+test('ExtensionsHub trust modal handles /scan states, 409/403 re-scan, drift, and hides Remove for external extensions', async ctx => {
   mockState.resetState({
     extensions: [
       { id: 'ext-managed', name: 'Managed', version: '1.0.0', target: 'hub', status: 'untrusted', enabled: false, trusted: false, managed: true, sha256: SHA_A, needs_trust_confirmation: true },
-      { id: 'ext-external', name: 'External', version: '1.0.0', target: 'hub', status: 'active', enabled: true, trusted: true },
-      { id: 'ext-drifted', name: 'Drifted', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: true, sha256: SHA_A, needs_trust_confirmation: false },
-      { id: 'ext-nosha', name: 'NoSha', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: false, sha256: '', needs_trust_confirmation: true },
-      { id: 'ext-errfind', name: 'ErrFind', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: false, sha256: SHA_A, needs_trust_confirmation: true, findings: [{ severity: 'error', code: 'shell_exec', path: 'backend.py', line: 2, message: 'Bad shell' }] },
+      { id: 'ext-external', name: 'External', version: '1.0.0', target: 'hub', status: 'active', enabled: true, trusted: true, managed: false },
     ],
   });
-  let toggleStep = 0;
+  let toggle409Step = 0;
+  let toggle403Step = 0;
+  let scanDeferred;
+  const scanMode = {
+    'ext-drifted': () => scanOk('ext-drifted', SHA_B),
+    'ext-403': () => scanOk('ext-403', SHA_B),
+    'ext-loading': () => { scanDeferred = deferred(); return scanDeferred.promise; },
+    'ext-scanerr': () => ({ __status: 403, body: { error: 'unsafe_extension_tree' } }),
+    'ext-nofiles': () => ({ id: 'ext-nofiles', name: 'ext-nofiles', version: '1.0.0', permissions_note: '', sha256: SHA_A, findings: [], ok: true }),
+    'ext-nofindings': () => ({ id: 'ext-nofindings', name: 'ext-nofindings', version: '1.0.0', permissions_note: '', sha256: SHA_A, files: ['extension.json'], ok: true }),
+    'ext-mismatch': () => scanOk('ext-mismatch', SHA_B, { permissions_note: 'Fresh v2 note' }),
+    'ext-errfind': () => scanOk('ext-errfind', SHA_A, { ok: false, findings: [{ severity: 'error', code: 'shell_exec', path: 'backend.py', line: 2, message: 'Bad shell' }] }),
+  };
   const { calls } = setupEnv(ctx, ({ url, method }) => {
-    if (url === '/api/extensions/ext-drifted/toggle' && toggleStep === 0) {
-      toggleStep++;
+    const scanMatch = /^\/api\/extensions\/([^/]+)\/scan$/.exec(url);
+    if (scanMatch && scanMode[scanMatch[1]]) return scanMode[scanMatch[1]]();
+    if (url === '/api/extensions/ext-drifted/toggle' && toggle409Step === 0) {
+      toggle409Step++;
       return { __status: 409, body: { error: 'trust_confirmation_required', needs_trust_confirmation: true, sha256: SHA_B } };
+    }
+    if (url === '/api/extensions/ext-403/toggle' && toggle403Step === 0) {
+      toggle403Step++;
+      return { __status: 403, body: { error: 'trust_confirmation_required', needs_trust_confirmation: true, sha256: SHA_B } };
     }
     if (url.endsWith('/toggle') || method === 'DELETE') return { hub: mockState.getState().extensions, node: [] };
     return {};
@@ -331,8 +372,9 @@ test('ExtensionsHub trust modal handles 409/403, empty sha256, error findings, a
 
   const render = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: true, demo: false, epoch: 1 }));
   let tree = render();
-  // Only managed extension has a Remove button.
+  // Only managed extension has a Remove button; external still has Toggle.
   assert.equal(find(tree, 'button').filter(b => textOf(b.children).trim() === i18n.t('remove')).length, 1);
+  assert.equal(find(tree, 'button').filter(b => b.role === 'switch').length, 2);
 
   // Removing opens modal (never window.confirm) and issues DELETE on confirm.
   buttonText(tree, i18n.t('remove')).onClick();
@@ -344,35 +386,91 @@ test('ExtensionsHub trust modal handles 409/403, empty sha256, error findings, a
   assert.equal(calls.at(-1).url, '/api/extensions/ext-managed');
   render();
 
-  // Untrusted/drifted ext opens modal on 409 with SHA_B and sends confirm_trust_sha256.
+  const mk = (id, extra = {}) => ({
+    id, name: id, version: '1.0.0', target: 'hub', status: 'disabled', enabled: false,
+    trusted: false, managed: true, sha256: SHA_A, needs_trust_confirmation: true, ...extra,
+  });
   mockState.resetState({
     extensions: [
-      { id: 'ext-drifted', name: 'Drifted', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: true, sha256: SHA_A, needs_trust_confirmation: false },
-      { id: 'ext-nosha', name: 'NoSha', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: false, sha256: '', needs_trust_confirmation: true },
-      { id: 'ext-errfind', name: 'ErrFind', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, trusted: false, sha256: SHA_A, needs_trust_confirmation: true, findings: [{ severity: 'error', code: 'shell_exec', path: 'backend.py', line: 2, message: 'Bad shell' }] },
+      mk('ext-drifted', { trusted: true, needs_trust_confirmation: false }),
+      mk('ext-403', { trusted: true, needs_trust_confirmation: false }),
+      mk('ext-loading'),
+      mk('ext-scanerr', { sha256: '' }),
+      mk('ext-nofiles'),
+      mk('ext-nofindings'),
+      mk('ext-mismatch', { permissions_note: 'Stale v1 note' }),
+      mk('ext-errfind'),
     ],
   });
   const render2 = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: true, demo: false, epoch: 1 }));
-  tree = render2();
-  const enableBtns = find(tree, 'button').filter(b => textOf(b.children).trim() === i18n.t('extActionEnable'));
-  enableBtns[0].onClick();
+  const enableAt = idx => find(render2(), 'button').filter(b => textOf(b.children).trim() === i18n.t('extActionEnable'))[idx];
+
+  // 409 triggers modal + /scan for SHA_B and confirms SHA_B; a second 409 on confirm re-scans SHA_C.
+  enableAt(0).onClick();
+  await setImmediate();
   await setImmediate();
   tree = render2();
   assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(SHA_B));
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, false);
   buttonText(tree, i18n.t('extTrustConfirm')).onClick();
   await setImmediate();
   assert.deepEqual(calls.at(-1).body, { enabled: true, confirm_trust_sha256: SHA_B });
   render2();
 
-  // Empty sha256 disables confirm button.
-  find(render2(), 'button').filter(b => textOf(b.children).trim() === i18n.t('extActionEnable'))[1].onClick();
+  // Distinct 403 needs_trust_confirmation also opens modal + /scan and confirms SHA_B.
+  enableAt(1).onClick();
+  await setImmediate();
+  await setImmediate();
+  tree = render2();
+  assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(SHA_B));
+  buttonText(tree, i18n.t('extTrustConfirm')).onClick();
+  await setImmediate();
+  assert.equal(calls.at(-1).url, '/api/extensions/ext-403/toggle');
+  assert.deepEqual(calls.at(-1).body, { enabled: true, confirm_trust_sha256: SHA_B });
+  render2();
+
+  // While /scan is loading, confirm is disabled; cancelling aborts the scan.
+  enableAt(2).onClick();
   tree = render2();
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
-  assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(i18n.t('extErrUnsafeTree').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(i18n.t('extTrustScanning').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const loadingSignal = calls.at(-1).signal;
   buttonText(tree, i18n.t('cancel')).onClick();
+  assert.equal(loadingSignal.aborted, true);
+  scanDeferred.resolve(scanOk('ext-loading', SHA_A));
+  await setImmediate();
+  assert.equal(find(render2(), 'dialog').length, 0);
+
+  // On /scan error, missing files, or missing findings, confirm stays disabled (never falls back to []).
+  for (const idx of [3, 4, 5]) {
+    enableAt(idx).onClick();
+    await setImmediate();
+    tree = render2();
+    assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+    assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(i18n.t('extErrUnsafeTree').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    buttonText(tree, i18n.t('cancel')).onClick();
+  }
+
+  // SHA-256 mismatch disables confirm, hides stale listing note, shows fresh note, and unlocks after Review new version.
+  enableAt(6).onClick();
+  await setImmediate();
+  tree = render2();
+  const mismatchText = textOf(find(tree, 'dialog')[0].children);
+  assert.match(mismatchText, /Fresh v2 note/);
+  assert.doesNotMatch(mismatchText, /Stale v1 note/);
+  assert.match(mismatchText, new RegExp(SHA_B));
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  buttonText(tree, i18n.t('extTrustReviewNew')).onClick();
+  tree = render2();
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, false);
+  buttonText(tree, i18n.t('extTrustConfirm')).onClick();
+  await setImmediate();
+  assert.deepEqual(calls.at(-1).body, { enabled: true, confirm_trust_sha256: SHA_B });
+  render2();
 
   // Blocking error finding disables confirm button even with valid sha256.
-  find(render2(), 'button').filter(b => textOf(b.children).trim() === i18n.t('extActionEnable'))[2].onClick();
+  enableAt(7).onClick();
+  await setImmediate();
   tree = render2();
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
   assert.match(textOf(find(tree, 'dialog')[0].children), /Bad shell/);
@@ -380,6 +478,156 @@ test('ExtensionsHub trust modal handles 409/403, empty sha256, error findings, a
   // Non-local hides mutation buttons.
   const renderRemote = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: false, demo: false, epoch: 1 }));
   assert.equal(find(renderRemote(), 'button').filter(b => b.role === 'switch').length, 0);
+
+  // Confirm 409 right before submit resets warning ack and re-scans for SHA_C.
+  let reScan = 0;
+  mockState.resetState({ extensions: [mk('ext-race', { sha256: SHA_A })] });
+  const raceEnv = setupEnv(ctx, ({ url }) => {
+    if (url === '/api/extensions/ext-race/scan') {
+      reScan++;
+      return reScan === 1
+        ? scanOk('ext-race', SHA_A, { findings: [{ severity: 'warning', code: 'w', path: 'b.py', line: 1, message: 'Warn1' }] })
+        : scanOk('ext-race', SHA_C, { findings: [{ severity: 'warning', code: 'w2', path: 'b.py', line: 2, message: 'Warn2' }] });
+    }
+    if (url === '/api/extensions/ext-race/toggle') {
+      return { __status: 409, body: { error: 'trust_confirmation_required', needs_trust_confirmation: true, sha256: SHA_C } };
+    }
+    return {};
+  });
+  const renderRace = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: true, demo: false, epoch: 1 }));
+  buttonText(renderRace(), i18n.t('extActionEnable')).onClick();
+  await setImmediate();
+  tree = renderRace();
+  find(tree, 'input').find(i => i.type === 'checkbox').onChange({ currentTarget: { checked: true } });
+  buttonText(renderRace(), i18n.t('extTrustConfirm')).onClick();
+  await setImmediate();
+  await setImmediate();
+  tree = renderRace();
+  assert.equal(reScan, 2);
+  assert.match(textOf(find(tree, 'dialog')[0].children), new RegExp(SHA_C));
+  assert.equal(find(tree, 'input').find(i => i.type === 'checkbox').checked, false);
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  assert.ok(raceEnv.calls.some(c => c.url === '/api/extensions/ext-race/toggle'));
+});
+
+test('ExtensionsHub hides management controls for duplicate_id and rows missing enabled/managed booleans', async ctx => {
+  mockState.resetState({
+    extensions: [
+      { id: 'dup', name: 'Dup Active', version: '1.0.0', target: 'hub', status: 'active', enabled: true, trusted: true, managed: true, config_schema: [{ key: 'k', label: 'K', type: 'string' }] },
+      { id: 'dup', name: 'Dup Ignored', version: '2.0.0', target: 'hub', status: 'error', error: 'duplicate_id', config_schema: [{ key: 'k', label: 'K', type: 'string' }] },
+      { id: 'no-enabled', name: 'No Enabled', version: '1.0.0', target: 'hub', managed: true, config_schema: [{ key: 'k', label: 'K', type: 'string' }] },
+      { id: 'no-managed', name: 'No Managed', version: '1.0.0', target: 'hub', status: 'active', enabled: true, config_schema: [{ key: 'k', label: 'K', type: 'string' }] },
+    ],
+  });
+  const { calls } = setupEnv(ctx);
+  const render = fixture(ctx, () => ExtensionsHub({ ready: true, localSetup: true, demo: false, epoch: 1 }));
+  const tree = render();
+  const cards = walk(tree).filter(n => n.type === 'article' && n.props.class === 'ext-card');
+  assert.equal(cards.length, 4);
+  assert.equal(new Set(cards.map(c => c.key)).size, 4);
+  // Only the first row has Toggle, Configure, and Remove.
+  assert.equal(find(cards[0], 'button').length, 3);
+  for (const idx of [1, 2, 3]) {
+    assert.equal(find(cards[idx], 'button').length, 0);
+  }
+  assert.match(textOf(cards[1]), new RegExp(i18n.t('extErrDuplicateId').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  // Missing enabled is never rendered as Enabled.
+  assert.match(textOf(cards[2]), new RegExp(i18n.t('extStatusDisabled')));
+  assert.equal(extApi.isExtensionEnabled({ enabled: undefined }), false);
+  assert.equal(extApi.isManageableExtension({ id: 'dup', error: 'duplicate_id', enabled: true, managed: true }), false);
+  assert.equal(calls.length, 0);
+});
+
+test('ExtensionsHub aborts in-flight install on tab switch with coalesced refresh and never auto-fetches catalog on localSetup recovery', async ctx => {
+  mockState.resetState({ extensions: [] });
+  let installPending;
+  const { calls } = setupEnv(ctx, ({ url }) => {
+    if (url === '/api/extensions/catalog') {
+      return { schema: 1, modules: [{ id: 'mod-a', name: 'Mod A', version: '1.0.0', url: 'https://example.invalid/a.zip', sha256: SHA_A }] };
+    }
+    if (url === '/api/extensions/install') {
+      installPending = deferred();
+      return installPending.promise;
+    }
+    return {};
+  });
+  let props = { ready: true, localSetup: false, demo: false, epoch: 1 };
+  mockState.getState().mesh = { local_setup: false };
+  const render = fixture(ctx, () => ExtensionsHub(props));
+  render();
+
+  // Switching to catalog while !localSetup does not fetch.
+  find(render(), 'button').find(b => b.role === 'tab' && textOf(b.children) === i18n.t('extHubTabCatalog')).onClick();
+  render();
+  assert.equal(calls.length, 0);
+
+  // localSetup recovering false -> true while staying on catalog performs 0 automatic GETs and shows Load catalog button.
+  props = { ...props, localSetup: true };
+  mockState.patchState({ mesh: { local_setup: true } });
+  let tree = render();
+  await setImmediate();
+  assert.equal(calls.filter(c => c.url === '/api/extensions/catalog').length, 0);
+  const loadBtn = buttonText(tree, i18n.t('extCatLoad'));
+  assert.ok(loadBtn);
+
+  // Explicit click loads catalog.
+  loadBtn.onClick();
+  await setImmediate();
+  assert.equal(calls.filter(c => c.url === '/api/extensions/catalog').length, 1);
+
+  // Start install, then leave catalog tab: aborts install POST, clears busy state, and schedules coalesced refresh.
+  mockState.getState().extensionsLoading = true;
+  buttonText(render(), i18n.t('extCatInstall')).onClick();
+  const installCall = calls.at(-1);
+  assert.equal(installCall.url, '/api/extensions/install');
+  assert.equal(buttonText(render(), i18n.t('extCatInstalling')).disabled, true);
+  find(render(), 'button').find(b => b.role === 'tab' && textOf(b.children) === i18n.t('extHubTabInstalled')).onClick();
+  assert.equal(installCall.signal.aborted, true);
+  tree = render();
+  assert.equal(buttonText(tree, i18n.t('extHubReload')).disabled, false);
+  assert.equal(mockState.log.refreshes, 0);
+  installPending.resolve({ ok: true, id: 'mod-a', version: '1.0.0', path: '/x', sha256: SHA_A, enabled: false, trusted: false, reloaded: true });
+  await setImmediate();
+  mockState.patchState({ extensionsLoading: false });
+  assert.equal(mockState.log.refreshes, 1);
+});
+
+test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or demo', async ctx => {
+  mockState.resetState({ epoch: 2, extensionsLoading: true });
+  ctx.after(() => extApi.resetPendingExtensionRefresh());
+  let refreshes = 0;
+  const { loc } = setupEnv(ctx, ({ url }) => {
+    if (url === '/api/extensions/scaffold') {
+      return { ok: true, id: 'demo-mod', template: 'rag', path: '/data/extensions/demo-mod' };
+    }
+    return {};
+  });
+  const render = fixture(ctx, () => BuildWithAgentModal({ inline: true, ready: true, localSetup: true, demo: false, epoch: 2 }));
+  find(render(), 'input')[0].onInput({ currentTarget: { value: 'demo-mod' } });
+  find(render(), 'textarea')[0].onInput({ currentTarget: { value: 'Build it.' } });
+  find(render(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  assert.equal(loc.hash, '#commander');
+  render.unmount();
+  assert.equal(mockState.log.refreshes, 0);
+  mockState.patchState({ extensionsLoading: false });
+  assert.equal(mockState.log.refreshes, 1);
+  // Subsequent transitions do not re-fire.
+  mockState.patchState({ extensionsLoading: true });
+  mockState.patchState({ extensionsLoading: false });
+  assert.equal(mockState.log.refreshes, 1);
+
+  // Coalesces duplicate calls and cancels on epoch change or demo switch.
+  mockState.resetState({ epoch: 3, extensionsLoading: true });
+  extApi.scheduleExtensionsRefresh(3, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
+  extApi.scheduleExtensionsRefresh(3, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
+  mockState.patchState({ epoch: 4, extensionsLoading: false });
+  assert.equal(refreshes, 0);
+
+  mockState.resetState({ epoch: 5, extensionsLoading: true });
+  extApi.scheduleExtensionsRefresh(5, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
+  mockState.patchState({ demo: true, extensionsLoading: false });
+  assert.equal(refreshes, 0);
 });
 
 test('ExtensionConfigForm handles secret keep/clear/replace, required validation, and all 6 field types', async ctx => {
@@ -452,6 +700,12 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   assert.equal(calls.at(-1).body.api_key, null);
   assert.equal(calls.at(-1).body.req_key, 'synthetic-token');
 
+  // On the same secret field: Clear -> type new value -> submits the new string (not null or omitted).
+  find(render(), 'input').filter(i => i.type === 'password')[0].onInput({ currentTarget: { value: 'replaced-after-clear' } });
+  find(render(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  assert.equal(calls.at(-1).body.api_key, 'replaced-after-clear');
+
   // Pure helper: clearing required secret fails validation; invalid number/url fail; optional blanks omit.
   const bad = buildConfigPayload(
     schema,
@@ -515,7 +769,9 @@ test('BuildWithAgentModal validates ID, scaffolds, stages epoch-scoped prompt, a
 
   // Matching epoch consumes once; second read is empty.
   const prompt = extApi.consumeExtensionPrompt(4);
-  assert.match(prompt, /docs\/extension-agent-guide\.md/);
+  assert.match(prompt, /docs\/extension-agent-guide\.md.*if present in the repository/);
+  assert.match(prompt, /schema: 1/);
+  assert.match(prompt, /ctx\.route\(/);
   assert.match(prompt, /ctx\.on_close\(fn\)/);
   assert.match(prompt, /python -S/);
   assert.match(prompt, /hyperade ext check/);
@@ -579,6 +835,34 @@ test('queryExtensionContext validates IDs, endpoints, request fields, and strict
   const withQuery = extApi.matchContextTrigger('check @rag login flow', providers);
   assert.equal(withQuery?.query, 'login flow');
   assert.equal(extApi.stripTriggerMatch('check @rag login flow', withQuery), 'check');
+
+  // Strict active + Hub-callable context provider filter.
+  const cp = { id: 'c', label: 'Docs', trigger: '@rag', description: '', endpoint: 'context' };
+  assert.equal(extApi.isExtensionContextActive({ id: 'rag', name: 'R', version: '1', target: 'hub', enabled: true, context_provider: cp }), false);
+  assert.equal(extApi.isExtensionContextActive({ id: 'rag', name: 'R', version: '1', target: 'node', status: 'active', enabled: true, context_provider: cp }), false);
+  assert.equal(extApi.isExtensionContextActive({ id: 'rag', name: 'R', version: '1', target: 'hub', status: 'active', enabled: false, context_provider: cp }), false);
+  assert.equal(extApi.isExtensionContextActive({ id: 'rag', name: 'R', version: '1', target: 'both', status: 'active', enabled: true, context_provider: cp }), true);
+
+  // Final serialized 32 KiB UTF-8 budget excludes items whose wrapper tags push the block past 32768 bytes.
+  const meta = { id: 'rag', trigger: '@rag', label: 'Docs' };
+  const exactRaw = { title: 't', source: 's', snippet: 'a'.repeat(32766) };
+  assert.equal(extApi.contextItemBytes(exactRaw), 32768);
+  const over = extApi.mergeAttachedContexts([], meta, [exactRaw]);
+  assert.deepEqual(over.rows, []);
+  assert.equal(over.added, 0);
+  assert.equal(over.truncated, true);
+  assert.equal(extApi.formatContextBlock([{ ...exactRaw, key: 'k', extId: 'rag', trigger: '@rag', label: 'Docs' }]), '');
+
+  // Deleting a middle chip and adding an equal-length chip produces distinct monotonic keys.
+  const three = extApi.mergeAttachedContexts([], meta, [
+    { title: 'a', source: 's', snippet: '11' },
+    { title: 'b', source: 's', snippet: '22' },
+    { title: 'c', source: 's', snippet: '33' },
+  ]);
+  const droppedMiddle = [three.rows[0], three.rows[2]];
+  const reAdded = extApi.mergeAttachedContexts(droppedMiddle, meta, [{ title: 'd', source: 's', snippet: '44' }]);
+  assert.equal(new Set(reAdded.rows.map(r => r.key)).size, 3);
+  assert.notEqual(reAdded.rows[2].key, three.rows[2].key);
 });
 
 test('CommanderView consumes staged Build-with-Agent prompt across thread reset and attaches/previews/clears @module context', async ctx => {
@@ -691,6 +975,91 @@ test('CommanderView consumes staged Build-with-Agent prompt across thread reset 
   ctxDeferred.resolve({ items: [{ title: 'Late', source: 'late.md', snippet: 'Should not attach' }] });
   await setImmediate();
   assert.doesNotMatch(textOf(render()), /Should not attach/);
+});
+
+test('CommanderView preserves staged Build-with-Agent prompt across multi-workspace pick and clears on target/thread change', async ctx => {
+  const storage = new Map();
+  patchGlobal(ctx, 'localStorage', { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) });
+  patchGlobal(ctx, 'crypto', { getRandomValues: arr => arr.fill(3) });
+  mockState.resetState({
+    selection: { node: 'desk', adapter: 'codex', workspace: '', thread: '' },
+  });
+  extApi.stageExtensionPrompt(1, 'Build multi-ws extension.');
+  setupEnv(ctx, ({ url }) => {
+    if (url.endsWith('/threads')) return { threads: [] };
+    if (url.endsWith('/workspaces')) return [{ id: 'ws1', name: 'One' }, { id: 'ws2', name: 'Two' }];
+    if (url.endsWith('/health')) return { online: true, capabilities: {} };
+    return {};
+  });
+  const node = mockState.getState().nodes[0];
+  let paneProps = {
+    reviews: new Map(), target: { node: 'desk', adapter: 'codex' }, selection: mockState.getState().selection, epoch: 1, offline: false,
+    agent: node.adapters[0], node, roster: [node], computeOnly: [], maxCols: 1, primaryPaneId: 'primary',
+    extraPanes: [], focusedPaneId: 'primary', indexCollapsed: false, workspaceTick: 0, sendingPanes: [], paneStatus: {},
+    isPaneSending: () => false, isSplitPaneOffline: () => false, isSplitDiffCurrent: () => false, getPaneLocal: () => undefined,
+    onAddNode: () => {}, onManage: () => {}, onToggleIndex: () => {}, onToggleSplit: () => {}, onAddPane: () => {},
+    onClosePrimary: () => {}, onFocusPane: () => {}, onUpdatePane: () => {}, onClosePane: () => {},
+    onPaneSending: () => {}, onPaneLocal: () => {}, onPaneStatus: () => {}, onOpenHandoff: () => {},
+    onOpenFanout: () => {}, onOpenSplitDiff: () => {}, onCloseSplitDiff: () => {}, onClearPrimaryRace: () => {}, onNotice: () => {},
+  };
+  const syncProps = () => {
+    const sel = mockState.getState().selection;
+    paneProps = { ...paneProps, target: { node: sel.node, adapter: sel.adapter }, selection: sel };
+  };
+  const render = fixture(ctx, () => AgentPane(paneProps));
+  render();
+  await setImmediate();
+  let tree = render();
+  assert.equal(find(tree, 'textarea')[0].value, 'Build multi-ws extension.');
+
+  // Picking a workspace from empty workspace preserves the staged prompt once.
+  const select = find(tree, 'select').find(s => s['aria-label'] === i18n.t('pickProject'));
+  select.onChange({ currentTarget: { value: 'ws2' } });
+  syncProps();
+  render();
+  assert.equal(find(render(), 'textarea')[0].value, 'Build multi-ws extension.');
+
+  // Already on a new thread with a workspace keeps that workspace when consuming a new staged prompt.
+  mockState.patchState({ tab: 'settings' });
+  render();
+  extApi.stageExtensionPrompt(1, 'Keep existing ws.');
+  mockState.patchState({ tab: 'commander' });
+  render();
+  await setImmediate();
+  assert.equal(mockState.getState().selection.workspace, 'ws2');
+  assert.equal(find(render(), 'textarea')[0].value, 'Keep existing ws.');
+
+  // Switching thread clears the staged prompt.
+  mockState.selectCommander({ node: 'desk', adapter: 'codex', workspace: '', thread: '' });
+  syncProps();
+  render();
+  mockState.patchState({ tab: 'settings' });
+  render();
+  extApi.stageExtensionPrompt(1, 'Clear on thread.');
+  mockState.patchState({ tab: 'commander' });
+  render();
+  await setImmediate();
+  assert.equal(find(render(), 'textarea')[0].value, 'Clear on thread.');
+  mockState.selectCommander({ node: 'desk', adapter: 'codex', workspace: '', thread: 't-1' });
+  syncProps();
+  render();
+  assert.equal(find(render(), 'textarea')[0].value, '');
+
+  // Switching target clears the staged prompt.
+  mockState.selectCommander({ node: 'desk', adapter: 'codex', workspace: '', thread: '' });
+  syncProps();
+  render();
+  mockState.patchState({ tab: 'settings' });
+  render();
+  extApi.stageExtensionPrompt(1, 'Clear on target.');
+  mockState.patchState({ tab: 'commander' });
+  render();
+  await setImmediate();
+  assert.equal(find(render(), 'textarea')[0].value, 'Clear on target.');
+  mockState.selectCommander({ node: 'desk', adapter: 'other', workspace: 'ws1', thread: '' });
+  syncProps();
+  render();
+  assert.equal(find(render(), 'textarea')[0].value, '');
 });
 
 test('ExtensionsHub styles, ops.css, and new source files contain no leading-edge border or inset accent strip', async () => {

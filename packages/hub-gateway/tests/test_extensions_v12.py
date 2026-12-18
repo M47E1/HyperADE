@@ -396,7 +396,8 @@ def register_hub(ctx):
         self.api("DELETE", BASE)
         self.assertFalse(ext.exists())
         self.assertTrue((external / "backend.py").is_file())
-        self.assertEqual([row["id"] for row in self.api("GET", "/api/extensions")], ["external"])
+        rows = self.api("GET", "/api/extensions")
+        self.assertEqual([(row["id"], row["managed"]) for row in rows], [("external", False)])
 
     def test_delete_checks_identity_before_cleanup_and_reloads_after_failure(self):
         ext = fixture(self.managed, "example", target="both", backend=BACKEND)
@@ -460,8 +461,8 @@ def register_hub(ctx):
 
     def test_management_routes_are_local_owner_only_and_disabled_in_demo(self):
         self.start()
-        routes = (("GET", BASE + "/config"), ("POST", BASE + "/config"), ("POST", RELOAD),
-                  ("POST", BASE + "/toggle"), ("DELETE", BASE))
+        routes = (("GET", BASE + "/config"), ("POST", BASE + "/config"), ("GET", BASE + "/scan"),
+                  ("POST", RELOAD), ("POST", BASE + "/toggle"), ("DELETE", BASE))
         with running(self.server.tunnel_listener(0, "hub.example.test", Mock())) as tunnel:
             for method, path in routes:
                 body = {} if method == "POST" else None
@@ -474,3 +475,53 @@ def register_hub(ctx):
         self.assertEqual(self.api("GET", "/api/extensions"), [])
         for method, path in routes:
             self.api(method, path, {} if method == "POST" else None, 409)
+
+    def test_scan_endpoint_returns_bound_evidence_and_rejects_unsafe_trees(self):
+        external = fixture(self.root, "external", backend=BACKEND, permissions_note="External read")
+        ext = fixture(self.managed, "example", target="hub", backend="import urllib.request\n" + BACKEND,
+                      permissions_note="Local note")
+        (ext / "ui").mkdir()
+        (ext / "ui" / "index.js").write_text("export {};\n", encoding="utf-8")
+        self.start(external)
+        listed = {row["id"]: row for row in self.api("GET", "/api/extensions")}
+        self.assertIs(listed["external"]["managed"], False)
+        self.assertIs(listed["example"]["managed"], True)
+
+        expected_sha = extension_tree_sha256(ext)
+        status, _, raw = request(self.server.server_port, "GET", BASE + "/scan")
+        self.assertEqual(status, 200)
+        self.assertNotIn(str(self.root).encode("utf-8"), raw)
+        report = json.loads(raw)
+        self.assertEqual(report["id"], "example")
+        self.assertEqual(report["name"], "example")
+        self.assertEqual(report["sha256"], expected_sha)
+        self.assertEqual(report["permissions_note"], "Local note")
+        self.assertEqual(report["files"], ["backend.py", "extension.json", "ui/index.js"])
+        self.assertIs(report["ok"], True)
+        self.assertTrue(any(f["severity"] == "warning" and f["code"] == "network_import" for f in report["findings"]))
+
+        # Manifest edits on disk are reflected directly from the scanned bytes and bound to the new SHA-256.
+        manifest_path = ext / "extension.json"
+        updated_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        updated_manifest["permissions_note"] = "Updated note"
+        updated_manifest["version"] = "2.0.0"
+        manifest_path.write_text(json.dumps(updated_manifest), encoding="utf-8")
+        (ext / "backend.py").write_text("def register_hub(ctx):\n    eval('1')\n", encoding="utf-8")
+        err_report = self.api("GET", BASE + "/scan")
+        self.assertEqual(err_report["sha256"], extension_tree_sha256(ext))
+        self.assertEqual(err_report["permissions_note"], "Updated note")
+        self.assertEqual(err_report["version"], "2.0.0")
+        self.assertIs(err_report["ok"], False)
+        self.assertTrue(any(f["severity"] == "error" and f["code"] == "dynamic_exec" for f in err_report["findings"]))
+
+        # Unknown ID, bad methods, query string, and unsafe/drifted trees are rejected.
+        self.api("GET", "/api/extensions/missing/scan", status=404)
+        self.api("POST", BASE + "/scan", {}, status=405)
+        self.assertEqual(request(self.server.server_port, "HEAD", BASE + "/scan")[0], 405)
+        self.api("GET", BASE + "/scan?x=1", status=400)
+        self.assertEqual(request(self.server.server_port, "GET", BASE + "/scan",
+                                 None, {"Authorization": "Bearer scoped-token"}, auth=False)[0], 401)
+        with patch("hyperade_hub_gateway.extensions.extension_tree_sha256", return_value="0" * 64):
+            self.assertEqual(self.api("GET", BASE + "/scan", status=403), {"error": "unsafe_extension_tree"})
+        with directory_link(ext / "escape", external):
+            self.assertEqual(self.api("GET", BASE + "/scan", status=403), {"error": "unsafe_extension_tree"})

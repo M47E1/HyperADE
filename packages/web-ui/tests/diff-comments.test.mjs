@@ -347,7 +347,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
         const demo = false, blocked = false, uploading = false, running = false, restart = false, busy = '';
         const treeTask = {}, recovery = 0, isolationHint = () => '', created = undefined;
         const live = { detail: { workspace_id: 'w' } }, GitDiffModal = 'panel', reviews = new Map(), patch = {};
-        const noop = () => {}, composer = {}, busyForTarget = () => busy, pinned = {}, retryId = {}, batch = {}, scope = '';
+        const noop = () => {}, composer = {}, busyForTarget = () => busy, pinned = {}, retryId = {}, batch = {}, stagedDraftRef = {}, scope = '';
         const choose = noop, runGit = noop, gitDisabled = false, isCurrent = () => true, setDraft = fn => { draft = fn(draft); };
         const epoch = 1, getState = () => ({ epoch }), newId = () => 'id', expectedSeq = () => 2, eventVersion = noop;
         const model = '', effort = '', supportsModels = false, saveReceipt = (_, receipt) => receipt.thread_id;
@@ -390,7 +390,7 @@ test('Commander verifies the primary session before switching and only populates
       let thread = 'child', draft, patch, chosen;
       const choose = (id, workspace) => { chosen = [id, workspace]; thread = id; selection.workspace = workspace; };
       const setActionError = () => {}, setMedia = setActionError, setMediaError = setActionError, clearContexts = setActionError;
-      const pendingExtPrompt = { current: '' }, demo = false;
+      const prevScope = undefined, takeScopeExtPrompt = () => '';
       const setDraft = value => draft = value, setPatch = value => patch = value;
       ${source.slice(source.indexOf('  async function openPrimary('), source.indexOf('  const renderThreadRow'))}
       if (!await openPrimary('primary', prompt)) return false;

@@ -40,7 +40,8 @@ _ASSET_TYPES.update(THEME_TYPES)
 _ASSET_TYPES[".woff2"] = "font/woff2"
 _ASSET_LIMIT = 4 << 20
 EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
-_SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle)")
+_SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
 _DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json"})
@@ -766,6 +767,75 @@ def extension_listing(hub):
         return state["hub"] + [row for row in state["node"] if row["target"] == "node" and row["id"] not in known]
 
 
+def _safe_rel_path(value, *, allow_empty=False):
+    if not isinstance(value, str):
+        return None
+    if not value:
+        return "" if allow_empty else None
+    if value.startswith("/") or "\\" in value or ":" in value or any(p in ("", ".", "..") for p in value.split("/")):
+        return None
+    return value
+
+
+def _scan_extension_report(policy, ext_id):
+    from hyperade_ops_dx.ext_scanner import scan_extension
+
+    path, loaded = policy.lookup(ext_id)
+    try:
+        with policy.store.lock():
+            if not is_plain_local(path):
+                return None
+            result = scan_extension(path)
+            digest = result.get("sha256")
+            if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+                return None
+            try:
+                current = extension_tree_sha256(path)
+            except (OSError, ValueError):
+                return None
+            if not current or not hmac.compare_digest(digest, current):
+                return None
+            manifest = result.get("manifest")
+            if manifest is not None and manifest.get("id") != ext_id:
+                return None
+            files = []
+            for entry in result.get("files", ()):
+                rel = _safe_rel_path(entry)
+                if rel is None:
+                    return None
+                files.append(rel)
+            findings = []
+            for item in result.get("findings", ()):
+                if (not isinstance(item, dict) or not isinstance(item.get("severity"), str)
+                        or not isinstance(item.get("code"), str)):
+                    return None
+                rel = _safe_rel_path(item.get("path", ""), allow_empty=True)
+                if rel is None:
+                    return None
+                line = item.get("line")
+                findings.append({
+                    "severity": item["severity"],
+                    "code": item["code"],
+                    "path": rel,
+                    "line": line if type(line) is int and line >= 0 else None,
+                    "message": str(item.get("message", "")),
+                })
+            meta = manifest if manifest is not None else {}
+            ok = bool(result.get("ok")) and manifest is not None and not any(f["severity"] == "error" for f in findings)
+            return {
+                "id": ext_id,
+                "name": str(meta.get("name") or loaded.get("name") or ext_id),
+                "version": str(meta.get("version") if manifest is not None else loaded.get("version", "")),
+                "sha256": digest,
+                "permissions_note": str(meta.get("permissions_note", "")),
+                "files": files,
+                "findings": findings,
+                "ok": ok,
+            }
+    except TimeoutError:
+        raise AdapterError(503, "state_lock_timeout", "Extension state is busy") from None
+
+
 def _ext_cli_error(exc):
     body = {"error": exc.code, "message": exc.message}
     if isinstance(exc.details, dict) and "findings" in exc.details:
@@ -819,6 +889,12 @@ def manage_extension(hub, method, path, payload):
     if not match:
         return reply({"error": "not_found"}, 404)
     ext_id, action = match.groups()
+    if action == "scan" and method == "GET":
+        with hub._extension_access() as policy:
+            report = _scan_extension_report(policy, ext_id)
+        if report is None:
+            return reply({"error": "unsafe_extension_tree"}, 403)
+        return reply(report)
     if action == "config" and method in ("GET", "POST"):
         if payload is not None and payload.keys() == {"values"} and isinstance(payload["values"], dict):
             payload = payload["values"]

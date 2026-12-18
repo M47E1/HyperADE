@@ -10,7 +10,12 @@ export const RESERVED_EXT_IDS: ReadonlySet<string> = new Set(['catalog', 'instal
 export const EXTENSION_TEMPLATES = ['rag', 'feed', 'compute', 'api'] as const;
 export type ExtensionTemplate = typeof EXTENSION_TEMPLATES[number];
 export const MAX_CONTEXT_TEXT_BYTES = 32 * 1024;
+export const MAX_CONTEXT_BLOCK_BYTES = MAX_CONTEXT_TEXT_BYTES;
 export const MAX_API_DOC_CHARS = 8000;
+
+const CONTEXT_BLOCK_OPEN = '<attached_context>\n';
+const CONTEXT_BLOCK_SEP = '\n---\n';
+const CONTEXT_BLOCK_CLOSE = '\n</attached_context>';
 
 const UNSAFE_SUBPATH_RE = /[%\\:?#<>|"*\u0000-\u001f\u007f-\u009f]/;
 const encoder = new TextEncoder();
@@ -62,6 +67,24 @@ export interface ScaffoldExtensionResponse {
 export interface ExtensionConfigResponse {
   values: Record<string, unknown>;
   schema: ExtensionConfigField[];
+}
+
+export interface ExtensionScanResponse {
+  id: string;
+  name: string;
+  version: string;
+  sha256: string;
+  permissions_note: string;
+  files: string[];
+  findings: ExtensionFinding[];
+  ok: boolean;
+}
+
+export interface ExtensionRefreshState {
+  epoch: number;
+  demo: boolean;
+  extensionsLoading: boolean;
+  switching?: boolean;
 }
 
 export interface ContextItem {
@@ -131,19 +154,45 @@ function safeEndpoint(endpoint: string): string {
   return endpoint.split('/').map(encodeURIComponent).join('/');
 }
 
+export function isManageableExtension(ext: Pick<ExtensionEntry, 'id' | 'error' | 'enabled' | 'managed'>): boolean {
+  return isValidExtId(ext.id) && !isReservedExtId(ext.id) &&
+    ext.error !== 'duplicate_id' &&
+    typeof ext.enabled === 'boolean' &&
+    typeof ext.managed === 'boolean';
+}
+
 export function isExtensionEnabled(ext: Pick<ExtensionEntry, 'enabled' | 'status'>): boolean {
-  return ext.enabled !== false && ext.status !== 'disabled' && ext.status !== 'untrusted';
+  return ext.enabled === true && ext.status !== 'disabled' && ext.status !== 'untrusted';
 }
 
 export function isExtensionContextActive(ext: ExtensionEntry): ext is ActiveContextProvider {
   const provider = ext.context_provider;
   if (!provider || !isValidExtId(ext.id)) return false;
-  if (typeof provider.trigger !== 'string' || !provider.trigger.startsWith('@') || typeof provider.label !== 'string') {
+  if (ext.status !== 'active' || ext.enabled === false) return false;
+  if (ext.target !== 'hub' && ext.target !== 'both') return false;
+  if (typeof provider.trigger !== 'string' || !provider.trigger.startsWith('@') || provider.trigger.length < 2 ||
+    typeof provider.label !== 'string') {
     return false;
   }
-  if (!isSafeSubpath(provider.endpoint)) return false;
-  if (ext.status !== undefined) return ext.status === 'active';
-  return ext.enabled !== false;
+  return isSafeSubpath(provider.endpoint);
+}
+
+export function isValidExtensionScan(value: unknown, expectedId: string): value is ExtensionScanResponse {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  if (rec.id !== expectedId || !isValidSha256(rec.sha256) || typeof rec.ok !== 'boolean') return false;
+  if (typeof rec.name !== 'string' || typeof rec.version !== 'string' || typeof rec.permissions_note !== 'string') return false;
+  if (!Array.isArray(rec.files) || !rec.files.every(file => typeof file === 'string')) return false;
+  if (!Array.isArray(rec.findings)) return false;
+  return rec.findings.every(item => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+    const row = item as Record<string, unknown>;
+    return typeof row.severity === 'string' &&
+      typeof row.code === 'string' &&
+      typeof row.message === 'string' &&
+      (row.path === undefined || typeof row.path === 'string') &&
+      (row.line === undefined || row.line === null || typeof row.line === 'number');
+  });
 }
 
 export function flattenExtensionState(value: unknown): ExtensionEntry[] | undefined {
@@ -196,6 +245,10 @@ export function reloadExtensions(signal?: AbortSignal): Promise<ExtensionStateSn
 
 export function readExtensionConfig(id: string, signal?: AbortSignal): Promise<ExtensionConfigResponse> {
   return apiFetch<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, { signal });
+}
+
+export function scanExtension(id: string, signal?: AbortSignal): Promise<ExtensionScanResponse> {
+  return apiFetch<ExtensionScanResponse>(`/api/extensions/${safeManagedExtId(id)}/scan`, { signal });
 }
 
 export function saveExtensionConfig(
@@ -286,34 +339,52 @@ export function contextItemBytes(item: ContextItem): number {
   return utf8Bytes(item.title) + utf8Bytes(item.source) + utf8Bytes(item.snippet);
 }
 
+let nextContextKey = 1;
+
+function formatContextEntry(item: Pick<AttachedContext, 'trigger' | 'title' | 'source' | 'snippet'>): string {
+  return `[${item.trigger} | ${item.title} | ${item.source}]\n${item.snippet}`;
+}
+
+function formatContextBlockRaw(attachments: readonly AttachedContext[]): string {
+  if (!attachments.length) return '';
+  return `${CONTEXT_BLOCK_OPEN}${attachments.map(formatContextEntry).join(CONTEXT_BLOCK_SEP)}${CONTEXT_BLOCK_CLOSE}`;
+}
+
 export function mergeAttachedContexts(
   existing: readonly AttachedContext[],
   provider: { id: string; trigger: string; label: string },
   incoming: readonly ContextItem[],
-  maxBytes = MAX_CONTEXT_TEXT_BYTES,
+  maxBytes = MAX_CONTEXT_BLOCK_BYTES,
 ): { rows: AttachedContext[]; added: number; truncated: boolean } {
-  const seen = new Set(existing.map(item => JSON.stringify([item.extId, item.title, item.source, item.snippet])));
-  let used = existing.reduce((sum, item) => sum + contextItemBytes(item), 0);
-  const rows = existing.slice();
-  let added = 0;
+  const seen = new Set<string>();
+  const rows: AttachedContext[] = [];
   let truncated = false;
-  for (const item of incoming) {
-    const sig = JSON.stringify([provider.id, item.title, item.source, item.snippet]);
-    if (seen.has(sig)) continue;
-    const size = contextItemBytes(item);
-    if (used + size > maxBytes) {
+  for (const item of existing) {
+    if (utf8Bytes(formatContextBlockRaw([...rows, item])) > maxBytes) {
       truncated = true;
       continue;
     }
-    seen.add(sig);
-    used += size;
-    rows.push({
+    seen.add(JSON.stringify([item.extId, item.title, item.source, item.snippet]));
+    rows.push(item);
+  }
+  let added = 0;
+  for (const item of incoming) {
+    const sig = JSON.stringify([provider.id, item.title, item.source, item.snippet]);
+    if (seen.has(sig)) continue;
+    const entry: AttachedContext = {
       ...item,
-      key: `${provider.id}:${rows.length}:${sig.length}:${used}`,
+      key: `ctx-${nextContextKey}`,
       extId: provider.id,
       trigger: provider.trigger,
       label: provider.label,
-    });
+    };
+    if (utf8Bytes(formatContextBlockRaw([...rows, entry])) > maxBytes) {
+      truncated = true;
+      continue;
+    }
+    nextContextKey++;
+    seen.add(sig);
+    rows.push(entry);
     added++;
   }
   return { rows, added, truncated };
@@ -342,19 +413,66 @@ export function stripTriggerMatch(draft: string, match: Pick<TriggerMatch, 'star
   return before && after ? `${before} ${after}` : before || after;
 }
 
-export function formatContextBlock(attachments: readonly AttachedContext[]): string {
-  if (!attachments.length) return '';
-  let remaining = MAX_CONTEXT_TEXT_BYTES;
-  const parts: string[] = [];
+export function formatContextBlock(
+  attachments: readonly AttachedContext[],
+  maxBytes = MAX_CONTEXT_BLOCK_BYTES,
+): string {
+  if (!attachments.length || maxBytes <= 0) return '';
+  const accepted: AttachedContext[] = [];
   for (const item of attachments) {
-    const size = contextItemBytes(item);
-    if (size > remaining) continue;
-    remaining -= size;
-    const header = `[${item.trigger} | ${item.title} | ${item.source}]`;
-    parts.push(`${header}\n${item.snippet}`);
+    const candidate = [...accepted, item];
+    if (utf8Bytes(formatContextBlockRaw(candidate)) > maxBytes) continue;
+    accepted.push(item);
   }
-  if (!parts.length) return '';
-  return `<attached_context>\n${parts.join('\n---\n')}\n</attached_context>`;
+  return formatContextBlockRaw(accepted);
+}
+
+let pendingRefreshEpoch: number | null = null;
+let pendingRefreshUnsub: (() => void) | undefined;
+
+export function resetPendingExtensionRefresh(): void {
+  pendingRefreshEpoch = null;
+  pendingRefreshUnsub?.();
+  pendingRefreshUnsub = undefined;
+}
+
+export function hasPendingExtensionRefresh(): boolean {
+  return pendingRefreshEpoch !== null;
+}
+
+export function scheduleExtensionsRefresh(
+  targetEpoch: number,
+  getStateFn: () => ExtensionRefreshState,
+  refreshFn: () => Promise<unknown> | void,
+  subscribeFn: (listener: () => void) => () => void,
+): Promise<unknown> | undefined {
+  const current = getStateFn();
+  if (current.epoch !== targetEpoch || current.demo) {
+    resetPendingExtensionRefresh();
+    return undefined;
+  }
+  if (!current.extensionsLoading && !current.switching) {
+    resetPendingExtensionRefresh();
+    const out = refreshFn();
+    return out instanceof Promise ? out : undefined;
+  }
+  if (pendingRefreshEpoch === targetEpoch && pendingRefreshUnsub) {
+    return undefined;
+  }
+  resetPendingExtensionRefresh();
+  pendingRefreshEpoch = targetEpoch;
+  pendingRefreshUnsub = subscribeFn(() => {
+    const next = getStateFn();
+    if (pendingRefreshEpoch !== targetEpoch || next.epoch !== targetEpoch || next.demo) {
+      resetPendingExtensionRefresh();
+      return;
+    }
+    if (!next.extensionsLoading && !next.switching) {
+      resetPendingExtensionRefresh();
+      void refreshFn();
+    }
+  });
+  return undefined;
 }
 
 let pendingPrompt: { epoch: number; prompt: string } | undefined;
@@ -400,9 +518,10 @@ export function buildAgentExtensionPrompt(opts: {
   }
   lines.push(
     '',
-    'Requirements (see `docs/extension-agent-guide.md`):',
+    'Requirements (see `docs/extension-agent-guide.md` if present in the repository):',
+    '- Manifest `extension.json`: `schema: 1`, `id` matching the directory name (`^[a-z0-9][a-z0-9_-]{0,31}$`), `name`, `version`, `target` (`"hub"` | `"node"` | `"both"`), plus optional `backend`, `ui` (`entry`, optional `style`, `slots`), `config_schema` (max 32 fields), `context_provider`, and `permissions_note`.',
     '- Zero external dependencies: Python 3.10+ stdlib only (must pass under `python -S`).',
-    '- Register Hub routes in `register_hub(ctx)` and clean up resources with `ctx.on_close(fn)` (module-level `close()` is not called).',
+    '- Register Hub routes in `register_hub(ctx)` (and Node routes in `register_node(ctx)` when needed) via `ctx.route(method, subpath, handler)`; clean up resources with `ctx.on_close(fn)` (module-level `close()` is not called). Context providers must return `{"items": [{"title", "source", "snippet"}]}` within 32 KiB UTF-8 total.',
     '- Declare settings/secrets in `extension.json` `config_schema` and read them via `ctx.get_config()`; never read external agent config/state files, dotfiles, or `.env*`.',
     '- UI is zero-build ES module `mount(slot, container, api)` returning an optional cleanup function; never use `innerHTML`.',
     '- Styling: reuse HyperADE theme CSS variables (`--panel`, `--card`, `--ink`, `--muted`, `--accent`, `--hair`, `--mono`, `--chamfer-*`). Do not add vertical stripes, edge bars, or leading-edge inset shadows; use tonal fills, spacing, chamfers, or badges.',
