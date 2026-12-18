@@ -1,0 +1,61 @@
+.hm-bridge {
+  display: grid;
+  gap: 12px;
+  margin: 0 auto;
+  padding: 16px;
+  max-width: 1040px;
+  color: var(--ink);
+  font: 14px/1.5 var(--ui, sans-serif);
+  overflow-wrap: anywhere;
+}
+.hm-bridge :is(h2, h3, p, ol, fieldset) { margin: 0; }
+.hm-bridge :is(p, time) { color: var(--muted); font-size: 13px; }
+.hm-bridge :is(header, li, .hm-bridge-toggle) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hm-bridge :is(strong, b, code) {
+  justify-self: start;
+  padding: 4px 9px;
+  font: 13px/1.5 var(--mono, monospace);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.hm-bridge b, .hm-bridge strong[data-active="1"] { color: var(--mint-ink, var(--accent)); }
+.hm-bridge b[data-failed="1"] { color: var(--bad); }
+.hm-bridge-columns {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 350px), 1fr));
+  align-items: start;
+}
+.hm-bridge-columns > * {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  background: var(--panel);
+  min-width: 0;
+}
+.hm-bridge fieldset { display: grid; gap: 12px; padding: 0; border: 0; min-width: 0; }
+.hm-bridge label { display: grid; gap: 5px; min-width: 0; }
+.hm-bridge .hm-bridge-toggle { justify-content: start; font-weight: 600; }
+.hm-bridge input[type="checkbox"] { accent-color: var(--accent); }
+.hm-bridge :is(button, input[type="password"], select, textarea) {
+  min-width: 0;
+  font: inherit;
+  color: var(--ink);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  background: var(--bg);
+  padding: 8px 10px;
+}
+.hm-bridge textarea { resize: vertical; font-family: var(--mono, monospace); }
+.hm-bridge button { cursor: pointer; }
+.hm-bridge button:disabled { opacity: 0.6; cursor: default; }
+.hm-bridge button[type="submit"] { color: var(--bg); background: var(--accent); font-weight: 600; }
+.hm-bridge ol { display: grid; gap: 6px; max-height: 28rem; padding: 0; overflow: auto; }
+.hm-bridge li { padding: 10px; background: var(--card, var(--bg)); border-radius: 8px; }

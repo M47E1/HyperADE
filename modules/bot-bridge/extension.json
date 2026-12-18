@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "bot-bridge",
+  "name": "Bot Bridge",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Opt-in Telegram and Feishu webhook bridge for status, pending decision metadata and one-time responses.",
+  "permissions_note": "[status.read inbox.read inbox.resolve webhook.inbound] Allows provider-authenticated POST inbound without a Hub cookie on loopback. Requires a private secret, explicit enablement and sender allowlist. No outbound requests.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "bridge-tab", "label": "Bot Bridge", "short_label": "Bridge", "icon": "bot"}
+    ]
+  }
+}

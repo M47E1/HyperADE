@@ -4,6 +4,7 @@ import ctypes
 import errno
 import gzip
 import hmac
+import json
 import os
 import re
 import stat
@@ -24,7 +25,7 @@ from hyperade_artifact_sandbox._fs import _stamp
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import DropError, is_plain_local
 from hyperade_drop.fs import Directory
-from hyperade_loopback_auth.fs import read_private, write_private
+from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     decode_json, encode_json, validate_ext_id, validate_extension_manifest, validate_node_id,
@@ -785,11 +786,99 @@ class _LoadPolicy:
         self.store.delete_extension(ext_id, reload=reload)
 
 
+# Schema 1 rejects unknown manifest keys. Require both a host allowlist and an
+# explicit capability declaration in the owner's pinned permissions note.
+_HUB_GRANTS = {
+    "quota-panel": ("usage.read",),
+    "bot-bridge": ("status.read", "inbox.read", "inbox.resolve", "webhook.inbound"),
+}
+
+
 class HubExtensionContext(ExtensionContext):
     def __init__(self, ext_id, ext_dir, data_dir, hub, policy):
         super().__init__(ext_id, ext_dir, data_dir)
         self._hub = hub
         self._store, self._manifest = policy.store, policy.lookup(ext_id)[1]
+        grants = _HUB_GRANTS.get(ext_id, ())
+        self._grants = ()
+        if (grants and self._manifest["target"] == "hub"
+                and self._manifest.get("permissions_note", "").startswith("[" + " ".join(grants) + "] ")):
+            self._grants = grants
+
+    def _require(self, grant):
+        self._hub.require_live_extensions()
+        if grant not in self._grants or self._hub.extensions._contexts.get(self.ext_id) is not self:
+            raise PermissionError("Extension capability unavailable")
+
+    def usage_turns(self):
+        """Latest confirmed task outcomes plus retained earlier rounds, never lifetime counts or prompts."""
+        self._require("usage.read")
+        since = time.time() - 7 * 86400
+        with self._hub.store.transaction() as db:
+            turns = [dict(row) for row in db.execute(
+                """SELECT node_id, adapter_id, finished_at, duration_ms, state FROM tasks
+                   WHERE revoked=0 AND terminal_inferred=0 AND finished_at>=? AND state IN ('DONE','ABORTED')""",
+                (since,))]
+            # task_runs is overwritten on each new turn. The receipt cursor
+            # separates earlier lifecycle events from the latest projection.
+            history = db.execute(
+                """SELECT t.id, e.node_id, e.adapter_id, e.type, e.ts, e.payload_json
+                   FROM events e JOIN tasks t USING(node_id,adapter_id,thread_id,node_generation)
+                   JOIN task_runs r ON r.task_id=t.id
+                   WHERE t.revoked=0 AND t.turn_count>1 AND e.seq<=r.started_seq AND e.ts>=?
+                   AND e.type IN ('turn.started','turn.completed','turn.failed','turn.stopped')
+                   ORDER BY e.seq""", (since,))
+            starts = {}
+            for task, node, adapter, kind, ts, raw in history:
+                payload = json.loads(raw).get("payload") or {}
+                turn_id = payload.get("turn_id") or payload.get("turnId")
+                if not isinstance(turn_id, str) or not turn_id:
+                    continue  # Do not guess which start an anonymous terminal belongs to.
+                key = task, turn_id
+                if kind == "turn.started":
+                    starts[key] = ts
+                elif (start := starts.pop(key, None)) is not None:
+                    failed = payload.get("status") in ("failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
+                    turns.append(dict(node_id=node, adapter_id=adapter, finished_at=ts,
+                                      duration_ms=round((ts - start) * 1000) if ts >= start else None,
+                                      state="DONE" if kind == "turn.completed" and not failed else "ABORTED"))
+        return turns
+
+    def status_counts(self):
+        self._require("status.read")
+        tasks = self._hub.list_tasks({})["tasks"]
+        nodes = self._hub.state()["nodes"]
+        return {"tasks": len(tasks), "running": sum(t["state"] == "RUNNING" for t in tasks),
+                "nodes": len(nodes), "online": sum(n.get("online") is True for n in nodes)}
+
+    def list_inbox(self):
+        self._require("inbox.read")
+        result = self._hub.list_inbox({"status": "pending", "limit": "20"})
+        return {"pending_count": result["pending_count"], "items": [
+            {"filtered": True} if row["filtered"] else
+            {key: row[key] for key in ("id", "source", "kind")} for row in result["items"]]}
+
+    def resolve_decision(self, item_id, decision, *, reason=""):
+        self._require("inbox.resolve")
+        if decision not in ("accept", "decline") or (decision == "accept" and reason):
+            raise ValueError("Only one-shot decisions are permitted")
+        # Never claim an approval for which the only offered grant is persistent.
+        # Filtered and already-claimed rows go straight to the authoritative resolver.
+        if decision == "accept":
+            with self._hub.store.transaction() as db:
+                row = db.execute("SELECT options_json FROM decision_items WHERE id=? AND status='pending' AND filtered=0",
+                                 (item_id,)).fetchone()
+            if row:
+                kinds = [o.get("kind") for o in json.loads(row[0]) if isinstance(o, dict)]
+                if "allow_once" not in kinds and any(k in ("allow_always", "allow_forever", "always") for k in kinds):
+                    return 403, {"error": "permanent_approval_forbidden"}
+        status, _, raw = self._hub.resolve_decision(item_id, decision, reason=reason)
+        data = decode_json(raw)
+        if status != 200:
+            return status, {"error": data["error"] if data.get("error") in (
+                "not_found", "filtered_decision_blocked", "permanent_approval_forbidden", "needs_reconcile"
+            ) else "decision_failed"}
+        return status, {k: data[k] for k in ("ok", "status", "already_settled")}
 
     def get_config(self) -> dict:
         return self._store.get_config(self._manifest["id"], self._manifest)
@@ -819,10 +908,21 @@ class HubExtensions(ExtensionRegistry):
         super().__init__()
         self.policy = policy
         self._ui_reads = {}
+
+        def context(ext_id, root, data_dir):
+            ctx = HubExtensionContext(ext_id, root, data_dir, hub, policy)
+            if ctx._grants:
+                # List-valued settings cannot use v1's scalar config_schema.
+                private = policy.store._config_paths(ext_id)[0].parent
+                _ensure_lock_dir(private.parent)
+                with private_directory(private, create=True):
+                    ctx.data_dir = private
+            return ctx
+
         for path in paths:
             local, read = policy.checked(path, _read)
             self.load((path,), "hub", hub.data, is_plain_local=local, directory=Directory, read=read,
-                      context=lambda *args: HubExtensionContext(*args, hub, policy), should_load=policy.should_load,
+                      context=context, should_load=policy.should_load,
                       ui=lambda root, manifest: _ui(root, manifest, read))
             for eid in self._contexts.keys() - self._ui_reads.keys():
                 self._ui_reads[eid] = read
@@ -834,10 +934,27 @@ class HubExtensions(ExtensionRegistry):
     def _context_route(self, ext_id, relative):
         return ext_id in self._providers and relative in ("context", self._providers[ext_id])
 
+    def accepts_bot_inbound(self):
+        ctx = self._contexts.get("bot-bridge")
+        return ctx is not None and "webhook.inbound" in ctx._grants and ("POST", "inbound") in ctx._routes
+
     def request_limit(self, ext_id, relative):
+        if (ext_id, relative) == ("bot-bridge", "inbound"):
+            return 32 << 10
         return MAX_CONTEXT_REQ_BYTES if self._context_route(ext_id, relative) else DEFAULT_MAX_JSON_BYTES
 
     def dispatch(self, ext_id, method, subpath, query, headers, body):
+        if (ext_id, method, subpath) == ("bot-bridge", "POST", "inbound"):
+            # Reject duplicates before ExtensionHeaders folds them; forward no Hub credentials.
+            signed = {}
+            for name, value in (headers or {}).items():
+                name = name.lower()
+                if name in ("x-telegram-bot-api-secret-token", "x-lark-request-timestamp",
+                            "x-lark-request-nonce", "x-lark-signature"):
+                    if name in signed:
+                        return reply({"error": "forbidden"}, 403)
+                    signed[name] = value
+            headers = signed
         provider = method == "POST" and self._context_route(ext_id, subpath)
         if provider and body and len(body) > MAX_CONTEXT_REQ_BYTES:
             return reply({"error": "payload_too_large"}, 413)

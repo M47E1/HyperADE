@@ -1,4 +1,4 @@
-"""Tests for the 5 official zero-dep demo modules, registry, and build_modules.py."""
+"""Tests for the official zero-dep modules, registry, and build_modules.py."""
 
 from contextlib import contextmanager
 import hashlib
@@ -24,7 +24,7 @@ from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRequ
 
 ROOT = Path(__file__).resolve().parents[3]
 MODULES_DIR = ROOT / "modules"
-EXPECTED_MODULES = ("api-connector", "info-feed", "local-rag", "openai-compute", "webhook-inbox")
+EXPECTED_MODULES = ("api-connector", "bot-bridge", "info-feed", "local-rag", "openai-compute", "quota-panel", "webhook-inbox")
 REQUIRED_FILES = ("extension.json", "backend.py", "ui/index.js", "ui/style.css", "README.md", "AGENT_SETUP.md")
 
 _CSS_FORBIDDEN_RE = re.compile(

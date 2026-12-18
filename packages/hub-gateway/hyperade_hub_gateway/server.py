@@ -669,6 +669,17 @@ class Handler(BaseHTTPRequestHandler):
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
             elif not tunnel and not self._owner(peer, token):
+                # Only a literal, query-free POST on normal loopback ingress can use provider auth.
+                if (loop and method == "POST" and self.path == "/api/ext/bot-bridge/inbound"
+                        and self.requestline.split()[1] == self.path):
+                    registry = hub.extensions
+                    if hub.demo_mode or not registry.accepts_bot_inbound():
+                        return self._deny(403, "forbidden")
+                    body = self._body(registry.request_limit("bot-bridge", "inbound"))
+                    with hub.write_scope(expected_epoch=epoch, allow_demo=False):
+                        if hub.extensions is not registry:
+                            return self._deny(403, "forbidden")
+                        return self._send(registry.dispatch("bot-bridge", "POST", "inbound", {}, self.headers, body))
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     if sl_match or composer or terminal:
                         self._drain_reject()

@@ -14,6 +14,18 @@
       ]
     },
     {
+      "id": "bot-bridge",
+      "name": "Bot Bridge",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-bot-bridge-0.1.0.tar.gz",
+      "sha256": "3af6e129c899cf1afccf9653875baf872a2764c3063bc4d80d0c4bea784a3e33",
+      "description": "Opt-in Telegram and Feishu webhook bridge for status, pending decision metadata and one-time responses.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
       "id": "info-feed",
       "name": "Info Feed",
       "version": "0.1.0",
@@ -48,6 +60,18 @@
       "slots": [
         "fleet_compute_card",
         "topology_node_card"
+      ]
+    },
+    {
+      "id": "quota-panel",
+      "name": "Quota Panel",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-quota-panel-0.1.0.tar.gz",
+      "sha256": "f81db25264fe2809736da6bd9e9d8991b571c43c44dac6c37609af1c2bc08cfb",
+      "description": "Observed HyperADE turn counts, durations and success rates by engine and node, with manual reset reminders.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
       ]
     },
     {

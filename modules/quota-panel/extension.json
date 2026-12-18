@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "quota-panel",
+  "name": "Quota Panel",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Observed HyperADE turn counts, durations and success rates by engine and node, with manual reset reminders.",
+  "permissions_note": "[usage.read] Reads only HyperADE turn metrics. Stores manual reset times privately. No provider lookups or outbound requests.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "quota-tab", "label": "Quota Panel", "short_label": "Usage", "icon": "ops"}
+    ]
+  }
+}

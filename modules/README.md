@@ -15,8 +15,12 @@ See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the co
 | [`openai-compute`](openai-compute/README.md) | `0.1.0` | `fleet_compute_card`, `topology_node_card` | - | On-demand probe for OpenAI-compatible `/models` endpoints (Ollama, LM Studio, vLLM, or hosted). |
 | [`webhook-inbox`](webhook-inbox/README.md) | `0.1.0` | `nav_tab` (`badge`), `topology_header_widget` | - | Fail-closed inbound webhook inbox with HMAC-SHA256 verification and 100-event ring buffer. |
 | [`api-connector`](api-connector/README.md) | `0.1.0` | `nav_tab` | - | Blank REST API connector template with masked secret storage and safe GET/POST tester. |
+| [`quota-panel`](quota-panel/README.md) | `0.1.0` | `nav_tab` | - | Observed HyperADE turns, durations and success rates by engine and node, plus manual reset reminders. |
+| [`bot-bridge`](bot-bridge/README.md) | `0.1.0` | `nav_tab` | - | Optional Telegram / Feishu status, pending inbox and one-time decisions; separate provider authentication and sender allowlist, disabled by default. |
 
 Each module ships `extension.json`, `backend.py`, `ui/index.js`, `ui/style.css`, `README.md`, and `AGENT_SETUP.md`. None of the modules make outbound network requests on import or startup.
+
+The last two modules require a Hub with the matching capability grants. Schema 1 uses a bracketed declaration at the start of `permissions_note`; the Hub also checks the module ID, target and active registration. Their tabs manage list-valued settings under their own private `ext-data/<id>` directories, not the generic scalar settings form. Only Bot Bridge has a provider-authenticated inbound route. Webhook Inbox still requires Hub authentication.
 
 ## Packaging & Validation
 
