@@ -78,16 +78,16 @@ def _read_snapshot(stream, *, limit: int | None, tree_left: int) -> tuple[str, b
             break
         total += len(chunk)
         if limit is not None and total > limit:
-            return "file_too_large", None, 0, b""
+            return "file_too_large", None, total, b""
         if total > tree_left:
-            return "tree_too_large", None, 0, b""
+            return "tree_too_large", None, total, b""
         if buf is not None:
             buf.extend(chunk)
         digest.update(chunk)
     after = os.fstat(stream.fileno())
     if total != before.st_size or stream.tell() != before.st_size or _stamp(before) != _stamp(after) or after.st_nlink != 1:
-        return "changed", None, 0, b""
-    return "ok", (bytes(buf) if buf is not None else None), before.st_size, digest.digest()
+        return "changed", None, total, b""
+    return "ok", (bytes(buf) if buf is not None else None), total, digest.digest()
 
 
 def _denied_text(text: str) -> tuple[str, str] | None:
@@ -104,23 +104,31 @@ def _denied_text(text: str) -> tuple[str, str] | None:
     return None
 
 
-def _expr_parts(node: ast.AST) -> list[str]:
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return [p.casefold() for p in re.split(r"[/\\]", node.value) if p]
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-        return _expr_parts(node.left) + _expr_parts(node.right)
-    if isinstance(node, ast.Call):
-        return [p for arg in node.args for p in _expr_parts(arg)]
-    return []
+def _expr_parts(node: ast.AST, seen_div: set[int] | None = None) -> list[str]:
+    parts: list[str] = []
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
+            parts.extend(p.casefold() for p in re.split(r"[/\\]", cur.value) if p)
+        elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
+            if seen_div is not None:
+                seen_div.add(id(cur))
+            stack.append(cur.right)
+            stack.append(cur.left)
+        elif isinstance(cur, ast.Call):
+            stack.extend(reversed(cur.args))
+    return parts
 
 
-class _PythonScanner(ast.NodeVisitor):
-    """Lexical, source-order AST scanner for imports, aliases, shadowing, and dangerous calls."""
+class _PythonScanner:
+    """Iterative lexical, source-order AST scanner for imports, aliases, shadowing, and dangerous calls."""
 
     def __init__(self, rel: str, add):
         self.rel = rel
         self.add = add
         self.scopes: list[tuple[dict[str, str], str]] = []
+        self._checked_div: set[int] = set()
 
     def _lookup(self, name: str) -> str | None:
         last = len(self.scopes) - 1
@@ -133,13 +141,18 @@ class _PythonScanner(ast.NodeVisitor):
         return None
 
     def _resolve(self, expr: ast.AST) -> str:
-        if isinstance(expr, ast.Name):
-            found = self._lookup(expr.id)
-            return found if found else expr.id
-        if isinstance(expr, ast.Attribute) and isinstance(expr.value, (ast.Name, ast.Attribute)):
-            base = self._resolve(expr.value)
-            return f"{base}.{expr.attr}" if base else ""
-        return ""
+        attrs: list[str] = []
+        cur = expr
+        while isinstance(cur, ast.Attribute):
+            attrs.append(cur.attr)
+            cur = cur.value
+        if not isinstance(cur, ast.Name):
+            return ""
+        found = self._lookup(cur.id)
+        base = found if found is not None else cur.id
+        if not base:
+            return ""
+        return base + "." + ".".join(reversed(attrs)) if attrs else base
 
     def _alias_value(self, expr: ast.AST) -> str:
         cur = expr
@@ -160,110 +173,45 @@ class _PythonScanner(ast.NodeVisitor):
                     return
         self.scopes[-1][0][name] = value
 
-    def _shadow_target(self, target: ast.AST) -> None:
-        if isinstance(target, ast.Name):
-            self._bind(target.id, "")
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for elt in target.elts:
-                self._shadow_target(elt)
-        elif isinstance(target, ast.Starred):
-            self._shadow_target(target.value)
-        else:
-            self.visit(target)
+    def _resolve_bindings(self, target: ast.AST, value: ast.AST | None) -> tuple[list[tuple[str, str]], list[ast.AST]]:
+        bindings: list[tuple[str, str]] = []
+        extra: list[ast.AST] = []
+        pairs: list[tuple[ast.AST, ast.AST | None]] = [(target, value)]
+        while pairs:
+            tgt, val = pairs.pop()
+            if isinstance(tgt, ast.Name):
+                bindings.append((tgt.id, self._alias_value(val) if val is not None else ""))
+            elif isinstance(tgt, (ast.Tuple, ast.List)):
+                if (isinstance(val, (ast.Tuple, ast.List))
+                        and len(tgt.elts) == len(val.elts)
+                        and not any(isinstance(e, ast.Starred) for e in tgt.elts)
+                        and not any(isinstance(e, ast.Starred) for e in val.elts)):
+                    for te, ve in zip(reversed(tgt.elts), reversed(val.elts)):
+                        pairs.append((te, ve))
+                else:
+                    for te in reversed(tgt.elts):
+                        pairs.append((te, None))
+            elif isinstance(tgt, ast.Starred):
+                pairs.append((tgt.value, None))
+            else:
+                extra.append(tgt)
+        return bindings, extra
 
-    def _visit_args_outer(self, args: ast.arguments) -> list[str]:
-        for default in args.defaults:
-            self.visit(default)
-        for default in args.kw_defaults:
-            if default is not None:
-                self.visit(default)
+    @staticmethod
+    def _args_outer(args: ast.arguments) -> tuple[list[ast.AST], list[str]]:
         all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
         if args.vararg is not None:
             all_args.append(args.vararg)
         if args.kwarg is not None:
             all_args.append(args.kwarg)
-        for arg in all_args:
-            if arg.annotation is not None:
-                self.visit(arg.annotation)
-        return [arg.arg for arg in all_args]
+        outer = [
+            *args.defaults,
+            *(d for d in args.kw_defaults if d is not None),
+            *(a.annotation for a in all_args if a.annotation is not None),
+        ]
+        return outer, [a.arg for a in all_args]
 
-    def visit_Module(self, node: ast.Module) -> None:
-        self.scopes.append(({}, "module"))
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-        finally:
-            self.scopes.pop()
-
-    def _visit_func(self, node) -> None:
-        for dec in node.decorator_list:
-            self.visit(dec)
-        params = self._visit_args_outer(node.args)
-        if node.returns is not None:
-            self.visit(node.returns)
-        self._bind(node.name, "")
-        self.scopes.append(({p: "" for p in params}, "func"))
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-        finally:
-            self.scopes.pop()
-
-    visit_FunctionDef = _visit_func
-    visit_AsyncFunctionDef = _visit_func
-
-    def visit_Lambda(self, node: ast.Lambda) -> None:
-        params = self._visit_args_outer(node.args)
-        self.scopes.append(({p: "" for p in params}, "func"))
-        try:
-            self.visit(node.body)
-        finally:
-            self.scopes.pop()
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for base in node.bases:
-            self.visit(base)
-        for kw in node.keywords:
-            self.visit(kw.value)
-        self.scopes.append(({}, "class"))
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-        finally:
-            self.scopes.pop()
-        self._bind(node.name, "")
-
-    def _visit_comp(self, node, *elts) -> None:
-        gens = node.generators
-        self.visit(gens[0].iter)
-        self.scopes.append(({}, "comp"))
-        try:
-            for idx, gen in enumerate(gens):
-                if idx > 0:
-                    self.visit(gen.iter)
-                self._shadow_target(gen.target)
-                for cond in gen.ifs:
-                    self.visit(cond)
-            for elt in elts:
-                self.visit(elt)
-        finally:
-            self.scopes.pop()
-
-    def visit_ListComp(self, node: ast.ListComp) -> None:
-        self._visit_comp(node, node.elt)
-
-    def visit_SetComp(self, node: ast.SetComp) -> None:
-        self._visit_comp(node, node.elt)
-
-    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
-        self._visit_comp(node, node.elt)
-
-    def visit_DictComp(self, node: ast.DictComp) -> None:
-        self._visit_comp(node, node.key, node.value)
-
-    def visit_Import(self, node: ast.Import) -> None:
+    def _check_import(self, node: ast.Import) -> None:
         line = getattr(node, "lineno", None)
         for a in node.names:
             top = a.name.split(".", 1)[0]
@@ -273,7 +221,7 @@ class _PythonScanner(ast.NodeVisitor):
             elif top in ("urllib", "socket") or a.name == "http.client" or a.name.startswith("http.client."):
                 self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {a.name}")
 
-    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+    def _check_import_from(self, node: ast.ImportFrom) -> None:
         if not node.module or node.level:
             return
         line = getattr(node, "lineno", None)
@@ -288,75 +236,7 @@ class _PythonScanner(ast.NodeVisitor):
         elif top in ("urllib", "socket") or mod == "http.client" or mod.startswith("http.client."):
             self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {mod}")
 
-    def visit_Assign(self, node: ast.Assign) -> None:
-        self.visit(node.value)
-        rhs = self._alias_value(node.value)
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                self._bind(target.id, rhs)
-            else:
-                self._shadow_target(target)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
-        self.visit(node.annotation)
-        if node.value is not None:
-            self.visit(node.value)
-            rhs = self._alias_value(node.value)
-            if isinstance(node.target, ast.Name):
-                self._bind(node.target.id, rhs)
-            else:
-                self._shadow_target(node.target)
-        elif not isinstance(node.target, ast.Name):
-            self.visit(node.target)
-
-    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
-        self.visit(node.value)
-        self._bind(node.target.id, self._alias_value(node.value), skip_comp=True)
-
-    def _visit_for(self, node) -> None:
-        self.visit(node.iter)
-        self._shadow_target(node.target)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
-
-    visit_For = _visit_for
-    visit_AsyncFor = _visit_for
-
-    def _visit_with(self, node) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._shadow_target(item.optional_vars)
-        for stmt in node.body:
-            self.visit(stmt)
-
-    visit_With = _visit_with
-    visit_AsyncWith = _visit_with
-
-    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
-        if node.type is not None:
-            self.visit(node.type)
-        if node.name:
-            self._bind(node.name, "")
-        for stmt in node.body:
-            self.visit(stmt)
-
-    def visit_Constant(self, node: ast.Constant) -> None:
-        if isinstance(node.value, (str, bytes)):
-            val = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
-            if hit := _denied_text(val):
-                self.add("error", hit[0], self.rel, getattr(node, "lineno", None), hit[1])
-
-    def visit_BinOp(self, node: ast.BinOp) -> None:
-        if isinstance(node.op, ast.Div):
-            parts = _expr_parts(node)
-            if ".git" in parts and "hooks" in parts:
-                self.add("error", "git_hooks", self.rel, getattr(node, "lineno", None), "Constructs forbidden .git/hooks path")
-        self.generic_visit(node)
-
-    def visit_Call(self, node: ast.Call) -> None:
+    def _check_call(self, node: ast.Call) -> None:
         line = getattr(node, "lineno", None)
         target = self._resolve(node.func)
         base = target.removeprefix("builtins.")
@@ -374,9 +254,10 @@ class _PythonScanner(ast.NodeVisitor):
                 k.arg is None or (k.arg == "shell" and not (isinstance(k.value, ast.Constant) and k.value.value is False))
                 for k in node.keywords
             )
-            bad_pos = (
-                member in _SUBPROCESS_POPEN and len(node.args) >= 9
-                and not (isinstance(node.args[8], ast.Constant) and node.args[8].value is False)
+            bad_pos = member in _SUBPROCESS_POPEN and (
+                any(isinstance(a, ast.Starred) for a in node.args)
+                or (len(node.args) >= 9
+                    and not (isinstance(node.args[8], ast.Constant) and node.args[8].value is False))
             )
             if bad_kw or bad_pos:
                 self.add("error", "shell_true", self.rel, line, f"{target}() must not use shell=True or dynamic shell")
@@ -384,11 +265,144 @@ class _PythonScanner(ast.NodeVisitor):
             arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
             if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
                 self.add("warning", "dynamic_import", self.rel, line, f"Dynamic import via {target}()")
-        if target in _PATH_CALLS or target.endswith(".joinpath"):
+        if target in _PATH_CALLS or (isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"):
             parts = _expr_parts(node)
             if ".git" in parts and "hooks" in parts:
                 self.add("error", "git_hooks", self.rel, line, "Constructs forbidden .git/hooks path")
-        self.generic_visit(node)
+
+    def scan(self, tree: ast.AST) -> None:
+        stack: list[tuple[str, object]] = [("node", tree)]
+        while stack:
+            op, payload = stack.pop()
+            if op == "push_scope":
+                self.scopes.append(payload)  # type: ignore[arg-type]
+                continue
+            if op == "pop_scope":
+                self.scopes.pop()
+                continue
+            if op == "bind":
+                name, value = payload  # type: ignore[misc]
+                self._bind(name, value)
+                continue
+            if op == "bind_named":
+                name, value_expr = payload  # type: ignore[misc]
+                self._bind(name, self._alias_value(value_expr), skip_comp=True)
+                continue
+            if op == "assign":
+                targets, value_expr = payload  # type: ignore[misc]
+                bindings, extra = [], []
+                for tgt in targets:
+                    b, e = self._resolve_bindings(tgt, value_expr)
+                    bindings.extend(b)
+                    extra.extend(e)
+                for name, alias in bindings:
+                    self._bind(name, alias)
+                for item in reversed(extra):
+                    stack.append(("node", item))
+                continue
+            node = payload
+            if isinstance(node, ast.Module):
+                stack.append(("pop_scope", None))
+                for stmt in reversed(node.body):
+                    stack.append(("node", stmt))
+                stack.append(("push_scope", ({}, "module")))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                outer, params = self._args_outer(node.args)
+                ops: list[tuple[str, object]] = [("node", d) for d in node.decorator_list]
+                ops.extend(("node", x) for x in outer)
+                if node.returns is not None:
+                    ops.append(("node", node.returns))
+                ops.append(("bind", (node.name, "")))
+                ops.append(("push_scope", ({p: "" for p in params}, "func")))
+                ops.extend(("node", s) for s in node.body)
+                ops.append(("pop_scope", None))
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.Lambda):
+                outer, params = self._args_outer(node.args)
+                ops = [("node", x) for x in outer]
+                ops.append(("push_scope", ({p: "" for p in params}, "func")))
+                ops.append(("node", node.body))
+                ops.append(("pop_scope", None))
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.ClassDef):
+                ops = [("node", d) for d in node.decorator_list]
+                ops.extend(("node", b) for b in node.bases)
+                ops.extend(("node", kw.value) for kw in node.keywords)
+                ops.append(("push_scope", ({}, "class")))
+                ops.extend(("node", s) for s in node.body)
+                ops.append(("pop_scope", None))
+                ops.append(("bind", (node.name, "")))
+                stack.extend(reversed(ops))
+            elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                elts = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
+                gens = node.generators
+                ops = [("node", gens[0].iter), ("push_scope", ({}, "comp"))]
+                for idx, gen in enumerate(gens):
+                    if idx > 0:
+                        ops.append(("node", gen.iter))
+                    ops.append(("assign", ((gen.target,), None)))
+                    ops.extend(("node", cond) for cond in gen.ifs)
+                ops.extend(("node", elt) for elt in elts)
+                ops.append(("pop_scope", None))
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.Import):
+                self._check_import(node)
+            elif isinstance(node, ast.ImportFrom):
+                self._check_import_from(node)
+            elif isinstance(node, ast.Assign):
+                stack.append(("assign", (node.targets, node.value)))
+                stack.append(("node", node.value))
+            elif isinstance(node, ast.AnnAssign):
+                ops = [("node", node.annotation)]
+                if node.value is not None:
+                    ops.append(("node", node.value))
+                    ops.append(("assign", ((node.target,), node.value)))
+                elif not isinstance(node.target, ast.Name):
+                    ops.append(("node", node.target))
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.NamedExpr):
+                stack.append(("bind_named", (node.target.id, node.value)))
+                stack.append(("node", node.value))
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                ops = [("node", node.iter), ("assign", ((node.target,), None))]
+                ops.extend(("node", s) for s in node.body)
+                ops.extend(("node", s) for s in node.orelse)
+                stack.extend(reversed(ops))
+            elif isinstance(node, (ast.With, ast.AsyncWith)):
+                ops = []
+                for item in node.items:
+                    ops.append(("node", item.context_expr))
+                    if item.optional_vars is not None:
+                        ops.append(("assign", ((item.optional_vars,), None)))
+                ops.extend(("node", s) for s in node.body)
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.ExceptHandler):
+                ops = []
+                if node.type is not None:
+                    ops.append(("node", node.type))
+                if node.name:
+                    ops.append(("bind", (node.name, "")))
+                ops.extend(("node", s) for s in node.body)
+                stack.extend(reversed(ops))
+            elif isinstance(node, ast.Constant):
+                if isinstance(node.value, (str, bytes)):
+                    val = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
+                    if hit := _denied_text(val):
+                        self.add("error", hit[0], self.rel, getattr(node, "lineno", None), hit[1])
+            elif isinstance(node, ast.BinOp):
+                if isinstance(node.op, ast.Div) and id(node) not in self._checked_div:
+                    parts = _expr_parts(node, self._checked_div)
+                    if ".git" in parts and "hooks" in parts:
+                        self.add("error", "git_hooks", self.rel, getattr(node, "lineno", None), "Constructs forbidden .git/hooks path")
+                stack.append(("node", node.right))
+                stack.append(("node", node.left))
+            elif isinstance(node, ast.Call):
+                self._check_call(node)
+                for child in reversed(list(ast.iter_child_nodes(node))):
+                    stack.append(("node", child))
+            elif isinstance(node, ast.AST):
+                for child in reversed(list(ast.iter_child_nodes(node))):
+                    stack.append(("node", child))
 
 
 def _scan_python(rel: str, raw: bytes, add) -> None:
@@ -398,11 +412,11 @@ def _scan_python(rel: str, raw: bytes, add) -> None:
     except UnicodeDecodeError as exc:
         add("error", "invalid_utf8", rel, None, f"Invalid UTF-8 encoding: {exc.reason}")
         return
-    except (SyntaxError, ValueError) as exc:
+    except (SyntaxError, ValueError, RecursionError) as exc:
         add("error", "syntax_error", rel, getattr(exc, "lineno", None), f"Syntax error: {getattr(exc, 'msg', exc)}")
         return
 
-    _PythonScanner(rel, add).visit(tree)
+    _PythonScanner(rel, add).scan(tree)
 
     for lineno, line_text in enumerate(text.splitlines(), 1):
         if line_text.lstrip().startswith("#"):
@@ -466,11 +480,11 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
     if not is_plain_local(root):
         return fail("Extension directory does not exist or is a link")
 
-    tree_safe, manifest_raw, manifest_seen, tree_bytes = True, None, False, 0
+    tree_safe, manifest_raw, manifest_seen, total_read, budget_exhausted = True, None, False, 0, False
     root_path: Path | None = None
 
     def walk(current: Path, prefix: str) -> None:
-        nonlocal tree_safe, manifest_raw, manifest_seen, tree_bytes, root_path
+        nonlocal tree_safe, manifest_raw, manifest_seen, total_read, budget_exhausted, root_path
         try:
             with Directory(current) as parent:
                 if not prefix:
@@ -518,27 +532,28 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
                     is_manifest = rel == "extension.json"
                     is_py = lower.endswith(".py")
                     is_ui = lower.startswith("ui/") and lower.endswith((".css", ".js", ".mjs"))
-                    if not (is_manifest or is_py or is_ui) and not tree_safe:
+                    if is_manifest:
+                        manifest_seen = True
+                    if budget_exhausted or (not (is_manifest or is_py or is_ui) and not tree_safe):
                         continue
                     limit = (_MAX_MANIFEST if is_manifest else _MAX_SOURCE) if (is_manifest or is_py or is_ui) else None
                     with parent.open_read(name) as stream:
-                        status, data, size, file_digest = _read_snapshot(
-                            stream, limit=limit, tree_left=max(0, MAX_TREE_BYTES - tree_bytes),
+                        status, data, read_bytes, file_digest = _read_snapshot(
+                            stream, limit=limit, tree_left=max(0, MAX_TREE_BYTES - total_read),
                         )
-                    if is_manifest:
-                        manifest_seen = True
+                    total_read += read_bytes
                     if status == "file_too_large":
                         add("error", "file_too_large", rel, None, f"{rel} exceeds size limit")
                         tree_safe = False
                     elif status == "tree_too_large":
                         add("error", "tree_too_large", rel, None, "Extension tree exceeds total scan size limit")
                         tree_safe = False
+                        budget_exhausted = True
                     elif status == "changed":
                         add("error", "hash_failed", rel, None, "Extension file changed during scan")
                         tree_safe = False
                     else:
-                        tree_bytes += size
-                        fingerprints[rel] = (size, file_digest)
+                        fingerprints[rel] = (read_bytes, file_digest)
                         if is_manifest:
                             manifest_raw = data
                         elif is_py and data is not None:
@@ -547,6 +562,10 @@ def scan_extension(ext_dir: str | os.PathLike, *, collect_python: bool = False) 
                             _scan_python(rel, data, add)
                         elif is_ui and data is not None:
                             _scan_ui(rel, data, lower.endswith((".js", ".mjs")), add)
+                    if total_read > MAX_TREE_BYTES:
+                        add("error", "tree_too_large", rel, None, "Extension tree exceeds total scan size limit")
+                        tree_safe = False
+                        budget_exhausted = True
         except (OSError, ValueError):
             add("error", "unsafe_directory", prefix, None, "Extension directory cannot be safely traversed")
             tree_safe = False

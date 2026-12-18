@@ -210,8 +210,8 @@ def _open_state_lock(parent: Directory, name: str) -> int:
         raise
 
 
-def _acquire_fd_lock(fd: int, timeout: float) -> None:
-    deadline, delay = time.monotonic() + timeout, 0.01
+def _acquire_fd_lock(fd: int, deadline: float) -> None:
+    delay = 0.01
     retry = (errno.EACCES, errno.EDEADLK, errno.EAGAIN) if os.name == "nt" else (
         errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EINTR
     )
@@ -228,9 +228,10 @@ def _acquire_fd_lock(fd: int, timeout: float) -> None:
         except OSError as exc:
             if exc.errno not in retry:
                 raise
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Timed out waiting for extension state lock") from None
-            time.sleep(delay)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Timed out acquiring extension state lock") from None
+            time.sleep(min(delay, remaining))
             delay = min(delay * 1.5, 0.05)
 
 
@@ -260,6 +261,7 @@ class ExtensionStateStore:
     @contextmanager
     def lock(self, timeout: float = 30.0):
         """Serialize extension state read-modify-write across threads and processes (re-entrant per thread)."""
+        deadline = time.monotonic() + timeout
         _ensure_lock_dir(self.data)
         with Directory(self.data) as parent:
             key = os.path.normcase(str(parent.path / self.lock_path.name))
@@ -267,7 +269,9 @@ class ExtensionStateStore:
             slot = _STATE_LOCKS.get(key)
             if slot is None:
                 slot = _STATE_LOCKS[key] = _LockSlot()
-        with slot.lock:
+        if not slot.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError("Timed out acquiring extension state lock")
+        try:
             held = getattr(_STATE_LOCK_DEPTH, "counts", None)
             if held is None:
                 held = _STATE_LOCK_DEPTH.counts = {}
@@ -280,18 +284,44 @@ class ExtensionStateStore:
                     if not held[key]:
                         del held[key]
                 return
-            with Directory(self.data) as parent:
-                fd = _open_state_lock(parent, self.lock_path.name)
-                try:
-                    _acquire_fd_lock(fd, timeout)
+            delay = 0.01
+            while True:
+                with Directory(self.data) as parent:
+                    fd = _open_state_lock(parent, self.lock_path.name)
+                    try:
+                        _acquire_fd_lock(fd, deadline)
+                        if os.name != "nt":
+                            try:
+                                info = os.fstat(fd)
+                                cur = parent.file_stat(self.lock_path.name)
+                                parent.same_location()
+                            except OSError:
+                                info = cur = None
+                            if (info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                                    or not os.path.samestat(info, cur)):
+                                _release_fd_lock(fd)
+                                os.close(fd)
+                                fd = -1
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    raise TimeoutError("Timed out acquiring extension state lock") from None
+                                time.sleep(min(delay, remaining))
+                                delay = min(delay * 1.5, 0.05)
+                                continue
+                    except BaseException:
+                        if fd >= 0:
+                            os.close(fd)
+                        raise
                     held[key] = 1
                     try:
                         yield
                     finally:
                         del held[key]
                         _release_fd_lock(fd)
-                finally:
-                    os.close(fd)
+                        os.close(fd)
+                    return
+        finally:
+            slot.lock.release()
 
     def load(self):
         state = _read_private_object(self.path)
@@ -773,12 +803,14 @@ def manage_extension(hub, method, path, payload):
             return _ext_cli_error(exc)
         except (URLError, TimeoutError):
             return reply({"error": "catalog_unavailable", "message": "Extension catalog unavailable"}, 502)
-    if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
-        return reply(hub.delete_extension(match[1]))
-    if method == "POST" and path == "/api/extensions/reload":
+    if path == "/api/extensions/reload":
+        if method != "POST":
+            return reply({"error": "method_not_allowed"}, 405)
         if payload:
             raise ValueError("Unexpected reload payload")
         return reply(hub.reload_extensions())
+    if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
+        return reply(hub.delete_extension(match[1]))
     match = _SETTINGS.fullmatch(path)
     if not match:
         return reply({"error": "not_found"}, 404)

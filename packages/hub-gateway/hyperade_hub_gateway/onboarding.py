@@ -113,15 +113,17 @@ class SetupOnboarding:
         from hyperade_ops_dx.ext_cli import _check_ext_id, install_extension
 
         ext_id = _check_ext_id(ext_id)
+        state = {"ext_dirs": ()}
         with self._extension_access(write=True) as policy:
             self._reject_external_extension(ext_id, policy)
+            state["ext_dirs"] = merge_dirs(resolve_ext_dirs(self._ext_dirs), self._setup["ext_dirs"])
             data = self.data
-        state = {}
 
         @contextmanager
         def commit_scope():
             with self._extension_access(write=True) as policy:
                 self._reject_external_extension(ext_id, policy)
+                state["ext_dirs"] = merge_dirs(resolve_ext_dirs(self._ext_dirs), self._setup["ext_dirs"])
                 try:
                     yield
                 except BaseException:
@@ -137,7 +139,7 @@ class SetupOnboarding:
 
         result = install_extension(
             ext_id, data_dir=data, version=version, trust=trust, notify_hub=False,
-            commit_lock=commit_scope, on_commit=commit, external_dirs=(),
+            commit_lock=commit_scope, on_commit=commit, external_dirs=lambda: state["ext_dirs"],
         )
         return dict(result, reloaded=True, extensions=state["extensions"])
 

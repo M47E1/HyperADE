@@ -1,6 +1,7 @@
 """Unit, offline CLI, and live GatewayServer route tests for HyperADE extensions (B2-05)."""
 
 from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+import errno
 import gzip
 import hashlib
 import http.client
@@ -17,7 +18,8 @@ import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -324,6 +326,7 @@ class ScannerTests(_TempCase):
             "def a():\n    import os as m\n    return m\ndef b():\n    import platform as m\n    return m.system()\n",
             "import os as m\nm = object()\nm.system('ok')\n",
             "import os as m\ndef f(m):\n    return m.system('ok')\n",
+            "def eval(x):\n    return x\neval(1)\n",
             "import subprocess\nsubprocess.Popen(['echo'], -1, None, None, None, None, None, True, False)\n",
         ]
         for src in safe_cases:
@@ -338,6 +341,9 @@ class ScannerTests(_TempCase):
             ("import os\nx = os\nx.system('id')\n", "shell_exec"),
             ("import os as m\nm.system('id')\nm = object()\n", "shell_exec"),
             ("import os as m\ndef f(x=m.system('id')):\n    return x\n", "shell_exec"),
+            ("from subprocess import run\nrunner, = (run,)\nrunner('echo', shell=True)\n", "shell_true"),
+            ("from subprocess import run\na, b = run, object()\nb, a = a, b\nb('echo', shell=True)\n", "shell_true"),
+            ("import subprocess\nargs = [['echo']]\nsubprocess.Popen(*args)\n", "shell_true"),
             ("import subprocess\nsubprocess.Popen(['id'], -1, None, None, None, None, None, True, True)\n", "shell_true"),
             ("import subprocess\nflag = False\nsubprocess.Popen(['id'], -1, None, None, None, None, None, True, flag)\n", "shell_true"),
             ("from subprocess import run\nrun(['id'], -1, None, None, None, None, None, True, True)\n", "shell_true"),
@@ -350,6 +356,46 @@ class ScannerTests(_TempCase):
                 res = scan_extension(ext)
                 self.assertFalse(res["ok"], src)
                 self.assertIn(expected, {f["code"] for f in res["findings"] if f["severity"] == "error"})
+
+    def test_ast_deep_expression_no_recursion_error_and_changed_file_budget(self):
+        ext = self._scaffold("deep-ext")
+        (ext / "backend.py").write_text("a = 1\nx = " + " + ".join(["a"] * 2500) + "\ny = " + " / ".join(["a"] * 2500) + "\n", encoding="utf-8")
+        res = scan_extension(ext)
+        self.assertTrue(res["ok"], res["findings"])
+
+        # Changed file's bytes still count toward MAX_TREE_BYTES and halt further reads once exceeded.
+        b_ext = self._scaffold("budget-ext")
+        (b_ext / "a_changed.py").write_bytes(b"x = 1\n" * 100)
+        (b_ext / "b_ok.py").write_bytes(b"y = 2\n" * 100)
+        (b_ext / "z_later.py").write_bytes(b"z = 3\n" * 100)
+        opened = []
+        orig_open = Directory.open_read
+        orig_stamp = ext_scanner._stamp
+        stamp_calls = 0
+
+        def spy_open(self_dir, name, *args, **kwargs):
+            opened.append(name)
+            return orig_open(self_dir, name, *args, **kwargs)
+
+        def flaky_stamp(st):
+            nonlocal stamp_calls
+            stamp_calls += 1
+            base = orig_stamp(st)
+            if opened and opened[-1] == "a_changed.py" and stamp_calls % 2 == 0:
+                return (*base[:-1], base[-1] + 1) if isinstance(base, tuple) else ("changed", base)
+            return base
+
+        # Allow AGENT_SETUP.md + a_changed.py (600 bytes), but NOT + b_ok.py (600 bytes).
+        setup_sz = (b_ext / "AGENT_SETUP.md").stat().st_size
+        with patch.object(ext_scanner, "MAX_TREE_BYTES", setup_sz + 700), \
+                patch.object(Directory, "open_read", spy_open), \
+                patch.object(ext_scanner, "_stamp", side_effect=flaky_stamp):
+            capped = scan_extension(b_ext)
+        codes = {f["code"] for f in capped["findings"]}
+        self.assertFalse(capped["ok"])
+        self.assertIn("hash_failed", codes)
+        self.assertIn("tree_too_large", codes)
+        self.assertNotIn("z_later.py", opened)
 
     def test_python_error_rules(self):
         ext = self._scaffold("py-err")
@@ -775,6 +821,170 @@ class ArchiveAndCatalogTests(_TempCase):
         self.assertEqual((dest_dd / "empty.txt").read_bytes(), b"")
         self.assertEqual((dest_dd / "hello.txt").read_bytes(), b"hi!" * 50)
 
+        # Valid 0-byte STORED & DEFLATED files.
+        dest_zero = self._dest("z-zero")
+        safe_extract(_make_zip([("s.txt", b"")], compression=zipfile.ZIP_STORED), "zs.zip", dest_zero)
+        safe_extract(_make_zip([("d.txt", b"")], compression=zipfile.ZIP_DEFLATED), "zd.zip", dest_zero)
+        self.assertEqual((dest_zero / "s.txt").read_bytes(), b"")
+        self.assertEqual((dest_zero / "d.txt").read_bytes(), b"")
+
+        # Valid unsigned (no PK\x07\x08 signature) bit-3 data descriptor.
+        dd_raw = bytes(sink.buf)
+        sig_pos = dd_raw.index(b"PK\x07\x08")
+        no_sig = bytearray()
+        payload_b = b"abc" * 20
+        comp_b = zlib.compressobj(wbits=-15)
+        cdata = comp_b.compress(payload_b) + comp_b.flush()
+        crc_b = zlib.crc32(payload_b) & 0xFFFFFFFF
+        fn_b = b"u.txt"
+        no_sig += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0x8, 8, 0, 0, 0, 0, 0, len(fn_b), 0) + fn_b + cdata
+        no_sig += struct.pack("<III", crc_b, len(cdata), len(payload_b))
+        cd_start = len(no_sig)
+        no_sig += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0x8, 8, 0, 0, crc_b, len(cdata), len(payload_b), len(fn_b), 0, 0, 0, 0, 0, 0) + fn_b
+        cd_size = len(no_sig) - cd_start
+        no_sig += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, cd_size, cd_start, 0)
+        dest_unsig = self._dest("z-dd-unsig")
+        safe_extract(bytes(no_sig), "unsig.zip", dest_unsig)
+        self.assertEqual((dest_unsig / "u.txt").read_bytes(), payload_b)
+
+        # Corrupted CRC in bit-3 data descriptor, mismatched bit-3 flag, and missing/truncated descriptor.
+        bad_dd_crc = bytearray(dd_raw)
+        bad_dd_crc[sig_pos + 4] ^= 0xFF
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(bad_dd_crc), "bad-dd-crc.zip", self._dest("z-dd-badcrc"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        bad_dd_flag = bytearray(no_sig)
+        bad_dd_flag[6] &= ~0x8
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(bad_dd_flag), "bad-dd-flag.zip", self._dest("z-dd-badflag"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Missing descriptor (CD immediately follows compressed data).
+        miss_dd = bytearray()
+        miss_dd += struct.pack("<4sHHHHHIIIHH", b"PK\x03\x04", 20, 0x8, 8, 0, 0, 0, 0, 0, len(fn_b), 0) + fn_b + cdata
+        m_cd = len(miss_dd)
+        miss_dd += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\x01\x02", 20, 20, 0x8, 8, 0, 0, crc_b, len(cdata), len(payload_b), len(fn_b), 0, 0, 0, 0, 0, 0) + fn_b
+        miss_dd += struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, len(miss_dd) - m_cd, m_cd, 0)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(miss_dd), "miss-dd.zip", self._dest("z-dd-miss"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+    def test_safe_extract_deflate_trailing_overlap_dir_header_and_zip64(self):
+        # DEFLATE stream with trailing bytes under small max_length terminates and raises 400 invalid_archive.
+        plain = b"hello world " * 40
+        comp = zlib.compressobj(wbits=-15)
+        raw_def = comp.compress(plain) + comp.flush() + b"TAIL"
+        info = zipfile.ZipInfo("t.txt")
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.file_size = len(plain)
+        info.compress_size = len(raw_def)
+        info.CRC = zlib.crc32(plain) & 0xFFFFFFFF
+        stream = ext_cli._BoundedZipStream(memoryview(raw_def), info, 4096)
+        with self.assertRaises(ExtCliError) as ctx:
+            for _ in range(1000):
+                if not stream.read(7):
+                    break
+            else:
+                self.fail("DEFLATE stream did not terminate")
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Simulated CPython 3.12 state where eof=True AND unconsumed_tail is non-empty simultaneously.
+        class _SimultaneousTailEof:
+            eof = False
+            unconsumed_tail = b""
+            unused_data = b""
+            def __init__(self):
+                self._calls = 0
+            def decompress(self, _data, _max_len):
+                self._calls += 1
+                if self._calls == 1:
+                    self.unconsumed_tail = b"restTAIL"
+                    return b"hell"
+                self.eof = True
+                self.unconsumed_tail = b"TAIL"
+                self.unused_data = b"TAIL"
+                return b"o"
+
+        s_info = zipfile.ZipInfo("s.txt")
+        s_info.compress_type = zipfile.ZIP_DEFLATED
+        s_info.file_size = 5
+        s_info.CRC = zlib.crc32(b"hello") & 0xFFFFFFFF
+        s_stream = ext_cli._BoundedZipStream(memoryview(b"0123456789"), s_info, 100)
+        s_stream._decomp = _SimultaneousTailEof()
+        with self.assertRaises(ExtCliError) as ctx:
+            for _ in range(10):
+                if not s_stream.read(4):
+                    break
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Overlapping STORED ZIP member extending into the next member's local header -> 400 invalid_archive.
+        two = bytearray(_make_zip([("a.txt", b"1234"), ("b.txt", b"5678")]))
+        with zipfile.ZipFile(io.BytesIO(bytes(two)), "r") as zf:
+            ia, ib = zf.infolist()
+            a_data_start = ia.header_offset + 30 + len(b"a.txt")
+            overlap_len = (ib.header_offset - a_data_start) + 4
+        overlap_crc = zlib.crc32(two[a_data_start:a_data_start + overlap_len]) & 0xFFFFFFFF
+        cd1 = two.index(b"PK\x01\x02")
+        struct.pack_into("<III", two, 14, overlap_crc, overlap_len, overlap_len)
+        struct.pack_into("<III", two, cd1 + 16, overlap_crc, overlap_len, overlap_len)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(two), "overlap.zip", self._dest("z-overlap"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Corrupted directory local header -> 400 invalid_archive (directories are not skipped).
+        with_dir = bytearray(_make_zip([("sub/", b""), ("sub/a.txt", b"ok")]))
+        with_dir[0:4] = b"PK\x03\x99"
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(with_dir), "baddir.zip", self._dest("z-baddir"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
+        # Small force_zip64=True STORED & DEFLATED files (seekable and non-seekable) + 0xFFFFFFFF placeholder.
+        class _NoSeek(io.RawIOBase):
+            def __init__(self):
+                self.buf = bytearray()
+            def writable(self):
+                return True
+            def seekable(self):
+                return False
+            def write(self, b):
+                self.buf.extend(b)
+                return len(b)
+            def tell(self):
+                return len(self.buf)
+
+        for label, comp_type in (("stored", zipfile.ZIP_STORED), ("deflated", zipfile.ZIP_DEFLATED)):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", compression=comp_type) as zf:
+                with zf.open("z64.txt", "w", force_zip64=True) as fh:
+                    fh.write(b"small zip64 payload")
+            raw_z64 = bytearray(buf.getvalue())
+            dest_z64 = self._dest(f"z-64-{label}")
+            safe_extract(bytes(raw_z64), f"z64-{label}.zip", dest_z64)
+            self.assertEqual((dest_z64 / "z64.txt").read_bytes(), b"small zip64 payload")
+
+            # Also verify 0xFFFFFFFF local header placeholder (as emitted by Python 3.12 force_zip64).
+            struct.pack_into("<II", raw_z64, 18, 0xFFFFFFFF, 0xFFFFFFFF)
+            dest_ph = self._dest(f"z-64ph-{label}")
+            safe_extract(bytes(raw_z64), f"z64ph-{label}.zip", dest_ph)
+            self.assertEqual((dest_ph / "z64.txt").read_bytes(), b"small zip64 payload")
+
+            # Non-seekable force_zip64=True (bit-3 64-bit data descriptor).
+            sink = _NoSeek()
+            with zipfile.ZipFile(sink, "w", compression=comp_type) as zf:
+                with zf.open("z64dd.txt", "w", force_zip64=True) as fh:
+                    fh.write(b"streamed zip64")
+            dest_s64 = self._dest(f"z-64dd-{label}")
+            safe_extract(bytes(sink.buf), f"z64dd-{label}.zip", dest_s64)
+            self.assertEqual((dest_s64 / "z64dd.txt").read_bytes(), b"streamed zip64")
+
+        # 0xFFFFFFFF local header placeholder with missing ZIP64 extra field -> 400 invalid_archive.
+        no_z64 = bytearray(_make_zip([("x.txt", b"hi")]))
+        struct.pack_into("<II", no_z64, 18, 0xFFFFFFFF, 0xFFFFFFFF)
+        with self.assertRaises(ExtCliError) as ctx:
+            safe_extract(bytes(no_z64), "noz64.zip", self._dest("z-noz64"))
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (400, "invalid_archive"))
+
     def test_safe_extract_collisions_depth_and_path_length(self):
         collisions = [
             ("file-then-dir", [("a", "1"), ("A/sub/", b"")]),
@@ -976,6 +1186,35 @@ class ArchiveAndCatalogTests(_TempCase):
         self.assertEqual(fp_exp.read_bytes, 0)
         expired.parent.open.assert_not_called()
 
+        # Invalid IPv6 Location header in redirect still closes fp, and drain tightens socket timeout.
+        fp_badloc = _TrackingFP(128)
+        redir_bad = ext_cli._BoundedRedirect(frozenset({"ext.example.test"}), ext_cli.monotonic() + 10)
+        redir_bad.parent = Mock()
+        with self.assertRaises(ValueError):
+            redir_bad.http_error_302(req, fp_badloc, 302, "Found", {"Location": "https://[::1"})
+        self.assertTrue(fp_badloc.closed)
+        self.assertEqual(fp_badloc.read_bytes, 0)
+
+        sock_timeouts = []
+        fp_sock = _TrackingFP(64)
+        fp_sock.fp = SimpleNamespace(raw=SimpleNamespace(_sock=SimpleNamespace(settimeout=sock_timeouts.append)))
+        redir_sock = ext_cli._BoundedRedirect(frozenset({"ext.example.test"}), ext_cli.monotonic() + 2.0)
+        redir_sock.parent = Mock()
+        redir_sock.parent.open.return_value = _FakeResponse([b"ok"], "https://ext.example.test/final.zip")
+        redir_sock.http_error_302(req, fp_sock, 302, "Found", {"Location": "https://ext.example.test/final.zip"})
+        self.assertTrue(fp_sock.closed)
+        self.assertTrue(sock_timeouts and 0 < sock_timeouts[0] <= 2.0)
+
+        # Read completing past deadline (even on EOF b"") raises timeout -> 502 download_failed.
+        ticks = iter([100.0, 100.0, 120.0])
+        opener = Mock()
+        opener.open.return_value = _FakeResponse([], DEFAULT_ARCHIVE_URL)
+        with patch.object(ext_cli, "monotonic", side_effect=lambda: next(ticks)), \
+                patch.object(ext_cli, "build_opener", return_value=opener), \
+                self.assertRaises(ExtCliError) as ctx:
+            _download(DEFAULT_ARCHIVE_URL, 1024)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (502, "download_failed"))
+
 
 class InstallAndCliTests(_TempCase):
     def setUp(self):
@@ -1073,20 +1312,61 @@ class InstallAndCliTests(_TempCase):
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
         self.assertFalse(any(dest.iterdir()))
 
-        # Race after final file_stat right at os.rename raises 409 and keeps managed Directory anchored.
+        # Cross-platform race after final file_stat right at atomic rename (empty dir and file) raises 409.
         dest.rmdir()
-        rename_saw_exists = False
-        orig_rename = os.rename
-        def race_at_rename(src, dst, *args, **kwargs):
-            nonlocal rename_saw_exists
-            if not rename_saw_exists:
-                rename_saw_exists = True
-                dest.mkdir(parents=True, exist_ok=True)
-            return orig_rename(src, dst, *args, **kwargs)
-        with patch.object(ext_cli.os, "rename", side_effect=race_at_rename), self.assertRaises(ExtCliError) as ctx:
-            install_extension("demo-ext", data_dir=self.data, fetch=self._fetcher(catalog, archive), notify_hub=False)
+        seam_attr = "_win_rename_dir" if os.name == "nt" else "_posix_rename_noreplace"
+        orig_seam = getattr(ext_cli, seam_attr)
+        for label, create_rival in (("empty_dir", lambda: dest.mkdir(parents=True, exist_ok=True)),
+                                    ("regular_file", lambda: dest.write_text("rival", encoding="utf-8"))):
+            with self.subTest(rival=label):
+                if dest.is_dir():
+                    dest.rmdir()
+                elif dest.exists():
+                    dest.unlink()
+                raced = False
+                def race_at_seam(*args, **kwargs):
+                    nonlocal raced
+                    if not raced:
+                        raced = True
+                        create_rival()
+                    return orig_seam(*args, **kwargs)
+                with patch.object(ext_cli, seam_attr, side_effect=race_at_seam), self.assertRaises(ExtCliError) as ctx:
+                    install_extension("demo-ext", data_dir=self.data, fetch=self._fetcher(catalog, archive), notify_hub=False)
+                self.assertTrue(raced)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
+                if label == "empty_dir":
+                    self.assertTrue(dest.is_dir() and not any(dest.iterdir()))
+                else:
+                    self.assertEqual(dest.read_text(encoding="utf-8"), "rival")
+
+        # POSIX rename fail-closed when symbol missing or ENOSYS/EINVAL/ENOTSUP, and ENOTDIR -> 409.
+        for plat in ("linux", "darwin"):
+            with patch.object(ext_cli.sys, "platform", plat), \
+                    patch.object(ext_cli.ctypes, "CDLL", return_value=SimpleNamespace()), \
+                    patch.object(ext_cli.os, "rename", side_effect=AssertionError("must not fall back to os.rename")), \
+                    self.assertRaises(ExtCliError) as ctx:
+                ext_cli._posix_rename_noreplace(3, "src", 4, "dst")
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "atomic_rename_unsupported"))
+
+        fake_fn = Mock(return_value=-1)
+        fake_libc = SimpleNamespace(renameat2=fake_fn)
+        for err_no in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            with patch.object(ext_cli.sys, "platform", "linux"), \
+                    patch.object(ext_cli.ctypes, "CDLL", return_value=fake_libc), \
+                    patch.object(ext_cli.ctypes, "get_errno", return_value=err_no), \
+                    patch.object(ext_cli.os, "rename", side_effect=AssertionError("must not fall back to os.rename")), \
+                    self.assertRaises(ExtCliError) as ctx:
+                ext_cli._posix_rename_noreplace(3, "src", 4, "dst")
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "atomic_rename_unsupported"))
+
+        staged_tmp = self.root / "stage-enotdir" / "demo-ext"
+        staged_tmp.mkdir(parents=True)
+        managed_tmp = self.root / "managed-enotdir"
+        managed_tmp.mkdir()
+        with patch.object(ext_cli, seam_attr, side_effect=NotADirectoryError(errno.ENOTDIR, "Not a directory")), \
+                self.assertRaises(ExtCliError) as ctx:
+            ext_cli._rename_dir_noreplace(staged_tmp, managed_tmp, "demo-ext")
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
-        self.assertFalse(any(dest.iterdir()))
 
     def test_install_trust_flag_and_rollback(self):
         archive = _make_zip(_sample_files("demo-ext"))
@@ -1146,6 +1426,42 @@ class InstallAndCliTests(_TempCase):
         self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
         self.assertFalse(dest.exists())
         self.assertEqual(store.load(), prior)
+
+        # on_commit raising TrustRequired or ExtCliError also removes dest, restores state, and returns 500 reload_failed.
+        for special_exc in (TrustRequired("d" * 64, False), ExtCliError(418, "teapot", "nope")):
+            with self.subTest(exc=type(special_exc).__name__):
+                write_private(store.path, encode_json(prior))
+                with self.assertRaises(ExtCliError) as ctx:
+                    install_extension("demo-ext", data_dir=self.data, trust=True,
+                                      fetch=self._fetcher(catalog, archive), notify_hub=False,
+                                      on_commit=Mock(side_effect=special_exc))
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+                self.assertFalse(dest.exists())
+                self.assertEqual(store.load(), prior)
+
+        # Rollback leaves dest untouched if replaced by a different directory (samestat mismatch).
+        moved_away = self.root / "moved-away-ext"
+        def swap_and_fail():
+            os.rename(dest, moved_away)
+            dest.mkdir()
+            (dest / "keep.txt").write_text("unrelated", encoding="utf-8")
+            raise RuntimeError("boom after swap")
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, trust=False,
+                              fetch=self._fetcher(catalog, archive), notify_hub=False,
+                              on_commit=swap_and_fail)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertEqual((dest / "keep.txt").read_text(encoding="utf-8"), "unrelated")
+        self.assertTrue(moved_away.is_dir())
+        self.assertEqual(store.load(), prior)
+
+        # TemporaryDirectory failure still removes empty extensions-staging directory (S1).
+        data_s1 = self.root / "hub-s1"
+        data_s1.mkdir(mode=0o700)
+        with patch.object(ext_cli, "TemporaryDirectory", side_effect=OSError("no space")), \
+                self.assertRaises(OSError):
+            install_extension("demo-ext", data_dir=data_s1, fetch=self._fetcher(catalog, archive), notify_hub=False)
+        self.assertFalse((data_s1 / "extensions-staging").exists())
 
     def test_cross_process_lock_concurrent_staging_and_external_id_rejection(self):
         # Cross-process lock: child holds lock and blocks parent's short timeout; concurrent writes keep both keys.
@@ -1212,6 +1528,60 @@ class InstallAndCliTests(_TempCase):
         self.assertEqual(set(ExtensionStateStore(data_conc).load()), {"ext-a", "ext-b"})
         self.assertFalse((data_conc / "extensions-staging").exists())
 
+        # Same-process thread contention honors store.lock(timeout=...) promptly.
+        t_store = ExtensionStateStore(self.root / "thread-lock")
+        entered, release = Event(), Event()
+        def hold_lock():
+            with t_store.lock():
+                entered.set()
+                release.wait(timeout=5)
+        holder = Thread(target=hold_lock)
+        holder.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                with t_store.lock(timeout=0.05):
+                    pass
+            self.assertLess(time.monotonic() - t0, 1.0)
+        finally:
+            release.set()
+            holder.join(timeout=5)
+
+        # POSIX post-flock inode mismatch retries instead of sharing an unlinked lock file.
+        p_store = ExtensionStateStore(self.root / "posix-lock")
+        p_store.data.mkdir(mode=0o700)
+        st_old = os.stat_result((stat.S_IFREG | 0o600, 101, 1, 1, 0, 0, 0, 0, 0, 0))
+        st_new = os.stat_result((stat.S_IFREG | 0o600, 202, 1, 1, 0, 0, 0, 0, 0, 0))
+        opened_fds, closed_fds, released_fds = [], [], []
+        class _FakeDir:
+            def __init__(self, path):
+                self.path = path
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def file_stat(self, _name):
+                return st_new
+            def same_location(self):
+                pass
+        def fake_open(_parent, _name):
+            fd = 10 + len(opened_fds)
+            opened_fds.append(fd)
+            return fd
+        with patch.object(hub_extensions.os, "name", "posix"), \
+                patch.object(hub_extensions, "_ensure_lock_dir"), \
+                patch.object(hub_extensions, "Directory", _FakeDir), \
+                patch.object(hub_extensions, "_open_state_lock", side_effect=fake_open), \
+                patch.object(hub_extensions, "_acquire_fd_lock"), \
+                patch.object(hub_extensions, "_release_fd_lock", side_effect=released_fds.append), \
+                patch.object(hub_extensions.os, "close", side_effect=closed_fds.append), \
+                patch.object(hub_extensions.os, "fstat", side_effect=[st_old, st_new]):
+            with p_store.lock(timeout=1.0):
+                self.assertEqual(opened_fds, [10, 11])
+        self.assertEqual(released_fds, [10, 11])
+        self.assertEqual(closed_fds, [10, 11])
+
         # External same-ID extension via HYPERADE_EXT_DIRS is rejected with 409 before downloading.
         ext_root = self.root / "external-exts"
         ext_root.mkdir()
@@ -1221,6 +1591,69 @@ class InstallAndCliTests(_TempCase):
             install_extension("ext-ext", data_dir=data_conc, fetch=never_fetch, notify_hub=False)
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
         never_fetch.assert_not_called()
+
+        # HYPERADE_EXT_DIRS=. resolves to cwd before checking .name.
+        old_cwd = os.getcwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(ext_root)
+        with patch.dict(os.environ, {"HYPERADE_EXT_DIRS": "."}), self.assertRaises(ExtCliError) as ctx:
+            install_extension("ext-ext", data_dir=data_conc, fetch=never_fetch, notify_hub=False)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "already_installed"))
+        os.chdir(old_cwd)
+
+        # CLI init rejects mismatched managed dir name, clears stale trust before creating files, and obeys lock failure.
+        data_init = self.root / "hub-init"
+        (data_init / "extensions").mkdir(parents=True)
+        init_store = ExtensionStateStore(data_init)
+        stale = {"existing": {"enabled": True, "trusted_sha256": "e" * 64}}
+        write_private(init_store.path, encode_json(stale))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = ext_main(["--data-dir", str(data_init), "--json", "init", "existing", "--template", "api",
+                           "--dir", str(data_init / "extensions" / "other")])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out.getvalue())["error"], "invalid_target")
+        self.assertEqual(init_store.load(), stale)
+        self.assertFalse((data_init / "extensions" / "other").exists())
+
+        @contextmanager
+        def fail_lock(_self, timeout=30.0):
+            raise TimeoutError("busy")
+            yield
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ExtensionStateStore, "lock", fail_lock), redirect_stdout(out), redirect_stderr(err):
+            rc = ext_main(["--data-dir", str(data_init), "--json", "init", "existing", "--template", "api",
+                           "--dir", str(data_init / "extensions" / "existing")])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out.getvalue())["error"], "state_lock_timeout")
+        self.assertFalse((data_init / "extensions" / "existing").exists())
+
+        seen_state_before_create = []
+        orig_init = ext_cli.init_extension
+        def spy_init(eid, tpl, target):
+            seen_state_before_create.append(init_store.load())
+            return orig_init(eid, tpl, target)
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ext_cli, "init_extension", side_effect=spy_init), redirect_stdout(out), redirect_stderr(err):
+            rc = ext_main(["--data-dir", str(data_init), "--json", "init", "existing", "--template", "api",
+                           "--dir", str(data_init / "extensions" / "existing")])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_state_before_create, [{"existing": {"enabled": False, "trusted_sha256": ""}}])
+
+        # If init_extension fails after creating files, managed dir is removed and prior state is restored.
+        shutil.rmtree(data_init / "extensions" / "existing")
+        write_private(init_store.path, encode_json(stale))
+        def fail_mid_init(_eid, _tpl, target):
+            Path(target).mkdir()
+            (Path(target) / "partial.txt").write_text("x", encoding="utf-8")
+            raise ExtCliError(500, "write_boom", "boom")
+        out, err = io.StringIO(), io.StringIO()
+        with patch.object(ext_cli, "init_extension", side_effect=fail_mid_init), redirect_stdout(out), redirect_stderr(err):
+            rc = ext_main(["--data-dir", str(data_init), "--json", "init", "existing", "--template", "api",
+                           "--dir", str(data_init / "extensions" / "existing")])
+        self.assertEqual(rc, 1)
+        self.assertFalse((data_init / "extensions" / "existing").exists())
+        self.assertEqual(init_store.load(), stale)
 
     def test_offline_subcommands_make_zero_network_calls(self):
         managed_target = self.data / "extensions" / "cli-ext"
@@ -1334,13 +1767,14 @@ class ExtensionRouteTests(_TempCase):
             ("POST", "/api/extensions/catalog"),
             ("GET", "/api/extensions/install"),
             ("GET", "/api/extensions/scaffold"),
+            ("GET", "/api/extensions/reload"),
         ):
             with self.subTest(method=method, path=path):
                 code, _, _ = _request(self.server.server_port, method, path, {} if method == "POST" else None)
                 self.assertEqual(code, 405)
 
         with patch.object(self.hub, "delete_extension") as mock_del:
-            for path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold"):
+            for path in ("/api/extensions/catalog", "/api/extensions/install", "/api/extensions/scaffold", "/api/extensions/reload"):
                 with self.subTest(delete_path=path):
                     code, _, _ = _request(self.server.server_port, "DELETE", path)
                     self.assertEqual(code, 405)
@@ -1438,6 +1872,26 @@ class ExtensionRouteTests(_TempCase):
             self.assertEqual((c2, json.loads(b2)["error"]), (409, "already_installed"))
             self.assertFalse((data2 / "extensions" / "ext-only").exists())
             self.assertEqual(ExtensionStateStore(data2).load(), {})
+
+            # Hub install_extension re-checks external dirs inside store.lock() (race between commit_scope and lock).
+            race_arc = _make_zip(_sample_files("ext-race"))
+            race_cat = _catalog_bytes(race_arc, ext_id="ext-race", url=RELEASES + "/download/v0.1.0/ext-race.zip")
+            orig_lock = ExtensionStateStore.lock
+            lock_calls = 0
+            @contextmanager
+            def race_lock(store_self, timeout=30.0):
+                nonlocal lock_calls
+                with orig_lock(store_self, timeout=timeout):
+                    lock_calls += 1
+                    # Second lock call is the commit lock (first is staging TemporaryDirectory creation).
+                    if lock_calls == 2 and not (ext_dir / "ext-race").exists():
+                        init_extension("ext-race", "api", ext_dir / "ext-race")
+                    yield
+            with patch.object(ext_cli, "_download", side_effect=lambda u, *_, **__: race_cat if u.endswith("registry.json") else race_arc), \
+                    patch.object(ExtensionStateStore, "lock", race_lock):
+                cr, _, br = _request(srv2.server_port, "POST", "/api/extensions/install", {"id": "ext-race"})
+            self.assertEqual((cr, json.loads(br)["error"]), (409, "already_installed"))
+            self.assertFalse((data2 / "extensions" / "ext-race").exists())
 
 
 if __name__ == "__main__":
