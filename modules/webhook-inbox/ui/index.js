@@ -54,6 +54,8 @@ export function mount(slot, container, api) {
   let mutChain = Promise.resolve();
   let currentUnread = 0;
   let currentEventCount = 0;
+  let batchSucceeded = false;
+  const pendingBtns = new Set();
   const root = el("section", "hm-hook");
   const head = el("header", "hm-hook-head");
   const titleWrap = el("div", "hm-hook-title");
@@ -121,23 +123,34 @@ export function mount(slot, container, api) {
     return run;
   }
 
+  function resetPendingBatch(notifyIfSucceeded) {
+    if (notifyIfSucceeded && batchSucceeded && !disposed) api.notifyBadges();
+    batchSucceeded = false;
+    for (const b of pendingBtns) b.disabled = false;
+    pendingBtns.clear();
+  }
+
   async function syncAfterMutation(myMutId) {
     loadSeq += 1;
     try {
       const data = await api.fetchExt("events");
       if (disposed || myMutId !== latestMutId) return true;
       loadSeq += 1;
+      batchSucceeded = false;
+      pendingBtns.clear();
       empty.textContent = "No webhook events received yet.";
       render(data);
       api.notifyBadges();
       return true;
     } catch {
+      if (!disposed && myMutId === latestMutId) resetPendingBatch(true);
       return false;
     }
   }
 
   function render(data) {
     const myRender = ++renderSeq;
+    pendingBtns.clear();
     const configured = Boolean(data?.configured);
     const events = Array.isArray(data?.events) ? data.events : [];
     currentEventCount = events.length;
@@ -168,6 +181,7 @@ export function mount(slot, container, api) {
         btn.type = "button";
         btn.addEventListener("click", () => {
           btn.disabled = true;
+          pendingBtns.add(btn);
           void enqueueMutation(async (myMutId) => {
             let ok = true;
             try {
@@ -176,13 +190,16 @@ export function mount(slot, container, api) {
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({ id: ev.id }),
               });
+              batchSucceeded = true;
             } catch {
               ok = false;
             }
-            if (!ok && !disposed && myRender === renderSeq) btn.disabled = false;
+            if (!ok && !disposed && myRender === renderSeq) {
+              pendingBtns.delete(btn);
+              btn.disabled = false;
+            }
             if (!disposed && myMutId === latestMutId) {
-              const synced = await syncAfterMutation(myMutId);
-              if (!synced && !disposed && myRender === renderSeq) btn.disabled = false;
+              await syncAfterMutation(myMutId);
             }
           });
         });
@@ -221,6 +238,7 @@ export function mount(slot, container, api) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ all: true }),
         });
+        batchSucceeded = true;
       } catch {
         // Re-sync below to reflect authoritative server state.
       }
@@ -238,6 +256,7 @@ export function mount(slot, container, api) {
           headers: { "Content-Type": "application/json" },
           body: "{}",
         });
+        batchSucceeded = true;
       } catch {
         // Re-sync below to reflect authoritative server state.
       }

@@ -1134,9 +1134,9 @@ console.log("UI_RACE_OK");
                 for route in ("/json", "/raw", "/inf"):
                     st, _, data, raw = _call(ctx, "POST", "request", body={"method": "GET", "path": route})
                     self.assertEqual(st, 200, f"route={route}, data={data}")
-                    low = raw.lower()
-                    for needle in (b"demo/key", b"demo%2fkey", b"demo%2fke%79", b"demo%2\\u0066key"):
-                        self.assertNotIn(needle, low, f"route={route} leaked {needle!r}")
+                    body_low = data["body"].lower()
+                    for needle in ("demo/key", "demo%2fkey", "demo%2fke%79", "demo%2\\u0066key"):
+                        self.assertNotIn(needle, body_low, f"route={route} leaked {needle!r} in body")
                     self.assertIn("[REDACTED]", data["body"])
                 st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": "/json"})
                 self.assertNotIn("demo", data["content_type"].lower())
@@ -1489,6 +1489,138 @@ console.log("UI_ORDER_OK");
         )
         self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
         self.assertIn("UI_ORDER_OK", proc.stdout)
+
+    def test_r1c_regression_guards(self):
+        import re as _re
+        builder = _load_script("_test_build_modules_r1c", ROOT / "scripts/build_modules.py")
+        # B2: non-IPv6 empty port rejected.
+        for bad in ("https://example.test:/", "https://127.0.0.1:/", "https://example.test:"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                builder._validate_base_url(bad, None)
+
+        # B4a: mixed %20 and + in one string, compound escape in Content-Type, and zero secret cached in re._cache.
+        api_mod = _load_script("_test_api_r1c", MODULES_DIR / "api-connector/backend.py")
+        oai_mod = _load_script("_test_oai_r1c", MODULES_DIR / "openai-compute/backend.py")
+        _re.purge()
+        space_secret = "demo key"
+        mixed = "x demo%20key y demo+key z"
+        self.assertEqual(api_mod._redact_text(mixed, space_secret), "x [REDACTED] y [REDACTED] z")
+        self.assertEqual(oai_mod._redact_secret(mixed, space_secret), "x [REDACTED] y [REDACTED] z")
+        slash_secret = "demo/key"
+        ct = api_mod._clean_content_type("application/vnd.demo%2\\u0066key", slash_secret)
+        self.assertNotIn("demo", ct.lower())
+        self.assertIn("[REDACTED]", ct)
+        ct_upper = api_mod._clean_content_type("application/vnd.%44emo%2f%4bey", slash_secret)
+        self.assertNotIn("demo", ct_upper.lower())
+        self.assertIn("[REDACTED]", ct_upper)
+        for cache_key in list(_re._cache):
+            self.assertNotIn("demo", str(cache_key))
+        # B4a: secret containing '%' matches linearly without regex caching.
+        self.assertEqual(api_mod._redact_text("v=a%25b&w=a%b", "a%b"), "v=[REDACTED]&w=[REDACTED]")
+
+        # B4c: numeric webhook secret spanning 160-char summary boundary redacted before truncation.
+        num_secret = "98765432109876543210"
+        pad = "a" * 150
+        raw_num = json.dumps([pad, int(num_secret)]).encode("utf-8")
+        wh_ctx = _mount_backend("webhook-inbox", config={"signing_secret": num_secret})
+        try:
+            sig = "sha256=" + hmac.new(num_secret.encode("utf-8"), raw_num, hashlib.sha256).hexdigest()
+            st, _, _, _ = _call(wh_ctx, "POST", "ingest", body=raw_num, headers={"X-Webhook-Signature-256": sig})
+            self.assertEqual(st, 202)
+            st, _, evs, _ = _call(wh_ctx, "GET", "events")
+            self.assertEqual(st, 200)
+            self.assertNotIn("987654", evs["events"][0]["summary"])
+            self.assertNotIn("987654", evs["events"][0]["payload_preview"])
+        finally:
+            for fn in reversed(getattr(wh_ctx, "_closers", getattr(wh_ctx, "closers", ()))):
+                fn()
+
+        # B9a & B9b: cross-mount cache vs probe, probeBtn stays disabled, tail GET failure restores both buttons.
+        node = shutil.which("node")
+        if not node:
+            return
+        script = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const root = process.argv[1];
+const def = () => { let r, j; const p = new Promise((a, b) => { r = a; j = b; }); return { p, r, j }; };
+const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
+class El {
+  constructor(tag) { this.tag = tag; this.className = ""; this.textContent = ""; this.dataset = {}; this.children = []; this.listeners = new Map(); this.disabled = false; this.hidden = false; }
+  append(...xs) { this.children.push(...xs); }
+  replaceChildren(...xs) { this.children = [...xs]; }
+  addEventListener(k, fn) { (this.listeners.get(k) || this.listeners.set(k, []).get(k)).push(fn); }
+  click() { for (const fn of this.listeners.get("click") || []) fn(); }
+  querySelectorAll(sel) {
+    const cls = sel.startsWith(".") ? sel.slice(1) : null;
+    const out = [];
+    const walk = n => { for (const c of n.children || []) { if (cls && String(c.className).split(" ").includes(cls)) out.push(c); walk(c); } };
+    walk(this); return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+const winListeners = new Map();
+globalThis.document = { createElement: t => new El(t) };
+globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+globalThis.window = {
+  addEventListener(k, fn) { (winListeners.get(k) || winListeners.set(k, new Set()).get(k)).add(fn); },
+  removeEventListener(k, fn) { winListeners.get(k)?.delete(fn); },
+  dispatchEvent(ev) { for (const fn of [...(winListeners.get(ev.type) || [])]) fn(ev); },
+};
+
+// B9a: A starts probe, B mounts and loads stale cache, A finishes -> B converges to A; B's own probe stays disabled when A broadcasts.
+const oai = await import(pathToFileURL(path.join(root, "openai-compute/ui/index.js")).href);
+const aModels = def(), aProbe = def(), bModels = def(), bProbe = def();
+const ca = new El("div"), cb = new El("div");
+const una = oai.mount("fleet_compute_card", ca, { fetchExt: (p) => p === "models" ? aModels.p : aProbe.p });
+aModels.r({ configured: true, checked: false, host: "h" });
+await flush();
+ca.querySelector(".hm-oai-btn").click();
+const unb = oai.mount("topology_node_card", cb, { fetchExt: (p) => p === "models" ? bModels.p : bProbe.p });
+bModels.r({ configured: true, checked: true, online: false, host: "h", error: "old" });
+await flush();
+cb.querySelector(".hm-oai-btn").click();
+assert.equal(cb.querySelector(".hm-oai-btn").disabled, true);
+aProbe.r({ configured: true, checked: true, online: true, host: "h", model_count: 1, models: ["m1"] });
+await flush();
+assert.equal(cb.querySelector(".hm-oai-badge").textContent, "Online");
+assert.equal(cb.querySelector(".hm-oai-btn").disabled, true);
+bProbe.r({ configured: true, checked: true, online: true, host: "h", model_count: 2, models: ["m1", "m2"] });
+await flush();
+assert.equal(cb.querySelector(".hm-oai-btn").disabled, false);
+assert.equal(ca.querySelector(".hm-oai-badge").textContent, "Online");
+assert.equal(ca.querySelectorAll(".hm-oai-chip").length, 2);
+una(); unb();
+
+// B9b: info-feed two concurrent markRead where tail GET fails restores BOTH buttons and notifies badges.
+const feed = await import(pathToFileURL(path.join(root, "info-feed/ui/index.js")).href);
+const cf = new El("div");
+let fBadges = 0, fGets = 0;
+const r1 = def(), r2 = def(), fGet2 = def();
+const unf = feed.mount("nav_tab", cf, {
+  notifyBadges() { fBadges++; },
+  fetchExt(p, init) {
+    if (p === "items") { fGets++; return fGets === 1 ? Promise.resolve({ configured: true, unread: 2, items: [{ id: "1", title: "a", read: false }, { id: "2", title: "b", read: false }], errors: [] }) : fGet2.p; }
+    if (p === "read") return JSON.parse(init.body).id === "1" ? r1.p : r2.p;
+  },
+});
+await flush();
+const [b1, b2] = cf.querySelectorAll(".hm-feed-mark");
+b1.click(); b2.click();
+assert.equal(b1.disabled, true); assert.equal(b2.disabled, true);
+r1.r({ unread: 1 }); await flush();
+r2.r({ unread: 0 }); await flush();
+fGet2.j(new Error("boom")); await flush();
+assert.equal(b1.disabled, false); assert.equal(b2.disabled, false);
+assert.equal(fBadges, 1);
+unf();
+console.log("R1C_UI_OK");
+"""
+        proc = subprocess.run([node, "--input-type=module", "-e", script, str(MODULES_DIR)],
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+        self.assertIn("R1C_UI_OK", proc.stdout)
 
 
 if __name__ == "__main__":

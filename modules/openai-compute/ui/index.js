@@ -1,5 +1,5 @@
 const SYNC_EVENT = "hm-openai-compute-updated";
-let nextOpSeq = 0;
+let nextProbeSeq = 0;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -11,7 +11,9 @@ function el(tag, className, text) {
 export function mount(slot, container, api) {
   let disposed = false;
   let configured = false;
-  let appliedSeq = 0;
+  let appliedProbeSeq = 0;
+  let loadSeq = 0;
+  let localProbing = false;
   let activeProbeSeq = 0;
   const kind = typeof slot === "string" ? slot : slot?.kind;
   const compact = kind === "topology_node_card";
@@ -46,7 +48,7 @@ export function mount(slot, container, api) {
     if (data.label) title.textContent = data.label;
     configured = Boolean(data.configured);
     hint.hidden = configured;
-    probeBtn.disabled = !configured;
+    probeBtn.disabled = localProbing || !configured;
 
     if (!configured) {
       badge.textContent = "Unconfigured";
@@ -89,9 +91,9 @@ export function mount(slot, container, api) {
     if (typeof api.notifyLayout === "function") api.notifyLayout();
   }
 
-  function apply(seq, data, sync = false) {
-    if (disposed || seq <= appliedSeq) return false;
-    appliedSeq = seq;
+  function applyProbe(seq, data, sync = false) {
+    if (disposed || seq <= appliedProbeSeq) return false;
+    appliedProbeSeq = seq;
     render(data);
     if (sync) {
       window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: { seq, data } }));
@@ -100,13 +102,14 @@ export function mount(slot, container, api) {
   }
 
   async function loadCached() {
-    const seq = ++nextOpSeq;
+    const myLoad = ++loadSeq;
+    const snapProbe = nextProbeSeq;
     try {
       const data = await api.fetchExt("models");
-      apply(seq, data, false);
+      if (disposed || myLoad !== loadSeq || appliedProbeSeq > 0 || nextProbeSeq !== snapProbe) return;
+      render(data);
     } catch {
-      if (!disposed && seq > appliedSeq) {
-        appliedSeq = seq;
+      if (!disposed && myLoad === loadSeq && appliedProbeSeq === 0 && nextProbeSeq === snapProbe) {
         badge.textContent = "Error";
         badge.dataset.tone = "bad";
         meta.textContent = "Could not read cached model status.";
@@ -115,8 +118,9 @@ export function mount(slot, container, api) {
   }
 
   probeBtn.addEventListener("click", async () => {
-    const seq = ++nextOpSeq;
+    const seq = ++nextProbeSeq;
     const probeSeq = ++activeProbeSeq;
+    localProbing = true;
     probeBtn.disabled = true;
     badge.textContent = "Probing...";
     badge.dataset.tone = "muted";
@@ -126,16 +130,22 @@ export function mount(slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      apply(seq, data, true);
+      applyProbe(seq, data, true);
     } catch (err) {
-      if (disposed || seq <= appliedSeq) return;
+      if (disposed || seq <= appliedProbeSeq) return;
       if (err && err.data && typeof err.data === "object") {
-        apply(seq, err.data, true);
+        applyProbe(seq, err.data, true);
       } else {
-        await loadCached();
+        appliedProbeSeq = seq;
+        badge.textContent = "Error";
+        badge.dataset.tone = "bad";
+        meta.textContent = "Probe failed.";
       }
     } finally {
-      if (!disposed && probeSeq === activeProbeSeq) probeBtn.disabled = !configured;
+      if (probeSeq === activeProbeSeq) {
+        localProbing = false;
+        if (!disposed) probeBtn.disabled = !configured;
+      }
     }
   });
 
@@ -144,8 +154,8 @@ export function mount(slot, container, api) {
     const detail = event?.detail;
     if (!detail || typeof detail !== "object") return;
     const seq = detail.seq;
-    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= appliedSeq) return;
-    appliedSeq = seq;
+    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= appliedProbeSeq) return;
+    appliedProbeSeq = seq;
     render(detail.data);
   };
   window.addEventListener(SYNC_EVENT, onSync);
@@ -153,8 +163,9 @@ export function mount(slot, container, api) {
   void loadCached();
   return () => {
     disposed = true;
-    appliedSeq = Number.POSITIVE_INFINITY;
+    appliedProbeSeq = Number.POSITIVE_INFINITY;
     activeProbeSeq += 1;
+    localProbing = false;
     window.removeEventListener(SYNC_EVENT, onSync);
     container.replaceChildren();
   };

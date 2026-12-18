@@ -163,29 +163,56 @@ def _hex_pat(byte):
     return f"%{hp}{lp}"
 
 
-def _compile_pct_re(secret):
-    if not secret:
-        return None
-    raw = secret.encode("utf-8")
-    if not (1 <= len(raw) <= 4096):
-        return None
-    parts = []
-    for ch in secret:
-        code = ord(ch)
-        if ch == " ":
-            parts.append(r"(?: |\+|%20)")
-        elif 0x21 <= code <= 0x7E:
-            parts.append(f"(?:{re.escape(ch)}|{_hex_pat(code)})")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _redact_pct_pass(text, secret_bytes, *, plus_space, ignore_case=False):
+    buf = bytearray()
+    starts = []
+    ends = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
+            buf.append(int(text[i + 1:i + 3], 16))
+            starts.append(i)
+            ends.append(i + 3)
+            i += 3
+        elif plus_space and ch == "+":
+            buf.append(0x20)
+            starts.append(i)
+            ends.append(i + 1)
+            i += 1
         else:
-            pct = "".join(_hex_pat(b) for b in ch.encode("utf-8"))
-            parts.append(f"(?:{re.escape(ch)}|{pct})")
-    try:
-        return re.compile("".join(parts))
-    except re.error:
-        return None
+            enc = ch.encode("utf-8")
+            buf.extend(enc)
+            for _ in enc:
+                starts.append(i)
+                ends.append(i + 1)
+            i += 1
+    hay = bytes(buf)
+    hay_cmp = hay.lower() if ignore_case else hay
+    needle = secret_bytes.lower() if ignore_case else secret_bytes
+    m = len(needle)
+    pos = hay_cmp.find(needle)
+    if pos < 0:
+        return text
+    out = []
+    last = 0
+    while pos >= 0:
+        s = starts[pos]
+        e = ends[pos + m - 1]
+        if s >= last:
+            out.append(text[last:s])
+            out.append("[REDACTED]")
+            last = e
+        pos = hay_cmp.find(needle, pos + m)
+    out.append(text[last:])
+    return "".join(out)
 
 
-def _redact_plain(text, secret, pct_re=_UNSET):
+def _redact_plain(text, secret, *, ignore_case=False):
     if not secret or not text:
         return text
     variants = {
@@ -199,16 +226,11 @@ def _redact_plain(text, secret, pct_re=_UNSET):
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
     if "%" in text or (" " in secret and "+" in text):
-        pat = _compile_pct_re(secret) if pct_re is _UNSET else pct_re
-        if pat is not None:
-            text = pat.sub("[REDACTED]", text)
-        else:
-            decoders = (urlparse.unquote, urlparse.unquote_plus) if " " in secret else (urlparse.unquote,)
-            for fn in decoders:
-                unq = fn(text, errors="replace")
-                if secret in unq:
-                    text = unq.replace(secret, "[REDACTED]")
-                    break
+        secret_bytes = secret.encode("utf-8")
+        if "%" in text:
+            text = _redact_pct_pass(text, secret_bytes, plus_space=False, ignore_case=ignore_case)
+        if " " in secret and "+" in text:
+            text = _redact_pct_pass(text, secret_bytes, plus_space=True, ignore_case=ignore_case)
     return text
 
 
@@ -222,23 +244,29 @@ def _decode_json_escapes(text):
     return _JSON_ESC_RE.sub(_sub, text).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
-def _redact_text(text, secret, pct_re=_UNSET):
+def _redact_text(text, secret, *, ignore_case=False):
     if not secret or not text:
         return text
-    out = _redact_plain(text, secret, pct_re)
+    out = _redact_plain(text, secret, ignore_case=ignore_case)
     if "\\" in out:
         decoded = _decode_json_escapes(out)
-        if decoded != out:
-            redacted = _redact_plain(decoded, secret, pct_re)
+        if ignore_case:
+            decoded_cmp = decoded.lower()
+            if decoded_cmp != out:
+                redacted = _redact_plain(decoded_cmp, secret, ignore_case=True)
+                if redacted != decoded_cmp:
+                    out = redacted
+        elif decoded != out:
+            redacted = _redact_plain(decoded, secret)
             if redacted != decoded:
                 out = redacted
     return out
 
 
-def _redact_json_value(value, secret, pct_re=_UNSET):
+def _redact_json_value(value, secret):
     def _clean_str(item):
         safe = item.encode("utf-8", errors="replace").decode("utf-8")
-        return _redact_text(safe, secret, pct_re) if secret else safe
+        return _redact_text(safe, secret) if secret else safe
 
     def _check_scalar(item):
         if isinstance(item, float) and not math.isfinite(item):
@@ -297,30 +325,23 @@ def _clean_content_type(raw_header, secret):
     raw = "".join(c for c in raw if ord(c) >= 0x20 and not (0x7F <= ord(c) <= 0x9F))
     lower = raw.lower()
     if secret:
-        lower_secret = secret.lower()
-        lower = _redact_plain(lower, lower_secret)
-        if "%" in lower or (" " in lower_secret and "+" in lower):
-            for fn in (urlparse.unquote, urlparse.unquote_plus):
-                unquoted = fn(lower, errors="replace").lower()
-                if lower_secret in unquoted:
-                    lower = _redact_plain(unquoted, lower_secret)
-                    break
+        lower = _redact_text(lower, secret.lower(), ignore_case=True)
     return lower[:256]
 
 
-def _preview(raw, secret, was_truncated, pct_re=_UNSET):
+def _preview(raw, secret, was_truncated):
     text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
     if not was_truncated:
         try:
             parsed = json.loads(text, parse_constant=_reject_constant)
-            cleaned = _redact_json_value(parsed, secret, pct_re)
+            cleaned = _redact_json_value(parsed, secret)
             formatted = json.dumps(cleaned, ensure_ascii=False, indent=2, allow_nan=False)
         except (ValueError, RecursionError):
             pass
         else:
-            formatted = _redact_plain(formatted, secret, pct_re)
+            formatted = _redact_plain(formatted, secret)
             return _trunc_utf8(formatted, _MAX_RESP_BYTES)
-    redacted = _redact_text(text, secret, pct_re)
+    redacted = _redact_text(text, secret)
     clipped, clipped_trunc = _trunc_utf8(redacted, _MAX_RESP_BYTES)
     return clipped, was_truncated or clipped_trunc
 
@@ -385,7 +406,6 @@ def register_hub(ctx):
         if auth_err:
             return 400, {"error": auth_err, "message": "Configured auth_header, auth_prefix, or api_key is not allowed."}
         secret = cfg.get("api_key") if isinstance(cfg.get("api_key"), str) else ""
-        pct_re = _compile_pct_re(secret) if secret else None
         headers = {
             "Accept": "application/json, text/plain;q=0.9, */*;q=0.5",
             "User-Agent": "HyperADE-API-Connector/0.1",
@@ -420,7 +440,7 @@ def register_hub(ctx):
                 body_bytes, truncated = b"", False
             finally:
                 exc.close()
-            text, truncated = _preview(body_bytes, secret, truncated, pct_re)
+            text, truncated = _preview(body_bytes, secret, truncated)
             if truncated:
                 text += "\n... [truncated at 256 KiB]"
             return 200, {"status": code, "ok": False, "content_type": ctype, "body": text}
@@ -428,7 +448,7 @@ def register_hub(ctx):
             return 502, {"error": "upstream_timeout", "message": "Upstream API request timed out."}
         except (urlerror.URLError, HTTPException, OSError):
             return 502, {"error": "upstream_unreachable", "message": "Could not reach configured API endpoint."}
-        text, truncated = _preview(body_bytes, secret, truncated, pct_re)
+        text, truncated = _preview(body_bytes, secret, truncated)
         if truncated:
             text += "\n... [truncated at 256 KiB]"
         return 200, {"status": status, "ok": 200 <= status < 300, "content_type": ctype, "body": text}

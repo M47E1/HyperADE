@@ -6,7 +6,7 @@
       "name": "API Connector",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
-      "sha256": "69a866eddab278095d17c80e480281df4996d3b17a09dadb6a7234db1bf7981b",
+      "sha256": "487642813f9f617beb6632d7c487014f4174cf5960107ea9fe2db8b627bf833c",
       "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
       "author": "HyperADE",
       "slots": [
@@ -18,7 +18,7 @@
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
-      "sha256": "6c4d66558423b2c041e9e196e04c16a47d95c0eeb04892d5ad0e4a5cb22eec87",
+      "sha256": "a46c0b95a1ac10eaa86e5788331cbbda6f20d48a68a26fd690eb4e6be2b3d4c4",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
       "author": "HyperADE",
       "slots": [
@@ -42,7 +42,7 @@
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
-      "sha256": "854af7fe6aaaab0eaa92f4de38b162f4c9d0b327268a382edfc179eedb10b5f8",
+      "sha256": "4b461e29b35fce7bf75d00811d2b20ddabdba3e12dec6dca6b96e4e46e473f30",
       "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
       "author": "HyperADE",
       "slots": [
@@ -55,7 +55,7 @@
       "name": "Webhook Inbox",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-webhook-inbox-0.1.0.tar.gz",
-      "sha256": "c66fdf32c1eae48071932b45867ab21f171da445c0e30f0d125a1ffc1fb355a1",
+      "sha256": "89c1c06e6006bd9bac421d88bd2731abe58f6a62e1b1183918ab390eab70c386",
       "description": "Inbound webhook inbox with HMAC-SHA256 verification, bounded in-memory ring buffer, and unread badges.",
       "author": "HyperADE",
       "slots": [

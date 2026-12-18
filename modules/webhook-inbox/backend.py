@@ -206,8 +206,9 @@ def _summarize(headers, raw_body, secret):
             summary = f"JSON keys: {', '.join(keys)}" if keys else "Empty JSON object"
         preview = _trunc_utf8(formatted, _MAX_PREVIEW_BYTES, secret)
     elif has_json:
-        summary = " ".join(formatted.split())[:160] or "(empty body)"
-        preview = _trunc_utf8(formatted, _MAX_PREVIEW_BYTES, secret)
+        safe_formatted = _redact_raw_text(formatted, secret)
+        summary = " ".join(safe_formatted.split())[:160] or "(empty body)"
+        preview = _trunc_utf8(safe_formatted, _MAX_PREVIEW_BYTES, secret)
     else:
         text = raw_body.decode("utf-8", errors="replace").replace("\x00", "")
         text = _redact_raw_text(text, secret)

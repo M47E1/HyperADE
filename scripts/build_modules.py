@@ -68,6 +68,12 @@ def _is_valid_host(host: str, netloc: str) -> bool:
             return True
         except ValueError:
             return False
+    if ":" in netloc:
+        if netloc.count(":") != 1:
+            return False
+        _, raw_port = netloc.split(":", 1)
+        if not raw_port or not raw_port.isascii() or not raw_port.isdigit():
+            return False
     if ":" in host:
         return False
     try:

@@ -87,45 +87,65 @@ def _hex_pat(byte):
     return f"%{hp}{lp}"
 
 
-def _compile_pct_re(secret):
-    if not secret:
-        return None
-    raw = secret.encode("utf-8")
-    if not (1 <= len(raw) <= 4096):
-        return None
-    parts = []
-    for ch in secret:
-        code = ord(ch)
-        if ch == " ":
-            parts.append(r"(?: |\+|%20)")
-        elif 0x21 <= code <= 0x7E:
-            parts.append(f"(?:{re.escape(ch)}|{_hex_pat(code)})")
+_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _redact_pct_pass(text, secret_bytes, *, plus_space):
+    buf = bytearray()
+    starts = []
+    ends = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
+            buf.append(int(text[i + 1:i + 3], 16))
+            starts.append(i)
+            ends.append(i + 3)
+            i += 3
+        elif plus_space and ch == "+":
+            buf.append(0x20)
+            starts.append(i)
+            ends.append(i + 1)
+            i += 1
         else:
-            pct = "".join(_hex_pat(b) for b in ch.encode("utf-8"))
-            parts.append(f"(?:{re.escape(ch)}|{pct})")
-    try:
-        return re.compile("".join(parts))
-    except re.error:
-        return None
+            enc = ch.encode("utf-8")
+            buf.extend(enc)
+            for _ in enc:
+                starts.append(i)
+                ends.append(i + 1)
+            i += 1
+    hay = bytes(buf)
+    m = len(secret_bytes)
+    pos = hay.find(secret_bytes)
+    if pos < 0:
+        return text
+    out = []
+    last = 0
+    while pos >= 0:
+        s = starts[pos]
+        e = ends[pos + m - 1]
+        if s >= last:
+            out.append(text[last:s])
+            out.append("[REDACTED]")
+            last = e
+        pos = hay.find(secret_bytes, pos + m)
+    out.append(text[last:])
+    return "".join(out)
 
 
-def _redact_secret(text, secret, pct_re=_UNSET):
+def _redact_secret(text, secret):
     if not secret or not text:
         return text
     variants = {secret, urlparse.quote(secret, safe=""), urlparse.quote_plus(secret)}
     for variant in sorted((v for v in variants if v), key=len, reverse=True):
         text = text.replace(variant, "[REDACTED]")
     if "%" in text or (" " in secret and "+" in text):
-        pat = _compile_pct_re(secret) if pct_re is _UNSET else pct_re
-        if pat is not None:
-            text = pat.sub("[REDACTED]", text)
-        else:
-            decoders = (urlparse.unquote, urlparse.unquote_plus) if " " in secret else (urlparse.unquote,)
-            for fn in decoders:
-                unq = fn(text, errors="replace")
-                if secret in unq:
-                    text = unq.replace(secret, "[REDACTED]")
-                    break
+        secret_bytes = secret.encode("utf-8")
+        if "%" in text:
+            text = _redact_pct_pass(text, secret_bytes, plus_space=False)
+        if " " in secret and "+" in text:
+            text = _redact_pct_pass(text, secret_bytes, plus_space=True)
     return text
 
 
@@ -145,7 +165,6 @@ def _extract_models(doc, secret):
     if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
         return None
     models, seen = [], set()
-    pct_re = _compile_pct_re(secret) if secret else None
     for entry in doc["data"]:
         if len(models) >= _MAX_MODELS:
             break
@@ -156,7 +175,7 @@ def _extract_models(doc, secret):
             continue
         cleaned = mid.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8").strip()
         if secret and cleaned:
-            cleaned = _redact_secret(cleaned, secret, pct_re)
+            cleaned = _redact_secret(cleaned, secret)
         cleaned = cleaned[:160]
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
