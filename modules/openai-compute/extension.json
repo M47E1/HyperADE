@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "id": "openai-compute",
+  "name": "OpenAI-Compatible Compute",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
+  "permissions_note": "Sends an outbound HTTP(S) GET request to <base_url>/models only when Probe is clicked; optional api_key is sent as a Bearer token.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {
+        "kind": "fleet_compute_card",
+        "id": "compute-card",
+        "label": "OpenAI-Compatible"
+      },
+      {
+        "kind": "topology_node_card",
+        "id": "node-card",
+        "label": "Local LLM"
+      }
+    ]
+  },
+  "config_schema": [
+    {
+      "key": "base_url",
+      "label": "Base URL",
+      "type": "url",
+      "required": true,
+      "description": "OpenAI-compatible API base URL (e.g. http://127.0.0.1:11434/v1)."
+    },
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "secret",
+      "description": "Optional Bearer token sent in the Authorization header."
+    },
+    {
+      "key": "provider_label",
+      "label": "Provider Label",
+      "type": "string",
+      "default": "Local / OpenAI API",
+      "description": "Display label shown on compute and topology cards."
+    },
+    {
+      "key": "timeout_sec",
+      "label": "Timeout (seconds)",
+      "type": "number",
+      "default": 5,
+      "description": "Probe timeout in seconds (1-60)."
+    }
+  ]
+}

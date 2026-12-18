@@ -4,17 +4,19 @@ Official demo modules live under `modules/`. Every module is **zero-dependency**
 
 Modules in this directory are **not** bundled into the core portable archive or desktop installer (`scripts/package_portable.py` and `scripts/package-win.ps1` only package `packages/`, built Web UI assets, and license notices). Instead, modules are downloaded on demand from the release catalog with **SHA-256 verification** and remain **disabled by default** until the owner explicitly confirms the extracted directory's SHA-256 tree hash and enables them.
 
-See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the complete Extension API v1.2 contract and [registry.json](registry.json) for the current `schema: 1` catalog index (currently empty until the demo modules below land).
+See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the complete Extension API v1.2 contract and [registry.json](registry.json) for the current `schema: 1` catalog index.
 
-## Planned Official Modules
+## Official Demo Modules
 
-| ID | Status | Summary |
-| --- | --- | --- |
-| `local-rag` | Planned | Local workspace/document search and `@` context provider. |
-| `info-feed` | Planned | Configurable feed and briefing tab with badge polling. |
-| `openai-compute` | Planned | OpenAI-compatible remote compute/endpoint card with masked API key config. |
-| `webhook-inbox` | Planned | Inbound webhook receiver tab with unread badge counter. |
-| `api-connector` | Planned | Configurable HTTP API connector with masked secret storage. |
+| ID | Version | Slots | Trigger | Summary |
+| --- | --- | --- | --- | --- |
+| [`local-rag`](local-rag/README.md) | `0.1.0` | `nav_tab` | `@rag` | Local/self-hosted retrieval search tab and `@rag` context provider (28 KiB UTF-8 cap). |
+| [`info-feed`](info-feed/README.md) | `0.1.0` | `nav_tab` (`badge`) | - | Manual-refresh RSS, Atom, and JSON Feed reader with unread badge counter. |
+| [`openai-compute`](openai-compute/README.md) | `0.1.0` | `fleet_compute_card`, `topology_node_card` | - | On-demand probe for OpenAI-compatible `/models` endpoints (Ollama, LM Studio, vLLM, or hosted). |
+| [`webhook-inbox`](webhook-inbox/README.md) | `0.1.0` | `nav_tab` (`badge`), `topology_header_widget` | - | Fail-closed inbound webhook inbox with HMAC-SHA256 verification and 100-event ring buffer. |
+| [`api-connector`](api-connector/README.md) | `0.1.0` | `nav_tab` | - | Blank REST API connector template with masked secret storage and safe GET/POST tester. |
+
+Each module ships `extension.json`, `backend.py`, `ui/index.js`, `ui/style.css`, `README.md`, and `AGENT_SETUP.md`. None of the modules make outbound network requests on import or startup.
 
 ## Packaging & Validation
 
@@ -30,13 +32,18 @@ python -B -S -X utf8 scripts/build_modules.py --tag v0.6.0 --out-dir dist/module
 
 Pass `--base-url <https-url>` instead of `--tag` to target a custom HTTPS mirror (no credentials, query string, or fragment). Text files (`.py`, `.json`, `.js`, `.mjs`, `.css`, `.md`, `.txt`, `.svg`) are normalized from `\r\n` to `\n`, and archive headers use fixed metadata (`mtime=0`, `uid=0`, `gid=0`, empty owner/group, `0644` files, `0755` dirs) with gzip `mtime=0`.
 
-## Scaffolding & Local Testing
+## Installing, Scaffolding & Local Testing
 
 ```sh
-# Scaffold a new extension and run static + manifest checks (v0.6.0 ext CLI)
-hyperade ext init my-module
-hyperade ext check ./my-module
+# Install an official module from the release catalog (SHA-256 verified, starts disabled)
+python -B -S -X utf8 scripts/hyperade.py ext install local-rag
+
+# Validate an official or custom module directory
+python -B -S -X utf8 scripts/hyperade.py ext check modules/local-rag
+
+# Scaffold a new extension (--template: rag, feed, compute, api)
+python -B -S -X utf8 scripts/hyperade.py ext init my-module --template api
 
 # Load an unpacked local module directly from source
-python -B -S -X utf8 scripts/hyperade.py up --ext-dir ./my-module
+python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/local-rag
 ```

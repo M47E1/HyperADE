@@ -50,6 +50,11 @@ jobs:
             Windows) python_cmd=(python) ;;
           esac
           "${python_cmd[@]}" -B -X utf8 scripts/run_all_tests.py
+          for mod in modules/*/; do
+            [ -f "${mod}extension.json" ] || continue
+            "${python_cmd[@]}" -B -S -X utf8 scripts/hyperade.py ext check "${mod%/}"
+          done
+          "${python_cmd[@]}" -B -S -X utf8 scripts/build_modules.py --check
 
   web-ui:
     runs-on: ubuntu-latest

@@ -1,0 +1,164 @@
+.hm-rag {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  max-width: 920px;
+  margin: 0 auto;
+  color: var(--ink);
+  font-family: var(--ui, inherit);
+}
+
+.hm-rag-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hm-rag-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hm-rag-title h2 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.hm-rag-tag,
+.hm-rag-pill,
+.hm-rag-source {
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  border: 1px solid var(--hair);
+}
+
+.hm-rag-tag {
+  color: var(--accent);
+}
+
+.hm-rag-pill[data-tone="ok"] {
+  color: var(--mint-ink, var(--accent));
+}
+
+.hm-rag-pill[data-tone="warn"] {
+  color: var(--warn, var(--second));
+}
+
+.hm-rag-pill[data-tone="bad"] {
+  color: var(--bad);
+}
+
+.hm-rag-hint {
+  background: var(--panel);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.hm-rag-hint code {
+  font-family: var(--mono, monospace);
+  color: var(--ink);
+}
+
+.hm-rag-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.hm-rag-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.hm-rag-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--card, var(--panel));
+  color: var(--ink);
+  font: inherit;
+}
+
+.hm-rag-select,
+.hm-rag-btn {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--hair);
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
+.hm-rag-btn {
+  cursor: pointer;
+  background: var(--accent);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.hm-rag-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.hm-rag-msg {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.hm-rag-msg[data-tone="bad"] {
+  color: var(--bad);
+}
+
+.hm-rag-msg[data-tone="warn"] {
+  color: var(--warn, var(--second));
+}
+
+.hm-rag-list {
+  display: grid;
+  gap: 10px;
+}
+
+.hm-rag-item {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--card, var(--panel));
+  border: 1px solid var(--hair);
+}
+
+.hm-rag-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hm-rag-meta h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.hm-rag-snippet {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

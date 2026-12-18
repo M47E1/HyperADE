@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "id": "webhook-inbox",
+  "name": "Webhook Inbox",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Inbound webhook inbox with HMAC-SHA256 verification, bounded in-memory ring buffer, and unread badges.",
+  "permissions_note": "Makes no outbound network requests. Fails closed without signing_secret and rejects unsigned or >64 KiB payloads; routes stay behind Hub authentication.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {
+        "kind": "nav_tab",
+        "id": "hooks-tab",
+        "label": "Webhook Inbox",
+        "short_label": "Hooks",
+        "icon": "ops",
+        "badge_endpoint": "badge"
+      },
+      {
+        "kind": "topology_header_widget",
+        "id": "hooks-pill",
+        "label": "Hooks"
+      }
+    ]
+  },
+  "config_schema": [
+    {
+      "key": "signing_secret",
+      "label": "Signing Secret",
+      "type": "secret",
+      "required": true,
+      "description": "HMAC-SHA256 shared secret for X-Webhook-Signature-256 or X-Hub-Signature-256 (sha256=<hex>)."
+    },
+    {
+      "key": "max_events",
+      "label": "Max Events",
+      "type": "number",
+      "default": 100,
+      "description": "Maximum events kept in the in-memory ring buffer (1-100)."
+    }
+  ]
+}

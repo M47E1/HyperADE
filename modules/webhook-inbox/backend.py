@@ -1,0 +1,201 @@
+"""Hub backend for the Webhook Inbox demo module (HMAC-SHA256 verified)."""
+
+from collections import deque
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+import threading
+
+_MAX_BODY_BYTES = 64 << 10
+_MAX_PREVIEW_BYTES = 2 << 10
+_MAX_REQ_BYTES = 16 << 10
+_RING_CAP = 100
+_SIG_RE = re.compile(r"^sha256=([0-9a-fA-F]{64})$")
+
+
+def _reject_constant(token):
+    raise ValueError(f"Unsupported JSON constant: {token}")
+
+
+def _clamp_max_events(value):
+    if type(value) in (int, float) and math.isfinite(value):
+        return max(1, min(_RING_CAP, int(value)))
+    return _RING_CAP
+
+
+def _clean_text(value, limit, secret):
+    if not isinstance(value, str):
+        return ""
+    text = value.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    return " ".join(text.split())[:limit]
+
+
+def _trunc_utf8(text, limit, secret):
+    cleaned = text.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
+    if secret:
+        cleaned = cleaned.replace(secret, "[REDACTED]")
+    raw = cleaned.encode("utf-8")
+    if len(raw) <= limit:
+        return cleaned
+    return raw[:limit].decode("utf-8", errors="ignore")
+
+
+def _verify_signature(headers, raw_body, secret):
+    hub_sig = headers.get("x-hub-signature-256")
+    hook_sig = headers.get("x-webhook-signature-256")
+    if hub_sig and hook_sig and hub_sig != hook_sig:
+        return False
+    supplied = hub_sig or hook_sig or ""
+    if not isinstance(supplied, str):
+        return False
+    match = _SIG_RE.fullmatch(supplied.strip())
+    if match is None:
+        return False
+    expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(match.group(1).lower(), expected)
+
+
+def _summarize(headers, raw_body, secret):
+    event = headers.get("x-github-event") or headers.get("x-webhook-event") or ""
+    source = headers.get("x-webhook-source") or ""
+    try:
+        doc = json.loads(raw_body.decode("utf-8"), parse_constant=_reject_constant) if raw_body else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        doc = None
+    if isinstance(doc, dict):
+        if not event:
+            for key in ("event", "type", "topic"):
+                if isinstance(doc.get(key), str) and doc[key].strip():
+                    event = doc[key]
+                    break
+        if not source:
+            if isinstance(doc.get("source"), str) and doc["source"].strip():
+                source = doc["source"]
+            elif isinstance(doc.get("repository"), dict) and isinstance(doc["repository"].get("full_name"), str):
+                source = doc["repository"]["full_name"]
+            elif isinstance(doc.get("sender"), dict) and isinstance(doc["sender"].get("login"), str):
+                source = doc["sender"]["login"]
+        summary = ""
+        for key in ("summary", "message", "title", "action", "status"):
+            if isinstance(doc.get(key), str) and doc[key].strip():
+                summary = doc[key]
+                break
+        if not summary:
+            keys = [str(k) for k in list(doc.keys())[:6]]
+            summary = f"JSON keys: {', '.join(keys)}" if keys else "Empty JSON object"
+        preview = _trunc_utf8(json.dumps(doc, ensure_ascii=False, indent=2), _MAX_PREVIEW_BYTES, secret)
+    else:
+        text = raw_body.decode("utf-8", errors="replace")
+        summary = " ".join(text.split())[:160] or "(empty body)"
+        preview = _trunc_utf8(text, _MAX_PREVIEW_BYTES, secret)
+    return (
+        _clean_text(event, 80, secret) or "webhook",
+        _clean_text(source, 80, secret) or "inbound",
+        _clean_text(summary, 200, secret) or "(empty body)",
+        preview,
+    )
+
+
+def register_hub(ctx):
+    lock = threading.Lock()
+    ring = deque(maxlen=_RING_CAP)
+    closed = False
+
+    def _get_secret():
+        cfg = ctx.get_config() or {}
+        secret = cfg.get("signing_secret")
+        if isinstance(secret, str) and secret:
+            return secret, cfg
+        return "", cfg
+
+    def _unread_locked():
+        return sum(1 for item in ring if not item["read"])
+
+    def on_close():
+        nonlocal closed
+        with lock:
+            closed = True
+            ring.clear()
+
+    def badge(_req):
+        with lock:
+            count = _unread_locked()
+        return {"unread": count, "count": count}
+
+    def list_events(_req):
+        secret, _ = _get_secret()
+        with lock:
+            rows = [dict(item) for item in reversed(ring)]
+            count = _unread_locked()
+        return {"configured": bool(secret), "unread": count, "events": rows}
+
+    def ingest(req):
+        with lock:
+            if closed:
+                return 503, {"error": "extension_closed"}
+        secret, cfg = _get_secret()
+        if not secret:
+            return 503, {
+                "error": "webhook_secret_not_configured",
+                "message": "Configure signing_secret in extension settings before accepting webhooks.",
+            }
+        raw = bytes(req.body) if isinstance(req.body, (bytes, bytearray)) else b""
+        if len(raw) > _MAX_BODY_BYTES:
+            return 413, {"error": "payload_too_large", "message": "Webhook body exceeds 64 KiB limit."}
+        if not _verify_signature(req.headers, raw, secret):
+            return 401, {"error": "invalid_signature", "message": "Missing or invalid HMAC-SHA256 signature."}
+        event, source, summary, preview = _summarize(req.headers, raw, secret)
+        entry = {
+            "id": secrets.token_hex(12),
+            "received_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "event": event,
+            "source": source,
+            "summary": summary,
+            "payload_preview": preview,
+            "read": False,
+        }
+        cap = _clamp_max_events(cfg.get("max_events"))
+        with lock:
+            ring.append(entry)
+            while len(ring) > cap:
+                ring.popleft()
+        return 202, {"accepted": True, "id": entry["id"]}
+
+    def mark_read(req):
+        raw = req.body or b""
+        if len(raw) > _MAX_REQ_BYTES:
+            return 413, {"error": "payload_too_large"}
+        try:
+            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return 400, {"error": "invalid_request"}
+        if not isinstance(data, dict) or data.keys() - {"id", "all"}:
+            return 400, {"error": "invalid_request"}
+        mark_all = data.get("all") is True
+        target_id = data.get("id")
+        if not mark_all and (not isinstance(target_id, str) or not target_id.strip()):
+            return 400, {"error": "invalid_request"}
+        with lock:
+            for item in ring:
+                if mark_all or item["id"] == target_id:
+                    item["read"] = True
+            count = _unread_locked()
+        return {"unread": count, "count": count}
+
+    def clear(_req):
+        with lock:
+            ring.clear()
+        return {"unread": 0, "count": 0}
+
+    ctx.on_close(on_close)
+    ctx.route("GET", "badge", badge)
+    ctx.route("GET", "events", list_events)
+    ctx.route("POST", "ingest", ingest)
+    ctx.route("POST", "read", mark_read)
+    ctx.route("POST", "clear", clear)

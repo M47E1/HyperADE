@@ -15,8 +15,13 @@ Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over Tailsca
 
 ## Extensions & Modules
 
-- [Official Modules Overview](modules/README.md): Zero-dep/zero-build on-demand modules, planned catalog, and packaging workflow.
-- [Official Modules Registry](modules/registry.json): Machine-readable `schema: 1` module catalog.
+- [Official Modules Overview](modules/README.md): Zero-dep/zero-build on-demand modules (`local-rag`, `info-feed`, `openai-compute`, `webhook-inbox`, `api-connector`) and packaging workflow.
+- [Official Modules Registry](modules/registry.json): Machine-readable `schema: 1` module catalog with SHA-256 digests (`hyperade ext install <id>`).
+  - [`local-rag`](modules/local-rag/AGENT_SETUP.md): `nav_tab`, trigger `@rag` (local retrieval search).
+  - [`info-feed`](modules/info-feed/AGENT_SETUP.md): `nav_tab` with unread `badge` (RSS/Atom/JSON Feed).
+  - [`openai-compute`](modules/openai-compute/AGENT_SETUP.md): `fleet_compute_card`, `topology_node_card` (OpenAI-compatible `/models` probe).
+  - [`webhook-inbox`](modules/webhook-inbox/AGENT_SETUP.md): `nav_tab` with unread `badge`, `topology_header_widget` (HMAC-SHA256 webhook inbox).
+  - [`api-connector`](modules/api-connector/AGENT_SETUP.md): `nav_tab` (safe GET/POST REST starter).
 - [Deterministic Module Packager](scripts/build_modules.py): Stdlib packager generating deterministic `hyperade-mod-<id>-<version>.tar.gz` archives and `registry.json` (`--check` supported).
 - [Sample Extension](examples/sample-extension/README.md): Minimal reference extension (`examples/sample-extension/hello-warroom/`).
 - [Extension Protocol](packages/protocol/hyperade_protocol/extensions.py): Manifest, slot, `config_schema`, `context_provider`, and telemetry validators.
@@ -40,7 +45,7 @@ Run from a source checkout via [scripts/hyperade.py](scripts/hyperade.py) (or th
 - `node`: Run a standalone remote Node Agent.
 - `demo`: Launch the Hub in simulated demo mode (extensions disabled).
 - `doctor`: Run environment and preflight diagnostics.
-- `ext`: v0.6.0 extension CLI for scaffolding, checking, and managing modules (`init`, `check`, etc., routed through `scripts/hyperade.py` once the v0.6.0 CLI wiring lands).
+- `ext`: Extension CLI for listing, installing, scaffolding, checking, and managing modules (`list`, `install <id>`, `init <id> --template {rag,feed,compute,api}`, `check <dir>`, `enable`, `disable`, `remove`).
 - `mcp`: v0.6.0 MCP server entrypoint (routed through `scripts/hyperade.py` once wired).
 
 ## Key Scripts & Verification

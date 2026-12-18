@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "id": "api-connector",
+  "name": "API Connector",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
+  "permissions_note": "Sends outbound HTTP(S) GET or POST requests only to relative paths under the configured base_url when triggered; redirects are disabled and optional api_key is sent in auth_header.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {
+        "kind": "nav_tab",
+        "id": "api-tab",
+        "label": "API Connector",
+        "short_label": "API",
+        "icon": "bot"
+      }
+    ]
+  },
+  "config_schema": [
+    {
+      "key": "base_url",
+      "label": "Base URL",
+      "type": "url",
+      "required": true,
+      "description": "HTTP(S) base URL of the target API (e.g. https://api.example.com)."
+    },
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "secret",
+      "description": "Optional secret sent in auth_header with auth_prefix."
+    },
+    {
+      "key": "auth_header",
+      "label": "Auth Header",
+      "type": "string",
+      "default": "Authorization",
+      "description": "HTTP header name used for api_key (hop-by-hop and framing headers are rejected)."
+    },
+    {
+      "key": "auth_prefix",
+      "label": "Auth Prefix",
+      "type": "string",
+      "default": "Bearer ",
+      "description": "Prefix prepended to api_key (leave empty to send the raw secret)."
+    },
+    {
+      "key": "default_path",
+      "label": "Default Path",
+      "type": "string",
+      "default": "/health",
+      "description": "Default relative path starting with '/' shown in the request tester."
+    },
+    {
+      "key": "timeout_sec",
+      "label": "Timeout (seconds)",
+      "type": "number",
+      "default": 8,
+      "description": "Request timeout in seconds (1-60)."
+    }
+  ]
+}

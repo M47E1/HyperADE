@@ -1,0 +1,32 @@
+# Local RAG — Agent Setup
+
+ID: `local-rag` | Target: `hub` | Slots: `nav_tab` | Trigger: `@rag`
+
+## Quick Setup
+
+1. Run static validation:
+   ```sh
+   python -B -S -X utf8 scripts/hyperade.py ext check modules/local-rag
+   ```
+2. Install from catalog or load directly:
+   ```sh
+   python -B -S -X utf8 scripts/hyperade.py ext install local-rag
+   python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/local-rag
+   ```
+3. Open `#settings/extensions`, confirm the SHA-256 hash when prompted, and configure `endpoint_url` (plus optional `api_key` and `timeout_sec`).
+
+## Upstream Contract
+
+`backend.py` sends `POST <endpoint_url>` with JSON:
+
+```json
+{"query": "how does pairing work", "max_items": 8, "workspace_id": "optional"}
+```
+
+Return JSON containing a list under `items`, `results`, `documents`, or `data` (or a top-level list). Each object is mapped from `title`/`name`/`heading`/`id`, `source`/`path`/`file`/`uri`/`url`, and `snippet`/`text`/`content`/`chunk`/`body`.
+
+## Notes for Customization
+
+- Keep responses within the 32 KiB decoded UTF-8 context budget (enforced at 28 KiB before Hub redaction).
+- Note that Hub's `context_provider` wrapper converts non-2xx responses from `POST context` into `502 invalid_context_response`; check `GET status` to detect unconfigured state.
+- Do not add third-party imports or `innerHTML` in `ui/index.js`.

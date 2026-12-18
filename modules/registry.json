@@ -1,4 +1,67 @@
 {
   "schema": 1,
-  "modules": []
+  "modules": [
+    {
+      "id": "api-connector",
+      "name": "API Connector",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
+      "sha256": "f17d4da58cac5a2e289af9c964ba1d5d728c4c4990ad2323315081273f0382e5",
+      "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
+      "id": "info-feed",
+      "name": "Info Feed",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
+      "sha256": "b15479e7ee83c1249b827f97c579390cb64fa3621a1582777ba772ba4babb6db",
+      "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
+      "id": "local-rag",
+      "name": "Local RAG",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-local-rag-0.1.0.tar.gz",
+      "sha256": "538f6ec0651254de0e199ba73727fbfe751a13902c2be71a64bae6edafcc1369",
+      "description": "Search a local or self-hosted retrieval endpoint and expose @rag context snippets.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
+      "id": "openai-compute",
+      "name": "OpenAI-Compatible Compute",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
+      "sha256": "09fa7e04a255fde1d732ad70767fda3c2a8b6d5cd1e1ad533d156968a4558795",
+      "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
+      "author": "HyperADE",
+      "slots": [
+        "fleet_compute_card",
+        "topology_node_card"
+      ]
+    },
+    {
+      "id": "webhook-inbox",
+      "name": "Webhook Inbox",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-webhook-inbox-0.1.0.tar.gz",
+      "sha256": "a98b230caa68c9394e52894ba65716e494d6d383448261386350080df3357c92",
+      "description": "Inbound webhook inbox with HMAC-SHA256 verification, bounded in-memory ring buffer, and unread badges.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab",
+        "topology_header_widget"
+      ]
+    }
+  ]
 }
