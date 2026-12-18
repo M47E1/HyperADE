@@ -28,6 +28,8 @@ class NotifyDispatcher:
         self._clock = clock
         self._cv = threading.Condition()
         self._queue = deque()
+        self.outbox = None
+        self._poll = False
         self._seen = OrderedDict()
         self._last = [None] * len(self._channels)
         self._active = self._closed = self._cancel_pending = False
@@ -35,6 +37,17 @@ class NotifyDispatcher:
                            rate_limited=0, sent=0, failed=0)
         self._worker = threading.Thread(target=self._run, name="hyperade-notify", daemon=True)
         self._worker.start()
+
+    def bind_outbox(self, outbox):
+        with self._cv:
+            self.outbox = outbox
+            self._poll = outbox is not None
+            self._cv.notify_all()
+
+    def wake(self):
+        with self._cv:
+            self._poll = self.outbox is not None and not self._closed
+            self._cv.notify_all()
 
     def enqueue(self, event_or_message) -> bool:
         message = (event_or_message if isinstance(event_or_message, NotifyMessage)
@@ -55,45 +68,78 @@ class NotifyDispatcher:
         with self._cv:
             self._stats[counter] += 1
 
-    def _deliver(self, message):
+    def _deliver(self, message, channel=None):
+        key = (channel, message.dedup_key)
         if self._ttl and message.dedup_key:
             now = self._clock()
             while self._seen and next(iter(self._seen.values())) <= now:
                 self._seen.popitem(last=False)
-            if message.dedup_key in self._seen:
+            if key in self._seen:
                 self._inc("deduplicated")
-                return
-            self._seen[message.dedup_key] = now + self._ttl
+                return True
+            self._seen[key] = now + self._ttl
             if len(self._seen) > self._dedup_limit:
                 self._seen.popitem(last=False)
-        for index, config in enumerate(self._channels):
+        success = True
+        destinations = range(len(self._channels)) if channel is None else (channel,)
+        for index in destinations:
             try:
                 now = self._clock()
                 last = self._last[index]
                 if self._interval and last is not None and now - last < self._interval:
                     self._inc("rate_limited")
                     continue
-                request = format_request(config, message)
+                request = format_request(self._channels[index], message)
                 with self._cv:
                     if self._cancel_pending:
-                        return
+                        return False
                 self._last[index] = now
                 self._transport(request, timeout=self._timeout)
             except Exception:
+                success = False
+                if channel is not None:
+                    self._seen.pop(key, None)
                 self._inc("failed")
             else:
                 self._inc("sent")
+        return success
+
+    def _deliver_pending(self, outbox):
+        # Neither SQLite nor transport I/O may hold the condition needed by
+        # producers and close(). A retired worker leaves its row unconfirmed.
+        delivery = outbox.next()
+        if delivery is None:
+            return
+        row_id, event = delivery
+        with self._cv:
+            if self._closed or self.outbox is not outbox:
+                return
+            self._stats["enqueued"] += 1
+        success = self._deliver(normalize_agent_event(event), event["_channel"])
+        with self._cv:
+            if self._closed or self.outbox is not outbox:
+                return
+        outbox.finish(row_id, success, min_interval=self._interval)
+        self.wake()
 
     def _run(self):
         while True:
             with self._cv:
-                self._cv.wait_for(lambda: self._queue or self._closed)
-                if not self._queue:
+                while not self._queue and not self._poll and not self._closed:
+                    if not self._cv.wait(1 if self.outbox else None):
+                        self._poll = self.outbox is not None
+                if self._closed and not self._queue:
                     return
-                message = self._queue.popleft()
+                message = self._queue.popleft() if self._queue else None
+                outbox = self.outbox
+                if message is None:
+                    self._poll = False
                 self._active = True
             try:
-                self._deliver(message)
+                if message is not None:
+                    self._deliver(message)
+                else:
+                    self._deliver_pending(outbox)
             except Exception:
                 self._inc("failed")
             finally:
@@ -107,13 +153,15 @@ class NotifyDispatcher:
 
     def flush(self, timeout=5.0) -> bool:
         """Wait for quiescence; True does not imply successful delivery."""
+        self.wake()
         with self._cv:
-            return self._cv.wait_for(lambda: not self._queue and not self._active, timeout=timeout)
+            return self._cv.wait_for(lambda: not self._queue and not self._active and not self._poll, timeout=timeout)
 
     def close(self, timeout=2.0, *, drop_pending=False) -> bool:
         """Stop accepting work and wait up to timeout; drain by default, or cancel pending sends."""
         with self._cv:
             self._closed = True
+            self._poll = False
             if drop_pending:
                 self._cancel_pending = True
                 self._stats["dropped"] += len(self._queue)

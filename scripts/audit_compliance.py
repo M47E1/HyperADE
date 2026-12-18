@@ -24,7 +24,7 @@ PRIVATE = re.compile(
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(
-    r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*"
+    r"(?:nodes|notify|setup)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
     r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
 )
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
@@ -43,6 +43,7 @@ WAVE1 = {
     "notify": "hyperade_notify", "git-diff": "hyperade_git_diff", "git-ops": "hyperade_git_ops",
     "qr-svg": "hyperade_qr",
     "ephemeral-worker": "hyperade_ephemeral_worker",
+    "state-store": "hyperade_state_store",
 }
 OPTIONAL_LOCAL_IMPORTS = {
     Path("packages/mesh-auth/hyperade_mesh_auth/ed25519.py"): {"cryptography"},

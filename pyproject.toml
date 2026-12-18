@@ -30,6 +30,7 @@ where = [
     "packages/notify",
     "packages/git-diff",
     "packages/git-ops",
+    "packages/state-store",
     "packages/qr-svg",
     "packages/ops-dx",
 ]

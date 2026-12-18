@@ -648,6 +648,8 @@ class Handler(BaseHTTPRequestHandler):
                                              can_open_workspace=local_desktop and isinstance(hub.local, EmbeddedNode)
                                              and not self._mobile(),
                                              can_check_update=local_desktop)))
+            if path == "/api/tasks":
+                return self._send(reply(hub.list_tasks(extension_query(url.query))))
             if path == "/api/extensions":
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
             if path.startswith("/api/ext-assets/"):
@@ -742,7 +744,7 @@ class Handler(BaseHTTPRequestHandler):
         if node is None:
             return self._deny(404, "not_found")
         try:
-            result = self._forward(node, method, target, local_desktop=local_desktop, git_body=git_body)
+            result = self._forward(parts[3], node, method, target, local_desktop=local_desktop, git_body=git_body)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -754,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
                          "adapter_id": "system", "payload": {}}, floor=floor)
         return self._send(result)
 
-    def _forward(self, node, method, target, *, local_desktop=False, git_body=None):
+    def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None):
         headers = {key: val for key in ("Content-Length", "Content-Type", "X-HyperADE-Media-Name", HEADER_SESSION, HEADER_OFFSET)
                    if (val := self._one(key)) is not None}
         path, separator, _ = target.partition("?")
@@ -799,6 +801,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == PREFIX + "/media":
                 limit = MEDIA_LIMIT
             body = self._body(limit) if method == "POST" else None
+            if method == "POST" and re.fullmatch(PREFIX + r"/agents/[^/]+/(turns|threads/[^/]+/(approve|steer))", target):
+                return self.server.gateway.task_request(node_id, node, target, headers, body)
             return node.request(method, target, headers, body)
         if separator:
             raise AdapterError(400, "invalid_request", "Unexpected drop chunk query")

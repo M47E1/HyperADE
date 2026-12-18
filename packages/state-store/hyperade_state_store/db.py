@@ -1,0 +1,147 @@
+"""One serialized SQLite connection per Hub. Callers own transaction boundaries."""
+
+import os
+import sqlite3
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+from threading import Lock
+from time import time
+
+_MIGRATIONS = (
+    (
+        """CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, adapter_id TEXT NOT NULL,
+            thread_id TEXT NOT NULL, workspace_id TEXT, worktree_branch TEXT, title TEXT,
+            state TEXT NOT NULL CHECK(state IN ('IDLE','RUNNING','WAITING_APPROVAL','DONE','ABORTED')),
+            last_error TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, finished_at REAL,
+            duration_ms INTEGER, turn_count INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(node_id, adapter_id, thread_id)
+        )""",
+        """CREATE TABLE task_runs (
+            task_id INTEGER PRIMARY KEY REFERENCES tasks(id), turn_id TEXT, started_at REAL NOT NULL,
+            approval_ids TEXT NOT NULL DEFAULT '[]'
+        )""",
+        """CREATE TABLE events (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, node_id TEXT, adapter_id TEXT,
+            thread_id TEXT, type TEXT NOT NULL, payload_json TEXT NOT NULL,
+            local_only INTEGER NOT NULL DEFAULT 0, origin BLOB UNIQUE
+        )""",
+        "CREATE INDEX events_ts ON events(ts)",
+        "CREATE INDEX stream_resets ON events(seq) WHERE type='stream.reset'",
+        """CREATE TABLE outbox (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0, next_retry_at REAL NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'pending'
+        )""",
+        "CREATE INDEX outbox_due ON outbox(kind, status, next_retry_at)",
+        """CREATE TABLE clips (
+            id TEXT PRIMARY KEY, created_at REAL NOT NULL, expires_at REAL NOT NULL,
+            target_node TEXT, text TEXT NOT NULL
+        )""",
+    ),
+    (
+        "ALTER TABLE task_runs ADD COLUMN initial_thread_id TEXT",
+        "ALTER TABLE task_runs ADD COLUMN started_seq INTEGER",
+        """CREATE TABLE task_receipts (
+            task_id INTEGER REFERENCES tasks(id), turn_count INTEGER, request_id TEXT,
+            turn_id TEXT, turn_seq INTEGER, PRIMARY KEY(task_id, turn_count)
+        )""",
+    ),
+    (
+        "ALTER TABLE task_runs ADD COLUMN resolved_ids TEXT NOT NULL DEFAULT '[]'",
+    ),
+)
+
+
+def _private_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise PermissionError("Expected a private regular database file")
+    if os.name != "nt":
+        path.chmod(0o600)
+        return
+
+    import ctypes as c
+
+    # Protected DACL: only the file owner gets full access, no inherited ACEs.
+    api = c.WinDLL("advapi32", use_last_error=True)
+    descriptor = c.c_void_p()
+    if not api.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            "D:P(A;;FA;;;OW)", 1, c.byref(descriptor), None):
+        raise c.WinError(c.get_last_error())
+    try:
+        if not api.SetFileSecurityW(str(path), 0x80000004, descriptor):
+            raise c.WinError(c.get_last_error())
+    finally:
+        c.windll.kernel32.LocalFree(descriptor)
+
+
+def _migrate(db):
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
+    current = db.execute("SELECT coalesce(max(version), 0) FROM schema_version").fetchone()[0]
+    if current > len(_MIGRATIONS):
+        raise ValueError("State database requires a newer Hub")
+    for version, statements in enumerate(_MIGRATIONS[current:], current + 1):
+        for statement in statements:
+            db.execute(statement)
+        db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+
+
+class StateStore:
+    def __init__(self, data_dir):
+        self.path = Path(data_dir).absolute() / "state.db"
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # SQLite opens the WAL and shared memory by name. Protect them before first use.
+        for suffix in ("", "-wal", "-shm"):
+            _private_file(self.path.with_name(self.path.name + suffix))
+        self._lock = Lock()
+        self._db = sqlite3.connect(self.path, check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        try:
+            with self.transaction() as db:
+                db.execute("PRAGMA busy_timeout=5000")
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=NORMAL")
+                db.execute("PRAGMA foreign_keys=ON")
+                _migrate(db)
+                db.execute("DELETE FROM clips WHERE expires_at <= ?", (time(),))
+        except BaseException:
+            self.close()
+            raise
+
+    @contextmanager
+    def transaction(self):
+        with self._lock:
+            if self._db is None:
+                raise sqlite3.ProgrammingError("State store is closed")
+            with self._db:
+                yield self._db
+
+    def close(self):
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+
+
+def list_clips(db, now):
+    db.execute("DELETE FROM clips WHERE expires_at <= ?", (now,))
+    return [{k: v for k, v in dict(row).items() if v is not None}
+            for row in db.execute("SELECT * FROM clips ORDER BY rowid DESC")]
+
+
+def add_clip(db, clip):
+    db.execute("INSERT INTO clips VALUES (:id, :created_at, :expires_at, :target_node, :text)",
+               {"target_node": None, **clip})
+    db.execute("""DELETE FROM clips WHERE expires_at <= ?
+                  OR rowid NOT IN (SELECT rowid FROM clips ORDER BY rowid DESC LIMIT 10)""", (clip["created_at"],))
+
+
+def delete_clip(db, clip_id, now):
+    return db.execute("DELETE FROM clips WHERE id=? AND expires_at>?", (clip_id, now)).rowcount == 1

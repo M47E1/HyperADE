@@ -7,11 +7,13 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import tempfile
 from collections import deque
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from threading import Condition, Event, Lock, RLock, Thread
@@ -45,13 +47,15 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
+from hyperade_state_store import StateStore, events, tasks
+from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
 from .access import AccessVerifier
 from .assets import AssetCache
 from .demo import DemoNode
 from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
-from .local import EmbeddedNode, UnavailableNode, create_local_node
+from .local import EmbeddedNode, UnavailableNode, create_local_node, object_body
 from .notify import NotifyStore
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, drop_media_name, pair_remote_node,
                      reply, snapshot_capabilities, snapshot_compute, valid_media_mime, validate_reverse_peer)
@@ -126,43 +130,96 @@ def _node_state(row, *, transport, rtt_ms, configured=None, reported=None, compu
 
 
 class EventLog:
-    def __init__(self):
+    def __init__(self, store=None):
         self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
         self.bytes = 0
+        self.approving = []
+        self._projections = deque()
+        self.store = store
+        if store is not None:
+            with store.transaction() as db:
+                events.prune(db)
+                self.seq = events.cursor(db)
 
     def cursor(self) -> int:
         with self.ready:
             return self.seq
 
-    def add(self, event, *, floor=None, local_only=False):
-        data = encode_json({key: value for key, value in event.items() if key != "seq"})[1:]
+    @contextmanager
+    def command(self, approval):
+        with self.ready:
+            since = self.seq
+            if approval:
+                self.approving.append(approval)
+        try:
+            yield since
+        finally:
+            if approval:
+                with self.ready:
+                    self.approving.remove(approval)
+
+    @staticmethod
+    def _prefix(seq):
+        return b'id: %d\ndata: {"seq":%d,' % (seq, seq)
+
+    def project(self, change=None):
+        """Retry confirmed receipts in order, before any later SSE frame can overtake them."""
+        with self.ready:
+            if change is not None:
+                self._projections.append(change)
+            while self._projections:
+                with self.store.transaction() as db:
+                    self._projections[0](db)
+                self._projections.popleft()
+
+    def add(self, event, *, floor=None, local_only=False, outbox=None, change=None):
+        raw = encode_json({key: value for key, value in event.items() if key != "seq"})
         with self.ready:
             if floor is not None and floor != self.floor:
                 return
             seq = self.seq + 1
-            prefix = b'id: %d\ndata: {"seq":%d,' % (seq, seq)
-            size = len(prefix) + len(data) + 2
+            size = len(self._prefix(seq)) + len(raw) + 1
             if size > 2 << 20:
                 return
+            if self.store is not None:
+                if self._projections:
+                    self.project()
+                with self.store.transaction() as db:
+                    if change and change(db) is False:
+                        return False
+                    seq = events.append(db, event, local_only=local_only, outbox=outbox, raw=raw.decode(),
+                                        approving=self.approving)
+                    if seq is None:
+                        return
             while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
                 self.bytes -= self.rows.popleft()[3]
             self.seq = seq
-            self.rows.append((seq, prefix, data, size, local_only))
+            self.rows.append((seq, self._prefix(seq), raw[1:], size, local_only))
             self.bytes += size
             self.ready.notify_all()
+            return True
 
     def read(self, since, stop, *, deadline=None, clock=time, allow_local=False):
         with self.ready:
             first = self.rows[0][0] - 1 if self.rows else self.floor
+            if self.store is not None:
+                with self.store.transaction() as db:
+                    first = max(self.floor, events.floor(db))
             since = self.seq if since is None else since
             if not first <= since <= self.seq:
                 raise CursorReset()
             return self._stream(since, stop, self.floor, deadline, clock, allow_local)
 
-    def reset(self):
+    def reset(self, store=None):
         with self.ready:
-            self.seq += 1
-            self.floor = self.seq
+            self.project()
+            seq = self.seq + 1
+            live = self.store or store
+            if live is not None:
+                with live.transaction() as db:
+                    seq = events.reset(db, seq)
+            self.store = store
+            self.floor = self.seq = seq
             self.rows.clear()
             self.bytes = 0
             self.ready.notify_all()
@@ -175,10 +232,19 @@ class EventLog:
             with self.ready:
                 wait = HEARTBEAT_INTERVAL if deadline is None else min(HEARTBEAT_INTERVAL, deadline - clock())
                 self.ready.wait_for(lambda: since < self.seq or stopped(), wait)
-                if stopped() or self.floor != floor or self.rows and since < self.rows[0][0] - 1:
+                if stopped() or self.floor != floor:
                     return
                 offset = len(self.rows) - (self.seq - since)
-                rows = tuple(islice(self.rows, offset, offset + 32))
+                if offset < 0:
+                    if self.store is None:
+                        return
+                    with self.store.transaction() as db:
+                        batch = events.replay(db, since)
+                    if not batch or batch[0]["seq"] > since + 1:
+                        return
+                    rows = [(n, self._prefix(n), raw.encode()[1:], 0, private) for n, raw, private in batch]
+                else:
+                    rows = tuple(islice(self.rows, offset, offset + 32))
             if not rows and not stopped():
                 yield b"event: heartbeat\ndata: " + encode_json(
                     {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": "hub",
@@ -214,8 +280,10 @@ class Gateway(SetupOnboarding):
         self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
         self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
-        self.log, self.closed, self.lock, self.pair_lock = EventLog(), Event(), RLock(), RLock()
-        self._clips = deque(maxlen=10)
+        self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
+        self.store = self._reconciler = None
+        self._reconcile_pending, self._reconcile_wake = {}, Event()
+        self.log = EventLog()
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._closing = False
@@ -234,14 +302,26 @@ class Gateway(SetupOnboarding):
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
         self._init_setup()
-        if not demo:
-            self._real()
-        self._reload_extensions()
-        if not demo:
-            self._restore_host()
+        try:
+            if not demo:
+                pending = self._real()
+            self._reload_extensions()
+            if not demo:
+                self._restore_host()
+                self._start_reconciliation(pending)
+        except BaseException:
+            self.close()
+            raise
 
     def _real(self):
         self._load_setup()
+        if self.store is None:
+            self.store = StateStore(self.data)
+        if not self.demo_mode:
+            self.log = EventLog(self.store)
+            self.notify_store.bind_store(self.store)
+        with self.store.transaction() as db:
+            pending = tasks.pending(db)
         if self.local is None:
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         if isinstance(self.local, EmbeddedNode):
@@ -261,22 +341,27 @@ class Gateway(SetupOnboarding):
         if not getattr(self, "_local_started", False):
             self._local_started = True
             if hasattr(self.local, "events"):
-                Thread(target=self._pump, args=(self.local_id, self.local.events), daemon=True).start()
+                source = self.local.events
+                if isinstance(self.local, EmbeddedNode):
+                    source = partial(source, heartbeats=True)
+                Thread(target=self._pump, args=(self.local_id, source), daemon=True).start()
             else:
                 for adapter in self.local.adapters.values():
                     def source(since, a=adapter):
                         return (ev.to_dict() for ev in a.stream_events(since_seq=since))
                     Thread(target=self._pump, args=(self.local_id, source), daemon=True).start()
+        return pending
 
     def _publish_demo(self, event):
         self._publish(event, demo=True)
 
     def _live_event(self, event):
+        started = getattr(self, "_started_at", None)
         ts = event.get("ts")
-        if not isinstance(ts, str) or not ts.endswith("Z"):
+        if started is None or not isinstance(ts, str) or not ts.endswith("Z"):
             return False
         try:
-            return datetime.fromisoformat(ts[:-1] + "+00:00") >= self._started_at
+            return datetime.fromisoformat(ts[:-1] + "+00:00") >= started
         except (ValueError, TypeError):
             return False
 
@@ -284,46 +369,70 @@ class Gateway(SetupOnboarding):
         with self.lock:
             if self.demo_mode != demo or self.closed.is_set():
                 return
-            floor = self.log.floor
-            if not demo and self._live_event(event):
-                self.notify_store.dispatch_event(event)
-        self.log.add(event, floor=floor)
+            notify_store = getattr(self, "notify_store", None)
+            subscription = notify_store.subscription(event) if not demo and notify_store is not None and self._live_event(event) else nullcontext()
+            with subscription as active:
+                self.log.add(event, outbox=active.outbox if active else None)
 
     def _pump(self, node_id, source, client=None):
         stop = self.closed if client is None else client.stopped
         since = 0
+        live_edge = None
+        backoff = 0.25
+        gap = False
 
         while not self.closed.is_set() and not stop.is_set():
             if self.demo_mode:
                 stop.wait(0.5)
                 continue
             try:
-                events = source(since)
+                cursor = since if since is not None else live_edge
+                # A heartbeat alone does not provide a replay cursor for the next connection.
+                gap = gap or cursor is None
+                events = source(cursor)
                 with (closing(events) if client is not None else nullcontext(events)) as stream:
                     for event in stream:
                         if self.closed.is_set() or stop.is_set() or self.demo_mode:
                             break
+                        if since is None and event["type"] != "heartbeat":
+                            # Pin the first live frame in case a SQLite operation fails.
+                            live_edge = event["seq"] - 1
+                        if gap and self.store is not None:
+                            # Sources are lazy. Only a frame (including a heartbeat)
+                            # proves the new subscription covers the detail reads.
+                            with self.lock:
+                                with self.store.transaction() as db:
+                                    pending = tasks.pending(db, node_id)
+                                self._start_reconciliation(pending)
+                            gap = False
                         if client is not None and event["type"] != "mesh.updated":
                             client.schedule_adapters()
-                        if event["type"] != "heartbeat" and (since is None or event["seq"] > since):
-                            since = event["seq"]
-                            if event["type"] == "mesh.updated":
-                                if client is None:
-                                    self._mesh_changed()
-                                elif self.remote.get(node_id) is client:
-                                    client.schedule_adapters(force=True, changed=self._mesh_changed)
-                                continue
-                            if client is not None and client.allowlist is not None and event["adapter_id"] not in client.allowlist:
-                                continue
+                        if event["type"] == "heartbeat" or since is not None and event["seq"] <= since:
+                            continue
+                        if event["type"] == "mesh.updated":
+                            if client is None:
+                                self._mesh_changed()
+                            elif self.remote.get(node_id) is client:
+                                client.schedule_adapters(force=True, changed=self._mesh_changed)
+                        elif client is None or client.allowlist is None or event["adapter_id"] in client.allowlist:
                             with self.lock:
                                 if client is not None and self.remote.get(node_id) is not client:
                                     break
                                 self._publish(dict(event, node_id=node_id), demo=False)
+                        since = event["seq"]
+                        backoff = 0.25
             except CursorReset:
+                gap = True
+                live_edge = None
                 if since is not None:
                     # Replay from zero after a restart; an evicted zero needs the live edge instead.
                     since = 0 if since > 0 else None
                     continue
+            except sqlite3.Error:
+                logger.warning("Could not persist node events; retrying from last committed cursor")
+                stop.wait(backoff)
+                backoff = min(backoff * 2, 5)
+                continue
             except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
                 pass
             stop.wait(0.5)
@@ -340,8 +449,138 @@ class Gateway(SetupOnboarding):
                 self._mesh_changed()
 
     def _mesh_changed(self):
-        if not self.demo_mode and not self.closed.is_set():
-            self.log.add({"type": "mesh.updated", "node_id": "hub", "adapter_id": "system", "ts": utc_now(), "payload": {}})
+        try:
+            self._publish({"type": "mesh.updated", "node_id": "hub", "adapter_id": "system",
+                           "ts": utc_now(), "payload": {}}, demo=False)
+        except sqlite3.Error:
+            logger.warning("Could not persist mesh update")
+
+    def list_tasks(self, filters):
+        if filters.keys() - {"node_id", "adapter_id", "state"}:
+            raise ValueError("Unexpected task filter")
+        if "node_id" in filters:
+            validate_node_id(filters["node_id"])
+        if "adapter_id" in filters:
+            validate_adapter_id(filters["adapter_id"])
+        with self.lock:
+            if self.demo_mode:
+                return {"tasks": []}
+            with self.store.transaction() as db:
+                rows = tasks.list_tasks(db, **filters)
+        return {"tasks": [{key: "N/A" if value is None else value for key, value in row.items()} for row in rows]}
+
+    def task_request(self, node_id, node, target, headers, body):
+        """Only successful user commands can reopen a finished turn or answer a wait."""
+        _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
+        request = object_body(body)
+        thread = unquote(path[-1]) if path else None
+        approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
+        with self.log.command(approval) as since:
+            result = node.request("POST", target, headers, body)
+            if not 200 <= result[0] < 300:
+                return result
+            with self.lock:
+                if self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node:
+                    return result
+                if not approval:
+                    receipt = decode_json(result[2])
+                    if action == "steer" and receipt.get("mode") != "restart":
+                        return result
+                    key = node_id, adapter, receipt.get("thread_id", thread)
+                    for name in ("workspace_id", "request_id"):
+                        if name in request:
+                            receipt[name] = request[name]
+
+                def project(db):
+                    if approval:
+                        tasks.answer(db, *approval, since=since)
+                    else:
+                        tasks.start(db, key, receipt, explicit=True, since=since)
+
+                try:
+                    self.log.project(project)
+                except sqlite3.Error:
+                    logger.warning("Node command succeeded; retrying its task projection")
+                    self._wake_reconciler()
+        return result
+
+    def _start_reconciliation(self, pending):
+        if not pending:
+            return
+        with self.lock:
+            self._reconcile_pending.update((task["id"], task) for task in pending)
+            self._wake_reconciler()
+
+    def _wake_reconciler(self):
+        self._reconcile_wake.set()
+        if self._reconciler is None:
+            self._reconciler = Thread(target=self._reconcile, name="hyperade-reconcile", daemon=True)
+            self._reconciler.start()
+
+    @staticmethod
+    def _adapter_available(node, adapter):
+        # Remote adapter snapshots may predate a node restart.
+        if isinstance(node, RemoteNode):
+            status, _, raw = node.request("GET", f"{PREFIX}/agents/{adapter}/health", {}, None)
+            metadata = decode_json(raw) if status == 200 else None
+        else:
+            metadata = node.adapters.get(adapter)
+        return metadata is not None and (not isinstance(metadata, dict) or metadata.get("online") is not False)
+
+    def _reconcile_task(self, task):
+        """Return False when the node cannot yet give an authoritative answer."""
+        node_id, adapter = task["node_id"], task["adapter_id"]
+        path = f"/api/nodes/{node_id}/agents/{adapter}/threads/" + quote(task["thread_id"], safe="")
+        node, target = self.route_node("GET", path, "")
+        if node is None:
+            # Paired adapters aren't routable until the authenticated snapshot arrives.
+            return node_id not in self.remote
+        try:
+            status, _, raw = node.request("GET", target, {}, None)
+            detail = decode_json(raw, max_bytes=JSON_LIMIT) if status == 200 else None
+        except AdapterError as exc:
+            status, detail = exc.status, None
+        if status == 404 and not self._adapter_available(node, adapter):
+            return False
+        if status not in (404, 410) and not isinstance(detail, dict):
+            return False
+        with self.lock:
+            if not self.closed.is_set() and not self.demo_mode and self._node(node_id, False) is node:
+                self.log.project()
+                with self.store.transaction() as db:
+                    tasks.reconcile(db, task, detail)
+        return True
+
+    def _reconcile(self):
+        while True:
+            try:
+                with self.lock:
+                    if self.closed.is_set():
+                        return
+                    self._reconcile_wake.clear()
+                    self.log.project()
+                    pending, self._reconcile_pending = self._reconcile_pending, {}
+            except sqlite3.Error:
+                self._reconcile_wake.wait(2)
+                continue
+            retry = []
+            for task in pending.values():
+                if self.closed.is_set() or self.demo_mode:
+                    break
+                try:
+                    if self._reconcile_task(task):
+                        continue
+                except sqlite3.Error:
+                    logger.warning("Could not persist thread reconciliation; retrying")
+                except (AdapterError, OSError, ValueError, http.client.HTTPException):
+                    pass
+                retry.append(task)
+            with self.lock:
+                if self.closed.is_set():
+                    return
+                for task in retry:
+                    self._reconcile_pending.setdefault(task["id"], task)
+            self._reconcile_wake.wait(2 if retry else None)
 
     def _connect(self, row):
         # Registry entries without hub_id were paired with the visible local ID.
@@ -735,13 +974,13 @@ class Gateway(SetupOnboarding):
                 if reverse_id and isinstance(self.local, EmbeddedNode):
                     self.local.app.revoke_peer(reverse_id, notify=False)
                 self._remove_mesh_nodes({node_id})
-                if reverse_id:
-                    self._mesh_changed()
             try:
                 revoked = client.revoke()
             finally:
                 client.close()
                 client.pump.join(timeout=2.25)
+            if reverse_id:
+                self._mesh_changed()
             return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
 
     def _remove_mesh_nodes(self, node_ids):
@@ -762,7 +1001,10 @@ class Gateway(SetupOnboarding):
         with self._setup_lock, self.pair_lock, self.lock:
             if enabled != self.demo_mode:
                 if not enabled:
-                    self._real()
+                    pending = self._real()
+                live = None if enabled else self.store
+                self.log.reset(live)
+                self.notify_store.bind_store(live)
                 self.demo_mode = enabled
                 if enabled:
                     self._agent_setup_cancel.set()
@@ -776,7 +1018,7 @@ class Gateway(SetupOnboarding):
                     self._restore_host()
                     self._restore_mobile()
                     self._restore_cloudflare()
-                self.log.reset()
+                    self._start_reconciliation(pending)
 
     @contextmanager
     def agent_setup_scope(self, *, write=False):
@@ -826,26 +1068,22 @@ class Gateway(SetupOnboarding):
             self.notify_store.notify_drop_share(node_id, share_id, name, size)
         return reply({"queued": True}, 202)
 
-    def _clip_changed(self, meta):
+    def _clip_changed(self, meta, change):
         # Existing clients treat this metadata-only event as a list invalidation.
-        self.log.add({"type": "drop.clip_added", "ts": utc_now(), "node_id": "hub",
-                      "adapter_id": "system", "payload": meta})
+        return self.log.add({"type": "drop.clip_added", "ts": utc_now(), "node_id": "hub",
+                             "adapter_id": "system", "payload": meta}, change=change)
 
     def drop_clips(self, method, clip_id, payload):
         with self.lock:
             if self.demo_mode:
                 raise AdapterError(403, "clips_disabled_in_demo", "Clips are disabled in demo mode")
             now = time()
-            while self._clips and self._clips[0]["expires_at"] <= now:
-                self._clips.popleft()
             if method == "GET":
-                return reply({"items": list(reversed(self._clips))})
+                with self.store.transaction() as db:
+                    return reply({"items": list_clips(db, now)})
             if method == "DELETE":
-                for row in self._clips:
-                    if row["id"] == clip_id:
-                        self._clips.remove(row)
-                        self._clip_changed({"id": clip_id, "deleted": True})
-                        return reply({"ok": True})
+                if self._clip_changed({"id": clip_id, "deleted": True}, lambda db: delete_clip(db, clip_id, now)):
+                    return reply({"ok": True})
                 return reply({"error": "not_found"}, 404)
             text = payload.get("text")
             if payload.keys() - {"text", "target_node"} or not isinstance(text, str) or not text.strip():
@@ -856,8 +1094,7 @@ class Gateway(SetupOnboarding):
             if "target_node" in payload:
                 meta["target_node"] = validate_node_id(payload["target_node"])
             clip = dict(meta, text=text)
-            self._clips.append(clip)
-            self._clip_changed(meta)
+            self._clip_changed(meta, lambda db: add_clip(db, clip))
             return reply(clip, 201)
 
     @staticmethod
@@ -1014,6 +1251,7 @@ class Gateway(SetupOnboarding):
                 return
             self._closing = True
             self.closed.set()
+            self._reconcile_wake.set()
             self._agent_setup_cancel.set()
             self._stop_cloudflare()
             self._stop_mobile()
@@ -1022,8 +1260,13 @@ class Gateway(SetupOnboarding):
             self.log.ready.notify_all()
         self.ephemeral.close()
         self.notify_store.close()
-        self.extensions.close()
+        if hasattr(self, "extensions"):
+            self.extensions.close()
         for client in tuple(self.remote.values()):
             client.close()
         if self.local is not None:
             self.local.close()
+        if self._reconciler is not None:
+            self._reconciler.join(timeout=2)
+        if self.store is not None:
+            self.store.close()

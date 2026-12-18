@@ -33,7 +33,7 @@ class BundleBuilderTests(unittest.TestCase):
         self.out = self.root / "output"
 
     def test_commercial_manifest_launchers_and_both_archives(self):
-        for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json"):
+        for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json", "state.db", "STATE.db-wal", "state.db.bak"):
             (self.web / "assets" / name).write_bytes(b"runtime only")
         manifest = build_portable(ROOT, self.out, web_dist=self.web, commercial=True, archive="both")
         self.assertTrue(manifest["commercial"])
@@ -52,7 +52,7 @@ class BundleBuilderTests(unittest.TestCase):
         self.assertEqual(manifest["total_bytes"], sum(row["size"] for row in rows))
         self.assertFalse(any(set(Path(name).parts) & {"tests", "ts", "web-ui", "desktop-shell-win", "__pycache__"}
                              or name.endswith(".pyc") for name in names))
-        for package in ("node-agent", "hub-gateway", "adapters/codex", "notify", "git-diff", "qr-svg", "ops-dx"):
+        for package in ("node-agent", "hub-gateway", "adapters/codex", "notify", "git-diff", "state-store", "qr-svg", "ops-dx"):
             self.assertTrue(any(name.startswith(f"packages/{package}/") for name in names), package)
         for row in rows:
             raw = (self.out / row["path"]).read_bytes()

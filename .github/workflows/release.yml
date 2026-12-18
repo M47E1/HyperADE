@@ -64,13 +64,13 @@ jobs:
             'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
             'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
             'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_git_ops', 'hyperade_adapter_base',
-            'hyperade_ephemeral_worker',
+            'hyperade_ephemeral_worker', 'hyperade_state_store',
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
           )
           $lite = @('dist/HyperADE-win-x64', 'dist/HyperADE-win-x64-commercial-lite')
           $full = @('dist/HyperADE-win-x64-full', 'dist/HyperADE-win-x64-commercial-full')
-          $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|state_5\.sqlite.*)$|\.(token|key|pem|pfx|part)$'
+          $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|.*\.sqlite.*|state\.db.*)$|\.(token|key|pem|pfx|part)$'
           foreach ($package in $lite + $full) {
             $isLite = $package -in $lite
             if ($isLite) {

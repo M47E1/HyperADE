@@ -108,7 +108,7 @@ def _web_root(repo, explicit):
 def _excluded(name):
     name = name.casefold()
     return (name in _SKIP or name in {".env", ".hyperade-private", "nodes.json", "notify.json", "setup.json", "peers.json", "workspaces.json"}
-            or name.startswith(".env.") or ".sqlite" in name
+            or name.startswith((".env.", "state.db")) or ".sqlite" in name
             or name.endswith((".pyc", ".pyo", ".token", ".key", ".pem", ".pfx", ".part", ".db", ".db-wal", ".db-shm")))
 
 

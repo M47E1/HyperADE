@@ -69,7 +69,7 @@
 - **不做产品分析，不集成遥测 SDK。** Hub、Node Agent 和 WebView2 桌面壳不主动回传数据，也不在后台跟踪使用情况。Python 3.10+ 后端可用纯标准库运行（`python -S`，0 个必装 pip 包）；通过审计的 Web UI 首屏构建产物 gzip 后均 **小于 60 KiB**。
 - **通过受支持的 CLI 接口操作，不碰宿主凭据和私有存储。** HyperADE 调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），严格禁止读写 `~/.claude.json`、`~/.codex/auth.json` 和 `state_*.sqlite*`。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) 也会拦截敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
 - **仅有三项只读例外。** [`scripts/audit_compliance.py`](scripts/audit_compliance.py) 的 `ZI_LEGACY_READONLY_HOME` 白名单允许用 `.claude/local` 发现 CLI（可用 `cli_path` 跳过）、用 `.claude/projects` 读取会话投影（可用 `projects_dir=` 改路径）、用 `.codex/.codex-global-state.json` 读取工作区信息（可用 `CODEX_HOME` 或 `codex_home=` 指定其他目录）。这些例外不允许写入，也不允许访问上面列出的禁用文件。
-- **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）；SSE 回放仅限有界内存。
+- **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）。Hub 将任务、快捷剪贴和有界 SSE 回放保存在[本机 state.db](packages/state-store/README.md)。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
 
 ## 本仓库的 MIT 开源核心包含什么？（v0.5.0）

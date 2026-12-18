@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hyperade_artifact_sandbox import (
     ArtifactMissing, ArtifactStore, HTML_CSP, SVG_CSP, redact_markdown, verify_proxy_headers,
 )
-from hyperade_artifact_sandbox.policy import MAX_BYTES
+from hyperade_artifact_sandbox.policy import MAX_BYTES, sensitive_segment
 
 
 def short_path(path):
@@ -114,6 +114,14 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ArtifactMissing, "^Artifact unavailable$"):
             self.store.mint(outside)
         self.assertEqual(self.store.rewrite_markdown(f"[x](<{outside.as_posix()}>)"), "[x](<[local-path]>)")
+
+    def test_database_files_and_disguised_backups_are_private(self):
+        for name in ("state.db", "state.db-wal", "state.db-shm", "STATE.DB.backup.txt",
+                     "state.db-journal", "cache.SQLITE3-wal.json"):
+            with self.subTest(name=name):
+                self.assertTrue(sensitive_segment(name))
+                with self.assertRaises(ArtifactMissing):
+                    self.store.mint(self.write(name))
 
     def test_temp_documents_denied_but_images_allowed(self):
         document = self.write("tmp/private.txt")

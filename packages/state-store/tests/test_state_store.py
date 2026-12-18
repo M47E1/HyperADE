@@ -1,0 +1,294 @@
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+from tempfile import TemporaryDirectory
+from time import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from hyperade_state_store import InvalidTransitionError, StateStore, events, tasks
+from hyperade_state_store.db import add_clip, delete_clip, list_clips
+
+
+KEY = ("local", "codex", "thread")
+
+
+def event(kind, **payload):
+    return dict(node_id=KEY[0], adapter_id=KEY[1], thread_id=KEY[2], type=kind, payload=payload)
+
+
+def windows_dacl(path):
+    import ctypes as c
+
+    api = c.WinDLL("advapi32", use_last_error=True)
+    size, text = c.c_ulong(), c.c_void_p()
+    api.GetFileSecurityW(str(path), 4, None, 0, c.byref(size))
+    buf = c.create_string_buffer(size.value)
+    if not api.GetFileSecurityW(str(path), 4, buf, size, c.byref(size)):
+        raise c.WinError(c.get_last_error())
+    if not api.ConvertSecurityDescriptorToStringSecurityDescriptorW(buf, 1, 4, c.byref(text), None):
+        raise c.WinError(c.get_last_error())
+    try:
+        return c.wstring_at(text)
+    finally:
+        c.windll.kernel32.LocalFree(text)
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = StateStore(self.root)
+        self.addCleanup(lambda: self.store.close())
+
+    def restart(self):
+        self.store.close()
+        self.store = StateStore(self.root)
+
+    def test_schema_pragmas_and_permissions(self):
+        self.assertEqual(self.store.path, self.root / "state.db")
+        for _ in range(2):
+            with self.store.transaction() as db:
+                for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
+                                    ("busy_timeout", 5000)):
+                    self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], [1, 2, 3])
+            for suffix in ("", "-wal", "-shm"):
+                path = self.root / ("state.db" + suffix)
+                if os.name == "nt":
+                    self.assertRegex(windows_dacl(path), r"^D:P(?:AI|AR)*\(A;;FA;;;(?:OW|S-1-3-4)\)$")
+                else:
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.restart()
+
+    def test_all_transitions_and_explicit_restarts(self):
+        allowed = {"IDLE": {"RUNNING"}, "RUNNING": {"WAITING_APPROVAL", "DONE", "ABORTED"},
+                   "WAITING_APPROVAL": {"RUNNING", "ABORTED"}, "DONE": set(), "ABORTED": set()}
+        with self.store.transaction() as db:
+            for source in allowed:
+                for target in (*allowed, "UNKNOWN"):
+                    with self.subTest(source=source, target=target):
+                        tid = tasks.create(db, "local", "codex", source + target)
+                        if source != "IDLE":
+                            tasks.transition(db, tid, "RUNNING")
+                        if source not in ("IDLE", "RUNNING"):
+                            tasks.transition(db, tid, source)
+                        if target in allowed[source]:
+                            tasks.transition(db, tid, target)
+                        else:
+                            with self.assertLogs("hyperade_state_store.tasks", "WARNING"), \
+                                    self.assertRaises(InvalidTransitionError):
+                                tasks.transition(db, tid, target)
+                            self.assertEqual(db.execute("SELECT state FROM tasks WHERE id=?", (tid,)).fetchone()[0],
+                                             source)
+                        if source in ("DONE", "ABORTED") and target == "RUNNING":
+                            tasks.transition(db, tid, target, new_turn=True)
+                            row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+                            self.assertEqual((row["turn_count"], row["finished_at"], row["duration_ms"]), (2, None, None))
+
+    def test_approval_and_duplicate_events_do_not_restart_turns(self):
+        with self.store.transaction() as db:
+            events.append(db, event("turn.started", turn_id="one"))
+            events.append(db, event("turn.approval_required", request_id="p"))
+            events.append(db, event("turn.started", turn_id="one"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+            events.append(db, event("turn.approval_required", request_id="q"))
+            tasks.answer(db, KEY, "p", "accept")
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+            tasks.answer(db, KEY, "q", "accept")
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+            events.append(db, event("turn.completed", turn_id="one"))
+            events.append(db, event("turn.started", turn_id="two"))
+            tasks.start(db, KEY, {"turn_id": "one"}, explicit=True)
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["turn_count"]), ("DONE", 1))
+            self.assertGreaterEqual(row["duration_ms"], 0)
+            tasks.start(db, KEY, {"turn_id": "two"}, explicit=True)
+            events.append(db, event("turn.failed", turn_id="one"))
+            events.append(db, event("turn.failed", turn_id="two", message="fixture error"))
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["state"], row["turn_count"], row["last_error"]), ("ABORTED", 2, "fixture error"))
+
+    def test_one_rejection_preserves_other_approvals_and_invalidates_stale_reconciliation(self):
+        with self.store.transaction() as db:
+            events.append(db, event("turn.approval_required", request_id="first"))
+            before_add, = tasks.pending(db)
+            events.append(db, event("turn.approval_required", request_id="second"))
+            tasks.reconcile(db, before_add, {"running": False})
+            before_answer, = tasks.pending(db)
+            tasks.answer(db, KEY, "first", "decline")
+            tasks.reconcile(db, before_answer, {"pending_approvals": [{"request_id": "first"}]})
+            row, = tasks.list_tasks(db)
+            self.assertEqual(row["state"], "WAITING_APPROVAL")
+            tasks.answer(db, KEY, "second", "accept")
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+
+    def test_confirmed_answers_survive_restart_and_do_not_hide_new_prompts(self):
+        with self.store.transaction() as db:
+            events.append(db, event("turn.started", turn_id="a"))
+            tasks.answer(db, KEY, "p", "accept")
+        self.restart()
+        with self.store.transaction() as db:
+            events.append(db, event("turn.approval_required", turnId="a", request_id="p"))
+            current, = tasks.pending(db)
+            tasks.reconcile(db, current, {"running": True, "pending_approvals": [{"request_id": "p"}]})
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+            events.append(db, event("turn.approval_required", turnId="a", request_id="q"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+
+    def test_remote_resolution_only_clears_the_matching_approval(self):
+        with self.store.transaction() as db:
+            for rid in ("one", "two"):
+                events.append(db, event("turn.approval_required", request_id=rid))
+            events.append(db, event("thread.updated", resolved_approval_id="one"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+            events.append(db, event("turn.approval_required", request_id="one"))
+            events.append(db, event("thread.updated", resolved_approval_id="two"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+            events.append(db, event("turn.completed"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "DONE")
+
+    def test_decline_leaves_turn_outcome_to_the_node(self):
+        with self.store.transaction() as db:
+            for kind, outcome in (("completed", "DONE"), ("failed", "ABORTED"), ("stopped", "ABORTED")):
+                with self.subTest(kind=kind):
+                    tasks.start(db, KEY, {"turn_id": kind}, explicit=True)
+                    events.append(db, event("turn.approval_required", turn_id=kind, request_id="p"))
+                    self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+                    tasks.answer(db, KEY, "p", "decline")
+                    self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+                    events.append(db, event("turn." + kind, turn_id=kind))
+                    self.assertEqual(tasks.list_tasks(db)[0]["state"], outcome)
+
+    def test_new_turn_id_wins_over_expired_request_and_native_old_approvals(self):
+        with self.store.transaction() as db:
+            first = dict(request_id="same", turn_id="old", turn_seq=1)
+            tasks.start(db, KEY, first, explicit=True)
+            events.append(db, event("turn.completed", turn_id="old"))
+        self.restart()
+        with self.store.transaction() as db:
+            second = dict(first, turn_id="new")
+            for receipt in (second, second, first):
+                tasks.start(db, KEY, receipt, explicit=True)
+            events.append(db, event("turn.approval_required", turnId="old", request_id="p"))
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["turn_count"], row["state"]), (2, "RUNNING"))
+            events.append(db, event("turn.approval_required", turnId="new", request_id="q"))
+            self.assertEqual(tasks.list_tasks(db)[0]["state"], "WAITING_APPROVAL")
+
+    def test_cached_receipts_do_not_reopen_earlier_turns(self):
+        with self.store.transaction() as db:
+            for seq in (1, 2):
+                tasks.start(db, KEY, {"turn_seq": seq}, explicit=True)
+                events.append(db, event("turn.completed", turn_id=str(seq)))
+        self.restart()
+        with self.store.transaction() as db:
+            tasks.start(db, KEY, {"turn_seq": 1}, explicit=True)
+            tasks.start(db, KEY, {"turn_id": "1"}, explicit=True)
+            row, = tasks.list_tasks(db)
+            self.assertEqual((row["turn_count"], row["state"]), (2, "DONE"))
+
+    def test_count_and_age_pruning_and_empty_log_cursor(self):
+        with self.store.transaction() as db:
+            for _ in range(60_000):
+                events.append(db, {"type": "turn.delta"}, now=100)
+            self.assertEqual(db.execute("SELECT count(*) FROM events").fetchone()[0], 50_000)
+            self.assertEqual(events.floor(db), 10_000)
+            events.append(db, {"type": "turn.delta"}, now=101)
+            events.prune(db, 100 + 7 * 86400)
+            self.assertEqual([r[0] for r in events.replay(db, 0)], [60_001])
+            events.prune(db, 101 + 7 * 86400)
+            self.assertEqual(events.floor(db), 60_001)
+        self.restart()
+        with self.store.transaction() as db:
+            self.assertEqual(events.cursor(db), 60_001)
+            self.assertEqual(events.append(db, {"type": "next"}), 60_002)
+
+    def test_restart_replay_and_upstream_dedup(self):
+        first = dict(event("turn.started"), seq=7, ts="2026-01-01T00:00:00Z")
+        with self.store.transaction() as db:
+            cursor = events.append(db, first)
+            events.append(db, event("turn.delta", delta="hello"))
+            events.append(db, event("turn.completed"), local_only=True)
+        self.restart()
+        with self.store.transaction() as db:
+            self.assertIsNone(events.append(db, first))
+            rows = events.replay(db, cursor)
+            self.assertEqual([r["seq"] for r in rows], [2, 3])
+            self.assertEqual(json.loads(rows[0]["payload_json"]), event("turn.delta", delta="hello"))
+            self.assertTrue(rows[1]["local_only"])
+
+    def test_transactional_outbox_rollback_and_retry(self):
+        box = events.Outbox(self.store, "notify")
+        with self.assertRaisesRegex(RuntimeError, "rollback"), self.store.transaction() as db:
+            events.append(db, event("turn.approval_required"), outbox=box)
+            raise RuntimeError("rollback")
+        with self.store.transaction() as db:
+            self.assertEqual(events.cursor(db), 0)
+            self.assertEqual(tasks.list_tasks(db), [])
+            self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+            events.append(db, event("turn.approval_required"), outbox=box)
+        self.restart()
+        box = events.Outbox(self.store, "notify")
+        row_id, payload = box.next()
+        self.assertEqual(payload["seq"], 1)
+        box.finish(row_id, False)
+        self.assertIsNone(box.next())
+        with self.store.transaction() as db:
+            self.assertEqual(tuple(db.execute("SELECT attempts, status FROM outbox").fetchone()), (1, "pending"))
+            db.execute("UPDATE outbox SET next_retry_at=0")
+        self.assertEqual(box.next()[0], row_id)
+        box.finish(row_id, True)
+        self.assertIsNone(box.next())
+
+    def test_outbox_keeps_only_recent_compact_delivery_rows(self):
+        box = events.Outbox(self.store, "notify", channels=2, max_queue=4)
+        with self.store.transaction() as db:
+            events.Outbox(self.store, "other").put(db, event("node.online"))
+            for index in range(5):
+                payload = dict(turn_id=str(index), text="x" * 64000, tool_call={"args": "private"})
+                events.append(db, event("turn.completed", **payload), outbox=box)
+            rows = db.execute("SELECT payload_json FROM outbox WHERE kind='notify' ORDER BY id").fetchall()
+            items = [json.loads(row[0]) for row in rows]
+            self.assertEqual([(i["seq"], i["_channel"]) for i in items], [(4, 0), (4, 1), (5, 0), (5, 1)])
+            self.assertTrue(all(len(row[0]) < 2048 and "private" not in row[0] for row in rows))
+            self.assertEqual(json.loads(events.replay(db, 4)[0]["payload_json"])["payload"], payload)
+            self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE kind='other'").fetchone()[0], 1)
+
+    def test_restart_reconciliation_never_resumes_a_wait(self):
+        with self.store.transaction() as db:
+            for key in ("finished", "gone", "pending", "waiting", "expired", "changed"):
+                task = tasks.start(db, ("local", "codex", key), {})
+                if key in ("waiting", "expired"):
+                    tasks.transition(db, task, "WAITING_APPROVAL")
+        self.restart()
+        with self.store.transaction() as db:
+            pending = {row["thread_id"]: row for row in tasks.pending(db)}
+            tasks.reconcile(db, pending["finished"], {"running": False, "pending_approvals": []})
+            tasks.reconcile(db, pending["gone"], None)
+            tasks.reconcile(db, pending["pending"], {"running": True, "pending_approvals": [{"request_id": "a"}]})
+            tasks.reconcile(db, pending["waiting"], {"running": True, "pending_approvals": []})
+            tasks.reconcile(db, pending["expired"], {"running": False})
+            tasks.transition(db, pending["changed"]["id"], "WAITING_APPROVAL")
+            tasks.reconcile(db, pending["changed"], {"running": False})
+            self.assertEqual({r["thread_id"]: r["state"] for r in tasks.list_tasks(db)},
+                             dict(finished="DONE", gone="ABORTED", pending="WAITING_APPROVAL",
+                                  waiting="WAITING_APPROVAL", expired="ABORTED", changed="WAITING_APPROVAL"))
+
+    def test_clip_retention_and_restart(self):
+        now = time()
+        with self.store.transaction() as db:
+            for i in range(11):
+                add_clip(db, dict(id=str(i), text="clip", created_at=now+i, expires_at=now+i+86400))
+        self.restart()
+        with self.store.transaction() as db:
+            clips = list_clips(db, now + 20)
+            self.assertEqual([r["id"] for r in clips], [str(i) for i in range(10, 0, -1)])
+            self.assertNotIn("target_node", clips[0])
+            self.assertTrue(delete_clip(db, "10", now + 20))
+            self.assertFalse(delete_clip(db, "10", now + 20))
+            self.assertEqual(list_clips(db, now + 86410), [])

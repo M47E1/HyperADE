@@ -291,7 +291,7 @@ internal sealed class Backend(int port, bool demo) : IDisposable
             if (!IsHub(Path.Combine(packages, "hub-gateway"))) continue;
             string[] roots = ["protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base",
                 "adapters/codex", "adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/pi-rpc",
-                "adapters/dsh", "node-agent", "hub-gateway", "notify", "git-diff", "git-ops", "qr-svg", "ops-dx", "ephemeral-worker"];
+                "adapters/dsh", "node-agent", "hub-gateway", "notify", "git-diff", "git-ops", "state-store", "qr-svg", "ops-dx", "ephemeral-worker"];
             string web = Path.Combine(packages, "web-ui", "dist");
             return (dir.FullName, roots.Select(name => Path.Combine(packages, name)).ToArray(),
                 File.Exists(Path.Combine(web, "index.html")) ? web : null);

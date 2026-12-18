@@ -1,0 +1,634 @@
+"""Authenticated Hub HTTP, actual SQLite, and synthetic node/notification transports."""
+
+from contextlib import closing, contextmanager
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from hyperade_adapter_base import utc_now
+from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.local import UnavailableNode
+from hyperade_hub_gateway.remote import CursorReset, PREFIX, RemoteNode, reply
+from hyperade_hub_gateway.server import GatewayServer
+from hyperade_notify import normalize_agent_event
+from hyperade_state_store import StateStore, events, tasks
+from test_hub_gateway import TOKEN, read_events, request, running
+
+
+AGENT = "/api/nodes/local/agents/codex"
+CLIPS = "/api/drop/clips"
+CHANNEL = {"type": "webhook", "url": "https://example.test"}
+
+
+def frame(kind, thread_id="thread", *, adapter_id="codex", **payload):
+    return dict(type=kind, ts=utc_now(), node_id="local", adapter_id=adapter_id,
+                thread_id=thread_id, payload=payload)
+
+
+def turn(kind, thread_id="thread", **payload):
+    return frame("turn." + kind, thread_id, **payload)
+
+
+class StateRoutes(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    @contextmanager
+    def hub(self, handler=None, *, adapters=None, **kwargs):
+        node = UnavailableNode()
+        if handler:
+            node.request = handler
+        if adapters is not None:
+            node.adapters = adapters
+            node.events = lambda since: ()
+        # No paired peer or on-disk identity in this fixture, including demo switches.
+        with patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError):
+            gateway = Gateway(data_dir=self.root, local_node=node, **kwargs)
+            with running(GatewayServer(("127.0.0.1", 0), gateway, token=TOKEN)) as server:
+                self.port = server.server_port
+                yield gateway
+
+    def api(self, method, path, body=None, status=200, **kwargs):
+        actual, _, raw = request(self.port, method, path, body, **kwargs)
+        self.assertEqual(actual, status, raw[:256])
+        return json.loads(raw)
+
+    def tasks(self, query=""):
+        return self.api("GET", "/api/tasks" + query)["tasks"]
+
+    def notifications(self, hub, **settings):
+        with patch("hyperade_hub_gateway.notify._save"):
+            hub.notify_store.update({"enabled": True, "channels": [CHANNEL], **settings})
+        return hub.notify_store._state[1]
+
+    def test_unpair_revokes_and_closes_even_when_mesh_broadcast_fails(self):
+        with self.hub() as hub:
+            peer = {"id": "desk", "reverse_peer_id": "paired"}
+            client = Mock(peer=peer)
+            client.revoke.return_value = True
+            hub.remote["desk"] = client
+            hub.registry["nodes"].append(peer)
+            with (patch.object(hub.log, "add", side_effect=sqlite3.OperationalError("busy")),
+                  self.assertLogs("hyperade_hub_gateway.gateway", "WARNING")):
+                result = self.api("POST", "/api/mesh/unpair", {"node_id": "desk"})
+            self.assertTrue(result["remote_revoked"])
+            client.revoke.assert_called_once_with()
+            client.close.assert_called_once_with()
+            client.pump.join.assert_called_once()
+            self.assertNotIn("desk", hub.remote)
+
+    def test_projection_filters_and_explicit_commands(self):
+        node = Mock(return_value=reply({"thread_id": "thread", "turn_id": "first"}))
+        with self.hub(node) as hub:
+            self.api("GET", "/api/tasks", status=401, auth=False)
+            self.api("POST", "/api/tasks", {}, 404)
+            for query in ("?state=OPEN", "?other=1", "?node_id=x&node_id=y", "?adapter_id=../x"):
+                self.api("GET", "/api/tasks" + query, status=400)
+            self.assertEqual(self.tasks(), [])
+            self.api("POST", AGENT + "/turns", {"prompt": "do not use as title", "workspace_id": "ws"})
+            hub._publish(turn("started", turn_id="first"), demo=False)
+            hub._publish(turn("approval_required", request_id="p"), demo=False)
+            task, = self.tasks("?node_id=local&adapter_id=codex&state=WAITING_APPROVAL")
+            self.assertEqual((task["thread_id"], task["turn_count"], task["workspace_id"]), ("thread", 1, "ws"))
+            for key in ("title", "worktree_branch", "last_error", "finished_at", "duration_ms"):
+                self.assertEqual(task[key], "N/A")
+            for query in ("?node_id=peer", "?adapter_id=other", "?state=DONE"):
+                self.assertEqual(self.tasks(query), [])
+            node.return_value = reply({"error": "not_found"}, 404)
+            answer = dict(request_id="p", decision="accept")
+            self.api("POST", AGENT + "/threads/thread/approve", answer, 404)
+            self.assertEqual(self.tasks()[0]["state"], "WAITING_APPROVAL")
+            node.return_value = reply({"ok": True})
+            self.api("POST", AGENT + "/threads/thread/approve", answer)
+            self.assertEqual(self.tasks()[0]["state"], "RUNNING")
+            hub._publish(turn("completed", turn_id="first"), demo=False)
+            hub._publish(turn("started", turn_id="echo"), demo=False)
+            self.assertEqual(self.tasks()[0]["state"], "DONE")
+            node.return_value = reply({"thread_id": "thread", "turn_id": "second"})
+            self.api("POST", AGENT + "/turns", {"prompt": "again", "thread_id": "thread"})
+            task, = self.tasks()
+            self.assertEqual((task["turn_count"], task["state"]), (2, "RUNNING"))
+            hub.toggle_demo(True)
+            self.assertEqual(self.tasks(), [])
+
+    def test_replay_across_restart_and_beyond_hot_cache_keeps_local_scope(self):
+        with self.hub() as hub:
+            hub.log.add(turn("started"))
+            cursor = hub.log.cursor()
+            hub.log.add(dict(type="system.update_available", ts=utc_now(), node_id="hub",
+                             adapter_id="system", payload={}), local_only=True)
+            for i in range(516):
+                hub.log.add(turn("delta", index=i))
+            hub.log.add(turn("completed"))
+            self.assertEqual(read_events(self.port, f"/api/events?since={cursor}", 2)[1]["payload"]["index"], 0)
+        with self.hub() as hub:
+            stream = hub.log.read(cursor, hub.closed)
+            self.assertEqual(json.loads(next(stream).partition(b"data: ")[2])["seq"], cursor + 2)
+            first, second = read_events(self.port, f"/api/events?since={cursor}", 2)
+            self.assertEqual((first["type"], second["payload"]), ("system.update_available", {"index": 0}))
+            last = hub.log.cursor()
+            hub.log.add(dict(type="mesh.updated", ts=utc_now(), node_id="hub", adapter_id="system", payload={}))
+            self.assertEqual(read_events(self.port, f"/api/events?since={last}", 1)[0]["seq"], last + 1)
+            with hub.store.transaction() as db:
+                events.prune(db, now=10**11)
+            self.api("GET", "/api/events?since=0", status=409)
+
+    def test_fast_second_turn_can_finish_before_the_start_receipt(self):
+        def start(*args):
+            hub.log.add(turn("started", turn_id="two"))
+            hub.log.add(turn("completed", turn_id="two"))
+            return reply({"thread_id": "thread", "turn_id": "two"})
+
+        with self.hub(start) as hub:
+            hub.log.add(turn("started", turn_id="one"))
+            hub.log.add(turn("completed", turn_id="one"))
+            self.api("POST", AGENT + "/turns", {"prompt": "again", "thread_id": "thread"})
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("DONE", 2))
+
+    def test_minimal_receipts_bind_sse_and_retry_by_submission_id(self):
+        receipt = {"status": "started", "thread_id": "thread"}
+        node = Mock(return_value=reply(receipt))
+        with self.hub(node) as hub:
+            path = AGENT + "/turns"
+            first = {"prompt": "first", "request_id": "a"}
+            self.api("POST", path, first)
+            hub.log.add(turn("started", turn_id="one"))
+            hub.log.add(turn("completed", turn_id="one"))
+            self.api("POST", path, first)
+            self.assertEqual(self.tasks()[0]["state"], "DONE")
+            second = dict(first, thread_id="thread", request_id="b")
+            self.api("POST", path, second)
+            hub.log.add(turn("completed", turn_id="one"))
+            self.api("POST", path, first)
+            self.api("POST", path, second)
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("RUNNING", 2))
+            hub.log.add(turn("completed", turn_id="two"))
+            self.api("POST", path, {"thread_id": "thread", "prompt": "no id"})
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("RUNNING", 3))
+
+    def test_late_terminal_and_unbound_update_cannot_overwrite_new_turn(self):
+        node = Mock(return_value=reply({"thread_id": "thread", "turn_id": "b"}))
+        with self.hub(node) as hub:
+            hub.log.add(turn("started", turn_id="a"))
+            self.api("POST", AGENT + "/turns", {"thread_id": "thread", "prompt": "new"})
+            hub.log.add(turn("completed", turn_id="a"))
+            hub.log.add(frame("thread.updated", running=False))
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("RUNNING", 2))
+            hub.log.add(turn("completed", turn_id="b"))
+            self.assertEqual(self.tasks()[0]["state"], "DONE")
+
+    def test_only_restart_steer_counts_as_a_new_turn(self):
+        node = Mock(return_value=reply({"ok": True, "mode": "native"}))
+        with self.hub(node) as hub:
+            hub.log.add(turn("started", turn_id="a"))
+            path = AGENT + "/threads/thread/steer"
+            self.api("POST", path, {"text": "edit"})
+            self.assertEqual(self.tasks()[0]["turn_count"], 1)
+            node.return_value = reply({"ok": True, "mode": "restart", "thread_id": "thread", "turn_id": "b"})
+            self.api("POST", path, {"text": "restart"})
+            hub.log.add(turn("completed", turn_id="a", status="cancelled"))
+            hub.log.add(turn("started", turn_id="b"))
+            hub.log.add(turn("completed", turn_id="b"))
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["turn_count"]), ("DONE", 2))
+
+    def test_initial_thread_alias_can_change_before_receipt(self):
+        def start(*args):
+            hub.log.add(turn("started", "temp", adapter_id="claude-code", turn_id="a"))
+            hub.log.add(frame("thread.updated", "canonical", adapter_id="claude-code",
+                              initial_thread_id="temp", turn_id="a"))
+            return reply({"thread_id": "temp", "turn_id": "a"})
+
+        with self.hub(start) as hub:
+            self.api("POST", "/api/nodes/local/agents/claude-code/turns", {"prompt": "first"})
+            hub.log.add(turn("completed", "canonical", adapter_id="claude-code", turn_id="a"))
+            row, = self.tasks()
+            self.assertEqual((row["thread_id"], row["turn_count"], row["state"]), ("canonical", 1, "DONE"))
+
+    def test_completion_during_approval_requires_successful_receipt(self):
+        def answer(*args):
+            hub.log.add(turn("completed", tid, turn_id=tid))
+            return reply({"ok": status == 200}, status)
+
+        with self.hub(answer) as hub:
+            for tid, status, expected in (("ok", 200, "DONE"), ("timeout", 504, "WAITING_APPROVAL")):
+                hub.log.add(turn("approval_required", tid, turn_id=tid, request_id="p"))
+                self.api("POST", AGENT + f"/threads/{tid}/approve", {"request_id": "p", "decision": "accept"}, status)
+                self.assertEqual({row["thread_id"]: row["state"] for row in self.tasks()}[tid], expected)
+
+    def test_early_approval_receipts_are_thread_scoped_and_require_success(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for tid, status in (("answered", 200), ("failed", 404), ("timeout", 504)):
+                node.return_value = reply({"ok": status == 200}, status)
+                self.api("POST", AGENT + f"/threads/{tid}/approve", {"request_id": "p", "decision": "decline"}, status)
+                hub.log.add(turn("approval_required", tid, request_id="p"))
+            self.assertEqual({row["thread_id"]: row["state"] for row in self.tasks()},
+                             {"answered": "RUNNING", "failed": "WAITING_APPROVAL", "timeout": "WAITING_APPROVAL"})
+            hub.log.add(turn("completed", "answered"))
+            self.assertEqual(self.tasks("?state=DONE")[0]["thread_id"], "answered")
+
+    def test_projection_failures_preserve_successful_node_results(self):
+        receipt = {"ok": True, "thread_id": "thread", "mode": "restart", "turn_id": "t"}
+        node = Mock(return_value=reply(receipt, 202))
+        with self.hub(node):
+            for path, body, projection in (
+                    ("/turns", {"prompt": "first"}, "start"),
+                    ("/threads/thread/steer", {"text": "again"}, "start"),
+                    ("/threads/thread/approve", {"request_id": "p", "decision": "accept"}, "answer")):
+                with (self.subTest(path=path), self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"),
+                      patch.object(tasks, projection, side_effect=sqlite3.OperationalError)):
+                    self.assertEqual(self.api("POST", AGENT + path, body, 202), receipt)
+            self.assertEqual(node.call_count, 3)
+
+    def test_projection_recovery_retries_only_the_local_transaction(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for path, body, receipt, operation, count in (
+                    ("/turns", {"prompt": "start"}, {"thread_id": "thread", "turn_id": "a"}, "start", 1),
+                    ("/threads/thread/approve", {"request_id": "p", "decision": "accept"}, {"ok": True}, "answer", 1),
+                    ("/threads/thread/steer", {"text": "restart"}, {"mode": "restart", "turn_id": "b"}, "start", 2)):
+                if operation == "answer":
+                    hub.log.add(turn("approval_required", request_id="p"))
+                node.return_value = reply(receipt)
+                original = getattr(tasks, operation)
+                retried = Event()
+
+                def fail_once(*args, **kwargs):
+                    original(*args, **kwargs)
+                    if write.call_count == 1:
+                        raise sqlite3.OperationalError("busy")
+                    retried.set()
+
+                with (self.subTest(path=path), self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"),
+                      patch.object(tasks, operation, side_effect=fail_once) as write):
+                    self.assertEqual(self.api("POST", AGENT + path, body), receipt)
+                    self.assertTrue(retried.wait(2))
+                    row, = self.tasks()
+                    self.assertEqual((row["state"], row["turn_count"]), ("RUNNING", count))
+                    self.assertEqual(write.call_count, 2)
+            self.assertEqual(node.call_count, 3)
+            hub.log.add(turn("completed", turn_id="b"))
+            self.assertEqual(self.tasks()[0]["state"], "DONE")
+
+    def test_pump_retries_from_committed_cursor(self):
+        frames = [dict(turn("started"), seq=1), dict(turn("completed"), seq=2)]
+        cursors = []
+
+        def source(since):
+            cursors.append(since)
+            yield from frames[since:]
+            hub.closed.set()
+
+        append = events.append
+
+        def fail_once(db, event, **kwargs):
+            seq = append(db, event, **kwargs)
+            if seq == 2 and len(cursors) == 1:
+                raise sqlite3.OperationalError("busy")
+            return seq
+
+        with self.hub() as hub, patch.object(events, "append", fail_once):
+            with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"):
+                hub._pump("local", source)
+            self.assertEqual(cursors, [0, 1])
+            self.assertEqual(hub.log.cursor(), 2)
+            self.assertEqual(hub.list_tasks({})["tasks"][0]["state"], "DONE")
+
+    def test_first_live_frame_is_retried_after_gap_and_sqlite_error(self):
+        cursors = []
+        frame = dict(turn("started"), seq=20)
+
+        def source(since):
+            cursors.append(since)
+            if since == 0:
+                raise CursorReset()
+            if len(cursors) == 2 or since == 19:
+                yield frame
+            hub.closed.set()
+
+        with self.hub() as hub:
+            publish = hub._publish
+
+            def fail_once(event, *, demo):
+                if len(cursors) == 2:
+                    raise sqlite3.OperationalError("busy")
+                publish(event, demo=demo)
+
+            with patch.object(hub, "_publish", fail_once), self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"):
+                hub._pump("local", source)
+            self.assertEqual(cursors, [0, None, 19])
+            self.assertEqual(hub.log.cursor(), 1)
+
+    def test_gap_reconciles_only_the_affected_node(self):
+        subscribed, checked = Event(), Event()
+        cursors = []
+        node = Mock(side_effect=lambda *_: reply({"running": not subscribed.is_set(), "pending_approvals": []}))
+        original = tasks.reconcile
+
+        def reconcile(*args):
+            original(*args)
+            checked.set()
+
+        def source(since):
+            cursors.append(since)
+            if since == 0:
+                raise CursorReset()
+            if len(cursors) == 2:
+                raise OSError("resubscription failed")
+            # The turn finishes while disconnected. A lazy source isn't live
+            # until iteration starts, even though source(since) returned.
+            subscribed.set()
+            yield {"type": "heartbeat", "seq": 0}
+            checked.wait(2)
+            hub.closed.set()
+
+        with self.hub(node) as hub, patch.object(tasks, "reconcile", reconcile):
+            hub.log.add(turn("started"))
+            hub.log.add(dict(turn("started"), node_id="other"))
+            hub._pump("local", source)
+            self.assertTrue(checked.is_set())
+            self.assertEqual(cursors, [0, None, None])
+            node.assert_called_once_with("GET", PREFIX + "/agents/codex/threads/thread", {}, None)
+            self.assertEqual({r["node_id"]: r["state"] for r in hub.list_tasks({})["tasks"]},
+                             {"local": "DONE", "other": "RUNNING"})
+
+    def test_demo_reset_never_replays_simulated_events(self):
+        with self.hub(demo=True) as hub:
+            hub.log.add(turn("started", "simulated"))
+            cursor = hub.log.cursor()
+            self.assertFalse((self.root / "state.db").exists())
+            hub.toggle_demo(False)
+            self.api("GET", f"/api/events?since={cursor}", status=409)
+            live = hub.log.cursor()
+            hub.log.add(turn("started"))
+            hub.log.add(turn("completed"))
+        with self.hub():
+            self.api("GET", f"/api/events?since={cursor}", status=409)
+            self.assertEqual(read_events(self.port, f"/api/events?since={live}", 1)[0]["thread_id"], "thread")
+            self.assertEqual([r["thread_id"] for r in self.tasks()], ["thread"])
+
+    def test_entering_demo_persists_cursor_boundary_before_restart(self):
+        with self.hub() as hub:
+            hub.log.add(turn("delta"))
+            cursor = hub.log.cursor()
+            hub.toggle_demo(True)
+            hub.log.add(turn("delta", "simulated"))
+        with self.hub() as hub:
+            self.api("GET", f"/api/events?since={cursor}", status=409)
+            self.assertEqual(hub.log.cursor(), cursor + 1)
+
+    def test_startup_rechecks_thread_details_without_answering_approvals(self):
+        with self.hub() as hub:
+            for tid in ("done", "gone", "pending", "still/waiting", "offline"):
+                hub.log.add(turn("started", tid))
+            hub.log.add(turn("approval_required", "still/waiting"))
+            hub.log.add(turn("approval_required", "offline"))
+
+        offline = Event()
+
+        def get_detail(method, target, headers, body):
+            if target.endswith("/gone"):
+                return reply({"error": "not_found"}, 404)
+            if target.endswith("/offline"):
+                offline.set()
+                raise TimeoutError()
+            pending = [{"request_id": "new"}] if target.endswith("/pending") else []
+            return reply({"running": not target.endswith("/done"), "pending_approvals": pending})
+
+        node = Mock(side_effect=get_detail)
+        with self.hub(node, adapters={"codex": {"online": True}}) as hub:
+            self.assertTrue(offline.wait(2))
+            self.assertEqual({r["thread_id"]: r["state"] for r in self.tasks()}, {
+                "done": "DONE", "gone": "ABORTED", "pending": "WAITING_APPROVAL",
+                "still/waiting": "WAITING_APPROVAL", "offline": "WAITING_APPROVAL"})
+            for call in node.call_args_list:
+                self.assertEqual(call.args[0], "GET")
+                self.assertTrue(call.args[1].startswith(PREFIX + "/agents/codex/threads/"))
+            self.assertTrue(any(c.args[1].endswith("still%2Fwaiting") for c in node.call_args_list))
+        self.assertFalse(hub._reconciler.is_alive())
+
+    def test_missing_adapter_404_is_retried_before_declaring_thread_gone(self):
+        with self.hub() as hub:
+            hub.log.add(turn("approval_required", request_id="p"))
+        adapters = {}
+        unavailable, finished = Event(), Event()
+        original = Gateway._reconcile_task
+
+        def check(hub, task):
+            done = original(hub, task)
+            (finished if done else unavailable).set()
+            return done
+
+        node = Mock(return_value=reply({"error": "not_found"}, 404))
+        with patch.object(Gateway, "_reconcile_task", check), self.hub(node, adapters=adapters) as hub:
+            self.assertTrue(unavailable.wait(2))
+            self.assertEqual(self.tasks()[0]["state"], "WAITING_APPROVAL")
+            adapters["codex"] = {"online": True}
+            hub._reconcile_wake.set()
+            self.assertTrue(finished.wait(2))
+            self.assertEqual(node.call_count, 2)
+            row, = self.tasks()
+            self.assertEqual((row["state"], row["last_error"]), ("ABORTED", "thread_not_found"))
+
+    def test_remote_thread_404_checks_fresh_adapter_health_not_cached_snapshot(self):
+        with self.hub() as hub:
+            remote = Mock(spec=RemoteNode, adapters={"codex": {"online": True}})
+            hub.remote["desk"] = remote
+            hub.log.add(dict(turn("started"), node_id="desk"))
+            with hub.store.transaction() as db:
+                task, = tasks.pending(db)
+            missing = reply({"error": "not_found"}, 404)
+            remote.request.side_effect = [missing, reply({"online": False}), missing, reply({"online": True})]
+            self.assertFalse(hub._reconcile_task(task))
+            remote.request.assert_called_with("GET", PREFIX + "/agents/codex/health", {}, None)
+            self.assertEqual(self.tasks()[0]["state"], "RUNNING")
+            self.assertTrue(hub._reconcile_task(task))
+            self.assertEqual(self.tasks()[0]["state"], "ABORTED")
+
+    def test_clips_survive_restart_but_event_has_no_text(self):
+        with self.hub():
+            clip = self.api("POST", CLIPS, {"text": "private clip", "target_node": "local"}, 201)
+        with self.hub():
+            self.assertEqual(self.api("GET", CLIPS), {"items": [clip]})
+            added, = read_events(self.port, "/api/events?since=0", 1)
+            self.assertNotIn("text", added["payload"])
+            self.api("DELETE", CLIPS + "/" + clip["id"])
+        with self.hub():
+            self.assertEqual(self.api("GET", CLIPS), {"items": []})
+
+    def test_notification_worker_observes_commit_and_does_not_hold_database(self):
+        entered, release = Event(), Event()
+
+        def send(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+
+        with self.hub(notify_transport=send) as hub:
+            dispatcher = self.notifications(hub)
+            try:
+                hub._publish(turn("started"), demo=False)
+                completed = turn("completed", turn_id="id", title="Result", text="x" * 64000, trace="private")
+                hub._publish(completed, demo=False)
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.tasks()[0]["state"], "DONE")
+                with hub.store.transaction() as db:
+                    row = db.execute("SELECT * FROM outbox").fetchone()
+                    compact = json.loads(row["payload_json"])
+                    self.assertEqual(compact["seq"], events.cursor(db))
+                    self.assertEqual(normalize_agent_event(compact),
+                                     normalize_agent_event(dict(completed, seq=events.cursor(db))))
+                    self.assertNotIn("private", row["payload_json"])
+                    self.assertEqual(row["status"], "pending")
+                hub.log.add(turn("started", "other"))
+            finally:
+                release.set()
+            self.assertTrue(dispatcher.flush())
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+        self.assertFalse(dispatcher._worker.is_alive())
+
+    def test_failed_channel_retries_without_resending_successes(self):
+        transport = Mock(side_effect=[None, TimeoutError, None])
+        other = dict(CHANNEL, url="https://other.test")
+        with self.hub(notify_transport=transport) as hub:
+            dispatcher = self.notifications(hub, channels=[CHANNEL, other], min_interval=0)
+            hub._publish(turn("completed", turn_id="t"), demo=False)
+            self.assertTrue(dispatcher.flush())
+            with hub.store.transaction() as db:
+                self.assertEqual([row[0] for row in db.execute("SELECT attempts FROM outbox")], [1])
+                db.execute("UPDATE outbox SET next_retry_at=0")
+            self.assertTrue(dispatcher.flush())
+            self.assertEqual([call.args[0].url for call in transport.call_args_list],
+                             [CHANNEL["url"], other["url"], other["url"]])
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_notification_discard_failure_keeps_the_previous_worker_and_config(self):
+        transport = Mock()
+        with self.hub(notify_transport=transport) as hub:
+            old = self.notifications(hub)
+            store = hub.notify_store
+            candidate = store._dispatcher(store._state[0])
+            self.addCleanup(candidate.close)
+            with (patch.object(store, "_dispatcher", return_value=candidate),
+                  patch.object(old.outbox, "discard", side_effect=sqlite3.OperationalError("busy")),
+                  patch("hyperade_hub_gateway.notify._save") as save):
+                self.api("POST", "/api/notify/config", {"events": ["node.online"]}, 503)
+                save.assert_not_called()
+            self.assertFalse(candidate._worker.is_alive())
+            self.assertIs(store._state[1], old)
+            hub._publish(turn("completed"), demo=False)
+            self.assertTrue(old.flush())
+            transport.assert_called_once()
+
+    def test_failed_config_save_rolls_back_the_outbox_discard(self):
+        with self.hub(notify_transport=Mock(side_effect=TimeoutError)) as hub:
+            old = self.notifications(hub)
+            hub._publish(turn("failed"), demo=False)
+            self.assertTrue(old.flush())
+            with patch("hyperade_hub_gateway.notify._save", side_effect=OSError), self.assertRaises(OSError):
+                hub.notify_store.update({"enabled": False})
+            self.assertIs(hub.notify_store._state[1], old)
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox WHERE status='pending'").fetchone()[0], 1)
+
+    def test_node_and_ephemeral_notifications_survive_delivery_failure(self):
+        kinds = ["node.online", "node.offline", "ephemeral.expiring"]
+        with self.hub(notify_transport=Mock(side_effect=TimeoutError)) as hub:
+            dispatcher = self.notifications(hub, events=kinds, min_interval=0)
+            remote = Mock(peer={"id": "remote", "name": "Remote"}, stopped=Event())
+            hub.remote["remote"] = remote
+            hub._remote_connection_changed(remote, True)
+            hub._remote_connection_changed(remote, False)
+            node = SimpleNamespace(node_id="worker", name="Worker", expires_at=time() + 60)
+            hub.ephemeral._notify(node, "ephemeral.expiring", time())
+            self.assertTrue(dispatcher.flush())
+            with hub.store.transaction() as db:
+                rows = db.execute("SELECT payload_json FROM outbox WHERE attempts=1 ORDER BY id")
+                self.assertEqual([json.loads(row[0])["type"] for row in rows], kinds)
+
+    def test_unsubscribe_serializes_with_event_commit(self):
+        saving, release = Event(), Event()
+        transport = Mock()
+
+        def save(*args):
+            saving.set()
+            release.wait(3)
+
+        with self.hub(notify_transport=transport) as hub:
+            self.notifications(hub)
+            with patch("hyperade_hub_gateway.notify._save", save):
+                rotate = Thread(target=hub.notify_store.update, args=({"events": []},))
+                rotate.start()
+                self.assertTrue(saving.wait(2))
+                publish = Thread(target=hub._publish, args=(turn("completed"),), kwargs={"demo": False})
+                publish.start()
+                try:
+                    publish.join(0.1)
+                    self.assertTrue(publish.is_alive())
+                finally:
+                    release.set()
+                    rotate.join(3)
+                    publish.join(3)
+            self.assertEqual(hub.log.cursor(), 1)
+            self.assertTrue(hub.notify_store._state[1].flush())
+            transport.assert_not_called()
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)
+
+    def test_bounded_close_leaves_unconfirmed_delivery_for_restart(self):
+        entered, release = Event(), Event()
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(6)
+
+        with self.hub(notify_transport=slow) as hub:
+            dispatcher = self.notifications(hub)
+            with patch.object(dispatcher.outbox, "finish") as finish:
+                hub._publish(turn("failed"), demo=False)
+                try:
+                    self.assertTrue(entered.wait(2))
+                    start = monotonic()
+                    hub.close()
+                    self.assertLess(monotonic() - start, 4)
+                finally:
+                    release.set()
+                    dispatcher._worker.join(2)
+                self.assertFalse(dispatcher._worker.is_alive())
+                finish.assert_not_called()
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            self.assertEqual(tuple(db.execute("SELECT status, attempts FROM outbox").fetchone()), ("pending", 0))
+
+    def test_failed_webhook_retries_on_restart_without_renotifying_on_replay(self):
+        channel = dict(id="ch-0123456789ab", label="", config=dict(type="webhook", url="https://example.test"))
+        config = json.dumps(dict(enabled=True, channels=[channel])).encode()
+        (self.root / "notify.json").write_bytes(config)
+        transport = Mock(side_effect=TimeoutError)
+        with patch("hyperade_hub_gateway.notify.safe_read", return_value=config):
+            with self.hub(notify_transport=transport) as hub:
+                hub._publish(turn("failed"), demo=False)
+                self.assertTrue(hub.notify_store._state[1].flush())
+            with closing(StateStore(self.root)) as store, store.transaction() as db:
+                self.assertEqual(db.execute("SELECT attempts FROM outbox").fetchone()[0], 1)
+                db.execute("UPDATE outbox SET next_retry_at=0")
+            transport.side_effect = None
+            with self.hub(notify_transport=transport) as hub:
+                read_events(self.port, "/api/events?since=0", 1)
+                self.assertTrue(hub.notify_store._state[1].flush())
+                self.assertEqual(transport.call_count, 2)
+                with hub.store.transaction() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM outbox").fetchone()[0], 0)

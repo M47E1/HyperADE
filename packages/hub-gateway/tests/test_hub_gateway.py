@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -737,12 +737,18 @@ class Wave4ATests(unittest.TestCase):
         config.write_bytes(encode_json({"schema": 1, "hub": hub, "nodes": list(nodes)}))
         return config
 
+    @contextmanager
+    def hub_directory(self):
+        # Release every open state.db before Windows removes the directory.
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as self.hubs:
+            yield folder
+
     def gateway(self, folder, **kwargs):
         # Supply the test identity in-process; Windows key storage is exercised in other suites.
         seed, _ = generate_keypair()
         with patch("hyperade_hub_gateway.gateway.current", return_value=seed.hex()):
             hub = Gateway(data_dir=folder, **kwargs)
-        self.addCleanup(hub.close)
+        self.hubs.callback(hub.close)
         return hub
 
     def assert_pair_contract(self, body):
@@ -758,7 +764,7 @@ class Wave4ATests(unittest.TestCase):
     def test_lan_cidr_eligibility_and_no_outbound_request_before_validation(self):
         for allowed in (None, [*DEFAULT_ALLOWED_CIDRS, "192.168.1.0/24", "fd12::/64"],
                         ["127.0.0.0/8", "0.0.0.0/0", "::/0", "8.8.8.0/24", "192.168.0.0/15"]):
-            with self.subTest(allowed=allowed), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(allowed=allowed), self.hub_directory() as directory:
                 config = self.saved_registry(directory, allowed)
                 pair, route, discover = Mock(), Mock(), Mock()
                 hub = self.gateway(directory, config=config, local_node=UnavailableNode(),
@@ -783,7 +789,7 @@ class Wave4ATests(unittest.TestCase):
         family_cases = (("192.168.1.0/24", "192.168.1.2", "192.168.1.1", "192.168.2.1"),
                         ("fd12::/64", "fd12::2", "fd12::1", "fd13::1"))
         for cidr, target, source, outside in family_cases:
-            with self.subTest(cidr=cidr), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(cidr=cidr), self.hub_directory() as directory:
                 config = self.saved_registry(directory, lan_pair=[cidr])
                 _, key = generate_keypair()
                 seed, _ = generate_keypair()
@@ -836,7 +842,7 @@ class Wave4ATests(unittest.TestCase):
                 discover.assert_not_called()
 
     def test_tailnet_discovery_and_legacy_pair_callback(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.hub_directory() as directory:
             _, key = generate_keypair()
             seed, _ = generate_keypair()
             peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key),
@@ -862,7 +868,7 @@ class Wave4ATests(unittest.TestCase):
     def test_real_node_pairing_keeps_default_and_overridden_tailnet_descriptors(self):
         loopback = ("127.0.0.0/8",)
         for advertised in ("100.64.0.1", "127.0.0.1"):
-            with (self.subTest(advertised=advertised), tempfile.TemporaryDirectory() as directory,
+            with (self.subTest(advertised=advertised), self.hub_directory() as directory,
                   patch("hyperade_hub_gateway.gateway.TAILNET", loopback),
                   patch("hyperade_hub_gateway.remote.TAILNET", loopback),
                   patch("hyperade_node_agent.app.is_plain_local", return_value=True),
@@ -898,8 +904,7 @@ class Wave4ATests(unittest.TestCase):
 
     def test_two_default_hubs_can_pair_and_sign_to_the_same_node(self):
         loopback = ("127.0.0.0/8",)
-        with (tempfile.TemporaryDirectory() as folder,
-              patch("hyperade_hub_gateway.gateway.TAILNET", loopback),
+        with (self.hub_directory() as folder, patch("hyperade_hub_gateway.gateway.TAILNET", loopback),
               patch("hyperade_hub_gateway.remote.TAILNET", loopback),
               patch("hyperade_node_agent.app.is_plain_local", return_value=True),
               patch("hyperade_node_agent.app._read_state", side_effect=FileNotFoundError),
@@ -928,7 +933,7 @@ class Wave4ATests(unittest.TestCase):
                     self.assertTrue(hub.remote[node.mesh_node_id].sid)
                     with patch("hyperade_hub_gateway.gateway.current", return_value=hub.seed.hex()):
                         restarted = Gateway(data_dir=root / name, local_node=UnavailableNode())
-                    self.addCleanup(restarted.close)
+                    self.hubs.callback(restarted.close)
                     self.assertEqual(restarted.remote[node.mesh_node_id].node_id, identity)
                     self.assertEqual(restarted._self(pairing=True)["id"], identity)
                     restarted.remote[node.mesh_node_id].refresh_adapters()
@@ -938,7 +943,7 @@ class Wave4ATests(unittest.TestCase):
                 self.assertEqual(set(json.loads(write_state.call_args.args[1])), set(identities))
 
     def test_registry_without_signing_id_keeps_legacy_local_identity(self):
-        with tempfile.TemporaryDirectory() as folder, patch.object(RemoteNode, "events", side_effect=self.empty_events):
+        with self.hub_directory() as folder, patch.object(RemoteNode, "events", side_effect=self.empty_events):
             root = Path(folder)
             _, other = generate_keypair()
             (root / "nodes.json").write_bytes(encode_json({
@@ -948,7 +953,6 @@ class Wave4ATests(unittest.TestCase):
             }))
             hub = self.gateway(root, local_node=UnavailableNode())
             self.assertEqual(hub.remote["legacy-peer"].node_id, "local")
-            hub.close()
 
     def test_transport_classification_and_udp_route_selection(self):
         for ip, expected in (("127.0.0.2", "loopback"), ("::1", "loopback"), ("100.64.0.2", "tailscale"),
@@ -964,7 +968,7 @@ class Wave4ATests(unittest.TestCase):
                 with_socket.send.assert_not_called()
 
     def test_v1_and_configured_nodes_runtime_fields_and_offline(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.hub_directory() as directory:
             _, key = generate_keypair()
             peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key), "adapters": ["codex"],
                     "tailscale_ip": "192.168.1.4", "port": 18090, "drop_enabled": True}
@@ -982,10 +986,9 @@ class Wave4ATests(unittest.TestCase):
                 self.assertEqual(ep["capabilities"], {"compute": True, "agents": False, "drop": False, "telemetry": False})
                 self.assertNotIn("compute", ep)
                 self.assertEqual(json.loads(config.read_bytes())["nodes"][0], peer)
-                hub.close()
 
     def test_local_only_and_demo_runtime_fields(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with self.hub_directory() as directory:
             app = Mock(node_id="local", drop_enabled=True)
             app.name = "Embedded"
             app.health.return_value = {"adapters": {"codex": {"id": "codex"}}, "extensions": {}}
@@ -994,18 +997,16 @@ class Wave4ATests(unittest.TestCase):
             self.assertEqual((local["kind"], local["transport"], local["rtt_ms"], local["online"]),
                              ("host", "loopback", 0.0, True))
             self.assertEqual(local["capabilities"], {"compute": False, "agents": True, "drop": True, "telemetry": True})
-            hub.close()
-        with tempfile.TemporaryDirectory() as directory:
+        with self.hub_directory() as directory:
             demo = self.gateway(directory, demo=True)
             for row, latency in zip(demo.state()["nodes"], (("workstation-1", "loopback", 0.0),
                                                            ("laptop-2", "tailscale", 2.4)), strict=True):
                 self.assertEqual((row["id"], row["transport"], row["rtt_ms"]), latency)
                 self.assertEqual(row["kind"], "host")
                 self.assertEqual(row["capabilities"], {"compute": False, "agents": True, "drop": True, "telemetry": True})
-            demo.close()
 
     def test_remote_rtt_and_safe_status_projection(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(RemoteNode, "events", side_effect=self.empty_events):
+        with self.hub_directory() as directory, patch.object(RemoteNode, "events", side_effect=self.empty_events):
             _, key = generate_keypair()
             peer = {"id": "desk", "name": "Desk", "public_key": format_public_key(key), "adapters": ["codex"],
                     "tailscale_ip": "100.64.0.2", "port": 18090, "drop_enabled": False}
@@ -1037,7 +1038,6 @@ class Wave4ATests(unittest.TestCase):
             remote._set_connected(False)
             self.assertIsNone(remote.rtt_ms)
             self.assertIsNone(hub.state()["nodes"][1]["rtt_ms"])
-            hub.close()
 
 
 class RemoteTests(unittest.TestCase):
@@ -1128,9 +1128,7 @@ class RemoteTests(unittest.TestCase):
                 self.assertEqual(request(port, "GET", "/api/nodes/desk/agents/codex/health")[0], 404)
 
     def test_custom_adapter_route_preserves_encoded_thread_only(self):
-        with tempfile.TemporaryDirectory() as directory:
-            hub = Gateway(data_dir=directory, demo=True)
-            self.addCleanup(hub.close)
+        with tempfile.TemporaryDirectory() as directory, closing(Gateway(data_dir=directory, demo=True)) as hub:
             route = DEMO + "/agents/custom_acp-2/threads/a%2Fb"
             self.assertTrue(_request_path(route).endswith("/threads/a/b"))
             node, target = hub.route_node("GET", route, "")

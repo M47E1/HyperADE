@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGES = ROOT / "packages"
 NODE_CORE = ("protocol", "loopback-auth", "mesh-auth", "drop-v2", "artifact-sandbox", "adapters/base")
 NODE_DX = ("git-diff", "git-ops", "ops-dx")
-HUB_DX = (*NODE_DX, "notify", "qr-svg", "ephemeral-worker")
+HUB_DX = (*NODE_DX, "notify", "qr-svg", "ephemeral-worker", "state-store")
 ADAPTERS = ("adapters/acp", "adapters/agy-acp", "adapters/claude-code", "adapters/codex",
             "adapters/dsh", "adapters/pi-rpc")
 ADAPTER_FIXTURES = ("adapters/base/tests",)
@@ -31,6 +31,7 @@ SUITES = {
     "ephemeral-worker": (),
     "git-diff": (),
     "git-ops": (),
+    "state-store": (),
     "qr-svg": (),
     "ops-dx": (*NODE_CORE, *HUB_DX, "node-agent", "hub-gateway", *ADAPTERS),
 }

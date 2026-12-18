@@ -200,6 +200,25 @@ class ChannelTests(unittest.TestCase):
 
 
 class DispatcherTests(unittest.TestCase):
+    def test_slow_outbox_read_does_not_hold_the_dispatcher_lock(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowOutbox:
+            def next(self):
+                entered.set()
+                release.wait(3)
+
+        with NotifyDispatcher([]) as worker:
+            worker.bind_outbox(SlowOutbox())
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(worker._cv.acquire(timeout=0.5))
+                worker._cv.release()
+                self.assertFalse(worker.close(timeout=0, drop_pending=True))
+            finally:
+                release.set()
+            self.assertTrue(worker.close())
+
     def test_close_can_cancel_pending_messages_and_remaining_channels(self):
         entered, release = threading.Event(), threading.Event()
         sent = []

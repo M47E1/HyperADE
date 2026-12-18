@@ -6,7 +6,7 @@ Python 3.10+，只用标准库和工作区包，不需要安装依赖。下面�
 $env:PYTHONPATH = (@(
     "packages/hub-gateway", "packages/node-agent", "packages/protocol", "packages/mesh-auth",
     "packages/loopback-auth", "packages/artifact-sandbox", "packages/drop-v2",
-    "packages/notify", "packages/git-diff", "packages/git-ops", "packages/qr-svg", "packages/ops-dx",
+    "packages/notify", "packages/git-diff", "packages/git-ops", "packages/state-store", "packages/qr-svg", "packages/ops-dx",
     "packages/ephemeral-worker",
     "packages/adapters/base", "packages/adapters/acp", "packages/adapters/agy-acp",
     "packages/adapters/codex", "packages/adapters/claude-code", "packages/adapters/dsh", "packages/adapters/pi-rpc"

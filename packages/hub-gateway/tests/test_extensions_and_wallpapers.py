@@ -3,7 +3,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
@@ -271,9 +271,8 @@ def register_hub(ctx):
                 self.assertEqual(request(port, "GET", hub_ext + "ping")[0], 200)
 
     def test_mesh_online_follows_remote_stream_not_cached_adapters(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            hub = Gateway(data_dir=tmp, local_node=UnavailableNode())
-            self.addCleanup(hub.close)
+        with (tempfile.TemporaryDirectory() as tmp,
+              closing(Gateway(data_dir=tmp, local_node=UnavailableNode())) as hub):
             peer = {"id": "desk", "name": "Desk", "tailscale_ip": "100.64.0.4", "port": 18090,
                     "public_key": format_public_key(hub.public), "adapters": ["codex"], "drop_enabled": True}
             remote = RemoteNode(peer, hub.local_id, hub.seed)

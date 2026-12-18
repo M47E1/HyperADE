@@ -29,7 +29,7 @@ function Copy-CleanTree($Source, $Destination) {
     $null = New-Item -ItemType Directory -Path $Destination -Force
     foreach ($child in Get-ChildItem -LiteralPath $Source -Force) {
         if ($child.Name -match '^(tests|__pycache__|node_modules|data|\.git|\.venv|\.hyperade-private)$' -or
-            $child.Name -match '^((nodes|notify|peers|workspaces|setup)\.json|\.env(\..*)?|state_5\.sqlite.*)$|\.(py[co]|token|key|pem|pfx|part)$') { continue }
+            $child.Name -match '^((nodes|notify|peers|workspaces|setup)\.json|\.env(\..*)?|.*\.sqlite.*|state\.db.*)$|\.(py[co]|token|key|pem|pfx|part)$') { continue }
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked build input: $($child.FullName)" }
         $out = Join-Path $Destination $child.Name
         if ($child.PSIsContainer) { Copy-CleanTree $child.FullName $out }
@@ -50,7 +50,7 @@ function Copy-EmbeddedPython($Stage, $Zip) {
         }
         $python = Join-Path $Stage 'python'
         Expand-Archive -LiteralPath $Zip -DestinationPath $python
-        foreach ($file in 'python.exe', 'python312.zip', 'python312._pth', 'LICENSE.txt') {
+        foreach ($file in 'python.exe', 'python312.zip', 'python312._pth', 'LICENSE.txt', '_sqlite3.pyd', 'sqlite3.dll') {
             if (!(Test-Path -LiteralPath (Join-Path $python $file) -PathType Leaf)) { throw "Missing embedded Python file: $file" }
         }
         $paths = @(Get-Content -LiteralPath (Join-Path $python 'python312._pth') |
@@ -148,7 +148,8 @@ if (!$Standalone) {
     if ((Split-Path -Parent (Resolve-Path -LiteralPath $adapterStage).Path) -ne $stage) { throw 'Invalid adapter staging path.' }
     Remove-Item -LiteralPath $adapterStage -Recurse -Force
 }
-foreach ($entry in 'hyperade_hub_gateway/__main__.py', 'hyperade_ops_dx/launcher.py', 'hyperade_ops_dx/updater.py') {
+foreach ($entry in 'hyperade_hub_gateway/__main__.py', 'hyperade_ops_dx/launcher.py', 'hyperade_ops_dx/updater.py',
+                    'hyperade_state_store/__init__.py') {
     if (!(Test-Path -LiteralPath "$stage/hub/$entry" -PathType Leaf)) { throw "Missing bundled entry: $entry" }
 }
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')

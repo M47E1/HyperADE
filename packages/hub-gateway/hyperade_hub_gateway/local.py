@@ -109,11 +109,13 @@ class EmbeddedNode:
                 return path
         return None
 
-    def events(self, since):
+    def events(self, since, *, heartbeats=False):
         try:
             for event in self.app.stream_events(since_seq=since):
                 if event is not None:
                     yield event.to_dict()
+                elif heartbeats:
+                    yield {"type": "heartbeat"}
         except AdapterError as exc:
             if exc.code != "event_cursor_out_of_window":
                 raise

@@ -1,8 +1,11 @@
 """Private notification preferences and bounded event delivery."""
 
+import logging
 import os
 import re
 import secrets
+import sqlite3
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from pathlib import Path
 from threading import Lock
@@ -15,9 +18,11 @@ from hyperade_loopback_auth.fs import write_private
 from hyperade_notify import NotifyDispatcher, NotifyMessage
 from hyperade_notify.channels import NotifyDeliveryError, default_transport, format_request, redacted_config
 from hyperade_protocol import decode_json, encode_json
+from hyperade_state_store.events import Outbox
 
 from .assets import safe_read
 
+logger = logging.getLogger(__name__)
 NOTIFY_LIMIT = 64 << 10
 _FILENAME = "notify.json"
 _DEFAULT = dict(enabled=False, events=["turn.approval_required", "turn.completed", "turn.failed"],
@@ -114,6 +119,7 @@ class NotifyStore:
         self.root = Path(root).absolute()
         self._transport = default_transport if transport is None else transport
         self._lock, self._closed = Lock(), False
+        self._store = None
         try:
             path = self.root / _FILENAME
             path.lstat()
@@ -127,6 +133,18 @@ class NotifyStore:
         if len({row["id"] for row in cfg["channels"]}) != len(cfg["channels"]):
             raise ValueError("Duplicate notification channel IDs")
         self._state = cfg, self._dispatcher(cfg)
+
+    def bind_store(self, store):
+        with self._lock:
+            self._store = store
+            self._bind_outbox(*self._state)
+
+    def _bind_outbox(self, cfg, active):
+        if active is not None:
+            # Channel indices are meaningful only for this ordered subscription.
+            destinations = ",".join(row["id"] for row in cfg["channels"])
+            kind = "notify:" + destinations + ":" + ",".join(sorted(cfg["events"]))
+            active.bind_outbox(Outbox(self._store, kind, len(cfg["channels"])) if self._store else None)
 
     def _send(self, request, *, timeout):
         try:
@@ -181,17 +199,24 @@ class NotifyStore:
             if updated == cfg:
                 return self._public(cfg, old)
             active = self._dispatcher(updated)
+            outbox = old.outbox if old else None
             try:
                 self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                _save(self.root, updated)
-            except BaseException:
+                # Keep the old dispatcher live until both writes succeed. A
+                # failed preference save also rolls back removal of queued work.
+                with (self._store.transaction() if outbox else nullcontext()) as db:
+                    if outbox:
+                        outbox.discard(db)
+                    _save(self.root, updated)
+            except BaseException as exc:
                 if active is not None:
                     active.close(drop_pending=True)
+                if isinstance(exc, sqlite3.Error):
+                    raise AdapterError(503, "notify_unavailable", "Notification queue unavailable") from exc
                 raise
             if old is not None:
-                # Retire the old generation before exposing the new configuration.
-                # Even a prior settings-only rotation must not leave a draining worker behind.
                 old.close(timeout=0, drop_pending=True)
+            self._bind_outbox(updated, active)
             self._state = updated, active
         if old is not None:
             old.close(drop_pending=True)
@@ -233,10 +258,28 @@ class NotifyStore:
         if not active.enqueue(message):
             raise AdapterError(503, "notify_unavailable", "Notification queue unavailable")
 
+    @contextmanager
+    def subscription(self, event):
+        # Select and commit against the same subscription generation as update().
+        with self._lock:
+            cfg, active = self._state
+            subscriber = active if event.get("type") in cfg["events"] else None
+            yield subscriber
+            if subscriber and subscriber.outbox:
+                subscriber.wake()
+
     def dispatch_event(self, event):
-        cfg, active = self._state
-        if active is not None and cfg["enabled"] and event.get("type") in cfg["events"]:
-            active.enqueue(event)
+        with self.subscription(event) as active:
+            if active is None:
+                return
+            if active.outbox is None:
+                active.enqueue(event)
+                return
+            try:
+                with self._store.transaction() as db:
+                    active.outbox.put(db, event)
+            except sqlite3.Error:
+                logger.warning("Could not queue node lifecycle notification")
 
     def close(self):
         with self._lock:

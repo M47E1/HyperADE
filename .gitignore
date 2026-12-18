@@ -27,6 +27,7 @@ notify.json
 .env
 .env.*
 state_5.sqlite*
+state.db*
 data/
 /data-demo/
 /data-local/
