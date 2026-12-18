@@ -32,6 +32,7 @@ from hyperade_mesh_auth import (
     public_key_from_seed,
 )
 from hyperade_ops_dx.handoff import plan_cross_node_handoff
+from hyperade_ops_dx.second_look import run_second_look
 from hyperade_protocol import (
     ADAPTER_IDS,
     DEFAULT_ALLOWED_CIDRS,
@@ -83,6 +84,7 @@ WORKTREE_DELETE = re.compile(_NODE + f"({WORKTREE_DELETE_PATH})")
 OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
 OUTBOX_NOTIFY = re.compile(_NODE + r"/drop/outbox/([0-9a-f]{32})/notify")
 THREAD_EXPORT = re.compile(_NODE + r"/agents/[^/]+/threads/[^/]+/export")
+THREAD_SECOND_LOOK = re.compile(_NODE + r"/agents/([^/]+)/threads/([^/]+)/second-look")
 CHECKPOINT_ROUTE = re.compile(
     _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
     r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
@@ -1769,6 +1771,9 @@ class Gateway(SetupOnboarding):
                 self._mode_switching = False
                 self._switching_thread = None
                 self._mode_cv.notify_all()
+
+    def second_look(self, node_id, adapter_id, raw_tid, body, *, expected_epoch=None):
+        return run_second_look(self, node_id, adapter_id, raw_tid, body, expected_epoch=expected_epoch)
 
     @contextmanager
     def handoff_scope(self, node_id, adapter_id, *, expected_epoch=None):

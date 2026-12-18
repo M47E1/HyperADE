@@ -2,7 +2,7 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post } from '../api';
-import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
+import { createWorktree, downloadThread, readCheckpointDiff, type CreatedTree, type GitAction, type SecondLookResponse } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import type * as ExtensionsApi from '../extensionsApi';
@@ -29,6 +29,7 @@ import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { DiffSession } from './GitDiffModal';
 import type { HandoffSource } from '../handoffApi';
+import type { SecondLookSource } from './SecondLookModal';
 import { clampExtraPanes, isSplitDiffValid, maxSplitColumns, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
 import type { PaneLocalState, PaneRetryState, SplitDiffRequest } from './SplitAgentPane';
 import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
@@ -41,6 +42,7 @@ const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 const HandoffModal = lazy(() => import('./HandoffModal'));
+const SecondLookModal = lazy(() => import('./SecondLookModal'));
 const FanoutModal = lazy(() => import('./FanoutModal'));
 const SplitAgentPane = lazy(() => import('./SplitAgentPane'));
 const RaceBar = lazy(() => import('./SplitAgentPane').then(mod => ({ default: mod.RaceBar })));
@@ -79,16 +81,17 @@ const attachmentSize = (bytes: number) => bytes >= 2 ** 20 ? `${(bytes / 2 ** 20
 
 type RowProps = {
   target: AgentTarget; label: string; locale: string; preview: (url: string, label: string) => void;
-  openDiff?: (request: DiffRequest) => void;
+  openDiff?: (request: DiffRequest) => void; onSecondLook?: () => void;
 };
-const MessageRow = memo(({ message, target, label, preview, streaming = false, openDiff }: RowProps & {
+const MessageRow = memo(({ message, target, label, preview, streaming = false, openDiff, onSecondLook }: RowProps & {
   message: Message; streaming?: boolean;
 }) => <article data-role={message.role}>
   {message.role === 'assistant' && <Art family={target.adapter} expression={streaming ? 'focus' : undefined} className="msg-ava-pop"/>}
   <div class="msg-body"><span class="message-author">{message.role === 'user' ? t('you') : message.role === 'system' ? t('system') : label}</span>
     {message.role === 'assistant' || message.blocks?.length
       ? <MessageBlocks message={message} node={target.node} preview={preview} streaming={streaming} openDiff={openDiff}/>
-      : <div class="prose-line">{message.text}</div>}</div>
+      : <div class="prose-line">{message.text}</div>}
+    {onSecondLook && message.role === 'assistant' && !streaming && <div class="row wrap" style={{ marginTop: 6 }}><button type="button" class="war-mini-btn" onClick={onSecondLook}><Search size={12}/>{t('secondLookOpen')}</button></div>}</div>
 </article>);
 
 const EarlierMessages = memo(({ rows, ...props }: RowProps & { rows: Message[] }) =>
@@ -163,7 +166,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   sendingPanes, paneStatus, isPaneSending, isSplitPaneOffline, isSplitDiffCurrent, getPaneLocal, getPrimaryPaneId,
   onToggleIndex, onToggleSplit, onAddPane, onClosePrimary, onFocusPane, onUpdatePane, onClosePane,
   onPaneSending, onPaneLocal, onPaneStatus, onClearPaneRetry, onConsumePromoted, registerRetryClear,
-  onOpenHandoff, onOpenFanout, onOpenSplitDiff, onCloseSplitDiff, onClearPrimaryRace, onNotice }: {
+  onOpenHandoff, onOpenSecondLook, onOpenFanout, onOpenSplitDiff, onCloseSplitDiff, onClearPrimaryRace, onNotice }: {
   reviews: Map<string, DiffSession>;
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
   node: ReturnType<typeof getState>['nodes'][number];
@@ -201,6 +204,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   onConsumePromoted?: (seq: number) => void;
   registerRetryClear?: (fn: ((paneId: string, expected: PaneIdentity) => void) | undefined) => void;
   onOpenHandoff: (source: HandoffSource) => void;
+  onOpenSecondLook?: (source: SecondLookSource) => void;
   onOpenFanout: (context: { workspaceId: string; workspaceName?: string }) => void;
   onOpenSplitDiff: (req: SplitDiffRequest) => void;
   onCloseSplitDiff: () => void;
@@ -650,6 +654,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setPatch({ ...request, scope: diffScope });
     }, [diffScope, onCloseSplitDiff]) };
   const diffOpen = patch?.scope === diffScope;
+  const lastReply = !demo && thread && !blocked && onOpenSecondLook ? rows.reduce((n, m, i) => (m.role === 'assistant' && !(running && i === rows.length - 1) ? i : n), -1) : -1;
+  const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
     if (primaryRaceMeta && thread) {
@@ -1374,7 +1380,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>}
           <EarlierMessages key={key} rows={earlier} {...rowProps}/>
           {rows.map((message, index) => <MessageRow key={key + ':' + (earlier.length + index)} streaming={running && index === rows.length - 1}
-            message={message} {...rowProps}/>)}
+            message={message} {...rowProps} onSecondLook={index === lastReply ? openSecondLook : undefined}/>)}
           {thread && !demo && <TurnDiff key={key + ':diff'} target={target} thread={thread} event={live.checkpoint}
             seq={seq ?? (final && !running ? projected : undefined)} running={running} revision={live.revision}
             recovery={recovery} busy={busy === 'git'} disabled={gitDisabled} run={runGit} openDiff={rowProps.openDiff}
@@ -1653,6 +1659,7 @@ export default function CommanderView() {
   const [indexCollapsed, setIndexCollapsed] = useState(false);
   const [primaryRace, setPrimaryRace] = useState<{ key: string; meta: RaceMeta }>();
   const [handoffSource, setHandoffSource] = useState<HandoffSource>();
+  const [secondLookSource, setSecondLookSource] = useState<SecondLookSource>();
   const [fanoutContext, setFanoutContext] = useState<{ workspaceId: string; workspaceName?: string }>();
   const [splitDiff, setSplitDiff] = useState<SplitDiffRequest>();
   const [workspaceTick, setWorkspaceTick] = useState(0);
@@ -1699,7 +1706,7 @@ export default function CommanderView() {
     setExtraPanes([]);
     setFocusedPaneId('primary');
     setPrimaryRace(undefined);
-    setHandoffSource(undefined);
+    setHandoffSource(undefined); setSecondLookSource(undefined);
     setFanoutContext(undefined);
     splitDiffRef.current = undefined;
     setSplitDiff(undefined);
@@ -1980,6 +1987,15 @@ export default function CommanderView() {
     }
   }, [handleUpdatePane]);
 
+  const handleOpenSecondLook = useCallback((res: SecondLookResponse, mode: 'jump' | 'split') => {
+    setSecondLookSource(undefined);
+    const threadId = canonicalThread(getState(), { node: res.review_node_id, adapter: res.review_adapter_id }, res.review_thread_id);
+    if (mode !== 'split' || maxColsRef.current < 2) { setPrimaryRace(undefined); selectCommander({ node: res.review_node_id, adapter: res.review_adapter_id, workspace: '', thread: threadId }); return; }
+    const next: SplitPaneState = { paneId: 'pane-' + newId().slice(0, 12), nodeId: res.review_node_id, adapterId: res.review_adapter_id, threadId, workspaceId: '' };
+    setExtraPanes(prev => [...(prev.length + 1 < maxColsRef.current ? prev : prev.slice(0, Math.max(0, maxColsRef.current - 2))), next]);
+    setFocusedPaneId(next.paneId);
+  }, []);
+
   const handleFanoutLaunched = useCallback((panes: SplitPaneState[]) => {
     if (!panes.length) return;
     const latestState = getState();
@@ -2068,7 +2084,7 @@ export default function CommanderView() {
         onClosePrimary={handleClosePrimary} onFocusPane={setFocusedPaneId} onUpdatePane={handleUpdatePane}
         onClosePane={handleClosePane} onPaneSending={handlePaneSending} onPaneLocal={handlePaneLocal} onPaneStatus={handlePaneStatus}
         onClearPaneRetry={handleClearPaneRetry} onConsumePromoted={handleConsumePromoted} registerRetryClear={registerRetryClear}
-        onOpenHandoff={setHandoffSource} onOpenFanout={setFanoutContext}
+        onOpenHandoff={setHandoffSource} onOpenSecondLook={setSecondLookSource} onOpenFanout={setFanoutContext}
         onOpenSplitDiff={handleOpenSplitDiff} onCloseSplitDiff={closeSplitDiff} onClearPrimaryRace={clearPrimaryRace}
         onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
       : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
@@ -2079,6 +2095,8 @@ export default function CommanderView() {
     {agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
     {handoffSource && <Suspense fallback={null}><HandoffModal key={handoffSource.nodeId + ':' + handoffSource.adapterId + ':' + handoffSource.threadId}
       source={handoffSource} epoch={epoch} close={() => setHandoffSource(undefined)} onComplete={handleHandoffComplete}/></Suspense>}
+    {secondLookSource && <Suspense fallback={null}><SecondLookModal key={secondLookSource.nodeId + ':' + secondLookSource.adapterId + ':' + secondLookSource.threadId}
+      source={secondLookSource} epoch={epoch} canSplit={maxCols >= 2} close={() => setSecondLookSource(undefined)} onOpenReview={handleOpenSecondLook}/></Suspense>}
     {fanoutContext && <Suspense fallback={null}><FanoutModal sourceNodeId={selection.node}
       sourceWorkspaceId={fanoutContext.workspaceId || selection.workspace}
       sourceWorkspaceName={fanoutContext.workspaceName}

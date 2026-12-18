@@ -31,6 +31,7 @@ from hyperade_ephemeral_worker.worker import (
     API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, EXEC_REQUEST_LIMIT, endpoint_parts,
 )
 from hyperade_ops_dx.export_thread import export_thread
+from hyperade_ops_dx.second_look import SECOND_LOOK_LIMIT
 from hyperade_ops_dx.task_handoff import (
     HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HandoffError,
     MAX_HANDOFF_REQUEST_BYTES, decode_handoff_request,
@@ -49,7 +50,7 @@ from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, IN
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
 from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
-                      THREAD_EXPORT, WORKTREE_DELETE)
+                      THREAD_EXPORT, THREAD_SECOND_LOOK, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
@@ -85,7 +86,7 @@ def _request_path(raw):
         if "/" in segment:
             if not (i == 7 and parts[:3] == ["", "api", "nodes"] and parts[4] == "agents"
                     and parts[6] == "threads"
-                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"], ["export"]) or CHECKPOINT_ROUTE.fullmatch(raw))
+                    and (parts[8:] in ([], ["steer"], ["stop"], ["approve"], ["export"], ["second-look"]) or CHECKPOINT_ROUTE.fullmatch(raw))
                     and all(p not in ("", ".", "..") for p in segment.split("/"))):
                 raise ValueError("Encoded separator outside a thread ID")
             validate_node_id(parts[3])
@@ -543,6 +544,8 @@ class Handler(BaseHTTPRequestHandler):
             qt_body = exec_body = None
             deferred_body = (quick_tunnel or ephem_exec) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
+            sl_match = THREAD_SECOND_LOOK.fullmatch(url.path) if self.command == "POST" else None
+            sl_body = self._body(SECOND_LOOK_LIMIT) if sl_match else None
             peer = self._ingress(hub)
             made = MADE_ROUTE.fullmatch(path)
             if made and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()
@@ -567,7 +570,8 @@ class Handler(BaseHTTPRequestHandler):
                     if deferred_body:
                         self._drain_reject()
                     return self._deny(403, "local_setup_only")
-                if (path == "/api/browser/ticket" or path.startswith(("/api/ephemeral/", EPHEMERAL_API))
+                if (sl_body is not None or path == "/api/browser/ticket"
+                        or path.startswith(("/api/ephemeral/", EPHEMERAL_API))
                         or path in REVERSE_ROUTES or path == INVITE):
                     return self._deny(403, "ingress_denied")
                 access = srv.tunnel_access
@@ -759,7 +763,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  git_body=git_body, export_body=export_body, epoch=epoch,
+                                  git_body=git_body, export_body=export_body, sl_req=(sl_match, sl_body) if sl_match else None, epoch=epoch,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
                                   access_exp=access_exp, access_clock=access.clock if access is not None else None)
         except CursorReset:
@@ -820,7 +824,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(reply(result))
 
     def _dispatch(self, method, path, url, *, scoped=None, owner_on_loopback=False, local_desktop=False, git_body=None,
-                  export_body=None, access_exp=None, access_clock=None, epoch=None):
+                  export_body=None, sl_req=None, access_exp=None, access_clock=None, epoch=None):
         hub = self.server.gateway
         if self.command == "HEAD" and path.startswith("/api/") and path != "/api/health":
             return self._deny(405, "method_not_allowed")
@@ -979,6 +983,14 @@ class Handler(BaseHTTPRequestHandler):
                      if method != "GET" else nullcontext())
             with scope:
                 return self._send(hub.drop_clips(method, path[len(CLIPS) + 1:], payload))
+        if sl_req is not None:
+            if scoped is not None or hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer "):
+                return self._deny(403, "forbidden")
+            if url.query:
+                raise ValueError("Unexpected second-look query")
+            self._require_json()
+            match, raw = sl_req
+            return self._send(hub.second_look(match[1], match[2], match[3], raw, expected_epoch=epoch))
         if method == "POST" and path in _HANDOFF:
             if scoped is not None or hub.demo_mode:
                 return self._deny(403, "forbidden")

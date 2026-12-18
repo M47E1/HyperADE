@@ -60,3 +60,28 @@ export async function downloadThread(target: AgentTarget, thread: string, format
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export type ReadOnlyMode = 'enforced' | 'prompt_only';
+export interface SecondLookRequest {
+  target_node_id?: string;
+  target_adapter_id: string;
+  focus?: string;
+  include_diff?: boolean;
+  confirm_sensitive?: boolean;
+  confirm_target?: boolean;
+}
+export interface SecondLookResponse {
+  review_node_id: string;
+  review_adapter_id: string;
+  review_thread_id: string;
+  read_only_mode: ReadOnlyMode;
+  truncated: boolean;
+  warnings: string[];
+}
+export function requestSecondLook(target: AgentTarget, thread: string, req: SecondLookRequest, signal?: AbortSignal) {
+  return post<SecondLookResponse>(`${threadPath(target, thread)}/second-look`, {
+    ...req,
+    target_node_id: req.target_node_id?.trim() || undefined,
+    focus: req.focus?.trim() || undefined,
+  }, signal);
+}
