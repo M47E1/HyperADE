@@ -18,7 +18,8 @@ from .assets import THEME_LIMIT, THEME_TYPES, safe_read, upload_theme
 THEME_PREFIX = "/theme-custom/"
 PRESETS = ("dark", "light", "geek")
 _LEGACY = {"obsidian": "dark", "slate": "geek", "daylight": "light"}
-DEFAULT_THEME = {"preset": "dark", "locale": "auto", "sprite_enabled": True, "sprite_model": "codex",
+DEFAULT_THEME = {"preset": "dark", "locale": "auto", "start_tab": "auto",
+                 "sprite_enabled": True, "sprite_model": "codex",
                  "sprite_mood": "idle", "wallpaper_url": None,
                  "wallpapers": dict.fromkeys(PRESETS), "node_icons": {}, "agent_descriptions": {}}
 _CONFIG, _CONFIG_LIMIT = "config.json", 64 << 10
@@ -37,18 +38,20 @@ def _asset_url(value):
 
 
 def _normalize(patch):
-    if not isinstance(patch, dict) or patch.keys() - DEFAULT_THEME.keys():
+    if not isinstance(patch, dict) or patch.keys() - DEFAULT_THEME.keys() - {"minimal_ui"}:
         raise ValueError("Unknown theme preferences")
     patch = dict(patch)
     if isinstance(patch.get("preset"), str):
         preset = patch["preset"]
         patch["preset"] = _LEGACY.get(preset, preset)
-    for key, choices in (("preset", PRESETS), ("locale", ("auto", "en", "zh-CN")), ("sprite_model", ADAPTER_IDS),
-                         ("sprite_mood", ("idle", "focus", "happy"))):
+    for key, choices in (("preset", PRESETS), ("locale", ("auto", "en", "zh-CN")),
+                         ("start_tab", ("auto", "topology", "commander")),
+                         ("sprite_model", ADAPTER_IDS), ("sprite_mood", ("idle", "focus", "happy"))):
         if key in patch and patch[key] not in choices:
             raise ValueError("Invalid theme choice")
-    if "sprite_enabled" in patch and type(patch["sprite_enabled"]) is not bool:
-        raise ValueError("Expected sprite_enabled boolean")
+    for key in ("sprite_enabled", "minimal_ui"):
+        if key in patch and type(patch[key]) is not bool:
+            raise ValueError(f"Expected {key} boolean")
     wallpaper = patch.get("wallpaper_url")
     if wallpaper is not None and not _asset_url(wallpaper):
         raise ValueError("Expected a custom wallpaper URL")

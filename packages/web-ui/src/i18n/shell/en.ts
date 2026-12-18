@@ -1,4 +1,7 @@
 export default {
+  "commandPalette": "Command palette (Ctrl+K / ⌘K)",
+  "commandKey": "Ctrl+K",
+  "commandKeyMac": "⌘K",
   "unread": "{count} unread",
   "titlePending": "({pending} pending) HyperADE",
   "mainNav": "Main navigation",

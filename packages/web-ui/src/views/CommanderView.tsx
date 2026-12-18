@@ -1,7 +1,7 @@
 import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import { ApiError, errorText } from '../api';
+import { ApiError, errorText, post } from '../api';
 import { createWorktree, readCheckpointDiff, type CreatedTree, type GitAction } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
@@ -12,9 +12,10 @@ import { ExtensionHost } from '../extensions';
 import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
 import { SegmentedSwitch } from '../SegmentedSwitch';
 import { RefreshButton } from '../RefreshButton';
+import { useMedia } from '../kit';
 import '../ops.css';
 import '../replyReader.css';
-import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, threadKey, useStore } from '../state';
+import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy, getListRevision, getState, getThreadState, nodeIsOnline, observeThreadList, observedRunning, refreshThread, saveDetail, saveReceipt, selectCommander, setCommanderBusy, threadKey, useStore } from '../state';
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
@@ -23,6 +24,7 @@ import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { DiffSession } from './GitDiffModal';
 import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
+import UsageBadge from './UsageBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
@@ -150,13 +152,16 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const live = useStore(state => getThreadState(state, key));
   const knownRunning = useStore(state => observedRunning(state, key));
   const demo = useStore(state => state.demo);
+  const mesh = useStore(state => state.mesh);
+  const mobile = useMedia('(max-width:890px)');
   const extensions = useStore(state => state.extensions);
   const allThreads = useStore(state => state.threads);
   const pendingCount = useStore(state => state.pendingApprovals);
   const recovery = useStore(state => state.recovery);
   const listRevision = useStore(state => getListRevision(state, target));
   const [page, setPage] = useState<ThreadsPage>();
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaceList, setWorkspaces] = useState<Workspace[]>();
+  const workspaces = workspaceList ?? [];
   const [health, setHealth] = useState<AgentHealth>();
   const [catalog, setCatalog] = useState<ModelCatalog>();
   const [choice, setChoice] = useState(() => readChoice(modelKey(target)));
@@ -178,7 +183,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
-  const [busy, setBusy] = useState('');
+  const busyForTarget = (state = getState()) => getCommanderBusy(state, target);
+  const busy = useStore(busyForTarget);
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
@@ -189,9 +195,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [created, setCreated] = useState<CreatedTree & { thread?: string }>();
   const treeTask = useRef<{ id: string; source: string }>();
   const [treeNotice, setTreeNotice] = useState('');
-  const lock = useRef(false);
   const moreRead = useRef<AbortController>();
   const workspaceRead = useRef<AbortController>();
+  const refreshedAfterConnect = useRef(false);
   const batch = useRef<{ scope: string; abort: AbortController }>();
   const retryId = useRef<{ context: string; id: string; seq?: number }>();
   const projectDialog = useRef<HTMLDialogElement>(null);
@@ -329,9 +335,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
-    if (lock.current) return;
-    lock.current = true;
-    setBusy(kind);
+    if (busyForTarget()) return;
+    setCommanderBusy(epoch, target, kind);
     setActionError('');
     let end: (() => void) | undefined;
     try { end = beginWrite(epoch); await operation(); }
@@ -346,7 +351,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         }
       }
     }
-    finally { end?.(); lock.current = false; setBusy(''); }
+    finally { end?.(); setCommanderBusy(epoch, target); }
   }
 
   const wsName = (id?: string | null) => workspaces.find(w => w.id === id)?.name || '';
@@ -372,7 +377,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const canControl = running && !blocked && Boolean(live.detail);
   const choose = (next: string, ws = selection.workspace) => {
     setShowChat(true);
-    if (next !== thread || ws !== selection.workspace) selectCommander({ ...selection, workspace: ws, thread: next });
+    if (next !== thread || ws !== selection.workspace) selectCommander({ ...target, workspace: ws, thread: next });
   };
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const draftTree = !thread && !created?.thread ? created : undefined;
@@ -381,7 +386,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const activeWorkspaceId = thread
     ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || '')
     : draftTree?.workspace_id ?? source;
-  const activeWorkspace = draftTree?.workspace ?? workspaces.find(w => w.id === activeWorkspaceId);
+  // Codex can return a cwd before the workspace list supplies its registered ID.
+  const pathKey = (path: string) => /^[a-z]:[\\/]/i.test(path)
+    ? path.replaceAll('\\', '/').toLowerCase().replace(/\/$/, '') : path;
+  const activeWorkspace = draftTree?.workspace ?? workspaces.find(w => w.id === activeWorkspaceId)
+    ?? (target.adapter === 'codex' ? workspaces.find(w => w.path && pathKey(w.path) === pathKey(activeWorkspaceId)) : undefined);
   const activeWorkspaceName = activeWorkspace?.name;
   const [repo, retryRepo] = useRepository(target, demo ? '' : activeWorkspaceId, recovery, activeWorkspace?.path);
   const showIsolation = !demo && !thread && (!!draftTree || !repo || repo.git || !!repo.error);
@@ -399,6 +408,31 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const runGit: GitAction = (write, report) => {
     if (!gitDisabled && isCurrent()) void act('git', write, report);
   };
+
+  useEffect(() => {
+    // The first workspace read can precede Codex's project/list connection.
+    if (target.adapter !== 'codex' || !page || refreshedAfterConnect.current) return;
+    if (!workspaces.length || (thread && activeWorkspaceId && !workspaces.some(w => w.id === activeWorkspaceId))) {
+      refreshedAfterConnect.current = true;
+      refreshWorkspaces();
+    }
+  }, [page, workspaceList, thread, activeWorkspaceId]);
+
+  useEffect(() => {
+    const { intent } = selection;
+    if (!intent || getState().selection !== selection) return;
+    setShowChat(true);
+    if (intent === 'diff') {
+      if (activeWorkspaceId) rowProps.openDiff({});
+      else if (thread ? !live.detail && !detailError : !workspaceList && !workspaceError) return;
+      else setActionError(t('diffProject'));
+    } else if (intent === 'new') {
+      const focus = () => composer.current?.focus();
+      if (mobile) requestAnimationFrame(focus);
+      else focus();
+    }
+    selectCommander({ ...selection, intent: undefined });
+  }, [selection, activeWorkspaceId, live.detail, detailError, workspaceList, workspaceError]);
 
   useEffect(() => {
     const consume = () => {
@@ -449,7 +483,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   function newProject(form: HTMLFormElement) {
-    if (blocked || lock.current || !isCurrent()) return;
+    if (blocked || busyForTarget() || !isCurrent()) return;
     const values = new FormData(form);
     const name = String(values.get('name') ?? '');
     if (!name.trim()) { setProjectError(t('projectRequired')); return; }
@@ -459,15 +493,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       const workspace = await createWorkspace(target, { name, parent_id, git_init: values.has('gitInit') });
       if (!workspace?.id) throw new Error(t('projectAck'));
       if (!isCurrent()) return;
-      setWorkspaces(rows => [...rows.filter(row => row.id !== workspace.id), workspace]);
+      setWorkspaces((rows = []) => [...rows.filter(row => row.id !== workspace.id), workspace]);
       refreshWorkspaces();
       projectDialog.current?.close();
-      selectCommander({ ...selection, workspace: workspace.id, thread: '' });
+      selectCommander({ ...target, workspace: workspace.id, thread: '' });
     }, setProjectError);
   }
 
   async function addFiles(files: File[]) {
-    if (!files.length || !canAttach || lock.current || batch.current?.scope === scope || !isCurrent()) return;
+    if (!files.length || !canAttach || busyForTarget() || batch.current?.scope === scope || !isCurrent()) return;
     if (attachments.length + files.length > MAX_MEDIA_COUNT) { setMediaError(t('attachmentLimit')); return; }
     if (files.some(file => file.size > MAX_MEDIA_SIZE)) { setMediaError(t('mediaSize')); return; }
     const abort = new AbortController();
@@ -543,7 +577,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   }
 
   function fillPrompt(text: string) {
-    if (!isCurrent() || lock.current) return false;
+    if (!isCurrent() || busyForTarget()) return false;
     setDraft(old => old ? old + '\n\n' + text : text);
     requestAnimationFrame(() => { if (isCurrent()) composer.current?.focus(); });
     return true;
@@ -551,11 +585,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   async function openPrimary(workspace: string, prompt: string) {
     const dest = page?.threads.find(row => row.workspace_id === workspace && row.id !== thread);
-    if (!dest || lock.current || !isCurrent()) return false;
+    if (!dest || busyForTarget() || !isCurrent()) return false;
     try { await refreshThread(target, dest.id, epoch, AbortSignal.timeout(10_000)); }
     catch { return false; }
     const detail = getThreadState(getState(), threadKey(target, dest.id)).detail;
-    if (!isCurrent() || lock.current || detail?.workspace_id !== workspace) return false;
+    if (!isCurrent() || busyForTarget() || detail?.workspace_id !== workspace) return false;
     primaryReview.current = { workspace, thread: dest.id, prompt };
     choose(dest.id, workspace);
     return true;
@@ -588,6 +622,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <strong title={node.name + ' · ' + label}>{node.name} · {shortAdapter(target.adapter, agent?.display_name)}</strong>
           </div>
           <div class="cmd-quota">
+            <UsageBadge/>
             {!demo && <ExtensionHost kind="commander_hero_widget" nodeId={node.id} nodeKind={node.kind ?? 'host'} adapterId={target.adapter} extensions={extensions}/>}
             {isEphemeralNode(node) && <span class="cmd-ephem-badge">
               {node.compute?.vram_total_mb ? `${Math.round(((node.compute.vram_used_mb ?? 0) / node.compute.vram_total_mb) * 100)}% VRAM` : 'GPU'}
@@ -606,14 +641,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 {node.adapters.map(({ id, display_name }) => {
                   const name = shortAdapter(id, display_name);
                   return <button key={id} type="button" aria-pressed={id === target.adapter} title={name}
-                    onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                    onClick={() => { if (id !== target.adapter) selectCommander({ ...target, adapter: id, workspace: '', thread: '' }); }}>
                     <span>{name}</span>
                   </button>;
                 })}
               </SegmentedSwitch> : <div class="cmd-pill-strip is-engine" role="group" aria-label={t('engines')}>
                 {node.adapters.map(({ id, display_name, online }) => <button key={id} type="button"
                   data-online={online !== false} aria-pressed={id === target.adapter}
-                  onClick={() => { if (id !== target.adapter) selectCommander({ ...selection, adapter: id, workspace: '', thread: '' }); }}>
+                  onClick={() => { if (id !== target.adapter) selectCommander({ ...target, adapter: id, workspace: '', thread: '' }); }}>
                   <i aria-hidden="true"/>{shortAdapter(id, display_name)}
                 </button>)}
               </div>}
@@ -727,6 +762,20 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               if (!draftTree && isCurrent()) choose('', '');
               setTreeNotice(notice);
             }}/>}
+          {!mobile && mesh?.can_open_workspace && node.id === mesh.self?.id && activeWorkspace?.id &&
+            <select class="war-mini-btn" aria-label={t('openIn')} disabled={!!busy} value="" onChange={event => {
+              const target = event.currentTarget.value;
+              event.currentTarget.value = '';
+              void act('open', () => post('/api/local/open-workspace', { workspace_id: activeWorkspace.id, target }),
+                () => setActionError(t('openFailed')));
+            }}>
+              <option value="" disabled>{t('openIn')}</option>
+              <option value="vscode">{t('openCode')}</option>
+              <option value="cursor">{t('openCursor')}</option>
+              <option value="antigravity">{t('openAgy')}</option>
+              <option value="terminal">{t('openTerminal')}</option>
+              <option value="explorer">{t('openExplorer')}</option>
+            </select>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
           <span class="cmd-badge" data-online={!unavailable}>{unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}</span>
@@ -747,7 +796,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             {!thread && <label class="cmd-project">
               <FolderKanban size={16}/><span>{t('existingProject')}</span>
               <select aria-label={t('pickProject')} value={selection.workspace} disabled={Boolean(busy)}
-                onChange={e => selectCommander({ ...selection, workspace: e.currentTarget.value, thread: '' })}>
+                onChange={e => selectCommander({ ...target, workspace: e.currentTarget.value, thread: '' })}>
                 <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
                 {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
               </select>
@@ -852,7 +901,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </Suspense>}
     </div>
     <dialog ref={projectDialog} class="project-dialog" aria-labelledby="new-project-title"
-      onCancel={event => { if (lock.current) event.preventDefault(); }}>
+      onCancel={event => { if (busyForTarget()) event.preventDefault(); }}>
       <form ref={projectForm} class="stack" onSubmit={event => {
         event.preventDefault();
         newProject(event.currentTarget);

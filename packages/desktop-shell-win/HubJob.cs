@@ -13,7 +13,12 @@ internal sealed class HubJob : IDisposable
     {
         if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
         const int JobObjectExtendedLimitInformation = 9;
-        var limits = new ExtendedLimits { Basic = new BasicLimits { Flags = 0x2000 } }; // KILL_ON_JOB_CLOSE
+        // Only explicit breakaway launches escape; agent children stay in the job.
+        const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000, JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x0800;
+        var limits = new ExtendedLimits
+        {
+            Basic = new BasicLimits { Flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK }
+        };
         if (SetInformationJobObject(handle, JobObjectExtendedLimitInformation, ref limits, (uint)Marshal.SizeOf<ExtendedLimits>()))
             return;
         var error = new Win32Exception(Marshal.GetLastWin32Error());

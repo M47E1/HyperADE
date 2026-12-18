@@ -38,3 +38,27 @@ class ThemeLocaleTests(unittest.TestCase):
         self.config.write_text(json.dumps({"locale": "invalid"}), encoding="utf-8")
         with self.assertRaises(ValueError):
             ThemeStore(self.root).preferences()
+
+    def test_start_tab_defaults_and_round_trips_without_changing_other_choices(self):
+        self.config.write_text('{"preset":"slate","locale":"en","sprite_enabled":false,"minimal_ui":true}', encoding="utf-8")
+        store = ThemeStore(self.root)
+        before = store.preferences()
+        self.assertEqual(before["start_tab"], "auto")
+        self.assertTrue(before["minimal_ui"])
+        for choice in ("commander", "topology", "auto"):
+            saved = store.preferences({"start_tab": choice})
+            self.assertEqual(saved, before | {"start_tab": choice})
+            store.preferences({"locale": "en"})
+            store = ThemeStore(self.root)
+            self.assertEqual(store.preferences(), saved)
+
+    def test_invalid_start_tab_never_replaces_saved_preferences(self):
+        store = ThemeStore(self.root)
+        saved = store.preferences({"start_tab": "commander"})
+        for value in ("", "drop", "#topology", None, True, [], {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                store.preferences({"start_tab": value, "preset": "light"})
+        self.assertEqual(ThemeStore(self.root).preferences(), saved)
+        self.config.write_text('{"start_tab":"unknown"}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            ThemeStore(self.root).preferences()

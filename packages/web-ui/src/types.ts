@@ -131,6 +131,7 @@ export interface ComputeBindResponse {
 
 export interface MeshState {
   can_check_update?: boolean;
+  can_open_workspace?: boolean;
   local_setup?: boolean;
   self?: MeshPeer & MeshNode;
   peers?: (MeshPeer & MeshNode)[];
@@ -261,6 +262,7 @@ export const spriteUrl = (enabled: boolean, adapter: string, expression: Express
 export interface ThemeConfig {
   preset: Preset;
   locale: Locale;
+  start_tab: 'auto' | 'topology' | 'commander';
   sprite_enabled: boolean;
   sprite_model: SpriteModel;
   sprite_mood: SpriteMood;

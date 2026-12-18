@@ -38,7 +38,7 @@ from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
 from .extensions import node_extension_headers
 from .gateway import AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY, WORKTREE_DELETE
-from .local import EmbeddedNode, chunk_args, object_body
+from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
@@ -47,6 +47,7 @@ COOKIE = "hyperade_session"
 CLIPS = "/api/drop/clips"
 _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
 UPDATE = "/api/system/update/"
+OPEN_WORKSPACE = "/api/local/open-workspace"
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
@@ -384,6 +385,30 @@ class Handler(BaseHTTPRequestHandler):
         if self._one("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
             raise AdapterError(415, "unsupported_media", "Expected application/json")
 
+    def _open_workspace(self, body):
+        if self.command != "POST":
+            return self._deny(405, "method_not_allowed")
+        self._require_json()
+        data = object_body(body)
+        if (self.path != OPEN_WORKSPACE or data.keys() != {"workspace_id", "target"}
+                or not isinstance(data["workspace_id"], str) or data["target"] not in OPEN_TARGETS):
+            return self._deny(400, "invalid_request")
+        hub = self.server.gateway
+        with hub.lock:
+            local, floor = hub.local, hub.log.floor
+        path = local.workspace_path(data["workspace_id"]) if isinstance(local, EmbeddedNode) else None
+        # toggle_demo resets the event floor, including a round trip back to live.
+        with hub.lock:
+            if hub.demo_mode or hub.log.floor != floor:
+                raise AdapterError(403, "forbidden", "Mode changed")
+            if path is None:
+                raise AdapterError(404, "not_found", "Unknown local workspace")
+            try:
+                launch_workspace(data["target"], path)
+            except OSError as exc:
+                raise AdapterError(503, "launch_failed", "Unable to open workspace") from exc
+        return self._send(reply({"ok": True}))
+
     def _handle(self):
         srv, hub = self.server, self.server.gateway
         tunnel = getattr(srv, "tunnel_mode", False) is True
@@ -405,7 +430,10 @@ class Handler(BaseHTTPRequestHandler):
             # unread POST bytes can reset the socket before the client sees 403.
             git_action = GIT_ACTION_ROUTE.fullmatch(path)
             git_body = self._body(DEFAULT_MAX_JSON_BYTES) if git_action and self.command == "POST" else None
+            open_body = self._body(8192) if path == OPEN_WORKSPACE else None
             peer = self._ingress(hub)
+            if open_body is not None and (tunnel or peer is None or not self._primary_local(peer) or self._mobile()):
+                return self._deny(403, "forbidden")
             if peer is None:
                 return self._deny(403, "ingress_denied")
             if path.startswith(UPDATE):
@@ -473,6 +501,8 @@ class Handler(BaseHTTPRequestHandler):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
+            if open_body is not None:
+                return self._open_workspace(open_body)
             restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)
             if git_action and hub.demo_mode:
                 return self._deny(403, "git_actions_disabled_in_demo")
@@ -615,6 +645,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/mesh/state":
                 return self._send(reply(dict(hub.state(), local_setup=owner_on_loopback and not hub.demo_mode,
+                                             can_open_workspace=local_desktop and isinstance(hub.local, EmbeddedNode)
+                                             and not self._mobile(),
                                              can_check_update=local_desktop)))
             if path == "/api/extensions":
                 return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))

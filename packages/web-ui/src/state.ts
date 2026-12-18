@@ -10,7 +10,15 @@ import type {
   Checkpoint, ContentBlock, Thread, ThreadDetail, TurnMeta, TurnReceipt,
 } from './types';
 
-export const defaultTheme: ThemeConfig = { preset: 'dark', locale: 'auto', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
+export const defaultTheme: ThemeConfig = { preset: 'dark', locale: 'auto', start_tab: 'auto', sprite_enabled: !commercial, sprite_model: 'codex', sprite_mood: 'idle' };
+
+export interface ObservedTurn {
+  time: number;
+  openThread?: string;
+  seq?: number;
+  outcome?: 'done' | 'failed';
+  duration_ms?: number;
+}
 
 export interface LiveThread {
   detail?: ThreadDetail;
@@ -42,9 +50,9 @@ export function visibleMessages(history: Message[] | undefined, prompt: string |
 const emptyTurn = { messages: [], blocks: undefined, metrics: undefined, checkpoint: undefined, error: '' };
 const resetTurn = { ...emptyTurn, turn: undefined, prompt: undefined, request: undefined };
 const blankThread: LiveThread = { version: 0, revision: 0, ...emptyTurn, approvals: [], dismissed: [], artifacts: [] };
-export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string }
+export interface Selection { node: string; adapter: AdapterId | ''; workspace: string; thread: string; intent?: 'new' | 'diff' | 'chat' }
 const blankSelection: Selection = { node: '', adapter: '', workspace: '', thread: '' };
-type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
+export type KnownNode = Omit<MeshNode, 'adapters'> & { adapters: MeshAdapter[] };
 type RunningObservation = { running: boolean; readAt: number };
 
 interface State {
@@ -60,6 +68,7 @@ interface State {
   switching: boolean;
   epoch: number;
   writes: number;
+  commanderBusy: ReadonlyMap<string, string>;
   meshError: string;
   modeError: string;
   themeError: string;
@@ -68,6 +77,7 @@ interface State {
   dropNode: string;
   fleetSeats: FleetSeatsState;
   threads: ReadonlyMap<string, LiveThread>;
+  usage: ReadonlyMap<string, ObservedTurn>;
   pendingApprovals: number;
   threadLists: ReadonlyMap<string, number>;
   runningLists: ReadonlyMap<string, RunningObservation>;
@@ -78,10 +88,17 @@ function locationTab(): Tab {
   return tabFromHash(location.hash);
 }
 
+function modeState(epoch: number) {
+  return {
+    epoch, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
+    commanderBusy: new Map(), threads: new Map(), usage: new Map(), threadLists: new Map(), runningLists: new Map(),
+  };
+}
+
 let current: State = {
-  tab: locationTab(), nodes: [], extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting', demo: false, switching: false,
-  epoch: 0, writes: 0, meshError: '', modeError: '', themeError: '', theme: defaultTheme,
-  selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(), threads: new Map(), pendingApprovals: 0, threadLists: new Map(), runningLists: new Map(), recovery: 0,
+  ...modeState(0), tab: locationTab(), nodes: [], connection: 'connecting', demo: false, switching: false,
+  writes: 0, meshError: '', modeError: '', selection: blankSelection, dropNode: '', fleetSeats: loadFleetSeats(),
+  pendingApprovals: 0, recovery: 0,
 };
 const listeners = new Set<() => void>();
 export const subscribeState = (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; };
@@ -146,6 +163,15 @@ export function controlSelectedTurn(target: AgentTarget, id: string, action: 'st
   return controlTurn(target, id, action, text, detail.turn_seq ?? turnSeq);
 }
 export const selectCommander = (selection: Selection) => update({ selection });
+export const getCommanderBusy = (state: State, target: AgentTarget = state.selection) => state.commanderBusy.get(agentKey(target));
+export function setCommanderBusy(epoch: number, target: AgentTarget, kind?: string) {
+  if (epoch !== current.epoch) return;
+  const commanderBusy = new Map(current.commanderBusy);
+  const key = agentKey(target);
+  if (kind) commanderBusy.set(key, kind);
+  else commanderBusy.delete(key);
+  update({ commanderBusy });
+}
 export const selectDrop = (dropNode: string) => update({ dropNode });
 export function focusFleetNode(nodeId: string) {
   const next = pickFleetSeat(current.fleetSeats, nodeId, current.nodes);
@@ -217,9 +243,8 @@ function applyMesh(mesh: MeshState, requestedMode?: boolean, hubRtt?: number) {
   update({ mesh, nodes, demo, meshError: '', dropNode, fleetSeats, hubRtt,
     ...(removed.size ? { threads: new Map([...current.threads].filter(([key]) => !removed.has(selectionFromKey(key).node))),
       runningLists: new Map([...current.runningLists].filter(([key]) => !removed.has(selectionFromKey(key).node))) } : {}),
-    selection: { node: node?.id ?? '', adapter, workspace: valid ? selection.workspace : '', thread: valid ? selection.thread : '' },
-    ...(changed ? { epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(), theme: defaultTheme, themeError: '',
-      extensions: [], extensionsError: '', extensionsLoading: false, connection: 'connecting' } : {}),
+    selection: valid ? selection : { node: node?.id ?? '', adapter, workspace: '', thread: '' },
+    ...(changed ? { ...modeState(current.epoch + 1), connection: 'connecting' } : {}),
     ...(demo && current.tab.startsWith('ext/') ? { tab: 'topology' as const } : {}),
   });
 }
@@ -271,15 +296,22 @@ export async function refreshTheme(signal?: AbortSignal) {
   const read = ++themeRead;
   const active = () => read === themeRead && epoch === current.epoch && revision === themeWrite && !current.switching && !signal?.aborted;
   for (let attempt = 0; attempt < 2 && active(); attempt++) {
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal?.reason);
+    const timer = setTimeout(abort, 2000);
+    signal?.addEventListener('abort', abort);
     try {
-      const theme = await readTheme(signal);
+      const theme = await readTheme(controller.signal);
       if (active()) setTheme(theme);
       return;
     } catch (error) {
       if (!active()) return;
-      if (attempt) update({ themeError: errorText(error) });
-      else await new Promise(resolve => setTimeout(resolve, 500));
+      if (attempt) return update({ themeError: errorText(error) });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
     }
+    await new Promise(resolve => setTimeout(resolve, 500));
   }
 }
 
@@ -320,8 +352,7 @@ export async function changeDemo() {
     if (current.demo !== enabled) throw new Error(t('modeFailed'));
   } catch (error) {
     try { applyMesh(await readMesh()); }
-    catch { update({ mesh: undefined, nodes: [], epoch: current.epoch + 1, threads: new Map(), threadLists: new Map(), runningLists: new Map(),
-      theme: defaultTheme, extensions: [], extensionsError: '', extensionsLoading: false, hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
+    catch { update({ ...modeState(current.epoch + 1), mesh: undefined, nodes: [], hubRtt: undefined, selection: blankSelection, dropNode: '' }); }
     update({ modeError: errorText(error) });
   } finally {
     try { await recoverThreads(AbortSignal.timeout(10_000)); }
@@ -329,7 +360,7 @@ export async function changeDemo() {
   }
 }
 
-function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarget) {
+function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarget, usage = current.usage) {
   const threads = new Map(current.threads);
   for (const [key, thread] of rows) {
     threads.delete(key);
@@ -344,10 +375,10 @@ function putThreads(rows: Iterable<[string, LiveThread]>, listTarget?: AgentTarg
       if (threads.size <= 160) break;
     }
   }
-  if (!listTarget) { update({ threads }); return; }
+  if (!listTarget) { update({ threads, usage }); return; }
   const threadLists = new Map(current.threadLists);
   threadLists.set(agentKey(listTarget), getListRevision(current, listTarget) + 1);
-  update({ threads, threadLists });
+  update({ threads, threadLists, usage });
 }
 
 const putThread = (key: string, thread: LiveThread, listTarget?: AgentTarget) => putThreads([[key, thread]], listTarget);
@@ -392,13 +423,46 @@ function flushDeltas() {
 }
 
 const isText = (value: unknown): value is string => typeof value === 'string';
+const cancelled = (p: AgentEvent['payload']) =>
+  p.cancelled || ['interrupted', 'cancelled', 'canceled'].includes(String(p.status));
 function statusError(payload: AgentEvent['payload']) {
-  if (payload.cancelled || ['interrupted', 'cancelled', 'canceled'].includes(String(payload.status))) return '';
+  if (cancelled(payload)) return '';
   const value = payload.message ?? payload.error ?? payload.code;
   return isText(value) ? value : t('turnFailed');
 }
 
-function applyEvent({ type, payload: p }: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
+// Usage outlives the thread LRU. The Hub sequence identifies replays without a turn ID.
+function observeTurn({ type, payload: p, ts, seq }: AgentEvent, key: string, previous: LiveThread, turn?: string) {
+  if (!(type === 'turn.started' && turn) && type !== 'turn.completed' && type !== 'turn.failed') return current.usage;
+  const time = Date.parse(ts);
+  const cutoff = Date.now() - 7 * 86_400_000;
+  const usage = new Map(current.usage);
+  // A reconnect snapshot can already be idle when the terminal event replays.
+  let open: string | undefined;
+  for (const [id, row] of usage) {
+    if (row.time < cutoff) usage.delete(id);
+    else if (!turn && row.seq === seq) return usage;
+    else if (row.openThread === key) open = id;
+  }
+  if (!Number.isFinite(time) || time < cutoff) return usage;
+  const identity = (token: string | number) => JSON.stringify([key, token]);
+  const id = (!turn && open) || identity(turn ?? seq);
+  const row: ObservedTurn = { time, openThread: key, ...usage.get(id) };
+  if (type !== 'turn.started') {
+    row.openThread = undefined;
+    if (!turn) row.seq = seq;
+    const ms = ((p.meta ?? p.metrics ?? p) as TurnMeta).duration_ms
+      ?? (previous.turn && id === identity(previous.turn) ? previous.metrics?.duration_ms : undefined);
+    if (typeof ms === 'number') row.duration_ms = ms;
+    if (!cancelled(p) && p.status !== 'stopped') row.outcome = type === 'turn.completed' ? 'done' : 'failed';
+  }
+  usage.set(id, row);
+  if (usage.size > 4096) usage.delete(usage.keys().next().value!);
+  return usage;
+}
+
+function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
+  const { type, payload: p } = event;
   const turn = isText(p.turn_id) ? p.turn_id : undefined;
   if (frameEvents.includes(type)) {
     const row = getThreadState(current, key);
@@ -453,6 +517,7 @@ function applyEvent({ type, payload: p }: AgentEvent, replay: boolean, target: A
     }
   }
   const next: LiveThread = { ...previous, version: ++version };
+  const usage = observeTurn(event, isText(alias) ? threadKey(target, alias) : key, previous, turn);
   let refreshList = false;
   switch (type) {
     case 'thread.updated':
@@ -491,7 +556,7 @@ function applyEvent({ type, payload: p }: AgentEvent, replay: boolean, target: A
       refreshList = true;
       break;
   }
-  putThread(key, next, refreshList ? target : undefined);
+  putThreads([[key, next]], refreshList ? target : undefined, usage);
 }
 
 async function recoverThreads(signal: AbortSignal, continuous = false) {

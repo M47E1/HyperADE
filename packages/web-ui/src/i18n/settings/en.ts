@@ -1,4 +1,6 @@
 export default {
+  "startTab": "Start page",
+  "autoHome": "Auto (Commander for a single node)",
   "imageType": "Select a PNG, JPEG or WebP image.",
   "desktop": "Desktop app",
   "shortcut": "Desktop shortcut",

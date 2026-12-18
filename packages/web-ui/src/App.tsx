@@ -32,6 +32,7 @@ const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComput
 const ColabModal = lazy(() => withScope('modals', import('./views/ColabModal')));
 const PairModal = lazy(() => withScope('modals', import('./views/PairModal')));
 const HubConnection = lazy(() => import('./views/HubConnection'));
+const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
 
 export interface SetupActions {
   onAddCompute: () => void;
@@ -92,8 +93,14 @@ export function navLayout(slots: readonly NavSlot[], compact: boolean) {
     : ['topology', 'commander', ...slots, 'drop'] as const;
 }
 
+export function homeHash(hash: string, start: ThemeConfig['start_tab'], nodeCount: number) {
+  if (hash && hash !== '#') return hash;
+  return start === 'commander' || (start === 'auto' && nodeCount === 1) ? '#commander' : '#topology';
+}
+
 export default function App() {
   const mobile = useMedia('(max-width:890px)');
+  const showShortcut = useMedia(native ? '(min-width:1240px)' : '(min-width:1120px)');
   const tab = useStore(state => state.tab);
   const theme = useStore(state => state.theme);
   const [locale, setLanguage] = useState(language);
@@ -117,6 +124,8 @@ export default function App() {
   const waiting = useStore(waitingElsewhere);
   const [themeBusy, setThemeBusy] = useState(false);
   const [themeError, setThemeError] = useState('');
+  const [opening, setOpening] = useState(!location.hash || location.hash === '#');
+  const [palette, setPalette] = useState(false);
   const [addMenu, setAddMenu] = useState(false);
   const addMenuRef = useRef<HTMLDivElement>(null);
   const addTrigger = useRef<HTMLButtonElement>(null);
@@ -148,7 +157,11 @@ export default function App() {
     };
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || document.querySelector('dialog[open]')) return;
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ',') {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setAddMenu(false);
+        setPalette(true);
+      } else if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ',') {
         event.preventDefault();
         openSettings();
       } else if (event.key === 'Escape' && addMenu) {
@@ -177,27 +190,32 @@ export default function App() {
     finally { setThemeBusy(false); }
   }
 
+  function syncRoute() {
+    const { nodes, theme, demo } = getState();
+    const hash = location.hash;
+    const next = hash === '#mesh' || (demo && hash.startsWith('#ext/'))
+      ? '#topology' : homeHash(hash, theme.start_tab, nodes.length);
+    if (hash !== next) history.replaceState(history.state, '', next);
+    syncTab();
+    setOpening(false);
+  }
+
   useEffect(() => {
     const abort = new AbortController();
     const refresh = () => {
       void refreshMesh(abort.signal);
       if (getState().themeError) void refreshTheme(abort.signal);
     };
-    const sync = () => {
-      if (!location.hash || location.hash === '#mesh' || (getState().demo && location.hash.startsWith('#ext/'))) {
-        history.replaceState(history.state, '', '#topology');
-      }
-      syncTab();
-    };
-    sync(); refresh();
+    if (!opening) syncRoute();
+    refresh();
     const timer = setInterval(refresh, 20_000);
     const wake = () => { if (!getState().mesh || getState().themeError) refresh(); };
     const visible = () => { if (document.visibilityState === 'visible') wake(); };
-    addEventListener('hashchange', sync);
+    addEventListener('hashchange', syncRoute);
     window.addEventListener('online', wake);
     document.addEventListener('visibilitychange', visible);
     return () => {
-      abort.abort(); clearInterval(timer); removeEventListener('hashchange', sync);
+      abort.abort(); clearInterval(timer); removeEventListener('hashchange', syncRoute);
       window.removeEventListener('online', wake); document.removeEventListener('visibilitychange', visible);
     };
   }, []);
@@ -205,14 +223,17 @@ export default function App() {
     if (!ready || switching) return;
     const abort = new AbortController();
     const close = connectEvents(epoch);
-    void refreshTheme(abort.signal);
+    void refreshTheme(abort.signal).then(() => { if (!abort.signal.aborted) syncRoute(); });
     if (!demo) void refreshExtensions(abort.signal);
     return () => { abort.abort(); close(); };
   }, [ready, switching, epoch, demo]);
   useEffect(() => {
-    if (!demo || !location.hash.startsWith('#ext/')) return;
-    history.replaceState(history.state, '', '#topology');
-    syncTab();
+    if (!opening) return;
+    const fallback = setTimeout(syncRoute, 2000);
+    return () => clearTimeout(fallback);
+  }, [opening]);
+  useEffect(() => {
+    if (demo && location.hash.startsWith('#ext/')) syncRoute();
   }, [demo]);
   useEffect(() => {
     if (connection !== 'live' || !getState().extensionsError) return;
@@ -282,6 +303,10 @@ export default function App() {
       <a class="brand" href="#topology"><img src="/pick.svg" alt=""/><b>Hyper <span>ADE</span></b><small>v0.5.0</small></a>
       {!mobile && nav()}
       <div class="top-right">
+        {showShortcut && <button type="button" class="chip" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
+          title={t('commandPalette')} aria-label={t('commandPalette')} onClick={() => setPalette(true)}>
+          {t(navigator.platform.startsWith('Mac') ? 'commandKeyMac' : 'commandKey')}
+        </button>}
         {canAdd && <div class="add-menu-wrap" ref={addMenuRef}>
           <button ref={addTrigger} type="button" class="primary"
             aria-expanded={addMenu} aria-controls={addMenu ? 'shell-add-menu' : undefined}
@@ -310,13 +335,17 @@ export default function App() {
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice}</Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
-        {switching ? <Notice>{t('switching')}</Notice> : <ViewBoundary key={`${tab}:${epoch}`}>
+        {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
           {Active ? <Suspense fallback={<Notice>{t('loading', { page: t(routes[tab as CoreTab].label) })}</Notice>}><Active {...setupActions}/></Suspense>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
             : <Notice>{t('tabUnavailable')}<a href="#topology">{t('backMap')}</a></Notice>}
         </ViewBoundary>}
     </main>
     {mobile && nav(true)}
+    {palette && !switching && <Suspense fallback={null}>
+      <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
+        setup={canAdd ? setupActions : undefined} slots={navSlots}/>
+    </Suspense>}
     {canAdd && <Suspense fallback={null}>
       {!onboarded && <OnboardingModal open={!dialog} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}

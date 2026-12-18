@@ -1,4 +1,7 @@
 export default {
+  "commandPalette": "命令面板（Ctrl+K / ⌘K）",
+  "commandKey": "Ctrl+K",
+  "commandKeyMac": "⌘K",
   "unread": "{count} 条未读",
   "titlePending": "({pending} 待审批) HyperADE",
   "mainNav": "主页面",

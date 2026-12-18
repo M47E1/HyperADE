@@ -101,6 +101,12 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           <option value="en">{t('english')}</option>
           <option value="zh-CN">{t('chinese')}</option>
         </select></label>
+        <label class="field"><span>{t('startTab')}</span><select disabled={disabled} value={theme.start_tab}
+          onChange={event => save({ start_tab: event.currentTarget.value as ThemeConfig['start_tab'] })}>
+          <option value="auto">{t('autoHome')}</option>
+          <option value="topology">{t('topology')}</option>
+          <option value="commander">{t('commander')}</option>
+        </select></label>
         {error && <Notice error>{error}</Notice>}
         <p class="muted">{demo ? t('demoSession') : ready ? t('gatewayConnected') : t('gatewayWaiting')}</p>
         <div class="row wrap">

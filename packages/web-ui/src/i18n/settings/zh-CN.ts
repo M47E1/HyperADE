@@ -1,4 +1,6 @@
 export default {
+  "startTab": "启动首页",
+  "autoHome": "自动（单节点时打开总指挥）",
   "imageType": "请选择 PNG、JPEG 或 WebP 图片。",
   "desktop": "桌面客户端",
   "shortcut": "桌面快捷方式",
