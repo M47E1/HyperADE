@@ -40,6 +40,8 @@ def ndjson(row):
 class MockProcess:
     """Binary subprocess pipes plus a thread that runs the scripted CLI."""
 
+    HOLD_AFTER_EOF = object()
+
     def __init__(self, session, *, frames=None, hold=False, stubborn=False, code=0, noise=b""):
         read_in, write_in = os.pipe()
         read_out, write_out = os.pipe()
@@ -69,6 +71,10 @@ class MockProcess:
                     err.write(noise)
                     err.flush()
                     for row in (frames[:-1] if hold else frames):
+                        if row is self.HOLD_AFTER_EOF:
+                            out.close()
+                            self.release.wait(10)
+                            break
                         out.write(row if isinstance(row, bytes) else ndjson(row))
                         out.flush()
                     if hold:
@@ -101,7 +107,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
     def make_adapter(self):
         return self.make_fixture()[0]
 
-    def make_fixture(self, *, permission_mode=None, remap_session=False, **script):
+    def make_fixture(self, *, permission_mode=None, remap_session=False, exit_timeout=5.0, **script):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -117,7 +123,7 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         executable = root / "mock-claude.exe"
         executable.touch()
         executable.chmod(0o700)
-        adapter = ClaudeCodeAdapter(cli_path=executable, projects_dir=root / "projects",
+        adapter = ClaudeCodeAdapter(cli_path=executable, projects_dir=root / "projects", exit_timeout=exit_timeout,
                                     default_cwd=root, spawn=spawn, permission_mode=permission_mode)
         self.addCleanup(adapter.close)
         return adapter, root, calls
@@ -399,17 +405,37 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(adapter.get_thread(initial)["id"], events[-1].thread_id)
 
     def test_malformed_delta_does_not_displace_partial_block(self):
-        def frames(sid):
-            return [stream(sid, "content_block_delta", index=1, delta={"type": "text_delta", "text": "Hel"}),
-                    stream(sid, "content_block_delta", index=[], delta={"type": "text_delta", "text": "noise"}),
-                    stream(sid, "content_block_delta", index=0, delta=[]),
-                    assistant(sid, "m", "Hello world"), result(sid)]
+        noise = {"type": "text_delta", "text": "noise"}
+        for bad in (
+            dict(kind="content_block_delta", index=[], delta=noise),
+            dict(kind="content_block_delta", index=False, delta=noise),
+            dict(kind="content_block_delta", index=-1, delta=noise),
+            dict(kind="content_block_delta", index=0, delta=[]),
+            dict(kind="content_block_delta", index=0, delta={"type": "text_delta", "text": None}),
+            dict(kind="content_block_start", index=0, content_block={"type": "thinking", "thinking": 1}),
+            dict(kind="content_block_delta", index=0, content_block=noise),
+            dict(kind="content_block_start", index=0, delta=noise),
+            dict(kind="message_start", message=[]),
+            dict(kind="message_start", message={"id": None}),
+            dict(kind="message_start", message={"id": ""}),
+        ):
+            with self.subTest(event=bad):
+                adapter, _, _ = self.make_fixture(frames=lambda sid: [
+                    stream(sid, "content_block_delta", index=1, delta={"type": "text_delta", "text": "Hel"}),
+                    stream(sid, **bad), assistant(sid, "m", "Hello world"), result(sid)])
+                adapter.start_turn(TurnRequest("go"))
+                events = self.events_through(adapter, "turn.completed")
+                blocks = [e.payload["block"]["text"] for e in events if e.type == "turn.block"]
+                self.assertEqual(blocks, ["Hel", "lo world"])
+                self.assertEqual(events[-1].payload["text"], "Hello world")
 
-        adapter, _, _ = self.make_fixture(frames=frames)
+    def test_message_start_without_id_resets_partial_text(self):
+        adapter, _, _ = self.make_fixture(frames=lambda sid: [
+            stream(sid, "content_block_delta", index=0, delta={"type": "text_delta", "text": "A"}),
+            stream(sid, "message_start", message={}),
+            assistant(sid, "next", "B"), result(sid)])
         adapter.start_turn(TurnRequest("go"))
-        events = self.events_through(adapter, "turn.completed")
-        self.assertEqual([e.payload["block"]["text"] for e in events if e.type == "turn.block"], ["Hel", "lo world"])
-        self.assertEqual(events[-1].payload["text"], "Hello world")
+        self.assertEqual(self.events_through(adapter, "turn.completed")[-1].payload["text"], "AB")
 
     def test_thinking_tools_and_read_only_transcript_agree(self):
         thought = {"type": "thinking", "thinking": "checking", "signature": "hidden-signature"}
@@ -561,6 +587,34 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual([e.payload["block"]["status"] for e in events if e.type == "turn.block"], ["running", "error"])
         adapter.start_turn(TurnRequest("retry", thread_id=initial))
         self.assertEqual(calls[1][0][-2:], ["--resume", canonical])
+
+    def test_stdout_eof_terminates_live_child_and_releases_remapped_session(self):
+        def frames(sid):
+            if calls:
+                return [result(sid)]
+            return [{"type": "system", "subtype": "init", "session_id": sid},
+                    {"type": "tool_use", "id": "pending", "name": "Read"}, MockProcess.HOLD_AFTER_EOF]
+
+        adapter, _, calls = self.make_fixture(remap_session=True, exit_timeout=0.05, frames=frames)
+        initial = adapter.start_turn(TurnRequest("go"))["thread_id"]
+        child = calls[0][2]
+        self.assertTrue(child.exited.wait(2))
+        self.assertEqual(child.prompt, b"go")
+        self.assertEqual(child.wait_timeouts[0], 0.05)
+        self.assertTrue(child.stdout.closed and child.terminated)
+        events = self.events_through(adapter, "turn.failed")
+        canonical = events[-1].thread_id
+        self.assertNotEqual(initial, canonical)
+        self.assertEqual(events[-1].payload["error"], "Claude Code stream interrupted")
+        self.assertFalse(events[-1].payload["cancelled"])
+        self.assertEqual([e.payload["block"]["status"] for e in events if e.type == "turn.block"], ["running", "error"])
+        self.assertFalse(adapter.get_thread(initial)["running"])
+        retry = adapter.start_turn(TurnRequest("retry", thread_id=initial))
+        self.assertEqual(retry["thread_id"], canonical)
+        self.assertEqual(calls[1][0][-2:], ["--resume", canonical])
+        events = self.events_through(adapter, "turn.completed")
+        self.assertEqual([e.type for e in events if e.type in ("turn.failed", "turn.completed")],
+                         ["turn.failed", "turn.completed"])
 
     def test_exit_zero_without_result(self):
         adapter, _, _ = self.make_fixture(frames=lambda sid: [assistant(sid, "m", "via exit")])

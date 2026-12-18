@@ -35,12 +35,12 @@ class ClaudeCodeAdapter:
     id, display_name = "claude-code", "Claude Code"
     capabilities = {"steer": True, "approvals": False, "media": True, "models": True, "workspaces": True}
     def __init__(self, *, node_id="local", cli_path=None, projects_dir=None, default_cwd=None,
-                 spawn=None, permission_mode=None):
+                 spawn=None, permission_mode=None, exit_timeout=5.0):
         self._explicit_cli = cli_path
         self._cli, self._system = self._find_cli(), Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
         self._default = os.path.abspath(default_cwd or os.getcwd())
         self._disk = Projection(projects_dir if projects_dir is not None else Path.home() / ".claude/projects")
-        self._permission, self._spawn = permission_mode, spawn or sp.Popen
+        self._permission, self._spawn, self._exit_timeout = permission_mode, spawn or sp.Popen, exit_timeout
         self._hub, self._ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self._lock, self._submit, self._active, self._aliases = Lock(), Lock(), {}, {}
         self._recent, self._closed, self._created = {}, False, WorkspaceCatalog(workspace)
@@ -200,24 +200,24 @@ class ClaudeCodeAdapter:
         event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
             subtype, index = event.get("type"), event.get("index", 0)
-            if subtype == "message_start":
+            if (subtype == "message_start" and isinstance(msg := event.get("message"), dict)
+                    and ("id" not in msg or isinstance(msg["id"], str) and msg["id"])):
                 run.partial.clear()
-                run.block, run.message_id = None, obj(event.get("message")).get("id")
-            block = obj(event.get("content_block") or event.get("delta"))
-            if (subtype not in ("content_block_start", "content_block_delta")
-                    or type(index) is not int or index < 0 or not isinstance(block.get("type"), str)):
+                run.block, run.message_id = None, msg.get("id")
+            if subtype not in ("content_block_start", "content_block_delta") or type(index) is not int or index < 0:
                 return
+            block = obj(event.get("content_block" if subtype == "content_block_start" else "delta"))
+            if not isinstance(block.get("type"), str): return
+            field = block["type"].removesuffix("_delta")
+            if field in ("text", "thinking") and not isinstance(block.get(field), str): return
             run.block, content = index, [block]
-        elif kind in ("assistant", "user"):
-            content = parts(message.get("content"))
         elif kind == "result" and not row.get("is_error") and not run.reply:
             content = parts(row.get("result"))
         else:
-            content = [row]
+            content = parts(message.get("content")) if kind in ("assistant", "user") else [row]
         match = not row.get("parent_tool_use_id") and (not run.message_id or message.get("id") in (run.message_id, None))
         separator = ""
-        start = run.block if len(content) == 1 and type(run.block) is int else 0
-        for index, part in enumerate(content, start):
+        for index, part in enumerate(content, (run.block or 0) if len(content) == 1 else 0):
             name = part.get("type")
             if name not in ("text", "text_delta", "thinking", "thinking_delta"):
                 run.blocks.tool_part(part, row)
@@ -247,11 +247,11 @@ class ClaudeCodeAdapter:
             if row.get("type") == "result" and row.get("is_error"):
                 error = "Claude Code reported a turn error"
         try:
-            code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive)
+            code, failed = stream_prompt(child, prompt, LINE_LIMIT, receive, exit_timeout=self._exit_timeout)
             error = error or (f"Claude Code exited with status {code}" if code else None)
             if failed:
                 error = error or "Could not send prompt to Claude Code"
-        except (OSError, ValueError):
+        except (OSError, ValueError, sp.TimeoutExpired):
             error = "Claude Code stream interrupted"
             if not run.cancelled:
                 terminate_process(child, 2)

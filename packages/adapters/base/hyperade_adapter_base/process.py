@@ -40,8 +40,8 @@ def bounded_lines(pipe, limit):
                 pass
 
 
-def stream_prompt(child, prompt, limit, receive):
-    """Pump all three pipes concurrently so a CLI can stream before it finishes reading."""
+def stream_prompt(child, prompt, limit, receive, *, exit_timeout=None):
+    """Pump all three pipes concurrently; exit_timeout applies only after stdout EOF."""
     input_failed = Event()
 
     def write():
@@ -65,7 +65,7 @@ def stream_prompt(child, prompt, limit, receive):
     with child.stdout:
         for raw in bounded_lines(child.stdout, limit):
             receive(raw)
-    code = child.wait()
+    code = child.wait() if exit_timeout is None else child.wait(timeout=exit_timeout)
     writer.join(0.2)
     return code, input_failed.is_set()
 
