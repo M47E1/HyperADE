@@ -5,11 +5,13 @@ Zero-dependency HyperADE demo module that queries a local or self-hosted HTTP(S)
 ## Features
 
 - **Nav tab** (`Local RAG` / `RAG`) with a query box, result limit selector, and snippet list.
-- **Context provider** (`@rag` -> `POST context`) normalizing upstream `items`, `results`, `documents`, or `data` lists into `{"items": [{"title", "source", "snippet"}]}` capped at 28 KiB UTF-8 so Hub redaction stays within the 32 KiB limit.
+- **Context provider** (`@rag` -> `POST context`) normalizing upstream `items`, `results`, `documents`, or `data` lists into `{"items": [{"title", "source", "snippet"}]}` capped at 28 KiB decoded UTF-8 both before and after redaction so Hub stays within the 32 KiB limit.
 - **No startup network calls**: requests happen only when you click Search or invoke `@rag`.
 - **Safe HTTP handling**: HTTP(S) only, no embedded URL credentials, automatic redirects blocked, proxy environment ignored, 1 MiB response cap, bounded timeout (1-60s), and literal `api_key` masking.
 
-## Configuration (`#settings/extensions`)
+## Configuration
+
+Configure via `POST /api/extensions/local-rag/config` (or `#settings/extensions` once the Extensions Hub UI is enabled; see `AGENT_SETUP.md`).
 
 | Key | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |

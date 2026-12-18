@@ -1,4 +1,5 @@
 const SYNC_EVENT = "hm-openai-compute-updated";
+let globalSyncSeq = 0;
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -9,6 +10,10 @@ function el(tag, className, text) {
 
 export function mount(slot, container, api) {
   let disposed = false;
+  let configured = false;
+  let reqSeq = 0;
+  let activeProbeSeq = 0;
+  let lastSyncSeq = 0;
   const kind = typeof slot === "string" ? slot : slot?.kind;
   const compact = kind === "topology_node_card";
   const maxChips = compact ? 6 : 16;
@@ -27,10 +32,12 @@ export function mount(slot, container, api) {
   const chips = el("div", "hm-oai-chips");
   const hint = el("div", "hm-oai-hint");
   hint.hidden = true;
-  hint.append(el("span", "", "Set base_url in "));
+  hint.append(el("span", "", "Set base_url via "));
   const link = el("a", "hm-oai-link", "Settings -> Extensions");
   link.href = "#settings/extensions";
-  hint.append(link, el("span", "", "."));
+  hint.append(link, el("span", "", " (when available) or "));
+  hint.append(el("code", "", "POST /api/extensions/openai-compute/config"));
+  hint.append(el("span", "", "."));
 
   root.append(head, meta, chips, hint);
   container.replaceChildren(root);
@@ -38,7 +45,7 @@ export function mount(slot, container, api) {
   function render(data) {
     if (!data || typeof data !== "object") return;
     if (data.label) title.textContent = data.label;
-    const configured = Boolean(data.configured);
+    configured = Boolean(data.configured);
     hint.hidden = configured;
     probeBtn.disabled = !configured;
 
@@ -83,12 +90,20 @@ export function mount(slot, container, api) {
     if (typeof api.notifyLayout === "function") api.notifyLayout();
   }
 
+  function broadcast(data) {
+    const syncSeq = ++globalSyncSeq;
+    lastSyncSeq = syncSeq;
+    window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: { seq: syncSeq, data } }));
+  }
+
   async function loadCached() {
+    const seq = ++reqSeq;
     try {
       const data = await api.fetchExt("models");
-      if (!disposed) render(data);
+      if (disposed || seq !== reqSeq) return;
+      render(data);
     } catch {
-      if (!disposed) {
+      if (!disposed && seq === reqSeq) {
         badge.textContent = "Error";
         badge.dataset.tone = "bad";
         meta.textContent = "Could not read cached model status.";
@@ -97,6 +112,8 @@ export function mount(slot, container, api) {
   }
 
   probeBtn.addEventListener("click", async () => {
+    const seq = ++reqSeq;
+    const probeSeq = ++activeProbeSeq;
     probeBtn.disabled = true;
     badge.textContent = "Probing...";
     badge.dataset.tone = "muted";
@@ -106,30 +123,39 @@ export function mount(slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       render(data);
-      window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: data }));
+      broadcast(data);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       if (err && err.data && typeof err.data === "object") {
         render(err.data);
-        window.dispatchEvent(new CustomEvent(SYNC_EVENT, { detail: err.data }));
+        broadcast(err.data);
       } else {
         await loadCached();
       }
     } finally {
-      if (!disposed && hint.hidden) probeBtn.disabled = false;
+      if (!disposed && probeSeq === activeProbeSeq) probeBtn.disabled = !configured;
     }
   });
 
   const onSync = (event) => {
-    if (!disposed && event.detail) render(event.detail);
+    if (disposed) return;
+    const detail = event?.detail;
+    if (!detail || typeof detail !== "object") return;
+    const seq = detail.seq;
+    if (typeof seq !== "number" || !Number.isFinite(seq) || seq <= lastSyncSeq) return;
+    lastSyncSeq = seq;
+    reqSeq += 1;
+    render(detail.data);
   };
   window.addEventListener(SYNC_EVENT, onSync);
 
   void loadCached();
   return () => {
     disposed = true;
+    reqSeq += 1;
+    activeProbeSeq += 1;
     window.removeEventListener(SYNC_EVENT, onSync);
     container.replaceChildren();
   };

@@ -1,6 +1,7 @@
 """Hub backend for the Webhook Inbox demo module (HMAC-SHA256 verified)."""
 
 from collections import deque
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -14,7 +15,8 @@ _MAX_BODY_BYTES = 64 << 10
 _MAX_PREVIEW_BYTES = 2 << 10
 _MAX_REQ_BYTES = 16 << 10
 _RING_CAP = 100
-_SIG_RE = re.compile(r"^sha256=([0-9a-fA-F]{64})$")
+_SIG_RE = re.compile(r"^sha256=([0-9a-fA-F]{64})\Z")
+_SIG_HEADERS = ("x-hub-signature-256", "x-webhook-signature-256")
 
 
 def _reject_constant(token):
@@ -27,19 +29,30 @@ def _clamp_max_events(value):
     return _RING_CAP
 
 
+def _redact_secret(text, secret):
+    if not secret or not text:
+        return text
+    variants = {
+        secret,
+        json.dumps(secret, ensure_ascii=True)[1:-1],
+        json.dumps(secret, ensure_ascii=False)[1:-1],
+    }
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        text = text.replace(variant, "[REDACTED]")
+    return text
+
+
 def _clean_text(value, limit, secret):
     if not isinstance(value, str):
         return ""
     text = value.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
-    if secret:
-        text = text.replace(secret, "[REDACTED]")
+    text = _redact_secret(text, secret)
     return " ".join(text.split())[:limit]
 
 
 def _trunc_utf8(text, limit, secret):
     cleaned = text.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
-    if secret:
-        cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _redact_secret(cleaned, secret)
     raw = cleaned.encode("utf-8")
     if len(raw) <= limit:
         return cleaned
@@ -47,18 +60,33 @@ def _trunc_utf8(text, limit, secret):
 
 
 def _verify_signature(headers, raw_body, secret):
-    hub_sig = headers.get("x-hub-signature-256")
-    hook_sig = headers.get("x-webhook-signature-256")
-    if hub_sig and hook_sig and hub_sig != hook_sig:
+    if not isinstance(headers, Mapping):
         return False
-    supplied = hub_sig or hook_sig or ""
-    if not isinstance(supplied, str):
+    found = {}
+    for key, value in headers.items():
+        if not isinstance(key, str):
+            continue
+        lk = key.lower()
+        if lk in _SIG_HEADERS:
+            if lk in found:
+                return False
+            found[lk] = value
+    present = [found[name] for name in _SIG_HEADERS if name in found]
+    if not present:
         return False
-    match = _SIG_RE.fullmatch(supplied.strip())
-    if match is None:
+    digests = []
+    for supplied in present:
+        if (not isinstance(supplied, str) or not supplied or supplied != supplied.strip()
+                or any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F for c in supplied)):
+            return False
+        match = _SIG_RE.fullmatch(supplied)
+        if match is None:
+            return False
+        digests.append(match.group(1).lower())
+    if len(digests) == 2 and not hmac.compare_digest(digests[0], digests[1]):
         return False
     expected = hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(match.group(1).lower(), expected)
+    return hmac.compare_digest(digests[0], expected)
 
 
 def _summarize(headers, raw_body, secret):
@@ -162,6 +190,8 @@ def register_hub(ctx):
         }
         cap = _clamp_max_events(cfg.get("max_events"))
         with lock:
+            if closed:
+                return 503, {"error": "extension_closed"}
             ring.append(entry)
             while len(ring) > cap:
                 ring.popleft()

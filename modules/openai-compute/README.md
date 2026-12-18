@@ -8,7 +8,9 @@ Zero-dependency module that probes an OpenAI-compatible `/models` endpoint (such
 - **On-demand probing**: never calls external endpoints on startup or page load; `GET models` returns cached state and `POST probe` queries `<base_url>/models`.
 - **Safe HTTP handling**: HTTP(S) only, no embedded credentials, redirects disabled, 1 MiB response cap, up to 200 model IDs, bounded timeout (1-60s), and literal `api_key` masking.
 
-## Configuration (`#settings/extensions`)
+## Configuration
+
+Configure via `POST /api/extensions/openai-compute/config` (or `#settings/extensions` once the Extensions Hub UI is enabled; see `AGENT_SETUP.md`).
 
 | Key | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |

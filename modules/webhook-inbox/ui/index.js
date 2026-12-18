@@ -7,6 +7,7 @@ function el(tag, className, text) {
 
 function mountPill(container, api) {
   let disposed = false;
+  let reqSeq = 0;
   const pill = el("span", "hm-hook-header-pill");
   const label = el("span", "", "Hooks");
   const count = el("b", "hm-hook-header-count", "0");
@@ -14,15 +15,16 @@ function mountPill(container, api) {
   container.replaceChildren(pill);
 
   async function refresh() {
+    const seq = ++reqSeq;
     try {
       const data = await api.fetchExt("badge");
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       const n = Number(data?.unread ?? data?.count ?? 0);
       const safe = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
       count.textContent = String(safe);
       pill.dataset.active = safe > 0 ? "1" : "0";
     } catch {
-      if (!disposed) pill.dataset.active = "0";
+      if (!disposed && seq === reqSeq) pill.dataset.active = "0";
     }
   }
 
@@ -31,6 +33,7 @@ function mountPill(container, api) {
   void refresh();
   return () => {
     disposed = true;
+    reqSeq += 1;
     window.removeEventListener("hyperade-badge-refresh", onRefresh);
     container.replaceChildren();
   };
@@ -43,6 +46,12 @@ export function mount(slot, container, api) {
   }
 
   let disposed = false;
+  let reqSeq = 0;
+  let renderSeq = 0;
+  let readAllOpSeq = 0;
+  let clearOpSeq = 0;
+  let currentUnread = 0;
+  let currentEventCount = 0;
   const root = el("section", "hm-hook");
   const head = el("header", "hm-hook-head");
   const titleWrap = el("div", "hm-hook-title");
@@ -63,10 +72,12 @@ export function mount(slot, container, api) {
   warn.hidden = true;
   warn.append(el("span", "", "Webhook ingestion is disabled until "));
   warn.append(el("code", "", "signing_secret"));
-  warn.append(el("span", "", " is set in "));
+  warn.append(el("span", "", " is set via "));
   const link = el("a", "hm-hook-link", "Settings -> Extensions");
   link.href = "#settings/extensions";
-  warn.append(link, el("span", "", "."));
+  warn.append(link, el("span", "", " (when available) or "));
+  warn.append(el("code", "", "POST /api/extensions/webhook-inbox/config"));
+  warn.append(el("span", "", "."));
 
   const note = el("p", "hm-hook-note", "Endpoint: POST /api/ext/webhook-inbox/ingest (requires Hub auth and X-Webhook-Signature-256: sha256=<hex>).");
   const empty = el("p", "hm-hook-empty", "No webhook events received yet.");
@@ -77,14 +88,17 @@ export function mount(slot, container, api) {
 
   function setUnread(n) {
     const safe = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    currentUnread = safe;
     unreadPill.textContent = `${safe} unread`;
     unreadPill.dataset.active = safe > 0 ? "1" : "0";
     readAllBtn.disabled = safe === 0;
   }
 
   function render(data) {
+    const myRender = ++renderSeq;
     const configured = Boolean(data?.configured);
     const events = Array.isArray(data?.events) ? data.events : [];
+    currentEventCount = events.length;
     warn.hidden = configured;
     setUnread(data?.unread ?? 0);
     clearBtn.disabled = events.length === 0;
@@ -112,6 +126,7 @@ export function mount(slot, container, api) {
         const btn = el("button", "hm-hook-mark", "Mark read");
         btn.type = "button";
         btn.addEventListener("click", async () => {
+          const seq = ++reqSeq;
           btn.disabled = true;
           try {
             const res = await api.fetchExt("read", {
@@ -119,15 +134,15 @@ export function mount(slot, container, api) {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ id: ev.id }),
             });
-            if (disposed) return;
+            if (disposed || myRender !== renderSeq) return;
             card.dataset.read = "1";
             btn.remove();
             const badge = tags.querySelector(".hm-hook-badge");
             if (badge) badge.remove();
-            setUnread(res?.unread ?? 0);
+            if (seq === reqSeq) setUnread(res?.unread ?? 0);
             api.notifyBadges();
           } catch {
-            if (!disposed) btn.disabled = false;
+            if (!disposed && myRender === renderSeq) btn.disabled = false;
           }
         });
         foot.append(btn);
@@ -139,19 +154,26 @@ export function mount(slot, container, api) {
   }
 
   async function load(notify = false) {
+    const seq = ++reqSeq;
     try {
       const data = await api.fetchExt("events");
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
+      empty.textContent = "No webhook events received yet.";
       render(data);
       if (notify) api.notifyBadges();
     } catch {
-      if (!disposed) empty.textContent = "Could not load webhook events.";
+      if (!disposed && seq === reqSeq) {
+        empty.hidden = currentEventCount > 0;
+        empty.textContent = "Could not load webhook events.";
+      }
     }
   }
 
   refreshBtn.addEventListener("click", () => void load(true));
 
   readAllBtn.addEventListener("click", async () => {
+    const seq = ++reqSeq;
+    const opSeq = ++readAllOpSeq;
     readAllBtn.disabled = true;
     try {
       await api.fetchExt("read", {
@@ -159,13 +181,18 @@ export function mount(slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ all: true }),
       });
-      if (!disposed) await load(true);
+      if (disposed || seq !== reqSeq) return;
+      await load(true);
     } catch {
-      if (!disposed) readAllBtn.disabled = false;
+      // Handled in finally using the latest unread count.
+    } finally {
+      if (!disposed && opSeq === readAllOpSeq) readAllBtn.disabled = currentUnread === 0;
     }
   });
 
   clearBtn.addEventListener("click", async () => {
+    const seq = ++reqSeq;
+    const opSeq = ++clearOpSeq;
     clearBtn.disabled = true;
     try {
       await api.fetchExt("clear", {
@@ -173,15 +200,22 @@ export function mount(slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (!disposed) await load(true);
+      if (disposed || seq !== reqSeq) return;
+      await load(true);
     } catch {
-      if (!disposed) clearBtn.disabled = false;
+      // Handled in finally using the latest event count.
+    } finally {
+      if (!disposed && opSeq === clearOpSeq) clearBtn.disabled = currentEventCount === 0;
     }
   });
 
   void load(false);
   return () => {
     disposed = true;
+    reqSeq += 1;
+    renderSeq += 1;
+    readAllOpSeq += 1;
+    clearOpSeq += 1;
     container.replaceChildren();
   };
 }

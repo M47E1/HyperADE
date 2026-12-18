@@ -13,15 +13,32 @@ _DEFAULT_TIMEOUT = 8.0
 _DEFAULT_PATH = "/health"
 _DEFAULT_HEADER = "Authorization"
 _DEFAULT_PREFIX = "Bearer "
-_HEADER_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$")
+_HEADER_RE = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}\Z")
 _FORBIDDEN_HEADERS = frozenset({
     "host", "connection", "keep-alive", "proxy-connection", "proxy-authenticate",
     "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
-    "content-length", "content-type", "accept", "accept-encoding", "user-agent",
-    "cookie", "origin", "referer", "forwarded", "x-forwarded-for",
-    "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+    "content-length", "content-type", "content-encoding", "content-language",
+    "content-location", "content-md5", "content-range", "content-disposition",
+    "accept", "accept-charset", "accept-encoding", "accept-language",
+    "user-agent", "cookie", "set-cookie", "origin", "referer", "referrer",
+    "forwarded", "via", "x-real-ip", "x-original-url", "x-rewrite-url",
+    "true-client-ip", "cf-connecting-ip", "cf-access-jwt-assertion",
+    "cf-access-authenticated-user-email", "date", "expect", "from",
+    "max-forwards", "range", "if-match", "if-none-match", "if-modified-since",
+    "if-unmodified-since", "if-range", "upgrade-insecure-requests",
 })
-_ENCODED_TRAVERSAL_RE = re.compile(r"%(?:2e|2f|5c|00|0d|0a)", re.IGNORECASE)
+_FORBIDDEN_HEADER_PREFIXES = ("x-forwarded-", "x-hyperade-", "proxy-", "sec-")
+_PCT_INVALID_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_ENCODED_BAD_RE = re.compile(r"%(?:25|2e|2f|5c|00|0d|0a)", re.IGNORECASE)
+_JSON_ESC_RE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["\\/bfnrt])')
+_JSON_ESC_MAP = {
+    '\\"': '"', "\\\\": "\\", "\\/": "/", "\\b": "\b",
+    "\\f": "\f", "\\n": "\n", "\\r": "\r", "\\t": "\t",
+}
+
+
+def _has_ctrl(value):
+    return any(ord(c) <= 0x1F or 0x7F <= ord(c) <= 0x9F for c in value)
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -37,7 +54,7 @@ def _validate_base_url(raw):
     if not isinstance(raw, str):
         return None
     url = raw.strip().rstrip("/")
-    if not url or len(url) > 2048 or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in url):
+    if not url or len(url) > 2048 or "?" in url or "#" in url or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in url):
         return None
     try:
         parts = urlparse.urlsplit(url)
@@ -64,43 +81,54 @@ def _format_host(parts):
 
 
 def _validate_path(raw):
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or _has_ctrl(raw):
         return None
-    path = raw.strip()
-    if (not path or len(path) > 1024 or not path.startswith("/") or path.startswith("//")
-            or "\\" in path or "#" in path
-            or any(ord(c) <= 32 or ord(c) >= 127 for c in path)):
+    if (len(raw) > 1024 or not raw.startswith("/") or raw.startswith("//")
+            or "\\" in raw or "#" in raw
+            or any(ord(c) <= 32 or ord(c) >= 127 for c in raw)):
         return None
-    path_only, _, _query = path.partition("?")
-    if _ENCODED_TRAVERSAL_RE.search(path_only):
+    if _PCT_INVALID_RE.search(raw) or _ENCODED_BAD_RE.search(raw):
         return None
-    for seg in path_only.split("/"):
-        if seg in (".", ".."):
-            return None
-    decoded = urlparse.unquote(path_only)
-    if "\\" in decoded or any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+    path_only, _, query = raw.partition("?")
+    if any(seg in (".", "..") for seg in path_only.split("/")):
         return None
-    if any(seg in (".", "..") for seg in decoded.split("/")):
+    try:
+        decoded_path = urlparse.unquote(path_only, errors="strict")
+        decoded_query = urlparse.unquote(query, errors="strict") if query else ""
+    except UnicodeDecodeError:
         return None
-    return path
+    if ("\\" in decoded_path or "#" in decoded_path or decoded_path.startswith("//")
+            or _has_ctrl(decoded_path)
+            or any(seg in (".", "..") for seg in decoded_path.split("/"))):
+        return None
+    if "\\" in decoded_query or _has_ctrl(decoded_query):
+        return None
+    return raw
 
 
 def _validate_auth(cfg):
     raw_key = cfg.get("api_key")
-    if not isinstance(raw_key, str) or not raw_key:
+    if raw_key is None or raw_key == "":
         return None, None, ""
-    if any(ord(c) < 32 or ord(c) == 127 for c in raw_key):
+    if (not isinstance(raw_key, str) or raw_key != raw_key.strip()
+            or _has_ctrl(raw_key) or any(ord(c) > 0xFF for c in raw_key)):
         return None, None, "invalid_api_key"
     header = cfg.get("auth_header", _DEFAULT_HEADER)
-    if not isinstance(header, str):
+    if not isinstance(header, str) or not header or header != header.strip() or _has_ctrl(header):
         return None, None, "invalid_auth_header"
-    header = header.strip()
-    if not _HEADER_RE.fullmatch(header) or header.lower() in _FORBIDDEN_HEADERS:
+    lower = header.lower()
+    if (not _HEADER_RE.fullmatch(header)
+            or lower in _FORBIDDEN_HEADERS
+            or lower.startswith(_FORBIDDEN_HEADER_PREFIXES)):
         return None, None, "invalid_auth_header"
     prefix = cfg.get("auth_prefix", _DEFAULT_PREFIX)
-    if not isinstance(prefix, str) or len(prefix) > 64 or any(ord(c) < 32 or ord(c) == 127 for c in prefix):
+    if (not isinstance(prefix, str) or len(prefix) > 64 or prefix.startswith(" ")
+            or _has_ctrl(prefix) or any(ord(c) > 0xFF for c in prefix)):
         return None, None, "invalid_auth_prefix"
-    return header, f"{prefix}{raw_key}", ""
+    value = f"{prefix}{raw_key}"
+    if value != value.strip() or _has_ctrl(value):
+        return None, None, "invalid_api_key"
+    return header, value, ""
 
 
 def _clamp_timeout(value):
@@ -126,11 +154,127 @@ def _read_limited(stream, limit, deadline):
     return bytes(buf), truncated
 
 
-def _preview(raw, secret):
-    text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
-    if secret:
-        text = text.replace(secret, "[REDACTED]")
+def _redact_plain(text, secret):
+    if not secret or not text:
+        return text
+    variants = {
+        secret,
+        json.dumps(secret, ensure_ascii=True)[1:-1],
+        json.dumps(secret, ensure_ascii=False)[1:-1],
+        urlparse.quote(secret, safe=""),
+        urlparse.quote_plus(secret),
+        secret.replace("/", "\\/"),
+    }
+    for variant in sorted((v for v in variants if v), key=len, reverse=True):
+        text = text.replace(variant, "[REDACTED]")
     return text
+
+
+def _decode_json_escapes(text):
+    def _sub(match):
+        tok = match.group(0)
+        if tok.startswith("\\u"):
+            return chr(int(tok[2:], 16))
+        return _JSON_ESC_MAP[tok]
+
+    return _JSON_ESC_RE.sub(_sub, text).encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
+def _redact_text(text, secret):
+    if not secret or not text:
+        return text
+    out = _redact_plain(text, secret)
+    if "\\" in out:
+        decoded = _decode_json_escapes(out)
+        if secret in decoded:
+            out = _redact_plain(decoded, secret)
+    return out
+
+
+def _redact_json_value(value, secret):
+    def _clean_str(item):
+        safe = item.encode("utf-8", errors="replace").decode("utf-8")
+        return _redact_plain(safe, secret) if secret else safe
+
+    if isinstance(value, str):
+        return _clean_str(value)
+    if not isinstance(value, (dict, list)):
+        return value
+    root = {} if isinstance(value, dict) else []
+    stack = [(value, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, dict):
+            for k, v in src.items():
+                nk = _clean_str(k) if isinstance(k, str) else k
+                if isinstance(v, str):
+                    dst[nk] = _clean_str(v)
+                elif isinstance(v, dict):
+                    child = {}
+                    dst[nk] = child
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst[nk] = child
+                    stack.append((v, child))
+                else:
+                    dst[nk] = v
+        else:
+            for v in src:
+                if isinstance(v, str):
+                    dst.append(_clean_str(v))
+                elif isinstance(v, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst.append(child)
+                    stack.append((v, child))
+                else:
+                    dst.append(v)
+    return root
+
+
+def _trunc_utf8(text, limit):
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= limit:
+        return encoded.decode("utf-8"), False
+    return encoded[:limit].decode("utf-8", errors="ignore"), True
+
+
+def _clean_content_type(raw_header, secret):
+    raw = (raw_header or "").split(";", 1)[0].strip()
+    raw = "".join(c for c in raw if ord(c) >= 0x20 and not (0x7F <= ord(c) <= 0x9F))
+    lower = raw.lower()
+    if secret:
+        lower_secret = secret.lower()
+        lower = _redact_plain(lower, lower_secret)
+        if "%" in lower:
+            unquoted = urlparse.unquote(lower, errors="replace").lower()
+            if lower_secret in unquoted:
+                lower = _redact_plain(unquoted, lower_secret)
+    return lower[:256]
+
+
+def _preview(raw, secret, was_truncated):
+    text = raw.replace(b"\x00", b"").decode("utf-8", errors="replace")
+    if not was_truncated:
+        try:
+            parsed = json.loads(text, parse_constant=_reject_constant)
+        except (ValueError, RecursionError):
+            parsed = None
+            is_json = False
+        else:
+            is_json = True
+        if is_json:
+            cleaned = _redact_json_value(parsed, secret)
+            formatted = json.dumps(cleaned, ensure_ascii=False, indent=2, allow_nan=False)
+            formatted = _redact_plain(formatted, secret)
+            return _trunc_utf8(formatted, _MAX_RESP_BYTES)
+    redacted = _redact_text(text, secret)
+    clipped, clipped_trunc = _trunc_utf8(redacted, _MAX_RESP_BYTES)
+    return clipped, was_truncated or clipped_trunc
 
 
 def register_hub(ctx):
@@ -187,11 +331,11 @@ def register_hub(ctx):
         base_url, parts = valid
         target = base_url + path
         target_parts = urlparse.urlsplit(target)
-        if target_parts.scheme != parts.scheme or target_parts.netloc != parts.netloc:
+        if target_parts.scheme != parts.scheme or target_parts.netloc != parts.netloc or target_parts.fragment or "#" in target:
             return 400, {"error": "invalid_path", "message": "Resolved path changed target host."}
         auth_header, auth_value, auth_err = _validate_auth(cfg)
         if auth_err:
-            return 400, {"error": auth_err, "message": "Configured auth_header or auth_prefix is not allowed."}
+            return 400, {"error": auth_err, "message": "Configured auth_header, auth_prefix, or api_key is not allowed."}
         secret = cfg.get("api_key") if isinstance(cfg.get("api_key"), str) else ""
         headers = {
             "Accept": "application/json, text/plain;q=0.9, */*;q=0.5",
@@ -206,12 +350,12 @@ def register_hub(ctx):
         deadline = time.monotonic() + timeout
         try:
             with opener.open(upstream_req, timeout=timeout) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                ctype = _clean_content_type(resp.headers.get("Content-Type"), secret)
                 body_bytes, truncated = _read_limited(resp, _MAX_RESP_BYTES, deadline)
                 status = resp.status
         except urlerror.HTTPError as exc:
             code = exc.code
-            ctype = (exc.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() if exc.headers else ""
+            ctype = _clean_content_type(exc.headers.get("Content-Type"), secret) if exc.headers else ""
             try:
                 if 300 <= code < 400:
                     return 502, {
@@ -227,7 +371,7 @@ def register_hub(ctx):
                 body_bytes, truncated = b"", False
             finally:
                 exc.close()
-            text = _preview(body_bytes, secret)
+            text, truncated = _preview(body_bytes, secret, truncated)
             if truncated:
                 text += "\n... [truncated at 256 KiB]"
             return 200, {"status": code, "ok": False, "content_type": ctype, "body": text}
@@ -235,7 +379,7 @@ def register_hub(ctx):
             return 502, {"error": "upstream_timeout", "message": "Upstream API request timed out."}
         except (urlerror.URLError, HTTPException, OSError):
             return 502, {"error": "upstream_unreachable", "message": "Could not reach configured API endpoint."}
-        text = _preview(body_bytes, secret)
+        text, truncated = _preview(body_bytes, secret, truncated)
         if truncated:
             text += "\n... [truncated at 256 KiB]"
         return 200, {"status": status, "ok": 200 <= status < 300, "content_type": ctype, "body": text}

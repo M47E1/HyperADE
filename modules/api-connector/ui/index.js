@@ -5,20 +5,14 @@ function el(tag, className, text) {
   return node;
 }
 
-function formatBody(body, contentType) {
-  if (typeof body !== "string" || !body) return "(empty response)";
-  if (contentType && contentType.includes("json")) {
-    try {
-      return JSON.stringify(JSON.parse(body), null, 2);
-    } catch {
-      return body;
-    }
-  }
-  return body;
+function formatBody(body) {
+  return typeof body === "string" && body ? body : "(empty response)";
 }
 
 export function mount(_slot, container, api) {
   let disposed = false;
+  let infoSeq = 0;
+  let reqSeq = 0;
 
   const root = el("section", "hm-api");
   const head = el("header", "hm-api-head");
@@ -31,12 +25,14 @@ export function mount(_slot, container, api) {
   hint.append(el("code", "", "base_url"));
   hint.append(el("span", "", " (and optional "));
   hint.append(el("code", "", "api_key"));
-  hint.append(el("span", "", ") in "));
+  hint.append(el("span", "", ") via "));
   const link = el("a", "hm-api-link", "Settings -> Extensions");
   link.href = "#settings/extensions";
-  hint.append(link, el("span", "", ". See "));
+  hint.append(link, el("span", "", " (when available) or "));
+  hint.append(el("code", "", "POST /api/extensions/api-connector/config"));
+  hint.append(el("span", "", ". See "));
   hint.append(el("code", "", "AGENT_SETUP.md"));
-  hint.append(el("span", "", " to customize this starter."));
+  hint.append(el("span", "", "."));
 
   const form = el("form", "hm-api-form");
   const row = el("div", "hm-api-row");
@@ -88,9 +84,10 @@ export function mount(_slot, container, api) {
   });
 
   async function loadInfo() {
+    const seq = ++infoSeq;
     try {
       const data = await api.fetchExt("info");
-      if (disposed) return;
+      if (disposed || seq !== infoSeq) return;
       const configured = Boolean(data?.configured);
       hint.hidden = configured;
       hostPill.textContent = configured ? (data.base_url || "Configured") : "Unconfigured";
@@ -99,7 +96,7 @@ export function mount(_slot, container, api) {
         pathInput.value = data.default_path;
       }
     } catch {
-      if (!disposed) {
+      if (!disposed && seq === infoSeq) {
         hostPill.textContent = "Unavailable";
         hostPill.dataset.tone = "bad";
       }
@@ -124,6 +121,7 @@ export function mount(_slot, container, api) {
         return;
       }
     }
+    const seq = ++reqSeq;
     sendBtn.disabled = true;
     msg.textContent = `Sending ${payload.method} ${path}...`;
     msg.dataset.tone = "muted";
@@ -133,29 +131,31 @@ export function mount(_slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       respBox.hidden = false;
       respStatus.textContent = `HTTP ${res?.status ?? "?"}${res?.ok ? " OK" : ""}`;
       respStatus.dataset.tone = res?.ok ? "ok" : "bad";
       respType.textContent = res?.content_type || "unknown content-type";
-      pre.textContent = formatBody(res?.body, res?.content_type);
+      pre.textContent = formatBody(res?.body);
       msg.textContent = "Response received.";
       msg.dataset.tone = res?.ok ? "ok" : "warn";
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       respBox.hidden = true;
       msg.textContent = err instanceof Error && err.message
         ? `Request failed: ${err.message}`
         : "Request failed.";
       msg.dataset.tone = "bad";
     } finally {
-      if (!disposed) sendBtn.disabled = false;
+      if (!disposed && seq === reqSeq) sendBtn.disabled = false;
     }
   });
 
   void loadInfo();
   return () => {
     disposed = true;
+    infoSeq += 1;
+    reqSeq += 1;
     container.replaceChildren();
   };
 }

@@ -10,7 +10,7 @@ See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the co
 
 | ID | Version | Slots | Trigger | Summary |
 | --- | --- | --- | --- | --- |
-| [`local-rag`](local-rag/README.md) | `0.1.0` | `nav_tab` | `@rag` | Local/self-hosted retrieval search tab and `@rag` context provider (28 KiB UTF-8 cap). |
+| [`local-rag`](local-rag/README.md) | `0.1.0` | `nav_tab` | `@rag` | Local/self-hosted retrieval search tab and `@rag` context provider (28 KiB pre/post-redaction UTF-8 cap). |
 | [`info-feed`](info-feed/README.md) | `0.1.0` | `nav_tab` (`badge`) | - | Manual-refresh RSS, Atom, and JSON Feed reader with unread badge counter. |
 | [`openai-compute`](openai-compute/README.md) | `0.1.0` | `fleet_compute_card`, `topology_node_card` | - | On-demand probe for OpenAI-compatible `/models` endpoints (Ollama, LM Studio, vLLM, or hosted). |
 | [`webhook-inbox`](webhook-inbox/README.md) | `0.1.0` | `nav_tab` (`badge`), `topology_header_widget` | - | Fail-closed inbound webhook inbox with HMAC-SHA256 verification and 100-event ring buffer. |

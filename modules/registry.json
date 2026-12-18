@@ -6,7 +6,7 @@
       "name": "API Connector",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
-      "sha256": "f17d4da58cac5a2e289af9c964ba1d5d728c4c4990ad2323315081273f0382e5",
+      "sha256": "e36ee354d2ba17735cd2c083f415bfce3045722e15c673f8807bfc5d1eb870c2",
       "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
       "author": "HyperADE",
       "slots": [
@@ -18,7 +18,7 @@
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
-      "sha256": "b15479e7ee83c1249b827f97c579390cb64fa3621a1582777ba772ba4babb6db",
+      "sha256": "f6ac581488b19e7decb7ffff385c1dc2adf004933455d1e0b6d7906584fcca4d",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
       "author": "HyperADE",
       "slots": [
@@ -30,7 +30,7 @@
       "name": "Local RAG",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-local-rag-0.1.0.tar.gz",
-      "sha256": "538f6ec0651254de0e199ba73727fbfe751a13902c2be71a64bae6edafcc1369",
+      "sha256": "8a8bc0d5fdb176109cde4b955531507dbd5bb430388f85d0a7938c6edebb1f30",
       "description": "Search a local or self-hosted retrieval endpoint and expose @rag context snippets.",
       "author": "HyperADE",
       "slots": [
@@ -42,7 +42,7 @@
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
-      "sha256": "09fa7e04a255fde1d732ad70767fda3c2a8b6d5cd1e1ad533d156968a4558795",
+      "sha256": "bb325b85f4db8e6744d1a345d922540c28003bd0429b779dddb204e103b8d1fd",
       "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
       "author": "HyperADE",
       "slots": [
@@ -55,7 +55,7 @@
       "name": "Webhook Inbox",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-webhook-inbox-0.1.0.tar.gz",
-      "sha256": "a98b230caa68c9394e52894ba65716e494d6d383448261386350080df3357c92",
+      "sha256": "40385acb0235b0e0a702a2633ed50e03b018b6929362efbc3f79fa6d40cc78c2",
       "description": "Inbound webhook inbox with HMAC-SHA256 verification, bounded in-memory ring buffer, and unread badges.",
       "author": "HyperADE",
       "slots": [

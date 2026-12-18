@@ -8,6 +8,8 @@ function el(tag, className, text) {
 export function mount(_slot, container, api) {
   let disposed = false;
   let configured = false;
+  let statusSeq = 0;
+  let reqSeq = 0;
 
   const root = el("section", "hm-rag");
   const head = el("header", "hm-rag-head");
@@ -20,10 +22,12 @@ export function mount(_slot, container, api) {
   hint.hidden = true;
   hint.append(el("span", "", "No endpoint configured yet. Set "));
   hint.append(el("code", "", "endpoint_url"));
-  hint.append(el("span", "", " in "));
+  hint.append(el("span", "", " via "));
   const settingsLink = el("a", "hm-rag-link", "Settings -> Extensions");
   settingsLink.href = "#settings/extensions";
-  hint.append(settingsLink, el("span", "", "."));
+  hint.append(settingsLink, el("span", "", " (when available) or "));
+  hint.append(el("code", "", "POST /api/extensions/local-rag/config"));
+  hint.append(el("span", "", "."));
 
   const form = el("form", "hm-rag-form");
   const input = el("input", "hm-rag-input");
@@ -75,14 +79,15 @@ export function mount(_slot, container, api) {
   }
 
   async function loadStatus() {
+    const seq = ++statusSeq;
     try {
       const data = await api.fetchExt("status");
-      if (disposed) return;
+      if (disposed || seq !== statusSeq) return;
       configured = Boolean(data && data.configured);
       hint.hidden = configured;
       setStatus(configured ? (data.endpoint_host || "Configured") : "Unconfigured", configured ? "ok" : "warn");
     } catch {
-      if (!disposed) setStatus("Unavailable", "bad");
+      if (!disposed && seq === statusSeq) setStatus("Unavailable", "bad");
     }
   }
 
@@ -94,6 +99,7 @@ export function mount(_slot, container, api) {
       msg.dataset.tone = "warn";
       return;
     }
+    const seq = ++reqSeq;
     submit.disabled = true;
     msg.textContent = "Searching...";
     msg.dataset.tone = "muted";
@@ -103,25 +109,27 @@ export function mount(_slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ query, max_items: Number(limit.value) || 8 }),
       });
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       renderItems(Array.isArray(data?.items) ? data.items : []);
       if (!configured) void loadStatus();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       list.replaceChildren();
       msg.textContent = err instanceof Error && err.message
         ? `Search failed: ${err.message}`
-        : "Search failed. Check endpoint_url in Settings -> Extensions.";
+        : "Search failed. Check endpoint_url configuration (see AGENT_SETUP.md).";
       msg.dataset.tone = "bad";
       void loadStatus();
     } finally {
-      if (!disposed) submit.disabled = false;
+      if (!disposed && seq === reqSeq) submit.disabled = false;
     }
   });
 
   void loadStatus();
   return () => {
     disposed = true;
+    statusSeq += 1;
+    reqSeq += 1;
     container.replaceChildren();
   };
 }

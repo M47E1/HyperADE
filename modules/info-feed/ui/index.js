@@ -17,6 +17,11 @@ function safeHttpUrl(raw) {
 
 export function mount(_slot, container, api) {
   let disposed = false;
+  let reqSeq = 0;
+  let renderSeq = 0;
+  let refreshOpSeq = 0;
+  let readAllOpSeq = 0;
+  let currentUnread = 0;
 
   const root = el("section", "hm-feed");
   const head = el("header", "hm-feed-head");
@@ -34,10 +39,12 @@ export function mount(_slot, container, api) {
 
   const hint = el("div", "hm-feed-hint");
   hint.hidden = true;
-  hint.append(el("span", "", "No feeds configured. Add RSS, Atom, or JSON Feed URLs in "));
+  hint.append(el("span", "", "No feeds configured. Add RSS, Atom, or JSON Feed URLs via "));
   const link = el("a", "hm-feed-link", "Settings -> Extensions");
   link.href = "#settings/extensions";
-  hint.append(link, el("span", "", ", then click Refresh."));
+  hint.append(link, el("span", "", " (when available) or "));
+  hint.append(el("code", "", "POST /api/extensions/info-feed/config"));
+  hint.append(el("span", "", ", then click Refresh."));
 
   const errBox = el("ul", "hm-feed-errors");
   errBox.hidden = true;
@@ -49,12 +56,14 @@ export function mount(_slot, container, api) {
 
   function setUnread(count) {
     const n = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    currentUnread = n;
     unreadPill.textContent = `${n} unread`;
     unreadPill.dataset.active = n > 0 ? "1" : "0";
     readAllBtn.disabled = n === 0;
   }
 
   function render(data) {
+    const myRender = ++renderSeq;
     const configured = Boolean(data?.configured);
     const items = Array.isArray(data?.items) ? data.items : [];
     const errors = Array.isArray(data?.errors) ? data.errors : [];
@@ -96,6 +105,7 @@ export function mount(_slot, container, api) {
         const btn = el("button", "hm-feed-mark", "Mark read");
         btn.type = "button";
         btn.addEventListener("click", async () => {
+          const seq = ++reqSeq;
           btn.disabled = true;
           try {
             const res = await api.fetchExt("read", {
@@ -103,15 +113,15 @@ export function mount(_slot, container, api) {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ id: item.id }),
             });
-            if (disposed) return;
+            if (disposed || myRender !== renderSeq) return;
             card.dataset.read = "1";
             btn.remove();
             const badge = top.querySelector(".hm-feed-badge");
             if (badge) badge.remove();
-            setUnread(res?.unread ?? 0);
+            if (seq === reqSeq) setUnread(res?.unread ?? 0);
             api.notifyBadges();
           } catch {
-            if (!disposed) btn.disabled = false;
+            if (!disposed && myRender === renderSeq) btn.disabled = false;
           }
         });
         foot.append(btn);
@@ -121,12 +131,15 @@ export function mount(_slot, container, api) {
     }
   }
 
-  async function load() {
+  async function load(notify = false) {
+    const seq = ++reqSeq;
     try {
       const data = await api.fetchExt("items");
-      if (!disposed) render(data);
+      if (disposed || seq !== reqSeq) return;
+      render(data);
+      if (notify) api.notifyBadges();
     } catch {
-      if (!disposed) {
+      if (!disposed && seq === reqSeq) {
         errBox.hidden = false;
         errBox.replaceChildren(el("li", "", "Could not load feed items."));
       }
@@ -134,6 +147,8 @@ export function mount(_slot, container, api) {
   }
 
   refreshBtn.addEventListener("click", async () => {
+    const seq = ++reqSeq;
+    const opSeq = ++refreshOpSeq;
     refreshBtn.disabled = true;
     refreshBtn.textContent = "Refreshing...";
     try {
@@ -142,16 +157,16 @@ export function mount(_slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: "{}",
       });
-      if (disposed) return;
+      if (disposed || seq !== reqSeq) return;
       render(data);
       api.notifyBadges();
     } catch {
-      if (!disposed) {
+      if (!disposed && seq === reqSeq) {
         errBox.hidden = false;
         errBox.replaceChildren(el("li", "", "Feed refresh failed."));
       }
     } finally {
-      if (!disposed) {
+      if (!disposed && opSeq === refreshOpSeq) {
         refreshBtn.disabled = false;
         refreshBtn.textContent = "Refresh";
       }
@@ -159,6 +174,8 @@ export function mount(_slot, container, api) {
   });
 
   readAllBtn.addEventListener("click", async () => {
+    const seq = ++reqSeq;
+    const opSeq = ++readAllOpSeq;
     readAllBtn.disabled = true;
     try {
       await api.fetchExt("read", {
@@ -166,17 +183,22 @@ export function mount(_slot, container, api) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ all: true }),
       });
-      if (disposed) return;
-      await load();
-      api.notifyBadges();
+      if (disposed || seq !== reqSeq) return;
+      await load(true);
     } catch {
-      if (!disposed) readAllBtn.disabled = false;
+      // Handled in finally using the latest unread count.
+    } finally {
+      if (!disposed && opSeq === readAllOpSeq) readAllBtn.disabled = currentUnread === 0;
     }
   });
 
   void load();
   return () => {
     disposed = true;
+    reqSeq += 1;
+    renderSeq += 1;
+    refreshOpSeq += 1;
+    readAllOpSeq += 1;
     container.replaceChildren();
   };
 }

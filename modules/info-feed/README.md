@@ -8,9 +8,11 @@ Zero-dependency RSS, Atom, and JSON Feed reader module with manual refresh, unre
 - **Multi-format parsing**: RSS 2.0, Atom 1.0 (namespace-aware), and JSON Feed 1.x using only Python stdlib (`xml.etree.ElementTree`, `json`, `html.parser`).
 - **Manual refresh only**: never fetches external URLs on import or Hub startup.
 - **Persistent read state**: deduplicates items by SHA-256 of `link or id or title` and keeps up to 500 read hashes atomically in `ctx.data_dir / "read.json"`.
-- **Safe parsing**: HTTP(S) only, automatic redirects disabled, up to 16 feeds, 1 MiB per response, XML `<!DOCTYPE` / `<!ENTITY` rejected before parsing, HTML stripped to plain text, and links restricted to `http:` / `https:`.
+- **Safe parsing**: HTTP(S) only, automatic redirects disabled, up to 16 feeds, 1 MiB per response, strict UTF-8 decoding (rejects NUL bytes, UTF-16/UTF-32 BOMs, and non-UTF-8 `<?xml encoding="..."?>`), XML `<!DOCTYPE` / `<!ENTITY` rejected before parsing, per-feed parse isolation, HTML stripped to plain text, and links restricted to `http:` / `https:`.
 
-## Configuration (`#settings/extensions`)
+## Configuration
+
+Configure via `POST /api/extensions/info-feed/config` (or `#settings/extensions` once the Extensions Hub UI is enabled; see `AGENT_SETUP.md`).
 
 | Key | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |

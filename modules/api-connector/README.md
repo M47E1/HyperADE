@@ -5,11 +5,13 @@ Zero-dependency starter module for wiring an external or local HTTP(S) REST API 
 ## Features
 
 - **Nav tab** (`API Connector` / `API`) with method selector (`GET` / `POST`), relative path input, optional JSON body editor, and formatted response preview.
-- **Strict origin & path confinement**: accepts only `GET` or `POST` and relative paths starting with a single `/` (rejects `//`, `..`, backslashes, control characters, and encoded traversal), and disables automatic redirects so secrets never cross hosts.
-- **Header hygiene**: rejects hop-by-hop, framing, and spoofing `auth_header` names (`Host`, `Connection`, `Transfer-Encoding`, `Cookie`, `X-Forwarded-*`, etc.) as well as control characters in `auth_prefix` or `api_key`.
-- **Bounded payloads**: request body capped at `64 KiB`, response preview capped at `256 KiB`, bounded timeout (1-60s), and literal `api_key` masking.
+- **Strict origin & path confinement**: accepts only `GET` or `POST` and relative paths starting with a single `/` (rejects leading/trailing whitespace, `//`, `..`, backslashes, `#`, control characters, invalid `%` escapes, double-encoding `%25`, and encoded traversal in path and query), and disables automatic redirects so secrets never cross hosts.
+- **Header hygiene**: rejects unstripped, control-character, hop-by-hop, framing, and spoofing `auth_header` names (`Host`, `Connection`, `Transfer-Encoding`, `Cookie`, `X-Forwarded-*`, `X-HyperADE-*`, etc.) as well as control characters in `auth_prefix` or `api_key`.
+- **Bounded payloads**: request body capped at `64 KiB`, response preview capped at `256 KiB`, bounded timeout (1-60s), and `api_key` masking across `content_type`, decoded JSON keys/values (pretty-printed server-side and rendered as plain text), and plain/escaped response text.
 
-## Configuration (`#settings/extensions`)
+## Configuration
+
+Configure via `POST /api/extensions/api-connector/config` (or `#settings/extensions` once the Extensions Hub UI is enabled; see `AGENT_SETUP.md`).
 
 | Key | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |

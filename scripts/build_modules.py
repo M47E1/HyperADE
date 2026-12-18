@@ -41,7 +41,11 @@ from hyperade_protocol.validation import decode_json  # noqa: E402
 
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MAX_MANIFEST_BYTES = 64 << 10
-_DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json"})
+_MAX_MODULE_FILES = 512
+_MAX_MODULE_DIRS = 512
+_MAX_MODULE_DEPTH = 16
+_MAX_MODULE_BYTES = 16 << 20
+_DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", "peers.json", "workspaces.json"})
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
 _TAG_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}", re.ASCII)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", re.ASCII)
@@ -63,35 +67,37 @@ def _validate_base_url(base_url: str | None, tag: str | None) -> str:
         raise ValueError("Specify either --base-url or --tag, not both")
     if tag is not None:
         if not isinstance(tag, str) or ".." in tag or tag in (".", "..") or not _TAG_RE.fullmatch(tag):
-            raise ValueError(f"Invalid release tag: {tag!r}")
+            raise ValueError("Invalid release tag")
         url = f"{RELEASES}/download/{quote(tag, safe='.-_')}"
     elif base_url is not None:
-        if not isinstance(base_url, str) or not base_url:
+        if not isinstance(base_url, str) or not base_url or not base_url.strip():
             raise ValueError("Base URL must be a non-empty HTTPS URL")
+        if any(ord(ch) <= 32 or ord(ch) >= 127 or ch == "\\" for ch in base_url):
+            raise ValueError("Base URL contains invalid or whitespace characters")
+        if "?" in base_url or "#" in base_url:
+            raise ValueError("Base URL must not contain a query string or fragment")
         url = base_url.rstrip("/")
     else:
         url = f"{RELEASES}/latest/download"
     if not url or any(ord(ch) <= 32 or ord(ch) >= 127 or ch == "\\" for ch in url):
-        raise ValueError(f"Invalid base URL characters: {url!r}")
-    parts = urlsplit(url)
+        raise ValueError("Base URL contains invalid characters")
+    if "?" in url or "#" in url:
+        raise ValueError("Base URL must not contain a query string or fragment")
     try:
+        parts = urlsplit(url)
         port = parts.port
-    except ValueError as exc:
-        raise ValueError(f"Invalid base URL port: {url!r}") from exc
-    if (
-        not url.startswith("https://")
-        or parts.scheme != "https"
-        or not parts.hostname
-        or "@" in parts.netloc
-        or parts.username is not None
-        or parts.password is not None
-        or port == 0
-        or parts.query
-        or parts.fragment
-    ):
-        raise ValueError(f"Base URL must be HTTPS with no credentials, query, or fragment: {url!r}")
+    except ValueError:
+        raise ValueError("Base URL is malformed or has an invalid port") from None
+    if parts.scheme != "https" or not url.startswith("https://"):
+        raise ValueError("Base URL must use the lowercase https scheme")
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise ValueError("Base URL must not contain embedded credentials")
+    if not parts.hostname or port == 0:
+        raise ValueError("Base URL must include a valid host and non-zero port")
+    if parts.query or parts.fragment:
+        raise ValueError("Base URL must not contain a query string or fragment")
     if any(seg in (".", "..") for seg in parts.path.split("/")):
-        raise ValueError(f"Base URL path must not contain '.' or '..': {url!r}")
+        raise ValueError("Base URL path must not contain '.' or '..' segments")
     return url
 
 
@@ -104,16 +110,31 @@ def _check_entry_name(name: str, rel: str) -> None:
         or folded in _DENY_NAMES
         or folded.startswith(".env")
         or folded == "__pycache__"
-        or folded.endswith((".pyc", ".pyo"))
+        or folded.endswith((".pyc", ".pyo", ".part"))
     ):
         raise ValueError(f"Disallowed module entry: {rel}")
+
+
+def _read_bounded(stream, limit: int, expected_name: str) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = stream.read(min(65536, limit + 1 - len(buf)))
+        if not chunk:
+            return bytes(buf)
+        buf.extend(chunk)
+        if len(buf) > limit:
+            raise ValueError(f"Module exceeds maximum total size ({_MAX_MODULE_BYTES} bytes): {expected_name}")
 
 
 def _collect_module_tree(mod_dir: Path, expected_name: str) -> tuple[list[str], dict[str, bytes]]:
     dirs: list[str] = []
     files: dict[str, bytes] = {}
+    total_bytes = 0
 
-    def walk(current: Path, dir_name: str, prefix: str) -> None:
+    def walk(current: Path, dir_name: str, prefix: str, depth: int) -> None:
+        nonlocal total_bytes
+        if depth > _MAX_MODULE_DEPTH:
+            raise ValueError(f"Module directory depth exceeds limit ({_MAX_MODULE_DEPTH}): {prefix}")
         if not is_plain_local(current):
             raise ValueError(f"Unsafe module directory: {current}")
         with Directory(current) as folder:
@@ -137,17 +158,26 @@ def _collect_module_tree(mod_dir: Path, expected_name: str) -> tuple[list[str], 
                     raise ValueError(f"Symlink or reparse point rejected: {rel}")
                 child = folder.path / name
                 if stat.S_ISDIR(info.st_mode):
+                    if len(dirs) >= _MAX_MODULE_DIRS:
+                        raise ValueError(f"Module exceeds maximum directory count ({_MAX_MODULE_DIRS}): {expected_name}")
                     dirs.append(rel)
-                    walk(child, name, rel)
+                    walk(child, name, rel, depth + 1)
                 elif stat.S_ISREG(info.st_mode):
+                    if len(files) >= _MAX_MODULE_FILES:
+                        raise ValueError(f"Module exceeds maximum file count ({_MAX_MODULE_FILES}): {expected_name}")
                     if info.st_nlink != 1 or not is_plain_local(child, file=True):
                         raise ValueError(f"Hardlink or non-plain file rejected: {rel}")
+                    remaining = _MAX_MODULE_BYTES - total_bytes
+                    if info.st_size > remaining:
+                        raise ValueError(f"Module exceeds maximum total size ({_MAX_MODULE_BYTES} bytes): {expected_name}")
                     with folder.open_read(name) as stream:
-                        files[rel] = stream.read()
+                        data = _read_bounded(stream, remaining, expected_name)
+                    total_bytes += len(data)
+                    files[rel] = data
                 else:
                     raise ValueError(f"Unsupported file type rejected: {rel}")
 
-    walk(mod_dir, expected_name, "")
+    walk(mod_dir, expected_name, "", 0)
     return dirs, files
 
 
@@ -192,25 +222,27 @@ def _discover_module_dirs(modules_dir: Path) -> tuple[Path, list[tuple[str, Path
         with os.scandir(root.scan_path) as it:
             names = sorted(entry.name for entry in it)
         for name in names:
-            if name.startswith(".") or not plain_segment(name) or sensitive_segment(name):
-                continue
             try:
                 info = root.file_stat(name)
-            except OSError:
+            except OSError as exc:
+                raise ValueError(f"Unreadable entry in modules directory: {name}") from exc
+            if _is_link_or_reparse(info):
+                raise ValueError(f"Symlink or reparse point rejected in modules directory: {name}")
+            if not stat.S_ISDIR(info.st_mode):
                 continue
-            if _is_link_or_reparse(info) or not stat.S_ISDIR(info.st_mode):
-                continue
+            if name.startswith(".") or not plain_segment(name) or sensitive_segment(name):
+                raise ValueError(f"Disallowed top-level directory in modules directory: {name}")
             child = canonical_root / name
             if not is_plain_local(child):
-                continue
+                raise ValueError(f"Unsafe top-level module directory: {name}")
             try:
                 with Directory(child) as sub:
                     if sub.path != child or sub.path.name != name:
-                        continue
+                        raise ValueError(f"Directory alias or case mismatch in modules directory: {name}")
                     with os.scandir(sub.scan_path) as sub_it:
                         has_manifest = any(entry.name == "extension.json" for entry in sub_it)
-            except OSError:
-                continue
+            except OSError as exc:
+                raise ValueError(f"Unreadable module directory: {name}") from exc
             if has_manifest:
                 discovered.append((name, child))
     return canonical_root, discovered
@@ -319,6 +351,7 @@ def build_modules(
     canonical_src, discovered = _discover_module_dirs(src_dir)
 
     seen_ids: set[str] = set()
+    seen_archives: dict[str, str] = {}
     artifacts: list[tuple[str, bytes]] = []
     entries: list[dict] = []
 
@@ -329,6 +362,11 @@ def build_modules(
         if ext_id in seen_ids:
             raise ValueError(f"Duplicate module id: {ext_id}")
         seen_ids.add(ext_id)
+        folded_archive = archive_name.casefold()
+        prev_id = seen_archives.get(folded_archive)
+        if prev_id is not None:
+            raise ValueError(f"Archive filename collision between {prev_id!r} and {ext_id!r}: {archive_name}")
+        seen_archives[folded_archive] = ext_id
         payload = _pack_module(ext_id, dirs, files)
         if check and _pack_module(ext_id, dirs, files) != payload:
             raise ValueError(f"Non-deterministic archive output for module: {ext_id}")
@@ -359,7 +397,7 @@ def build_modules(
         reg_path_raw = _no_parent_parts(registry_out, "registry_out")
         if not plain_segment(reg_path_raw.name):
             raise ValueError(f"Invalid output filename: {reg_path_raw.name!r}")
-        archive_names = {archive_name.casefold() for archive_name, _ in artifacts}
+        archive_names = set(seen_archives)
 
         def _check_targets(dest: Path, reg_parent: Path) -> Path:
             reg = reg_parent / reg_path_raw.name

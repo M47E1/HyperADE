@@ -13,7 +13,10 @@ ID: `api-connector` | Target: `hub` | Slots: `nav_tab`
    python -B -S -X utf8 scripts/hyperade.py ext install api-connector
    python -B -S -X utf8 scripts/hyperade.py up --ext-dir modules/api-connector
    ```
-3. Open `#settings/extensions`, confirm trust, and set `base_url` (plus optional `api_key`, `auth_header`, `auth_prefix`, and `default_path`).
+3. Confirm trust (required for managed installs) and configure `base_url` (plus optional `api_key`, `auth_header`, `auth_prefix`, and `default_path`):
+   - CLI (managed install): `python -B -S -X utf8 scripts/hyperade.py ext enable api-connector`
+   - Local-owner Hub HTTP API (include `X-HyperADE-Token` on loopback): `POST /api/extensions/api-connector/toggle` with `{"enabled": true, "confirm_trust_sha256": "<sha256>"}`, then `POST /api/extensions/api-connector/config` with a JSON object of settings.
+   - Once the Extensions Hub UI is enabled, you can also confirm trust and edit settings at `#settings/extensions`.
 
 ## Using as a Blank Starter
 

@@ -45,4 +45,4 @@ Tokens: `--bg`, `--panel`, `--card`, `--ink`, `--muted`, `--accent`, `--second`,
 - **No Left Accent Border**: ban left/inline-start borders, stripe overlays, or left inset shadows; use tonal fills, spacing, chamfers, or badges.
 - Static scan: stdlib-only; no `shell=True`, `eval`, `exec`, `LD_PRELOAD`, or `PATH` shims; no dotfiles, agent state/auth files (`~/.claude*`, `~/.codex*`, `state_*.sqlite*`), `.env*`, `.ssh`, or `.git/hooks`; no symlinks, hardlinks, `__pycache__`, `.pyc`, or case-colliding names.
 - Explicit owner trust: managed/GUI modules start disabled until SHA-256 confirmation; edits revoke the pin.
-- CLI: `hyperade ext init <id>`, `hyperade ext check <path>`.
+- CLI: `hyperade ext init <id> --template <rag|feed|compute|api>`, `hyperade ext check <path>`.

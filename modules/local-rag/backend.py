@@ -3,8 +3,16 @@
 from http.client import HTTPException
 import json
 import math
+import re
 import time
 from urllib import error as urlerror, parse as urlparse, request as urlrequest
+
+# Reuse the host redactor when loaded inside HyperADE Hub; fall back to the
+# stdlib-only mirror below when run standalone under `python -S`.
+try:
+    from hyperade_adapter_base.blocks import redact as _host_redact
+except ImportError:
+    _host_redact = None
 
 _MAX_REQ_BYTES = 16 << 10
 _MAX_RESP_BYTES = 1 << 20
@@ -16,6 +24,19 @@ _TITLE_KEYS = ("title", "name", "heading", "id")
 _SOURCE_KEYS = ("source", "path", "file", "uri", "url")
 _SNIPPET_KEYS = ("snippet", "text", "content", "chunk", "body")
 _LIST_KEYS = ("items", "results", "documents", "data")
+_SECRET_RE = re.compile(
+    r"""(?ix)
+    -----BEGIN[ A-Z]*PRIVATE[ ]KEY-----[\s\S]*?(?:-----END[ A-Z]*PRIVATE[ ]KEY-----|\Z)
+    | \b(?:bearer|basic)\s+[^\s,'";]+
+    | \b(?:sk-[\w-]{6,}|gh[pousr]_\w+|github_pat_\w+|xox[baprs]-[\w-]+|AKIA[A-Z0-9]{16})
+    | \beyJ[\w-]+\.[\w-]+\.[\w-]+
+    | (?<=://)[^:/\s@]*:[^/\s@]+@
+    | \b(?:authorization|(?:set-)?cookie)[ \t]*[:=][^\r\n]+
+    | (?:(?<![\w-])[\w-]*(?:(?:api|private|access)[_-]?key|token|secret(?:[_-]?key)?|password|passwd|pwd|authorization|cookie)\b
+        ["']?\s*[:=]\s*|--(?:password|token|api[_-]key|secret)\s+)
+      (?:"(?:\\.|[^"\\])*(?:"|\Z)|'[^']*(?:'|\Z)|(?:(?:bearer|basic)\s+)?[^\s,'";&]+)
+    """
+)
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -31,7 +52,7 @@ def _validate_url(raw):
     if not isinstance(raw, str):
         return None
     url = raw.strip()
-    if not url or len(url) > 2048 or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in url):
+    if not url or len(url) > 2048 or "#" in url or any(ord(c) <= 32 or ord(c) >= 127 or c == "\\" for c in url):
         return None
     try:
         parts = urlparse.urlsplit(url)
@@ -63,11 +84,20 @@ def _clamp_timeout(value):
     return _DEFAULT_TIMEOUT
 
 
+def _redact_text(text):
+    out = _SECRET_RE.sub("[REDACTED]", text)
+    if _host_redact is not None:
+        out = _host_redact(out)
+    return out
+
+
 def _clean_text(value, secret):
     text = value.replace("\x00", "").encode("utf-8", errors="replace").decode("utf-8")
     if secret:
-        text = text.replace(secret, "[REDACTED]")
-    return text.strip()
+        variants = {secret, urlparse.quote(secret, safe=""), urlparse.quote_plus(secret)}
+        for variant in sorted((v for v in variants if v), key=len, reverse=True):
+            text = text.replace(variant, "[REDACTED]")
+    return _redact_text(text).strip()
 
 
 def _trunc_utf8(text, limit):
@@ -77,6 +107,30 @@ def _trunc_utf8(text, limit):
     if len(raw) <= limit:
         return text
     return raw[:limit].decode("utf-8", errors="ignore")
+
+
+def _fit_field(text, max_raw, max_clean):
+    """Clip text so both raw and post-redaction UTF-8 byte lengths fit within bounds."""
+    if max_raw <= 0 or max_clean <= 0 or not text:
+        return "", 0, 0
+    cand = _trunc_utf8(text, min(max_raw, max_clean))
+    raw_len = len(cand.encode("utf-8"))
+    clean_len = len(_redact_text(cand).encode("utf-8"))
+    if raw_len <= max_raw and clean_len <= max_clean:
+        return cand, raw_len, clean_len
+    lo, hi = 0, len(cand)
+    best = ("", 0, 0)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        sub = cand[:mid]
+        rl = len(sub.encode("utf-8"))
+        cl = len(_redact_text(sub).encode("utf-8"))
+        if rl <= max_raw and cl <= max_clean:
+            best = (sub, rl, cl)
+            lo = mid
+        else:
+            hi = mid - 1
+    return best
 
 
 def _first_str(entry, keys):
@@ -139,25 +193,36 @@ def _normalize_items(doc, max_items, fallback_source, secret):
     if rows is None:
         return None
     items = []
-    used = 0
+    used_raw = 0
+    used_clean = 0
     for idx, entry in enumerate(rows, 1):
         if len(items) >= max_items:
             break
         if not isinstance(entry, dict):
             continue
-        title = _clean_text(_first_str(entry, _TITLE_KEYS) or f"Result {idx}", secret)
-        source = _clean_text(_first_str(entry, _SOURCE_KEYS) or fallback_source, secret)
+        rem_raw = _MAX_TEXT_BUDGET - used_raw
+        rem_clean = _MAX_TEXT_BUDGET - used_clean
+        raw_title = _clean_text(_first_str(entry, _TITLE_KEYS) or f"Result {idx}", secret)
+        raw_source = _clean_text(_first_str(entry, _SOURCE_KEYS) or fallback_source, secret)
         raw_snippet = _clean_text(_first_str(entry, _SNIPPET_KEYS), secret)
-        title = _trunc_utf8(title, _MAX_FIELD_BYTES) or f"Result {idx}"
-        source = _trunc_utf8(source, _MAX_FIELD_BYTES)
-        meta_bytes = len(title.encode("utf-8")) + len(source.encode("utf-8"))
-        if used + meta_bytes > _MAX_TEXT_BUDGET:
+        title, t_raw, t_clean = _fit_field(raw_title, min(_MAX_FIELD_BYTES, rem_raw), min(_MAX_FIELD_BYTES, rem_clean))
+        if not title:
+            fallback_t = f"Result {idx}"
+            title, t_raw, t_clean = _fit_field(fallback_t, min(_MAX_FIELD_BYTES, rem_raw), min(_MAX_FIELD_BYTES, rem_clean))
+            if title != fallback_t:
+                break
+        source, s_raw, s_clean = _fit_field(
+            raw_source,
+            min(_MAX_FIELD_BYTES, rem_raw - t_raw),
+            min(_MAX_FIELD_BYTES, rem_clean - t_clean),
+        )
+        if raw_source and not source:
             break
-        remaining = _MAX_TEXT_BUDGET - used - meta_bytes
-        snippet = _trunc_utf8(raw_snippet, remaining)
+        snippet, p_raw, p_clean = _fit_field(raw_snippet, rem_raw - t_raw - s_raw, rem_clean - t_clean - s_clean)
         if raw_snippet and not snippet:
             break
-        used += meta_bytes + len(snippet.encode("utf-8"))
+        used_raw += t_raw + s_raw + p_raw
+        used_clean += t_clean + s_clean + p_clean
         items.append({"title": title, "source": source, "snippet": snippet})
     return items
 
@@ -188,7 +253,12 @@ def register_hub(ctx):
         url, parts = valid
         host = _format_host(parts)
         raw_key = cfg.get("api_key")
-        api_key = raw_key if isinstance(raw_key, str) and raw_key and not any(ord(c) < 32 or ord(c) == 127 for c in raw_key) else ""
+        api_key = (
+            raw_key
+            if isinstance(raw_key, str) and raw_key and raw_key == raw_key.strip()
+            and not any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or ord(c) > 0xFF for c in raw_key)
+            else ""
+        )
         timeout = _clamp_timeout(cfg.get("timeout_sec"))
         headers = {
             "Accept": "application/json",

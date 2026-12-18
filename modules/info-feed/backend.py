@@ -26,7 +26,11 @@ _DEFAULT_MAX_ITEMS = 30
 _TIMEOUT_SEC = 8.0
 _REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _DTD_RE = re.compile(r"<\s*!\s*(?:doctype|entity|element|attlist)\b", re.IGNORECASE)
-_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_XML_DECL_PREFIX_RE = re.compile(r"\A<\?xml(?:[\s?]|\Z)", re.IGNORECASE)
+_XML_DECL_RE = re.compile(r"\A<\?xml(?:\s+[^?>]*)?\?>", re.IGNORECASE)
+_XML_ENC_ANY_RE = re.compile(r"\bencoding\s*=", re.IGNORECASE)
+_XML_ENC_RE = re.compile(r"""\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -135,7 +139,7 @@ def _parse_feed_urls(raw):
             break
         valid = _validate_url(candidate)
         if valid is None:
-            errors.append(f"Invalid feed URL skipped: {candidate[:80]}")
+            errors.append("Invalid feed URL skipped.")
         else:
             urls.append(valid)
     return urls, errors
@@ -172,20 +176,54 @@ def _make_item(entry_id, title, link, summary, published, source):
     }
 
 
+def _decode_utf8_strict(raw):
+    if isinstance(raw, str):
+        if "\x00" in raw:
+            raise ValueError("unsupported_encoding")
+        return raw[1:] if raw.startswith("\ufeff") else raw
+    if not isinstance(raw, (bytes, bytearray)):
+        raise ValueError("unsupported_encoding")
+    data = bytes(raw)
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data:
+        raise ValueError("unsupported_encoding")
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        return data.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValueError("unsupported_encoding") from exc
+
+
+def _first_str(entry, *keys):
+    for key in keys:
+        val = entry.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
 def _parse_json_feed(raw, fallback_source):
-    doc = json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_constant)
+    text = _decode_utf8_strict(raw)
+    doc = json.loads(text, parse_constant=_reject_constant)
     if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
         raise ValueError("invalid_json_feed")
-    source = doc.get("title") if isinstance(doc.get("title"), str) and doc.get("title").strip() else fallback_source
+    raw_title = doc.get("title")
+    source = raw_title if isinstance(raw_title, str) and raw_title.strip() else fallback_source
     out = []
     for entry in doc["items"][:_MAX_ITEMS_PER_FEED]:
         if not isinstance(entry, dict):
             continue
-        link = entry.get("url") or entry.get("external_url") or ""
-        summary = entry.get("summary") or entry.get("content_text") or entry.get("content_html") or ""
-        title = entry.get("title") or summary[:120]
-        published = entry.get("date_published") or entry.get("date_modified") or ""
-        entry_id = str(entry.get("id")) if entry.get("id") is not None else ""
+        link = _first_str(entry, "url", "external_url")
+        summary = _first_str(entry, "summary", "content_text", "content_html")
+        title = _first_str(entry, "title") or summary[:120]
+        published = _first_str(entry, "date_published", "date_modified")
+        raw_id = entry.get("id")
+        if isinstance(raw_id, str):
+            entry_id = raw_id
+        elif isinstance(raw_id, (int, float)) and not isinstance(raw_id, bool) and math.isfinite(raw_id):
+            entry_id = str(raw_id)
+        else:
+            entry_id = ""
         item = _make_item(entry_id, title, link, summary, published, source)
         if item is not None:
             out.append(item)
@@ -193,17 +231,25 @@ def _parse_json_feed(raw, fallback_source):
 
 
 def _parse_xml_feed(raw, fallback_source):
-    if b"\x00" in raw:
-        raise ValueError("unsupported_xml_encoding")
-    stripped = raw.lstrip()
-    if stripped.startswith(b"\xef\xbb\xbf"):
-        stripped = stripped[3:].lstrip()
-    if not stripped.startswith(b"<"):
+    text = _decode_utf8_strict(raw)
+    stripped = text.lstrip()
+    if not stripped.startswith("<"):
         raise ValueError("invalid_xml")
-    text = stripped.decode("utf-8", errors="replace")
-    if _DTD_RE.search(text):
+    if _XML_DECL_PREFIX_RE.match(stripped):
+        decl_match = _XML_DECL_RE.match(stripped)
+        if decl_match is None:
+            raise ValueError("invalid_xml")
+        decl = decl_match.group(0)
+        enc_attrs = _XML_ENC_ANY_RE.findall(decl)
+        if enc_attrs:
+            enc_matches = _XML_ENC_RE.findall(decl)
+            if len(enc_matches) != len(enc_attrs):
+                raise ValueError("unsupported_xml_encoding")
+            if any((a or b).lower() != "utf-8" for a, b in enc_matches):
+                raise ValueError("unsupported_xml_encoding")
+    if _DTD_RE.search(stripped):
         raise ValueError("xml_dtd_rejected")
-    root = ET.fromstring(stripped)
+    root = ET.fromstring(stripped.encode("utf-8"))
     kind = _local_name(root.tag)
     out = []
     if kind == "feed":
@@ -271,15 +317,31 @@ def _load_read_ids(data_dir):
     ids = OrderedDict()
     if path is None:
         return ids
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
-        info = path.lstat()
-        if _is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _MAX_STATE_BYTES:
+        linfo = path.lstat()
+        if _is_link_or_reparse(linfo) or not stat.S_ISREG(linfo.st_mode) or linfo.st_nlink != 1:
             return ids
-        raw = path.read_bytes()
-        if len(raw) > _MAX_STATE_BYTES:
-            return ids
+        fd = os.open(path, flags)
+        try:
+            info = os.fstat(fd)
+            if (_is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1 or info.st_size > _MAX_STATE_BYTES
+                    or not os.path.samestat(linfo, info)):
+                return ids
+            buf = bytearray()
+            while True:
+                chunk = os.read(fd, min(65536, _MAX_STATE_BYTES + 1 - len(buf)))
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > _MAX_STATE_BYTES:
+                    return ids
+            raw = bytes(buf)
+        finally:
+            os.close(fd)
         data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return ids
     if isinstance(data, list):
         for item in data[-_MAX_READ_IDS:]:
@@ -351,16 +413,16 @@ def register_hub(ctx):
 
     def _fetch_one(url, parts):
         host = parts.hostname or "feed"
-        req = urlrequest.Request(
-            url,
-            headers={
-                "Accept": "application/feed+json, application/json, application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9",
-                "User-Agent": "HyperADE-Info-Feed/0.1",
-            },
-            method="GET",
-        )
         deadline = time.monotonic() + _TIMEOUT_SEC
         try:
+            req = urlrequest.Request(
+                url,
+                headers={
+                    "Accept": "application/feed+json, application/json, application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9",
+                    "User-Agent": "HyperADE-Info-Feed/0.1",
+                },
+                method="GET",
+            )
             with opener.open(req, timeout=_TIMEOUT_SEC) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 raw = _read_limited(resp, _MAX_RESP_BYTES, deadline)
@@ -377,14 +439,18 @@ def register_hub(ctx):
         except (urlerror.URLError, HTTPException, OSError):
             return [], f"{host}: network error"
         try:
-            if "json" in ctype or raw.lstrip().startswith(b"{"):
-                return _parse_json_feed(raw, host), None
-            return _parse_xml_feed(raw, host), None
+            text = _decode_utf8_strict(raw)
+            if "json" in ctype or text.lstrip().startswith("{"):
+                return _parse_json_feed(text, host), None
+            return _parse_xml_feed(text, host), None
         except ValueError as exc:
-            if str(exc) == "xml_dtd_rejected":
+            code = str(exc)
+            if code == "xml_dtd_rejected":
                 return [], f"{host}: rejected XML with DOCTYPE/ENTITY"
+            if code in ("unsupported_encoding", "unsupported_xml_encoding"):
+                return [], f"{host}: unsupported feed encoding"
             return [], f"{host}: invalid feed format"
-        except (ET.ParseError, UnicodeDecodeError, RecursionError):
+        except (ET.ParseError, UnicodeDecodeError, TypeError, KeyError, LookupError, AttributeError, RecursionError):
             return [], f"{host}: malformed feed"
 
     def on_close():
@@ -414,7 +480,14 @@ def register_hub(ctx):
             with lock:
                 if closed:
                     return 503, {"error": "extension_closed"}
-            fetched, err = _fetch_one(url, parts)
+            try:
+                fetched, err = _fetch_one(url, parts)
+            except (
+                ET.ParseError, UnicodeDecodeError, ValueError, TypeError,
+                KeyError, LookupError, AttributeError, OSError, HTTPException,
+                RecursionError,
+            ):
+                fetched, err = [], f"{parts.hostname or 'feed'}: failed to parse feed"
             if err:
                 next_errors.append(err)
             for item in fetched:
@@ -427,6 +500,8 @@ def register_hub(ctx):
             if len(merged) >= cap:
                 break
         with lock:
+            if closed:
+                return 503, {"error": "extension_closed"}
             items[:] = merged[:cap]
             errors[:] = next_errors[:32]
             return _snapshot_locked(bool(urls))
