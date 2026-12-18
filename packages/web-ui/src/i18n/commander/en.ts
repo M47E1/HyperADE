@@ -316,6 +316,8 @@ export default {
   "splitTargetMissingOption": "{id} (unavailable)",
   "splitPaneBusy": "The focused pane is sending a turn. Wait or focus another pane first.",
   "splitSteerSent": "Steer sent, but the latest messages could not be synced.",
+  "splitWorkspaceUnavailable": "The selected project is no longer available. Choose another project before sending.",
+  "splitWorktreeCreatedPaused": "Worktree {branch} was created, but sending stopped because the pane closed.",
   "raceDiff": "Diff",
   "raceMerge": "Merge Winner",
   "raceClean": "Clean Loser",

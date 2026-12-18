@@ -131,7 +131,7 @@ export function parseHandoffLines(text: string): string[] {
 }
 
 export function handoffErrorKey(status: number, code: unknown, stage: HandoffStage = 'apply'): HandoffErrorKey | undefined {
-  if (code === 'patch_too_large') return 'handoffErrTooLarge';
+  if (code === 'patch_too_large' || code === 'git_output_limit') return 'handoffErrTooLarge';
   if (status === 413 || code === 'payload_too_large') {
     return stage === 'prepare' ? 'handoffErrPrepareTooLarge' : 'handoffErrTooLarge';
   }

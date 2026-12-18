@@ -316,6 +316,8 @@ export default {
   "splitTargetMissingOption": "{id}（不可用）",
   "splitPaneBusy": "当前聚焦分屏正在发送，请等待完成或先切换到其他分屏。",
   "splitSteerSent": "中途引导已发送，但未能同步最新消息。",
+  "splitWorkspaceUnavailable": "所选项目当前不可用，请先重新选择其他项目后再发送。",
+  "splitWorktreeCreatedPaused": "已创建工作树 {branch}，但因分屏已关闭未继续发送。",
   "raceDiff": "Diff",
   "raceMerge": "合并胜出",
   "raceClean": "清理落选",

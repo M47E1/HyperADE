@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
-import { apiUrl, i18n, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
+import { apiUrl, fleetSeatsUrl, i18n, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
 
 const hUrl = await moduleUrl('splitHelpers.ts');
 const {
@@ -122,10 +122,13 @@ test('handoff errors distinguish prepare vs apply limits and repo mismatch wordi
   assert.equal(handoffErrorKey(413, undefined, 'prepare'), 'handoffErrPrepareTooLarge');
   assert.equal(handoffErrorKey(413, 'payload_too_large', 'prepare'), 'handoffErrPrepareTooLarge');
   assert.equal(handoffErrorKey(413, 'patch_too_large', 'prepare'), 'handoffErrTooLarge');
+  assert.equal(handoffErrorKey(413, 'git_output_limit', 'prepare'), 'handoffErrTooLarge');
+  assert.equal(handoffErrorKey(413, 'git_output_limit', 'apply'), 'handoffErrTooLarge');
   assert.equal(handoffErrorKey(413, undefined, 'apply'), 'handoffErrTooLarge');
   assert.equal(handoffErrorKey(409, 'repo_ref_mismatch', 'prepare'), 'handoffErrPrepareMismatch');
   assert.equal(handoffErrorKey(409, 'repo_ref_mismatch', 'apply'), 'handoffErrRepoMismatch');
   assert.match(handoffErrorMessage(new ApiError(413, 'x', 'payload_too_large'), 'prepare'), /256 KiB/);
+  assert.match(handoffErrorMessage(new ApiError(413, 'x', 'git_output_limit'), 'prepare'), /16 MiB/);
   assert.match(handoffErrorMessage(new ApiError(413, 'x', 'payload_too_large'), 'apply'), /16 MiB/);
   assert.equal(handoffErrorMessage(new ApiError(409, 'x', 'repo_ref_mismatch'), 'prepare'), i18n.lookup('handoffErrPrepareMismatch'));
 });
@@ -228,18 +231,30 @@ const uiUrl = data('export const Modal = "dialog", Notice = "notice";');
 const stateUrl = data(`
   const blank = { approvals: [], artifacts: [], revision: 0 };
   const defaultNodes = () => [{ id: 'desk', name: 'Desk', online: true, adapters: ['codex', 'other', 'third'].map(id => ({ id })) }];
-  const state = { epoch: 1, demo: false, recovery: 0, nodes: defaultNodes(), threads: new Map(), busy: new Map(), running: new Map() };
-  export const log = { receipts: [], controls: [], refreshes: [], busy: [] };
+  const state = {
+    tab: 'commander', epoch: 1, demo: false, recovery: 0, pendingApprovals: 0, extensions: [],
+    selection: { node: 'desk', adapter: 'codex', workspace: '', thread: '' },
+    nodes: defaultNodes(), threads: new Map(), busy: new Map(), running: new Map(),
+  };
+  export const log = { receipts: [], controls: [], refreshes: [], busy: [], selections: [] };
   export let hooks = {};
   export function resetState(overrides = {}) {
-    state.epoch = 1; state.demo = false; state.recovery = 0;
+    state.tab = 'commander'; state.epoch = 1; state.demo = false; state.recovery = 0;
+    state.pendingApprovals = 0; state.extensions = [];
+    state.selection = { node: 'desk', adapter: 'codex', workspace: '', thread: '' };
     state.nodes = defaultNodes(); state.threads = new Map(); state.busy = new Map(); state.running = new Map();
     Object.assign(state, overrides);
-    log.receipts.length = 0; log.controls.length = 0; log.refreshes.length = 0; log.busy.length = 0;
+    log.receipts.length = 0; log.controls.length = 0; log.refreshes.length = 0; log.busy.length = 0; log.selections.length = 0;
     hooks = {};
   }
   export const getState = () => state;
   export const useStore = select => select(state);
+  export const nodeIsOnline = n => n.online !== false;
+  export const selectCommander = next => {
+    log.selections.push(next);
+    state.selection = { ...state.selection, ...next };
+  };
+  export const saveDetail = () => {};
   export const beginWrite = () => () => {};
   export const eventVersion = () => 1;
   export const threadKey = (target, id) => JSON.stringify([target.node, target.adapter, id]);
@@ -273,7 +288,7 @@ const worktreeUrl = await moduleUrl('views/WorktreeBadge.tsx', {
   'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'), 'preact/hooks': hooks,
   '../api': apiUrl, '../commanderOpsApi': opsUrl, '../ui': uiUrl,
 });
-const { WorktreeBadge } = await import(worktreeUrl);
+const { WorktreeBadge, useRepository, isolationHint } = await import(worktreeUrl);
 const deps = {
   'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'), 'preact/hooks': hooks,
   '../api': apiUrl, '../types': typesUrl, '../handoffApi': handoffUrl,
@@ -285,7 +300,7 @@ const splitDeps = {
   ...deps, '../splitHelpers': hUrl, './WorktreeBadge': worktreeUrl,
   '../icons': data('export const Square = "i", X = "i";'),
   '../IconsExtra': data('export const ArrowLeftRight = "i", ArrowUp = "i", FolderKanban = "i", RefreshCw = "i";'),
-  '../ReplyArtifacts': data('export const Artifacts = "div", useArtifactPreview = () => ({ open: () => {}, modal: null });'),
+  '../ReplyArtifacts': data('export const Artifacts = "div", useArtifactPreview = () => ({ open: () => {}, close: () => {}, modal: null });'),
   './MessageBlocks': data('export const checkpointSeq = () => undefined, finalProjection = () => false, MessageBlocks = "div", splitHistory = (m = []) => ({ earlier: [], tail: m }), turnMessages = t => t;'),
 };
 const { default: SplitAgentPane } = await import(await moduleUrl('views/SplitAgentPane.tsx', splitDeps));
@@ -480,6 +495,43 @@ test('fan-out blocks offline selected targets, deduplicates submit, and stops ac
   assert.equal(calls.filter(([p]) => p.endsWith('/turns')).length, 1);
   assert.equal(mockState.log.receipts.length, 0);
   assert.equal(launched.length, 0);
+});
+
+test('fan-out actually stops on view.unmount() mid-request even when epoch stays unchanged', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  const pendingTrees = [], pendingTurns = [];
+  const calls = mockApi(ctx, path => {
+    if (path.endsWith('/worktrees')) return new Promise(r => pendingTrees.push(r));
+    if (path.endsWith('/turns')) return new Promise(r => pendingTurns.push(r));
+    return { ok: true };
+  });
+  let launched = 0, closed = 0;
+  const view = fixture(ctx, () => FanoutModal({
+    sourceNodeId: 'desk', sourceWorkspaceId: 'base', epoch: 1, maxCols: 3,
+    onLaunched: () => launched++, close: () => closed++,
+  }));
+  const checks = find(view(), 'input');
+  checks[0].onChange();
+  checks[1].onChange();
+  find(view(), 'textarea')[0].onInput({ currentTarget: { value: 'race unmount' } });
+  await setImmediate();
+  find(view(), 'form')[0].onSubmit({ preventDefault() {} });
+  assert.equal(pendingTrees.length, 2);
+  const firstTask = calls.filter(([p]) => p.endsWith('/worktrees'))[0][2].task_id;
+  const secondTask = calls.filter(([p]) => p.endsWith('/worktrees'))[1][2].task_id;
+  pendingTrees[0](Response.json({ task_id: firstTask, workspace_id: 'w1', branch: 'hyperade/' + firstTask }));
+  await setImmediate();
+  assert.equal(pendingTurns.length, 1);
+  // Real unmount with epoch staying 1 in both prop and store.
+  view.unmount();
+  pendingTrees[1](Response.json({ task_id: secondTask, workspace_id: 'w2', branch: 'hyperade/' + secondTask }));
+  pendingTurns[0](Response.json({ thread_id: 'late-after-unmount' }));
+  await setImmediate();
+  assert.equal(calls.filter(([p]) => p.endsWith('/turns')).length, 1);
+  assert.equal(mockState.log.receipts.length, 0);
+  assert.equal(launched, 0);
+  assert.equal(closed, 0);
 });
 
 const agent = '/api/nodes/desk/agents/';
@@ -751,4 +803,599 @@ test('Commander English and Chinese keys and placeholder sets match', async () =
   const placeholders = text => new Set(text.match(/\{\w+\}/g));
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
   for (const key of Object.keys(en)) assert.deepEqual(placeholders(en[key]), placeholders(zh[key]), key);
+});
+
+function patchGlobal(ctx, key, value) {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  ctx.after(() => (saved ? Object.defineProperty(globalThis, key, saved) : delete globalThis[key]));
+}
+
+function mockFetch(ctx, handler) {
+  const calls = [];
+  patchGlobal(ctx, 'location', { origin: 'http://localhost', hash: '#commander' });
+  ctx.mock.method(globalThis, 'fetch', async (path, init = {}) => {
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body;
+    calls.push([String(path), init.method ?? 'GET', body, init.signal]);
+    const res = await handler(String(path), init.method ?? 'GET', body, init);
+    return res instanceof Response ? res : Response.json(res ?? { ok: true });
+  });
+  return calls;
+}
+
+test('SplitAgentPane blocks missing explicit workspace without falling back to workspaces[0] or treeTask.source', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  const calls = mockFetch(ctx, path => {
+    if (path.includes('/workspaces')) return [{ id: 'ws-only', name: 'Only' }];
+    if (path.includes('/threads')) return { threads: [] };
+    if (path.includes('/health')) return { online: true };
+    if (path.includes('/git/summary')) return { git_available: true, is_git_repo: true, branch: 'main' };
+    return { thread_id: 't-ok' };
+  });
+  const changes = [];
+  let isolated = false;
+  let currentPane = { paneId: 'p1', nodeId: 'desk', adapterId: 'codex', threadId: '', workspaceId: 'ws-gone' };
+  const view = fixture(ctx, () => SplitAgentPane({
+    pane: currentPane, epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated,
+    initialLocal: { draft: 'keep for gone', treeTask: { id: 'tk', source: 'ws-only', targetKey: '["desk","codex"]' } },
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: v => { isolated = v; }, onChange: p => changes.push(p),
+  }));
+  view();
+  await setImmediate();
+  const missing = view();
+  assert.ok(find(missing, 'span').some(s => s.role === 'alert' && s.children === i18n.t('splitWorkspaceUnavailable')));
+  assert.equal(find(missing, 'button').find(b => b.type === 'submit').disabled, true);
+  assert.equal(find(missing, 'select')[3].value, '');
+  await submit(missing);
+  // Also check isolated=true never probes git/summary or creates a worktree on ws-only.
+  isolated = true;
+  const missingIso = view();
+  await setImmediate();
+  assert.equal(find(missingIso, 'button').find(b => b.type === 'submit').disabled, true);
+  await submit(missingIso);
+  assert.equal(calls.some(([p]) => p.includes('/git/summary') || p.endsWith('/worktrees') || p.endsWith('/turns')), false);
+  // Picking the valid workspace clears the block and updates pane state.
+  find(missingIso, 'select')[3].onChange({ currentTarget: { value: 'ws-only' } });
+  assert.deepEqual(changes.at(-1), { workspaceId: 'ws-only' });
+  currentPane = { ...currentPane, workspaceId: 'ws-only' };
+  isolated = false;
+  view();
+  find(view(), 'textarea')[0].onInput({ currentTarget: { value: 'send valid' } });
+  assert.equal(find(view(), 'button').find(b => b.type === 'submit').disabled, false);
+  // Explicit empty workspaceId with single workspace still auto-picks ws-only.
+  const autoView = fixture(ctx, () => SplitAgentPane({
+    pane: { paneId: 'p2', nodeId: 'desk', adapterId: 'codex', threadId: '', workspaceId: '' },
+    epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: false,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {},
+  }));
+  autoView();
+  await setImmediate();
+  find(autoView(), 'textarea')[0].onInput({ currentTarget: { value: 'auto' } });
+  await submit(autoView());
+  assert.equal(calls.filter(([p]) => p.endsWith('/turns')).at(-1)[2].workspace_id, 'ws-only');
+});
+
+test('useRepository returns an error state and blocks isolation when readWorktrees fails on a hyperade/ branch', async ctx => {
+  let failTrees = true, resolveTrees;
+  mockFetch(ctx, path => {
+    if (path.includes('/git/summary')) return { git_available: true, is_git_repo: true, branch: 'hyperade/t1' };
+    if (path.includes('/worktrees?')) return new Promise((res, rej) => { resolveTrees = [res, rej]; });
+    return {};
+  });
+  const target = { node: 'desk', adapter: 'codex' };
+  const view = fixture(ctx, () => useRepository(target, 'ws-1', 0));
+  view();
+  await setImmediate();
+  // While readWorktrees is still pending, repo must stay undefined (not ready).
+  assert.equal(view()[0], undefined);
+  assert.ok(resolveTrees);
+  resolveTrees[0](failure(500, 'worktree_list_failed'));
+  await setImmediate();
+  const [failedRepo, retry] = view();
+  assert.ok(failedRepo?.error);
+  assert.equal(failedRepo.git, true);
+  assert.ok(isolationHint('ws-1', failedRepo).length > 0);
+  // Retrying when readWorktrees succeeds clears the error and populates tree.
+  failTrees = false;
+  retry();
+  view();
+  await setImmediate();
+  assert.equal(failTrees, false);
+  resolveTrees[0](Response.json([
+    { path: '/repo', branch: 'main', is_hyperade: false, task_id: null },
+    { path: '/repo-wt', branch: 'hyperade/t1', is_hyperade: true, task_id: 't1' },
+  ]));
+  await setImmediate();
+  const [okRepo] = view();
+  assert.equal(okRepo.error, undefined);
+  assert.equal(okRepo.tree?.task_id, 't1');
+  assert.equal(isolationHint('ws-1', okRepo), '');
+});
+
+test('RaceBar ignores stale readWorktrees(A) response after switching to target B', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  const pending = [];
+  const errors = [];
+  mockFetch(ctx, path => {
+    if (path.includes('/worktrees?')) return new Promise(r => pending.push(r));
+    return { ok: true };
+  });
+  let props = {
+    target: { node: 'desk', adapter: 'codex' }, workspaceId: 'wt-a', epoch: 1, disabled: false,
+    raceMeta: { raceId: 'r1', parentWorkspaceId: 'base-a', taskId: 'race-r1-1', branch: 'hyperade/race-r1-1' },
+    onDiff: () => {}, onNotice: () => {}, onError: m => errors.push(m), onCleaned: () => {},
+  };
+  const view = fixture(ctx, () => RaceBar(props));
+  button(view(), 'raceMerge').onClick();
+  assert.equal(pending.length, 1);
+  // Switch props in the same RaceBar instance to B without unmounting.
+  props = {
+    ...props, target: { node: 'desk', adapter: 'other' }, workspaceId: 'wt-b',
+    raceMeta: { raceId: 'r2', parentWorkspaceId: 'base-b', taskId: 'race-r2-2', branch: 'hyperade/race-r2-2' },
+  };
+  view();
+  assert.equal(button(view(), 'raceMerge').disabled, false);
+  pending[0](Response.json([{ path: '/repo-a', branch: 'branch-from-A', is_hyperade: false, task_id: null }]));
+  await setImmediate();
+  assert.equal(find(view(), 'dialog').length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test('SplitAgentPane checks live mesh in samePane, persists paused worktree on unmount, refreshes on unmounted 409, and isolates draftTree on target switch', async ctx => {
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  let resolveTree, rejectTurn, resolveStop, rejectStop;
+  const calls = mockFetch(ctx, path => {
+    if (path.includes('/workspaces')) return [{ id: 'ws-a', name: 'A' }];
+    if (path.includes('/threads')) return { threads: [{ id: 't1', title: 'T1' }] };
+    if (path.includes('/health')) return { online: true, capabilities: { steer: true } };
+    if (path.includes('/git/summary')) return { git_available: true, is_git_repo: true, branch: 'main' };
+    if (path.endsWith('/worktrees')) return new Promise(r => { resolveTree = r; });
+    if (path.endsWith('/turns')) return new Promise((_, rej) => { rejectTurn = rej; });
+    return { ok: true };
+  });
+  // #4: target removed from live mesh during createWorktree prevents startTurn.
+  let currentPane = { paneId: 'p1', nodeId: 'desk', adapterId: 'codex', threadId: '', workspaceId: 'ws-a' };
+  const view1 = fixture(ctx, () => SplitAgentPane({
+    pane: currentPane, epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: true,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {},
+  }));
+  view1();
+  await setImmediate();
+  view1();
+  await setImmediate();
+  find(view1(), 'textarea')[0].onInput({ currentTarget: { value: 'iso' } });
+  find(view1(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  assert.ok(resolveTree);
+  mockState.getState().nodes = [{ id: 'desk', name: 'Desk', online: true, adapters: [{ id: 'other' }] }];
+  const taskId1 = calls.filter(([p]) => p.endsWith('/worktrees')).at(-1)[2].task_id;
+  resolveTree(Response.json({ task_id: taskId1, workspace_id: 'wt-drop', branch: 'hyperade/' + taskId1 }));
+  await setImmediate();
+  assert.equal(calls.some(([p]) => p.endsWith('/turns')), false);
+
+  // #4: syncAfterControl checks stillSame BEFORE calling refreshThread when target vanishes during stop.
+  mockState.resetState();
+  const runKey = mockState.threadKey({ node: 'desk', adapter: 'codex' }, 't1');
+  mockState.getState().running.set(runKey, true);
+  mockState.getState().threads.set(runKey, { approvals: [], artifacts: [], revision: 1, detail: { id: 't1', messages: [], turn_seq: 4 } });
+  mockState.hooks.control = () => new Promise(r => { resolveStop = r; });
+  const viewStop = fixture(ctx, () => SplitAgentPane({
+    pane: { paneId: 'p-stop', nodeId: 'desk', adapterId: 'codex', threadId: 't1', workspaceId: '' },
+    epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: false,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {},
+  }));
+  viewStop();
+  await setImmediate();
+  const beforeStopRef = mockState.log.refreshes.length;
+  find(viewStop(), 'button').find(b => b['aria-label'] === i18n.t('stopTurn')).onClick();
+  await setImmediate();
+  mockState.getState().nodes = [{ id: 'desk', name: 'Desk', online: true, adapters: [{ id: 'other' }] }];
+  resolveStop();
+  await setImmediate();
+  assert.equal(mockState.log.refreshes.length, beforeStopRef);
+
+  // #5: createWorktree resolves after unmount -> saved via onLocalChange + notice, no startTurn.
+  mockState.resetState();
+  resolveTree = undefined;
+  const locals = [], notices = [];
+  const view2 = fixture(ctx, () => SplitAgentPane({
+    pane: { paneId: 'p2', nodeId: 'desk', adapterId: 'codex', threadId: '', workspaceId: 'ws-a' },
+    epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: true,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onOpenHandoff: () => {},
+    onNotice: m => notices.push(m), onSetIsolated: () => {}, onChange: () => {}, onLocalChange: l => locals.push(l),
+  }));
+  view2();
+  await setImmediate();
+  view2();
+  await setImmediate();
+  find(view2(), 'textarea')[0].onInput({ currentTarget: { value: 'pause me' } });
+  find(view2(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  view2.unmount();
+  const taskId2 = calls.filter(([p]) => p.endsWith('/worktrees')).at(-1)[2].task_id;
+  resolveTree(Response.json({ task_id: taskId2, workspace_id: 'wt-paused', branch: 'hyperade/' + taskId2 }));
+  await setImmediate();
+  assert.equal(calls.some(([p]) => p.endsWith('/turns')), false);
+  assert.equal(locals.at(-1)?.created?.workspace_id, 'wt-paused');
+  assert.ok(locals.at(-1)?.treeTask?.id);
+  assert.equal(notices.at(-1), i18n.t('splitWorktreeCreatedPaused', { branch: 'hyperade/' + taskId2 }));
+
+  // #8: draftTree on codex is NOT passed to git/summary on first render after switching to other.
+  mockState.resetState();
+  resolveTree = undefined;
+  rejectTurn = undefined;
+  let switchPane = { paneId: 'p3', nodeId: 'desk', adapterId: 'codex', threadId: '', workspaceId: 'ws-a' };
+  const view3 = fixture(ctx, () => SplitAgentPane({
+    pane: switchPane, epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: true,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {},
+  }));
+  view3();
+  await setImmediate();
+  view3();
+  await setImmediate();
+  find(view3(), 'textarea')[0].onInput({ currentTarget: { value: 'fail turn' } });
+  find(view3(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  const taskId3 = calls.filter(([p]) => p.endsWith('/worktrees')).at(-1)[2].task_id;
+  resolveTree(Response.json({ task_id: taskId3, workspace_id: 'wt-codex-only', branch: 'hyperade/' + taskId3 }));
+  await setImmediate();
+  rejectTurn(new TypeError('network lost'));
+  await setImmediate();
+  switchPane = { paneId: 'p3', nodeId: 'desk', adapterId: 'other', threadId: '', workspaceId: '' };
+  view3();
+  await setImmediate();
+  assert.equal(calls.some(([p]) => p.includes('/other/git/summary') && p.includes('wt-codex-only')), false);
+
+  // #7: unmounted startTurn and stop receiving 409 stale_turn_seq clear retry and refresh thread.
+  mockState.resetState();
+  rejectTurn = undefined;
+  const tKey = mockState.threadKey({ node: 'desk', adapter: 'codex' }, 't1');
+  mockState.getState().threads.set(tKey, { approvals: [], artifacts: [], revision: 1, detail: { id: 't1', messages: [], turn_seq: 5 } });
+  const cleared = [];
+  const view4 = fixture(ctx, () => SplitAgentPane({
+    pane: { paneId: 'p4', nodeId: 'desk', adapterId: 'codex', threadId: 't1', workspaceId: '' },
+    epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: false,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {}, onClearRetry: exp => cleared.push(exp),
+  }));
+  find(view4(), 'textarea')[0].onInput({ currentTarget: { value: 'stale send' } });
+  find(view4(), 'form')[0].onSubmit({ preventDefault() {} });
+  await setImmediate();
+  const refBefore4 = mockState.log.refreshes.length;
+  view4.unmount();
+  rejectTurn(new ApiError(409, 'stale', 'stale_turn_seq'));
+  await setImmediate();
+  assert.deepEqual(cleared, [{ nodeId: 'desk', adapterId: 'codex', threadId: 't1' }]);
+  assert.equal(mockState.log.refreshes.length, refBefore4 + 1);
+
+  mockState.resetState();
+  mockState.getState().running.set(tKey, true);
+  mockState.getState().threads.set(tKey, { approvals: [], artifacts: [], revision: 1, detail: { id: 't1', messages: [], turn_seq: 5 } });
+  mockState.hooks.control = () => new Promise((_, rej) => { rejectStop = rej; });
+  const view5 = fixture(ctx, () => SplitAgentPane({
+    pane: { paneId: 'p5', nodeId: 'desk', adapterId: 'codex', threadId: 't1', workspaceId: '' },
+    epoch: 1, focused: true, canClose: true, nodes: mockState.getState().nodes, demo: false, isolated: false,
+    ApprovalView: 'div', onFocus: () => {}, onClose: () => {}, onOpenDiff: () => {}, onNotice: () => {}, onOpenHandoff: () => {},
+    onSetIsolated: () => {}, onChange: () => {},
+  }));
+  view5();
+  await setImmediate();
+  const refBefore5 = mockState.log.refreshes.length;
+  find(view5(), 'button').find(b => b['aria-label'] === i18n.t('stopTurn')).onClick();
+  await setImmediate();
+  view5.unmount();
+  rejectStop(new ApiError(409, 'stale', 'stale_turn_seq'));
+  await setImmediate();
+  assert.equal(mockState.log.refreshes.length, refBefore5 + 1);
+});
+
+const gitActionsUrl = await moduleUrl('gitActionsApi.ts', { './api': apiUrl });
+const diffParserUrl = await moduleUrl('diffParser.ts');
+const { default: GitDiffModal } = await import(await moduleUrl('views/GitDiffModal.tsx', {
+  ...deps, '../gitActionsApi': gitActionsUrl, '../diffParser': diffParserUrl,
+  './DiffPane': data('export default "div";'),
+}, src => src.replace("import './diff.css';", '')));
+
+test('GitDiffModal aborts push and PR when stillValid() flips false after readGitSummary resolves', async ctx => {
+  patchGlobal(ctx, 'innerWidth', 1400);
+  patchGlobal(ctx, 'matchMedia', () => ({ matches: true, addEventListener() {}, removeEventListener() {} }));
+  patchGlobal(ctx, 'FormData', class {
+    constructor(form) { this.map = new Map(Object.entries(form?._fields ?? {})); }
+    get(k) { return this.map.get(k) ?? ''; }
+    has(k) { return Boolean(this.map.get(k)); }
+  });
+  let holdSummary = false, resolveSummary;
+  const calls = mockFetch(ctx, path => {
+    if (path.includes('/git/summary')) {
+      const reply = { git_available: true, is_git_repo: true, branch: 'hyperade/task', head: '12345678', files: [], counts: { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 } };
+      return holdSummary ? new Promise(r => { resolveSummary = () => r(Response.json(reply)); }) : reply;
+    }
+    if (path.includes('/git/diff')) return { files: [] };
+    if (path.includes('/git/pr/status')) return { available: true, authenticated: true };
+    return { branch: 'hyperade/task', remote: 'origin', url: 'https://example.invalid/pr/1' };
+  });
+  let valid = true, pending;
+  const run = job => { pending = job(); };
+  const view = fixture(ctx, () => GitDiffModal({
+    target: { node: 'desk', adapter: 'codex' }, workspaceId: 'ws-1', primaryId: 'ws-main',
+    tree: { branch: 'hyperade/task', task_id: 'task' }, stillValid: () => valid,
+    run, close: () => {},
+  }));
+  view();
+  await setImmediate();
+  view();
+  await setImmediate();
+  // Push aborted when stillValid turns false while readGitSummary is in flight.
+  holdSummary = true;
+  button(view(), 'diffPush').onClick();
+  find(view(), 'form')[0].onSubmit({ preventDefault() {}, currentTarget: { _fields: {} } });
+  await setImmediate();
+  assert.ok(resolveSummary);
+  valid = false;
+  resolveSummary();
+  await pending;
+  assert.equal(calls.some(([p]) => p.endsWith('/git/push')), false);
+  // PR aborted the same way.
+  valid = true;
+  resolveSummary = undefined;
+  button(view(), 'diffPr').onClick();
+  find(view(), 'form')[0].onSubmit({ preventDefault() {}, currentTarget: { _fields: { title: 'T', body: 'B', draft: false } } });
+  await setImmediate();
+  assert.ok(resolveSummary);
+  valid = false;
+  resolveSummary();
+  await pending;
+  assert.equal(calls.some(([p]) => p.endsWith('/git/pr')), false);
+});
+
+const cmdControl = {
+  repoCalls: [],
+  artifactCloses: 0,
+  mediaMatches: () => true,
+  isolated: true,
+};
+const cmdControlUrl = data(`export const ctrl = globalThis.__hyperadeCmdCtrl;`);
+globalThis.__hyperadeCmdCtrl = cmdControl;
+const cmdDeps = {
+  ...deps,
+  'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
+  '../handoff': data('export const subscribeHandoffs = () => () => {}, takeHandoffs = () => [];'),
+  '../icons': data('export const Sparkles = "i", Square = "i", X = "i";'),
+  '../IconsExtra': data('export const ArrowLeft="i",ArrowLeftRight="i",ArrowUp="i",ChevronDown="i",ChevronRight="i",Clock="i",FolderKanban="i",Network="i",Paperclip="i",Plus="i",RefreshCw="i",Route="i",Save="i",Search="i";'),
+  '../Art': data('export const Art = "i";'),
+  '../extensions': data('export const ExtensionHost = "div";'),
+  '../fleetSeats': fleetSeatsUrl,
+  '../SegmentedSwitch': data('export const SegmentedSwitch = ({ children }) => children;'),
+  '../RefreshButton': data('export const RefreshButton = "button";'),
+  '../kit': data(`import { ctrl } from ${JSON.stringify(cmdControlUrl)}; export const useMedia = q => ctrl.mediaMatches(q);`),
+  '../uiCore': data('export const Notice = "notice";'),
+  '../ReplyArtifacts': data(`import { ctrl } from ${JSON.stringify(cmdControlUrl)}; const close = () => { ctrl.artifactCloses++; }; export const Artifacts = "div", useArtifactPreview = () => ({ open: () => {}, close, modal: null });`),
+  './MessageBlocks': data('export const checkpointSeq = () => undefined, finalProjection = () => false, MessageBlocks = "div", splitHistory = (m = []) => ({ earlier: [], tail: m }), turnMessages = t => t, TurnDiff = "div";'),
+  '../splitHelpers': hUrl,
+  './WorktreeBadge': data(`import { ctrl } from ${JSON.stringify(cmdControlUrl)}; export const isolationHint = () => "", useIsolation = () => [ctrl.isolated, v => { ctrl.isolated = v; }], useRepository = (t, id) => { ctrl.repoCalls.push([t.node, t.adapter, id]); return [{ git: true }, () => {}]; }, WorktreeBadge = "div";`),
+  './UsageBadge': data('export default "div";'),
+};
+const { default: CommanderView, AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', cmdDeps, src =>
+  src.replace('function AgentPane(', 'export function AgentPane(')
+    .replace("import '../ops.css';", '')
+    .replace("import '../replyReader.css';", ''),
+));
+
+test('CommanderView closes projectDialog and resets S2 state on target switch, isolates treeTask on first render, blocks busy closePrimary, and guards same-tuple uploads/receipts', async ctx => {
+  const storage = new Map();
+  patchGlobal(ctx, 'localStorage', {
+    getItem: k => storage.get(k) ?? null,
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: k => storage.delete(k),
+  });
+  patchGlobal(ctx, 'FormData', class {
+    constructor(form) { this.map = new Map(Object.entries(form?._fields ?? {})); }
+    get(k) { return this.map.get(k) ?? ''; }
+    has(k) { return Boolean(this.map.get(k)); }
+  });
+  patchGlobal(ctx, 'requestAnimationFrame', () => 0);
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  cmdControl.repoCalls = [];
+  cmdControl.artifactCloses = 0;
+  cmdControl.mediaMatches = q => q === '(min-width:1280px)';
+  cmdControl.isolated = false;
+  const roster = [
+    { id: 'desk', name: 'Desk', online: true, adapters: [{ id: 'codex', capabilities: { workspaces: true, media: true, models: true } }, { id: 'other', capabilities: { workspaces: true, models: true } }] },
+    { id: 'lab', name: 'Lab', online: true, adapters: [{ id: 'codex', capabilities: { workspaces: true } }] },
+  ];
+  mockState.getState().nodes = roster;
+  let resolveUpload, resolveTurn, failWorktree = false;
+  const calls = mockFetch(ctx, (path, method) => {
+    if (path.includes('/workspaces') && method === 'POST') return { id: 'ws-created', name: 'Created' };
+    if (path.includes('/workspaces')) return [{ id: 'w1', name: 'W1' }];
+    if (path.includes('/threads')) return { threads: [] };
+    if (path.includes('/health')) return { online: true, capabilities: { workspaces: true, media: true, models: true } };
+    if (path.includes('/models')) return { default_model: 'm1', models: [{ id: 'm1', label: 'M1', efforts: ['low'] }, { id: 'm2', label: 'M2', efforts: ['high'] }] };
+    if (path.includes('/media')) return new Promise(r => { resolveUpload = r; });
+    if (path.endsWith('/worktrees')) return failWorktree ? Promise.reject(new TypeError('lost')) : { task_id: 'tk', workspace_id: 'wt', branch: 'hyperade/tk' };
+    if (path.endsWith('/turns')) return resolveTurn === 'hold' ? new Promise(r => { resolveTurn = r; }) : { thread_id: 't-new' };
+    return { ok: true };
+  });
+
+  // #1, S2 & #8: projectDialog closes/resets, byProject resets, artifact closes, stale submit aborts, treeTask doesn't leak to B.
+  let target = { node: 'desk', adapter: 'codex' };
+  let selection = { node: 'desk', adapter: 'codex', workspace: '', thread: '' };
+  mockState.getState().selection = selection;
+  let primaryPaneId = 'primary', activePaneId = 'primary';
+  let promotedState;
+  const consumed = [];
+  const makePaneProps = () => ({
+    target, selection, epoch: 1, offline: false,
+    node: roster.find(r => r.id === target.node),
+    agent: roster.find(r => r.id === target.node).adapters.find(a => a.id === target.adapter),
+    roster, computeOnly: [], reviews: new Map(),
+    maxCols: 2, primaryPaneId, promotedState, extraPanes: [], focusedPaneId: 'primary', indexCollapsed: false,
+    workspaceTick: 0, sendingPanes: [], paneStatus: {},
+    isPaneSending: () => false, isSplitPaneOffline: () => false, isSplitDiffCurrent: () => false,
+    getPaneLocal: () => undefined, getPrimaryPaneId: () => activePaneId,
+    onConsumePromoted: seq => { consumed.push(seq); promotedState = undefined; },
+    onAddNode: () => {}, onManage: () => {}, onToggleIndex: () => {}, onToggleSplit: () => {},
+    onAddPane: () => {}, onClosePrimary: () => {}, onFocusPane: () => {}, onUpdatePane: () => {},
+    onClosePane: () => {}, onPaneSending: () => {}, onPaneLocal: () => {}, onPaneStatus: () => {},
+    onOpenHandoff: () => {}, onOpenFanout: () => {}, onOpenSplitDiff: () => {}, onCloseSplitDiff: () => {},
+    onClearPrimaryRace: () => {}, onNotice: () => {},
+  });
+  const paneView = fixture(ctx, () => AgentPane(makePaneProps()));
+  let tree = paneView();
+  await setImmediate();
+  // Attach mock refs for projectDialog & projectForm.
+  const dialogNode = nodes(tree).find(n => n.type === 'dialog' && n.props.class === 'project-dialog');
+  const formNode = nodes(dialogNode).find(n => n.type === 'form');
+  let dialogCloses = 0, formResets = 0;
+  dialogNode.ref.current = { open: false, showModal() { this.open = true; }, close() { this.open = false; dialogCloses++; } };
+  formNode.ref.current = { reset() { formResets++; } };
+  // Toggle byProject on (S2) and open project dialog (#1).
+  find(paneView(), 'button').find(b => b.children?.[1] === i18n.t('byProject')).onClick();
+  assert.equal(find(paneView(), 'button').find(b => b.children?.[1] === i18n.t('byProject'))['aria-pressed'], true);
+  find(paneView(), 'button').find(b => b['aria-label'] === i18n.t('newProject')).onClick();
+  assert.equal(dialogNode.ref.current.open, true);
+  // Seed a failed treeTask on desk/codex for #8.
+  cmdControl.isolated = true;
+  failWorktree = true;
+  find(paneView(), 'textarea')[0].onInput({ currentTarget: { value: 'iso-fail' } });
+  find(paneView(), 'form').find(f => !f.class).onSubmit({ preventDefault() {} });
+  await setImmediate();
+  // Switch target to lab/codex: #1 dialog closes, S2 byProject & artifact reset, #8 repo never queried with w1.
+  cmdControl.repoCalls = [];
+  target = { node: 'lab', adapter: 'codex' };
+  selection = { node: 'lab', adapter: 'codex', workspace: '', thread: '' };
+  mockState.getState().selection = selection;
+  const switchedTree = paneView();
+  assert.equal(cmdControl.repoCalls.some(([n, , id]) => n === 'lab' && id === 'w1'), false);
+  assert.equal(dialogCloses, 1);
+  assert.equal(dialogNode.ref.current.open, false);
+  assert.equal(formResets >= 2, true);
+  assert.equal(cmdControl.artifactCloses >= 1, true);
+  assert.equal(find(paneView(), 'button').find(b => b.children?.[1] === i18n.t('byProject'))['aria-pressed'], false);
+  // Submitting the stale project dialog form on lab does NOT POST /workspaces.
+  nodes(nodes(switchedTree).find(n => n.type === 'dialog')).find(n => n.type === 'form')
+    .props.onSubmit({ preventDefault() {}, currentTarget: { _fields: { name: 'WrongHost' } } });
+  await setImmediate();
+  assert.equal(calls.some(([p, m]) => p.includes('/workspaces') && m === 'POST'), false);
+
+  // #3: same-tuple promotion clears staged media, discards in-flight upload and ignores stale startTurn receipt.
+  cmdControl.isolated = false;
+  target = { node: 'desk', adapter: 'codex' };
+  selection = { node: 'desk', adapter: 'codex', workspace: '', thread: '' };
+  mockState.getState().selection = selection;
+  const sameView = fixture(ctx, () => AgentPane(makePaneProps()));
+  sameView();
+  await setImmediate();
+  const fileInput = find(sameView(), 'input').find(i => i.type === 'file');
+  fileInput.onChange({ currentTarget: { files: [{ name: 'a.txt', size: 10 }], value: '' } });
+  await setImmediate();
+  resolveUpload(Response.json({ media_id: 'm-old', name: 'a.txt', size: 10 }));
+  await setImmediate();
+  assert.ok(find(sameView(), 'div').some(d => d.class === 'cmd-staged'));
+  // Start a second upload (pending) and a turn (pending), then promote synchronously to pane-2 on same tuple!
+  resolveUpload = undefined;
+  find(sameView(), 'input').find(i => i.type === 'file').onChange({ currentTarget: { files: [{ name: 'b.txt', size: 10 }], value: '' } });
+  await setImmediate();
+  const staleUploadResolve = resolveUpload;
+  // Switch activePaneId synchronously as handleClosePrimary does.
+  activePaneId = 'pane-2';
+  staleUploadResolve(Response.json({ media_id: 'm-late', name: 'b.txt', size: 10 }));
+  await setImmediate();
+  primaryPaneId = 'pane-2';
+  const promotedTree = sameView();
+  assert.equal(find(promotedTree, 'div').some(d => d.class === 'cmd-staged'), false);
+  // Now test stale startTurn receipt on same tuple after synchronous promotion, and confirm no leaked media_ids.
+  mockState.log.selections.length = 0;
+  resolveTurn = 'hold';
+  find(sameView(), 'textarea')[0].onInput({ currentTarget: { value: 'old turn' } });
+  find(sameView(), 'form').find(f => !f.class).onSubmit({ preventDefault() {} });
+  await setImmediate();
+  assert.equal(calls.filter(([p]) => p.endsWith('/turns')).at(-1)[2].media_ids, undefined);
+  const staleTurnResolve = resolveTurn;
+  activePaneId = 'pane-3';
+  staleTurnResolve(Response.json({ thread_id: 't-stale-old' }));
+  await setImmediate();
+  assert.equal(mockState.log.selections.length, 0);
+
+  // #5, #6 & #12 via real CommanderView + AgentPane!
+  mockState.resetState();
+  mockState.getState().nodes = roster;
+  mockState.getState().selection = { node: 'desk', adapter: 'codex', workspace: '', thread: '' };
+  storage.set('hyperade:model:desk:other', JSON.stringify({ model: 'm2', effort: 'high' }));
+  resolveTurn = undefined;
+  const cmdView = fixture(ctx, () => CommanderView());
+  const getAgentProps = () => nodes(cmdView()).find(n => n.type === AgentPane).props;
+  getAgentProps().onToggleSplit();
+  const extra = getAgentProps().extraPanes[0];
+  assert.equal(extra.adapterId, 'other');
+  // #5: primary busy blocks handleClosePrimary and disables close button with splitPaneBusy title.
+  mockState.setCommanderBusy(1, { node: 'desk', adapter: 'codex' }, 'send');
+  const busyPrimaryProps = getAgentProps();
+  const apBusy = fixture(ctx, () => AgentPane(busyPrimaryProps));
+  const closeBtn1 = find(apBusy(), 'button').find(b => b['aria-label'] === i18n.t('splitClosePane'));
+  assert.equal(closeBtn1.disabled, true);
+  assert.equal(closeBtn1.title, i18n.t('splitPaneBusy'));
+  busyPrimaryProps.onClosePrimary();
+  assert.equal(getAgentProps().primaryPaneId, 'primary');
+  assert.ok(find(cmdView(), 'notice').some(n => n.children === i18n.t('splitPaneBusy')));
+  // #5: next-primary secondary pane sending also blocks handleClosePrimary.
+  mockState.setCommanderBusy(1, { node: 'desk', adapter: 'codex' }, undefined);
+  getAgentProps().onPaneSending(extra.paneId, true);
+  getAgentProps().onClosePrimary();
+  assert.equal(getAgentProps().primaryPaneId, 'primary');
+  getAgentProps().onPaneSending(extra.paneId, false);
+  // #6: seed secondary paneLocal with trailing-space draft and retry context (no model/effort).
+  const retryCtx = JSON.stringify({ prompt: 'hello', workspace_id: 'w1' });
+  getAgentProps().onPaneStatus(extra.paneId, { workspaceId: 'w1', offline: false });
+  getAgentProps().onPaneLocal(extra.paneId, {
+    draft: 'hello ',
+    retry: { context: retryCtx, id: 'req-keep-1', model: '', effort: '' },
+  });
+  getAgentProps().onClosePrimary();
+  const afterPromote = getAgentProps();
+  assert.equal(afterPromote.primaryPaneId, extra.paneId);
+  assert.equal(afterPromote.promotedState?.draft, 'hello');
+  assert.equal(afterPromote.promotedState?.scope, JSON.stringify([extra.paneId, 'desk', 'other', '', 'w1']));
+  // #12: mount AgentPane #1, verify promotedState is applied AND consumed (cleared in parent).
+  let ap1Props = getAgentProps();
+  const ap1 = fixture(ctx, () => AgentPane(ap1Props));
+  ap1();
+  await setImmediate();
+  ap1Props = getAgentProps();
+  assert.equal(ap1Props.promotedState, undefined);
+  assert.equal(find(ap1(), 'textarea')[0].value, 'hello');
+  // #6: retry submit reuses exact request_id despite saved m2/high in localStorage.
+  // Also flush a render with catalog loaded before asserting retry preserves request_id without model/effort.
+  ap1();
+  await setImmediate();
+  const pickerNode = nodes(ap1()).find(n => n.type?.name === 'ModelPicker');
+  assert.ok(pickerNode?.props.catalog.models.some(m => m.id === 'm2'));
+  assert.equal(pickerNode.props.model, '');
+  assert.equal(pickerNode.props.effort, '');
+  const turnsBefore = calls.filter(([p]) => p.endsWith('/turns')).length;
+  find(ap1(), 'form').find(f => !f.class).onSubmit({ preventDefault() {} });
+  await setImmediate();
+  const retryBody = calls.filter(([p]) => p.endsWith('/turns'))[turnsBefore][2];
+  assert.equal(retryBody.request_id, 'req-keep-1');
+  assert.equal(retryBody.prompt, 'hello');
+  assert.equal(retryBody.model, undefined);
+  assert.equal(retryBody.effort, undefined);
+  assert.equal(storage.get('hyperade:model:desk:other'), JSON.stringify({ model: 'm2', effort: 'high' }));
+  // #12: unmount & remount AgentPane #2 in the same epoch -> stale promoted draft is NOT restored.
+  ap1.unmount();
+  mockState.getState().selection = { node: 'desk', adapter: 'other', workspace: 'w1', thread: '' };
+  const ap2Props = getAgentProps();
+  assert.equal(ap2Props.promotedState, undefined);
+  const ap2 = fixture(ctx, () => AgentPane(ap2Props));
+  ap2();
+  assert.equal(find(ap2(), 'textarea')[0].value, '');
 });

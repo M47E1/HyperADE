@@ -38,18 +38,22 @@ export function useRepository(target: AgentTarget, id: string, recovery: number,
     const abort = new AbortController();
     const { signal } = abort;
     setRepo(undefined);
+    let git = false;
     void readGitSummary(target, id, AbortSignal.any([signal, AbortSignal.timeout(10_000)])).then(async summary => {
       if (signal.aborted) return;
       if (!summary.git_available || typeof summary.is_git_repo !== 'boolean') throw new Error(t('gitUnavailable'));
-      const git = summary.is_git_repo;
-      setRepo({ scope, value: { id, git, unborn: summary.unborn } });
-      if (!git || summary.unborn || !summary.branch?.startsWith('hyperade/')) return;
-      // A branch name alone does not prove this is a managed checkout.
-      const entries = await readWorktrees(target, id, signal);
+      git = summary.is_git_repo;
+      if (!git || summary.unborn || !summary.branch?.startsWith('hyperade/')) {
+        setRepo({ scope, value: { id, git, unborn: summary.unborn } });
+        return;
+      }
+      // A branch name alone does not prove this is a managed checkout; wait for worktrees before marking ready.
+      const entries = await readWorktrees(target, id, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
+      if (signal.aborted) return;
       const tree = entries.find(row => row.is_hyperade && row.branch === summary.branch && (!path || row.path === path));
-      if (!signal.aborted && tree) setRepo({ scope, value: { id, git, tree, primaryPath: entries[0].path } });
+      setRepo({ scope, value: tree ? { id, git, tree, primaryPath: entries[0].path } : { id, git, unborn: summary.unborn } });
     }).catch(error => {
-      if (!signal.aborted) setRepo(current => (current?.scope === scope ? current : { scope, value: { id, git: false, error: errorText(error) } }));
+      if (!signal.aborted) setRepo({ scope, value: { id, git, error: errorText(error) } });
     });
     return () => abort.abort();
   }, [target, id, recovery, path, retry, scope]);

@@ -20,18 +20,22 @@ import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessag
 import { isolationHint, useRepository } from './WorktreeBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+const targetExistsInMesh = (target: AgentTarget) =>
+  Boolean(getState().nodes.find(row => row.id === target.node)?.adapters.some(entry => entry.id === target.adapter));
 
 export interface PaneRetryState {
   context: string;
   id: string;
   seq?: number;
+  model?: string;
+  effort?: string;
 }
 
 export interface PaneLocalState {
   draft: string;
   retry?: PaneRetryState;
-  created?: CreatedTree & { thread?: string };
-  treeTask?: { id: string; source: string };
+  created?: CreatedTree & { thread?: string; targetKey?: string };
+  treeTask?: { id: string; source: string; targetKey?: string };
 }
 
 export interface SplitDiffRequest {
@@ -69,6 +73,9 @@ export function RaceBar({
   const mountedRef = useRef(true);
   const epochRef = useRef(epoch);
   epochRef.current = epoch;
+  const raceKey = JSON.stringify([target.node, target.adapter, raceMeta.taskId, workspaceId, raceMeta.branch]);
+  const raceKeyRef = useRef(raceKey);
+  raceKeyRef.current = raceKey;
   const locked = disabled || Boolean(busy);
 
   useEffect(() => {
@@ -77,19 +84,23 @@ export function RaceBar({
   }, []);
 
   useEffect(() => {
+    busyRef.current = false;
+    setBusy('');
     setMergeTargetBranch('');
     setCleanOpen(false);
     setDirtyPaths(undefined);
     setModalError('');
-  }, [target.node, target.adapter, workspaceId, raceMeta.taskId, epoch]);
+  }, [raceKey, epoch]);
 
   async function requestMerge() {
     if (locked || busyRef.current) return;
     const reqEpoch = epoch;
+    const reqRaceKey = raceKey;
     const reqTarget = target;
     const reqWorkspaceId = workspaceId;
     const reqBranch = raceMeta.branch;
-    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch
+      && getState().epoch === reqEpoch && raceKeyRef.current === reqRaceKey;
     busyRef.current = true;
     setBusy('merge');
     setModalError('');
@@ -106,19 +117,23 @@ export function RaceBar({
     } catch (err) {
       if (active()) onError(errorText(err));
     } finally {
-      busyRef.current = false;
-      if (mountedRef.current) setBusy('');
+      if (raceKeyRef.current === reqRaceKey && epochRef.current === reqEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy('');
+      }
     }
   }
 
   async function confirmMerge() {
     if (!mergeTargetBranch || locked || busyRef.current) return;
     const reqEpoch = epoch;
+    const reqRaceKey = raceKey;
     const reqTarget = target;
     const reqWorkspaceId = workspaceId;
     const reqBranch = raceMeta.branch;
     const reqTargetBranch = mergeTargetBranch;
-    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch
+      && getState().epoch === reqEpoch && raceKeyRef.current === reqRaceKey;
     if (getState().epoch !== reqEpoch) return;
     busyRef.current = true;
     setBusy('merge');
@@ -128,6 +143,7 @@ export function RaceBar({
     try {
       end = beginWrite(reqEpoch);
       const { gitActions } = await import('../gitActionsApi');
+      if (!active()) return;
       await gitActions(reqTarget, reqWorkspaceId).merge(reqBranch, reqTargetBranch);
       if (!active()) return;
       setMergeTargetBranch('');
@@ -146,19 +162,23 @@ export function RaceBar({
     } finally {
       end?.();
       setCommanderBusy(reqEpoch, reqTarget);
-      busyRef.current = false;
-      if (mountedRef.current) setBusy('');
+      if (raceKeyRef.current === reqRaceKey && epochRef.current === reqEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy('');
+      }
     }
   }
 
   async function confirmClean() {
     if (locked || busyRef.current) return;
     const reqEpoch = epoch;
+    const reqRaceKey = raceKey;
     const reqTarget = target;
     const reqParentWorkspaceId = raceMeta.parentWorkspaceId;
     const reqTaskId = raceMeta.taskId;
     const reqBranch = raceMeta.branch;
-    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch
+      && getState().epoch === reqEpoch && raceKeyRef.current === reqRaceKey;
     if (getState().epoch !== reqEpoch) return;
     busyRef.current = true;
     setBusy('clean');
@@ -186,8 +206,10 @@ export function RaceBar({
     } finally {
       end?.();
       setCommanderBusy(reqEpoch, reqTarget);
-      busyRef.current = false;
-      if (mountedRef.current) setBusy('');
+      if (raceKeyRef.current === reqRaceKey && epochRef.current === reqEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusy('');
+      }
     }
   }
 
@@ -244,7 +266,7 @@ type ApprovalViewProps = {
 export default function SplitAgentPane({
   pane, epoch, focused, canClose, nodes, demo, isolated, initialLocal, ApprovalView,
   onFocus, onChange, onClose, onOpenDiff, onNotice, onOpenHandoff, onSetIsolated,
-  onSendingChange, onLocalChange, onStatusChange,
+  onSendingChange, onLocalChange, onStatusChange, onClearRetry,
 }: {
   pane: SplitPaneState;
   epoch: number;
@@ -265,6 +287,7 @@ export default function SplitAgentPane({
   onSendingChange?: (sending: boolean) => void;
   onLocalChange?: (local: PaneLocalState) => void;
   onStatusChange?: (status: { workspaceId: string; offline: boolean }) => void;
+  onClearRetry?: (expected: PaneIdentity) => void;
 }) {
   // Never fall back to nodes[0] or adapters[0] when a pane's target disappears.
   const node = nodes.find(row => row.id === pane.nodeId);
@@ -308,10 +331,12 @@ export default function SplitAgentPane({
   const [refreshTick, setRefreshTick] = useState(0);
   const [wsRefresh, setWsRefresh] = useState(0);
   const [draft, setDraft] = useState(() => initialLocal?.draft ?? '');
-  const [created, setCreated] = useState<(CreatedTree & { thread?: string }) | undefined>(() => initialLocal?.created);
+  const [rawCreated, setCreated] = useState<(CreatedTree & { thread?: string; targetKey?: string }) | undefined>(() => initialLocal?.created);
+  const created = targetKey && rawCreated?.targetKey === targetKey ? rawCreated : undefined;
   const [sending, setSending] = useState(false);
   const retryId = useRef<PaneRetryState | undefined>(initialLocal?.retry);
-  const treeTask = useRef<{ id: string; source: string } | undefined>(initialLocal?.treeTask);
+  const treeTask = useRef<{ id: string; source: string; targetKey?: string } | undefined>(initialLocal?.treeTask);
+  const scopedTreeTask = targetKey && treeTask.current?.targetKey === targetKey ? treeTask.current : undefined;
   const localRef = useRef<PaneLocalState>({
     draft: initialLocal?.draft ?? '',
     retry: initialLocal?.retry,
@@ -337,6 +362,10 @@ export default function SplitAgentPane({
   onLocalChangeRef.current = onLocalChange;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const onClearRetryRef = useRef(onClearRetry);
+  onClearRetryRef.current = onClearRetry;
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
 
   const syncLocal = useCallback((patch: Partial<PaneLocalState>) => {
     localRef.current = { ...localRef.current, ...patch };
@@ -350,11 +379,11 @@ export default function SplitAgentPane({
     retryId.current = value;
     syncLocal({ retry: value });
   }, [syncLocal]);
-  const updateCreated = useCallback((value: (CreatedTree & { thread?: string }) | undefined) => {
+  const updateCreated = useCallback((value: (CreatedTree & { thread?: string; targetKey?: string }) | undefined) => {
     setCreated(value);
     syncLocal({ created: value });
   }, [syncLocal]);
-  const updateTreeTask = useCallback((value: { id: string; source: string } | undefined) => {
+  const updateTreeTask = useCallback((value: { id: string; source: string; targetKey?: string } | undefined) => {
     treeTask.current = value;
     syncLocal({ treeTask: value });
   }, [syncLocal]);
@@ -438,15 +467,17 @@ export default function SplitAgentPane({
     if (prevScopeRef.current === scopeKey) return;
     prevScopeRef.current = scopeKey;
     pinned.current = true;
-    const keepTree = pane.threadId && localRef.current.created?.thread === pane.threadId ? localRef.current.created : undefined;
+    const keepTree = targetKey && pane.threadId && localRef.current.created?.thread === pane.threadId
+      && localRef.current.created?.targetKey === targetKey ? localRef.current.created : undefined;
     updateRetry(undefined);
     updateDraft('');
     updateCreated(keepTree);
     updateTreeTask(undefined);
+    artifact.close();
     setActionError('');
     setPaneNotice('');
     setDetailError('');
-  }, [scopeKey, pane.threadId, updateRetry, updateDraft, updateCreated, updateTreeTask]);
+  }, [scopeKey, pane.threadId, targetKey, artifact.close, updateRetry, updateDraft, updateCreated, updateTreeTask]);
 
   useEffect(() => {
     if (targetMissing || !pane.threadId || !nodeId || !adapterId) {
@@ -501,8 +532,16 @@ export default function SplitAgentPane({
   const listedThread = threads.find(row => row.id === pane.threadId);
   const draftTree = !targetMissing && !pane.threadId && !created?.thread ? created : undefined;
   const sessionTree = !targetMissing && pane.threadId && created?.thread === pane.threadId ? created : undefined;
-  const pickedWorkspace = workspacesReady && pane.workspaceId && workspaces.some(w => w.id === pane.workspaceId) ? pane.workspaceId : '';
-  const source = pickedWorkspace || (workspacesReady ? treeTask.current?.source : '') || (workspacesReady && workspaces.length === 1 ? workspaces[0].id : '');
+  const hasExplicitWorkspace = !pane.threadId && Boolean(pane.workspaceId);
+  const pickedWorkspace = workspacesReady && hasExplicitWorkspace && workspaces.some(w => w.id === pane.workspaceId)
+    ? pane.workspaceId : '';
+  const workspaceMissing = !targetMissing && workspacesReady && hasExplicitWorkspace && !pickedWorkspace && !draftTree;
+  const source = !workspacesReady ? ''
+    : hasExplicitWorkspace
+      ? pickedWorkspace
+      : (scopedTreeTask
+        ? (workspaces.some(w => w.id === scopedTreeTask.source) ? scopedTreeTask.source : '')
+        : (workspaces.length === 1 ? workspaces[0].id : ''));
   const activeWorkspaceId = targetMissing ? ''
     : pane.threadId
       ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || pane.workspaceId || '')
@@ -511,9 +550,9 @@ export default function SplitAgentPane({
   const [repo, retryRepo] = useRepository(target, !demo && !targetMissing && activeWorkspaceId ? activeWorkspaceId : '', recovery, activeWorkspace?.path);
   const showIsolation = !demo && !targetMissing && !pane.threadId && workspacesReady && (!!draftTree || !repo || repo.git || !!repo.error);
   const isolate = showIsolation && isolated && !draftTree;
-  const hint = isolate ? isolationHint(source, repo) : '';
+  const hint = isolate && !workspaceMissing ? isolationHint(source, repo) : '';
   const primaryId = repo?.primaryPath && workspaces.find(w => (w.path || w.id) === repo.primaryPath)?.id;
-  const canSend = !blocked && !hint && Boolean(draft.trim()) && (running
+  const canSend = !blocked && !hint && !workspaceMissing && Boolean(draft.trim()) && (running
     ? steer && canControl
     : (pane.threadId ? Boolean(live.detail) : workspacesReady));
   const gitDisabled = blocked || running || demo || (pane.threadId !== '' && !live.detail);
@@ -542,6 +581,7 @@ export default function SplitAgentPane({
 
   async function syncAfterControl(reqTarget: AgentTarget, reqThreadId: string, reqEpoch: number, stillSame: () => boolean): Promise<boolean> {
     if (!reqThreadId) return true;
+    if (!stillSame()) return false;
     try {
       await refreshThread(reqTarget, reqThreadId, reqEpoch, AbortSignal.timeout(10_000));
       if (stillSame()) setDetailError('');
@@ -553,13 +593,14 @@ export default function SplitAgentPane({
   }
 
   async function send() {
-    if (sendingRef.current || !canSend || targetMissing || !nodeId || !adapterId) return;
+    if (sendingRef.current || !canSend || workspaceMissing || targetMissing || !nodeId || !adapterId) return;
     const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
     if (getCommanderBusy(getState(), reqTarget)) return;
     const text = draft.trim();
     const reqPaneId = pane.paneId;
     const reqThreadId = pane.threadId;
     const reqKey = key;
+    const reqTargetKey = JSON.stringify([reqTarget.node, reqTarget.adapter]);
     const reqEpoch = epoch;
     const reqVersion = versionRef.current;
     const reqRunning = running;
@@ -568,7 +609,8 @@ export default function SplitAgentPane({
     const reqDraftTree = draftTree;
     const reqActiveWorkspace = reqThreadId ? activeWorkspaceId : source;
     const reqExpected: PaneIdentity = { nodeId: reqTarget.node, adapterId: reqTarget.adapter, threadId: reqThreadId };
-    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion
+      && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget);
     pinned.current = true;
     sendingRef.current = true;
     onSendingChangeRef.current?.(true);
@@ -584,7 +626,7 @@ export default function SplitAgentPane({
         if (samePane()) {
           updateRetry(undefined);
           updateDraft('');
-        } else if (!mountedRef.current && getState().epoch === reqEpoch) {
+        } else if (!mountedRef.current && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget)) {
           onChangeRef.current({ threadId: reqThreadId }, reqExpected);
         }
         const synced = await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
@@ -593,12 +635,20 @@ export default function SplitAgentPane({
       }
       let prepared = reqDraftTree;
       if (reqIsolate) {
-        const retry = !!treeTask.current;
-        const task = treeTask.current ?? { source: reqSource, id: newId() };
+        const activeTask = treeTask.current?.targetKey === reqTargetKey ? treeTask.current : undefined;
+        const retry = !!activeTask;
+        const task = activeTask ?? { targetKey: reqTargetKey, source: reqSource, id: newId() };
         updateTreeTask(task);
         prepared = await createWorktree(reqTarget, reqSource, task.id, retry);
-        if (!samePane()) return;
-        updateCreated(prepared);
+        if (!samePane()) {
+          if (!mountedRef.current && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget)) {
+            treeTask.current = task;
+            syncLocal({ created: { ...prepared, targetKey: reqTargetKey }, treeTask: task });
+            onNoticeRef.current?.(t('splitWorktreeCreatedPaused', { branch: prepared.branch }));
+          }
+          return;
+        }
+        updateCreated({ ...prepared, targetKey: reqTargetKey });
         setWsRefresh(n => n + 1);
       }
       const workspace = reqThreadId ? reqActiveWorkspace : (prepared?.workspace_id ?? reqSource);
@@ -611,7 +661,13 @@ export default function SplitAgentPane({
       let entry = retryId.current;
       if (entry?.context !== context) {
         const latest = getThreadState(getState(), reqKey);
-        entry = { context, id: newId(), seq: reqThreadId ? (latest.detail?.turn_seq ?? latest.turnSeq) : undefined };
+        entry = {
+          context,
+          id: newId(),
+          seq: reqThreadId ? (latest.detail?.turn_seq ?? latest.turnSeq) : undefined,
+          model: '',
+          effort: '',
+        };
         updateRetry(entry);
       }
       const requestId = entry.id;
@@ -625,20 +681,29 @@ export default function SplitAgentPane({
       const patch: Partial<SplitPaneState> = prepared ? { threadId: id, workspaceId: prepared.workspace_id } : { threadId: id };
       if (!samePane()) {
         // Forward only if unmounted (e.g. promoted to primary) and caller verifies matching identity.
-        if (!mountedRef.current && reqPaneId) onChangeRef.current(patch, reqExpected);
+        if (!mountedRef.current && reqPaneId && targetExistsInMesh(reqTarget)) onChangeRef.current(patch, reqExpected);
         return;
       }
-      if (prepared) updateCreated({ ...prepared, thread: id });
+      if (prepared) updateCreated({ ...prepared, thread: id, targetKey: reqTargetKey });
       updateRetry(undefined);
       updateDraft('');
       if (id !== reqThreadId) onChangeRef.current(patch, reqExpected);
     } catch (err) {
+      const conflict = turnConflict(err);
       if (samePane()) {
-        const conflict = turnConflict(err);
         setActionError(conflict || errorText(err));
         if (conflict) {
           if (!reqRunning) updateRetry(undefined);
           await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
+        }
+      } else if (!mountedRef.current && conflict && getState().epoch === reqEpoch) {
+        if (!reqRunning) {
+          retryId.current = undefined;
+          localRef.current = { ...localRef.current, retry: undefined };
+          onClearRetryRef.current?.(reqExpected);
+        }
+        if (reqThreadId && targetExistsInMesh(reqTarget)) {
+          void refreshThread(reqTarget, reqThreadId, reqEpoch, AbortSignal.timeout(10_000)).catch(() => {});
         }
       }
     } finally {
@@ -657,7 +722,8 @@ export default function SplitAgentPane({
     const reqThreadId = pane.threadId;
     const reqEpoch = epoch;
     const reqVersion = versionRef.current;
-    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion
+      && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget);
     setActionError('');
     setCommanderBusy(reqEpoch, reqTarget, 'stop');
     let end: (() => void) | undefined;
@@ -666,10 +732,12 @@ export default function SplitAgentPane({
       await controlSelectedTurn(reqTarget, reqThreadId, 'stop');
       await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
     } catch (err) {
+      const conflict = turnConflict(err);
       if (samePane()) {
-        const conflict = turnConflict(err);
         setActionError(conflict || errorText(err));
         if (conflict) await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
+      } else if (!mountedRef.current && conflict && getState().epoch === reqEpoch && reqThreadId && targetExistsInMesh(reqTarget)) {
+        void refreshThread(reqTarget, reqThreadId, reqEpoch, AbortSignal.timeout(10_000)).catch(() => {});
       }
     } finally {
       end?.();
@@ -685,7 +753,8 @@ export default function SplitAgentPane({
     const reqKey = key;
     const reqEpoch = epoch;
     const reqVersion = versionRef.current;
-    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion
+      && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget);
     setActionError('');
     setCommanderBusy(reqEpoch, reqTarget, 'approval');
     let end: (() => void) | undefined;
@@ -769,7 +838,9 @@ export default function SplitAgentPane({
           disabled={sending} onClick={onClose}><X size={15}/></button>}
       </div>
     </header>
-    {!targetMissing && pane.raceMeta && !demo && <RaceBar target={target} workspaceId={activeWorkspaceId || pane.raceMeta.parentWorkspaceId}
+    {!targetMissing && pane.raceMeta && !demo && <RaceBar
+      key={JSON.stringify([target.node, target.adapter, pane.raceMeta.taskId, activeWorkspaceId || pane.raceMeta.parentWorkspaceId])}
+      target={target} workspaceId={activeWorkspaceId || pane.raceMeta.parentWorkspaceId}
       raceMeta={pane.raceMeta} disabled={gitDisabled} epoch={epoch} onDiff={() => openDiff()}
       onNotice={msg => { setPaneNotice(msg); onNotice(msg); }} onError={setActionError}
       onCleaned={msg => {
@@ -793,9 +864,11 @@ export default function SplitAgentPane({
           <p>{t('splitEmpty')}</p>
           {!pane.threadId && <label class="cmd-project">
             <FolderKanban size={15}/><span>{t('existingProject')}</span>
-            <select aria-label={t('pickProject')} value={pickedWorkspace} disabled={sending || !workspacesReady || !!draftTree}
+            <select aria-label={t('pickProject')} value={workspaceMissing ? '' : pickedWorkspace} disabled={sending || !workspacesReady || !!draftTree}
               onChange={e => onChange({ workspaceId: e.currentTarget.value })}>
-              <option value="">{!workspacesReady ? t('handoffLoadingWorkspaces') : workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
+              {workspaceMissing
+                ? <option value="" disabled>{t('splitTargetMissingOption', { id: pane.workspaceId })}</option>
+                : <option value="">{!workspacesReady ? t('handoffLoadingWorkspaces') : workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>}
               {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
             </select>
           </label>}
@@ -812,6 +885,9 @@ export default function SplitAgentPane({
       {paneNotice && <div class="cmd-alert">
         <span role="status">{paneNotice}</span>
         <button type="button" aria-label={t('dismiss')} onClick={() => setPaneNotice('')}><X size={14}/></button>
+      </div>}
+      {workspaceMissing && <div class="cmd-alert">
+        <span role="alert">{t('splitWorkspaceUnavailable')}</span>
       </div>}
       {hint && <div class="cmd-alert">
         <span role="status">{hint}</span>

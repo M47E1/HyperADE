@@ -52,7 +52,8 @@ export function useArtifactPreview(node: string) {
   const open = useCallback((url: string, title: string) => {
     if (artifactKind(url, node) === 'html') setItem({ url, title });
   }, [node]);
+  const close = useCallback(() => setItem(undefined), []);
   const modal = item && artifactKind(item.url, node) === 'html'
-    ? <ArtifactDialog url={item.url} title={item.title} close={() => setItem(undefined)}/> : null;
-  return { open, modal };
+    ? <ArtifactDialog url={item.url} title={item.title} close={close}/> : null;
+  return { open, close, modal };
 }

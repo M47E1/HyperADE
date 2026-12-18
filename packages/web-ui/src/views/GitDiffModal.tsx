@@ -27,6 +27,7 @@ type Props = {
   thread?: string; root?: string; request?: DiffRequest; readCheckpoint?: typeof readCheckpointDiff;
   tree?: Worktree; sessions?: Map<string, DiffSession>;
   demo?: boolean; isolating?: boolean; disabled?: boolean; busy?: boolean; revision?: number; run?: GitAction;
+  stillValid?: () => boolean;
   fill?: (text: string) => boolean; send?: (text: string, delivered: () => void, report: (message: string) => void) => void;
 };
 type Confirm = { kind: 'discard'; path: string } | { kind: 'push' | 'pr'; branch: string }
@@ -84,7 +85,7 @@ function FileActions({ file, disabled, stage, unstage, discard }: {
 }
 
 export default function GitDiffModal({ target, workspaceId, workspaceName, primaryId, openPrimary, thread = '', root, request, readCheckpoint, tree,
-  demo, isolating, disabled, busy, revision, run, fill, send, close, sessions }: Props) {
+  demo, isolating, disabled, busy, revision, run, stillValid, fill, send, close, sessions }: Props) {
   const seq = request?.seq;
   const history = seq != null;
   const prefix = (root ?? workspaceId).replaceAll('\\', '/').replace(/\/$/, '') + '/';
@@ -195,15 +196,20 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
     return () => abort.abort();
   }, [api, branch, reason, status, tick, update]);
 
+  const isStillValid = () => !stillValid || stillValid();
+
   function write(job: () => Promise<unknown>, success = '', changed = workspace) {
-    if (locked || !run) return;
+    if (locked || !run || !isStillValid()) return;
     run(async () => {
+      if (!isStillValid()) return;
       setError(''); setNotice('');
       try {
         await job();
+        if (!isStillValid()) return;
         setConfirm(undefined);
         setNotice(success);
       } catch (err) {
+        if (!isStillValid()) return;
         if (!(err instanceof ApiError)) throw err;
         const data = err.data as { conflicts?: string[]; checkpoint_id?: string } | undefined;
         if (err.status === 409 && err.code === 'merge_conflict' && branch && data?.conflicts) {
@@ -228,13 +234,13 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
         if (data?.checkpoint_id) undoPoints.set(workspace, data.checkpoint_id);
         throw err;
       } finally {
-        changes.dispatchEvent(new Event(changed));
+        if (isStillValid()) changes.dispatchEvent(new Event(changed));
       }
     }, setError);
   }
 
   function confirmWrite(form: HTMLFormElement) {
-    if (!confirm || locked) return;
+    if (!confirm || locked || !isStillValid()) return;
     if (confirm.kind !== 'pr') setConfirm(undefined);
     if (confirm.kind === 'discard') {
       write(async () => undoPoints.set(workspace, await api.discard(confirm.path)));
@@ -247,17 +253,23 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
     const fields = new FormData(form);
     write(async () => {
       const current = await readGitSummary(target, workspaceId);
+      if (!isStillValid()) return;
       if (current.branch !== confirm.branch) {
         setConfirm(undefined);
         throw new Error(t('diffBranchChanged'));
       }
       if (confirm.kind === 'push') {
         const result = await api.push(confirm.branch);
+        if (!isStillValid()) return;
         if (result.branch !== confirm.branch || result.remote !== PUSH_REMOTE) {
           setConfirm(undefined);
           throw new Error(t('diffAck'));
         }
-      } else update({ pr: await api.pr(String(fields.get('title')), String(fields.get('body')), fields.has('draft'), confirm.branch) });
+      } else {
+        const url = await api.pr(String(fields.get('title')), String(fields.get('body')), fields.has('draft'), confirm.branch);
+        if (!isStillValid()) return;
+        update({ pr: url });
+      }
     }, confirm.kind === 'push' ? t('diffPushed', { branch: confirm.branch, remote: PUSH_REMOTE }) : '');
   }
 
