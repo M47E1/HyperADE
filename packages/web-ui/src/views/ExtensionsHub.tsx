@@ -1,9 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'preact/hooks';
 import {
   deleteExtension, extErrorText, extractFindings, extractTrustPrompt, fetchExtensionCatalog,
-  flattenExtensionState, hasPendingExtensionRefresh, installExtension, isExtensionEnabled,
-  isManageableExtension, isValidExtensionScan, isValidSha256, reloadExtensions, scanExtension,
-  scheduleExtensionsRefresh, toggleExtension,
+  flattenExtensionState, getPendingExtensionInstalls, hasPendingExtensionRefresh, installExtension,
+  isExtensionEnabled, isManageableExtension, isValidExtensionScan, isValidSha256, reloadExtensions,
+  scanExtension, scheduleExtensionsRefresh, subscribePendingExtensionInstalls, toggleExtension,
+  watchPendingExtensionInstall,
   type CatalogModule, type ExtensionScanResponse, type ScaffoldExtensionResponse,
 } from '../extensionsApi';
 import '../extensionsHub.css';
@@ -86,11 +87,13 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
   const [installFindings, setInstallFindings] = useState<ExtensionFinding[]>([]);
   const [copyStatus, setCopyStatus] = useState('');
   const [copyFallback, setCopyFallback] = useState('');
+  const [pendingInstalls, setPendingInstalls] = useState<string[]>(() => getPendingExtensionInstalls(epoch));
 
   const mountedRef = useRef(true);
   const catalogAbortRef = useRef<AbortController>();
   const catalogSeqRef = useRef(0);
   const mutAbortRef = useRef<AbortController>();
+  const mutKeyRef = useRef('');
   const mutSeqRef = useRef(0);
   const scanAbortRef = useRef<AbortController>();
   const scanSeqRef = useRef(0);
@@ -134,14 +137,29 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
 
   function abortMutation(reconcile: boolean) {
     const hadActive = Boolean(mutAbortRef.current);
+    const activeKey = mutKeyRef.current;
     mutAbortRef.current?.abort();
     mutAbortRef.current = undefined;
+    mutKeyRef.current = '';
     mutSeqRef.current++;
-    if (hadActive) setBusyKey('');
+    if (hadActive && mountedRef.current) setBusyKey('');
     if (reconcile && hadActive && readyRef.current && !demoRef.current) {
-      scheduleExtensionsRefresh(epochRef.current, getState, refreshExtensions, subscribeState);
+      if (activeKey.startsWith('install:')) {
+        watchPendingExtensionInstall(
+          epochRef.current, activeKey.slice('install:'.length), getState, refreshExtensions, subscribeState,
+        );
+      } else {
+        scheduleExtensionsRefresh(epochRef.current, getState, refreshExtensions, subscribeState);
+      }
     }
   }
+
+  useEffect(() => {
+    setPendingInstalls(getPendingExtensionInstalls(epoch));
+    return subscribePendingExtensionInstalls(() => {
+      if (mountedRef.current) setPendingInstalls(getPendingExtensionInstalls(epoch));
+    });
+  }, [epoch]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -150,9 +168,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       catalogAbortRef.current?.abort();
       catalogAbortRef.current = undefined;
       catalogSeqRef.current++;
-      mutAbortRef.current?.abort();
-      mutAbortRef.current = undefined;
-      mutSeqRef.current++;
+      abortMutation(true);
       scanAbortRef.current?.abort();
       scanAbortRef.current = undefined;
       scanSeqRef.current++;
@@ -204,11 +220,11 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       prevStoreRef.current = storeExtensions;
       storeDirtyRef.current = true;
     }
-    if (storeDirtyRef.current && !extensionsLoading && !hasPendingExtensionRefresh()) {
+    if (storeDirtyRef.current && !extensionsLoading && !extensionsError && !hasPendingExtensionRefresh()) {
       storeDirtyRef.current = false;
       setLocalList(undefined);
     }
-  }, [storeExtensions, extensionsLoading]);
+  }, [storeExtensions, extensionsLoading, extensionsError]);
 
   function loadCatalog() {
     if (!canManageRef.current) return;
@@ -297,6 +313,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
     const startEpoch = epochRef.current;
     const abort = new AbortController();
     mutAbortRef.current = abort;
+    mutKeyRef.current = key;
     const seq = ++mutSeqRef.current;
     setBusyKey(key);
     setError('');
@@ -310,7 +327,10 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       if (abort.signal.aborted || mutSeqRef.current !== seq || !isLive(startEpoch, false)) return;
       if (!onError || !onError(err)) setError(extErrorText(err));
     } finally {
-      if (mutAbortRef.current === abort) mutAbortRef.current = undefined;
+      if (mutAbortRef.current === abort) {
+        mutAbortRef.current = undefined;
+        mutKeyRef.current = '';
+      }
       if (mountedRef.current && mutSeqRef.current === seq) setBusyKey('');
     }
   }
@@ -425,7 +445,8 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
   }
 
   const trustScan = trustTarget?.scan;
-  const trustVersion = trustTarget ? (trustScan ? trustScan.version : trustTarget.ext.version) : '';
+  const trustDisplayName = trustTarget ? (trustScan?.name || trustTarget.ext.id) : '';
+  const trustVersion = trustScan?.version ?? '';
   const trustHasError = Boolean(trustScan && (!trustScan.ok || trustScan.findings.some(f => f.severity === 'error')));
   const trustHasWarning = Boolean(trustScan && trustScan.findings.some(f => f.severity === 'warning'));
   const trustShaMismatch = Boolean(trustTarget?.expectedSha256 && trustScan && trustScan.sha256 !== trustTarget.expectedSha256);
@@ -546,6 +567,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
             {catalog.map(mod => {
               const installed = installedIds.has(mod.id);
               const installing = busyKey === `install:${mod.id}`;
+              const verifying = !installed && pendingInstalls.includes(mod.id);
               return <article class="ext-card" key={mod.id}>
                 <div class="ext-card-head">
                   <div class="ext-card-title">
@@ -555,16 +577,17 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
                       {mod.author ? ` · ${t('extCatBy', { author: mod.author })}` : ''}
                     </span>
                   </div>
-                  {installed && <span class="badge good">{t('extCatInstalledBadge')}</span>}
+                  {installed ? <span class="badge good">{t('extCatInstalledBadge')}</span>
+                    : verifying ? <span class="badge">{t('extCatVerifying')}</span> : null}
                 </div>
                 {mod.description && <p class="ext-desc">{mod.description}</p>}
                 {mod.slots && mod.slots.length > 0 && <div class="ext-slots">
                   {mod.slots.map((kind, i) => <span class="ext-slot-tag" key={`${kind}:${i}`}>{kind}</span>)}
                 </div>}
                 <div class="ext-actions">
-                  <button type="button" class="primary" disabled={installed || mutating || !canManage}
+                  <button type="button" class="primary" disabled={installed || verifying || mutating || !canManage}
                     onClick={() => handleInstall(mod)}>
-                    {installing ? t('extCatInstalling') : installed ? t('extCatInstalledBadge') : t('extCatInstall')}
+                    {installing ? t('extCatInstalling') : verifying ? t('extCatVerifying') : installed ? t('extCatInstalledBadge') : t('extCatInstall')}
                   </button>
                   <button type="button" onClick={() => void copyCli(mod.id)}>{t('extCatCopyCli')}</button>
                 </div>
@@ -579,13 +602,13 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
       </div>}
     </>}
 
-    {trustTarget && <Modal title={t('extTrustTitle', { name: trustScan?.name || trustTarget.ext.name })}
+    {trustTarget && <Modal title={t('extTrustTitle', { name: trustDisplayName })}
       close={() => { if (!mutating) closeTrustModal(); }}
       busy={busyKey === `toggle:${trustTarget.ext.id}`}>
       <div class="stack">
         <Notice>{t('extTrustWarning')}</Notice>
         <p class="ext-meta">
-          {trustScan?.name || trustTarget.ext.name} (<code>{trustTarget.ext.id}</code>)
+          {trustScan?.name ? <>{trustScan.name} (<code>{trustTarget.ext.id}</code>)</> : <code>{trustTarget.ext.id}</code>}
           {trustVersion ? ` · ${trustVersion}` : ''}
         </p>
         {trustTarget.scanLoading ? <p class="muted" role="status">{t('extTrustScanning')}</p>
@@ -607,7 +630,7 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
                   setTrustTarget(cur => cur?.scan ? { ...cur, expectedSha256: cur.scan.sha256 } : cur);
                 }}>{t('extTrustReviewNew')}</button>
                 <button type="button" disabled={!canManage || mutating}
-                  onClick={() => openTrustModal(trustTarget.ext)}>
+                  onClick={() => openTrustModal(trustTarget.ext, trustTarget.expectedSha256)}>
                   {t('extTrustRescan')}
                 </button>
               </div>

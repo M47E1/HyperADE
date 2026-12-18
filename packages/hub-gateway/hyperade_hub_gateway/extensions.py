@@ -824,8 +824,8 @@ def _scan_extension_report(policy, ext_id):
             ok = bool(result.get("ok")) and manifest is not None and not any(f["severity"] == "error" for f in findings)
             return {
                 "id": ext_id,
-                "name": str(meta.get("name") or loaded.get("name") or ext_id),
-                "version": str(meta.get("version") if manifest is not None else loaded.get("version", "")),
+                "name": str(meta.get("name") or ext_id) if manifest is not None else ext_id,
+                "version": str(meta.get("version", "")) if manifest is not None else "",
                 "sha256": digest,
                 "permissions_note": str(meta.get("permissions_note", "")),
                 "files": files,

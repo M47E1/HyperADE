@@ -188,6 +188,7 @@ export default {
   "extCatEmpty": "目录中暂无可用扩展。",
   "extCatInstall": "安装",
   "extCatInstalling": "安装中…",
+  "extCatVerifying": "正在核实安装…",
   "extCatInstalledBadge": "已安装",
   "extCatInstalled": "已安装 {name}（默认禁用，请确认信任后再启用）。",
   "extCatCopyCli": "复制 CLI",

@@ -188,6 +188,7 @@ export default {
   "extCatEmpty": "No extensions available in the catalog.",
   "extCatInstall": "Install",
   "extCatInstalling": "Installing…",
+  "extCatVerifying": "Verifying install…",
   "extCatInstalledBadge": "Installed",
   "extCatInstalled": "Installed {name} (disabled until you confirm trust).",
   "extCatCopyCli": "Copy CLI",

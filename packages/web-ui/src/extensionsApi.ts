@@ -85,6 +85,7 @@ export interface ExtensionRefreshState {
   demo: boolean;
   extensionsLoading: boolean;
   switching?: boolean;
+  extensions?: readonly ExtensionEntry[];
 }
 
 export interface ContextItem {
@@ -430,14 +431,133 @@ export function formatContextBlock(
 let pendingRefreshEpoch: number | null = null;
 let pendingRefreshUnsub: (() => void) | undefined;
 
-export function resetPendingExtensionRefresh(): void {
+let pendingInstallEpoch: number | null = null;
+const pendingInstallIds = new Map<string, number>();
+let pendingInstallTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingInstallUnsub: (() => void) | undefined;
+const pendingInstallListeners = new Set<() => void>();
+
+function notifyPendingInstalls(): void {
+  for (const listener of [...pendingInstallListeners]) listener();
+}
+
+function clearPendingInstalls(): void {
+  const had = pendingInstallIds.size > 0;
+  pendingInstallEpoch = null;
+  pendingInstallIds.clear();
+  if (pendingInstallTimer !== undefined) {
+    clearTimeout(pendingInstallTimer);
+    pendingInstallTimer = undefined;
+  }
+  pendingInstallUnsub?.();
+  pendingInstallUnsub = undefined;
+  if (had) notifyPendingInstalls();
+}
+
+function clearPendingRefreshOnly(): void {
   pendingRefreshEpoch = null;
   pendingRefreshUnsub?.();
   pendingRefreshUnsub = undefined;
 }
 
+export function resetPendingExtensionRefresh(): void {
+  clearPendingRefreshOnly();
+  clearPendingInstalls();
+}
+
 export function hasPendingExtensionRefresh(): boolean {
-  return pendingRefreshEpoch !== null;
+  return pendingRefreshEpoch !== null || pendingInstallIds.size > 0;
+}
+
+export function getPendingExtensionInstalls(epoch: number): string[] {
+  return pendingInstallEpoch === epoch ? [...pendingInstallIds.keys()] : [];
+}
+
+export function subscribePendingExtensionInstalls(listener: () => void): () => void {
+  pendingInstallListeners.add(listener);
+  return () => { pendingInstallListeners.delete(listener); };
+}
+
+export function watchPendingExtensionInstall(
+  targetEpoch: number,
+  extId: string,
+  getStateFn: () => ExtensionRefreshState,
+  refreshFn: () => Promise<unknown> | void,
+  subscribeFn: (listener: () => void) => () => void,
+  opts?: { intervalMs?: number; maxAttempts?: number },
+): void {
+  const current = getStateFn();
+  if (current.epoch !== targetEpoch || current.demo || current.extensions?.some(ext => ext.id === extId)) {
+    if (pendingInstallEpoch !== null && pendingInstallEpoch !== targetEpoch) clearPendingInstalls();
+    return;
+  }
+  if (pendingInstallEpoch !== targetEpoch) clearPendingInstalls();
+  const intervalMs = Math.max(10, opts?.intervalMs ?? 2000);
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 6);
+  const existed = pendingInstallIds.has(extId);
+  pendingInstallEpoch = targetEpoch;
+  pendingInstallIds.set(extId, maxAttempts);
+  if (!existed) notifyPendingInstalls();
+
+  const prune = () => {
+    const next = getStateFn();
+    if (pendingInstallEpoch !== targetEpoch || next.epoch !== targetEpoch || next.demo) {
+      clearPendingInstalls();
+      return false;
+    }
+    let changed = false;
+    for (const id of [...pendingInstallIds.keys()]) {
+      if (next.extensions?.some(ext => ext.id === id)) {
+        pendingInstallIds.delete(id);
+        changed = true;
+      }
+    }
+    if (!pendingInstallIds.size) {
+      clearPendingInstalls();
+      return false;
+    }
+    if (changed) notifyPendingInstalls();
+    return true;
+  };
+
+  if (!pendingInstallUnsub) {
+    pendingInstallUnsub = subscribeFn(() => { prune(); });
+  }
+
+  const arm = () => {
+    if (pendingInstallTimer !== undefined || !pendingInstallIds.size) return;
+    pendingInstallTimer = setTimeout(() => {
+      pendingInstallTimer = undefined;
+      if (!prune()) return;
+      const next = getStateFn();
+      if (!next.extensionsLoading && !next.switching) {
+        let changed = false;
+        for (const [id, left] of [...pendingInstallIds.entries()]) {
+          if (left <= 1) {
+            pendingInstallIds.delete(id);
+            changed = true;
+          } else {
+            pendingInstallIds.set(id, left - 1);
+          }
+        }
+        void scheduleExtensionsRefresh(targetEpoch, getStateFn, refreshFn, subscribeFn);
+        if (!pendingInstallIds.size) {
+          clearPendingInstalls();
+          return;
+        }
+        if (changed) notifyPendingInstalls();
+      } else {
+        void scheduleExtensionsRefresh(targetEpoch, getStateFn, refreshFn, subscribeFn);
+      }
+      arm();
+    }, intervalMs);
+    if (typeof pendingInstallTimer === 'object' && pendingInstallTimer && 'unref' in pendingInstallTimer) {
+      (pendingInstallTimer as { unref?: () => void }).unref?.();
+    }
+  };
+
+  void scheduleExtensionsRefresh(targetEpoch, getStateFn, refreshFn, subscribeFn);
+  if (prune()) arm();
 }
 
 export function scheduleExtensionsRefresh(
@@ -447,28 +567,31 @@ export function scheduleExtensionsRefresh(
   subscribeFn: (listener: () => void) => () => void,
 ): Promise<unknown> | undefined {
   const current = getStateFn();
+  if (pendingInstallEpoch !== null && (pendingInstallEpoch !== current.epoch || current.demo)) {
+    clearPendingInstalls();
+  }
   if (current.epoch !== targetEpoch || current.demo) {
-    resetPendingExtensionRefresh();
+    clearPendingRefreshOnly();
     return undefined;
   }
   if (!current.extensionsLoading && !current.switching) {
-    resetPendingExtensionRefresh();
+    clearPendingRefreshOnly();
     const out = refreshFn();
     return out instanceof Promise ? out : undefined;
   }
   if (pendingRefreshEpoch === targetEpoch && pendingRefreshUnsub) {
     return undefined;
   }
-  resetPendingExtensionRefresh();
+  clearPendingRefreshOnly();
   pendingRefreshEpoch = targetEpoch;
   pendingRefreshUnsub = subscribeFn(() => {
     const next = getStateFn();
     if (pendingRefreshEpoch !== targetEpoch || next.epoch !== targetEpoch || next.demo) {
-      resetPendingExtensionRefresh();
+      clearPendingRefreshOnly();
       return;
     }
     if (!next.extensionsLoading && !next.switching) {
-      resetPendingExtensionRefresh();
+      clearPendingRefreshOnly();
       void refreshFn();
     }
   });

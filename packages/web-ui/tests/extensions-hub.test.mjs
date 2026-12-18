@@ -460,6 +460,12 @@ test('ExtensionsHub trust modal handles /scan states, 409/403 re-scan, drift, an
   assert.doesNotMatch(mismatchText, /Stale v1 note/);
   assert.match(mismatchText, new RegExp(SHA_B));
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  // Clicking Re-scan preserves expectedSha256 (SHA_A), so confirm stays disabled until Review new version.
+  buttonText(tree, i18n.t('extTrustRescan')).onClick();
+  await setImmediate();
+  tree = render2();
+  assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, true);
+  assert.ok(buttonText(tree, i18n.t('extTrustReviewNew')));
   buttonText(tree, i18n.t('extTrustReviewNew')).onClick();
   tree = render2();
   assert.equal(buttonText(tree, i18n.t('extTrustConfirm')).disabled, false);
@@ -590,6 +596,13 @@ test('ExtensionsHub aborts in-flight install on tab switch with coalesced refres
   await setImmediate();
   mockState.patchState({ extensionsLoading: false });
   assert.equal(mockState.log.refreshes, 1);
+  // Aborted install registers pending install verification until ext appears or watcher expires.
+  assert.deepEqual(extApi.getPendingExtensionInstalls(1), ['mod-a']);
+  assert.equal(extApi.hasPendingExtensionRefresh(), true);
+  mockState.patchState({ extensions: [{ id: 'mod-a', name: 'mod-a', version: '1.0.0', target: 'hub', status: 'disabled', enabled: false, managed: true }] });
+  assert.deepEqual(extApi.getPendingExtensionInstalls(1), []);
+  assert.equal(extApi.hasPendingExtensionRefresh(), false);
+  extApi.resetPendingExtensionRefresh();
 });
 
 test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or demo', async ctx => {
@@ -628,6 +641,51 @@ test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or 
   extApi.scheduleExtensionsRefresh(5, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
   mockState.patchState({ demo: true, extensionsLoading: false });
   assert.equal(refreshes, 0);
+
+  // Same-epoch duplicate calls coalesce and wait for both extensionsLoading and switching.
+  mockState.resetState({ epoch: 6, extensionsLoading: true, switching: true });
+  extApi.scheduleExtensionsRefresh(6, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
+  extApi.scheduleExtensionsRefresh(6, mockState.getState, () => { refreshes++; }, mockState.subscribeState);
+  mockState.patchState({ extensionsLoading: false });
+  assert.equal(refreshes, 0);
+  mockState.patchState({ switching: false });
+  assert.equal(refreshes, 1);
+
+  // Unmounting BuildWithAgentModal while scaffold is in flight still schedules same-epoch refresh.
+  mockState.resetState({ epoch: 7, extensionsLoading: true });
+  let scaffoldSignal;
+  setupEnv(ctx, ({ url, signal }) => {
+    if (url === '/api/extensions/scaffold') {
+      scaffoldSignal = signal;
+      return new Promise(() => {});
+    }
+    return {};
+  });
+  const renderAbort = fixture(ctx, () => BuildWithAgentModal({ inline: true, ready: true, localSetup: true, demo: false, epoch: 7 }));
+  find(renderAbort(), 'input')[0].onInput({ currentTarget: { value: 'abort-mod' } });
+  find(renderAbort(), 'textarea')[0].onInput({ currentTarget: { value: 'Build it.' } });
+  find(renderAbort(), 'form')[0].onSubmit({ preventDefault() {} });
+  assert.equal(scaffoldSignal.aborted, false);
+  renderAbort.unmount();
+  assert.equal(scaffoldSignal.aborted, true);
+  assert.equal(mockState.log.refreshes, 0);
+  mockState.patchState({ extensionsLoading: false });
+  assert.equal(mockState.log.refreshes, 1);
+
+  // watchPendingExtensionInstall performs bounded retries and stops when maxAttempts elapse.
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  mockState.resetState({ epoch: 8, extensionsLoading: false, extensions: [] });
+  let watchHits = 0;
+  extApi.watchPendingExtensionInstall(8, 'slow-mod', mockState.getState, () => { watchHits++; }, mockState.subscribeState, { intervalMs: 100, maxAttempts: 2 });
+  assert.equal(watchHits, 1);
+  assert.deepEqual(extApi.getPendingExtensionInstalls(8), ['slow-mod']);
+  ctx.mock.timers.tick(100);
+  assert.equal(watchHits, 2);
+  ctx.mock.timers.tick(100);
+  assert.deepEqual(extApi.getPendingExtensionInstalls(8), []);
+  assert.equal(watchHits, 3);
+  ctx.mock.timers.tick(500);
+  assert.equal(watchHits, 3);
 });
 
 test('ExtensionConfigForm handles secret keep/clear/replace, required validation, and all 6 field types', async ctx => {
@@ -700,11 +758,12 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   assert.equal(calls.at(-1).body.api_key, null);
   assert.equal(calls.at(-1).body.req_key, 'synthetic-token');
 
-  // On the same secret field: Clear -> type new value -> submits the new string (not null or omitted).
-  find(render(), 'input').filter(i => i.type === 'password')[0].onInput({ currentTarget: { value: 'replaced-after-clear' } });
+  // On the same secret field before submitting: Clear -> type new value -> submits the new string (not null or omitted).
+  find(render(), 'button').filter(b => textOf(b.children).trim() === i18n.t('clear'))[0].onClick();
+  find(render(), 'input').filter(i => i.type === 'password')[1].onInput({ currentTarget: { value: 'replaced-before-submit' } });
   find(render(), 'form')[0].onSubmit({ preventDefault() {} });
   await setImmediate();
-  assert.equal(calls.at(-1).body.api_key, 'replaced-after-clear');
+  assert.equal(calls.at(-1).body.req_key, 'replaced-before-submit');
 
   // Pure helper: clearing required secret fails validation; invalid number/url fail; optional blanks omit.
   const bad = buildConfigPayload(

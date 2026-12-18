@@ -492,6 +492,15 @@ def register_hub(ctx):
         self.assertEqual(status, 200)
         self.assertNotIn(str(self.root).encode("utf-8"), raw)
         report = json.loads(raw)
+        def _has_root(node):
+            if isinstance(node, str):
+                return str(self.root) in node
+            if isinstance(node, list):
+                return any(_has_root(v) for v in node)
+            if isinstance(node, dict):
+                return any(_has_root(k) or _has_root(v) for k, v in node.items())
+            return False
+        self.assertFalse(_has_root(report))
         self.assertEqual(report["id"], "example")
         self.assertEqual(report["name"], "example")
         self.assertEqual(report["sha256"], expected_sha)

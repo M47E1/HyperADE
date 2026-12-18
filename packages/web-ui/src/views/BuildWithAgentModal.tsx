@@ -38,18 +38,29 @@ export function BuildWithAgentModal({
   const [copyStatus, setCopyStatus] = useState('');
   const mountedRef = useRef(true);
   const abortRef = useRef<AbortController>();
+  const inFlightEpochRef = useRef<number | null>(null);
   const initialEpochRef = useRef(epoch);
+
+  function abortInFlight(reconcile: boolean) {
+    abortRef.current?.abort();
+    abortRef.current = undefined;
+    const pendingEpoch = inFlightEpochRef.current;
+    inFlightEpochRef.current = null;
+    if (reconcile && pendingEpoch !== null) {
+      scheduleExtensionsRefresh(pendingEpoch, getState, refreshExtensions, subscribeState);
+    }
+  }
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      abortRef.current?.abort();
+      abortInFlight(true);
     };
   }, []);
 
   useEffect(() => {
-    abortRef.current?.abort();
+    abortInFlight(true);
     setError('');
     setCopyStatus('');
     if (!inline && close && (epoch !== initialEpochRef.current || demo || !localSetup)) {
@@ -71,11 +82,13 @@ export function BuildWithAgentModal({
     const abort = new AbortController();
     abortRef.current?.abort();
     abortRef.current = abort;
+    inFlightEpochRef.current = startEpoch;
     setBusy(true);
     setError('');
     setCopyStatus('');
     try {
       const res = await scaffoldExtension(trimmedId, template, abort.signal);
+      if (abortRef.current === abort) inFlightEpochRef.current = null;
       const state = getState();
       if (abort.signal.aborted || !mountedRef.current || state.epoch !== startEpoch ||
         state.demo || state.mesh?.local_setup !== true) return;
@@ -94,6 +107,7 @@ export function BuildWithAgentModal({
       if (!inline) close?.();
       location.hash = '#commander';
     } catch (err) {
+      if (abortRef.current === abort && !abort.signal.aborted) inFlightEpochRef.current = null;
       const state = getState();
       if (!abort.signal.aborted && mountedRef.current && state.epoch === startEpoch && !state.demo) {
         setError(extErrorText(err));
