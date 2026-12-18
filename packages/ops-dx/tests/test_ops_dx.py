@@ -175,6 +175,9 @@ class LauncherTests(IsolatedFiles):
 
     def test_up_passes_environment_and_repeated_flags_to_extension_loader(self):
         dirs = tuple(self.root / name for name in ("env-first", "env-second", "cli-first", "cli-second"))
+        dist = self.root / "web-dist"
+        dist.mkdir()
+        (dist / "index.html").write_text("<!doctype html>", encoding="utf-8")
         env = {ENV_TOKEN: "a" * 64, "HYPERADE_EXT_DIRS": os.pathsep.join(map(str, dirs[:2]))}
         stop = Event()
         stop.set()
@@ -183,16 +186,24 @@ class LauncherTests(IsolatedFiles):
               patch("hyperade_hub_gateway.extensions.ExtensionRegistry.load") as load,
               patch.object(launcher, "Event", return_value=stop),
               redirect_stdout(io.StringIO())):
-            launcher.run_up(self.args(), stop_event=stop)
-            load.assert_called_once()
-            self.assertEqual(load.call_args.args[:2], (dirs[:2], "hub"))
+            launcher.run_up(self.args(demo=True), stop_event=stop)
+            load.assert_not_called()
+
+            launcher.run_up(self.args(demo=False, web_dist=dist), stop_event=stop)
+            hub_dirs = [call.args[0] for call in load.call_args_list if call.args[1] == "hub"]
+            node_dirs = [call.args[0] for call in load.call_args_list if call.args[1] == "node"]
+            self.assertEqual(hub_dirs, [(d,) for d in dirs[:2]])
+            self.assertEqual(node_dirs, [(d,) for d in dirs[:2]])
 
             load.reset_mock()
-            self.assertEqual(launcher.main(["--demo", "--isolated-token", "--listen", "127.0.0.1:0",
-                                           "--data-dir", str(self.root / "state"),
-                                           "--ext-dir", str(dirs[2]), "--ext-dir", str(dirs[3])]), 0)
-            load.assert_called_once()
-            self.assertEqual(load.call_args.args[:2], (dirs, "hub"))
+            self.assertEqual(launcher.main(["--isolated-token", "--listen", "127.0.0.1:0",
+                                            "--data-dir", str(self.root / "state"),
+                                            "--web-dist", str(dist),
+                                            "--ext-dir", str(dirs[2]), "--ext-dir", str(dirs[3])]), 0)
+            hub_dirs = [call.args[0] for call in load.call_args_list if call.args[1] == "hub"]
+            node_dirs = [call.args[0] for call in load.call_args_list if call.args[1] == "node"]
+            self.assertEqual(hub_dirs, [(d,) for d in dirs])
+            self.assertEqual(node_dirs, [(d,) for d in dirs])
 
     def test_no_built_web_dist_fails_before_gateway_starts(self):
         with patch.object(launcher, "resolve_web_dist", return_value=None):
