@@ -1,12 +1,17 @@
 import { t } from '../i18n';
+import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
+import { useStore } from '../state';
 import { post } from '../native';
 import { Notice } from '../ui';
 
 type ShellPrefs = { autostart: boolean | null; shortcut: boolean | null; close_to_tray: boolean; error?: string };
+const ComposerPreferences = lazy(() => import('./ComposerSuggest').then(m => ({ default: m.ComposerPreferences })));
 
 export function DesktopPreferences() {
   const [prefs, setPrefs] = useState<ShellPrefs>();
+  const local = useStore(s => s.mesh?.local_setup && !s.demo);
+  const [editing, setEditing] = useState(false);
   useEffect(() => {
     const receive = (event: Event) => {
       const detail = (event as CustomEvent).detail;
@@ -31,5 +36,7 @@ export function DesktopPreferences() {
       </select>
     </label>
     {prefs?.error && <Notice error>{prefs.error}</Notice>}
+    {local && <button type="button" aria-expanded={editing} onClick={() => setEditing(!editing)}>{t('composerSettings')}</button>}
+    {local && editing && <Suspense fallback={null}><ComposerPreferences/></Suspense>}
   </section>;
 }

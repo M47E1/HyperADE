@@ -49,13 +49,14 @@ from .demo import DemoNode
 from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, INVITE,
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
 from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
-from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
+from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, FILES_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
                       THREAD_EXPORT, THREAD_SECOND_LOOK, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
 from .setup import SETUP_LIMIT
 from .ssh_nodes import SSH_ROOT
+from .stt import composer_route, handle_composer_route
 from .remote import MEDIA_LIMIT, PREFIX, SSE, CursorReset, RemoteNode, reply
 
 COOKIE = "hyperade_session"
@@ -545,7 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             ephem_exec = EPHEMERAL_EXEC_ROUTE.fullmatch(path)
             sl_match = THREAD_SECOND_LOOK.fullmatch(url.path) if self.command == "POST" else None
             qt_body = exec_body = None
-            deferred_body = (quick_tunnel or ephem_exec or sl_match) and self.command == "POST"
+            composer = composer_route(path)
+            deferred_body = (quick_tunnel or ephem_exec or sl_match or composer) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             made = MADE_ROUTE.fullmatch(path)
@@ -564,6 +566,11 @@ class Handler(BaseHTTPRequestHandler):
             loop = peer.is_loopback and not tunnel
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
+            if composer or FILES_ROUTE.fullmatch(path):
+                bearer = re.match(r"\s*bearer(?:\s|$)", self._one("Authorization", ""), re.I)
+                if bearer or (composer and not loop and (method == "POST" or path.startswith("/api/stt/"))):
+                    self._drain_reject()
+                    return self._deny(403, "forbidden")
             if tunnel:
                 if (ssh or quick_tunnel or ephem_exec or path in _SETUP_ROUTES
                         or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
@@ -651,7 +658,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
             elif not tunnel and not self._owner(peer, token):
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
-                    if sl_match:
+                    if sl_match or composer:
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
@@ -778,6 +785,8 @@ class Handler(BaseHTTPRequestHandler):
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
         except (AdapterError, DropError, HandoffError) as exc:
+            if deferred_body:
+                self._drain_reject()
             return self._deny(exc.status, getattr(exc, "code", "invalid_drop"))
         except (ValueError, ParseError, CookieError):
             if deferred_body:
@@ -841,6 +850,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(405, "method_not_allowed")
         if scoped is not None and (path == "/api/inbox" or _INBOX_RESOLVE.fullmatch(path)):
             self._drain_reject()
+            return self._deny(403, "forbidden")
+        if composer_route(path):
+            return self._send(handle_composer_route(self, hub, method, path, url, owner_on_loopback, scoped, epoch))
+        if scoped is not None and FILES_ROUTE.fullmatch(path):
             return self._deny(403, "forbidden")
         if path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/"):
             result = handle_approval_route(self, hub, method, path, url,
@@ -1092,6 +1105,8 @@ class Handler(BaseHTTPRequestHandler):
             node, target = hub.route_node(method, url.path, url.query)
         if node is None:
             return self._deny(404, "not_found")
+        if isinstance(node, DemoNode) and FILES_ROUTE.fullmatch(path):
+            return self._send(reply({"files": [], "truncated": False}))
         try:
             if export:
                 return self._export(parts[3], node, target, **export)

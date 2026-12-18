@@ -153,6 +153,11 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
             return app.list_threads(aid, cursor=query.get("cursor"), limit=limit)
         case "GET", [aid, "workspaces"] if not query:
             return app.list_workspaces(aid)
+        case "GET", [aid, "files"]:
+            if query.keys() - {"workspace_id", "q", "limit"}:
+                raise ValueError("Unexpected file query parameter")
+            return app.workspace_files(aid, query.get("workspace_id"), query.get("q", ""),
+                                       number(query.get("limit", "40"), 3))
         case "GET", [aid, "git", "summary"] if query.keys() <= {"workspace_id"}:
             return app.git_summary(aid, query.get("workspace_id"))
         case "GET", [aid, "git", "diff"] if query.keys() <= {"workspace_id", "scope", "path", "include_untracked"}:

@@ -716,6 +716,12 @@ class NodeApp(AgentManagement):
     def list_workspaces(self, adapter_id):
         return self._adapter(adapter_id).list_workspaces()
 
+    def workspace_files(self, adapter_id, workspace_id, q="", limit=40):
+        from .workspace_files import suggest_files
+
+        _, root = self._git_workspace(adapter_id, workspace_id)
+        return suggest_files(root, q, limit)
+
     def _git_workspace(self, adapter_id, workspace_id, *, use_default=False, by_path=False):
         if not workspace_id and not use_default:
             raise AdapterError(400, "invalid_request", "Expected workspace_id")

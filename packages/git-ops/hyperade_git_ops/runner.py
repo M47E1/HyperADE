@@ -60,6 +60,9 @@ class Git:
         return self if self.root == root else Git(root, timeout=self.deadline - monotonic(), filters=self.filters)
 
     def run(self, *args, codes=(0,)):
+        if args == ("ls-files", "-co", "--exclude-standard", "-z", "--"):
+            self._check_paths()
+            return self._exec(args)
         # Use complete options only: Git also accepts abbreviated long flags.
         if any(PROTECTED_PATH.search(a) or a.startswith("-") and a not in _OPTIONS for a in args):
             raise GitOpError(403, "unsafe_git_command", "Git operation not allowed")
@@ -73,6 +76,10 @@ class Git:
         raise GitOpError(403, "unsafe_git_command", "Git operation not allowed")
 
     def _write(self, args, dest=None, codes=(0,), *, stdin=subprocess.DEVNULL):
+        self._check_paths(dest)
+        return self._exec(args, codes, stdin=stdin)
+
+    def _check_paths(self, dest=None):
         # A .git file can redirect even a plain, registered workspace into a private home.
         paths = self._exec(("rev-parse", "--path-format=absolute", "--git-common-dir",
                             "--absolute-git-dir", "--show-toplevel")).decode().splitlines()
@@ -87,7 +94,6 @@ class Git:
             if (not path.is_absolute() or PROTECTED_PATH.search(str(actual))
                     or any(actual.is_relative_to(root) for root in private)):
                 raise GitOpError(403, "unsafe_path", "Protected Git location")
-        return self._exec(args, codes, stdin=stdin)
 
     def _exec(self, args, codes=(0,), *, stdin=subprocess.DEVNULL, limit=None):
         if limit is None:

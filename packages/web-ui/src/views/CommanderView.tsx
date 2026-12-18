@@ -41,6 +41,8 @@ const PairModal = lazy(() => withScope('modals', import('./PairModal')));
 const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
+const ComposerSuggest = lazy(() => import('./ComposerSuggest'));
+const VoiceButton = lazy(() => import('../voice'));
 const HandoffModal = lazy(() => import('./HandoffModal'));
 const SecondLookModal = lazy(() => import('./SecondLookModal'));
 const FanoutModal = lazy(() => import('./FanoutModal'));
@@ -293,6 +295,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [loading, setLoading] = useState(false);
   const [more, setMore] = useState(false);
   const [draft, setDraft] = useState('');
+  const [caret, setCaret] = useState(0);
   const [showChat, setShowChat] = useState(Boolean(selection.thread));
   const [byProject, setByProject] = useState(false);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -664,7 +667,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const canAttach = capabilities.media === true && !running && !blocked && !uploading;
   const canAttachContext = !demo && !running && !blocked && contextProviders.length > 0;
   const triggerMatch = useMemo(
-    () => (canAttachContext && !ctxOpen && extMod ? extMod.matchContextTrigger(draft, contextProviders) : null),
+    () => (canAttachContext && !ctxOpen && extMod ? /(?:^|\s)@$/.test(draft)
+      ? { start: draft.length - 1, end: draft.length, token: '@', query: '', providers: contextProviders }
+      : extMod.matchContextTrigger(draft, contextProviders) : null),
     [canAttachContext, ctxOpen, draft, contextProviders, extMod],
   );
   const previewContext = ctxPreviewKey ? attachedContexts.find(item => item.key === ctxPreviewKey) : undefined;
@@ -1458,6 +1463,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <span role="alert">{ctxError}</span>
             <button type="button" aria-label={t('dismiss')} onClick={() => setCtxError('')}><X size={14}/></button>
           </div>}
+          {caret >= 0 && !ctxOpen && !blocked && (!running || steer) && /[@/]/.test(draft) && <div class="row wrap">
           {triggerMatch && <div class="cmd-ctx-suggest" role="group" aria-label={t('cmdCtxSuggest')}>
             {triggerMatch.providers.map(provider => <button key={provider.id} type="button" disabled={ctxLoading}
               title={provider.context_provider.description || provider.context_provider.label}
@@ -1474,6 +1480,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <span>{provider.context_provider.trigger}</span>
               <small>{triggerMatch.query || provider.context_provider.label}</small>
             </button>)}
+          </div>}
+          <Suspense fallback={null}><ComposerSuggest key={scope} target={target} workspace={activeWorkspace?.id || activeWorkspaceId}
+            draft={draft} caret={caret} input={composer} local={!!mesh?.local_setup && !demo} close={() => setCaret(-1)} choose={value => {
+              if (!isCurrent() || draftRef.current !== draft) return;
+              stagedDraftRef.current = undefined; setDraft(value); setCaret(-1);
+            }}/></Suspense>
           </div>}
           {ctxOpen && activeCtxProvider && <div class="cmd-ctx-pop" role="region" aria-label={t('cmdCtxAttach')}>
             <form class="cmd-ctx-form" onSubmit={event => {
@@ -1563,7 +1575,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
                 placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node.name, label })}
                 aria-describedby={restart ? 'steer-restart-hint' : undefined}
-                disabled={blocked || (running && !steer)} onInput={event => { stagedDraftRef.current = undefined; setDraft(event.currentTarget.value); }}
+                disabled={blocked || (running && !steer)} onInput={event => {
+                  stagedDraftRef.current = undefined; setDraft(event.currentTarget.value); setCaret(event.currentTarget.selectionStart);
+                }}
+                onClick={e => setCaret(e.currentTarget.selectionStart)}
+                onKeyUp={e => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) setCaret(e.currentTarget.selectionStart); }}
                 onPaste={event => {
                   if (!canAttach || !event.clipboardData) return;
                   const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith('image/'));
@@ -1574,6 +1590,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                 onKeyDown={event => { if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) { event.preventDefault(); send(); } }}/>
             </div>
             <div class="compose-actions row">
+              {!blocked && (!running || steer) && tab === 'commander' && mesh && <Suspense fallback={null}>
+                <VoiceButton key={scope + epoch + mesh.local_setup} local={!!mesh.local_setup && !demo} insert={fillPrompt} error={setActionError}
+                  render={(title, listening, pending, toggle) => <button type="button" class="cmd-attach" title={title}
+                    aria-label={title} aria-pressed={listening} disabled={pending} onClick={toggle}>
+                    {listening ? <Square size={16}/> : <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+                      <path d="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4M8 22h8"/>
+                    </svg>}
+                  </button>}/>
+              </Suspense>}
               {running && <button type="button" class="cmd-stop" aria-label={t('stopTurn')} title={t('stop')} disabled={!canControl} onClick={() => {
                 if (canControl && isCurrent()) void act('stop', async () => {
                   await controlSelectedTurn(target, thread, 'stop');

@@ -24,7 +24,7 @@ PRIVATE = re.compile(
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(
-    r"(?:nodes|notify|setup|secrets)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
+    r"(?:nodes|notify|setup|secrets|stt)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
     r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
 )
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)

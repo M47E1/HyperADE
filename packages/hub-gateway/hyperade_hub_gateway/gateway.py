@@ -65,6 +65,7 @@ from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteN
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
 from .ssh_nodes import SshNodeManager
+from .stt import ComposerStore
 from .tailscale import TAILNET, discover_peers
 from .theme import ThemeStore
 from .updater import UpdateManager
@@ -85,6 +86,7 @@ OUTBOX_DELETE = re.compile(_NODE + f"({OUTBOX_DELETE_PATH})")
 OUTBOX_NOTIFY = re.compile(_NODE + r"/drop/outbox/([0-9a-f]{32})/notify")
 THREAD_EXPORT = re.compile(_NODE + r"/agents/[^/]+/threads/[^/]+/export")
 THREAD_SECOND_LOOK = re.compile(_NODE + r"/agents/([^/]+)/threads/([^/]+)/second-look")
+FILES_ROUTE = re.compile(_NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/files)")
 CHECKPOINT_ROUTE = re.compile(
     _NODE + r"(/agents/[a-z0-9][a-z0-9_-]{0,31}/threads/[^/]+/"
     r"checkpoints(?:/[1-9][0-9]{0,9}/(?:diff|restore))?)"
@@ -380,6 +382,7 @@ class Gateway(SetupOnboarding):
                                           heartbeat_timeout_s=heartbeat_timeout_s, grace_period_s=grace_period_s,
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
+        self.composer = ComposerStore(data)
         self.ssh_nodes = SshNodeManager(self)
         self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
         self._init_setup()
@@ -1973,7 +1976,7 @@ class Gateway(SetupOnboarding):
         if method == "DELETE":
             match = WORKTREE_DELETE.fullmatch(path) or OUTBOX_DELETE.fullmatch(path)
         else:
-            match = checkpoint or git_action or _ROUTE.fullmatch(path)
+            match = checkpoint or git_action or FILES_ROUTE.fullmatch(path) or _ROUTE.fullmatch(path)
         if not match or (checkpoint and query):
             return None, ""
         node_id, suffix = match.groups()
@@ -2047,6 +2050,15 @@ class Gateway(SetupOnboarding):
         if ext and demo:
             self.require_live_extensions()
         node = self._node(node_id, demo)
+        if FILES_ROUTE.fullmatch(path):
+            args = extension_query(query)
+            limit = args.get("limit", "40")
+            if (args.keys() - {"workspace_id", "q", "limit"} or not args.get("workspace_id")
+                    or len(args.get("q", "")) > 200 or not re.fullmatch("[0-9]{1,3}", limit)
+                    or not 1 <= int(limit) <= 100):
+                raise ValueError("Invalid file query")
+            if demo and (not node or suffix.split("/")[2] not in node.adapters):
+                return None, ""
         if isinstance(node, EphemeralNode) and (not suffix.startswith("/drop/") or not node.drop_enabled or query):
             return None, ""
         if isinstance(node, RemoteNode) and (suffix.startswith("/drop/") and not _drop_enabled(node)
