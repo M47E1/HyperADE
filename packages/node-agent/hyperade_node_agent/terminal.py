@@ -153,7 +153,7 @@ class TerminalManager:
         with self._cv:
             if self._closed:
                 raise AdapterError(503, "closing", "Node is closing")
-            active = sum(not s.done.is_set() for s in self._sessions.values())
+            active = sum(not s.reclaimed for s in self._sessions.values())
             if active + self._starting >= MAX_TERMINALS:
                 raise AdapterError(409, "terminal_limit_reached", "Too many terminals")
             self._starting += 1
@@ -172,18 +172,20 @@ class TerminalManager:
             with self._cv:
                 if not self._closed:
                     if len(self._sessions) == MAX_TERMINALS:
-                        expired = next(k for k, v in self._sessions.items() if v.done.is_set())
+                        expired = next(k for k, v in self._sessions.items() if v.reclaimed)
                         del self._sessions[expired]
                     self._sessions[tid] = session
                     self._starting -= 1
                     return result
             raise AdapterError(503, "closing", "Node is closing")
         except BaseException:
-            if session is not None:
-                session.close()
-            with self._cv:
-                self._starting -= 1
-                self._cv.notify_all()
+            try:
+                if session is not None:
+                    session.close()
+            finally:
+                with self._cv:
+                    self._starting -= 1
+                    self._cv.notify_all()
             raise
 
     def close(self):
@@ -193,7 +195,8 @@ class TerminalManager:
         for session in sessions:
             session.stop.set()
         for session in sessions:
-            session.close()
+            with suppress(AdapterError):  # A failed DELETE must not interrupt node shutdown.
+                session.close()
         with self._cv:
             self._cv.wait_for(lambda: not self._starting)
             self._sessions.clear()
@@ -209,6 +212,7 @@ class _Terminal:
         self.ring, self._pending = ByteRing(), deque()
         self._cv, self._control = Condition(), Lock()
         self.stop, self.done, self.code = Event(), Event(), None
+        self.close_error = None
         self._reader = Thread(target=self._read, daemon=True)
         self._writer = Thread(target=self._write, daemon=True)
         self.backend = _spawn(directory, cols, rows)
@@ -266,27 +270,40 @@ class _Terminal:
             self._pending.clear()
             self._cv.notify_all()
         try:
-            with self._control:
-                self.code = self.backend.terminate()
-                if self._writer.ident is None:
-                    self.backend.close_input()
-                else:
-                    self._writer.join(0.25)
+            # Unwind in reverse order even on failure: close the console while
+            # the reader still drains, then join both pumps before closing the fd.
+            with ExitStack() as cleanup:
+                cleanup.callback(self.backend.close)
+                for worker in (self._reader, self._writer):
+                    if worker.ident is not None:
+                        cleanup.callback(worker.join)
+                cleanup.enter_context(self._control)
+                cleanup.callback(self.backend.close_console)
                 if self._reader.ident is None:
-                    self.backend.close_output()
-                self.backend.close_console()
-            for worker in (self._writer, self._reader):
-                if worker.ident is not None:
-                    worker.join()
-            self.backend.close()
+                    cleanup.callback(self.backend.close_output)
+                try:
+                    self.code = self.backend.terminate()
+                finally:
+                    if self._writer.ident is None:
+                        self.backend.close_input()
+                    else:
+                        self._writer.join(0.25)
+        except Exception as exc:
+            self.close_error = type(exc).__name__
         finally:
             with self._cv:
                 self.done.set()
                 self._cv.notify_all()
 
+    @property
+    def reclaimed(self):
+        return self.done.is_set() and self.close_error is None
+
     def close(self):
         self.stop.set()
         self.done.wait()
+        if self.close_error is not None:
+            raise AdapterError(500, "terminal_close_failed", "Terminal cleanup failed")
 
     def _check(self):
         if self.stop.is_set() or self.backend.exited():
@@ -387,12 +404,13 @@ class _PosixPTY:
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
     def read(self):
-        while True:
+        # A job we could not signal may keep the master continuously readable.
+        while not self._draining.is_set():
             try:
                 return os.read(self.master, CHUNK)
             except BlockingIOError:
-                if self._draining.wait(0.01):
-                    return b""
+                self._draining.wait(0.01)
+        return b""
 
     def write(self, data):
         try:
@@ -407,32 +425,47 @@ class _PosixPTY:
         return self.child.poll() is not None
 
     def _groups(self):
-        # Interactive shells can place the foreground job in a distinct group.
-        groups = {self.pid}
+        # start_new_session makes self.pid the SID. Refresh candidates for
+        # each signal; ps supplies hints only, never authority to kill a group.
+        pids = {self.pid}
+        with suppress(OSError, subprocess.SubprocessError, ValueError):
+            if sys.platform.startswith("linux"):
+                names = os.listdir("/proc")
+            else:
+                snapshot = subprocess.run(
+                    ["/bin/ps", "-A", "-o", "pid=", "-o", "pgid="], shell=False, check=True, timeout=2,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                names = (row.split()[0] for row in snapshot.stdout.splitlines() if row.strip())
+            pids.update(int(name) for name in names if name.isdigit())
         with suppress(OSError):
-            foreground = os.tcgetpgrp(self.master)
-            if foreground > 0 and os.getsid(foreground) == self.pid:
-                groups.add(foreground)
-        # Linux job control also puts background pipelines in separate groups.
-        # Only collect group IDs in our own setsid session, never command lines.
-        if sys.platform.startswith("linux"):
-            with suppress(OSError):
-                for name in os.listdir("/proc"):
-                    if name.isdecimal():
-                        with suppress(OSError):
-                            pid = int(name)
-                            if os.getsid(pid) == self.pid and os.getpgid(pid) == pid:
-                                groups.add(pid)
-        return groups
+            pids.add(os.tcgetpgrp(self.master))
+        seen = set()
+        for pid in pids:
+            with suppress(OSError, OverflowError):
+                if pid <= 0 or os.getsid(pid) != self.pid:
+                    continue
+                # The leader may be gone. Recheck the live member, not the PGID.
+                group = os.getpgid(pid)
+                if group > 0 and group not in seen and os.getsid(pid) == self.pid:
+                    seen.add(group)
+                    yield group
 
     def terminate(self):
+        failure = None
         for sig in (signal.SIGTERM, signal.SIGKILL):
             for group in self._groups():
-                with suppress(ProcessLookupError):
+                try:
                     os.killpg(group, sig)
+                except ProcessLookupError:
+                    pass
+                except OSError as exc:
+                    failure = exc
             if sig == signal.SIGTERM:
                 sleep(0.15)
-        return self.child.wait()
+        code = self.child.wait(timeout=2)
+        if failure is not None:
+            raise failure
+        return code
 
     def close_console(self):
         self._draining.set()

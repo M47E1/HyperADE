@@ -210,6 +210,104 @@ class TerminalTests(unittest.TestCase):
         for tid in (ids[0], ids[2], ids[3]):
             self.assertFalse(self.manager.get(tid).stop.is_set())
 
+    def mock_posix(self, platform="linux"):
+        backend = term._PosixPTY.__new__(term._PosixPTY)
+        backend.pid, backend.master, backend.child, backend._draining = 100, 42, Mock(), Event()
+        backend.child.wait.return_value = 7
+        api = Mock()
+        api.tcgetpgrp.return_value = 200
+        api.getsid.return_value = backend.pid
+        api.getpgid.side_effect = lambda pid: pid // 100 * 100
+        api.read.side_effect = BlockingIOError
+        backend.exited = Mock(return_value=False)
+        # Patch only this module: never signal a host process, even on POSIX.
+        fake = patch.multiple(term, os=api, sys=SimpleNamespace(platform=platform),
+                              signal=SimpleNamespace(SIGTERM=15, SIGKILL=9), sleep=Mock())
+        fake.start()
+        self.addCleanup(fake.stop)
+        self.addCleanup(self.manager.close)  # Stop any pumps before restoring real OS calls.
+        return backend, api
+
+    def test_linux_leaderless_group_and_sid_rechecked_before_kill(self):
+        backend, api = self.mock_posix()
+        api.listdir.side_effect = [["self", "301", "302", "401"], ["301", "302", "401", "501"]]
+        api.getsid.side_effect = lambda pid: 999 if pid == 401 and api.listdir.call_count == 2 else 100
+        self.assertEqual(backend.terminate(), 7)
+        self.assertCountEqual([c.args for c in api.killpg.call_args_list],
+                              [(100, 15), (200, 15), (300, 15), (400, 15),
+                               (100, 9), (200, 9), (300, 9), (500, 9)])
+        backend.child.wait.assert_called_once()
+
+    def test_darwin_ps_checks_live_members_not_session_pointers_or_stale_groups(self):
+        backend, api = self.mock_posix("darwin")
+        api.getsid.side_effect = lambda pid: 999 if pid == 401 else 100
+        with patch.object(term.subprocess, "run") as ps:
+            ps.return_value.stdout = b" 301 300\n 302 300\n 401 400\n 501 800\n"
+            backend.terminate()
+        self.assertEqual(ps.call_count, 2)
+        for call in ps.call_args_list:
+            self.assertEqual(call.args[0], ["/bin/ps", "-A", "-o", "pid=", "-o", "pgid="])
+            self.assertFalse(call.kwargs["shell"])
+            self.assertEqual(call.kwargs["timeout"], 2)
+        self.assertCountEqual([c.args for c in api.killpg.call_args_list],
+                              [(g, sig) for sig in (15, 9) for g in (100, 200, 300, 500)])
+
+    def test_bsd_ps_failure_falls_back_and_missing_groups_are_benign(self):
+        backend, api = self.mock_posix("freebsd")
+        api.killpg.side_effect = ProcessLookupError
+        with patch.object(term.subprocess, "run", side_effect=[
+                term.subprocess.TimeoutExpired("ps", 2), FileNotFoundError()]) as ps:
+            self.assertEqual(backend.terminate(), 7)
+        self.assertEqual(ps.call_count, 2)
+        self.assertCountEqual([c.args for c in api.killpg.call_args_list],
+                              [(100, 15), (200, 15), (100, 9), (200, 9)])
+
+    def test_permission_failure_still_reaps_and_does_not_free_slot_or_abort_shutdown(self):
+        backend, api = self.mock_posix()
+        api.listdir.return_value = ["301", "401"]
+
+        def signal_group(group, sig):
+            if group == 200:
+                raise PermissionError()
+
+        api.killpg.side_effect = signal_group
+        self.spawn.side_effect = [backend]
+        tid = self.create()
+        session = self.manager.get(tid)
+        for _ in range(2):
+            code = self.check_error(500, self.manager.request, "DELETE", tid, None, {}, b"")
+            self.assertEqual(code, "terminal_close_failed")
+        self.assertCountEqual([c.args for c in api.killpg.call_args_list],
+                              [(g, sig) for sig in (15, 9) for g in (100, 200, 300, 400)])
+        backend.child.wait.assert_called_once()
+        self.assertTrue(backend._draining.is_set())
+        api.close.assert_called_once_with(backend.master)
+        self.assertTrue(session.done.is_set() and session.close_error)
+        self.assertFalse(session._reader.is_alive() or session._writer.is_alive())
+        self.spawn.side_effect = PausedBackend
+        others = [self.manager.get(self.create()) for _ in range(3)]
+        self.assertEqual(self.check_error(409, self.create), "terminal_limit_reached")
+        others[0].close()
+        self.create()
+        self.assertIs(self.manager.get(tid), session)
+        self.app.close()
+        self.assertTrue(all(s.done.is_set() for s in others))
+        self.adapter.close.assert_called_once()
+
+    def test_signal_errors_and_wait_timeout_cannot_strand_pumps_or_master(self):
+        backend, api = self.mock_posix()
+        api.listdir.side_effect = OSError()
+        api.killpg.side_effect = OSError()
+        backend.child.wait.side_effect = term.subprocess.TimeoutExpired("shell", 2)
+        self.spawn.side_effect = [backend]
+        session = self.manager.get(self.create())
+        self.assertEqual(self.check_error(500, session.close), "terminal_close_failed")
+        self.assertEqual(api.killpg.call_count, 4)
+        backend.child.wait.assert_called_once_with(timeout=2)
+        self.assertTrue(backend._draining.is_set())
+        self.assertFalse(session._reader.is_alive() or session._writer.is_alive())
+        api.close.assert_called_once_with(backend.master)
+
     def test_overwritten_subscriber_and_future_offset_reset_to_oldest(self):
         tid = self.create()
         session = self.manager.get(tid)
