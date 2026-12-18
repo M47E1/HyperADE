@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
 import {
   applyHandoff, eligibleHostNodes, formatPatchSummary, HANDOFF_MAX_NEXT_CHARS,
-  handoffErrorMessage, parseHandoffLines, prepareHandoff,
+  handoffErrorMessage, parseHandoffLines, prepareHandoff, sliceCodePoints,
   type HandoffPrepareResponse, type HandoffSource,
 } from '../handoffApi';
 import { t } from '../i18n';
@@ -50,7 +50,9 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const [targetAdapterId, setTargetAdapterId] = useState(() =>
     selectedNode ? defaultAdapterFor(selectedNode.adapters, selectedNode.id === source.nodeId ? source.adapterId : undefined) : '',
   );
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [wsState, setWsState] = useState<{ scope: string; rows: Workspace[]; ready: boolean }>(
+    () => ({ scope: '', rows: [], ready: false }),
+  );
   const [wsLoading, setWsLoading] = useState(false);
   const [wsError, setWsError] = useState('');
   const [targetWorkspaceId, setTargetWorkspaceId] = useState('');
@@ -69,10 +71,28 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const [preparing, setPreparing] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState('');
-  const [mismatch, setMismatch] = useState(false);
+  const [mismatchScope, setMismatchScope] = useState('');
   const [allowMismatch, setAllowMismatch] = useState(false);
   const prepareAbort = useRef<AbortController>();
   const didAutoPrepare = useRef(false);
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+  const onCompleteRef = useRef(onComplete);
+  onCompleteRef.current = onComplete;
+
+  const targetKey = targetNodeId && targetAdapterId ? JSON.stringify([targetNodeId, targetAdapterId]) : '';
+  const workspaces = wsState.scope === targetKey ? wsState.rows : [];
+  const wsReady = Boolean(targetKey) && wsState.scope === targetKey && wsState.ready && !wsLoading;
+  const applyScope = prepared
+    ? JSON.stringify([prepared.handoff.handoff_id, prepared.handoff.patch_sha256 ?? '', targetNodeId, targetAdapterId, targetWorkspaceId, useWorktree])
+    : '';
+  const mismatch = Boolean(applyScope) && mismatchScope === applyScope;
+
+  useEffect(() => {
+    if (!mismatch && allowMismatch) setAllowMismatch(false);
+  }, [mismatch, allowMismatch]);
 
   // Keep target selection valid if the mesh updates while the modal is open.
   useEffect(() => {
@@ -81,28 +101,40 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
       if (targetAdapterId) setTargetAdapterId('');
       return;
     }
-    if (selectedNode.id !== targetNodeId) setTargetNodeId(selectedNode.id);
+    if (selectedNode.id !== targetNodeId) {
+      setTargetNodeId(selectedNode.id);
+      setTargetWorkspaceId('');
+      setWsState({ scope: '', rows: [], ready: false });
+      setMismatchScope('');
+      setAllowMismatch(false);
+    }
     if (!selectedNode.adapters.some(a => a.id === targetAdapterId)) {
       setTargetAdapterId(defaultAdapterFor(selectedNode.adapters, selectedNode.id === source.nodeId ? source.adapterId : undefined));
+      setTargetWorkspaceId('');
+      setWsState({ scope: '', rows: [], ready: false });
+      setMismatchScope('');
+      setAllowMismatch(false);
     }
   }, [selectedNode, targetNodeId, targetAdapterId, source.nodeId, source.adapterId]);
 
   useEffect(() => {
-    setMismatch(false);
+    setMismatchScope('');
     setAllowMismatch(false);
+    setTargetWorkspaceId('');
+    setWsError('');
     if (!targetNodeId || !targetAdapterId || demo) {
-      setWorkspaces([]);
-      setTargetWorkspaceId('');
-      setWsError('');
+      setWsState({ scope: '', rows: [], ready: false });
+      setWsLoading(false);
       return;
     }
+    const scope = JSON.stringify([targetNodeId, targetAdapterId]);
     const abort = new AbortController();
+    setWsState({ scope, rows: [], ready: false });
     setWsLoading(true);
-    setWsError('');
     void readWorkspaces({ node: targetNodeId, adapter: targetAdapterId }, abort.signal)
       .then(rows => {
-        if (abort.signal.aborted) return;
-        setWorkspaces(rows);
+        if (abort.signal.aborted || !mountedRef.current || epochRef.current !== epoch) return;
+        setWsState({ scope, rows, ready: true });
         const preferred =
           (targetNodeId === source.nodeId && source.workspaceId && rows.find(w => w.id === source.workspaceId)) ||
           (source.workspaceName && rows.find(w => w.name === source.workspaceName)) ||
@@ -110,26 +142,32 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         setTargetWorkspaceId(preferred?.id ?? '');
       })
       .catch(err => {
-        if (abort.signal.aborted) return;
-        setWorkspaces([]);
+        if (abort.signal.aborted || !mountedRef.current || epochRef.current !== epoch) return;
+        setWsState({ scope, rows: [], ready: false });
         setTargetWorkspaceId('');
         setWsError(errorText(err));
       })
-      .finally(() => { if (!abort.signal.aborted) setWsLoading(false); });
+      .finally(() => { if (!abort.signal.aborted && mountedRef.current) setWsLoading(false); });
     return () => abort.abort();
-  }, [targetNodeId, targetAdapterId, demo, source.nodeId, source.workspaceId, source.workspaceName]);
+  }, [targetNodeId, targetAdapterId, demo, epoch, source.nodeId, source.workspaceId, source.workspaceName]);
 
-  useEffect(() => () => { prepareAbort.current?.abort(); }, []);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      prepareAbort.current?.abort();
+    };
+  }, []);
 
   async function runPrepare(nextIncludePatch = includePatch) {
     if (demo) { setError(t('handoffErrForbidden')); return; }
-    const step = nextStep.trim().slice(0, HANDOFF_MAX_NEXT_CHARS);
+    const step = sliceCodePoints(nextStep.trim(), HANDOFF_MAX_NEXT_CHARS);
     if (!step) { setError(t('handoffNextRequired')); return; }
     prepareAbort.current?.abort();
     const abort = prepareAbort.current = new AbortController();
     setPreparing(true);
     setError('');
-    setMismatch(false);
+    setMismatchScope('');
     setAllowMismatch(false);
     try {
       const result = await prepareHandoff({
@@ -143,7 +181,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         constraints: parseHandoffLines(constraintsText),
         include_patch: nextIncludePatch,
       }, abort.signal);
-      if (abort.signal.aborted || getState().epoch !== epoch) return;
+      if (abort.signal.aborted || !mountedRef.current || epochRef.current !== epoch || getState().epoch !== epoch) return;
       setPrepared(result);
       setStale(false);
       // Reflect backend-redacted values in the editable inputs so the user inspects what will be sent.
@@ -152,9 +190,9 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
       setQuestionsText(result.handoff.open_questions.join('\n'));
       setConstraintsText(result.handoff.constraints.join('\n'));
     } catch (err) {
-      if (!abort.signal.aborted) setError(handoffErrorMessage(err));
+      if (!abort.signal.aborted && mountedRef.current && epochRef.current === epoch) setError(handoffErrorMessage(err, 'prepare'));
     } finally {
-      if (prepareAbort.current === abort) setPreparing(false);
+      if (prepareAbort.current === abort && mountedRef.current) setPreparing(false);
     }
   }
 
@@ -166,54 +204,69 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
 
   function markEdited() {
     if (prepared) setStale(true);
-    setMismatch(false);
+    setMismatchScope('');
     setAllowMismatch(false);
   }
 
+  const targetValid = hosts.some(h => h.id === targetNodeId && h.adapters.some(a => a.id === targetAdapterId));
+  const hasValidWorkspace = wsReady && Boolean(targetWorkspaceId) && workspaces.some(w => w.id === targetWorkspaceId);
+
   async function runApply() {
-    if (!prepared || stale || applying || preparing || demo) return;
-    if (!targetNodeId || !targetAdapterId || !targetWorkspaceId) return;
+    if (inFlightRef.current || !prepared || stale || applying || preparing || wsLoading || demo) return;
+    if (!targetValid || !hasValidWorkspace) return;
     if (mismatch && !allowMismatch) return;
+    const reqEpoch = epoch;
+    const reqPaneId = source.paneId;
+    const reqNodeId = targetNodeId;
+    const reqAdapterId = targetAdapterId;
+    const reqWorkspaceId = targetWorkspaceId;
+    const reqApplyScope = applyScope;
+    const reqAllowMismatch = mismatch && allowMismatch ? true : undefined;
+    const reqUseWorktree = useWorktree;
+    const reqPrepared = prepared;
+    inFlightRef.current = true;
     setApplying(true);
     setError('');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
+      end = beginWrite(reqEpoch);
       const result = await applyHandoff({
-        target_node_id: targetNodeId,
-        adapter_id: targetAdapterId,
-        workspace_id: targetWorkspaceId,
-        handoff: prepared.handoff,
-        patch: prepared.patch,
-        use_worktree: useWorktree,
-        allow_base_mismatch: mismatch ? allowMismatch : undefined,
+        target_node_id: reqNodeId,
+        adapter_id: reqAdapterId,
+        workspace_id: reqWorkspaceId,
+        handoff: reqPrepared.handoff,
+        patch: reqPrepared.patch,
+        use_worktree: reqUseWorktree,
+        allow_base_mismatch: reqAllowMismatch,
       });
-      if (getState().epoch !== epoch) return;
-      onComplete({
-        paneId: source.paneId,
-        nodeId: targetNodeId,
-        adapterId: targetAdapterId,
+      if (!mountedRef.current || epochRef.current !== reqEpoch || getState().epoch !== reqEpoch) return;
+      onCompleteRef.current({
+        paneId: reqPaneId,
+        nodeId: reqNodeId,
+        adapterId: reqAdapterId,
         workspaceId: result.workspace_id,
         threadId: result.thread_id,
         warnings: Array.isArray(result.warnings) ? result.warnings : [],
       });
     } catch (err) {
+      if (!mountedRef.current || epochRef.current !== reqEpoch || getState().epoch !== reqEpoch) return;
       if (err instanceof ApiError && err.status === 409 && err.code === 'repo_ref_mismatch') {
-        setMismatch(true);
+        setMismatchScope(reqApplyScope);
         setAllowMismatch(false);
       }
-      setError(handoffErrorMessage(err));
+      setError(handoffErrorMessage(err, 'apply'));
     } finally {
       end?.();
-      setApplying(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) setApplying(false);
     }
   }
 
   const busy = preparing || applying;
   const patchInfo = prepared ? formatPatchSummary(prepared.handoff.patch_sha256, prepared.handoff.patch_bytes) : null;
   const canPrepare = !demo && !busy && hosts.length > 0 && Boolean(nextStep.trim());
-  const canConfirm = !demo && !busy && Boolean(prepared) && !stale &&
-    Boolean(targetNodeId && targetAdapterId && targetWorkspaceId) && (!mismatch || allowMismatch);
+  const canConfirm = !demo && !busy && !wsLoading && Boolean(prepared) && !stale &&
+    targetValid && hasValidWorkspace && (!mismatch || allowMismatch);
   const remoteLabel = prepared?.handoff.repo_ref.remote
     ? prepared.handoff.repo_ref.remote.startsWith('redacted:')
       ? prepared.handoff.repo_ref.remote.slice(0, 21)
@@ -230,11 +283,17 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
             <span>{t('handoffTargetNode')}</span>
             <select value={targetNodeId} disabled={applying} onChange={e => {
               const nextId = e.currentTarget.value;
-              setTargetNodeId(nextId);
               const nextNode = hosts.find(h => h.id === nextId);
-              if (nextNode) {
-                setTargetAdapterId(defaultAdapterFor(nextNode.adapters, nextNode.id === source.nodeId ? source.adapterId : undefined));
-              }
+              const nextAdapter = nextNode
+                ? defaultAdapterFor(nextNode.adapters, nextNode.id === source.nodeId ? source.adapterId : undefined)
+                : '';
+              setTargetNodeId(nextId);
+              setTargetAdapterId(nextAdapter);
+              setTargetWorkspaceId('');
+              setWsState({ scope: '', rows: [], ready: false });
+              setWsLoading(Boolean(nextId && nextAdapter && !demo));
+              setMismatchScope('');
+              setAllowMismatch(false);
               setError('');
             }}>
               {hosts.map(host => <option key={host.id} value={host.id}>{host.name}</option>)}
@@ -243,7 +302,13 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
           <label class="field">
             <span>{t('handoffTargetAdapter')}</span>
             <select value={targetAdapterId} disabled={applying || !selectedNode?.adapters.length} onChange={e => {
-              setTargetAdapterId(e.currentTarget.value);
+              const nextAdapter = e.currentTarget.value;
+              setTargetAdapterId(nextAdapter);
+              setTargetWorkspaceId('');
+              setWsState({ scope: '', rows: [], ready: false });
+              setWsLoading(Boolean(targetNodeId && nextAdapter && !demo));
+              setMismatchScope('');
+              setAllowMismatch(false);
               setError('');
             }}>
               {(selectedNode?.adapters ?? []).map(adapter =>
@@ -255,7 +320,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
           <span>{t('handoffTargetWorkspace')}</span>
           <select value={targetWorkspaceId} disabled={applying || wsLoading || !workspaces.length} onChange={e => {
             setTargetWorkspaceId(e.currentTarget.value);
-            setMismatch(false);
+            setMismatchScope('');
             setAllowMismatch(false);
             setError('');
           }}>
@@ -267,7 +332,12 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         {wsError && <Notice error>{wsError}</Notice>}
         <div class="row wrap cmd-handoff-flags">
           <label class="row"><input type="checkbox" checked={useWorktree} disabled={applying}
-            onChange={e => setUseWorktree(e.currentTarget.checked)}/>{t('handoffUseWorktree')}</label>
+            onChange={e => {
+              setUseWorktree(e.currentTarget.checked);
+              setMismatchScope('');
+              setAllowMismatch(false);
+              setError('');
+            }}/>{t('handoffUseWorktree')}</label>
           <label class="row"><input type="checkbox" checked={includePatch} disabled={busy}
             onChange={e => { setIncludePatch(e.currentTarget.checked); markEdited(); }}/>{t('handoffIncludePatch')}</label>
         </div>
@@ -278,7 +348,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
         </label>
         <label class="field">
           <span>{t('handoffNextStep')}</span>
-          <textarea rows={2} required maxLength={HANDOFF_MAX_NEXT_CHARS} value={nextStep} disabled={busy}
+          <textarea rows={2} required value={nextStep} disabled={busy}
             placeholder={t('handoffNextPlaceholder')}
             onInput={e => { setNextStep(e.currentTarget.value); markEdited(); }}/>
         </label>

@@ -77,48 +77,72 @@ export default function FanoutModal({
   const [summaryNote, setSummaryNote] = useState('');
   const [summaryError, setSummaryError] = useState(false);
   const inflight = useRef<Map<string, AbortController>>(new Map());
+  const inFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+  const onLaunchedRef = useRef(onLaunched);
+  onLaunchedRef.current = onLaunched;
+  const closeRef = useRef(close);
+  closeRef.current = close;
 
-  useEffect(() => () => {
-    for (const controller of inflight.current.values()) controller.abort();
-    inflight.current.clear();
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const controller of inflight.current.values()) controller.abort();
+      inflight.current.clear();
+    };
   }, []);
+
+  const locked = launching || launchedCount > 0;
+
+  // Drop checked keys whose host/adapter vanished from the eligible list while idle.
+  useEffect(() => {
+    if (locked) return;
+    setChecked(prev => {
+      const next = prev.filter(key => options.some(o => o.key === key));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [options, locked]);
 
   // Load workspaces lazily when a target combination is checked.
   useEffect(() => {
     for (const key of checked) {
       if (wsCache[key] || inflight.current.has(key)) continue;
       const option = options.find(o => o.key === key);
-      if (!option) continue;
+      if (!option || !option.online) continue;
       const abort = new AbortController();
       inflight.current.set(key, abort);
       setWsLoading(prev => ({ ...prev, [key]: true }));
       setWsError(prev => { const next = { ...prev }; delete next[key]; return next; });
       void readWorkspaces({ node: option.nodeId, adapter: option.adapterId }, abort.signal)
         .then(rows => {
-          if (abort.signal.aborted) return;
+          if (abort.signal.aborted || !mountedRef.current || epochRef.current !== epoch) return;
           setWsCache(prev => ({ ...prev, [key]: rows }));
           const preferred =
             (option.nodeId === sourceNodeId && sourceWorkspaceId && rows.find(w => w.id === sourceWorkspaceId)) ||
             (sourceWorkspaceName && rows.find(w => w.name === sourceWorkspaceName)) ||
             rows[0];
-          setWsChoice(prev => (prev[key] ? prev : { ...prev, [key]: preferred?.id ?? '' }));
+          setWsChoice(prev => (prev[key] && rows.some(w => w.id === prev[key]) ? prev : { ...prev, [key]: preferred?.id ?? '' }));
         })
         .catch(err => {
-          if (abort.signal.aborted) return;
+          if (abort.signal.aborted || !mountedRef.current || epochRef.current !== epoch) return;
           setWsError(prev => ({ ...prev, [key]: errorText(err) }));
         })
         .finally(() => {
           inflight.current.delete(key);
-          if (!abort.signal.aborted) setWsLoading(prev => ({ ...prev, [key]: false }));
+          if (!abort.signal.aborted && mountedRef.current) setWsLoading(prev => ({ ...prev, [key]: false }));
         });
     }
-  }, [checked, options, wsCache, sourceNodeId, sourceWorkspaceId, sourceWorkspaceName]);
+  }, [checked, options, wsCache, epoch, sourceNodeId, sourceWorkspaceId, sourceWorkspaceName]);
 
   function toggleOption(key: string) {
     if (launching || launchedCount > 0) return;
     setChecked(prev => {
       if (prev.includes(key)) return prev.filter(item => item !== key);
-      if (prev.length >= 3) return prev;
+      const option = options.find(o => o.key === key);
+      if (!option?.online || prev.length >= 3) return prev;
       return [...prev, key];
     });
     setOutcomes(prev => {
@@ -131,33 +155,54 @@ export default function FanoutModal({
     setSummaryError(false);
   }
 
-  const locked = launching || launchedCount > 0;
   const selectedOptions = checked.map(key => options.find(o => o.key === key)).filter((o): o is ComboOption => Boolean(o));
-  const readyWorkspaces = selectedOptions.every(o => Boolean(wsChoice[o.key]));
-  const canLaunch = !demo && !locked && selectedOptions.length >= 2 && selectedOptions.length <= 3 &&
-    Boolean(prompt.trim()) && readyWorkspaces;
+  const selectedOffline = selectedOptions.length !== checked.length || selectedOptions.some(o => !o.online);
+  const readyWorkspaces = selectedOptions.every(o =>
+    !wsLoading[o.key] && Boolean(wsChoice[o.key]) && (wsCache[o.key] ?? []).some(w => w.id === wsChoice[o.key]));
+  const canLaunch = !demo && !locked && onlineCount >= 2 && checked.length >= 2 && checked.length <= 3 &&
+    !selectedOffline && Boolean(prompt.trim()) && readyWorkspaces;
 
   async function launch() {
-    if (!canLaunch) return;
+    if (inFlightRef.current || !canLaunch) return;
+    const reqEpoch = epoch;
+    const isActive = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    const latest = getState();
+    if (latest.demo || !isActive()) return;
+    const latestHosts = eligibleHostNodes(latest.nodes, latest.mesh?.self?.id);
+    const allOnline = selectedOptions.every(option => {
+      const host = latestHosts.find(h => h.id === option.nodeId);
+      const adapter = host?.adapters.find(a => a.id === option.adapterId);
+      return Boolean(adapter && adapter.online !== false);
+    });
+    if (!allOnline) {
+      if (mountedRef.current) {
+        setSummaryNote(t('fanoutOfflineSelected'));
+        setSummaryError(true);
+      }
+      return;
+    }
     const text = prompt.trim();
     const raceId = hex(4);
+    const selectedKeys = selectedOptions.map(option => option.key);
     const targets: FanoutTarget[] = selectedOptions.map(option => ({
       nodeId: option.nodeId,
       adapterId: option.adapterId,
       workspaceId: wsChoice[option.key],
       label: option.label,
     }));
+    inFlightRef.current = true;
     setLaunching(true);
     setOutcomes({});
     setSummaryNote('');
     setSummaryError(false);
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
-      const settled = await Promise.allSettled(targets.map(async (target, index): Promise<SplitPaneState> => {
+      end = beginWrite(reqEpoch);
+      const settled = await Promise.allSettled(targets.map(async (target, index): Promise<SplitPaneState | null> => {
         const taskId = makeRaceTaskId(raceId, index);
         const agent = { node: target.nodeId, adapter: target.adapterId };
         const tree = await createWorktree(agent, target.workspaceId, taskId, false);
+        if (!isActive()) return null;
         const requestId = hex(16);
         const readAt = eventVersion();
         try {
@@ -167,6 +212,7 @@ export default function FanoutModal({
             request_id: requestId,
           });
           if (!receipt?.thread_id) throw new Error(t('retryId'));
+          if (!isActive()) return null;
           const threadId = saveReceipt(agent, receipt, text, requestId, readAt);
           return {
             paneId: taskId,
@@ -183,42 +229,48 @@ export default function FanoutModal({
             },
           };
         } catch (err) {
-          // Only reclaim an empty worktree on a definite 4xx rejection; never force-delete.
-          if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+          // Only reclaim an empty worktree on a definite 4xx rejection while still active; never force-delete.
+          if (isActive() && err instanceof ApiError && err.status >= 400 && err.status < 500) {
             await deleteWorktree(agent, target.workspaceId, taskId, false, true).catch(() => {});
           }
           throw err;
         }
       }));
-      if (getState().epoch !== epoch) return;
+      if (!isActive()) return;
       const summary = summarizeFanoutResults(settled, targets, errorText);
+      const succeeded = summary.succeeded.filter((item): item is SplitPaneState => item !== null);
       const nextOutcomes: Record<string, TargetOutcome> = {};
       for (let i = 0; i < settled.length; i++) {
         const entry = settled[i];
-        const key = selectedOptions[i].key;
-        nextOutcomes[key] = entry.status === 'fulfilled'
-          ? { ok: true, text: t('fanoutStarted', { branch: entry.value.raceMeta?.branch ?? '' }) }
-          : { ok: false, text: t('fanoutFailed', { error: errorText(entry.reason) }) };
+        const key = selectedKeys[i];
+        if (entry.status === 'fulfilled' && entry.value) {
+          nextOutcomes[key] = { ok: true, text: t('fanoutStarted', { branch: entry.value.raceMeta?.branch ?? '' }) };
+        } else if (entry.status === 'rejected') {
+          nextOutcomes[key] = { ok: false, text: t('fanoutFailed', { error: errorText(entry.reason) }) };
+        }
       }
       setOutcomes(nextOutcomes);
-      if (summary.succeeded.length > 0 && !summary.partial) {
-        onLaunched(summary.succeeded);
-        close();
-      } else if (summary.succeeded.length > 0) {
-        setLaunchedCount(summary.succeeded.length);
-        setSummaryNote(t('fanoutPartialSummary', { ok: summary.succeeded.length, total: targets.length }));
+      if (succeeded.length > 0 && summary.failed.length === 0) {
+        onLaunchedRef.current(succeeded);
+        closeRef.current();
+      } else if (succeeded.length > 0) {
+        setLaunchedCount(succeeded.length);
+        setSummaryNote(t('fanoutPartialSummary', { ok: succeeded.length, total: targets.length }));
         setSummaryError(false);
-        onLaunched(summary.succeeded);
-      } else {
+        onLaunchedRef.current(succeeded);
+      } else if (summary.failed.length > 0) {
         setSummaryNote(t('fanoutAllFailed'));
         setSummaryError(true);
       }
     } catch (err) {
-      setSummaryNote(errorText(err));
-      setSummaryError(true);
+      if (isActive()) {
+        setSummaryNote(errorText(err));
+        setSummaryError(true);
+      }
     } finally {
       end?.();
-      setLaunching(false);
+      inFlightRef.current = false;
+      if (mountedRef.current) setLaunching(false);
     }
   }
 
@@ -234,7 +286,7 @@ export default function FanoutModal({
           <span class="muted">{t('fanoutPickCount', { count: checked.length })}</span>
           {options.map(option => {
             const isChecked = checked.includes(option.key);
-            const disabled = locked || !option.online || (!isChecked && checked.length >= 3);
+            const disabled = locked || (!isChecked && (!option.online || checked.length >= 3));
             const rows = wsCache[option.key] ?? [];
             const outcome = outcomes[option.key];
             return <div key={option.key} class={'cmd-fanout-item' + (isChecked ? ' is-selected' : '')}>
@@ -262,6 +314,7 @@ export default function FanoutModal({
             </div>;
           })}
         </div>
+        {selectedOffline && <Notice error>{t('fanoutOfflineSelected')}</Notice>}
         {checked.length > maxCols && <Notice>{t('fanoutViewportHint', { cols: maxCols })}</Notice>}
         <label class="field">
           <span>{t('fanoutPrompt')}</span>

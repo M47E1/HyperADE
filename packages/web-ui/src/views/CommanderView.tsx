@@ -25,8 +25,8 @@ import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { DiffSession } from './GitDiffModal';
 import type { HandoffSource } from '../handoffApi';
-import { clampExtraPanes, maxSplitColumns, type RaceMeta, type SplitPaneState } from '../splitHelpers';
-import type { SplitDiffRequest } from './SplitAgentPane';
+import { clampExtraPanes, isSplitDiffValid, maxSplitColumns, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
+import type { PaneLocalState, SplitDiffRequest } from './SplitAgentPane';
 import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
 import UsageBadge from './UsageBadge';
 
@@ -41,6 +41,11 @@ const FanoutModal = lazy(() => import('./FanoutModal'));
 const SplitAgentPane = lazy(() => import('./SplitAgentPane'));
 const RaceBar = lazy(() => import('./SplitAgentPane').then(mod => ({ default: mod.RaceBar })));
 const sameSelection = (a: Selection, b: Selection) => a.node === b.node && a.adapter === b.adapter && a.thread === b.thread && a.workspace === b.workspace;
+const canonicalThread = (state: ReturnType<typeof getState>, dest: AgentTarget, id: string) =>
+  resolveRedirectThread(dest, id, (nodeId, adapterId, tid) =>
+    getThreadState(state, threadKey({ node: nodeId, adapter: adapterId }, tid)).redirect);
+type PromotedState = PaneLocalState & { paneId: string; scope: string; seq: number };
+type PaneStatus = { workspaceId: string; offline: boolean };
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
 const modelFallback = new Map<string, ModelChoice>();
@@ -149,8 +154,10 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
 }
 
 function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode, onManage, reviews,
-  maxCols, extraPanes, focusedPaneId, indexCollapsed, primaryRaceMeta, splitDiff, workspaceTick,
+  maxCols, primaryPaneId, promotedState, extraPanes, focusedPaneId, indexCollapsed, primaryRaceMeta, splitDiff, workspaceTick,
+  sendingPanes, paneStatus, isPaneSending, isSplitPaneOffline, isSplitDiffCurrent, getPaneLocal,
   onToggleIndex, onToggleSplit, onAddPane, onClosePrimary, onFocusPane, onUpdatePane, onClosePane,
+  onPaneSending, onPaneLocal, onPaneStatus,
   onOpenHandoff, onOpenFanout, onOpenSplitDiff, onCloseSplitDiff, onClearPrimaryRace, onNotice }: {
   reviews: Map<string, DiffSession>;
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
@@ -160,19 +167,30 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   onAddNode: () => void;
   onManage: () => void;
   maxCols: 1 | 2 | 3;
+  primaryPaneId: string;
+  promotedState?: PromotedState;
   extraPanes: SplitPaneState[];
   focusedPaneId: string;
   indexCollapsed: boolean;
   primaryRaceMeta?: RaceMeta;
   splitDiff?: SplitDiffRequest;
   workspaceTick: number;
+  sendingPanes: string[];
+  paneStatus: Record<string, PaneStatus>;
+  isPaneSending: (paneId: string) => boolean;
+  isSplitPaneOffline: (paneId: string) => boolean;
+  isSplitDiffCurrent: (req: SplitDiffRequest) => boolean;
+  getPaneLocal: (paneId: string) => PaneLocalState | undefined;
   onToggleIndex: () => void;
   onToggleSplit: () => void;
   onAddPane: () => void;
   onClosePrimary: () => void;
   onFocusPane: (paneId: string) => void;
-  onUpdatePane: (paneId: string, patch: Partial<SplitPaneState>) => void;
+  onUpdatePane: (paneId: string, patch: Partial<SplitPaneState>, expected?: PaneIdentity) => void;
   onClosePane: (paneId: string) => void;
+  onPaneSending: (paneId: string, sending: boolean) => void;
+  onPaneLocal: (paneId: string, local: PaneLocalState) => void;
+  onPaneStatus: (paneId: string, status: PaneStatus) => void;
   onOpenHandoff: (source: HandoffSource) => void;
   onOpenFanout: (context: { workspaceId: string; workspaceName?: string }) => void;
   onOpenSplitDiff: (req: SplitDiffRequest) => void;
@@ -180,6 +198,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   onClearPrimaryRace: () => void;
   onNotice: (message: string) => void;
 }) {
+  const primaryTargetKey = JSON.stringify([target.node, target.adapter]);
+  const [targetSnap, setTargetSnap] = useState(primaryTargetKey);
+  const targetFresh = targetSnap === primaryTargetKey;
   const key = threadKey(target, selection.thread);
   const live = useStore(state => getThreadState(state, key));
   const knownRunning = useStore(state => observedRunning(state, key));
@@ -191,11 +212,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const pendingCount = useStore(state => state.pendingApprovals);
   const recovery = useStore(state => state.recovery);
   const listRevision = useStore(state => getListRevision(state, target));
-  const [page, setPage] = useState<ThreadsPage>();
-  const [workspaceList, setWorkspaces] = useState<Workspace[]>();
+  const [rawPage, setPage] = useState<ThreadsPage>();
+  const page = targetFresh ? rawPage : undefined;
+  const [rawWorkspaceList, setWorkspaces] = useState<Workspace[]>();
+  const workspaceList = targetFresh ? rawWorkspaceList : undefined;
   const workspaces = workspaceList ?? [];
-  const [health, setHealth] = useState<AgentHealth>();
-  const [catalog, setCatalog] = useState<ModelCatalog>();
+  const [rawHealth, setHealth] = useState<AgentHealth>();
+  const health = targetFresh ? rawHealth : undefined;
+  const [rawCatalog, setCatalog] = useState<ModelCatalog>();
+  const catalog = targetFresh ? rawCatalog : undefined;
   const [choice, setChoice] = useState(() => readChoice(modelKey(target)));
   const [modelError, setModelError] = useState('');
   const [modelRefresh, setModelRefresh] = useState(0);
@@ -220,6 +245,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
   const busyForTarget = (state = getState()) => getCommanderBusy(state, target);
   const busy = useStore(busyForTarget);
+  const cols = (1 + extraPanes.length) as 1 | 2 | 3;
+  const isSplit = cols > 1;
+  const focusedExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
+  const focusedExtraTargetBusy = useStore(state => (focusedExtra
+    ? Boolean(getCommanderBusy(state, { node: focusedExtra.nodeId, adapter: focusedExtra.adapterId })) : false));
+  const focusedExtraBusy = Boolean(focusedExtra && (sendingPanes.includes(focusedExtra.paneId) || focusedExtraTargetBusy));
+  const sidebarLocked = focusedExtra ? focusedExtraBusy : Boolean(busy);
   const [media, setMedia] = useState<{ scope: string; rows: MediaReceipt[] }>();
   const [mediaError, setMediaError] = useState('');
   const [uploadScope, setUploadScope] = useState('');
@@ -227,7 +259,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const primaryReview = useRef<{ thread: string; workspace: string; prompt: string }>();
   const composer = useRef<HTMLTextAreaElement>(null);
   const [isolated, setIsolated] = useIsolation();
-  const [created, setCreated] = useState<CreatedTree & { thread?: string }>();
+  const [rawCreated, setCreated] = useState<CreatedTree & { thread?: string }>();
+  const created = targetFresh ? rawCreated : undefined;
   const treeTask = useRef<{ id: string; source: string }>();
   const [treeNotice, setTreeNotice] = useState('');
   const moreRead = useRef<AbortController>();
@@ -252,7 +285,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const artifacts = useMemo(() => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
     [live.detail?.artifacts, live.artifacts]);
   const thread = selection.thread;
-  const scope = JSON.stringify([thread, selection.workspace]);
+  const scope = JSON.stringify([target.node, target.adapter, thread, selection.workspace]);
   const attachments = media?.scope === scope ? media.rows : [];
   const uploading = uploadScope === scope;
   const capabilities = { ...agent?.capabilities, ...health?.capabilities };
@@ -291,7 +324,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     refreshWorkspaces();
     void readAgent(target, signal).then(value => { if (!signal.aborted) setHealth(value); }).catch(() => {});
     return () => { abort.abort(); workspaceRead.current?.abort(); };
-  }, [recovery]);
+  }, [recovery, target]);
 
   useEffect(() => {
     if (!supportsModels) return;
@@ -300,7 +333,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     void readModels(target, abort.signal).then(value => { if (!abort.signal.aborted) setCatalog(value); })
       .catch(error => { if (!abort.signal.aborted) setModelError(errorText(error)); });
     return () => abort.abort();
-  }, [supportsModels, recovery, modelRefresh]);
+  }, [supportsModels, recovery, modelRefresh, target]);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -315,7 +348,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     })
       .catch(error => { if (!signal.aborted) setListError(errorText(error)); });
     return () => { abort.abort(); moreRead.current?.abort(); };
-  }, [listRefresh, recovery, listRevision]);
+  }, [listRefresh, recovery, listRevision, target]);
 
   useEffect(() => {
     pinned.current = true;
@@ -367,7 +400,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         observeThreadList(target, result.threads, readAt, epoch, true);
       }
     } catch (error) { if (!abort.signal.aborted) setListError(errorText(error)); }
-    finally { setMore(false); }
+    finally { if (moreRead.current === abort) setMore(false); }
   }
 
   async function act(kind: string, operation: () => Promise<void>, reportError: (message: string) => void = setActionError) {
@@ -444,17 +477,39 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const runGit: GitAction = (write, report) => {
     if (!gitDisabled && isCurrent()) void act('git', write, report);
   };
+  const splitDiffKey = splitDiff ? threadKey(splitDiff.target, splitDiff.thread) : '';
+  const splitDiffBusy = useStore(state => (splitDiff ? getCommanderBusy(state, splitDiff.target) : undefined));
+  const splitDiffRunning = useStore(state => (splitDiff?.thread ? Boolean(observedRunning(state, splitDiffKey)) : false));
+  const splitDiffLive = useStore(state => (splitDiff?.thread ? getThreadState(state, splitDiffKey) : undefined));
+  const splitDiffNode = splitDiff ? roster.find(r => r.id === splitDiff.target.node) : undefined;
+  const splitDiffAgent = splitDiffNode?.adapters.find(a => a.id === splitDiff?.target.adapter);
+  const splitDiffOffline = !splitDiffNode || splitDiffNode.online === false || !splitDiffAgent
+    || splitDiffAgent.online === false || Boolean(splitDiff && paneStatus[splitDiff.paneId]?.offline);
+  const splitDiffSending = Boolean(splitDiff && sendingPanes.includes(splitDiff.paneId));
+  const splitDiffDisabled = !splitDiff || demo || splitDiffOffline || Boolean(splitDiffBusy) || splitDiffSending
+    || splitDiffRunning || (splitDiff.thread !== '' && !splitDiffLive?.detail);
   const runSplitGit: GitAction = (write, report) => {
-    if (!splitDiff || demo) return;
-    const splitTarget = splitDiff.target;
-    if (getCommanderBusy(getState(), splitTarget)) return;
+    if (!splitDiff) return;
+    const snap = splitDiff;
+    const state = getState();
+    if (state.demo || state.epoch !== epoch || snap.epoch !== epoch) return;
+    if (!isSplitDiffCurrent(snap)) { onCloseSplitDiff(); return; }
+    const splitTarget = snap.target;
+    const sNode = state.nodes.find(r => r.id === splitTarget.node);
+    const sAgent = sNode?.adapters.find(a => a.id === splitTarget.adapter);
+    if (!sNode || sNode.online === false || !sAgent || sAgent.online === false || isSplitPaneOffline(snap.paneId)) return;
+    if (getCommanderBusy(state, splitTarget) || isPaneSending(snap.paneId)) return;
+    const sKey = threadKey(splitTarget, snap.thread);
+    if (snap.thread && (observedRunning(state, sKey) || !getThreadState(state, sKey).detail)) return;
     setCommanderBusy(epoch, splitTarget, 'git');
     let end: (() => void) | undefined;
     void (async () => {
       try { end = beginWrite(epoch); await write(); }
       catch (err) {
-        const localOnly = err instanceof ApiError && (err.code === 'checkpoint_restore_local_only' || err.code === 'worktree_force_local_only');
-        report(localOnly ? t('desktopGitOnly') : errorText(err));
+        if (getState().epoch === epoch && isSplitDiffCurrent(snap)) {
+          const localOnly = err instanceof ApiError && (err.code === 'checkpoint_restore_local_only' || err.code === 'worktree_force_local_only');
+          report(localOnly ? t('desktopGitOnly') : errorText(err));
+        }
       } finally { end?.(); setCommanderBusy(epoch, splitTarget); }
     })();
   };
@@ -503,6 +558,58 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     if (workspaceTick > 0) refreshWorkspaces();
   }, [workspaceTick]);
+
+  // Reset primary-only per-target state without remounting sibling SplitAgentPanes.
+  // Previous target read effects already abort workspaceRead/moreRead in their own cleanups.
+  const mountedTarget = useRef(primaryTargetKey);
+  useEffect(() => {
+    if (mountedTarget.current === primaryTargetKey) return;
+    mountedTarget.current = primaryTargetKey;
+    refreshedAfterConnect.current = false;
+    primaryReview.current = undefined;
+    treeTask.current = undefined;
+    retryId.current = undefined;
+    setPage(undefined);
+    setWorkspaces(undefined);
+    setHealth(undefined);
+    setCatalog(undefined);
+    setChoice(readChoice(modelKey(target)));
+    setModelError('');
+    setModelRefresh(0);
+    setProjectError('');
+    setListError('');
+    setWorkspaceError('');
+    setDetailError('');
+    setActionError('');
+    setMore(false);
+    setShowChat(Boolean(selection.thread));
+    setCollapsed({});
+    setSearchOpen(false);
+    setSearch('');
+    setGlobalSearch(false);
+    setExportOpen(false);
+    setMedia(undefined);
+    setMediaError('');
+    setUploadScope('');
+    setPatch(undefined);
+    setCreated(undefined);
+    setTreeNotice('');
+    setTargetSnap(primaryTargetKey);
+  }, [primaryTargetKey, target, selection.thread]);
+
+  // Apply transferred draft/retry state once the promoted pane's scope is active (handles both same- and cross-render flush).
+  const lastPromoteSeq = useRef(0);
+  useEffect(() => {
+    if (!promotedState || promotedState.seq === lastPromoteSeq.current) return;
+    if (promotedState.paneId !== primaryPaneId || promotedState.scope !== scope) return;
+    lastPromoteSeq.current = promotedState.seq;
+    setDraft(promotedState.draft);
+    retryId.current = promotedState.retry;
+    setCreated(promotedState.created);
+    treeTask.current = promotedState.treeTask;
+    setPatch(undefined);
+    setActionError('');
+  }, [promotedState, scope, primaryPaneId]);
 
   function expectedSeq() {
     const latest = getThreadState(getState(), key);
@@ -656,11 +763,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   const renderThreadRow = (row: NonNullable<typeof listed>[number]) => {
     const projectTag = !byProject ? wsName(row.workspace_id) : '';
-    const focusedExtra = focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
     const isSelected = focusedExtra
       ? focusedExtra.nodeId === target.node && focusedExtra.adapterId === target.adapter && focusedExtra.threadId === row.id
       : row.id === thread;
-    return <button key={row.id} type="button" class="cmd-row" disabled={Boolean(busy)}
+    return <button key={row.id} type="button" class="cmd-row" disabled={sidebarLocked}
       aria-current={isSelected ? 'true' : undefined} onClick={() => pickThread(row.id)}>
       <span class="cmd-row-top">
         <strong>{row.title || t('untitled')}</strong>
@@ -674,12 +780,14 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     </button>;
   };
 
-  const cols = (1 + extraPanes.length) as 1 | 2 | 3;
-  const isSplit = cols > 1;
   const pickThread = (next: string, ws = selection.workspace) => {
-    const focusedExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
-    if (focusedExtra) {
-      onUpdatePane(focusedExtra.paneId, {
+    const currentExtra = isSplit && focusedPaneId !== 'primary' ? extraPanes.find(p => p.paneId === focusedPaneId) : undefined;
+    if (currentExtra) {
+      if (isPaneSending(currentExtra.paneId) || getCommanderBusy(getState(), { node: currentExtra.nodeId, adapter: currentExtra.adapterId })) {
+        onNotice(t('splitPaneBusy'));
+        return;
+      }
+      onUpdatePane(currentExtra.paneId, {
         nodeId: target.node,
         adapterId: target.adapter,
         threadId: next,
@@ -773,7 +881,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </header>
         <div class={'cmd-actions' + (searchOpen ? ' is-searching' : '')}>
           {!searchOpen
-            ? <button type="button" class="cmd-new" disabled={Boolean(busy)} onClick={() => pickThread('')}><Plus size={15}/><span>{t('buildToday')}</span></button>
+            ? <button type="button" class="cmd-new" disabled={sidebarLocked} onClick={() => pickThread('')}><Plus size={15}/><span>{t('buildToday')}</span></button>
             : <div class="cmd-search-wrap"><Search size={14} aria-hidden="true"/><input ref={searchInput} class="cmd-search" type="search"
                 aria-label={t('searchThreads')} placeholder={t('searchHint')} value={search}
                 onInput={e => setSearch(e.currentTarget.value)}
@@ -808,7 +916,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <span>{group.length}</span>
                 </button>
                 <button type="button" class="cmd-group-new" aria-label={t('newIn', { title })} title={t('newIn', { title })}
-                  disabled={Boolean(busy)} onClick={() => pickThread('', gid)}><Plus size={14}/></button>
+                  disabled={sidebarLocked} onClick={() => pickThread('', gid)}><Plus size={14}/></button>
               </div>
               {!isClosed && <div class="cmd-group-list">{group.map(renderThreadRow)}</div>}
             </div>;
@@ -846,10 +954,11 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           </div>
           {isSplit && focusedPaneId === 'primary' && <span class="badge">{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
-            workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} run={runGit}
+            workspace={activeWorkspaceId} disabled={gitDisabled} busy={busy === 'git'} allowForce={!primaryRaceMeta} run={runGit}
             removed={notice => {
               treeTask.current = undefined;
               setCreated(undefined);
+              if (primaryRaceMeta) onClearPrimaryRace();
               refreshWorkspaces();
               setListRefresh(n => n + 1);
               if (!draftTree && isCurrent()) choose('', '');
@@ -1016,10 +1125,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </article>
       {extraPanes.map(pane => <Suspense key={pane.paneId} fallback={<article class="cmd-chat cmd-split-pane"/>}>
         <SplitAgentPane pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId}
-          canClose={cols > 1} nodes={roster} demo={demo} ApprovalView={ApprovalCard}
+          canClose={cols > 1} nodes={roster} demo={demo} isolated={isolated}
+          initialLocal={getPaneLocal(pane.paneId)} ApprovalView={ApprovalCard}
           onFocus={() => onFocusPane(pane.paneId)}
-          onChange={next => onUpdatePane(pane.paneId, next)}
+          onChange={(next, expected) => onUpdatePane(pane.paneId, next, expected)}
           onClose={() => onClosePane(pane.paneId)}
+          onSetIsolated={setIsolated}
+          onSendingChange={active => onPaneSending(pane.paneId, active)}
+          onLocalChange={local => onPaneLocal(pane.paneId, local)}
+          onStatusChange={status => onPaneStatus(pane.paneId, status)}
           onOpenDiff={req => { setPatch(undefined); onOpenSplitDiff(req); }}
           onNotice={onNotice} onOpenHandoff={onOpenHandoff}/>
       </Suspense>)}
@@ -1035,12 +1149,12 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           send={ready && !demo && !isolate && !restart && (thread || (!draft && !attachments.length)) ? sendPrompt : undefined}/>
       </Suspense>}
       {!diffOpen && splitDiff && <Suspense fallback={null}>
-        <GitDiffModal key={'split:' + JSON.stringify([splitDiff.target.node, splitDiff.target.adapter, splitDiff.workspaceId, splitDiff.thread, splitDiff.request?.seq])}
+        <GitDiffModal key={'split:' + JSON.stringify([splitDiff.paneId, splitDiff.target.node, splitDiff.target.adapter, splitDiff.workspaceId, splitDiff.thread, splitDiff.request?.seq])}
           target={splitDiff.target} workspaceId={splitDiff.workspaceId} workspaceName={splitDiff.workspaceName} root={splitDiff.root}
           primaryId={splitDiff.primaryId} thread={splitDiff.thread} request={splitDiff.request} readCheckpoint={readCheckpointDiff}
-          tree={splitDiff.tree} sessions={reviews} demo={demo}
-          disabled={demo || Boolean(getCommanderBusy(getState(), splitDiff.target))}
-          busy={Boolean(getCommanderBusy(getState(), splitDiff.target))}
+          tree={splitDiff.tree} sessions={reviews} demo={demo} revision={splitDiffLive?.detailVersion}
+          disabled={splitDiffDisabled}
+          busy={Boolean(splitDiffBusy) || splitDiffSending}
           run={runSplitGit} close={onCloseSplitDiff}/>
       </Suspense>}
     </div>
@@ -1095,6 +1209,8 @@ export default function CommanderView() {
   const [colabOpen, setColabOpen] = useState(false);
   const [agentNode, setAgentNode] = useState('');
   const [pairNotice, setPairNotice] = useState('');
+  const [primaryPaneId, setPrimaryPaneId] = useState('primary');
+  const [promotedState, setPromotedState] = useState<PromotedState>();
   const [extraPanes, setExtraPanes] = useState<SplitPaneState[]>([]);
   const [focusedPaneId, setFocusedPaneId] = useState('primary');
   const [indexCollapsed, setIndexCollapsed] = useState(false);
@@ -1103,6 +1219,20 @@ export default function CommanderView() {
   const [fanoutContext, setFanoutContext] = useState<{ workspaceId: string; workspaceName?: string }>();
   const [splitDiff, setSplitDiff] = useState<SplitDiffRequest>();
   const [workspaceTick, setWorkspaceTick] = useState(0);
+  const [sendingPanes, setSendingPanes] = useState<string[]>([]);
+  const [paneStatus, setPaneStatus] = useState<Record<string, PaneStatus>>({});
+  const primaryPaneIdRef = useRef(primaryPaneId);
+  primaryPaneIdRef.current = primaryPaneId;
+  const promoteSeqRef = useRef(0);
+  const paneLocalRef = useRef<Map<string, PaneLocalState>>(new Map());
+  const sendingPanesRef = useRef<Set<string>>(new Set());
+  const paneStatusRef = useRef<Record<string, PaneStatus>>({});
+  const maxColsRef = useRef<1 | 2 | 3>(maxCols);
+  maxColsRef.current = maxCols;
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
+  const splitDiffRef = useRef(splitDiff);
+  splitDiffRef.current = splitDiff;
   const node = nodes.find(row => row.id === selection.node);
   const adapter = selection.adapter;
   const target = useMemo(() => adapter ? { node: selection.node, adapter } : undefined, [selection.node, adapter]);
@@ -1117,12 +1247,20 @@ export default function CommanderView() {
   const computeOnly = nodes.filter(row => !row.adapters.length && (row.capabilities?.compute || Boolean(row.compute) || isEphemeralNode(row)));
 
   useEffect(() => {
+    setPrimaryPaneId('primary');
+    primaryPaneIdRef.current = 'primary';
+    setPromotedState(undefined);
     setExtraPanes([]);
     setFocusedPaneId('primary');
     setPrimaryRace(undefined);
     setHandoffSource(undefined);
     setFanoutContext(undefined);
     setSplitDiff(undefined);
+    paneLocalRef.current.clear();
+    sendingPanesRef.current.clear();
+    setSendingPanes([]);
+    paneStatusRef.current = {};
+    setPaneStatus({});
   }, [epoch]);
 
   useEffect(() => {
@@ -1138,14 +1276,71 @@ export default function CommanderView() {
   }, [maxCols]);
 
   const visibleExtras = useMemo(() => clampExtraPanes(extraPanes, maxCols), [extraPanes, maxCols]);
+  const visibleExtrasRef = useRef(visibleExtras);
+  visibleExtrasRef.current = visibleExtras;
+
   useEffect(() => {
     if (focusedPaneId !== 'primary' && !visibleExtras.some(p => p.paneId === focusedPaneId)) {
       setFocusedPaneId('primary');
     }
-  }, [focusedPaneId, visibleExtras]);
+    const keep = new Set([primaryPaneId, ...visibleExtras.map(p => p.paneId)]);
+    for (const id of paneLocalRef.current.keys()) {
+      if (!keep.has(id)) paneLocalRef.current.delete(id);
+    }
+    let sendingChanged = false;
+    for (const id of [...sendingPanesRef.current]) {
+      if (!keep.has(id)) { sendingPanesRef.current.delete(id); sendingChanged = true; }
+    }
+    if (sendingChanged) setSendingPanes([...sendingPanesRef.current]);
+    const statusKeys = Object.keys(paneStatusRef.current);
+    if (statusKeys.some(id => !keep.has(id))) {
+      const nextStatus: Record<string, PaneStatus> = {};
+      for (const id of statusKeys) if (keep.has(id)) nextStatus[id] = paneStatusRef.current[id];
+      paneStatusRef.current = nextStatus;
+      setPaneStatus(nextStatus);
+    }
+  }, [focusedPaneId, visibleExtras, primaryPaneId]);
+
+  const isSplitDiffCurrent = useCallback((req: SplitDiffRequest) => {
+    const curExtras = clampExtraPanes(visibleExtrasRef.current, maxColsRef.current);
+    const active = splitDiffRef.current;
+    if (!active || active.paneId !== req.paneId || active.workspaceId !== req.workspaceId) return false;
+    return isSplitDiffValid(
+      { paneId: req.paneId, epoch: req.epoch, nodeId: req.target.node, adapterId: req.target.adapter, threadId: req.thread, workspaceId: req.workspaceId },
+      curExtras,
+      epochRef.current,
+      paneStatusRef.current[req.paneId]?.workspaceId,
+    );
+  }, []);
+
+  const splitDiffCurrent = splitDiff && isSplitDiffValid(
+    { paneId: splitDiff.paneId, epoch: splitDiff.epoch, nodeId: splitDiff.target.node, adapterId: splitDiff.target.adapter, threadId: splitDiff.thread, workspaceId: splitDiff.workspaceId },
+    visibleExtras,
+    epoch,
+    paneStatus[splitDiff.paneId]?.workspaceId,
+  ) && roster.some(r => r.id === splitDiff.target.node && r.adapters.some(a => a.id === splitDiff.target.adapter))
+    ? splitDiff
+    : undefined;
+
+  useEffect(() => {
+    if (splitDiff && !splitDiffCurrent) setSplitDiff(undefined);
+  }, [splitDiff, splitDiffCurrent]);
+
+  // Track adapter-issued thread ID redirects on the primary race thread without losing raceMeta.
+  const primaryRaceRedirect = useStore(state => {
+    if (!primaryRace) return undefined;
+    const [rNode, rAdapter, rThread] = JSON.parse(primaryRace.key) as [string, string, string];
+    const resolved = canonicalThread(state, { node: rNode, adapter: rAdapter }, rThread);
+    return resolved !== rThread ? threadKey({ node: rNode, adapter: rAdapter }, resolved) : undefined;
+  });
+  useEffect(() => {
+    if (!primaryRaceRedirect) return;
+    setPrimaryRace(prev => (prev && prev.key !== primaryRaceRedirect ? { ...prev, key: primaryRaceRedirect } : prev));
+  }, [primaryRaceRedirect]);
 
   const primaryKey = target ? threadKey(target, selection.thread) : '';
-  const primaryRaceMeta = primaryRace && primaryKey && primaryRace.key === primaryKey ? primaryRace.meta : undefined;
+  const effectivePrimaryRaceKey = primaryRaceRedirect ?? primaryRace?.key;
+  const primaryRaceMeta = primaryRace && primaryKey && effectivePrimaryRaceKey === primaryKey ? primaryRace.meta : undefined;
 
   const makeExtraPane = useCallback((existing: readonly SplitPaneState[]): SplitPaneState => {
     const used = new Set([
@@ -1178,6 +1373,7 @@ export default function CommanderView() {
     setExtraPanes(prev => {
       if (prev.length > 0) {
         setFocusedPaneId('primary');
+        setSplitDiff(undefined);
         return [];
       }
       const next = makeExtraPane(prev);
@@ -1195,88 +1391,189 @@ export default function CommanderView() {
     });
   }, [maxCols, makeExtraPane]);
 
-  const handleUpdatePane = useCallback((paneId: string, patch: Partial<SplitPaneState>) => {
-    setExtraPanes(prev => prev.map(row => (row.paneId === paneId ? { ...row, ...patch } : row)));
+  const handleUpdatePane = useCallback((paneId: string, patch: Partial<SplitPaneState>, expected?: PaneIdentity) => {
+    if (paneId === primaryPaneIdRef.current) {
+      if (!expected) return;
+      const state = getState();
+      if (state.epoch !== epochRef.current) return;
+      const sel = state.selection;
+      if (sel.node !== expected.nodeId || sel.adapter !== expected.adapterId || sel.thread !== expected.threadId) return;
+      if (patch.threadId !== undefined && patch.threadId !== sel.thread) {
+        selectCommander({ ...sel, thread: patch.threadId, workspace: '' });
+      } else if (patch.threadId === sel.thread) {
+        const nextScope = JSON.stringify([sel.node, sel.adapter, sel.thread, sel.workspace]);
+        paneLocalRef.current.delete(paneId);
+        setPromotedState({ paneId, scope: nextScope, draft: '', seq: ++promoteSeqRef.current });
+      }
+      return;
+    }
+    setExtraPanes(prev => {
+      let changed = false;
+      const next = prev.map(row => {
+        if (row.paneId !== paneId) return row;
+        if (expected && (row.nodeId !== expected.nodeId || row.adapterId !== expected.adapterId || row.threadId !== expected.threadId)) {
+          return row;
+        }
+        changed = true;
+        return { ...row, ...patch };
+      });
+      return changed ? next : prev;
+    });
   }, []);
 
   const handleClosePane = useCallback((paneId: string) => {
+    paneLocalRef.current.delete(paneId);
     setExtraPanes(prev => prev.filter(row => row.paneId !== paneId));
     setFocusedPaneId(cur => (cur === paneId ? 'primary' : cur));
+    setSplitDiff(cur => (cur?.paneId === paneId ? undefined : cur));
   }, []);
 
   const handleClosePrimary = useCallback(() => {
-    if (!visibleExtras.length) return;
-    const [first, ...rest] = visibleExtras;
+    const currentExtras = clampExtraPanes(visibleExtrasRef.current, maxColsRef.current);
+    if (!currentExtras.length) return;
+    const latestState = getState();
+    const currentRoster = latestState.nodes.filter(row => row.adapters.length);
+    const pickIndex = currentExtras.findIndex(p =>
+      currentRoster.some(r => r.id === p.nodeId && r.adapters.some(a => a.id === p.adapterId)));
+    if (pickIndex < 0) {
+      setPairNotice(t('splitTargetUnavailable'));
+      return;
+    }
+    const first = currentExtras[pickIndex];
+    const rest = currentExtras.filter((_, i) => i !== pickIndex);
+    const nextThread = canonicalThread(latestState, { node: first.nodeId, adapter: first.adapterId }, first.threadId);
+    const nextWorkspace = nextThread ? '' : first.workspaceId;
+    const nextScope = JSON.stringify([first.nodeId, first.adapterId, nextThread, nextWorkspace]);
+    const promoted = paneLocalRef.current.get(first.paneId);
+    paneLocalRef.current.delete(primaryPaneIdRef.current);
+    primaryPaneIdRef.current = first.paneId;
+    setPrimaryPaneId(first.paneId);
+    setPromotedState({
+      paneId: first.paneId,
+      scope: nextScope,
+      draft: promoted?.draft ?? '',
+      retry: promoted?.retry,
+      created: promoted?.created,
+      treeTask: promoted?.treeTask,
+      seq: ++promoteSeqRef.current,
+    });
     selectCommander({
       node: first.nodeId,
       adapter: first.adapterId,
-      workspace: first.threadId ? '' : first.workspaceId,
-      thread: first.threadId,
+      workspace: nextWorkspace,
+      thread: nextThread,
     });
-    setPrimaryRace(first.raceMeta && first.threadId
-      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, first.threadId), meta: first.raceMeta }
+    setPrimaryRace(first.raceMeta && nextThread
+      ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, nextThread), meta: first.raceMeta }
       : undefined);
+    setSplitDiff(cur => (cur?.paneId === first.paneId ? undefined : cur));
     setExtraPanes(rest);
     setFocusedPaneId('primary');
-  }, [visibleExtras]);
+  }, []);
 
   const handleHandoffComplete = useCallback((result: {
     paneId: string; nodeId: string; adapterId: string; workspaceId: string; threadId: string; warnings: string[];
   }) => {
     setHandoffSource(undefined);
     setWorkspaceTick(n => n + 1);
-    const destNode = nodes.find(row => row.id === result.nodeId)?.name ?? result.nodeId;
+    const latestState = getState();
+    const destNodeRow = latestState.nodes.find(row => row.id === result.nodeId);
+    const destNode = destNodeRow?.name ?? result.nodeId;
     const destAdapter = agentDisplay(
       result.adapterId,
-      nodes.find(row => row.id === result.nodeId)?.adapters.find(a => a.id === result.adapterId)?.display_name,
+      destNodeRow?.adapters.find(a => a.id === result.adapterId)?.display_name,
     );
     setPairNotice(result.warnings.length
       ? t('handoffDoneWarn', { node: destNode, label: destAdapter, count: result.warnings.length })
       : t('handoffDone', { node: destNode, label: destAdapter }));
-    if (result.paneId !== 'primary' && visibleExtras.some(p => p.paneId === result.paneId)) {
+    const threadId = canonicalThread(latestState, { node: result.nodeId, adapter: result.adapterId }, result.threadId);
+    const currentVisible = clampExtraPanes(visibleExtrasRef.current, maxColsRef.current);
+    if (result.paneId !== 'primary' && currentVisible.some(p => p.paneId === result.paneId)) {
       handleUpdatePane(result.paneId, {
         nodeId: result.nodeId,
         adapterId: result.adapterId,
-        threadId: result.threadId,
+        threadId,
         workspaceId: result.workspaceId,
         raceMeta: undefined,
       });
     } else {
       setPrimaryRace(undefined);
-      selectCommander({ node: result.nodeId, adapter: result.adapterId, workspace: '', thread: result.threadId });
+      selectCommander({ node: result.nodeId, adapter: result.adapterId, workspace: '', thread: threadId });
     }
-  }, [nodes, visibleExtras, handleUpdatePane]);
+  }, [handleUpdatePane]);
 
   const handleFanoutLaunched = useCallback((panes: SplitPaneState[]) => {
     if (!panes.length) return;
-    const [first, ...rest] = panes;
+    const latestState = getState();
+    const resolved = panes.map(pane => {
+      const threadId = canonicalThread(latestState, { node: pane.nodeId, adapter: pane.adapterId }, pane.threadId);
+      return threadId === pane.threadId ? pane : { ...pane, threadId };
+    });
+    const [first, ...rest] = resolved;
+    paneLocalRef.current.clear();
+    setPrimaryPaneId(first.paneId);
+    primaryPaneIdRef.current = first.paneId;
     setSplitDiff(undefined);
     setWorkspaceTick(n => n + 1);
     selectCommander({ node: first.nodeId, adapter: first.adapterId, workspace: '', thread: first.threadId });
     setPrimaryRace(first.raceMeta
       ? { key: threadKey({ node: first.nodeId, adapter: first.adapterId }, first.threadId), meta: first.raceMeta }
       : undefined);
-    const clamped = clampExtraPanes(rest, maxCols);
+    const clamped = clampExtraPanes(rest, maxColsRef.current);
     setExtraPanes(clamped);
     setFocusedPaneId('primary');
     if (rest.length > clamped.length) {
-      setPairNotice(t('fanoutHiddenExtra', { total: panes.length, shown: 1 + clamped.length }));
+      setPairNotice(t('fanoutHiddenExtra', { total: resolved.length, shown: 1 + clamped.length }));
     }
-  }, [maxCols]);
+  }, []);
+
+  const handlePaneSending = useCallback((paneId: string, active: boolean) => {
+    const set = sendingPanesRef.current;
+    const had = set.has(paneId);
+    if (active === had) return;
+    if (active) set.add(paneId);
+    else set.delete(paneId);
+    setSendingPanes([...set]);
+  }, []);
+  const handlePaneLocal = useCallback((paneId: string, local: PaneLocalState) => {
+    paneLocalRef.current.set(paneId, local);
+  }, []);
+  const handlePaneStatus = useCallback((paneId: string, status: PaneStatus) => {
+    const prev = paneStatusRef.current[paneId];
+    if (prev && prev.workspaceId === status.workspaceId && prev.offline === status.offline) return;
+    paneStatusRef.current = { ...paneStatusRef.current, [paneId]: status };
+    setPaneStatus(paneStatusRef.current);
+  }, []);
+  const handleOpenSplitDiff = useCallback((req: SplitDiffRequest) => {
+    const prev = paneStatusRef.current[req.paneId];
+    if (!prev || prev.workspaceId !== req.workspaceId) {
+      paneStatusRef.current = { ...paneStatusRef.current, [req.paneId]: { workspaceId: req.workspaceId, offline: prev?.offline ?? false } };
+      setPaneStatus(paneStatusRef.current);
+    }
+    splitDiffRef.current = req;
+    setSplitDiff(req);
+  }, []);
+  const isPaneSending = useCallback((paneId: string) => sendingPanesRef.current.has(paneId), []);
+  const isSplitPaneOffline = useCallback((paneId: string) => Boolean(paneStatusRef.current[paneId]?.offline), []);
+  const getPaneLocal = useCallback((paneId: string) => paneLocalRef.current.get(paneId), []);
 
   const closeSplitDiff = useCallback(() => setSplitDiff(undefined), []);
   const clearPrimaryRace = useCallback(() => setPrimaryRace(undefined), []);
 
   return <section class="page commander-page">
     {pairNotice && <Notice>{pairNotice}</Notice>}
-    {node && target ? <AgentPane key={JSON.stringify([node.id, adapter, epoch])} target={target} selection={selection}
+    {node && target ? <AgentPane key={epoch} target={target} selection={selection}
         epoch={epoch} reviews={reviews} offline={node.online === false} agent={agent} node={node} roster={roster} computeOnly={computeOnly}
-        maxCols={maxCols} extraPanes={visibleExtras} focusedPaneId={focusedPaneId} indexCollapsed={indexCollapsed}
-        primaryRaceMeta={primaryRaceMeta} splitDiff={splitDiff} workspaceTick={workspaceTick}
+        maxCols={maxCols} primaryPaneId={primaryPaneId} promotedState={promotedState} extraPanes={visibleExtras}
+        focusedPaneId={focusedPaneId} indexCollapsed={indexCollapsed}
+        primaryRaceMeta={primaryRaceMeta} splitDiff={splitDiffCurrent} workspaceTick={workspaceTick}
+        sendingPanes={sendingPanes} paneStatus={paneStatus} isPaneSending={isPaneSending}
+        isSplitPaneOffline={isSplitPaneOffline} isSplitDiffCurrent={isSplitDiffCurrent} getPaneLocal={getPaneLocal}
         onToggleIndex={() => setIndexCollapsed(v => !v)} onToggleSplit={handleToggleSplit} onAddPane={handleAddPane}
         onClosePrimary={handleClosePrimary} onFocusPane={setFocusedPaneId} onUpdatePane={handleUpdatePane}
-        onClosePane={handleClosePane} onOpenHandoff={setHandoffSource} onOpenFanout={setFanoutContext}
-        onOpenSplitDiff={setSplitDiff} onCloseSplitDiff={closeSplitDiff} onClearPrimaryRace={clearPrimaryRace}
+        onClosePane={handleClosePane} onPaneSending={handlePaneSending} onPaneLocal={handlePaneLocal} onPaneStatus={handlePaneStatus}
+        onOpenHandoff={setHandoffSource} onOpenFanout={setFanoutContext}
+        onOpenSplitDiff={handleOpenSplitDiff} onCloseSplitDiff={closeSplitDiff} onClearPrimaryRace={clearPrimaryRace}
         onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
       : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
         {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} <a href="#topology">{t('topologyPage')}</a> {t('pairOther')}</div>}

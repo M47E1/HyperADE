@@ -3,18 +3,18 @@ import { t } from './i18n';
 import {
   clampExtraPanes, clampSplitPanes, eligibleHostNodes, filterPaneEvents, formatPatchSummary,
   HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, HANDOFF_MAX_NEXT_CHARS, handoffErrorKey,
-  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, parseHandoffLines,
+  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, parseHandoffLines, sliceCodePoints,
   SPLIT_MOBILE_MAX, SPLIT_THREE_MIN, SPLIT_TWO_MIN, summarizeFanoutResults,
 } from './splitHelpers';
 
 export {
   clampExtraPanes, clampSplitPanes, eligibleHostNodes, filterPaneEvents, formatPatchSummary,
   HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_ITEMS, HANDOFF_MAX_NEXT_CHARS, handoffErrorKey,
-  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, parseHandoffLines,
+  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, parseHandoffLines, sliceCodePoints,
   SPLIT_MOBILE_MAX, SPLIT_THREE_MIN, SPLIT_TWO_MIN, summarizeFanoutResults,
 };
 export type {
-  FanoutFailure, FanoutSummary, FanoutTarget, HandoffErrorKey, PaneEventLike, PaneIdentity,
+  FanoutFailure, FanoutSummary, FanoutTarget, HandoffErrorKey, HandoffStage, PaneEventLike, PaneIdentity,
   RaceMeta, SplitPaneState,
 } from './splitHelpers';
 
@@ -111,9 +111,9 @@ export function applyHandoff(req: HandoffApplyRequest, signal?: AbortSignal) {
   }, signal);
 }
 
-export function handoffErrorMessage(error: unknown): string {
+export function handoffErrorMessage(error: unknown, stage: 'prepare' | 'apply' = 'apply'): string {
   if (error instanceof ApiError) {
-    const key = handoffErrorKey(error.status, error.code);
+    const key = handoffErrorKey(error.status, error.code, stage);
     if (key) return t(key);
   }
   return errorText(error);

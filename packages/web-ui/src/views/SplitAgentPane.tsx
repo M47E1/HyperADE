@@ -1,14 +1,14 @@
 import type { ComponentType } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
-import { deleteWorktree, type Worktree } from '../commanderOpsApi';
+import { createWorktree, deleteWorktree, readWorktrees, type CreatedTree, type Worktree } from '../commanderOpsApi';
 import type { HandoffSource } from '../handoffApi';
 import { t } from '../i18n';
 import { Square, X } from '../icons';
 import { ArrowLeftRight, ArrowUp, FolderKanban, RefreshCw } from '../IconsExtra';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
-import { answerApproval, readAgent, readGitSummary, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
-import { matchesPaneEvent, type RaceMeta, type SplitPaneState } from '../splitHelpers';
+import { answerApproval, readAgent, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
+import { matchesPaneEvent, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
 import {
   beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy,
   getListRevision, getState, getThreadState, observeThreadList, observedRunning,
@@ -17,10 +17,26 @@ import {
 import { agentDisplay, spriteFamily, type AgentHealth, type AgentTarget, type Approval, type ApprovalDecision, type Message, type Thread, type Workspace } from '../types';
 import { Modal, Notice } from '../ui';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, type DiffRequest } from './MessageBlocks';
+import { isolationHint, useRepository } from './WorktreeBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 
+export interface PaneRetryState {
+  context: string;
+  id: string;
+  seq?: number;
+}
+
+export interface PaneLocalState {
+  draft: string;
+  retry?: PaneRetryState;
+  created?: CreatedTree & { thread?: string };
+  treeTask?: { id: string; source: string };
+}
+
 export interface SplitDiffRequest {
+  paneId: string;
+  epoch: number;
   target: AgentTarget;
   workspaceId: string;
   workspaceName?: string;
@@ -49,42 +65,79 @@ export function RaceBar({
   const [cleanOpen, setCleanOpen] = useState(false);
   const [dirtyPaths, setDirtyPaths] = useState<string[]>();
   const [modalError, setModalError] = useState('');
+  const busyRef = useRef(false);
+  const mountedRef = useRef(true);
+  const epochRef = useRef(epoch);
+  epochRef.current = epoch;
   const locked = disabled || Boolean(busy);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  useEffect(() => {
+    setMergeTargetBranch('');
+    setCleanOpen(false);
+    setDirtyPaths(undefined);
+    setModalError('');
+  }, [target.node, target.adapter, workspaceId, raceMeta.taskId, epoch]);
+
   async function requestMerge() {
-    if (locked) return;
+    if (locked || busyRef.current) return;
+    const reqEpoch = epoch;
+    const reqTarget = target;
+    const reqWorkspaceId = workspaceId;
+    const reqBranch = raceMeta.branch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    busyRef.current = true;
     setBusy('merge');
     setModalError('');
     try {
-      const summary = await readGitSummary(target, raceMeta.parentWorkspaceId, AbortSignal.timeout(10_000));
-      if (!summary.branch) {
+      // Resolve the repository's true primary checkout (rows[0]), matching merge_target on the backend.
+      const entries = await readWorktrees(reqTarget, reqWorkspaceId, AbortSignal.timeout(10_000));
+      if (!active()) return;
+      const primaryBranch = entries?.[0]?.branch;
+      if (typeof primaryBranch !== 'string' || !primaryBranch || primaryBranch === reqBranch) {
         onError(t('diffNoPrimary'));
         return;
       }
-      setMergeTargetBranch(summary.branch);
+      setMergeTargetBranch(primaryBranch);
     } catch (err) {
-      onError(errorText(err));
+      if (active()) onError(errorText(err));
     } finally {
-      setBusy('');
+      busyRef.current = false;
+      if (mountedRef.current) setBusy('');
     }
   }
 
   async function confirmMerge() {
-    if (!mergeTargetBranch || locked) return;
+    if (!mergeTargetBranch || locked || busyRef.current) return;
+    const reqEpoch = epoch;
+    const reqTarget = target;
+    const reqWorkspaceId = workspaceId;
+    const reqBranch = raceMeta.branch;
+    const reqTargetBranch = mergeTargetBranch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    if (getState().epoch !== reqEpoch) return;
+    busyRef.current = true;
     setBusy('merge');
     setModalError('');
-    setCommanderBusy(epoch, target, 'git');
+    setCommanderBusy(reqEpoch, reqTarget, 'git');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
+      end = beginWrite(reqEpoch);
       const { gitActions } = await import('../gitActionsApi');
-      await gitActions(target, workspaceId).merge(raceMeta.branch, mergeTargetBranch);
-      const branch = mergeTargetBranch;
+      await gitActions(reqTarget, reqWorkspaceId).merge(reqBranch, reqTargetBranch);
+      if (!active()) return;
       setMergeTargetBranch('');
-      onNotice(t('raceMerged', { branch: raceMeta.branch, target: branch }));
+      onNotice(t('raceMerged', { branch: reqBranch, target: reqTargetBranch }));
     } catch (err) {
+      if (!active()) return;
       if (err instanceof ApiError && err.status === 409 && err.code === 'merge_conflict') {
         setModalError(t('diffConflict'));
+      } else if (err instanceof ApiError && err.status === 409 && err.code === 'branch_changed') {
+        setModalError(t('diffBranchChanged'));
       } else if (err instanceof ApiError && err.status === 403) {
         setModalError(t('desktopGitOnly'));
       } else {
@@ -92,26 +145,37 @@ export function RaceBar({
       }
     } finally {
       end?.();
-      setCommanderBusy(epoch, target);
-      setBusy('');
+      setCommanderBusy(reqEpoch, reqTarget);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy('');
     }
   }
 
   async function confirmClean() {
-    if (locked) return;
+    if (locked || busyRef.current) return;
+    const reqEpoch = epoch;
+    const reqTarget = target;
+    const reqParentWorkspaceId = raceMeta.parentWorkspaceId;
+    const reqTaskId = raceMeta.taskId;
+    const reqBranch = raceMeta.branch;
+    const active = () => mountedRef.current && epochRef.current === reqEpoch && getState().epoch === reqEpoch;
+    if (getState().epoch !== reqEpoch) return;
+    busyRef.current = true;
     setBusy('clean');
     setModalError('');
-    setCommanderBusy(epoch, target, 'git');
+    setCommanderBusy(reqEpoch, reqTarget, 'git');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
+      end = beginWrite(reqEpoch);
       // Never force-delete from Fan-out cleanup (force = false -> force=0).
-      const result = await deleteWorktree(target, raceMeta.parentWorkspaceId, raceMeta.taskId, false, false);
+      const result = await deleteWorktree(reqTarget, reqParentWorkspaceId, reqTaskId, false, false);
       if (!result?.ok) throw new Error(t('worktreeAck'));
+      if (!active()) return;
       setCleanOpen(false);
       setDirtyPaths(undefined);
-      onCleaned(t('raceCleaned', { branch: raceMeta.branch }));
+      onCleaned(t('raceCleaned', { branch: reqBranch }));
     } catch (err) {
+      if (!active()) return;
       if (err instanceof ApiError && err.status === 409 && err.code === 'dirty_worktree') {
         setDirtyPaths((err.data?.dirty_paths ?? []).slice(0, 50));
       } else if (err instanceof ApiError && err.status === 403) {
@@ -121,8 +185,9 @@ export function RaceBar({
       }
     } finally {
       end?.();
-      setCommanderBusy(epoch, target);
-      setBusy('');
+      setCommanderBusy(reqEpoch, reqTarget);
+      busyRef.current = false;
+      if (mountedRef.current) setBusy('');
     }
   }
 
@@ -177,8 +242,9 @@ type ApprovalViewProps = {
 };
 
 export default function SplitAgentPane({
-  pane, epoch, focused, canClose, nodes, demo, ApprovalView,
-  onFocus, onChange, onClose, onOpenDiff, onNotice, onOpenHandoff,
+  pane, epoch, focused, canClose, nodes, demo, isolated, initialLocal, ApprovalView,
+  onFocus, onChange, onClose, onOpenDiff, onNotice, onOpenHandoff, onSetIsolated,
+  onSendingChange, onLocalChange, onStatusChange,
 }: {
   pane: SplitPaneState;
   epoch: number;
@@ -186,49 +252,120 @@ export default function SplitAgentPane({
   canClose: boolean;
   nodes: KnownNode[];
   demo: boolean;
+  isolated: boolean;
+  initialLocal?: PaneLocalState;
   ApprovalView: ComponentType<ApprovalViewProps>;
   onFocus: () => void;
-  onChange: (patch: Partial<SplitPaneState>) => void;
+  onChange: (patch: Partial<SplitPaneState>, expected?: PaneIdentity) => void;
   onClose: () => void;
   onOpenDiff: (req: SplitDiffRequest) => void;
   onNotice: (message: string) => void;
   onOpenHandoff: (source: HandoffSource) => void;
+  onSetIsolated: (enabled: boolean) => void;
+  onSendingChange?: (sending: boolean) => void;
+  onLocalChange?: (local: PaneLocalState) => void;
+  onStatusChange?: (status: { workspaceId: string; offline: boolean }) => void;
 }) {
-  const node = nodes.find(row => row.id === pane.nodeId) ?? nodes[0];
-  const nodeId = node?.id ?? pane.nodeId;
-  const agent = node?.adapters.find(entry => entry.id === pane.adapterId) ?? node?.adapters[0];
-  const adapterId = agent?.id ?? pane.adapterId;
+  // Never fall back to nodes[0] or adapters[0] when a pane's target disappears.
+  const node = nodes.find(row => row.id === pane.nodeId);
+  const nodeId = pane.nodeId;
+  const agent = node?.adapters.find(entry => entry.id === pane.adapterId);
+  const adapterId = pane.adapterId;
+  const targetMissing = !node || !agent;
   const target = useMemo<AgentTarget>(() => ({ node: nodeId, adapter: adapterId }), [nodeId, adapterId]);
+  const targetKey = !targetMissing && nodeId && adapterId ? JSON.stringify([nodeId, adapterId]) : '';
   const identity = useMemo(() => ({ nodeId, adapterId, threadId: pane.threadId }), [nodeId, adapterId, pane.threadId]);
-  const key = threadKey(target, pane.threadId);
+  const key = !targetMissing ? threadKey(target, pane.threadId) : '';
+  const scopeKey = JSON.stringify([pane.nodeId, pane.adapterId, pane.threadId, pane.threadId ? '' : pane.workspaceId]);
 
-  // Strictly scope live state & running flags to this pane's (nodeId, adapterId, threadId) triple.
+  // Strictly scope live state & running flags to this pane's verified (nodeId, adapterId, threadId) triple.
   const live = useStore(state => {
-    if (!matchesPaneEvent(identity, { node_id: target.node, adapter_id: target.adapter, thread_id: pane.threadId })) {
+    if (targetMissing || !matchesPaneEvent(identity, { node_id: target.node, adapter_id: target.adapter, thread_id: pane.threadId })) {
       return getThreadState(state, '');
     }
     return getThreadState(state, key);
   });
-  const knownRunning = useStore(state => (pane.threadId ? observedRunning(state, key) : false));
+  const knownRunning = useStore(state => (!targetMissing && pane.threadId ? observedRunning(state, key) : false));
   const recovery = useStore(state => state.recovery);
-  const listRevision = useStore(state => getListRevision(state, target));
-  const busy = useStore(state => getCommanderBusy(state, target));
+  const listRevision = useStore(state => (targetMissing ? 0 : getListRevision(state, target)));
+  const busy = useStore(state => (targetMissing ? undefined : getCommanderBusy(state, target)));
 
-  const [threads, setThreads] = useState<Thread[]>([]);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
-  const [health, setHealth] = useState<AgentHealth>();
+  const [threadState, setThreadState] = useState<{ scope: string; rows: Thread[]; ready: boolean }>(
+    () => ({ scope: '', rows: [], ready: false }),
+  );
+  const [workspaceState, setWorkspaceState] = useState<{ scope: string; rows: Workspace[]; ready: boolean }>(
+    () => ({ scope: '', rows: [], ready: false }),
+  );
+  const [healthState, setHealthState] = useState<{ scope: string; value?: AgentHealth }>(
+    () => ({ scope: '' }),
+  );
   const [loading, setLoading] = useState(false);
   const [listError, setListError] = useState('');
+  const [workspaceError, setWorkspaceError] = useState('');
   const [detailError, setDetailError] = useState('');
   const [actionError, setActionError] = useState('');
   const [paneNotice, setPaneNotice] = useState('');
   const [refreshTick, setRefreshTick] = useState(0);
-  const [draft, setDraft] = useState('');
+  const [wsRefresh, setWsRefresh] = useState(0);
+  const [draft, setDraft] = useState(() => initialLocal?.draft ?? '');
+  const [created, setCreated] = useState<(CreatedTree & { thread?: string }) | undefined>(() => initialLocal?.created);
   const [sending, setSending] = useState(false);
-  const retryId = useRef<{ context: string; id: string; seq?: number }>();
+  const retryId = useRef<PaneRetryState | undefined>(initialLocal?.retry);
+  const treeTask = useRef<{ id: string; source: string } | undefined>(initialLocal?.treeTask);
+  const localRef = useRef<PaneLocalState>({
+    draft: initialLocal?.draft ?? '',
+    retry: initialLocal?.retry,
+    created: initialLocal?.created,
+    treeTask: initialLocal?.treeTask,
+  });
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(true);
+  const versionRef = useRef(0);
+  const tripleRef = useRef('');
+  const triple = JSON.stringify([pane.paneId, pane.nodeId, pane.adapterId, pane.threadId, epoch]);
+  if (tripleRef.current !== triple) {
+    tripleRef.current = triple;
+    versionRef.current++;
+  }
   const feed = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const artifact = useArtifactPreview(nodeId);
+
+  const onSendingChangeRef = useRef(onSendingChange);
+  onSendingChangeRef.current = onSendingChange;
+  const onLocalChangeRef = useRef(onLocalChange);
+  onLocalChangeRef.current = onLocalChange;
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  const syncLocal = useCallback((patch: Partial<PaneLocalState>) => {
+    localRef.current = { ...localRef.current, ...patch };
+    onLocalChangeRef.current?.(localRef.current);
+  }, []);
+  const updateDraft = useCallback((value: string) => {
+    setDraft(value);
+    syncLocal({ draft: value });
+  }, [syncLocal]);
+  const updateRetry = useCallback((value: PaneRetryState | undefined) => {
+    retryId.current = value;
+    syncLocal({ retry: value });
+  }, [syncLocal]);
+  const updateCreated = useCallback((value: (CreatedTree & { thread?: string }) | undefined) => {
+    setCreated(value);
+    syncLocal({ created: value });
+  }, [syncLocal]);
+  const updateTreeTask = useCallback((value: { id: string; source: string } | undefined) => {
+    treeTask.current = value;
+    syncLocal({ treeTask: value });
+  }, [syncLocal]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      onSendingChangeRef.current?.(false);
+    };
+  }, [pane.paneId]);
 
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -236,63 +373,114 @@ export default function SplitAgentPane({
   // Follow adapter-issued thread ID redirects without touching global selection.
   useEffect(() => {
     if (live.redirect && live.redirect !== pane.threadId) {
-      onChangeRef.current({ threadId: live.redirect });
+      onChangeRef.current({ threadId: live.redirect }, { nodeId: pane.nodeId, adapterId: pane.adapterId, threadId: pane.threadId });
     }
-  }, [live.redirect, pane.threadId]);
+  }, [live.redirect, pane.nodeId, pane.adapterId, pane.threadId]);
 
   useEffect(() => {
-    if (!nodeId || !adapterId) return;
+    setWorkspaceError('');
+    if (!targetKey) {
+      setWorkspaceState(prev => (prev.scope ? { scope: '', rows: [], ready: false } : prev));
+      setHealthState(prev => (prev.scope ? { scope: '' } : prev));
+      return;
+    }
+    setWorkspaceState(prev => (prev.scope === targetKey ? prev : { scope: targetKey, rows: [], ready: false }));
+    setHealthState(prev => (prev.scope === targetKey ? prev : { scope: targetKey }));
     const abort = new AbortController();
-    void readWorkspaces(target, abort.signal).then(rows => { if (!abort.signal.aborted) setWorkspaces(rows); }).catch(() => {});
-    void readAgent(target, abort.signal).then(value => { if (!abort.signal.aborted) setHealth(value); }).catch(() => {});
+    void readWorkspaces(target, abort.signal)
+      .then(rows => {
+        if (!abort.signal.aborted && getState().epoch === epoch) {
+          setWorkspaceState({ scope: targetKey, rows, ready: true });
+          setWorkspaceError('');
+        }
+      })
+      .catch(err => {
+        if (!abort.signal.aborted && getState().epoch === epoch) {
+          setWorkspaceState({ scope: targetKey, rows: [], ready: false });
+          setWorkspaceError(errorText(err));
+        }
+      });
+    void readAgent(target, abort.signal)
+      .then(value => {
+        if (!abort.signal.aborted && getState().epoch === epoch) setHealthState({ scope: targetKey, value });
+      })
+      .catch(() => {
+        if (!abort.signal.aborted && getState().epoch === epoch) setHealthState({ scope: targetKey });
+      });
     return () => abort.abort();
-  }, [target, recovery, refreshTick, nodeId, adapterId]);
+  }, [targetKey, target, recovery, refreshTick, wsRefresh, epoch]);
 
   useEffect(() => {
-    if (!nodeId || !adapterId) return;
-    const abort = new AbortController();
     setListError('');
+    if (!targetKey) {
+      setThreadState(prev => (prev.scope ? { scope: '', rows: [], ready: false } : prev));
+      return;
+    }
+    setThreadState(prev => (prev.scope === targetKey ? prev : { scope: targetKey, rows: [], ready: false }));
+    const abort = new AbortController();
     const readAt = eventVersion();
     void readThreads(target, abort.signal)
       .then(result => {
-        if (abort.signal.aborted) return;
-        setThreads(result.threads);
+        if (abort.signal.aborted || getState().epoch !== epoch) return;
+        setThreadState({ scope: targetKey, rows: result.threads, ready: true });
         observeThreadList(target, result.threads, readAt, epoch);
       })
-      .catch(err => { if (!abort.signal.aborted) setListError(errorText(err)); });
+      .catch(err => {
+        if (abort.signal.aborted || getState().epoch !== epoch) return;
+        setThreadState({ scope: targetKey, rows: [], ready: false });
+        setListError(errorText(err));
+      });
     return () => abort.abort();
-  }, [target, listRevision, recovery, refreshTick, epoch, nodeId, adapterId]);
+  }, [targetKey, target, listRevision, recovery, refreshTick, epoch]);
 
+  const prevScopeRef = useRef(scopeKey);
   useEffect(() => {
+    if (prevScopeRef.current === scopeKey) return;
+    prevScopeRef.current = scopeKey;
     pinned.current = true;
-    retryId.current = undefined;
-    setDraft('');
+    const keepTree = pane.threadId && localRef.current.created?.thread === pane.threadId ? localRef.current.created : undefined;
+    updateRetry(undefined);
+    updateDraft('');
+    updateCreated(keepTree);
+    updateTreeTask(undefined);
     setActionError('');
     setPaneNotice('');
     setDetailError('');
-  }, [key]);
+  }, [scopeKey, pane.threadId, updateRetry, updateDraft, updateCreated, updateTreeTask]);
 
   useEffect(() => {
-    if (!pane.threadId || !nodeId || !adapterId) { setLoading(false); return; }
+    if (targetMissing || !pane.threadId || !nodeId || !adapterId) {
+      setLoading(false);
+      setDetailError('');
+      return;
+    }
     const abort = new AbortController();
     setLoading(true);
+    setDetailError('');
     void refreshThread(target, pane.threadId, epoch, abort.signal)
-      .catch(err => { if (!abort.signal.aborted) setDetailError(errorText(err)); })
+      .then(() => { if (!abort.signal.aborted && getState().epoch === epoch) setDetailError(''); })
+      .catch(err => { if (!abort.signal.aborted && getState().epoch === epoch) setDetailError(errorText(err)); })
       .finally(() => { if (!abort.signal.aborted) setLoading(false); });
     return () => abort.abort();
-  }, [key, live.revision, recovery, refreshTick, epoch, pane.threadId, target, nodeId, adapterId]);
+  }, [key, live.revision, recovery, refreshTick, epoch, pane.threadId, target, nodeId, adapterId, targetMissing]);
+
+  const threadsReady = Boolean(targetKey) && threadState.scope === targetKey && threadState.ready;
+  const threads = threadsReady ? threadState.rows : [];
+  const workspacesReady = Boolean(targetKey) && workspaceState.scope === targetKey && workspaceState.ready;
+  const workspaces = workspacesReady ? workspaceState.rows : [];
+  const health = targetKey && healthState.scope === targetKey ? healthState.value : undefined;
 
   const links = useMemo(() => new Map(), [key]);
   const seq = checkpointSeq(live);
   const confirmed = finalProjection(live) ? seq : undefined;
   const { earlier, tail } = useMemo(
-    () => splitHistory(live.detail?.messages, links, confirmed, live.prompt),
-    [live.detail?.messages, links, confirmed, live.prompt],
+    () => (targetMissing ? { earlier: [] as Message[], tail: [] as Message[] } : splitHistory(live.detail?.messages, links, confirmed, live.prompt)),
+    [targetMissing, live.detail?.messages, links, confirmed, live.prompt],
   );
-  const rows = useMemo(() => turnMessages(tail, live), [tail, live]);
+  const rows = useMemo(() => (targetMissing ? [] : turnMessages(tail, live)), [targetMissing, tail, live]);
   const artifacts = useMemo(
-    () => [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()],
-    [live.detail?.artifacts, live.artifacts],
+    () => (targetMissing ? [] : [...new Map([...(live.detail?.artifacts ?? []), ...live.artifacts].map(row => [row.url, row])).values()]),
+    [targetMissing, live.detail?.artifacts, live.artifacts],
   );
 
   useEffect(() => {
@@ -302,109 +490,214 @@ export default function SplitAgentPane({
 
   const label = agentDisplay(adapterId, agent?.display_name);
   const accent = spriteFamily(adapterId)[1];
-  const running = Boolean(pane.threadId && knownRunning);
-  const capabilities = { ...agent?.capabilities, ...health?.capabilities };
+  const running = !targetMissing && Boolean(pane.threadId && knownRunning);
+  const capabilities = { ...(targetMissing ? undefined : agent?.capabilities), ...health?.capabilities };
   const steer = running && capabilities.steer === true;
-  const unavailable = !node || node.online === false || (agent?.online ?? health?.online) === false;
+  const restart = steer && (health?.steer_mode ?? agent?.steer_mode) === 'restart';
+  const restartHintId = `steer-restart-hint-${pane.paneId}`;
+  const unavailable = targetMissing || node.online === false || (agent.online ?? health?.online) === false;
   const blocked = sending || Boolean(busy) || unavailable;
   const canControl = running && !blocked && Boolean(live.detail);
   const listedThread = threads.find(row => row.id === pane.threadId);
-  const activeWorkspaceId = pane.threadId
-    ? (live.detail?.workspace_id || listedThread?.workspace_id || pane.workspaceId || '')
-    : (pane.workspaceId || '');
-  const activeWorkspace = workspaces.find(w => w.id === activeWorkspaceId);
-  const canSend = !blocked && Boolean(draft.trim()) && (running ? steer && canControl : (!pane.threadId || Boolean(live.detail)));
+  const draftTree = !targetMissing && !pane.threadId && !created?.thread ? created : undefined;
+  const sessionTree = !targetMissing && pane.threadId && created?.thread === pane.threadId ? created : undefined;
+  const pickedWorkspace = workspacesReady && pane.workspaceId && workspaces.some(w => w.id === pane.workspaceId) ? pane.workspaceId : '';
+  const source = pickedWorkspace || (workspacesReady ? treeTask.current?.source : '') || (workspacesReady && workspaces.length === 1 ? workspaces[0].id : '');
+  const activeWorkspaceId = targetMissing ? ''
+    : pane.threadId
+      ? (live.detail?.workspace_id || listedThread?.workspace_id || sessionTree?.workspace_id || pane.workspaceId || '')
+      : draftTree?.workspace_id ?? source;
+  const activeWorkspace = draftTree?.workspace ?? workspaces.find(w => w.id === activeWorkspaceId);
+  const [repo, retryRepo] = useRepository(target, !demo && !targetMissing && activeWorkspaceId ? activeWorkspaceId : '', recovery, activeWorkspace?.path);
+  const showIsolation = !demo && !targetMissing && !pane.threadId && workspacesReady && (!!draftTree || !repo || repo.git || !!repo.error);
+  const isolate = showIsolation && isolated && !draftTree;
+  const hint = isolate ? isolationHint(source, repo) : '';
+  const primaryId = repo?.primaryPath && workspaces.find(w => (w.path || w.id) === repo.primaryPath)?.id;
+  const canSend = !blocked && !hint && Boolean(draft.trim()) && (running
+    ? steer && canControl
+    : (pane.threadId ? Boolean(live.detail) : workspacesReady));
   const gitDisabled = blocked || running || demo || (pane.threadId !== '' && !live.detail);
 
+  useEffect(() => {
+    onStatusChangeRef.current?.({ workspaceId: activeWorkspaceId, offline: unavailable });
+  }, [activeWorkspaceId, unavailable, pane.paneId]);
+
   const openDiff = useCallback((request: DiffRequest = {}) => {
-    if (!activeWorkspaceId) return;
+    if (targetMissing || !activeWorkspaceId) return;
     onOpenDiff({
+      paneId: pane.paneId,
+      epoch,
       target,
       workspaceId: activeWorkspaceId,
       workspaceName: activeWorkspace?.name,
       root: activeWorkspace?.path,
-      primaryId: pane.raceMeta?.parentWorkspaceId,
+      primaryId,
       thread: pane.threadId,
-      tree: pane.raceMeta ? { task_id: pane.raceMeta.taskId, branch: pane.raceMeta.branch } : undefined,
+      tree: pane.raceMeta
+        ? { task_id: pane.raceMeta.taskId, branch: pane.raceMeta.branch }
+        : (draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree)),
       request,
     });
-  }, [activeWorkspaceId, activeWorkspace?.name, activeWorkspace?.path, onOpenDiff, pane.raceMeta, pane.threadId, target]);
+  }, [targetMissing, activeWorkspaceId, pane.paneId, epoch, target, activeWorkspace?.name, activeWorkspace?.path, primaryId, pane.threadId, pane.raceMeta, draftTree, sessionTree, repo?.tree, onOpenDiff]);
+
+  async function syncAfterControl(reqTarget: AgentTarget, reqThreadId: string, reqEpoch: number, stillSame: () => boolean): Promise<boolean> {
+    if (!reqThreadId) return true;
+    try {
+      await refreshThread(reqTarget, reqThreadId, reqEpoch, AbortSignal.timeout(10_000));
+      if (stillSame()) setDetailError('');
+      return true;
+    } catch (error) {
+      if (stillSame()) setDetailError(t('syncError', { error: errorText(error) }));
+      return false;
+    }
+  }
 
   async function send() {
-    if (!canSend || !nodeId || !adapterId) return;
+    if (sendingRef.current || !canSend || targetMissing || !nodeId || !adapterId) return;
+    const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
+    if (getCommanderBusy(getState(), reqTarget)) return;
     const text = draft.trim();
+    const reqPaneId = pane.paneId;
+    const reqThreadId = pane.threadId;
+    const reqKey = key;
+    const reqEpoch = epoch;
+    const reqVersion = versionRef.current;
+    const reqRunning = running;
+    const reqIsolate = isolate;
+    const reqSource = source;
+    const reqDraftTree = draftTree;
+    const reqActiveWorkspace = reqThreadId ? activeWorkspaceId : source;
+    const reqExpected: PaneIdentity = { nodeId: reqTarget.node, adapterId: reqTarget.adapter, threadId: reqThreadId };
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
     pinned.current = true;
+    sendingRef.current = true;
+    onSendingChangeRef.current?.(true);
     setSending(true);
     setActionError('');
-    setCommanderBusy(epoch, target, running ? 'steer' : 'send');
+    setPaneNotice('');
+    setCommanderBusy(reqEpoch, reqTarget, reqRunning ? 'steer' : 'send');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
-      if (running) {
-        await controlSelectedTurn(target, pane.threadId, 'steer', text);
-        await refreshThread(target, pane.threadId, epoch, AbortSignal.timeout(10_000));
-      } else {
-        const body = {
-          prompt: text,
-          thread_id: pane.threadId || undefined,
-          workspace_id: activeWorkspaceId || undefined,
-        };
-        const context = JSON.stringify(body);
-        if (retryId.current?.context !== context) {
-          const latest = getThreadState(getState(), key);
-          retryId.current = { context, id: newId(), seq: pane.threadId ? (latest.detail?.turn_seq ?? latest.turnSeq) : undefined };
+      end = beginWrite(reqEpoch);
+      if (reqRunning) {
+        await controlSelectedTurn(reqTarget, reqThreadId, 'steer', text);
+        if (samePane()) {
+          updateRetry(undefined);
+          updateDraft('');
+        } else if (!mountedRef.current && getState().epoch === reqEpoch) {
+          onChangeRef.current({ threadId: reqThreadId }, reqExpected);
         }
-        const readAt = eventVersion();
-        const receipt = await startTurn(target, { ...body, request_id: retryId.current.id, expected_turn_seq: retryId.current.seq });
-        if (!receipt?.thread_id) throw new Error(t('retryId'));
-        if (getState().epoch !== epoch) return;
-        const id = saveReceipt(target, receipt, text, retryId.current.id, readAt);
-        if (id !== pane.threadId) onChange({ threadId: id });
+        const synced = await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
+        if (!synced && samePane()) setPaneNotice(t('splitSteerSent'));
+        return;
       }
-      retryId.current = undefined;
-      setDraft('');
+      let prepared = reqDraftTree;
+      if (reqIsolate) {
+        const retry = !!treeTask.current;
+        const task = treeTask.current ?? { source: reqSource, id: newId() };
+        updateTreeTask(task);
+        prepared = await createWorktree(reqTarget, reqSource, task.id, retry);
+        if (!samePane()) return;
+        updateCreated(prepared);
+        setWsRefresh(n => n + 1);
+      }
+      const workspace = reqThreadId ? reqActiveWorkspace : (prepared?.workspace_id ?? reqSource);
+      const body = {
+        prompt: text,
+        thread_id: reqThreadId || undefined,
+        workspace_id: workspace || undefined,
+      };
+      const context = JSON.stringify(body);
+      let entry = retryId.current;
+      if (entry?.context !== context) {
+        const latest = getThreadState(getState(), reqKey);
+        entry = { context, id: newId(), seq: reqThreadId ? (latest.detail?.turn_seq ?? latest.turnSeq) : undefined };
+        updateRetry(entry);
+      }
+      const requestId = entry.id;
+      const expectedSeq = entry.seq;
+      const readAt = eventVersion();
+      const receipt = await startTurn(reqTarget, { ...body, request_id: requestId, expected_turn_seq: expectedSeq });
+      if (!receipt?.thread_id) throw new Error(t('retryId'));
+      if (getState().epoch !== reqEpoch) return;
+      // Save under the immutable original target whenever the epoch still matches.
+      const id = saveReceipt(reqTarget, receipt, text, requestId, readAt);
+      const patch: Partial<SplitPaneState> = prepared ? { threadId: id, workspaceId: prepared.workspace_id } : { threadId: id };
+      if (!samePane()) {
+        // Forward only if unmounted (e.g. promoted to primary) and caller verifies matching identity.
+        if (!mountedRef.current && reqPaneId) onChangeRef.current(patch, reqExpected);
+        return;
+      }
+      if (prepared) updateCreated({ ...prepared, thread: id });
+      updateRetry(undefined);
+      updateDraft('');
+      if (id !== reqThreadId) onChangeRef.current(patch, reqExpected);
     } catch (err) {
-      const conflict = turnConflict(err);
-      setActionError(conflict || errorText(err));
-      if (conflict) retryId.current = undefined;
+      if (samePane()) {
+        const conflict = turnConflict(err);
+        setActionError(conflict || errorText(err));
+        if (conflict) {
+          if (!reqRunning) updateRetry(undefined);
+          await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
+        }
+      }
     } finally {
       end?.();
-      setCommanderBusy(epoch, target);
-      setSending(false);
+      setCommanderBusy(reqEpoch, reqTarget);
+      sendingRef.current = false;
+      onSendingChangeRef.current?.(false);
+      if (mountedRef.current) setSending(false);
     }
   }
 
   async function stop() {
-    if (!canControl) return;
+    if (!canControl || targetMissing) return;
+    const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
+    if (getCommanderBusy(getState(), reqTarget)) return;
+    const reqThreadId = pane.threadId;
+    const reqEpoch = epoch;
+    const reqVersion = versionRef.current;
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
     setActionError('');
-    setCommanderBusy(epoch, target, 'stop');
+    setCommanderBusy(reqEpoch, reqTarget, 'stop');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
-      await controlSelectedTurn(target, pane.threadId, 'stop');
-      await refreshThread(target, pane.threadId, epoch, AbortSignal.timeout(10_000));
+      end = beginWrite(reqEpoch);
+      await controlSelectedTurn(reqTarget, reqThreadId, 'stop');
+      await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
     } catch (err) {
-      setActionError(turnConflict(err) || errorText(err));
+      if (samePane()) {
+        const conflict = turnConflict(err);
+        setActionError(conflict || errorText(err));
+        if (conflict) await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
+      }
     } finally {
       end?.();
-      setCommanderBusy(epoch, target);
+      setCommanderBusy(reqEpoch, reqTarget);
     }
   }
 
   async function handleApproval(approval: Approval, decision: ApprovalDecision) {
-    if (blocked || !pane.threadId) return;
+    if (blocked || targetMissing || !pane.threadId) return;
+    const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
+    if (getCommanderBusy(getState(), reqTarget)) return;
+    const reqThreadId = pane.threadId;
+    const reqKey = key;
+    const reqEpoch = epoch;
+    const reqVersion = versionRef.current;
+    const samePane = () => mountedRef.current && versionRef.current === reqVersion && getState().epoch === reqEpoch;
     setActionError('');
-    setCommanderBusy(epoch, target, 'approval');
+    setCommanderBusy(reqEpoch, reqTarget, 'approval');
     let end: (() => void) | undefined;
     try {
-      end = beginWrite(epoch);
-      await answerApproval(target, pane.threadId, approval.request_id, decision);
-      dismissApproval(key, approval.request_id, epoch);
+      end = beginWrite(reqEpoch);
+      await answerApproval(reqTarget, reqThreadId, approval.request_id, decision);
+      dismissApproval(reqKey, approval.request_id, reqEpoch);
     } catch (err) {
-      setActionError(errorText(err));
+      if (samePane()) setActionError(errorText(err));
     } finally {
       end?.();
-      setCommanderBusy(epoch, target);
+      setCommanderBusy(reqEpoch, reqTarget);
     }
   }
 
@@ -427,35 +720,37 @@ export default function SplitAgentPane({
     onMouseDown={onFocus} onFocusCapture={onFocus}>
     <header class="cmd-split-head">
       <div class="cmd-split-pickers">
-        <select aria-label={t('machine')} value={nodeId} disabled={sending} onChange={e => {
+        <select aria-label={t('machine')} value={node ? node.id : ''} disabled={sending || !nodes.length} onChange={e => {
           const nextNode = nodes.find(row => row.id === e.currentTarget.value);
           if (!nextNode) return;
           const nextAdapter = nextNode.adapters.find(a => a.id === adapterId && a.online !== false)
             ?? nextNode.adapters.find(a => a.online !== false) ?? nextNode.adapters[0];
           onChange({ nodeId: nextNode.id, adapterId: nextAdapter?.id ?? '', threadId: '', workspaceId: '', raceMeta: undefined });
         }}>
+          {!node && <option value="" disabled>{t('splitTargetMissingOption', { id: pane.nodeId || '?' })}</option>}
           {nodes.map(row => <option key={row.id} value={row.id}>{row.name}</option>)}
         </select>
-        <select aria-label={t('engine')} value={adapterId} disabled={sending || !node?.adapters.length} onChange={e => {
+        <select aria-label={t('engine')} value={agent ? agent.id : ''} disabled={sending || !node?.adapters.length} onChange={e => {
           onChange({ adapterId: e.currentTarget.value, threadId: '', workspaceId: '', raceMeta: undefined });
         }}>
+          {!agent && <option value="" disabled>{t('splitTargetMissingOption', { id: pane.adapterId || '?' })}</option>}
           {(node?.adapters ?? []).map(entry =>
             <option key={entry.id} value={entry.id}>{agentDisplay(entry.id, entry.display_name)}</option>)}
         </select>
-        <select class="cmd-split-thread" aria-label={t('threadInfo')} value={pane.threadId} disabled={sending} onChange={e => {
+        <select class="cmd-split-thread" aria-label={t('threadInfo')} value={pane.threadId} disabled={sending || targetMissing || !threadsReady} onChange={e => {
           const nextThread = e.currentTarget.value;
           const keepRace = pane.raceMeta && nextThread === pane.threadId ? pane.raceMeta : undefined;
           onChange({ threadId: nextThread, workspaceId: nextThread ? '' : pane.workspaceId, raceMeta: keepRace });
         }}>
-          <option value="">{t('paletteNew')}</option>
-          {!hasCurrentInList && <option value={pane.threadId}>{currentTitle}</option>}
+          <option value="">{!targetMissing && !threadsReady ? t('loadingThreads') : t('paletteNew')}</option>
+          {!targetMissing && !hasCurrentInList && <option value={pane.threadId}>{currentTitle}</option>}
           {threads.map(row => <option key={row.id} value={row.id}>{row.title || t('untitled')}</option>)}
         </select>
       </div>
       <div class="cmd-split-tools">
         {focused && <span class="badge">{t('splitFocused')}</span>}
-        {activeWorkspaceId && !pane.raceMeta && <button type="button" class="war-mini-btn" onClick={() => openDiff()}>{t('raceDiff')}</button>}
-        {pane.threadId && !demo && <button type="button" class="cmd-icon-btn" title={t('handoffTitle')} aria-label={t('handoffTitle')}
+        {!targetMissing && activeWorkspaceId && !pane.raceMeta && <button type="button" class="war-mini-btn" onClick={() => openDiff()}>{t('raceDiff')}</button>}
+        {!targetMissing && pane.threadId && !demo && <button type="button" class="cmd-icon-btn" title={t('handoffTitle')} aria-label={t('handoffTitle')}
           disabled={blocked} onClick={() => onOpenHandoff({
             paneId: pane.paneId,
             nodeId,
@@ -466,15 +761,15 @@ export default function SplitAgentPane({
             title: live.detail?.title || listedThread?.title,
           })}><ArrowLeftRight size={14}/></button>}
         <button type="button" class="cmd-icon-btn" title={t('refreshThreads')} aria-label={t('refreshThreads')}
-          onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={14}/></button>
+          disabled={targetMissing} onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={14}/></button>
         <span class="cmd-badge" data-online={!unavailable}>
           {unavailable ? t('offline') : running ? t('running') : (health?.online ?? agent?.online) === true ? t('online') : t('unconfirmed')}
         </span>
         {canClose && <button type="button" class="cmd-icon-btn" title={t('splitClosePane')} aria-label={t('splitClosePane')}
-          onClick={onClose}><X size={15}/></button>}
+          disabled={sending} onClick={onClose}><X size={15}/></button>}
       </div>
     </header>
-    {pane.raceMeta && !demo && <RaceBar target={target} workspaceId={activeWorkspaceId || pane.raceMeta.parentWorkspaceId}
+    {!targetMissing && pane.raceMeta && !demo && <RaceBar target={target} workspaceId={activeWorkspaceId || pane.raceMeta.parentWorkspaceId}
       raceMeta={pane.raceMeta} disabled={gitDisabled} epoch={epoch} onDiff={() => openDiff()}
       onNotice={msg => { setPaneNotice(msg); onNotice(msg); }} onError={setActionError}
       onCleaned={msg => {
@@ -486,45 +781,61 @@ export default function SplitAgentPane({
       const box = e.currentTarget;
       pinned.current = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     }}>
-      {(listError || detailError) && <div class="cmd-alert">
-        <span role="alert">{detailError || listError}</span>
-        <button type="button" aria-label={t('retry')} onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={13}/></button>
-      </div>}
-      {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
-      {!earlier.length && !rows.length && !loading && !detailError && <div class="cmd-empty">
-        <p>{t('splitEmpty')}</p>
-        {!pane.threadId && <label class="cmd-project">
-          <FolderKanban size={15}/><span>{t('existingProject')}</span>
-          <select aria-label={t('pickProject')} value={pane.workspaceId} disabled={sending}
-            onChange={e => onChange({ workspaceId: e.currentTarget.value })}>
-            <option value="">{workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
-            {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
-          </select>
-        </label>}
-      </div>}
-      {earlier.map((msg, i) => renderMessage(msg, i))}
-      {rows.map((msg, i) => renderMessage(msg, earlier.length + i, running && i === rows.length - 1))}
-      <Artifacts artifacts={artifacts} node={nodeId} preview={artifact.open}/>
-      {live.approvals.map(approval => <ApprovalView key={approval.request_id} approval={approval} busy={blocked}
-        confirm={adapterId === 'pi-rpc'} answer={decision => void handleApproval(approval, decision)}/>)}
-      {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
+      {targetMissing ? <div class="cmd-empty" role="status">
+        <p>{t('splitTargetUnavailable')}</p>
+      </div> : <>
+        {(listError || detailError || workspaceError) && <div class="cmd-alert">
+          <span role="alert">{detailError || listError || workspaceError}</span>
+          <button type="button" aria-label={t('retry')} onClick={() => setRefreshTick(n => n + 1)}><RefreshCw size={13}/></button>
+        </div>}
+        {loading && !live.detail && <p class="cmd-caption">{t('reading')}</p>}
+        {!earlier.length && !rows.length && !loading && !detailError && <div class="cmd-empty">
+          <p>{t('splitEmpty')}</p>
+          {!pane.threadId && <label class="cmd-project">
+            <FolderKanban size={15}/><span>{t('existingProject')}</span>
+            <select aria-label={t('pickProject')} value={pickedWorkspace} disabled={sending || !workspacesReady || !!draftTree}
+              onChange={e => onChange({ workspaceId: e.currentTarget.value })}>
+              <option value="">{!workspacesReady ? t('handoffLoadingWorkspaces') : workspaces.length ? t('defaultWorkspace') : t('noProjects')}</option>
+              {workspaces.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+            </select>
+          </label>}
+        </div>}
+        {earlier.map((msg, i) => renderMessage(msg, i))}
+        {rows.map((msg, i) => renderMessage(msg, earlier.length + i, running && i === rows.length - 1))}
+        <Artifacts artifacts={artifacts} node={nodeId} preview={artifact.open}/>
+        {live.approvals.map(approval => <ApprovalView key={approval.request_id} approval={approval} busy={blocked}
+          confirm={adapterId === 'pi-rpc'} answer={decision => void handleApproval(approval, decision)}/>)}
+        {live.error && <div class="cmd-alert"><span role="alert">{live.error}</span></div>}
+      </>}
     </div>
     <div class="cmd-dock">
       {paneNotice && <div class="cmd-alert">
         <span role="status">{paneNotice}</span>
         <button type="button" aria-label={t('dismiss')} onClick={() => setPaneNotice('')}><X size={14}/></button>
       </div>}
+      {hint && <div class="cmd-alert">
+        <span role="status">{hint}</span>
+        {(repo?.error || repo?.unborn) && <button type="button" aria-label={t('retry')} onClick={retryRepo}><RefreshCw size={13}/></button>}
+      </div>}
       {actionError && <div class="cmd-alert">
         <span role="alert">{actionError}</span>
         <button type="button" aria-label={t('dismiss')} onClick={() => setActionError('')}><X size={14}/></button>
+      </div>}
+      {showIsolation && <div class="cmd-turn-tools">
+        <label class="cmd-isolate">
+          <input type="checkbox" role="switch" checked={isolated} disabled={blocked || !!draftTree}
+            onChange={e => onSetIsolated(e.currentTarget.checked)}/>{t('isolatedWorktree')}
+        </label>
+        {draftTree && <span class="badge" title={draftTree.branch}>{draftTree.branch}</span>}
       </div>}
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
         <div class="cmd-input-wrap">
           <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
           <textarea rows={1} value={draft} aria-label={t('prompt')}
-            placeholder={running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label })}
+            placeholder={targetMissing ? t('splitTargetUnavailable') : running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label })}
+            aria-describedby={restart ? restartHintId : undefined}
             disabled={blocked || (running && !steer)}
-            onInput={e => setDraft(e.currentTarget.value)}
+            onInput={e => updateDraft(e.currentTarget.value)}
             onKeyDown={e => {
               if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); void send(); }
             }}/>
@@ -536,6 +847,7 @@ export default function SplitAgentPane({
             disabled={!canSend}><ArrowUp size={18}/></button>
         </div>
       </form>
+      {restart && <small id={restartHintId} class="cmd-effort-hint">{t('restartHint')}</small>}
     </div>
     {artifact.modal}
   </article>;

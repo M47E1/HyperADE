@@ -54,11 +54,15 @@ export interface FanoutSummary<T> {
   partial: boolean;
 }
 
+export type HandoffStage = 'prepare' | 'apply';
+
 export type HandoffErrorKey =
   | 'handoffErrRepoMismatch'
+  | 'handoffErrPrepareMismatch'
   | 'handoffErrPatchMismatch'
   | 'handoffErrSensitive'
   | 'handoffErrTooLarge'
+  | 'handoffErrPrepareTooLarge'
   | 'handoffErrTurnRejected'
   | 'handoffErrNotGit'
   | 'handoffErrForbidden';
@@ -113,22 +117,29 @@ export function makeRaceTaskId(raceId: string, index: number): string {
   return `race-${clean}-${index + 1}`;
 }
 
+export function sliceCodePoints(text: string, max: number): string {
+  return text.length <= max ? text : [...text].slice(0, max).join('');
+}
+
 export function parseHandoffLines(text: string): string[] {
   return text
     .split(/\r?\n/)
     .map(line => line.trim())
     .filter(Boolean)
     .slice(0, HANDOFF_MAX_ITEMS)
-    .map(line => line.slice(0, HANDOFF_MAX_ITEM_CHARS));
+    .map(line => sliceCodePoints(line, HANDOFF_MAX_ITEM_CHARS));
 }
 
-export function handoffErrorKey(status: number, code: unknown): HandoffErrorKey | undefined {
-  if (status === 413 || code === 'patch_too_large' || code === 'payload_too_large') return 'handoffErrTooLarge';
+export function handoffErrorKey(status: number, code: unknown, stage: HandoffStage = 'apply'): HandoffErrorKey | undefined {
+  if (code === 'patch_too_large') return 'handoffErrTooLarge';
+  if (status === 413 || code === 'payload_too_large') {
+    return stage === 'prepare' ? 'handoffErrPrepareTooLarge' : 'handoffErrTooLarge';
+  }
   if (code === 'sensitive_patch_file') return 'handoffErrSensitive';
   if (code === 'not_git_repository') return 'handoffErrNotGit';
   if (status === 403 && code === 'forbidden') return 'handoffErrForbidden';
   if (status === 409) {
-    if (code === 'repo_ref_mismatch') return 'handoffErrRepoMismatch';
+    if (code === 'repo_ref_mismatch') return stage === 'prepare' ? 'handoffErrPrepareMismatch' : 'handoffErrRepoMismatch';
     if (code === 'patch_sha256_mismatch') return 'handoffErrPatchMismatch';
     if (code === 'turn_rejected') return 'handoffErrTurnRejected';
   }
@@ -155,6 +166,38 @@ export function eligibleHostNodes<T extends {
     node.transport !== 'reverse_tunnel' &&
     !node.ephemeral &&
     node.adapters.length > 0 &&
-    (node.online === true || node.transport === 'loopback' || (Boolean(selfId) && node.id === selfId && node.online !== false)),
+    node.online !== false &&
+    (node.online === true || node.transport === 'loopback' || (Boolean(selfId) && node.id === selfId)),
   );
+}
+
+export function resolveRedirectThread(
+  target: { node: string; adapter: string },
+  threadId: string,
+  lookup: (node: string, adapter: string, id: string) => string | undefined,
+): string {
+  let current = threadId;
+  const seen = new Set<string>();
+  while (current && !seen.has(current)) {
+    seen.add(current);
+    const next = lookup(target.node, target.adapter, current);
+    if (!next || next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+export function isSplitDiffValid(
+  diff: { paneId: string; epoch: number; nodeId: string; adapterId: string; threadId: string; workspaceId: string } | undefined,
+  visibleExtras: readonly SplitPaneState[],
+  epoch: number,
+  resolvedWorkspaceId?: string,
+): boolean {
+  if (!diff || diff.epoch !== epoch || !diff.workspaceId) return false;
+  const source = visibleExtras.find(p => p.paneId === diff.paneId);
+  if (!source) return false;
+  if (source.nodeId !== diff.nodeId || source.adapterId !== diff.adapterId || source.threadId !== diff.threadId) return false;
+  if (resolvedWorkspaceId !== undefined) return resolvedWorkspaceId === diff.workspaceId;
+  if (source.workspaceId && source.workspaceId !== diff.workspaceId) return false;
+  return true;
 }
