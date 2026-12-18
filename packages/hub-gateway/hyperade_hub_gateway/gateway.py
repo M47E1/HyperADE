@@ -1082,31 +1082,32 @@ class Gateway(SetupOnboarding):
                 self._mesh_changed()
 
     def toggle_demo(self, enabled):
-        with self._handoff_guard, self._setup_lock, self.pair_lock, self.lock:
-            if enabled != self.demo_mode:
-                if not enabled:
-                    pending = self._real()
-                live = None if enabled else self.store
-                self.log.reset(live)
-                self.notify_store.bind_store(live)
-                self.demo_mode = enabled
-                if enabled:
-                    self._agent_setup_cancel.set()
-                    self._stop_cloudflare()
-                    self._stop_mobile()
-                    self._stop_host()
-                    self.ephemeral.enter_demo()
-                    self._reload_extensions()
-                else:
-                    self._agent_setup_cancel = Event()
-                    self._reload_extensions()
-                    self._restore_host()
-                    self.ssh_nodes.restore()
-                    self._restore_mobile()
-                    self._restore_cloudflare()
-                    self._start_reconciliation(pending)
-        if enabled:
-            self.ssh_nodes.pause(demo=True)
+        with self._handoff_guard, self._setup_lock:
+            with self.pair_lock, self.lock:
+                if enabled != self.demo_mode:
+                    if not enabled:
+                        pending = self._real()
+                    live = None if enabled else self.store
+                    self.log.reset(live)
+                    self.notify_store.bind_store(live)
+                    self.demo_mode = enabled
+                    if enabled:
+                        self._agent_setup_cancel.set()
+                        self._stop_cloudflare()
+                        self._stop_mobile()
+                        self._stop_host()
+                        self.ephemeral.enter_demo()
+                        self._reload_extensions()
+                    else:
+                        self._agent_setup_cancel = Event()
+                        self._reload_extensions()
+                        self._restore_host()
+                        self.ssh_nodes.restore()
+                        self._restore_mobile()
+                        self._restore_cloudflare()
+                        self._start_reconciliation(pending)
+            if enabled:
+                self.ssh_nodes.pause(demo=True)
 
     @contextmanager
     def handoff_scope(self, node_id, adapter_id):

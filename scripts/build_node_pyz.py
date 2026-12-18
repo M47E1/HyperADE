@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import io
+import os
 import stat
 import sys
 from pathlib import Path
@@ -11,7 +12,10 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 _ROOT = Path(__file__).resolve().parents[1]
 if "hyperade_artifact_sandbox" not in sys.modules:
     sys.path.insert(0, str(_ROOT / "packages" / "artifact-sandbox"))
+if "hyperade_drop" not in sys.modules:
+    sys.path.insert(0, str(_ROOT / "packages" / "drop-v2"))
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
+from hyperade_drop.fs import Directory
 
 
 _PACKAGES = (
@@ -23,24 +27,47 @@ _PACKAGES = (
 _MAIN = b"from hyperade_node_agent.__main__ import main\n\nmain()\n"
 
 
+_REPARSE = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+_OPS_DX_RUNTIME = frozenset({
+    "hyperade_ops_dx/__init__.py",
+    "hyperade_ops_dx/handoff.py",
+    "hyperade_ops_dx/task_handoff.py",
+    "hyperade_ops_dx/export_thread.py",
+})
+
+
+def _plain_name(name):
+    return not name.startswith(".") and plain_segment(name) and not sensitive_segment(name)
+
+
 def _plain(path):
-    name = path.name
-    if name.startswith(".") or not plain_segment(name) or sensitive_segment(name):
+    if not _plain_name(path.name):
         return False
     info = path.lstat()
-    return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    return not (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE)
 
 
-def _sources(folder):
-    for path in folder.iterdir():
-        name = path.name
-        if not _plain(path):
-            continue
-        if path.is_dir():
-            if name.isidentifier() and name.casefold() not in {"tests", "docs", "data", "cache", "__pycache__"}:
-                yield from _sources(path)
-        elif name.endswith(".py") and not name.startswith("test_") and path.is_file():
-            yield path
+def _collect(folder, prefix, files):
+    with Directory(folder) as parent:
+        for name in sorted(os.listdir(parent.scan_path)):
+            if not _plain_name(name):
+                continue
+            info = parent.file_stat(name)
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & _REPARSE:
+                continue
+            rel = f"{prefix}/{name}"
+            if stat.S_ISDIR(info.st_mode):
+                if name.isidentifier() and name.casefold() not in {"tests", "docs", "data", "cache", "__pycache__"}:
+                    _collect(parent.path / name, rel, files)
+            elif (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                  and name.endswith(".py") and not name.startswith("test_")):
+                if rel == "hyperade_adapter_base/contract.py":
+                    continue
+                # Other ops-dx commands depend on the Hub and are not node runtime.
+                if rel.startswith("hyperade_ops_dx/") and rel not in _OPS_DX_RUNTIME:
+                    continue
+                with parent.open_read(name) as stream:
+                    files[rel] = stream.read().replace(b"\r\n", b"\n")
 
 
 def build_node_pyz_bytes(repo_root=None) -> tuple[bytes, str]:
@@ -54,14 +81,7 @@ def build_node_pyz_bytes(repo_root=None) -> tuple[bytes, str]:
                 raise ValueError("Indirect node project path")
         # Include only the import package, never project-level fixtures or assets.
         package, = (p for p in folder.glob("hyperade_*") if p.name.isidentifier() and _plain(p) and p.is_dir())
-        for path in _sources(package):
-            rel = path.relative_to(folder)
-            if rel.as_posix() == "hyperade_adapter_base/contract.py":
-                continue
-            # Other ops-dx commands depend on the Hub and are not node runtime.
-            if project == "ops-dx" and path.name not in {"__init__.py", "handoff.py"}:
-                continue
-            files[rel.as_posix()] = path.read_bytes().replace(b"\r\n", b"\n")
+        _collect(package, package.name, files)
 
     buffer = io.BytesIO()
     with ZipFile(buffer, "w") as archive:

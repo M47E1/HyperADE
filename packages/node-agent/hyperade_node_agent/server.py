@@ -151,6 +151,8 @@ class _Handler(BaseHTTPRequestHandler):
                            ("X-Accel-Buffering", "no"), ("Transfer-Encoding", "chunked")):
             self.send_header(key, value)
         self.end_headers()
+        if parent:
+            self.server.last_parent_frame = monotonic()
         try:
             for frame in frames:
                 if revoked():

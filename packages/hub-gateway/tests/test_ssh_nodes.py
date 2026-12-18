@@ -651,3 +651,79 @@ class SshNodeTests(unittest.TestCase):
                     body = HOST if method == "POST" else None
                     self.assertEqual(request(primary.server_port, method, API + suffix, body)[0], 409)
             self.assertFalse((self.root / "argv").exists())
+
+    def test_r1b_regression_guards(self):
+        # #7: _authenticate closes idle pooled sockets before returning.
+        tunnel_proc = Mock()
+        tunnel_proc.poll.return_value = None
+        client = Mock(timeout=25, stopped=Event())
+        link = ssh._Link(HOST, True, agent=Mock(expires=None))
+        self.manager._authenticate(link, client, tunnel_proc)
+        client.close_idle.assert_called_once()
+        # #10: sqlite3.Error during tasks.pending must not save link or leave fake success.
+        import sqlite3, zipfile
+        bad = ssh._Link(dict(HOST, id="sqlfail"), False, agent=None)
+        with patch.object(self.manager, "_authenticate"), \
+                patch.object(ssh.tasks, "pending", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.manager._monitor(bad, Mock(), tunnel_proc)
+        self.assertFalse(bad.saved)
+        self.assertNotIn("sqlfail", self.hub.remote)
+        # #5a: initial-connect failure retires launched remote agent so its lock is not leaked.
+        init_link = ssh._Link(dict(HOST, id="initfail"), False)
+        def fail_after_launch(l, _accept):
+            l.agent = ssh._Agent(12345, "k", "t" * 32, Mock(poll=lambda: None))
+            raise AdapterError(502, "ssh_forward_failed", "boom")
+        with patch.object(self.manager, "_serve", side_effect=fail_after_launch), \
+                patch.object(self.manager, "_retire") as retire:
+            self.manager._supervise(init_link, False)
+        retire.assert_called_once_with(init_link)
+        self.assertEqual(init_link.error, ("ssh_forward_failed", 502))
+        # #5b: transient forward failure while remote lock is held preserves healthy agent during grace.
+        reuse_link = ssh._Link(dict(HOST, id="reuseok"), True,
+                               agent=ssh._Agent(12345, "k", "u" * 32, Mock(poll=lambda: 0), expires=ssh.monotonic() + 60))
+        with patch.object(self.manager, "_check_forwarding"), \
+                patch.object(self.manager, "_forward", side_effect=AdapterError(502, "ssh_forward_failed", "blip")), \
+                patch.object(self.manager, "_run", return_value=b"alive"), \
+                patch.object(self.manager, "_retire") as retire:
+            with self.assertRaises(AdapterError):
+                self.manager._serve(reuse_link, False)
+        retire.assert_not_called()
+        self.assertIsNotNone(reuse_link.agent)
+        # #4: _CLEANUP skips active run-*.live / run-*.pyz owned by a sibling agent.
+        agent_dir = self.root / ".cache" / "hyperade" / "agent"
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / ("a" * 64 + ".pyz")).write_bytes(b"cached")
+        (agent_dir / ("run-" + "b" * 32 + ".live")).write_bytes(b"")
+        (agent_dir / ("run-" + "b" * 32 + ".pyz")).write_bytes(b"running")
+        (agent_dir / ("run-" + "c" * 32 + ".pyz")).write_bytes(b"stale")
+        self.manager._run(HOST, ssh._CLEANUP)
+        remaining = sorted(p.name for p in agent_dir.iterdir())
+        self.assertEqual(remaining, ["run-" + "b" * 32 + ".live", "run-" + "b" * 32 + ".pyz"])
+        # #1 & #2: build_node_pyz includes task_handoff/export_thread and skips hardlinked .py files.
+        builder = runpy.run_path(str(BUILDER))
+        pyz_bytes, _ = builder["build_node_pyz_bytes"]()
+        with zipfile.ZipFile(io.BytesIO(pyz_bytes)) as zf:
+            names = set(zf.namelist())
+        self.assertIn("hyperade_ops_dx/task_handoff.py", names)
+        self.assertIn("hyperade_ops_dx/export_thread.py", names)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "secret_target.py"
+            outside.write_text("SECRET = 1\n", encoding="utf-8")
+            for i, project in enumerate(builder["_PACKAGES"]):
+                name = "hyperade_adapter_base" if project == "adapters/base" else f"hyperade_fixture_{i}"
+                package = root / "packages" / project / name
+                package.mkdir(parents=True)
+                (package / "__init__.py").write_text("", encoding="utf-8")
+                if i == 0:
+                    os.link(outside, package / "linked.py")
+            built, _ = builder["build_node_pyz_bytes"](root)
+            with zipfile.ZipFile(io.BytesIO(built)) as zf:
+                self.assertNotIn("hyperade_fixture_0/linked.py", zf.namelist())
+        # #11: Tunnel SSH matching must respect segment boundary (/api/mesh/ssh-other is not 403).
+        public = "mobile.example.test"
+        with running(GatewayServer((IP, 0), self.hub, token=TOKEN)) as primary, \
+                running(primary.tunnel_listener(0, public, Mock())) as tunnel:
+            status, _, raw = request(tunnel.server_port, "GET", API + "-other", None, {"Host": public})
+            self.assertNotEqual(status, 403, raw)

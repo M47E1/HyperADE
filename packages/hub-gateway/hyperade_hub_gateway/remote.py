@@ -196,6 +196,12 @@ class RemoteNode:
         self._refresh_lock, self._snapshot_lock, self._next_refresh = Lock(), Lock(), 0
         self._refresh_running, self._refresh_requested = False, None
 
+    def close_idle(self):
+        with self._pool_lock:
+            idle, self._idle = self._idle, []
+        for _, conn in idle:
+            conn.close()
+
     @contextmanager
     def _exchange(self, method, target, body=None, headers=None, *, pool=True, timeout=None):
         conn = None

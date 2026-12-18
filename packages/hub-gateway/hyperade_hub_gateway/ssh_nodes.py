@@ -8,6 +8,7 @@ import re
 import secrets
 import shlex
 import socket
+import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -128,10 +129,28 @@ finally:
     discard(tmp)
 """
 _CLEANUP = _CACHE + """\
-for entry in os.listdir(fd if posix else directory):
+import errno
+names = os.listdir(fd if posix else directory)
+kept = False
+for entry in names:
+    if entry.startswith("run-") and entry.endswith(".live"):
+        kept = True
+        continue
+    if entry.startswith("run-") and entry.endswith(".pyz"):
+        marker = path(entry[:-4] + ".live")
+        try:
+            os.stat(marker, dir_fd=fd, follow_symlinks=False)
+            kept = True
+            continue
+        except FileNotFoundError:
+            pass
     discard(entry if posix else directory / entry)
-if not posix or os.path.samestat(os.fstat(fd), os.stat("agent", dir_fd=parent, follow_symlinks=False)):
-    os.rmdir("agent" if posix else directory, dir_fd=parent)
+if not kept and (not posix or os.path.samestat(os.fstat(fd), os.stat("agent", dir_fd=parent, follow_symlinks=False))):
+    try:
+        os.rmdir("agent" if posix else directory, dir_fd=parent)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST, errno.EBUSY):
+            raise
 """
 
 # The guard lives outside the removable cache. A replacement must acquire it
@@ -157,24 +176,40 @@ def acquire():
             time.sleep(.05)
 """
 _STOP = _CACHE + _GUARD + """\
-discard(path(sys.argv[1] + ".live"))
+discard(path("run-" + sys.argv[1] + ".live"))
 acquire()
-discard(path(sys.argv[1] + ".pyz"))
+discard(path("run-" + sys.argv[1] + ".pyz"))
+"""
+_AGENT_ALIVE = _CACHE + _GUARD + """\
+try:
+    if posix:
+        import fcntl
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    else:
+        import msvcrt
+        msvcrt.locking(guard, msvcrt.LK_NBLCK, 1)
+    discard(path("run-" + sys.argv[1] + ".live"))
+    discard(path("run-" + sys.argv[1] + ".pyz"))
+    print("dead")
+except OSError:
+    print("alive")
 """
 _LAUNCH = _DIGEST + _GUARD + """\
 import shutil
 acquire()
 tag = sys.argv[2]
-live = path(tag + ".live")
-tmp = path(tag + ".pyz")
-file = opened(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
+live = path("run-" + tag + ".live")
+tmp = path("run-" + tag + ".pyz")
+# Create the live marker before the runtime copy so concurrent cleanup cannot remove tmp first.
+os.close(opened(live, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+file = None
 try:
+    file = opened(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL)
     with os.fdopen(file, "w+b", closefd=not posix) as dest, os.fdopen(opened(target), "rb") as source:
         shutil.copyfileobj(source, dest)
         dest.seek(0)
         if digest(dest) != expected:
             raise SystemExit(1)
-    os.close(opened(live, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
     def stopped():
         try:
             os.stat(live, dir_fd=fd, follow_symlinks=False)
@@ -189,7 +224,7 @@ try:
     from hyperade_node_agent.__main__ import main
     main(stop_requested=stopped)
 finally:
-    if posix:
+    if posix and file is not None:
         os.close(file)
     discard(live)
     discard(tmp)
@@ -417,18 +452,27 @@ class SshNodeManager:
         argv = self._argv(spec, options, accept)
         with self.hub.lock:
             self._live(link)
-            try:
-                # The shared launcher assigns suspended children to _winjob on Windows
-                # and creates an owned process group on POSIX.
-                child = start_process_group(
-                    subprocess.Popen, [*argv, *command], hide_window=True,
-                    stdin=subprocess.PIPE if command or capture else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE if command or capture else subprocess.DEVNULL,
-                    stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
-                    env={k: v for k, v in os.environ.items() if not k.upper().startswith("HYPERADE_")})
-            except OSError:
-                raise _error("ssh_unavailable", 503) from None
-            self._children[child] = link
+        try:
+            # The shared launcher assigns suspended children to _winjob on Windows
+            # and creates an owned process group on POSIX (spawn outside hub.lock).
+            child = start_process_group(
+                subprocess.Popen, [*argv, *command], hide_window=True,
+                stdin=subprocess.PIPE if command or capture else subprocess.DEVNULL,
+                stdout=subprocess.PIPE if command or capture else subprocess.DEVNULL,
+                stderr=subprocess.PIPE if capture else subprocess.DEVNULL,
+                env={k: v for k, v in os.environ.items() if not k.upper().startswith("HYPERADE_")})
+        except OSError:
+            raise _error("ssh_unavailable", 503) from None
+        try:
+            with self.hub.lock:
+                self._live(link)
+                self._children[child] = link
+        except BaseException:
+            terminate_process(child, 1)
+            for pipe in (child.stdin, child.stdout, child.stderr):
+                if pipe is not None:
+                    pipe.close()
+            raise
         try:
             yield child
         finally:
@@ -477,8 +521,9 @@ class SshNodeManager:
         return {"ok": True, "python_version": list(version)}
 
     def _check_forwarding(self, link):
-        # ClearAllForwardings would also erase our own -L. Check the effective
-        # tunnel config without that one forwarding before launching OpenSSH.
+        # ClearAllForwardings would also erase our own -L, and a same-UID writer
+        # to ssh_config already controls ProxyCommand. Check the effective config
+        # before upload/launch and again immediately prior to opening -L.
         config = self._run(link.spec, None, link=link, error="ssh_config_failed")
         if re.search(rb"(?im)^\s*(?:local|remote|dynamic)forward\b", config):
             raise _error("ssh_extra_forwarding", 400)
@@ -521,12 +566,23 @@ class SshNodeManager:
             if link.agent.expires is None or monotonic() < link.agent.expires:
                 try:
                     return self._forward(link)
-                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
-                    # Once published, a disconnect must go through the supervisor
-                    # again. Only a failed attempt to attach needs replacement.
-                    if link.online_since is not None or link.stop.is_set():
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, http.client.HTTPException, AdapterError):
+                    if link.stop.is_set():
                         raise
-            self._retire(link)
+                    if link.agent.expires is None and link.agent.process.poll() is not None:
+                        link.agent.expires = monotonic() + _GRACE
+                        link.channel.close()
+                    if link.agent.expires is None:
+                        raise
+                    if monotonic() < link.agent.expires:
+                        state = self._run(link.spec, _AGENT_ALIVE, link.agent.tag, link.spec["id"],
+                                          link=link, error="ssh_agent_busy")
+                        if state != b"dead":
+                            raise
+                        link.channel.close()
+                        link.agent = None
+            if link.agent:
+                self._retire(link)
 
         self.probe(spec, accept, _link=link)
         # Even the first upload must match a known host key, as must every retry.
@@ -547,6 +603,7 @@ class SshNodeManager:
         except BaseException:
             link.channel.close()
             raise
+        self._check_forwarding(link)
         self._forward(link)
 
     def _forward(self, link):
@@ -596,6 +653,7 @@ class SshNodeManager:
         finally:
             timer.cancel()
             client.timeout = timeout
+            client.close_idle()
         if monotonic() >= deadline or client.stopped.is_set() or tunnel.poll() is not None:
             raise _error("ssh_forward_failed")
 
@@ -604,13 +662,15 @@ class SshNodeManager:
         self._authenticate(link, client, tunnel)
         with self.hub.lock:
             self._live(link)
+            pending = ()
+            if self.hub.store is not None:
+                with self.hub.store.transaction() as db:
+                    pending = tasks.pending(db, node_id)
             if not link.saved:
                 self._save(adding=link)
                 link.saved = True
             self.hub.remote[node_id] = client
-            if self.hub.store is not None:
-                with self.hub.store.transaction() as db:
-                    pending = tasks.pending(db, node_id)
+            if pending:
                 self.hub._start_reconciliation(pending)
             client.pump = Thread(target=self.hub._pump, args=(node_id, client.events, client), daemon=True)
             client.pump.start()
@@ -638,19 +698,28 @@ class SshNodeManager:
                     return
                 except AdapterError as exc:
                     error = (exc.code, exc.status)
-                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, http.client.HTTPException):
                     error = ("ssh_connect_failed", 502)
                 # A failed -L alone should not close a healthy agent's stdin.
                 if link.agent and link.agent.expires is None and link.agent.process.poll() is not None:
                     link.agent.expires = monotonic() + _GRACE
                     link.channel.close()
+                failed_initial = False
                 with self.hub.lock:
                     if link.stop.is_set():
                         return
                     link.error = error
                     if not link.saved:
-                        return
-                    link.ready.set()
+                        failed_initial = True
+                    else:
+                        link.ready.set()
+                if failed_initial:
+                    if link.agent:
+                        try:
+                            self._retire(link)
+                        except (AdapterError, OSError, http.client.HTTPException):
+                            pass
+                    return
                 accept = False
                 if link.online_since is not None and monotonic() - link.online_since > _BACKOFF[-1]:
                     attempt = 0

@@ -451,8 +451,8 @@ class Handler(BaseHTTPRequestHandler):
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if tunnel:
-                if (path in _SETUP_ROUTES or path.startswith((SSH_ROOT, "/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
-                                                             "/api/onboarding/cloudflare"))):
+                if (ssh or path in _SETUP_ROUTES or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
+                                                                     "/api/onboarding/cloudflare"))):
                     return self._deny(403, "local_setup_only")
                 if (path == "/api/browser/ticket" or path.startswith("/api/ephemeral/")
                         or path in REVERSE_ROUTES or path == INVITE):
