@@ -176,8 +176,10 @@ def _migrate_artifact_streams(db):
                 src, channel = blk.get("text"), blk.get("kind")
             if isinstance(src, str) and src:
                 skey = (*tkey, turn, channel)
-                had = any(s[:3] == tkey and s[4] == channel and (s[3] in (turn, "") or not turn) for s in after_att)
-                if kind == "turn.delta" and (prev := att_echo.pop(skey, None)) and src.startswith(prev[0]):
+                match = lambda s: s[:3] == tkey and s[4] == channel and (s[3] in (turn, "") or not turn)
+                had = any(match(s) for s in after_att)
+                prev = next((att_echo.pop(s) for s in list(att_echo) if match(s)), None)
+                if kind == "turn.delta" and prev is not None and src.startswith(prev[0]):
                     had = prev[1]
                 cleaned = artifacts.strip_legacy_tail(src) if had else src
                 if cleaned != src:
@@ -187,7 +189,7 @@ def _migrate_artifact_streams(db):
                 if cleaned.endswith("[attachment]"):
                     after_att.add(skey)
                 else:
-                    after_att = {s for s in after_att if not (s[:3] == tkey and s[4] == channel and (s[3] in (turn, "") or not turn))}
+                    after_att = {s for s in after_att if not match(s)}
         if payload != orig_payload:
             event["payload"] = payload
             db.execute("UPDATE events SET payload_json=? WHERE seq=?",

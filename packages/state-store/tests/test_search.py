@@ -162,10 +162,15 @@ class SearchTests(unittest.TestCase):
                 (3, "turn.delta", grant + " done"),
                 (4, "turn.delta", " keep [attachment]"),
                 (5, "turn.delta", "hello"),
+                (6, "turn.delta", "late [attachment]"),
+                (7, "turn.block", grant + " ok"),
+                (8, "turn.delta", grant + " ok"),
             ]
             for seq, kind, text in rows:
                 data = dict(block=dict(kind="text", text=text)) if kind == "turn.block" else dict(delta=text)
-                event = dict(key, type=kind, payload=dict(turn_id="r", **data))
+                tid = "r" if seq <= 5 else ("" if seq in (6, 7) else "r2")
+                payload = dict(turn_id=tid, **data) if tid else data
+                event = dict(key, type=kind, payload=payload)
                 db.execute("INSERT INTO events(seq, ts, type, payload_json) VALUES (?,0,?,?)", (seq, kind, json.dumps(event)))
                 db.execute("INSERT INTO search_fragments VALUES (1,'r',?,?,?)", (kind, text, seq))
         with db:
