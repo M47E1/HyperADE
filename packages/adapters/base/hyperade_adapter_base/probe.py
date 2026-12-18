@@ -17,6 +17,12 @@ READY = "ready"
 ERROR = "error"
 MISSING = "not_installed"
 VERSION_ONLY = "程序可启动（未提供登录态检测，将在首次使用时确认）"
+PROBE_ERRORS = {
+    "timeout": "CLI 检测超时，请稍后重试。",
+    "nonzero_exit": "CLI 检查命令返回了非零退出码。",
+    "unsafe_permissions": "程序路径或执行权限未通过安全检查。",
+    "probe_failed": "无法启动 CLI 或完成握手。",
+}
 _STOP = ContextVar("probe_stop", default=())
 
 
@@ -81,6 +87,18 @@ def missing(aid, started):
     return receipt(aid, started, MISSING, "未找到可执行程序")
 
 
+def probe_error(aid, started, exc=None, *, code="probe_failed"):
+    """Classify at the failure site; never include exception text or child output."""
+    if (isinstance(exc, (TimeoutError, FutureTimeout, subprocess.TimeoutExpired))
+            or getattr(exc, "code", None) == "timed_out"):
+        code = "timeout"
+    elif isinstance(exc, PermissionError):
+        code = "unsafe_permissions"
+    elif isinstance(exc, subprocess.CalledProcessError):
+        code = "nonzero_exit"
+    return dict(receipt(aid, started, ERROR, PROBE_ERRORS[code]), reason_code=code)
+
+
 def login_required(value):
     if isinstance(value, dict):
         if value.get("authenticated") is False or any(value.get(k) is True for k in
@@ -131,9 +149,9 @@ def probe_version(aid, argv, timeout, **kwargs):
         code, _ = run_check([*argv, "--version"], timeout, **kwargs)
         if code == 0:
             return receipt(aid, started, READY, VERSION_ONLY)
-    except Exception:
-        pass
-    return receipt(aid, started, ERROR, "CLI 版本检查失败或超时")
+    except Exception as exc:
+        return probe_error(aid, started, exc)
+    return probe_error(aid, started, code="nonzero_exit")
 
 
 def probe_rpc(aid, label, exe, open_rpc, method, timeout):
@@ -148,12 +166,12 @@ def probe_rpc(aid, label, exe, open_rpc, method, timeout):
         rpc.start()
         if isinstance(rpc.call(method), dict):
             return receipt(aid, started, READY, f"{label} 已握手就绪（未检测登录状态）")
-    except (OSError, TimeoutError, ValueError, AdapterError):
-        pass
+    except (OSError, FutureTimeout, subprocess.TimeoutExpired, ValueError, AdapterError) as exc:
+        return probe_error(aid, started, exc)
     finally:
         if rpc is not None:
             rpc.close()
-    return receipt(aid, started, ERROR, f"{label} 握手失败或超时")
+    return probe_error(aid, started)
 
 
 def probe_auth_status(aid, argv, timeout, **kwargs):
@@ -176,6 +194,6 @@ def probe_auth_status(aid, argv, timeout, **kwargs):
             code, _ = run_check([*argv, "--version"], started + timeout - monotonic(), **kwargs)
             if code == 0:
                 return receipt(aid, started, READY, VERSION_ONLY)
-    except Exception:
-        pass
-    return receipt(aid, started, ERROR, "Claude Code 检查失败或超时")
+    except Exception as exc:
+        return probe_error(aid, started, exc)
+    return probe_error(aid, started, code="nonzero_exit" if code else "probe_failed")

@@ -65,8 +65,10 @@ _CLIP_DELETE = re.compile(CLIPS + r"/[0-9a-f]{32}")
 _INBOX_RESOLVE = re.compile(r"/api/inbox/([A-Za-z0-9_-]{1,128})/resolve")
 UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
+_FIREWALL = "/api/setup/firewall"
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
+    _FIREWALL: "GET",
     "/api/setup/custom-acp": "POST", "/api/setup/ext-dirs": "POST",
     "/api/mesh/host-node": "GET", "/api/mesh/host-node/enable": "POST",
     "/api/mesh/host-node/code": "POST", "/api/mesh/host-node/disable": "POST",
@@ -608,6 +610,8 @@ class Handler(BaseHTTPRequestHandler):
                         return self._deny(401, "invalid_ticket")
                     return self._send((302, {"Location": "/", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                              "Set-Cookie": f"{COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/"}, b""))
+            if path == _FIREWALL and (not self._primary_local(peer) or self._one("Authorization") is not None):
+                return self._deny(403, "local_setup_only")
             if path in _HANDOFF and (hub.demo_mode or self._one("Authorization", "").lower().startswith("bearer ")):
                 return self._deny(403, "forbidden")
             if ((path == APPROVALS_PREFIX or path.startswith(APPROVALS_PREFIX + "/")
@@ -796,6 +800,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET":
                 if path == "/api/onboarding/cloudflare":
                     result = hub.cloudflare_state()
+                elif path == _FIREWALL:
+                    result = hub.setup_firewall(epoch)
                 else:
                     result = hub.setup_state() if path == "/api/setup/state" else hub.host_node_state()
             else:

@@ -7,6 +7,7 @@ export type Diagnostic = {
   id: string; display_name: string; group: 'core' | 'optional' | 'custom';
   status: ProbeStatus;
   executable_found: boolean; hint: string; install_cmd: string; login_cmd: string;
+  reason_code?: string; reason_text?: string;
   executable_path?: string; probe_latency_ms?: number; probed_at?: string;
 };
 type CustomAcp = { id: string; display_name: string; command: string };
@@ -73,6 +74,18 @@ export function parseAcpCommand(raw: string) {
     throw new Error(t('shellSyntax'));
   }
   return { command, args };
+}
+
+const diagnosticMessages = new Map<string, Key>([
+  ['not_in_path', 'cliNotFound'], ['path_unavailable', 'cliPathUnavailable'],
+  ['unsafe_permissions', 'cliUnsafe'], ['shim_skipped', 'cliShimSkipped'],
+  ['adapter_unavailable', 'cliAdapterUnavailable'], ['timeout', 'cliTimeout'],
+  ['nonzero_exit', 'cliNonzeroExit'], ['probe_failed', 'cliProbeFailed'],
+]);
+
+export function diagnosticReason(item: Diagnostic) {
+  const key = item.reason_code && diagnosticMessages.get(item.reason_code);
+  return (key && lookup(key)) || item.reason_text || item.hint;
 }
 
 const setupMessages = new Map<string, Key>([

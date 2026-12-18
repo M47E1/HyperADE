@@ -37,8 +37,13 @@ def local_executable_path(raw):
         return None
 
 
-def plain_executable(raw, *, allow_links=False):
+def plain_executable(raw, *, allow_links=False, rejected=None):
     """Check a local executable. Only automatic discovery opts into POSIX links."""
+    def unsafe():
+        if rejected is not None:
+            rejected.add("unsafe_permissions")
+        return None
+
     if (path := local_executable_path(raw)) is None:
         return None
     try:
@@ -46,12 +51,14 @@ def plain_executable(raw, *, allow_links=False):
         for item in (*reversed(target.parents), target):
             info = item.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                return None
+                return unsafe()
             if os.name != "nt" and info.st_mode & stat.S_IWOTH and (
                 item == target or not info.st_mode & stat.S_ISVTX
             ):
-                return None
-        return str(path) if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) else None
+                return unsafe()
+        return str(path) if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) else unsafe()
+    except PermissionError:
+        return unsafe()
     except OSError:
         return None
 
@@ -67,7 +74,7 @@ def require_launch_executable(cached, explicit, message, *, code="offline"):
     return exe
 
 
-def cli_fallbacks(name):
+def cli_fallbacks(name, *, rejected=None):
     """Return OS-specific candidates in preference order."""
     home = Path.home()
     if os.name != "nt":
@@ -82,7 +89,7 @@ def cli_fallbacks(name):
     if name == "codex":
         versions = []
         for p in (local / "OpenAI/Codex/bin").glob("*/codex.exe") if local.is_absolute() else ():
-            if plain_executable(p):
+            if plain_executable(p, rejected=rejected):
                 try:
                     versions.append((p.parent.stat().st_mtime_ns, p.parent.name, p))
                 except OSError:
@@ -96,15 +103,23 @@ def cli_fallbacks(name):
     return [*npm, user_bin]
 
 
-def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=()):
+def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=(), rejected=None):
+    """Resolve as usual; diagnostics may collect rejection codes, never candidate paths."""
     if explicit is not None:
-        return plain_executable(explicit)
+        return plain_executable(explicit, rejected=rejected)
     if os.name != "nt":
         for entry in os.get_exec_path():
-            if os.path.isabs(entry) and (candidate := shutil.which(name, path=entry)):
-                if executable := plain_executable(candidate, allow_links=True):
+            if not os.path.isabs(entry):
+                continue
+            if candidate := shutil.which(name, path=entry):
+                if executable := plain_executable(candidate, allow_links=True, rejected=rejected):
                     return executable
-        return next((p for item in fallback_paths if (p := plain_executable(item, allow_links=True))), None)
+            elif rejected is not None and os.path.isfile(os.path.join(entry, name)):
+                rejected.add("unsafe_permissions")
+        for item in fallback_paths:
+            if executable := plain_executable(item, allow_links=True, rejected=rejected):
+                return executable
+        return None
     extensions = (os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
     suffixes = windows_suffixes or [ext for ext in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", ext)]
     suffix = Path(name).suffix
@@ -114,19 +129,24 @@ def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=()):
     for entry in os.get_exec_path():
         # Do not auto-probe VS Code's Copilot launcher as a standalone ACP CLI.
         if name.lower() == "copilot" and Path(entry).name.lower() == "copilot-shim":
+            if rejected is not None:
+                rejected.add("shim_skipped")
             continue
         if (Path(entry).is_absolute() and os.path.isdir(entry)
                 and os.path.normcase(os.path.realpath(entry)) != cwd):
             for suffix in suffixes:
                 candidate = os.path.join(entry, name + suffix)
-                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                    return candidate
-    return next((p for item in fallback_paths if (p := plain_executable(item))), None)
+                if os.path.isfile(candidate):
+                    if os.access(candidate, os.X_OK):
+                        return candidate
+                    if rejected is not None:
+                        rejected.add("unsafe_permissions")
+    return next((p for item in fallback_paths if (p := plain_executable(item, rejected=rejected))), None)
 
 
-def discover_cli(name, explicit=None, *, windows_suffixes=None):
-    return find_cli(name, explicit, windows_suffixes=windows_suffixes,
-                    fallback_paths=cli_fallbacks(name) if explicit is None else ())
+def discover_cli(name, explicit=None, *, windows_suffixes=None, rejected=None):
+    return find_cli(name, explicit, windows_suffixes=windows_suffixes, rejected=rejected,
+                    fallback_paths=cli_fallbacks(name, rejected=rejected) if explicit is None else ())
 
 
 def prepare_cli_change(name, current, explicit, before_apply, *, windows_suffixes=None):

@@ -8,7 +8,7 @@ import { RefreshButton } from '../RefreshButton';
 import { mutateTheme, refreshExtensions, refreshMesh, useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';
 import { Notice } from '../ui';
-import { changeAcp, changeExtDir, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';
+import { changeAcp, changeExtDir, diagnosticReason, parseAcpCommand, readSetup, rescanSetup, setupError } from './setupApi';
 import type { Diagnostic, SetupState } from './setupApi';
 
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
@@ -74,7 +74,7 @@ function DescriptionEditor({ ready, epoch, target, descriptions }: {
 }
 
 export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boolean; section: 'agents' | 'extensions' }) {
-  const [manage, setManage] = useState(false);
+  const [manage, setManage] = useState<{ initialAdapter?: string }>();
   const local = useStore(s => s.nodes.find(n => n.transport === 'loopback'));
   const [state, setState] = useState<SetupState>();
   const [busy, setBusy] = useState(false);
@@ -124,8 +124,10 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
   const others = (state?.diagnostics ?? []).filter(item => !item.executable_found && item.status !== 'ready');
   const renderDiagnostic = (item: Diagnostic) => <div class="setup-agent-row row spread wrap" key={item.id}>
     <div><strong>{item.display_name}</strong> <span class={'badge ' + (item.status === 'ready' ? 'good' : '')}>{t(probeLabel[item.status] ?? 'checking')}</span>
-      {item.status !== 'ready' && <small class="muted"> · {item.hint}</small>}</div>
+      {item.status !== 'ready' && <small class="muted"> · {diagnosticReason(item)}</small>}</div>
     <div class="row wrap">
+      {item.group !== 'custom' && (item.status === 'not_installed' || item.status === 'error') &&
+        <button type="button" disabled={!ready || busy} onClick={() => setManage({ initialAdapter: item.id })}>{t('manualCliPath')}</button>}
       {item.status === 'not_installed' && item.install_cmd && <button type="button" onClick={() => void copyCommand(item.install_cmd)}>{t('copyInstall')}</button>}
       {item.login_cmd && item.executable_found && <button type="button" onClick={() => void copyCommand(item.login_cmd)}>{t('copyLogin')}</button>}
     </div>
@@ -136,7 +138,7 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
     <section class="panel stack">
       <header class="row spread wrap">
         <h2>{t('setupAgents')}</h2>
-        <button type="button" disabled={!ready} onClick={() => setManage(true)}>{t('managePaths')}</button>
+        <button type="button" disabled={!ready} onClick={() => setManage({})}>{t('managePaths')}</button>
         <RefreshButton disabled={!ready || busy || loading} onClick={() => void run(async () => {
           const next = await rescanSetup();
           if (state) setState({ ...state, diagnostics: next.diagnostics });
@@ -155,7 +157,8 @@ export function SetupPanel({ ready, demo, section }: { ready: boolean; demo: boo
         {others.map(renderDiagnostic)}
       </details>}
     </section>
-    {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} close={() => { setManage(false); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
+    {manage && <Suspense fallback={null}><AgentManagerModal nodeId={local?.id ?? 'local'} initialAdapter={manage.initialAdapter}
+      close={() => { setManage(undefined); void readSetup().then(setState).catch(() => {}); }}/></Suspense>}
     <AgentDescriptions ready={ready}/>
     <section class="panel stack">
       <h2>{t('customAcp')}</h2>

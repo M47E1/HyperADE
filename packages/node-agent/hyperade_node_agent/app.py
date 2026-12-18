@@ -401,9 +401,12 @@ class NodeApp(AgentManagement):
             retired = self._retired.copy()
             adapters = {aid: a for aid, a in self._adapters.items() if aid not in retired}
             metadata = deepcopy(self._health)
-        rows = diagnostics(adapters, self._custom_acp if custom_acp is None else custom_acp, metadata)
+            paths = getattr(self, "_adapter_paths", {}).copy()
+        rows = diagnostics(adapters, self._custom_acp if custom_acp is None else custom_acp, metadata, adapter_paths=paths)
         for row in rows:
             if row["id"] in retired:
+                row.pop("reason_code", None)
+                row.pop("reason_text", None)
                 row.update(status="error", hint="此 ID 仍为旧会话保留；请另用一个 ID 或稍后重启。")
         return rows
 

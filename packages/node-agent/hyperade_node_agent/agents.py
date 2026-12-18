@@ -5,7 +5,9 @@ from time import monotonic
 
 from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
 from hyperade_adapter_base.discovery import local_executable_path, plain_executable
-from hyperade_adapter_base.probe import ERROR, MISSING, acquire_probe_lock, missing, probe_cancelled, receipt, stop_probe_on
+from hyperade_adapter_base.probe import (
+    ERROR, MISSING, PROBE_ERRORS, acquire_probe_lock, missing, probe_cancelled, probe_error, receipt, stop_probe_on,
+)
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_protocol import decode_json, encode_json, validate_adapter_id
 from hyperade_protocol.acp import validate_custom_acp
@@ -75,7 +77,7 @@ class AgentManagement:
                 for aid, row in self._health.items():
                     if aid in self._retired or not _has_probe(self._adapters[aid]):
                         continue
-                    for key in ("probe_message", "probe_latency_ms", "probed_at"):
+                    for key in ("probe_message", "probe_latency_ms", "probed_at", "reason_code"):
                         row.pop(key, None)
                     row["probe_status"] = "unverified" if row["online"] else "not_installed"
             self._probe_generation += 1
@@ -138,8 +140,8 @@ class AgentManagement:
                     result = adapter.probe(timeout=timeout)
             else:
                 result = receipt(aid, started, ERROR, "该适配器不支持握手检测")
-        except Exception:
-            result = receipt(aid, started, ERROR, "程序启动或握手失败")
+        except Exception as exc:
+            result = probe_error(aid, started, exc)
         if supported:
             self._record_probe(aid, adapter, result, generation)
         return result
@@ -149,9 +151,14 @@ class AgentManagement:
             if (self._closed.is_set() or aid in self._retired or self._adapters.get(aid) is not adapter
                     or (generation is not None and generation != self._probe_generation)):
                 return
-            self._health[aid].update(probe_status=result["probe_status"], probe_message=result["message"],
-                                     probe_latency_ms=result["latency_ms"], probed_at=result["checked_at"],
-                                     online=result["probe_status"] != MISSING)
+            row = self._health[aid]
+            row.pop("reason_code", None)
+            code = result.get("reason_code")
+            if isinstance(code, str) and code in PROBE_ERRORS:
+                row["reason_code"] = code
+            row.update(probe_status=result["probe_status"], probe_message=result["message"],
+                       probe_latency_ms=result["latency_ms"], probed_at=result["checked_at"],
+                       online=result["probe_status"] != MISSING)
         self._agents_changed()
 
     def set_adapter_path(self, adapter_id, path):

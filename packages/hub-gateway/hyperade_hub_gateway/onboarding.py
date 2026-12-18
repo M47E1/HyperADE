@@ -10,6 +10,7 @@ from threading import Event, RLock
 
 from hyperade_adapter_base import AdapterError
 from hyperade_mesh_auth import parse_public_key
+from hyperade_ops_dx.firewall import probe_firewall
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.listeners import start_listener, stop_listener, tailnet_ipv4
 from hyperade_qr import public_https_qr
@@ -189,6 +190,20 @@ class SetupOnboarding:
                     "host_node": deepcopy(self._setup["host_node"]),
                     "mobile_tailscale": deepcopy(self._setup["mobile_tailscale"]),
                     **({"error": self._setup_error} if self._setup_error else {})}
+
+    def setup_firewall(self, epoch):
+        def check_mode():
+            if self.demo_mode or self.mode_epoch() != epoch:
+                raise AdapterError(403, "local_setup_only", "Firewall checks require live mode")
+            self._live_setup()
+
+        with self._setup_lock:
+            check_mode()
+            ports = self.port, self._setup["host_node"]["port"]
+        result = probe_firewall(ports)
+        with self._setup_lock:
+            check_mode()
+            return result
 
     def _rescan(self):
         if not isinstance(self.local, EmbeddedNode):

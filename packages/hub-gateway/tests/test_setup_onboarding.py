@@ -4,8 +4,9 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -247,6 +248,63 @@ class SetupOnboardingTests(unittest.TestCase):
                 ("GET", "/api/mesh/host-node"), ("POST", "/api/onboarding/mobile-access"),
             ):
                 self.assertEqual(request(port, method, path, {} if method == "POST" else None)[0], 409)
+
+    def firewall_hub(self):
+        # An unpaired hub needs no stored mesh identity. Keep real loopback auth.
+        with patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError):
+            return self.hub(app=False)
+
+    def test_firewall_only_for_live_loopback_owner(self):
+        hub = self.firewall_hub()
+        path = "/api/setup/firewall"
+        result = {"supported": True, "status": "missing", "detail": "fixture", "hint": "fixture"}
+        with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as srv, \
+                patch("hyperade_hub_gateway.onboarding.probe_firewall", return_value=result) as probe:
+            port = srv.server_port
+            self.assertEqual(request(port, "GET", path, auth=False)[0], 401)
+            self.assertEqual(request(port, "HEAD", path)[0], 405)
+            self.assertEqual(request(port, "POST", path)[0], 405)
+            self.assertEqual(request(port, "GET", path + "?port=80")[0], 400)
+            self.assertEqual(request(port, "GET", path, headers={"X-Forwarded-For": IP})[0], 403)
+            for auth in (False, True):
+                self.assertEqual(request(port, "GET", path, headers={"Authorization": "Bearer fixture"}, auth=auth)[0], 403)
+            with patch.object(Handler, "_ingress", return_value=ip_address(IP)):
+                self.assertEqual(request(port, "GET", path)[0], 403)
+            with running(srv.tunnel_listener(0, "hub.example.test", Mock())) as tunnel:
+                self.assertEqual(request(tunnel.server_port, "GET", path, headers={"Host": "hub.example.test"})[0], 403)
+            probe.assert_not_called()
+            status, _, raw = request(port, "GET", path)
+            self.assertEqual((status, json.loads(raw)), (200, result))
+            probe.assert_called_once_with((port, 18090))
+            cookie = "hyperade_session=" + srv.browser.claim(srv.browser.issue())
+            self.assertEqual(request(port, "GET", path, auth=False, headers={"Cookie": cookie})[0], 200)
+            probe.reset_mock()
+            hub.toggle_demo(True)
+            self.assertEqual(request(port, "GET", path)[0], 403)
+            probe.assert_not_called()
+
+    def test_firewall_releases_setup_lock_and_discards_result_on_mode_change(self):
+        hub = self.firewall_hub()
+        entered, release = Event(), Event()
+
+        def slow_probe(ports):
+            entered.set()
+            release.wait(3)
+            return {"detail": "stale"}
+
+        with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as srv, ThreadPoolExecutor(1) as pool, \
+                patch("hyperade_hub_gateway.onboarding.probe_firewall", slow_probe):
+            pending = pool.submit(request, srv.server_port, "GET", "/api/setup/firewall")
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertTrue(hub._setup_lock.acquire(timeout=0.5))
+                hub._setup_lock.release()
+                hub.toggle_demo(True)
+            finally:
+                release.set()
+            status, _, raw = pending.result(timeout=2)
+            self.assertEqual(status, 403)
+            self.assertNotIn(b"stale", raw)
 
     def test_host_ipv4_code_expiry_disable_and_gateway_close(self):
         hub = self.hub()

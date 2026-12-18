@@ -12,7 +12,7 @@ from uuid import uuid4
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
 from hyperade_adapter_base.blocks import TurnBlocks, output_text
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, plain_executable
-from hyperade_adapter_base.probe import ERROR, LOGIN, READY, login_required, missing, receipt, stop_probe_on
+from hyperade_adapter_base.probe import LOGIN, READY, login_required, missing, probe_error, receipt, stop_probe_on
 from hyperade_adapter_base.local import LocalThreads, adapter_data, approval_choice, thread_page, thread_summary
 from hyperade_adapter_base.media import IMAGE_BUDGET, prompt_images
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
@@ -33,7 +33,7 @@ def _probe_client(aid, client, timeout):
             return receipt(aid, started, READY, "ACP 协议已握手就绪")
     except Exception as exc:
         if getattr(exc, "code", "") != "auth_required" and not login_required(getattr(exc, "message", "")):
-            return receipt(aid, started, ERROR, "ACP 握手失败或超时")
+            return probe_error(aid, started, exc)
     return receipt(aid, started, LOGIN, "ACP 尚未登录，请先在目标节点登录")
 
 

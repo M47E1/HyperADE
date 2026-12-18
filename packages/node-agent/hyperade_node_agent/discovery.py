@@ -3,9 +3,10 @@
 import logging
 import os
 from importlib import import_module
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from hyperade_adapter_base.discovery import discover_cli as find_cli
+from hyperade_adapter_base.probe import PROBE_ERRORS
 
 _LOG = logging.getLogger(__name__)
 
@@ -74,53 +75,91 @@ _PROFILES = {
 }
 
 
-def diagnostics(adapters, custom_acp, metadata=None):
+_REASONS = {
+    **PROBE_ERRORS,
+    "not_in_path": "在 PATH 和常用安装目录中未找到 CLI。",
+    "path_unavailable": "指定的可执行文件不可用，请检查路径。",
+    "shim_skipped": "已跳过 VS Code 的启动器，未找到独立的 Copilot CLI。",
+    "adapter_unavailable": "已找到程序，但适配器未加载。请重新检测。",
+}
+
+
+def _locate(aid, command, explicit):
+    """Explain a missing or offline adapter without launching the CLI."""
+    rejected = set()
+    if Path(command).is_absolute():
+        explicit = command
+    try:
+        if aid == "dsh" and explicit is None:
+            from hyperade_adapter_dsh import _discover
+            argv, _ = _discover(None)
+            found = bool(argv and os.path.isfile(argv[0]))
+        else:
+            suffixes = (".exe", ".cmd", ".ps1") if aid == "claude-code" else (
+                (".exe", ".cmd", ".bat", ".ps1") if aid not in ("agy-acp", "codex") else None)
+            found = bool(find_cli(command, explicit, windows_suffixes=suffixes, rejected=rejected))
+    except PermissionError:
+        return False, "unsafe_permissions"
+    except (OSError, ImportError, ValueError):
+        return False, "probe_failed"
+    if found:
+        return True, None
+    for code in ("unsafe_permissions", "shim_skipped"):
+        if code in rejected:
+            return False, code
+    return False, "path_unavailable" if explicit is not None else "not_in_path"
+
+
+def diagnostics(adapters, custom_acp, metadata=None, *, adapter_paths=None):
     profiles = dict(_PROFILES)
     for aid, row in acp_presets(custom_acp).items():
         profiles.setdefault(aid, (row["display_name"], row["command"], "", ""))
     result = []
     for aid, (label, command, install, login) in profiles.items():
         adapter, health = adapters.get(aid), {}
+        reason = None
         try:
             if adapter is not None:
                 health = adapter.health()
         except Exception:
-            pass  # Never surface raw CLI output or paths.
-        try:
-            if adapter is not None:
-                found = bool(health.get("online"))
-            elif aid == "dsh":
-                from hyperade_adapter_dsh import _discover
-                argv, _ = _discover(None)
-                found = bool(argv and os.path.isfile(argv[0]))
-            elif Path(command).is_absolute():
-                found = bool(find_cli(command, command))
-            else:
-                suffixes = (".exe", ".cmd", ".ps1") if aid == "claude-code" else (
-                    (".exe", ".cmd", ".bat", ".ps1") if aid not in ("agy-acp", "codex") else None)
-                found = bool(find_cli(command, windows_suffixes=suffixes))
-        except (OSError, ImportError, ValueError):
-            found = False
-        found = found or bool(health.get("online"))
+            reason = "probe_failed"
+        found = bool(health.get("online"))
+        if not found and not reason:
+            located, reason = _locate(aid, command, (adapter_paths or {}).get(aid))
+            # A fresh lookup must not promote an attached but offline adapter.
+            found = adapter is None and located
+            if located and not found:
+                reason = "adapter_unavailable"
         probe = (metadata or {}).get(aid, {})
         status = probe.get("probe_status")
-        if status in ("ready", "needs_login", "error", "not_installed", "unverified") and (found or status == "not_installed"):
-            hint = probe.get("probe_message") or ("等待握手检测" if status == "unverified" else "未找到可执行程序")
-        elif found and (health.get("needs_login") is True or health.get("authenticated") is False):
-            status, hint = "needs_login", "该 CLI 报告尚未登录。登录后重新检测。"
-        elif health.get("online"):
-            status, hint = "unverified", "已找到程序，等待握手检测。"
-        elif found:
-            status, hint = "error", "已找到程序，但适配器未加载。请重新检测。"
-        else:
-            status, hint = "not_installed", "未找到可执行程序。请安装并确保本机可以找到它。"
+        hint = probe.get("probe_message") or "等待握手检测"
+        if not found or status == "not_installed":
+            status, reason = "not_installed", reason or "path_unavailable"
+        elif status == "error":
+            code = probe.get("reason_code")
+            reason = code if isinstance(code, str) and code in PROBE_ERRORS else "probe_failed"
+        elif status not in ("ready", "needs_login", "unverified"):
+            if health.get("needs_login") is True or health.get("authenticated") is False:
+                status, hint = "needs_login", "该 CLI 报告尚未登录。登录后重新检测。"
+            elif health.get("online"):
+                status, hint = "unverified", "已找到程序，等待握手检测。"
+            else:
+                status, reason = "error", "adapter_unavailable"
+        if reason:
+            hint = _REASONS[reason]
         if aid == "kimi-code" and found:
             hint += " 登录时运行 kimi，再输入 /login。"
         group = "core" if aid in tuple(_PROFILES)[:3] else "optional" if aid in _PROFILES else "custom"
         argv = getattr(adapter, "argv", ())
         exe = getattr(adapter, "exe", None) or health.get("cli_path") or (argv[0] if argv else None)
-        result.append(dict(id=aid, display_name=label, group=group, status=status, executable_found=found,
-                           hint=hint, install_cmd=install, login_cmd=login,
-                           **({"executable_path": Path(exe).name} if found and isinstance(exe, str) and aid in _PROFILES else {}),
-                           **{k: probe[k] for k in ("probe_message", "probe_latency_ms", "probed_at") if k in probe}))
+        row = dict(id=aid, display_name=label, group=group, status=status, executable_found=found,
+                   hint=hint, install_cmd=install, login_cmd=login)
+        if reason:
+            row.update(reason_code=reason, reason_text=_REASONS[reason])
+        if found and isinstance(exe, str) and aid in _PROFILES:
+            row["executable_path"] = PureWindowsPath(exe).name
+        if "probe_message" in probe:
+            row["probe_message"] = _REASONS[reason] if reason else probe["probe_message"]
+        row.update({k: probe[k] for k in ("probe_latency_ms", "probed_at") if k in probe})
+        result.append(row)
     return result

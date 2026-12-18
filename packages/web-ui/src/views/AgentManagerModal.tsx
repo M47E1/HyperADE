@@ -5,14 +5,18 @@ import { pickExecutable } from '../nativePicker';
 import { refreshMesh, useStore } from '../state';
 import { probeLabel } from '../types';
 import { Modal, Notice } from '../ui';
-import { changeAgentPath, changeNodeAcp, probeAgent, readAgentSetup, rescanNode, setupError } from './setupApi';
+import { changeAgentPath, changeNodeAcp, diagnosticReason, probeAgent, readAgentSetup, rescanNode, setupError } from './setupApi';
 import type { AgentSetup } from './setupApi';
 
-export default function AgentManagerModal({ nodeId, close }: { nodeId: string; close: () => void }) {
+const focusPath = (input: HTMLInputElement | null) => input?.focus();
+
+export default function AgentManagerModal({ nodeId, initialAdapter, close }: {
+  nodeId: string; initialAdapter?: string; close: () => void;
+}) {
   const meshNodes = useStore(s => s.nodes);
   const nodes = meshNodes.filter(n => (!n.kind || n.kind === 'host') && (n.online === true || n.transport === 'loopback'));
   const [selected, setSelected] = useState(nodeId);
-  const node = nodes.find(n => n.id === selected) ?? nodes[0];
+  const node = nodes.find(n => n.id === selected) ?? (initialAdapter ? undefined : nodes[0]);
   const [tab, setTab] = useState<'builtin' | 'custom'>('builtin');
   return <Modal title={t('manageAgents')} close={close}>
     <label class="field"><span>{t('targetNode')}</span><select value={node?.id ?? ''} onChange={e => setSelected(e.currentTarget.value)}>
@@ -22,17 +26,20 @@ export default function AgentManagerModal({ nodeId, close }: { nodeId: string; c
       <button type="button" aria-pressed={tab === 'builtin'} onClick={() => setTab('builtin')}>{t('builtin')}</button>
       <button type="button" aria-pressed={tab === 'custom'} onClick={() => setTab('custom')}>{t('customAcp')}</button>
     </div>
-    {node ? <NodeAgents key={node.id} id={node.id} tab={tab} browse={node.transport === 'loopback' && isNative()}/>
+    {node ? <NodeAgents key={node.id} id={node.id} tab={tab} initialAdapter={node.id === nodeId ? initialAdapter : undefined}
+      browse={node.transport === 'loopback' && isNative()}/>
       : <Notice>{t('noOnlineHost')}</Notice>}
   </Modal>;
 }
 
-function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'; browse: boolean }) {
+function NodeAgents({ id, tab, browse, initialAdapter = '' }: {
+  id: string; tab: 'builtin' | 'custom'; browse: boolean; initialAdapter?: string;
+}) {
   const [state, setState] = useState<AgentSetup>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const [edit, setEdit] = useState('');
+  const [edit, setEdit] = useState(initialAdapter);
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
   const [customId, setCustomId] = useState('');
@@ -45,12 +52,14 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
   useEffect(() => {
     const abort = new AbortController();
     void readAgentSetup(id, abort.signal).then(result => {
-      if (!abort.signal.aborted) setState(result);
+      if (abort.signal.aborted) return;
+      setState(result);
+      if (initialAdapter) setPath(result.adapter_paths?.[initialAdapter] ?? '');
     }).catch(e => {
       if (!abort.signal.aborted) setError(setupError(e));
     });
     return () => abort.abort();
-  }, [id]);
+  }, [id, initialAdapter]);
   useEffect(() => {
     if (!pending || busy) return;
     const abort = new AbortController();
@@ -99,7 +108,7 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
           <span class={'badge ' + (row.status === 'ready' ? 'good' : '')}>{t(probeLabel[row.status] ?? 'checking')}</span>
           {row.probe_latency_ms !== undefined && <small>{row.probe_latency_ms}ms</small>}
         </div>
-        <small>{row.hint} {row.executable_path}</small>
+        <small>{diagnosticReason(row)} {row.executable_path}</small>
         <div class="row wrap">
           <button type="button" disabled={busy} onClick={() => void probe(row.id)}>{t('probe')}</button>
           {row.install_cmd && <button type="button" onClick={() => void copy(row.install_cmd)}>{t('copyInstall')}</button>}
@@ -110,7 +119,7 @@ function NodeAgents({ id, tab, browse }: { id: string; tab: 'builtin' | 'custom'
         {edit === row.id && <form class="row wrap" onSubmit={e => {
           e.preventDefault(); void run(async () => { const result = await changeAgentPath(id, row.id, path.trim()); setNotice(result.message); });
         }}>
-          <label class="field"><span>{t('targetPath')}</span><input required value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
+          <label class="field"><span>{t('targetPath')}</span><input ref={focusPath} required value={path} onInput={e => setPath(e.currentTarget.value)}/></label>
           {browse && <button type="button" disabled={busy} onClick={() => void pick(setPath)}>{t('browse')}</button>}
           <button type="submit" disabled={busy || !path.trim()}>{t('save')}</button>
           <button type="button" disabled={busy || !state.adapter_paths?.[row.id]}

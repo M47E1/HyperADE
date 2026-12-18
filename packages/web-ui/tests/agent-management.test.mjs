@@ -51,6 +51,18 @@ test('setup errors prefer the gateway code, not its message, and preserve unmapp
   }
 });
 
+test('diagnostic reasons are localized and older nodes can still supply a hint', async () => {
+  const { diagnosticReason } = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
+  for (const locale of ['en', 'zh-CN']) {
+    await i18n.setLocale(locale);
+    const row = { reason_text: 'safe detail', hint: 'legacy' };
+    assert.match(diagnosticReason({ ...row, reason_code: 'timeout' }), locale === 'en' ? /timed out/ : /超时/);
+    assert.match(diagnosticReason({ ...row, reason_code: 'not_in_path' }), /PATH/);
+    assert.equal(diagnosticReason({ ...row, reason_code: 'new_code' }), row.reason_text);
+    assert.equal(diagnosticReason({ hint: row.hint }), row.hint);
+  }
+});
+
 test('native executable picker only sends the fixed message and handles success and cancellation', async t => {
   const messages = [];
   const saved = globalThis.window;
@@ -77,6 +89,12 @@ test('Agent manager stays lazy and exposes both tabs, a node picker, and test-be
     assert.match(await source('views/' + view + '.tsx'), /lazy\(\(\) => withScope\('modals', import\('\.\/AgentManagerModal'\)\)\)/);
   }
   const modal = await source('views/AgentManagerModal.tsx');
+  const panel = await source('views/SetupPanel.tsx');
+  assert.match(panel, /item\.group !== 'custom'[\s\S]+setManage\(\{ initialAdapter: item\.id \}\)/);
+  assert.match(panel, /<AgentManagerModal[^>]+initialAdapter=\{manage\.initialAdapter\}/);
+  assert.match(modal, /initialAdapter=\{node\.id === nodeId \? initialAdapter : undefined\}/);
+  assert.match(modal, /\[edit, setEdit\] = useState\(initialAdapter\)/);
+  assert.match(modal, /setPath\(result\.adapter_paths\?\.\[initialAdapter\]/);
   for (const [key, label] of Object.entries({ targetNode: '目标节点', builtin: '内置 Agent', customAcp: '自定义 ACP',
     rescan: '重新检测', setPath: '指定程序路径', testAdd: '测试并添加', remove: '移除' })) {
     assert.ok(modal.includes("t('" + key + "')"), key);
@@ -128,7 +146,7 @@ test('Agent polling waits for its request and discards old-node results even if 
     '../state': stub('export const refreshMesh = () => {}, useStore = () => [];'),
     '../types': stub('export const probeLabel = {};'),
     '../ui': stub('export const Modal = () => null, Notice = () => null;'),
-    './setupApi': stub('export const { readAgentSetup } = globalThis.__agentPollFixture; export const changeAgentPath = null, changeNodeAcp = null, probeAgent = null, rescanNode = null, setupError = String;'),
+    './setupApi': stub('export const { readAgentSetup } = globalThis.__agentPollFixture; export const changeAgentPath = null, changeNodeAcp = null, probeAgent = null, rescanNode = null, setupError = String, diagnosticReason = String;'),
   }, source => 'const { setTimeout, clearTimeout } = globalThis.__agentPollFixture;\n'
     + source.replace('function NodeAgents(', 'export function NodeAgents(')));
   function mount(id) {

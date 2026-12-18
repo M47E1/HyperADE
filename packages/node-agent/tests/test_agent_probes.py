@@ -1,5 +1,6 @@
 import json
 import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +13,7 @@ from weakref import WeakValueDictionary
 
 from hyperade_adapter_acp import AcpAdapter, probe_acp_command
 from hyperade_adapter_base import AdapterError
-from hyperade_adapter_base.probe import READY, receipt
+from hyperade_adapter_base.probe import READY, probe_version, receipt
 from hyperade_adapter_agy_acp import AgyAcpAdapter
 from hyperade_adapter_claude_code import ClaudeCodeAdapter
 from hyperade_adapter_codex import CodexAdapter
@@ -45,6 +46,22 @@ class AgentProbeTests(unittest.TestCase):
         adapter.probe = Mock()
         self.assertTrue(_has_probe(adapter))
         self.assertTrue(_has_probe(CodexAdapter.__new__(CodexAdapter)))
+
+    def test_probe_reason_reaches_setup_and_clears_on_recovery(self):
+        adapter = Mock(id="dsh", exe="fixture", health=Mock(return_value={"online": True}))
+        adapter.probe = lambda timeout: probe_version("dsh", ["fixture"], timeout)
+        app = self.management_fixture([adapter])
+        with patch("hyperade_adapter_base.probe.run_check", side_effect=[
+                subprocess.TimeoutExpired("private-command", 1), (2, "private-output"), (0, "ok")]), \
+                patch("hyperade_node_agent.discovery.find_cli", return_value=None):
+            for expected in ("timeout", "nonzero_exit", None):
+                app.probe_adapter("dsh")
+                row = next(r for r in app.setup_state()["diagnostics"] if r["id"] == "dsh")
+                self.assertEqual(row.get("reason_code"), expected)
+                self.assertEqual(bool(row.get("reason_text")), bool(expected))
+                self.assertEqual(row["status"], "error" if expected else "ready")
+                self.assertTrue(row["executable_found"])
+                self.assertNotIn("private-", str(row))
 
     def test_mock_keeps_legacy_health_snapshot_on_attach_and_rescan(self):
         metadata = {"id": "codex", "display_name": "Fixture", "online": True, "capabilities": {"steer": True}}
@@ -96,6 +113,8 @@ class AgentProbeTests(unittest.TestCase):
                             result = adapter.probe(timeout=4.0)
                             self.assertEqual(result["probe_status"], expected, result)
                             self.assertIs(result["online"], expected == "ready")
+                            if mode == "broken" and aid in ("dsh", "claude"):
+                                self.assertEqual(result["reason_code"], "nonzero_exit")
                             self.assertNotIn("fixture-sensitive-output", result["message"])
                             self.assertEqual(adapter.id, result["adapter_id"])
                             if trace:
@@ -119,6 +138,8 @@ class AgentProbeTests(unittest.TestCase):
                 path, _ = cli(root, mode, mode)
                 result = probe_acp_command(path, [], timeout=0.5)
                 self.assertEqual(result["probe_status"], "error")
+                if mode == "slow":
+                    self.assertEqual(result["reason_code"], "timeout")
                 self.assertLess(result["latency_ms"], 4000)
                 self.assertNotIn("fixture-sensitive-output", result["message"])
 

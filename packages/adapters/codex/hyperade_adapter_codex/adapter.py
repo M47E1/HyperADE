@@ -22,7 +22,9 @@ from hyperade_adapter_base import (
 )
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli
 from hyperade_adapter_base.discovery import launch_executable
-from hyperade_adapter_base.probe import ERROR, LOGIN, READY, acquire_probe_lock, check_probe_cancelled, login_required, missing, receipt
+from hyperade_adapter_base.probe import (
+    ERROR, LOGIN, READY, acquire_probe_lock, check_probe_cancelled, login_required, missing, probe_error, receipt,
+)
 from hyperade_adapter_base.media import IMAGE_MIMES, media_descriptor, prompt_with_files
 from hyperade_adapter_base.models import curated_models, model_catalog, model_row
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
@@ -159,7 +161,7 @@ class CodexAdapter:
                 return receipt(self.id, started, READY, "Codex app-server 已握手就绪")
         except Exception as exc:
             if not login_required(getattr(exc, "message", "")):
-                return receipt(self.id, started, ERROR, "Codex app-server 握手失败或超时")
+                return probe_error(self.id, started, exc)
         return receipt(self.id, started, LOGIN, "Codex 尚未登录，请运行 codex login")
 
     def health(self):
