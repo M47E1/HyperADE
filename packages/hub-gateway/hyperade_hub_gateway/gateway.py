@@ -1087,6 +1087,7 @@ class Gateway(SetupOnboarding):
                     self._stop_mobile()
                     self._stop_host()
                     self.ephemeral.enter_demo()
+                    self._reload_extensions()
                 else:
                     self._agent_setup_cancel = Event()
                     self._reload_extensions()

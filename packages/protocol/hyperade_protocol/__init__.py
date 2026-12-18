@@ -6,6 +6,7 @@ from .constants import (
     MAX_BLOCKS_BYTES, MAX_FILE, MAX_TOOL_OUTPUT_BYTES, NODE_KINDS, NODE_TRANSPORTS, ROUTE_PREFIXES, SLOT_NODE_KINDS,
 )
 from .extensions import (
+    CONFIG_FIELD_TYPES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     EXT_ID_PATTERN, EXTENSION_TARGETS, MAX_EXT_TELEMETRY_BYTES, MAX_EXT_TELEMETRY_DEPTH, UI_SLOT_KINDS,
     ExtensionTelemetryOversized, validate_ext_id, validate_ext_telemetry, validate_extension_manifest,
 )
@@ -22,6 +23,7 @@ from .validation import (
 )
 
 __all__ = [
+    "CONFIG_FIELD_TYPES", "MAX_CONFIG_FIELDS", "MAX_CONTEXT_REQ_BYTES", "MAX_CONTEXT_TEXT_BYTES",
     "EXT_ID_PATTERN", "EXTENSION_TARGETS", "MAX_EXT_TELEMETRY_BYTES", "MAX_EXT_TELEMETRY_DEPTH", "UI_SLOT_KINDS",
     "ExtensionTelemetryOversized", "validate_ext_id", "validate_ext_telemetry", "validate_extension_manifest",
     "ADAPTER_IDS", "CHUNK_SIZE", "DEFAULT_ALLOWED_CIDRS", "DEFAULT_ICON", "DEFAULT_LISTEN",

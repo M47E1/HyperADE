@@ -37,7 +37,7 @@ from . import __version__
 from .access import extract_access_jwt
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
 from .ephemeral import COMPUTE_METHODS, COMPUTE_ROUTE, INVITE, REVERSE_ROUTES, WORKER, EphemeralNode
-from .extensions import node_extension_headers
+from .extensions import EXTENSION_DELETE, extension_listing, manage_extension, node_extension_headers
 from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, GIT_ACTION_ROUTE, OUTBOX_DELETE, OUTBOX_NOTIFY,
                       THREAD_EXPORT, WORKTREE_DELETE)
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
@@ -424,6 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             removal = WORKTREE_DELETE.fullmatch(url.path) if self.command == "DELETE" else None
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
+                or EXTENSION_DELETE.fullmatch(self.path)
             ):
                 return self._deny(405, "method_not_allowed")
             if not tunnel and path in REVERSE_ROUTES:
@@ -445,7 +446,7 @@ class Handler(BaseHTTPRequestHandler):
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if tunnel:
-                if (path in _SETUP_ROUTES or path.startswith(("/api/setup/", "/api/mesh/host-node/",
+                if (path in _SETUP_ROUTES or path.startswith(("/api/extensions/", "/api/setup/", "/api/mesh/host-node/",
                                                              "/api/onboarding/cloudflare"))):
                     return self._deny(403, "local_setup_only")
                 if (path == "/api/browser/ticket" or path.startswith("/api/ephemeral/")
@@ -519,6 +520,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "checkpoint_restore_local_only" if restore else "worktree_force_local_only")
             if path in _SETUP_ROUTES:
                 return self._setup_route(method, path, url, loop and scoped is None)
+            if path.startswith("/api/extensions/"):
+                if not loop or scoped is not None:
+                    return self._deny(403, "local_setup_only")
+                if hub.demo_mode:
+                    return self._deny(409, "extensions_disabled_in_demo")
+                if url.query or path != url.path:
+                    return self._deny(400, "invalid_request")
+                if self._length():
+                    self._require_json()
+                payload = object_body(self._body(SETUP_LIMIT) or b"{}") if method == "POST" else None
+                return self._send(manage_extension(hub, self.command, path, payload))
             if share := OUTBOX_NOTIFY.fullmatch(path):
                 if hub.demo_mode:
                     return self._deny(403, "outbox_disabled_in_demo")
@@ -656,7 +668,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/search":
                 return self._send(reply(hub.search(extension_query(url.query))))
             if path == "/api/extensions":
-                return self._send(reply([] if hub.demo_mode else hub.extensions.listing()))
+                return self._send(reply(extension_listing(hub)))
             if path.startswith("/api/ext-assets/"):
                 ext_id, sep, relative = path[len("/api/ext-assets/"):].partition("/")
                 if not sep:
@@ -683,10 +695,11 @@ class Handler(BaseHTTPRequestHandler):
             ext_id, sep, relative = path[len("/api/ext/"):].partition("/")
             if not sep:
                 return self._deny(404, "not_found")
-            body = self._body(DEFAULT_MAX_JSON_BYTES) if method == "POST" else None
+            registry = hub.extensions
+            body = self._body(registry.request_limit(ext_id, relative)) if method == "POST" else None
             hub.require_live_extensions()
-            return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
-                                                      self.headers, body))
+            return self._send(registry.dispatch(ext_id, method, relative, extension_query(url.query),
+                                                self.headers, body))
         if method == "POST" and path == "/api/theme":
             return self._send(reply(hub.theme_store.preferences(object_body(self._body(DEFAULT_MAX_JSON_BYTES)))))
         if method == "POST" and path in ("/api/notify/config", "/api/notify/test"):

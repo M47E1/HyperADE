@@ -36,8 +36,8 @@ from the repository root. Types are not runtime validators.
 - **Events and turns:** `schemas/events.schema.json` describes each SSE JSON
   envelope. Send an integer `seq` and a UTC `ts` ending in `Z`, with optional
   fractional seconds. Only `heartbeat`, `mesh.updated`, `mesh.peer_paired`,
-  `system.update_available`, `system.update_progress`, `drop.clip_added`, and
-  `drop.outbox_updated` may omit `thread_id`. Clip replay carries metadata only.
+  `system.update_available`, `system.update_progress`, `drop.clip_added`,
+  `drop.outbox_updated`, and `extensions.updated` may omit `thread_id`. Clip replay carries metadata only.
   A turn body is `{prompt, thread_id?}`; the caller supplies node/adapter routing
   separately.
 - **Structured replies:** Keep `message.text` for plain clients. Optional `blocks`
@@ -67,3 +67,35 @@ from the repository root. Types are not runtime validators.
 
 Enable JSON Schema `format` assertion to validate calendar dates and IP addresses.
 Schemas check representation, not cryptographic validity.
+
+## Extension API v1.2 (manifest schema 1)
+
+`GET /api/extensions` lists discovered extensions, including disabled entries
+without UI asset URLs. In demo mode it returns `[]`. Management routes require
+an authenticated loopback owner and are unavailable over the tunnel:
+
+- `POST /api/extensions/reload` rescans both the Hub and embedded Node. A
+  completed reload publishes `extensions.updated` with an empty payload.
+- `POST /api/extensions/{id}/toggle` takes `{"enabled":true,"confirm_trust_sha256":"…"}`.
+  Review the code before confirming the current listing hash. The first enable
+  and any changed hash require confirmation; a stale hash returns 409. Disabling
+  preserves the pin. `DELETE /api/extensions/{id}` removes only a direct managed
+  module, revokes its pin and leaves extension data intact.
+- `GET /api/extensions/{id}/config` returns `{schema, values}`; POST a patch
+  of declared values. A secret is only reported as `{"configured":true}` or
+  `{"configured":false}`. Omit it or pass `""` to preserve it, `null` to clear
+  it. Hub backends use `ctx.get_config()` for the merged values. Backends run
+  in-process, not in a sandbox; never return secrets in responses or telemetry.
+
+Managed modules in `<data-dir>/extensions/<id>/` start disabled, even if named
+on the CLI. GUI-only code and UI assets require both the existing ACL checks
+and hash confirmation. For compatibility an external `--ext-dir`,
+`HYPERADE_EXT_DIRS` or `Gateway(ext_dirs=…)` still opts in unrecorded IDs
+without pinning them. Once an ID is recorded in `extensions.state.json`,
+both registries enforce its enabled flag and exact tree hash on every load.
+These Hub settings do not change a standalone Node's opt-in policy.
+
+For a declared `context_provider`, POST at its relative Hub extension endpoint
+is limited to 16 KiB. The response must be `{"items":[{"title":"…","source":"…","snippet":"…"}]}`.
+The 32 KiB UTF-8 budget counts the three strings across all items, not JSON
+framing. A malformed or oversized result returns 502 `invalid_context_response`.

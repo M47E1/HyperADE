@@ -1,25 +1,267 @@
 """Hub extension lifecycle and authenticated, confined UI assets."""
 
 import gzip
+import os
 import re
+from copy import deepcopy
+from hashlib import sha256
 from pathlib import Path
+from threading import RLock
 from urllib.parse import quote
 
+from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_adapter_base.blocks import redact
 from hyperade_artifact_sandbox import SVG_CSP
+from hyperade_artifact_sandbox._fs import _stamp
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import DropError, is_plain_local
 from hyperade_drop.fs import Directory
-from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, encode_json, validate_ext_id, validate_node_id
+from hyperade_loopback_auth.fs import read_private, write_private
+from hyperade_protocol import (
+    DEFAULT_MAX_JSON_BYTES, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
+    decode_json, encode_json, validate_ext_id, validate_extension_manifest, validate_node_id,
+)
 from hyperade_protocol._extension_runtime import ExtensionContext, ExtensionRegistry, resolve_ext_dirs
-from hyperade_protocol.extensions import extension_subpath
+from hyperade_protocol.extensions import extension_subpath, validate_config_value
 
 from .assets import TEXT_TYPES, THEME_TYPES, _gzip_ok, safe_read
 from .remote import reply
+from .setup import merge_dirs
 
 _ASSET_TYPES = {ext: TEXT_TYPES[ext] for ext in (".js", ".mjs", ".css", ".json")}
 _ASSET_TYPES.update(THEME_TYPES)
 _ASSET_TYPES[".woff2"] = "font/woff2"
 _ASSET_LIMIT = 4 << 20
+EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
+_SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle)")
+
+
+def _tree_entries(root, *, include_cache=False):
+    """Yield plain children in postorder. Never descend through a directory alias."""
+    with Directory(root) as parent:
+        with os.scandir(parent.scan_path) as entries:
+            names = [entry.name for entry in entries]
+        for name in names:
+            path = root / name
+            if is_plain_local(path):
+                if include_cache or name != "__pycache__":
+                    yield from _tree_entries(path, include_cache=include_cache)
+                    yield parent, name, True
+            elif not is_plain_local(path, file=True) or parent.file_stat(name).st_nlink != 1:
+                raise OSError("Unsafe extension tree")
+            elif include_cache or not name.endswith(".pyc"):
+                yield parent, name, False
+
+
+def _directory_path(path):
+    # Compare expanded Windows names only after the no-follow walk (including 8.3 aliases).
+    with Directory(path) as directory:
+        return directory.path
+
+
+def _tree_hash(root, fingerprints):
+    root = _directory_path(root)
+    for parent, name, directory in _tree_entries(root):
+        if directory:
+            continue
+        digest = sha256()
+        with parent.open_read(name) as stream:
+            before = os.fstat(stream.fileno())
+            while block := stream.read(128 << 10):
+                digest.update(block)
+            if stream.tell() != before.st_size or _stamp(before) != _stamp(os.fstat(stream.fileno())):
+                raise OSError("Extension file changed during hashing")
+        relative = (parent.path / name).relative_to(root).as_posix()
+        fingerprints[relative] = before.st_size, digest.digest()
+    tree = sha256()
+    for name, (size, digest) in sorted(fingerprints.items()):
+        tree.update(name.encode() + b"\0" + str(size).encode("ascii") + b"\0" + digest)
+    return tree.hexdigest()
+
+
+def extension_tree_sha256(ext_dir: Path) -> str:
+    return _tree_hash(Path(ext_dir).absolute(), {})
+
+
+def _read_private_object(path):
+    try:
+        path.lstat()  # Missing state need not have a private parent yet.
+        raw = read_private(path, max_bytes=DEFAULT_MAX_JSON_BYTES)
+    except FileNotFoundError:
+        return {}
+    value = decode_json(raw)
+    if not isinstance(value, dict):
+        raise ValueError("Invalid private extension file")
+    return value
+
+
+def _private_bytes(value):
+    raw = encode_json(value)
+    if len(raw) > DEFAULT_MAX_JSON_BYTES:
+        raise ValueError("Extension settings too large")
+    return raw
+
+
+def _remove_contents(root):
+    for folder, name, directory in _tree_entries(root, include_cache=True):
+        if directory:
+            os.rmdir(folder.path / name if os.name == "nt" else name, dir_fd=folder.fd)
+        else:
+            with folder.open_read(name, delete=True) as stream:
+                folder.delete_open(name, stream)
+
+
+class ExtensionStateStore:
+    """Owner-only state. Never merge a secret into the public file, even after schema changes."""
+
+    def __init__(self, data_dir):
+        self.data = Path(data_dir).absolute()
+        self.path = self.data / "extensions.state.json"
+        self.managed = self.data / "extensions"
+        self._lock = RLock()
+
+    def load(self):
+        state = _read_private_object(self.path)
+        for ext_id, entry in state.items():
+            validate_ext_id(ext_id)
+            if (not isinstance(entry, dict) or entry.keys() != {"enabled", "trusted_sha256"}
+                    or type(entry["enabled"]) is not bool or not isinstance(entry["trusted_sha256"], str)
+                    or not re.fullmatch(r"(?:[0-9a-f]{64})?", entry["trusted_sha256"])):
+                raise ValueError("Invalid extension state")
+        return state
+
+    def toggle(self, ext_id, path, body):
+        if (not isinstance(body, dict) or body.keys() - {"enabled", "confirm_trust_sha256"}
+                or type(body.get("enabled")) is not bool):
+            raise ValueError("Invalid extension toggle")
+        state = self.load()
+        previous = state.get(validate_ext_id(ext_id), {})
+        trusted = previous.get("trusted_sha256", "")
+        if body["enabled"]:
+            try:
+                current = extension_tree_sha256(path)
+            except (OSError, ValueError):
+                current = ""
+            if not current or (current != trusted and body.get("confirm_trust_sha256") != current):
+                raise TrustRequired(current, previous.get("enabled", False))
+            trusted = current
+        state[ext_id] = {"enabled": body["enabled"], "trusted_sha256": trusted}
+        write_private(self.path, _private_bytes(state))
+
+    def delete_extension(self, ext_id):
+        root = self.managed / validate_ext_id(ext_id)
+        try:
+            with Directory(self.managed) as parent:
+                with Directory(root) as child:
+                    manifest = validate_extension_manifest(decode_json(_read(root / "extension.json", 64 << 10)))
+                    if child.path != parent.path / ext_id or manifest["id"] != ext_id:
+                        raise ValueError("Not a managed extension")
+                    # Preflight the entire tree (including caches) before removing any entry.
+                    for _ in _tree_entries(root, include_cache=True):
+                        pass
+                    state = self.load()
+                    # Reinstalling, or finding an external namesake, must not inherit consent.
+                    state[ext_id] = {"enabled": False, "trusted_sha256": ""}
+                    write_private(self.path, _private_bytes(state))
+                    _remove_contents(root)
+                    child.same_location()
+                os.rmdir(root if os.name == "nt" else ext_id, dir_fd=parent.fd)
+        except (OSError, ValueError):
+            raise AdapterError(403, "forbidden", "Only plain managed extensions can be removed") from None
+
+    def _config_paths(self, ext_id):
+        root = self.data / "ext-data" / validate_ext_id(ext_id)
+        return root / "config.json", root / "secrets.json"
+
+    @staticmethod
+    def _merged(manifest, normal, secrets):
+        values = {}
+        for field in manifest.get("config_schema", []):
+            key = field["key"]
+            source = secrets if field["type"] == "secret" else normal
+            if key in source:
+                values[key] = validate_config_value(field, source[key])
+            elif "default" in field:
+                values[key] = field["default"]
+        return values
+
+    def get_config(self, ext_id, manifest):
+        with self._lock:
+            return self._merged(manifest, *map(_read_private_object, self._config_paths(ext_id)))
+
+    def public_config(self, ext_id, manifest):
+        values = self.get_config(ext_id, manifest)
+        schema = deepcopy(manifest.get("config_schema", []))
+        for field in schema:
+            if field["type"] == "secret":
+                key = field["key"]
+                values[key] = {"configured": bool(values.get(key))}
+        return {"values": values, "schema": schema}
+
+    def save_config(self, ext_id, manifest, values):
+        fields = {f["key"]: f for f in manifest.get("config_schema", [])}
+        if not isinstance(values, dict) or values.keys() - fields.keys():
+            raise ValueError("Unknown configuration key")
+        with self._lock:
+            config_path, secret_path = self._config_paths(ext_id)
+            old_normal, old_secrets = _read_private_object(config_path), _read_private_object(secret_path)
+            normal, secrets = old_normal.copy(), old_secrets.copy()
+            for key, value in values.items():
+                field = fields[key]
+                if field["type"] != "secret":
+                    normal[key] = validate_config_value(field, value)
+                elif value is None:
+                    secrets.pop(key, None)
+                elif value != "":
+                    secrets[key] = validate_config_value(field, value)
+            # Validate both documents before either atomic replacement.
+            self._merged(manifest, normal, secrets)
+            config_raw, secret_raw = _private_bytes(normal), _private_bytes(secrets)
+            previous = _private_bytes(old_normal)
+            if config_raw != previous:
+                write_private(config_path, config_raw)
+            if secrets != old_secrets:
+                try:
+                    write_private(secret_path, secret_raw)
+                except (OSError, ValueError):
+                    if config_raw != previous:
+                        write_private(config_path, previous)
+                    raise
+            return self.public_config(ext_id, manifest)
+
+
+class TrustRequired(AdapterError):
+    def __init__(self, current, refresh):
+        super().__init__(409, "trust_confirmation_required", "Confirm the current extension hash")
+        self.sha256, self.refresh = current, refresh
+
+
+def trust_check(ext_id, path, manifest, state_store, *, explicit=False, fingerprints=None):
+    """An unrecorded CLI opt-in is not a persisted grant. Managed paths always need a pin."""
+    if validate_ext_id(ext_id) != manifest["id"]:
+        raise ValueError("Mismatched extension ID")
+    record = state_store.load().get(ext_id)
+    root = state_store.managed
+    if is_plain_local(root):
+        root, path = _directory_path(root), _directory_path(path)
+    managed = path.is_relative_to(root)
+    if managed and path != root / ext_id:
+        raise ValueError("Expected a managed extension in its own ID directory")
+    implicit = not managed and record is None and explicit
+    try:
+        current = _tree_hash(path, fingerprints if fingerprints is not None else {})
+    except (ValueError, OSError):
+        # Legacy explicit collections can contain unrelated, inaccessible assets.
+        # They still go through the original checked readers and cannot be pinned.
+        current = ""
+    pinned = record["trusted_sha256"] if record else ""
+    trusted = bool(current and current == pinned)
+    enabled = record["enabled"] if record else implicit
+    allowed = implicit or (enabled and trusted)
+    meta = dict(enabled=enabled, trusted=trusted, sha256=current, needs_trust_confirmation=not trusted)
+    if not allowed:
+        meta["status"] = "untrusted" if pinned and not trusted else "disabled"
+    return allowed, meta
 
 
 def _read(path, limit):
@@ -56,10 +298,114 @@ def node_extension_headers(headers):
             or (key.lower().startswith("x-") and not key.lower().startswith("x-hyperade-"))}
 
 
+def validate_context_response(status, headers, body) -> tuple[int, dict, bytes]:
+    """Budget decoded UTF-8 text, not JSON delimiters or escape sequences."""
+    try:
+        value = decode_json(body)
+        if (not 200 <= status < 300 or not isinstance(value, dict) or value.keys() != {"items"}
+                or not isinstance(value["items"], list)):
+            raise ValueError
+        raw_bytes = clean_bytes = 0
+        for item in value["items"]:
+            if not isinstance(item, dict) or item.keys() != {"title", "source", "snippet"}:
+                raise ValueError
+            for key, text in item.items():
+                if not isinstance(text, str):
+                    raise ValueError
+                raw_bytes += len(text.encode())
+                if raw_bytes > MAX_CONTEXT_TEXT_BYTES:
+                    raise ValueError
+                item[key] = redact(text)
+                clean_bytes += len(item[key].encode())
+                if clean_bytes > MAX_CONTEXT_TEXT_BYTES:
+                    raise ValueError
+        # Only the validated JSON projection crosses the provider boundary.
+        return reply(value, status)
+    except (TypeError, ValueError):
+        return reply({"error": "invalid_context_response"}, 502)
+
+
+class _LoadPolicy:
+    """One discovery pass shared by the two registries, never exposed as listing data."""
+
+    def __init__(self, store, cli, gui):
+        self.store = store
+        self.catalog = {}
+        self._cli = {Path(p).absolute() for p in cli}
+        self._check = checked_setup_extensions(set(gui) - set(cli))
+        self._manifests, self._pins = {}, {}
+
+    def checked(self, root, read):
+        local, read = self._check(root, read)
+
+        def verified(file, limit):
+            raw = read(file, limit)
+            if file.name == "extension.json":
+                self._manifests[file.parent] = (len(raw), sha256(raw).digest())
+            # Bind executed bytes and subsequent UI reads to the approved tree,
+            # even if a file is replaced after the decision but before the read.
+            for parent in file.parents:
+                if parent in self._pins:
+                    key = file.relative_to(parent).as_posix()
+                    if self._pins[parent].get(key) != (len(raw), sha256(raw).digest()):
+                        raise OSError("Extension changed after confirmation")
+                    break
+            return raw
+        return local, verified
+
+    def should_load(self, ext_id, path, manifest):
+        if ext_id in self.catalog and self.catalog[ext_id][0] != path:
+            return False, {"status": "error", "error": "duplicate_id"}
+        # An ACL-checked GUI directory with a declaration only has no executable surface.
+        explicit = path in self._cli or path.parent in self._cli or not ({"backend", "ui"} & manifest.keys())
+        fingerprints = {}
+        allowed, meta = trust_check(ext_id, path, manifest, self.store,
+                                    explicit=explicit, fingerprints=fingerprints)
+        if allowed and meta["trusted"]:
+            if self._manifests[path] != fingerprints.get("extension.json"):
+                raise OSError("Manifest changed during discovery")
+            self._pins[path] = fingerprints
+        self.catalog[ext_id] = path, manifest
+        return allowed, meta
+
+    def lookup(self, ext_id):
+        try:
+            return self.catalog[validate_ext_id(ext_id)]
+        except KeyError:
+            raise AdapterError(404, "not_found", "Unknown extension") from None
+
+    def config(self, ext_id, values):
+        _, manifest = self.lookup(ext_id)
+        if values is None:
+            return self.store.public_config(ext_id, manifest)
+        return self.store.save_config(ext_id, manifest, values)
+
+    def toggle(self, ext_id, payload, reload):
+        path, _ = self.lookup(ext_id)
+        try:
+            self.store.toggle(ext_id, path, payload)
+        except TrustRequired as exc:
+            # If a live pin drifted, revoke both old routes even on a stale confirmation.
+            if exc.refresh:
+                reload()
+            raise
+        return reload()
+
+    def delete(self, ext_id):
+        path, _ = self.lookup(ext_id)
+        if path != self.store.managed / ext_id:
+            raise AdapterError(403, "forbidden", "Cannot remove external extensions")
+        self.store.delete_extension(ext_id)
+
+
 class HubExtensionContext(ExtensionContext):
-    def __init__(self, ext_id, ext_dir, data_dir, hub):
+    def __init__(self, ext_id, ext_dir, data_dir, hub, policy):
         super().__init__(ext_id, ext_dir, data_dir)
         self._hub = hub
+        self._store, self._manifest = policy.store, policy.lookup(ext_id)[1]
+
+    def get_config(self) -> dict:
+        return self._store.get_config(self._manifest["id"], self._manifest)
 
     def request_node_ext(self, node_id, ext_id, method, subpath, body=None, headers=None):
         node_id, ext_id = validate_node_id(node_id), validate_ext_id(ext_id)
@@ -80,19 +426,38 @@ class HubExtensionContext(ExtensionContext):
 
 
 class HubExtensions(ExtensionRegistry):
-    def __init__(self, hub, paths, *, checked=None):
+    def __init__(self, hub, paths, *, policy):
         super().__init__()
+        self.policy = policy
         self._ui_reads = {}
-        groups = ((path,) for path in paths) if checked else (paths,) if paths else ()
-        for group in groups:
-            local, read = checked(group[0], _read) if checked else (is_plain_local, _read)
-            self.load(group, "hub", hub.data, is_plain_local=local, directory=Directory, read=read,
-                      context=lambda *args: HubExtensionContext(*args, hub),
+        for path in paths:
+            local, read = policy.checked(path, _read)
+            self.load((path,), "hub", hub.data, is_plain_local=local, directory=Directory, read=read,
+                      context=lambda *args: HubExtensionContext(*args, hub, policy), should_load=policy.should_load,
                       ui=lambda root, manifest: _ui(root, manifest, read))
             for eid in self._contexts.keys() - self._ui_reads.keys():
                 self._ui_reads[eid] = read
         self._ui_roots = {row["id"]: self._contexts[row["id"]].ext_dir
                           for row in self._rows if row["status"] == "active" and "ui" in row}
+        self._providers = {row["id"]: row["context_provider"]["endpoint"] for row in self._rows
+                           if row["status"] == "active" and "context_provider" in row}
+
+    def _context_route(self, ext_id, relative):
+        return ext_id in self._providers and relative in ("context", self._providers[ext_id])
+
+    def request_limit(self, ext_id, relative):
+        return MAX_CONTEXT_REQ_BYTES if self._context_route(ext_id, relative) else DEFAULT_MAX_JSON_BYTES
+
+    def dispatch(self, ext_id, method, subpath, query, headers, body):
+        provider = method == "POST" and self._context_route(ext_id, subpath)
+        if provider and body and len(body) > MAX_CONTEXT_REQ_BYTES:
+            return reply({"error": "payload_too_large"}, 413)
+        result = super().dispatch(ext_id, method, subpath, query, headers, body)
+        return validate_context_response(*result) if provider else result
+
+    def close(self):
+        self._ui_roots.clear()
+        super().close()
 
     def asset(self, ext_id, relative, accept_encoding=""):
         root = self._ui_roots.get(validate_ext_id(ext_id))
@@ -114,9 +479,81 @@ class HubExtensions(ExtensionRegistry):
         return reply({"error": "not_found"}, 404)
 
 
+def _collection_paths(store, cli, gui):
+    paths = tuple(map(Path, merge_dirs(cli, gui)))
+    if not is_plain_local(store.managed):
+        return paths
+    # A managed module explicitly named on the command line is discovered once,
+    # under the managed collection rather than as a second, implicit opt-in.
+    managed = _directory_path(store.managed)
+    external = []
+    for path in paths:
+        absolute = path.absolute()
+        if not is_plain_local(absolute) or not _directory_path(absolute).is_relative_to(managed):
+            external.append(path)
+    return (*external, store.managed)
+
+
+def reload_registries(hub, app):
+    """Close both old registries before registering replacements under the setup lock."""
+    old = getattr(hub, "extensions", None)
+    store = old.policy.store if old is not None else ExtensionStateStore(hub.data)
+    cli = merge_dirs(resolve_ext_dirs(hub._ext_dirs)) if not hub.demo_mode else ()
+    gui = hub._setup["ext_dirs"] if not hub.demo_mode else ()
+    paths = _collection_paths(store, cli, gui) if not hub.demo_mode else ()
+    policy = _LoadPolicy(store, cli, gui)
+    if old is not None:
+        old.close()
+    if app is not None and (paths or getattr(hub, "_managed_node_ext", False)):
+        from hyperade_node_agent.extensions import NodeExtensions
+        hub._managed_node_ext = bool(paths)
+        previous, app.extensions = app.extensions, None
+        if previous is not None:
+            previous.close()
+        if paths:
+            app.extensions = NodeExtensions(app, paths, checked=policy.checked, should_load=policy.should_load)
+    hub.extensions = HubExtensions(hub, paths, policy=policy)
+    if old is not None and not hub.demo_mode:
+        hub._publish({"type": "extensions.updated", "node_id": "hub", "adapter_id": "system",
+                      "ts": utc_now(), "payload": {}}, demo=False)
+
+
+def extension_listing(hub):
+    with hub._setup_lock:
+        if hub.demo_mode:
+            return []
+        state = hub._extension_state()
+        known = {row["id"] for row in state["hub"]}
+        return state["hub"] + [row for row in state["node"] if row["target"] == "node" and row["id"] not in known]
+
+
+def manage_extension(hub, method, path, payload):
+    if method == "DELETE" and (match := EXTENSION_DELETE.fullmatch(path)):
+        return reply(hub.delete_extension(match[1]))
+    if method == "POST" and path == "/api/extensions/reload":
+        if payload:
+            raise ValueError("Unexpected reload payload")
+        return reply(hub.reload_extensions())
+    match = _SETTINGS.fullmatch(path)
+    if not match:
+        return reply({"error": "not_found"}, 404)
+    ext_id, action = match.groups()
+    if action == "config" and method in ("GET", "POST"):
+        if payload is not None and payload.keys() == {"values"} and isinstance(payload["values"], dict):
+            payload = payload["values"]
+        return reply(hub.extension_config(ext_id, payload))
+    if action == "toggle" and method == "POST":
+        try:
+            return reply(hub.toggle_extension(ext_id, payload))
+        except TrustRequired as exc:
+            if not exc.sha256:
+                return reply({"error": "unsafe_extension_tree"}, 403)
+            return reply({"error": exc.code, "needs_trust_confirmation": True, "sha256": exc.sha256}, exc.status)
+    return reply({"error": "method_not_allowed"}, 405)
+
+
 def _trusted_acl(path):
     """GUI-selected code must not be writable by other unprivileged users."""
-    import os
     if os.name != "nt":
         info = path.stat()
         return info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o022

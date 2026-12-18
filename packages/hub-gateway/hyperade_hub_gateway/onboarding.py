@@ -15,7 +15,7 @@ from hyperade_qr import public_https_qr
 
 from .access import AccessVerifier
 from .cloudflare_tunnel import CloudflareTunnel, validate_token
-from .extensions import HubExtensions, checked_setup_extensions, trusted_ext_path
+from .extensions import reload_registries, trusted_ext_path
 from .local import EmbeddedNode
 from .setup import CLOUDFLARE_DEFAULTS, SetupStore, ext_path, merge_dirs, validate_cloudflare, validate_setup
 
@@ -58,27 +58,30 @@ class SetupOnboarding:
             raise AdapterError(503, "setup_write_failed", "无法保存配置，请检查数据目录权限。") from None
 
     def _reload_extensions(self):
-        gui = tuple(self._setup["ext_dirs"])
-        cli = merge_dirs(resolve_ext_dirs(self._ext_dirs))
-        paths = tuple(map(Path, merge_dirs(cli, gui)))
-        # Explicit CLI/env trust is independent of GUI settings and is not removed by the GUI.
-        gui_only = set(gui) - set(cli)
-        checked = checked_setup_extensions(gui_only) if gui_only and not self.demo_mode else None
-        old, old_node = getattr(self, "extensions", None), None
-        app = self.local.app if isinstance(self.local, EmbeddedNode) else None
-        if app is not None and (paths or getattr(self, "_managed_node_ext", False)):
-            from hyperade_node_agent.extensions import NodeExtensions
-            self._managed_node_ext = bool(paths)
-            old_node = app.extensions
-            # Close old callbacks and collectors before registering replacements.
-            app.extensions = None
-            if old_node is not None:
-                old_node.close()
-            if paths:
-                app.extensions = NodeExtensions(app, paths, checked=checked)
-        if old is not None:
-            old.close()
-        self.extensions = HubExtensions(self, paths, checked=checked)
+        with self._setup_lock:
+            reload_registries(self, self.local.app if isinstance(self.local, EmbeddedNode) else None)
+
+    def reload_extensions(self):
+        with self._setup_lock:
+            self._live_setup()
+            self._reload_extensions()
+            return self._extension_state()
+
+    def extension_config(self, ext_id, values=None):
+        with self._setup_lock:
+            self._live_setup(write=values is not None)
+            return self.extensions.policy.config(ext_id, values)
+
+    def toggle_extension(self, ext_id, body):
+        with self._setup_lock:
+            self._live_setup(write=True)
+            return self.extensions.policy.toggle(ext_id, body, self.reload_extensions)
+
+    def delete_extension(self, ext_id):
+        with self._setup_lock:
+            self._live_setup(write=True)
+            self.extensions.policy.delete(ext_id)
+            return self.reload_extensions()
 
     def _extension_state(self):
         app = self.local.app if isinstance(self.local, EmbeddedNode) else None

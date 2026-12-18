@@ -21,6 +21,8 @@ _HEADER = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 _FRAMING = {"connection", "content-length", "transfer-encoding", "trailer", "upgrade",
             "keep-alive", "proxy-connection", "te", "x-hyperade-auth-failed"}
 _FAILURES = (Exception, SystemExit)
+_LISTING_FIELDS = ("id", "name", "version", "target", "description", "author",
+                   "permissions_note", "config_schema", "context_provider")
 
 
 def resolve_ext_dirs(cli_dirs=None, env=None) -> tuple[Path, ...]:
@@ -72,6 +74,9 @@ class ExtensionContext:
         self.ext_id, self.ext_dir, self.data_dir = ext_id, ext_dir, data_dir
         self._routes, self._wildcards, self._callbacks = {}, {}, []
         self._registering = True
+
+    def get_config(self) -> dict:
+        return {}
 
     def _check_registration(self):
         if not self._registering:
@@ -178,7 +183,7 @@ class ExtensionRegistry:
         self._contexts.clear()
         self._modules.clear()
 
-    def load(self, paths, role, data_root, *, is_plain_local, directory, read, context, ui=None):
+    def load(self, paths, role, data_root, *, is_plain_local, directory, read, context, ui=None, should_load=None):
         for configured in paths:
             try:
                 path = Path(configured)
@@ -194,7 +199,7 @@ class ExtensionRegistry:
                 with directory(path) as root, os.scandir(root.scan_path) as entries:
                     names = sorted(entry.name for entry in entries)
                 if "extension.json" in names:
-                    self._load_one(path, role, data_root, directory, read, context, ui)
+                    self._load_one(path, role, data_root, directory, read, context, ui, should_load)
                     continue
                 for name in names:
                     child = path / name
@@ -207,16 +212,16 @@ class ExtensionRegistry:
                         self._error(_fallback(child), "unsafe_directory")
                         continue
                     if present:
-                        self._load_one(child, role, data_root, directory, read, context, ui)
+                        self._load_one(child, role, data_root, directory, read, context, ui, should_load)
             except (ValueError, OSError):
                 self._error(_fallback(path), "unsafe_directory")
 
-    def _load_one(self, path, role, data_root, directory, read, context, ui):
+    def _load_one(self, path, role, data_root, directory, read, context, ui, should_load):
         row, ctx, modname = _fallback(path), None, None
         error = "invalid_manifest"
         try:
             manifest = validate_extension_manifest(decode_json(read(path / "extension.json", 64 << 10)))
-            row = {k: manifest[k] for k in ("id", "name", "version", "target")}
+            row = {k: deepcopy(manifest[k]) for k in _LISTING_FIELDS if k in manifest}
             ext_id = row["id"]
             runs_backend = row["target"] in (role, "both")
             if not runs_backend and not (ui and "ui" in manifest):
@@ -224,6 +229,14 @@ class ExtensionRegistry:
             if ext_id in self._contexts:
                 self._error(row, "duplicate_id")
                 return
+            if should_load is not None:
+                error = "trust_check_failed"
+                allowed, metadata = should_load(ext_id, path, manifest)
+                row.update(deepcopy(metadata))
+                if not allowed:
+                    row.setdefault("status", "disabled")
+                    self._rows.append(row)
+                    return
             if ui and "ui" in manifest:
                 error = "unsafe_ui_asset"
                 row["ui"] = ui(path, manifest)

@@ -1,13 +1,19 @@
-"""Extension API v1.1 manifest, telemetry, and path validation."""
+"""Extension API v1.2 manifest, telemetry, and path validation."""
 
+import math
 import re
-from urllib.parse import parse_qs
+from copy import deepcopy
+from urllib.parse import parse_qs, urlsplit
 
 from .constants import SLOT_NODE_KINDS
 from .validation import encode_json, validate_adapter_id
 
 EXT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 EXTENSION_TARGETS = ("hub", "node", "both")
+CONFIG_FIELD_TYPES = ("url", "string", "number", "boolean", "select", "secret")
+MAX_CONFIG_FIELDS = 32
+MAX_CONTEXT_REQ_BYTES = 16 << 10
+MAX_CONTEXT_TEXT_BYTES = 32 << 10
 UI_SLOT_KINDS = ("nav_tab", "topology_node_card", "topology_header_widget", "patch_bay_item",
                  "commander_hero_widget", "fleet_compute_card")
 MAX_EXT_TELEMETRY_BYTES = 16 << 10
@@ -107,8 +113,64 @@ def _path(value, suffixes, prefix=""):
     return path
 
 
+def validate_config_value(field, value):
+    """Use the same scalar contract for manifest defaults and saved values."""
+    kind = field["type"]
+    if kind == "boolean":
+        valid = type(value) is bool
+    elif kind == "number":
+        valid = type(value) is int or (type(value) is float and math.isfinite(value))
+    elif not isinstance(value, str):
+        valid = False
+    elif kind == "url":
+        url = urlsplit(value)
+        valid = (url.scheme in ("http", "https") and url.hostname and url.username is None
+                 and url.port != 0 and not re.search(r"[\s\\\x00-\x1f\x7f]", value))
+    elif kind == "select":
+        valid = any(value == (opt if isinstance(opt, str) else opt["value"]) for opt in field["options"])
+    else:
+        valid = kind in ("string", "secret")
+    if not valid:
+        raise ValueError("Invalid extension configuration value")
+    return value
+
+
+def _config_schema(fields):
+    if not isinstance(fields, list) or len(fields) > MAX_CONFIG_FIELDS:
+        raise ValueError("Invalid configuration schema")
+    seen = set()
+    for field in fields:
+        _record(field, "key label type", "required default options description")
+        key = _text(field["key"], 32, required=True)
+        if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", key) or key in seen:
+            raise ValueError("Invalid or duplicate configuration key")
+        seen.add(key)
+        _text(field["label"], 80, required=True)
+        if "description" in field:
+            _text(field["description"], 240)
+        kind = field["type"]
+        if kind not in CONFIG_FIELD_TYPES or type(field.get("required", False)) is not bool:
+            raise ValueError("Invalid configuration field")
+        if kind == "select":
+            options = field.get("options")
+            if not isinstance(options, list) or not 1 <= len(options) <= 64:
+                raise ValueError("Invalid select options")
+            for option in options:
+                if not isinstance(option, str):
+                    _record(option, "value label")
+                    if not all(isinstance(v, str) for v in option.values()):
+                        raise ValueError("Invalid select option")
+        elif "options" in field:
+            raise ValueError("Options require a select field")
+        if "default" in field:
+            if kind == "secret":
+                raise ValueError("Secret defaults are forbidden")
+            validate_config_value(field, field["default"])
+
+
 def validate_extension_manifest(value: object) -> dict:
-    manifest = _record(value, "schema id name version target", "backend ui")
+    manifest = _record(value, "schema id name version target",
+                       "backend ui description author permissions_note config_schema context_provider")
     if type(manifest["schema"]) is not int or manifest["schema"] != 1:
         raise ValueError("Unsupported extension schema")
     validate_ext_id(manifest["id"])
@@ -117,6 +179,21 @@ def validate_extension_manifest(value: object) -> dict:
     if manifest["target"] not in EXTENSION_TARGETS:
         raise ValueError("Invalid extension target")
     result = dict(manifest)
+    for key, limit in (("description", 500), ("author", 80), ("permissions_note", 300)):
+        if key in manifest:
+            _text(manifest[key], limit)
+    if "config_schema" in manifest:
+        _config_schema(manifest["config_schema"])
+        result["config_schema"] = deepcopy(manifest["config_schema"])
+    if "context_provider" in manifest:
+        provider = _record(manifest["context_provider"], "id label trigger description endpoint")
+        validate_ext_id(provider["id"])
+        _text(provider["label"], 60, required=True)
+        _text(provider["description"], 240)
+        if not re.fullmatch(r"@[a-z0-9_-]{1,31}", _text(provider["trigger"], 32)):
+            raise ValueError("Invalid context trigger")
+        extension_subpath(provider["endpoint"])
+        result["context_provider"] = dict(provider)
     if "backend" in manifest:
         _path(manifest["backend"], (".py",))
     if "ui" in manifest:

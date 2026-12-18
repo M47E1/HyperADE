@@ -53,14 +53,14 @@ class NodeExtensionContext(ExtensionContext):
 
 
 class NodeExtensions(ExtensionRegistry):
-    def __init__(self, app, paths, *, checked=None):
+    def __init__(self, app, paths, *, checked=None, should_load=None):
         super().__init__()
         self._latest, self._lock, self.closed = {}, Lock(), Event()
         groups = ((path,) for path in paths) if checked else (paths,) if paths else ()
         for group in groups:
             local, read = checked(group[0], _read) if checked else (is_plain_local, _read)
             self.load(group, "node", app.data_dir, is_plain_local=local, directory=Directory, read=read,
-                      context=lambda *args: NodeExtensionContext(*args, app, self))
+                      context=lambda *args: NodeExtensionContext(*args, app, self), should_load=should_load)
 
     def close(self):
         self.closed.set()

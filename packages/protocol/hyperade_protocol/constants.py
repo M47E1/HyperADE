@@ -55,6 +55,7 @@ EVENT_TYPES = LEGACY_EVENT_TYPES + (
     "turn.checkpoint",
     "drop.clip_added",
     "drop.outbox_updated",
+    "extensions.updated",
 )
 THREAD_OPTIONAL_EVENTS = get_args(ThreadOptionalEventType)
 
