@@ -44,6 +44,7 @@ from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.extensions import UI_SLOT_KINDS, validate_ext_id, validate_extension_manifest
 
+from . import ext_scanner as _ext_scanner
 from .ext_scanner import _MAX_SOURCE, _read_bounded, scan_extension
 
 MAX_CATALOG_BYTES, MAX_ARCHIVE_BYTES, MAX_EXTRACT_BYTES, MAX_EXTRACT_FILES = 1 << 20, 16 << 20, 32 << 20, 512
@@ -194,18 +195,22 @@ def _protected_agent_dirs() -> tuple[str, ...]:
     return tuple(roots)
 
 
-def _reject_protected_dir(raw: str | os.PathLike) -> None:
+def _reject_protected_dir(raw: str | os.PathLike, *, reject_containing: bool = False) -> None:
     roots = _protected_agent_dirs()
     if not roots:
         return
 
-    def _check(candidate: str | os.PathLike) -> None:
+    def _check(candidate: str | os.PathLike, *, check_containing: bool = False) -> None:
         for resolved in (_norm_logical(candidate), _canon_path(candidate)):
             for root in roots:
                 if resolved == root or resolved.startswith(root + os.sep):
                     raise ExtCliError(403, "unsafe_directory", "Refusing to write inside a protected agent directory")
+                if check_containing:
+                    prefix = resolved if resolved.endswith(os.sep) else resolved + os.sep
+                    if root.startswith(prefix):
+                        raise ExtCliError(403, "unsafe_directory", "Refusing to write inside a protected agent directory")
 
-    _check(raw)
+    _check(raw, check_containing=reject_containing)
     abs_path = Path(os.path.abspath(os.fspath(raw)))
     for anc in (*abs_path.parents, abs_path):
         try:
@@ -213,7 +218,7 @@ def _reject_protected_dir(raw: str | os.PathLike) -> None:
         except OSError:
             continue
         if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_ATTR):
-            _check(anc)
+            _check(anc, check_containing=(reject_containing and anc == abs_path))
 
 
 def _validate_https(url: object, allowed_hosts=None):
@@ -488,20 +493,27 @@ def _plan_entries(entries: list[tuple[list[str], bool]], ext_id: str | None) -> 
 
 
 def _mkdir_in(parent_dir: Path, name: str, *, allow_existing: bool = True) -> Path:
+    _reject_protected_dir(parent_dir)
+    _reject_protected_dir(Path(parent_dir) / name)
     with Directory(parent_dir) as parent:
         child = parent.path / name
+        _reject_protected_dir(parent.path)
+        _reject_protected_dir(child)
         try:
             child.mkdir(mode=0o700) if os.name == "nt" else os.mkdir(name, 0o700, dir_fd=parent.fd)
         except FileExistsError:
             if not allow_existing:
                 raise
         with Directory(child) as verified:
+            _reject_protected_dir(verified.path)
             return verified.path
 
 
 def _ensure_child_dir(parent_dir: Path, name: str) -> Path:
     if not _safe_name(name):
         raise ExtCliError(400, "unsafe_directory", "Disallowed directory name")
+    _reject_protected_dir(parent_dir)
+    _reject_protected_dir(Path(parent_dir) / name)
     try:
         return _mkdir_in(parent_dir, name)
     except (OSError, ValueError):
@@ -863,10 +875,14 @@ def _posix_clear_dir_fd(root_fd: int) -> None:
 
 
 def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None) -> None:
+    _reject_protected_dir(path.parent)
+    _reject_protected_dir(path, reject_containing=True)
     try:
         with Directory(path.parent) as parent:
             parent.same_location()
             name = path.name
+            _reject_protected_dir(parent.path)
+            _reject_protected_dir(parent.path / name, reject_containing=True)
             if expected_stat is not None:
                 try:
                     current = parent.file_stat(name)
@@ -1052,9 +1068,16 @@ def _win_rename_dir(handle: int, dst: Path) -> None:
 
 
 def _rename_dir_noreplace(staged: Path, managed: Path, ext_id: str) -> tuple[Path, os.stat_result]:
+    _reject_protected_dir(staged.parent)
+    _reject_protected_dir(staged)
+    _reject_protected_dir(managed)
+    _reject_protected_dir(managed / ext_id)
     with Directory(staged.parent) as src_parent, Directory(managed) as dst_parent:
         src_parent.same_location()
         dst_parent.same_location()
+        _reject_protected_dir(src_parent.path)
+        _reject_protected_dir(dst_parent.path)
+        _reject_protected_dir(dst_parent.path / ext_id)
         try:
             dst_parent.file_stat(ext_id)
         except FileNotFoundError:
@@ -1126,6 +1149,12 @@ def _save_untrusted(store: ExtensionStateStore, ext_id: str) -> None:
         write_private(store.path, raw)
 
 
+def _state_file_id(store: ExtensionStateStore) -> tuple[int, int, int, int]:
+    with Directory(store.data) as parent:
+        st = parent.file_stat(store.path.name)
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
 def _restore_state(store: ExtensionStateStore, had_file: bool, prev_state: dict) -> None:
     if not had_file:
         with suppress(FileNotFoundError), Directory(store.data) as parent:
@@ -1150,8 +1179,15 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
     if expected_version is not None:
         _validate_version(expected_version)
     expected_sha = _validate_sha256(expected_sha256) if expected_sha256 is not None else None
-    _reject_protected_dir(data_dir)
+    raw_data = Path(data_dir)
+    _reject_protected_dir(raw_data)
+    _reject_protected_dir(raw_data / "extensions")
+    _reject_protected_dir(raw_data / "extensions" / ext_id)
+    _reject_protected_dir(raw_data / "extensions-staging")
     data = _ensure_dir(data_dir)
+    _reject_protected_dir(data / "extensions")
+    _reject_protected_dir(data / "extensions" / ext_id)
+    _reject_protected_dir(data / "extensions-staging")
     if os.path.lexists(data / "extensions" / ext_id) or _has_external_extension(ext_id, data, external_dirs=external_dirs):
         raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
     _, allowed = _resolve_registry(registry_url, release_tag)
@@ -1175,11 +1211,15 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
     stage_created, tmp_ctx = False, None
     try:
         with _lock_store(store):
+            _reject_protected_dir(data / "extensions-staging")
             stage_root = _ensure_child_dir(data, "extensions-staging")
+            _reject_protected_dir(stage_root)
             stage_created = True
             tmp_ctx = TemporaryDirectory(prefix="ext-", dir=stage_root)
         with tmp_ctx as tmp:
+            _reject_protected_dir(tmp)
             staged = Path(tmp) / ext_id
+            _reject_protected_dir(staged)
             staged.mkdir(mode=0o700)
             safe_extract(archive, filename, staged, ext_id=ext_id)
             scan = scan_extension(staged)
@@ -1208,7 +1248,11 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                 with _lock_store(store):
                     if _has_external_extension(ext_id, data, external_dirs=external_dirs):
                         raise ExtCliError(409, "already_installed", f"Extension '{ext_id}' is already installed")
+                    _reject_protected_dir(data / "extensions")
+                    _reject_protected_dir(data / "extensions" / ext_id)
                     managed = _ensure_child_dir(data, "extensions")
+                    _reject_protected_dir(managed)
+                    _reject_protected_dir(managed / ext_id)
                     dest, dest_stat = _rename_dir_noreplace(staged, managed, ext_id)
                     state_written = False
                     try:
@@ -1224,6 +1268,7 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                             _save_untrusted(store, ext_id)
                         state_written = True
                         committed_fp = store.fingerprint()
+                        committed_state_stat = _state_file_id(store)
                     except (TrustRequired, ExtensionScanFailed):
                         _safe_remove_dir(dest, expected_stat=dest_stat)
                         raise ExtCliError(409, "scan_failed", "Extension changed during installation") from None
@@ -1257,13 +1302,27 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                                 dir_matches = False
                                 with suppress(OSError), Directory(dest.parent) as parent:
                                     dir_matches = os.path.samestat(parent.file_stat(dest.name), dest_stat)
-                                state_matches = store.fingerprint() == committed_fp
-                                if state_matches:
-                                    if dir_matches:
-                                        _safe_remove_dir(dest, expected_stat=dest_stat)
+                                state_fp_matches = store.fingerprint() == committed_fp
+                                cur_state_stat = None
+                                with suppress(OSError):
+                                    cur_state_stat = _state_file_id(store)
+                                state_identity_matches = cur_state_stat == committed_state_stat
+                                if dir_matches and state_fp_matches and state_identity_matches:
+                                    _reject_protected_dir(dest.parent)
+                                    _reject_protected_dir(dest, reject_containing=True)
+                                    _safe_remove_dir(dest, expected_stat=dest_stat)
+                                    still_present = True
+                                    with suppress(OSError), Directory(dest.parent) as parent:
+                                        try:
+                                            parent.file_stat(dest.name)
+                                        except FileNotFoundError:
+                                            still_present = False
+                                    if not still_present:
+                                        _restore_state(store, had_file, prev_state)
                                     else:
-                                        _LOG.warning("Skipping rollback removal; directory identity changed: %s", ext_id)
-                                    _restore_state(store, had_file, prev_state)
+                                        _LOG.warning("Skipping state restore; rollback directory still present: %s", ext_id)
+                                elif not dir_matches:
+                                    _LOG.warning("Skipping rollback; directory identity changed: %s", ext_id)
                                 else:
                                     _LOG.warning("Skipping rollback; extension state changed concurrently: %s", ext_id)
                         except Exception:
@@ -1273,12 +1332,15 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                         raise
     finally:
         if tmp_ctx is not None:
-            with suppress(OSError):
+            with suppress(OSError, ExtCliError):
+                _reject_protected_dir(tmp_ctx.name, reject_containing=True)
                 tmp_ctx.cleanup()
         if stage_created:
-            with suppress(OSError, ValueError), store.lock():
+            with suppress(OSError, ValueError, ExtCliError), store.lock():
                 with Directory(data) as parent:
                     parent.same_location()
+                    _reject_protected_dir(parent.path)
+                    _reject_protected_dir(parent.path / "extensions-staging", reject_containing=True)
                     os.rmdir(parent._entry("extensions-staging"), dir_fd=parent.fd)
     return {
         "ok": True, "id": ext_id, "version": module["version"], "path": str(dest), "sha256": scan["sha256"],
@@ -1395,15 +1457,38 @@ def check_extension(ext_dir) -> dict:
     }
     py_rels = [r for r in report["files"] if r.casefold().endswith(".py") and r not in bad]
     if report["sha256"] and py_rels:
+        max_findings = max(0, _ext_scanner.MAX_FINDINGS)
+        max_missing = max(0, max_findings - len(report["findings"]))
+        max_nodes = max(0, _ext_scanner.MAX_AST_NODES)
+        max_stack = max(0, _ext_scanner.MAX_AST_STACK)
+
+        def _cap_error(path: str, line: int | None, message: str) -> None:
+            report["ok"] = False
+            if any(f["code"] == "scan_budget_exceeded" and f["severity"] == "error" for f in report["findings"]):
+                return
+            entry = {"severity": "error", "code": "scan_budget_exceeded", "path": path, "line": line, "message": message}
+            if len(report["findings"]) >= max_findings and report["findings"]:
+                report["findings"][-1] = entry
+            else:
+                report["findings"].append(entry)
+
         def fail(msg: str) -> dict:
-            report["findings"].append({"severity": "error", "code": "compile_failed", "path": "", "line": None, "message": msg})
+            entry = {"severity": "error", "code": "compile_failed", "path": "", "line": None, "message": msg}
+            if len(report["findings"]) >= max_findings and report["findings"]:
+                report["findings"][-1] = entry
+            else:
+                report["findings"].append(entry)
             report["ok"] = False
             return report
-        files_b = json.dumps(report["files"], ensure_ascii=False).encode("utf-8")
-        if 4 + len(files_b) > _MAX_COMPILE_BYTES:
+
+        meta_b = json.dumps({
+            "files": report["files"], "max_missing": max_missing,
+            "max_nodes": max_nodes, "max_stack": max_stack,
+        }, ensure_ascii=False).encode("utf-8")
+        if 4 + len(meta_b) > _MAX_COMPILE_BYTES:
             return fail("Extension file list exceeds compile check size limit")
-        payload = bytearray(struct.pack("<I", len(files_b)))
-        payload.extend(files_b)
+        payload = bytearray(struct.pack("<I", len(meta_b)))
+        payload.extend(meta_b)
         for rel in py_rels:
             data = py_sources.get(rel)
             if data is None or len(data) > _MAX_SOURCE:
@@ -1422,7 +1507,11 @@ def check_extension(ext_dir) -> dict:
             " if len(b) != n: raise EOFError('truncated input')\n"
             " return b\n"
             "fl = struct.unpack('<I', rd(4))[0]\n"
-            "file_set = set(json.loads(rd(fl).decode('utf-8')))\n"
+            "meta = json.loads(rd(fl).decode('utf-8'))\n"
+            "file_set = set(meta['files'])\n"
+            "max_missing = int(meta['max_missing'])\n"
+            "max_nodes = int(meta['max_nodes'])\n"
+            "max_stack = int(meta['max_stack'])\n"
             "local_tops = set()\n"
             "for f in file_set:\n"
             " if f.endswith('.py'):\n"
@@ -1441,15 +1530,58 @@ def check_extension(ext_dir) -> dict:
             "CATCH = {'ImportError', 'ModuleNotFoundError', 'Exception', 'BaseException'}\n"
             "def is_tc(t):\n"
             " return (isinstance(t, ast.Name) and t.id == 'TYPE_CHECKING') or (isinstance(t, ast.Attribute) and t.attr == 'TYPE_CHECKING')\n"
-            "def catches_imp(hs):\n"
+            "try_t = (ast.Try, ast.TryStar) if hasattr(ast, 'TryStar') else (ast.Try,)\n"
+            "missing, seen = [], set()\n"
+            "truncated = budget_exceeded = False\n"
+            "budget_path, budget_line, nodes = '', None, 0\n"
+            "class _Stop(Exception): pass\n"
+            "def step(nd, nm):\n"
+            " global nodes, budget_exceeded, budget_path, budget_line\n"
+            " nodes += 1\n"
+            " if nodes > max_nodes:\n"
+            "  budget_exceeded, budget_path, budget_line = True, nm, getattr(nd, 'lineno', None)\n"
+            "  raise _Stop()\n"
+            "def add_miss(nm, ln, mod):\n"
+            " global truncated, budget_path, budget_line\n"
+            " k = (nm, ln, mod)\n"
+            " if k in seen: return\n"
+            " if len(missing) >= max_missing:\n"
+            "  truncated, budget_path, budget_line = True, nm, ln\n"
+            "  raise _Stop()\n"
+            " seen.add(k)\n"
+            " missing.append({'path': nm, 'line': ln, 'module': mod})\n"
+            "def push_many(st, seqs, nm, nd):\n"
+            " global budget_exceeded, budget_path, budget_line\n"
+            " start = len(st)\n"
+            " for seq in seqs:\n"
+            "  for ch in seq:\n"
+            "   if len(st) >= max_stack:\n"
+            "    budget_exceeded, budget_path, budget_line = True, nm, getattr(nd, 'lineno', None)\n"
+            "    raise _Stop()\n"
+            "   st.append(ch)\n"
+            " lo, hi = start, len(st) - 1\n"
+            " while lo < hi:\n"
+            "  st[lo], st[hi] = st[hi], st[lo]\n"
+            "  lo += 1; hi -= 1\n"
+            "def catches_imp(hs, nm):\n"
             " for h in hs:\n"
+            "  step(h, nm)\n"
             "  if h.type is None: return True\n"
-            "  elts = h.type.elts if isinstance(h.type, ast.Tuple) else (h.type,)\n"
+            "  if isinstance(h.type, ast.Tuple):\n"
+            "   step(h.type, nm)\n"
+            "   elts = h.type.elts\n"
+            "  else:\n"
+            "   elts = (h.type,)\n"
             "  for e in elts:\n"
+            "   step(e, nm)\n"
             "   if (isinstance(e, ast.Name) and e.id in CATCH) or (isinstance(e, ast.Attribute) and e.attr in CATCH): return True\n"
             " return False\n"
-            "try_t = (ast.Try, ast.TryStar) if hasattr(ast, 'TryStar') else (ast.Try,)\n"
-            "missing = []\n"
+            "def try_seqs(nd, nm):\n"
+            " for hd in nd.handlers:\n"
+            "  step(hd, nm)\n"
+            "  yield hd.body\n"
+            " yield nd.orelse\n"
+            " yield nd.finalbody\n"
             "while True:\n"
             " h = s.read(8)\n"
             " if not h: break\n"
@@ -1459,52 +1591,61 @@ def check_extension(ext_dir) -> dict:
             " tree = ast.parse(rd(dl), nm)\n"
             " compile(tree, nm, 'exec')\n"
             " dirs = nm.split('/')[:-1]\n"
-            " st = list(reversed(tree.body))\n"
-            " while st:\n"
-            "  nd = st.pop()\n"
-            "  if isinstance(nd, ast.If) and is_tc(nd.test):\n"
-            "   st.extend(reversed(nd.orelse))\n"
-            "   continue\n"
-            "  if isinstance(nd, try_t) and catches_imp(nd.handlers):\n"
-            "   for hd in reversed(nd.handlers): st.extend(reversed(hd.body))\n"
-            "   st.extend(reversed(nd.orelse))\n"
-            "   st.extend(reversed(nd.finalbody))\n"
-            "   continue\n"
-            "  if isinstance(nd, ast.Import):\n"
-            "   ln = getattr(nd, 'lineno', None)\n"
-            "   for a in nd.names:\n"
-            "    if not has_top(a.name.split('.', 1)[0]):\n"
-            "     missing.append({'path': nm, 'line': ln, 'module': a.name})\n"
-            "  elif isinstance(nd, ast.ImportFrom):\n"
-            "   ln = getattr(nd, 'lineno', None)\n"
-            "   if nd.level > 0:\n"
-            "    up = nd.level - 1\n"
-            "    if up > len(dirs):\n"
-            "     missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + (nd.module or '')})\n"
-            "    else:\n"
-            "     base = dirs[:len(dirs) - up]\n"
-            "     if nd.module:\n"
-            "      tgt = base + nd.module.split('.')\n"
-            "      p = '/'.join(tgt)\n"
-            "      if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
-            "       missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + nd.module})\n"
+            " nodes = 0\n"
+            " st = []\n"
+            " try:\n"
+            "  step(tree, nm)\n"
+            "  push_many(st, (tree.body,), nm, tree)\n"
+            "  while st:\n"
+            "   nd = st.pop()\n"
+            "   step(nd, nm)\n"
+            "   if isinstance(nd, ast.If) and is_tc(nd.test):\n"
+            "    push_many(st, (nd.orelse,), nm, nd)\n"
+            "    continue\n"
+            "   if isinstance(nd, try_t) and catches_imp(nd.handlers, nm):\n"
+            "    push_many(st, try_seqs(nd, nm), nm, nd)\n"
+            "    continue\n"
+            "   if isinstance(nd, ast.Import):\n"
+            "    ln = getattr(nd, 'lineno', None)\n"
+            "    for a in nd.names:\n"
+            "     step(a, nm)\n"
+            "     if not has_top(a.name.split('.', 1)[0]):\n"
+            "      add_miss(nm, ln, a.name)\n"
+            "   elif isinstance(nd, ast.ImportFrom):\n"
+            "    ln = getattr(nd, 'lineno', None)\n"
+            "    if nd.level > 0:\n"
+            "     up = nd.level - 1\n"
+            "     if up > len(dirs):\n"
+            "      for a in nd.names: step(a, nm)\n"
+            "      add_miss(nm, ln, '.' * nd.level + (nd.module or ''))\n"
             "     else:\n"
-            "      for a in nd.names:\n"
-            "       if a.name == '*':\n"
-            "        if base and '/'.join(base) + '/__init__.py' not in file_set:\n"
-            "         missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + '*'})\n"
-            "       else:\n"
-            "        tgt = base + [a.name]\n"
-            "        p = '/'.join(tgt)\n"
-            "        if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
-            "         missing.append({'path': nm, 'line': ln, 'module': '.' * nd.level + a.name})\n"
-            "   elif nd.module:\n"
-            "    if not has_top(nd.module.split('.', 1)[0]):\n"
-            "     missing.append({'path': nm, 'line': ln, 'module': nd.module})\n"
-            "  else:\n"
-            "   ch = list(ast.iter_child_nodes(nd))\n"
-            "   if ch: st.extend(reversed(ch))\n"
-            "sys.stdout.write(json.dumps(missing))\n"
+            "      base = dirs[:len(dirs) - up]\n"
+            "      if nd.module:\n"
+            "       for a in nd.names: step(a, nm)\n"
+            "       tgt = base + nd.module.split('.')\n"
+            "       p = '/'.join(tgt)\n"
+            "       if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
+            "        add_miss(nm, ln, '.' * nd.level + nd.module)\n"
+            "      else:\n"
+            "       for a in nd.names:\n"
+            "        step(a, nm)\n"
+            "        if a.name == '*':\n"
+            "         if base and '/'.join(base) + '/__init__.py' not in file_set:\n"
+            "          add_miss(nm, ln, '.' * nd.level + '*')\n"
+            "        else:\n"
+            "         tgt = base + [a.name]\n"
+            "         p = '/'.join(tgt)\n"
+            "         if p + '.py' not in file_set and p + '/__init__.py' not in file_set:\n"
+            "          add_miss(nm, ln, '.' * nd.level + a.name)\n"
+            "    else:\n"
+            "     for a in nd.names: step(a, nm)\n"
+            "     if nd.module and not has_top(nd.module.split('.', 1)[0]):\n"
+            "      add_miss(nm, ln, nd.module)\n"
+            "   else:\n"
+            "    push_many(st, (ast.iter_child_nodes(nd),), nm, nd)\n"
+            " except _Stop:\n"
+            "  break\n"
+            "sys.stdout.write(json.dumps({'missing': missing, 'truncated': truncated, 'budget_exceeded': budget_exceeded, 'budget_path': budget_path, 'budget_line': budget_line}))\n"
         )
         env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR") if k in os.environ}
         try:
@@ -1521,12 +1662,22 @@ def check_extension(ext_dir) -> dict:
             return fail(lines[-1][:240] if lines else "Isolated AST compile check failed")
         try:
             raw_out = proc.stdout.decode("utf-8").strip()
-            missing = json.loads(raw_out) if raw_out else []
-            if not isinstance(missing, list):
+            parsed = json.loads(raw_out) if raw_out else {}
+            if not isinstance(parsed, dict):
+                raise ValueError("invalid output")
+            missing = parsed.get("missing", [])
+            truncated = parsed.get("truncated", False)
+            budget_exceeded = parsed.get("budget_exceeded", False)
+            budget_path = parsed.get("budget_path", "")
+            budget_line = parsed.get("budget_line")
+            if (not isinstance(missing, list) or type(truncated) is not bool
+                    or type(budget_exceeded) is not bool or not isinstance(budget_path, str)
+                    or (budget_line is not None and type(budget_line) is not int)):
                 raise ValueError("invalid output")
         except (UnicodeDecodeError, ValueError):
             return fail("Isolated import check returned invalid output")
         seen_missing: set[tuple[str, int | None, str]] = set()
+        overflow = False
         for item in missing:
             if (not isinstance(item, dict) or not isinstance(item.get("path"), str)
                     or not isinstance(item.get("module"), str)):
@@ -1534,12 +1685,22 @@ def check_extension(ext_dir) -> dict:
             line = item.get("line") if type(item.get("line")) is int else None
             key = (item["path"], line, item["module"])
             if key not in seen_missing:
+                if len(report["findings"]) >= max_findings:
+                    overflow = True
+                    break
                 seen_missing.add(key)
                 report["findings"].append({
                     "severity": "error", "code": "missing_import", "path": item["path"],
                     "line": line, "message": f"Module not available in isolated runtime: {item['module']}",
                 })
                 report["ok"] = False
+        if truncated or budget_exceeded or overflow:
+            msg = (
+                "Isolated import check AST exceeded scanner budget"
+                if budget_exceeded
+                else f"Import check findings exceeded maximum limit ({max_findings})"
+            )
+            _cap_error(budget_path, budget_line, msg)
     return report
 
 
@@ -1594,6 +1755,8 @@ def enable_extension(ext_id: str, data_dir, *, accept_warnings: bool = False,
     _reject_protected_dir(data_dir)
     store = ExtensionStateStore(data_dir)
     path = store.managed / ext_id
+    _reject_protected_dir(store.managed)
+    _reject_protected_dir(path)
     if not is_plain_local(store.data) or not is_plain_local(path):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
     with _lock_store(store):
@@ -1633,6 +1796,8 @@ def disable_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
     _reject_protected_dir(data_dir)
     store = ExtensionStateStore(data_dir)
     path = store.managed / ext_id
+    _reject_protected_dir(store.managed)
+    _reject_protected_dir(path)
     if not is_plain_local(store.data):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
     with _lock_store(store):
@@ -1657,7 +1822,10 @@ def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
         raise ExtCliError(400, "invalid_request", "notify_hub must be a boolean")
     _reject_protected_dir(data_dir)
     store = ExtensionStateStore(data_dir)
-    if not is_plain_local(store.data) or not os.path.lexists(store.managed / ext_id):
+    target = store.managed / ext_id
+    _reject_protected_dir(store.managed)
+    _reject_protected_dir(target, reject_containing=True)
+    if not is_plain_local(store.data) or not os.path.lexists(target):
         raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
     revoked_persisted = False
     reloaded = False
@@ -1668,7 +1836,9 @@ def remove_extension(ext_id: str, data_dir, *, notify_hub: bool = True,
 
     try:
         with _lock_store(store):
-            if not os.path.lexists(store.managed / ext_id):
+            _reject_protected_dir(store.managed)
+            _reject_protected_dir(target, reject_containing=True)
+            if not os.path.lexists(target):
                 raise ExtCliError(404, "not_found", f"Managed extension '{ext_id}' not found")
             try:
                 store.delete_extension(ext_id, reload=_mark_revoked)
@@ -1753,6 +1923,9 @@ def main(argv=None) -> int:
             if not same_parent and _is_under_dir(parent, managed):
                 raise ExtCliError(400, "invalid_target", "Managed extension directory must live directly under extensions/")
             if same_parent:
+                _reject_protected_dir(store.managed)
+                _reject_protected_dir(store.managed / ext_id)
+                _reject_protected_dir(store.data / "extensions-staging")
                 if target.name != ext_id:
                     raise ExtCliError(400, "invalid_target", "Managed extension directory name must match extension ID")
                 if not is_plain_local(store.data) or not is_plain_local(target.parent):
@@ -1790,10 +1963,12 @@ def main(argv=None) -> int:
                         raise
                     finally:
                         if tmp_ctx is not None:
-                            with suppress(OSError):
+                            with suppress(OSError, ExtCliError):
+                                _reject_protected_dir(tmp_ctx.name, reject_containing=True)
                                 tmp_ctx.cleanup()
                         if stage_root is not None:
-                            with suppress(OSError):
+                            with suppress(OSError, ExtCliError):
+                                _reject_protected_dir(stage_root, reject_containing=True)
                                 stage_root.rmdir()
             return init_extension(ext_id, args.template, target)
 

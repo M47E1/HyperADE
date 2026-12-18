@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from functools import partial
 from itertools import islice
 from pathlib import Path
-from threading import Condition, Event, Lock, RLock, Thread, local
+from threading import Condition, Event, Lock, RLock, Thread, get_ident, local
 from time import monotonic, time
 from urllib.parse import quote, unquote
 
@@ -183,6 +183,22 @@ class EventLog:
                 if prompt:
                     search.update(self.store, search.index_event, *prompt)
 
+    def purge_node(self, node_id):
+        """Scrub a removed node's entries in the hot buffer without breaking monotonic seq indices."""
+        if not node_id:
+            return
+        with self.ready:
+            updated = deque(maxlen=self.rows.maxlen)
+            total = 0
+            for row in self.rows:
+                if row[5] == node_id and row[1] is not None:
+                    updated.append((row[0], None, b"", 0, True, ""))
+                else:
+                    updated.append(row)
+                    total += row[3]
+            self.rows = updated
+            self.bytes = total
+
     def purge_projections(self, node_id, node_generation=None):
         with self.ready:
             self._projections = deque(
@@ -213,7 +229,7 @@ class EventLog:
             while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
                 self.bytes -= self.rows.popleft()[3]
             self.seq = seq
-            self.rows.append((seq, self._prefix(seq), raw[1:], size, local_only))
+            self.rows.append((seq, self._prefix(seq), raw[1:], size, local_only, event.get("node_id") or ""))
             self.bytes += size
             self.ready.notify_all()
             if self.store and not local_only and event.get("thread_id"):
@@ -263,18 +279,30 @@ class EventLog:
                         batch = events.replay(db, since)
                     if not batch or batch[0]["seq"] > since + 1:
                         return
-                    rows = [(n, self._prefix(n), raw.encode()[1:], 0, private) for n, raw, private in batch]
+                    expected = since + 1
+                    rows = []
+                    for row in batch:
+                        if row["seq"] != expected:
+                            break
+                        expected += 1
+                        if row["type"] == events.PURGED_TYPE:
+                            rows.append((row["seq"], None, b"", 0, True, ""))
+                        else:
+                            rows.append((row["seq"], self._prefix(row["seq"]), row["payload_json"].encode()[1:],
+                                         0, row["local_only"], ""))
+                    if not rows:
+                        return
                 else:
                     rows = tuple(islice(self.rows, offset, offset + 32))
             if not rows and not stopped():
                 yield b"event: heartbeat\ndata: " + encode_json(
                     {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": "hub",
                      "adapter_id": "codex", "payload": {}}) + b"\n\n"
-            for seq, prefix, data, _, local_only in rows:
+            for seq, prefix, data, _, local_only, *_ in rows:
                 if stopped() or self.floor != floor:
                     return
                 since = seq
-                if not local_only or allow_local:
+                if prefix is not None and (not local_only or allow_local):
                     yield prefix + data + b"\n\n"
 
 
@@ -314,12 +342,16 @@ class Gateway(SetupOnboarding):
         self._close_lock_timeout = 2.0
         self._active_writes = 0
         self._mode_switching = False
+        self._switching_thread = None
         self._mode_epoch = 0
         self._recovery_pending = False
         self._conn_seq = 0
         self._removed_mesh_nodes = set()
+        self._pending_mesh_cleanup = set()
+        self._mesh_generations = {}
         self._handoff_origins = OrderedDict()
         self._node_instances = {}
+        self._probe_locks = {}
         self._retired_instances = deque(maxlen=64)
         self._closing = False
         self.demo_mode, self.discover, self.pair = demo, discover, pair
@@ -360,6 +392,8 @@ class Gateway(SetupOnboarding):
         if not self.demo_mode and self.log.store is not self.store:
             self.log = EventLog(self.store, generation_of=self._node_generation)
             self.notify_store.bind_store(self.store)
+        with self.lock:
+            self._load_mesh_generations()
         with self.store.transaction() as db:
             pending = tasks.pending(db)
             latest = db.execute("""SELECT max(version) FROM (
@@ -412,8 +446,49 @@ class Gateway(SetupOnboarding):
         except (ValueError, TypeError):
             return False
 
+    def _load_mesh_generations(self):
+        if self.store is None:
+            return
+        peer_ids = {row["id"] for row in self._peers()}
+        with self.store.transaction() as db:
+            stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
+            for node_id in peer_ids:
+                gen = stored.get(node_id)
+                if not gen:
+                    gen = secrets.token_hex(16)
+                    db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
+                               (node_id, gen))
+                tasks.bind_node_generation(db, node_id, gen)
+                self._mesh_generations[node_id] = gen
+            orphans = [(nid, gen) for nid, gen in stored.items() if nid not in peer_ids and nid != self.local_id]
+        for node_id, old_gen in orphans:
+            try:
+                with self.store.transaction() as db:
+                    tasks.revoke_node(db, node_id, old_gen)
+                    events.purge_node(db, node_id)
+                    db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
+                self._mesh_generations.pop(node_id, None)
+                self._removed_mesh_nodes.add(node_id)
+                self._pending_mesh_cleanup.discard(node_id)
+                search.update(self.store, search.purge_nodes, {node_id})
+            except sqlite3.Error:
+                self._pending_mesh_cleanup.add(node_id)
+
+    def _ensure_mesh_generation(self, node_id, *, force_new=False):
+        if not force_new and node_id in self._mesh_generations:
+            return self._mesh_generations[node_id]
+        gen = secrets.token_hex(16)
+        if self.store is not None:
+            with self.store.transaction() as db:
+                db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
+                           (node_id, gen))
+        self._mesh_generations[node_id] = gen
+        return gen
+
     def _node_generation(self, node_id):
         if not node_id:
+            return None
+        if node_id in getattr(self, "_pending_mesh_cleanup", ()):
             return None
         ssh_nodes = getattr(self, "ssh_nodes", None)
         if ssh_nodes is not None:
@@ -422,6 +497,9 @@ class Gateway(SetupOnboarding):
                 return gen
             if node_id in ssh_nodes:
                 return None  # Pending removal: never match "" or a live generation.
+        mesh_gens = getattr(self, "_mesh_generations", None)
+        if mesh_gens is not None and node_id in mesh_gens:
+            return mesh_gens[node_id]
         return ""
 
     def _node_identity(self, node_id, node=None):
@@ -435,24 +513,62 @@ class Gateway(SetupOnboarding):
             return f"local:{node.app.instance_id}"
         if node_id == self.local_id:
             return f"local:{id(node)}"
+        ssh_nodes = getattr(self, "ssh_nodes", None)
+        if ssh_nodes is not None and node_id in ssh_nodes:
+            gen = ssh_nodes.generation(node_id)
+            return f"ssh:{node_id}:{gen}" if gen else None
         gen = self._node_generation(node_id)
-        if gen:
-            return f"ssh:{node_id}:{gen}"
         if gen is None:
             return None
         peer = getattr(node, "peer", None)
         if isinstance(peer, dict) and peer.get("public_key"):
-            return f"mesh:{node_id}:{peer['public_key']}:{getattr(node, '_hub_conn_id', id(node))}"
+            return f"mesh:{node_id}:{peer['public_key']}:{gen}:{getattr(node, '_hub_conn_id', id(node))}"
+        if gen:
+            return f"node:{node_id}:{gen}:{id(node)}"
         return f"node:{node_id}:{id(node)}"
 
     def purge_node_instance(self, node_id):
         with self.lock:
             for slot in [k for k in self._node_instances if k[0] == node_id]:
                 del self._node_instances[slot]
+            for slot in [k for k in self._probe_locks if k[0] == node_id]:
+                del self._probe_locks[slot]
             self._retired_instances = deque(
                 (item for item in self._retired_instances if item[0][0] != node_id),
                 maxlen=64,
             )
+
+    def _scrub_node_memory(self, node_id):
+        self.log.purge_node(node_id)
+        self.log.purge_projections(node_id)
+        self._drop_pending_reconciliation(node_id)
+        self.purge_handoff_origins(node_id)
+        self.purge_node_instance(node_id)
+
+    def _purge_mesh_db(self, node_ids, *, reset_cursor=False):
+        if not node_ids or self.store is None:
+            for node_id in node_ids:
+                self._mesh_generations.pop(node_id, None)
+                self._removed_mesh_nodes.add(node_id)
+                self._pending_mesh_cleanup.discard(node_id)
+            return
+        with self.store.transaction() as db:
+            for node_id in node_ids:
+                old_gen = self._mesh_generations.get(node_id) or ""
+                if not old_gen:
+                    row = db.execute("SELECT generation FROM node_generations WHERE node_id=?", (node_id,)).fetchone()
+                    if row is not None:
+                        old_gen = row[0]
+                tasks.revoke_node(db, node_id, old_gen)
+                events.purge_node(db, node_id)
+                db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
+        for node_id in node_ids:
+            self._mesh_generations.pop(node_id, None)
+            self._removed_mesh_nodes.add(node_id)
+            self._pending_mesh_cleanup.discard(node_id)
+        search.update(self.store, search.purge_nodes, set(node_ids))
+        if reset_cursor:
+            self.log.reset(self.store)
 
     def _publish(self, event, *, demo):
         with self.lock:
@@ -463,8 +579,14 @@ class Gateway(SetupOnboarding):
                 return
             notify_store = getattr(self, "notify_store", None)
             subscription = notify_store.subscription(event) if not demo and notify_store is not None and self._live_event(event) else nullcontext()
-            with subscription as active:
-                added = self.log.add(event, outbox=active.outbox if active else None, node_generation=gen)
+            try:
+                with subscription as active:
+                    added = self.log.add(event, outbox=active.outbox if active else None, node_generation=gen)
+            except sqlite3.Error:
+                if event.get("type") == "extensions.updated":
+                    logger.warning("Could not persist extension update")
+                    return
+                raise
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
                                        ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
                 self._wake_reconciler()
@@ -682,6 +804,7 @@ class Gateway(SetupOnboarding):
                         if name in request:
                             receipt[name] = request[name]
                 need_probe = False
+                probe_lock = None
                 seen_inst = receipt.get("node_instance_id") if receipt is not None else None
                 with self.lock:
                     if self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node:
@@ -689,48 +812,62 @@ class Gateway(SetupOnboarding):
                     node_gen = self._node_generation(node_id)
                     if node_gen is None:
                         return result
+                    slot = (node_id, node_gen)
                     if not approval:
                         live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
                         need_probe = (
                             isinstance(node, RemoteNode) and isinstance(seen_inst, str) and bool(seen_inst)
                             and live_instance != seen_inst
-                            and ((node_id, node_gen), seen_inst) not in self._retired_instances
+                            and (slot, seen_inst) not in self._retired_instances
                         )
-                confirmed = self._probe_remote_instance(node) if need_probe else None
-                with self.lock:
-                    if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
-                            or self._node_generation(node_id) != node_gen):
-                        return result
-                    live_instance = None
-                    if not approval:
-                        slot = (node_id, node_gen)
                         if need_probe:
-                            if confirmed is not None:
-                                live_instance = self._record_confirmed_instance(slot, confirmed)
-                                if seen_inst != confirmed and (slot, seen_inst) not in self._retired_instances:
-                                    self._retired_instances.append((slot, seen_inst))
+                            probe_lock = self._probe_locks.setdefault(slot, Lock())
+                # Serialize /status confirmation probes per slot strictly outside self.lock.
+                with (probe_lock if probe_lock is not None else nullcontext()):
+                    confirmed = None
+                    do_probe = False
+                    if need_probe:
+                        with self.lock:
+                            if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
+                                    or self._node_generation(node_id) != node_gen):
+                                return result
+                            cur_live = self._track_instance(node_id, node_gen, node, seen_inst)
+                            do_probe = cur_live != seen_inst and (slot, seen_inst) not in self._retired_instances
+                        if do_probe:
+                            confirmed = self._probe_remote_instance(node)
+                    with self.lock:
+                        if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
+                                or self._node_generation(node_id) != node_gen):
+                            return result
+                        live_instance = None
+                        if not approval:
+                            if do_probe:
+                                if confirmed is not None:
+                                    live_instance = self._record_confirmed_instance(slot, confirmed)
+                                    if seen_inst != confirmed and (slot, seen_inst) not in self._retired_instances:
+                                        self._retired_instances.append((slot, seen_inst))
+                                else:
+                                    live_instance = self._node_instances.get(slot)
                             else:
-                                live_instance = self._node_instances.get(slot)
-                        else:
-                            live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
-                        key = node_id, adapter, receipt.get("thread_id", thread)
-                        self._search_version += 1
-                        version = self._search_version
+                                live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
+                            key = node_id, adapter, receipt.get("thread_id", thread)
+                            self._search_version += 1
+                            version = self._search_version
 
-                    def project(db):
-                        if approval:
-                            tasks.answer(db, *approval, since=since, node_generation=node_gen)
-                        elif tasks.start(db, key, receipt, explicit=True, since=since,
-                                         node_generation=node_gen, live_instance=live_instance) is not None:
-                            event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
-                                         payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
-                            return event, since, version
+                        def project(db):
+                            if approval:
+                                tasks.answer(db, *approval, since=since, node_generation=node_gen)
+                            elif tasks.start(db, key, receipt, explicit=True, since=since,
+                                             node_generation=node_gen, live_instance=live_instance) is not None:
+                                event = dict(type="turn.started", node_id=node_id, adapter_id=adapter, thread_id=key[2],
+                                             payload=dict(receipt, prompt=request.get("prompt") or request.get("text")))
+                                return event, since, version
 
-                    try:
-                        self.log.project(project, node_id=node_id, node_generation=node_gen)
-                    except sqlite3.Error:
-                        logger.warning("Node command succeeded; retrying its task projection")
-                        self._wake_reconciler()
+                        try:
+                            self.log.project(project, node_id=node_id, node_generation=node_gen)
+                        except sqlite3.Error:
+                            logger.warning("Node command succeeded; retrying its task projection")
+                            self._wake_reconciler()
         return result
 
     def _drop_pending_reconciliation(self, node_id):
@@ -1121,7 +1258,8 @@ class Gateway(SetupOnboarding):
             return AdapterError(409, "node_id_already_registered", "Node identity conflicts with a registered node")
 
         node_id = peer["id"]
-        if node_id == self.local_id or node_id in self.ssh_nodes or self.ephemeral.get(node_id) is not None:
+        if (node_id == self.local_id or node_id in self.ssh_nodes or node_id in self._pending_mesh_cleanup
+                or self.ephemeral.get(node_id) is not None):
             raise conflict()
         if reverse_id and isinstance(self.local, EmbeddedNode):
             if node_id == self.local.app.mesh_node_id or peer["public_key"] == self.local.app.public_key:
@@ -1140,32 +1278,47 @@ class Gateway(SetupOnboarding):
 
     def _install_mesh_row(self, row, registry):
         node_id = row["id"]
+        if node_id in self._pending_mesh_cleanup:
+            raise AdapterError(409, "node_id_already_registered", "Previous node removal cleanup is still pending")
         previous = self.remote.get(node_id)
-        self._save_registry(registry)
-        try:
-            self._connect(row)
-        except Exception:
-            client = self.remote.pop(node_id, None)
-            if client is not None and client is not previous:
-                client.close()
-            if previous is not None:
-                self.remote[node_id] = previous
-            self._save_registry(self.registry)
-            raise
-        self.registry = registry
         replaced = previous is not None or node_id in self._removed_mesh_nodes
-        self._removed_mesh_nodes.discard(node_id)
-        if replaced:
-            self.log.purge_projections(node_id)
-            self._drop_pending_reconciliation(node_id)
-            self.purge_handoff_origins(node_id)
-            self.purge_node_instance(node_id)
-            if self.store is not None:
-                with self.store.transaction() as db:
-                    events.purge_node(db, node_id)
-                self.log.reset(self.store)
+        purged = False
+        try:
+            if replaced:
+                self.remote.pop(node_id, None)
+                self._pending_mesh_cleanup.add(node_id)
+                self._scrub_node_memory(node_id)
+                self._purge_mesh_db({node_id}, reset_cursor=True)
+                self._removed_mesh_nodes.discard(node_id)
+                purged = True
+            self._ensure_mesh_generation(node_id, force_new=replaced)
+            self._save_registry(registry)
+            self._connect(row)
+            self.registry = registry
+        except BaseException:
+            client = self.remote.get(node_id)
+            if client is not None and client is not previous:
+                self.remote.pop(node_id, None)
+                with suppress(BaseException):
+                    client.close()
+            if purged:
+                self._removed_mesh_nodes.add(node_id)
+            if replaced:
+                self.remote.pop(node_id, None)
+                with suppress(BaseException):
+                    self._save_registry(self.registry)
+                if previous is not None:
+                    with suppress(BaseException):
+                        previous.close()
+            else:
+                if previous is not None:
+                    self.remote[node_id] = previous
+                with suppress(BaseException):
+                    self._save_registry(self.registry)
+            raise
         if previous is not None:
-            previous.close()
+            with suppress(BaseException):
+                previous.close()
 
     def on_mutual_pair(self, mutual_node, remote_hub_peer):
         with self.pair_lock, self.lock, self.ephemeral.cv:
@@ -1218,54 +1371,75 @@ class Gateway(SetupOnboarding):
 
     def unpair_node(self, node_id: str):
         with self._mesh_requests:
-            with self.pair_lock, self.lock:
-                if self.demo_mode:
-                    return reply({"error": "pairing_disabled_in_demo"}, 409)
-                node_id = validate_node_id(node_id)
-                if node_id == self.local_id:
-                    return reply({"error": "cannot_unpair_local"}, 400)
-                if node_id in self.ssh_nodes:
-                    return reply({"error": "local_setup_only"}, 403)
-                client = self.remote.get(node_id)
-                if client is None:
-                    return reply({"error": "not_found"}, 404)
-                reverse_id = client.peer.get("reverse_peer_id")
-                if reverse_id and isinstance(self.local, EmbeddedNode):
-                    self.local.app.revoke_peer(reverse_id, notify=False)
-                self._remove_mesh_nodes({node_id})
+            client = None
+            reverse_id = None
+            revoked = False
+            failed = False
             try:
-                revoked = client.revoke()
+                with self.pair_lock, self.lock:
+                    if self.demo_mode:
+                        return reply({"error": "pairing_disabled_in_demo"}, 409)
+                    node_id = validate_node_id(node_id)
+                    if node_id == self.local_id:
+                        return reply({"error": "cannot_unpair_local"}, 400)
+                    if node_id in self.ssh_nodes:
+                        return reply({"error": "local_setup_only"}, 403)
+                    client = self.remote.get(node_id)
+                    if client is None:
+                        if node_id in self._pending_mesh_cleanup:
+                            self._remove_mesh_nodes({node_id})
+                            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": False})
+                        return reply({"error": "not_found"}, 404)
+                    reverse_id = client.peer.get("reverse_peer_id")
+                    if reverse_id and isinstance(self.local, EmbeddedNode):
+                        self.local.app.revoke_peer(reverse_id, notify=False)
+                    self._remove_mesh_nodes({node_id})
+            except BaseException:
+                failed = True
+                if client is not None:
+                    with self.pair_lock, self.lock:
+                        self.remote.pop(node_id, None)
+                        self._pending_mesh_cleanup.add(node_id)
+                raise
             finally:
-                client.close()
-                client.pump.join(timeout=2.25)
+                if client is not None:
+                    try:
+                        revoked = client.revoke()
+                    except BaseException:
+                        if not failed:
+                            raise
+                    finally:
+                        with suppress(BaseException):
+                            client.close()
+                        with suppress(BaseException):
+                            client.pump.join(timeout=2.25)
             if reverse_id:
                 self._mesh_changed()
             return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
 
     def _remove_mesh_nodes(self, node_ids):
+        # Detach and reserve node_ids first so a DB/IO failure never leaves old peers routable or reusable.
+        clients = [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
+        self._pending_mesh_cleanup.update(node_ids)
+        for node_id in node_ids:
+            self._scrub_node_memory(node_id)
         registry = dict(self.registry, nodes=[row for row in self.registry["nodes"] if row["id"] not in node_ids])
         self._save_registry(registry)
         self.registry = registry
-        for node_id in node_ids:
-            self.log.purge_projections(node_id)
-            self._drop_pending_reconciliation(node_id)
-            self.purge_handoff_origins(node_id)
-            self.purge_node_instance(node_id)
-        if self.store is not None and node_ids:
-            with self.store.transaction() as db:
-                for node_id in node_ids:
-                    events.purge_node(db, node_id)
-            # Keep unpair's mesh.updated stream continuous; re-pairing the same node_id resets the cursor.
-            self._removed_mesh_nodes.update(node_ids)
-        search.update(self.store, search.purge_nodes, node_ids)
-        return [client for node_id in node_ids if (client := self.remote.pop(node_id, None)) is not None]
+        self._purge_mesh_db(node_ids)
+        return clients
 
     def on_peer_revoked(self, peer_id):
         with self.pair_lock, self.lock:
             matches = {n["id"] for n in self._peers() if n.get("reverse_peer_id") == peer_id}
             if matches:
-                for client in self._remove_mesh_nodes(matches):
-                    client.close()  # Never send another revoke from the receiving side.
+                clients = [c for nid in matches if (c := self.remote.get(nid)) is not None]
+                try:
+                    self._remove_mesh_nodes(matches)
+                finally:
+                    for client in clients:
+                        with suppress(BaseException):
+                            client.close()  # Never send another revoke from the receiving side.
                 self._mesh_changed()
 
     def mode_epoch(self):
@@ -1287,6 +1461,8 @@ class Gateway(SetupOnboarding):
         with self._mode_cv:
             if depth == 0:
                 while self._mode_switching and not (self._closing or self.closed.is_set()):
+                    if self._switching_thread == get_ident():
+                        raise AdapterError(409, "demo_mode_changed", "Cannot write while switching mode")
                     self._mode_cv.wait()
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
@@ -1325,8 +1501,11 @@ class Gateway(SetupOnboarding):
 
     def toggle_demo(self, enabled):
         deadline = monotonic() + getattr(self, "_drain_timeout", 10.0)
+        tid = get_ident()
         with self._mode_cv:
             while self._mode_switching and not (self._closing or self.closed.is_set()):
+                if self._switching_thread == tid:
+                    raise AdapterError(409, "demo_mode_changed", "Cannot switch mode while switching mode")
                 rem = deadline - monotonic()
                 if rem <= 0:
                     raise AdapterError(503, "hub_busy", "Hub is busy switching modes")
@@ -1334,9 +1513,13 @@ class Gateway(SetupOnboarding):
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
             self._mode_switching = True
+            self._switching_thread = tid
+        committed = False
+        cancelled_setup = None
         try:
             if enabled:
-                self._agent_setup_cancel.set()
+                cancelled_setup = self._agent_setup_cancel
+                cancelled_setup.set()
             with self._mode_cv:
                 while self._active_writes > 0 and not (self._closing or self.closed.is_set()):
                     rem = deadline - monotonic()
@@ -1359,6 +1542,7 @@ class Gateway(SetupOnboarding):
                     with self._mode_cv:
                         self.demo_mode = enabled
                         self._mode_epoch += 1
+                    committed = True
                     if enabled:
                         self._recovery_pending = False
                         self._agent_setup_cancel.set()
@@ -1370,16 +1554,45 @@ class Gateway(SetupOnboarding):
                     else:
                         self._recovery_pending = True
                         self._agent_setup_cancel = Event()
+                        prev_ext = getattr(self, "extensions", None)
+                        app = self.local.app if isinstance(self.local, EmbeddedNode) else None
+                        prev_node_ext = app.extensions if app is not None else None
                         try:
                             self._reload_extensions()
                         except BaseException:
                             if was_demo:
-                                self.log.reset(None)
-                                self.notify_store.bind_store(None)
+                                # Flip back to demo FIRST, completely independent of SQLite.
                                 with self._mode_cv:
                                     self.demo_mode = True
                                     self._mode_epoch += 1
                                 self._recovery_pending = False
+                                cur_ext = getattr(self, "extensions", None)
+                                cur_node_ext = app.extensions if app is not None else None
+                                if cur_ext is not prev_ext or cur_node_ext is not prev_node_ext:
+                                    with suppress(BaseException):
+                                        self._reload_extensions_locked()
+                                    if getattr(self, "extensions", None) is cur_ext and cur_ext is not prev_ext:
+                                        self.extensions = prev_ext
+                                        if cur_ext is not None:
+                                            with suppress(BaseException):
+                                                cur_ext.close()
+                                    if app is not None and app.extensions is cur_node_ext and cur_node_ext is not prev_node_ext:
+                                        app.extensions = None
+                                        self._managed_node_ext = False
+                                        if cur_node_ext is not None:
+                                            with suppress(BaseException):
+                                                cur_node_ext.close()
+                                with suppress(Exception):
+                                    self.log.reset(None)
+                                with self.log.ready:
+                                    if self.log.store is not None:
+                                        self.log.store = None
+                                        self.log.floor = self.log.seq = self.log.seq + 1
+                                        self.log.rows.clear()
+                                        self.log.bytes = 0
+                                        self.log.ready.notify_all()
+                                with suppress(Exception):
+                                    self.notify_store.bind_store(None)
                             raise
                         self._restore_host()
                         self.ssh_nodes.restore()
@@ -1390,8 +1603,18 @@ class Gateway(SetupOnboarding):
             if enabled:
                 self.ssh_nodes.pause(demo=True)
         finally:
+            if enabled and not committed and cancelled_setup is not None and not (self._closing or self.closed.is_set()):
+                got = self._setup_lock.acquire(timeout=0.5)
+                try:
+                    if (not self.demo_mode and not (self._closing or self.closed.is_set())
+                            and self._agent_setup_cancel is cancelled_setup):
+                        self._agent_setup_cancel = Event()
+                finally:
+                    if got:
+                        self._setup_lock.release()
             with self._mode_cv:
                 self._mode_switching = False
+                self._switching_thread = None
                 self._mode_cv.notify_all()
 
     @contextmanager
@@ -1458,6 +1681,8 @@ class Gateway(SetupOnboarding):
     def _node(self, node_id, demo):
         if demo:
             return self.simulated.get(node_id)
+        if node_id in getattr(self, "_pending_mesh_cleanup", ()):
+            return None
         return self.local if node_id == self.local_id else self.remote.get(node_id) or self.ephemeral.get(node_id)
 
     def notify_drop_share(self, node_id, share_id):
@@ -1670,7 +1895,7 @@ class Gateway(SetupOnboarding):
             return None, ""
         return node, PREFIX + suffix + ("?" + query if query else "")
 
-    def close(self):
+    def close(self, timeout=None):
         self.closed.set()
         with self._mode_cv:
             if self._closing:
@@ -1680,7 +1905,8 @@ class Gateway(SetupOnboarding):
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         acquired = []
-        deadline = monotonic() + getattr(self, "_close_lock_timeout", 2.0)
+        wait = getattr(self, "_close_lock_timeout", 2.0) if timeout is None else max(0.0, float(timeout))
+        deadline = monotonic() + wait
         for lk in (self._setup_lock, self.pair_lock, self.lock):
             if lk.acquire(timeout=max(0.0, deadline - monotonic())):
                 acquired.append(lk)
@@ -1705,9 +1931,12 @@ class Gateway(SetupOnboarding):
         finally:
             for lk in reversed(acquired):
                 lk.release()
-        with self.log.ready:
-            self.log.ready.notify_all()
-        self.ssh_nodes.close()
+        if self.log.ready.acquire(timeout=max(0.0, deadline - monotonic())):
+            try:
+                self.log.ready.notify_all()
+            finally:
+                self.log.ready.release()
+        self.ssh_nodes.close(deadline=deadline)
         self.ephemeral.close()
         self.notify_store.close()
         if hasattr(self, "extensions"):
@@ -1717,7 +1946,7 @@ class Gateway(SetupOnboarding):
         if self.local is not None:
             self.local.close()
         if self._reconciler is not None:
-            self._reconciler.join(timeout=2)
+            self._reconciler.join(timeout=2 if timeout is None else max(0.0, deadline - monotonic()))
         if self.store is not None:
             search.update(self.store, search.flush)
             self.store.close()

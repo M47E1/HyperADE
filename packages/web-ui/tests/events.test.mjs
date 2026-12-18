@@ -518,8 +518,11 @@ test('saveReceipt ignores stale turn_seq and older turn_id after newer events', 
   Object.assign(globalThis, { location: { hash: '', origin: 'http://example.test' } });
   t.after(() => { delete globalThis.location; });
   let link;
+  let threadDetail = { id: 't4', messages: [], turn_seq: 1, node_instance_id: 'i2', running: false };
+  const detailCalls = [];
   t.mock.method(globalThis, 'fetch', async (url, { signal } = {}) => {
     if (url.startsWith('/api/events')) return (link = stream(signal)).response;
+    if (url.includes('/threads/')) { detailCalls.push(url); return Response.json(threadDetail); }
     return Response.json({ nodes: [{ id: 'local', adapters: ['codex'] }], event_cursor: 0 });
   });
   const state = await loadState('stale receipt');
@@ -558,12 +561,29 @@ test('saveReceipt ignores stale turn_seq and older turn_id after newer events', 
   state.saveReceipt(target, { thread_id: 't3', turn_id: 'c', status: 'running', turn_seq: 3, node_instance_id: 'i1' }, 'C', 'rC', before);
   assert.equal(state.getThreadState(state.getState(), k3).turn, 'b');
 
-  // (b) Post-restart instance (i2, turn_seq=1) is accepted after (i1, turn_seq=7).
+  // (b) Instance mismatch does not blindly overwrite; it triggers refreshThread and defers to saveDetail.
   const k4 = state.threadKey(target, 't4');
-  state.saveDetail(k4, { id: 't4', messages: [], turn_seq: 7, node_instance_id: 'i1' }, state.eventVersion(), state.getState().epoch);
+  state.saveDetail(k4, { id: 't4', messages: [], turn_seq: 7, node_instance_id: 'i1', running: true, pending_approvals: [{ request_id: 'old-ap' }] }, state.eventVersion(), state.getState().epoch);
+  detailCalls.length = 0;
+  threadDetail = { id: 't4', messages: [], turn_seq: 1, node_instance_id: 'i2', running: false };
+  state.saveReceipt(target, { thread_id: 't4', turn_id: 'fresh', status: 'running', turn_seq: 1, node_instance_id: 'i2' }, 'F', 'rF', before);
+  // Before authoritative refresh resolves, i1 stays intact.
+  assert.equal(state.getThreadState(state.getState(), k4).inst, 'i1');
+  assert.equal(detailCalls.length, 1);
+  await settle();
+  // Authoritative saveDetail switches to i2 and clears stale turn/approvals; i2 receipt is then accepted.
+  assert.equal(state.getThreadState(state.getState(), k4).inst, 'i2');
+  assert.equal(state.getThreadState(state.getState(), k4).turnSeq, 1);
+  assert.deepEqual(state.getThreadState(state.getState(), k4).approvals, []);
   state.saveReceipt(target, { thread_id: 't4', turn_id: 'fresh', status: 'running', turn_seq: 1, node_instance_id: 'i2' }, 'F', 'rF', before);
   assert.equal(state.getThreadState(state.getState(), k4).turn, 'fresh');
-  assert.equal(state.getThreadState(state.getState(), k4).turnSeq, 1);
+  // (a2) While i2 is active, a late i1 receipt does NOT overwrite i2 and triggers refreshThread.
+  threadDetail = { id: 't4', messages: [], turn_seq: 1, node_instance_id: 'i2', running: true };
+  state.saveReceipt(target, { thread_id: 't4', turn_id: 'stale', status: 'completed', turn_seq: 9, node_instance_id: 'i1' }, 'S', 'rS', before);
+  assert.equal(state.getThreadState(state.getState(), k4).inst, 'i2');
+  assert.equal(state.getThreadState(state.getState(), k4).turn, 'fresh');
+  assert.equal(detailCalls.length, 2);
+  await settle();
 
   // (c) Receipt omitting turn_id after SSE turn.started preserves SSE turn_id and stores turn_seq.
   const beforeSse = state.eventVersion();

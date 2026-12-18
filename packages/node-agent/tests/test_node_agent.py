@@ -1005,6 +1005,15 @@ class NodeAgentTest(unittest.TestCase):
         store.close()
         self.assertEqual(closed_second, [True])
 
+        # S2: _attach() cleanup exception in adapter.close() never masks the original exception.
+        app2 = NodeApp("desk", data_dir=self.root / "revb-attach", drop_enabled=False, adapters={}, auto_probe=False)
+        self.addCleanup(app2.close)
+        bad = Mock(id="codex")
+        bad.health.side_effect = ValueError("health boom")
+        bad.close.side_effect = RuntimeError("close boom")
+        with self.assertRaisesRegex(ValueError, "health boom"):
+            app2._attach("codex", bad)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -106,14 +106,14 @@ def _denied_text(text: str) -> tuple[str, str] | None:
         return "denied_path", "References forbidden agent state database"
     if _DENY_HOOKS_RE.search(text):
         return "git_hooks", "References forbidden .git/hooks path"
-    for raw in re.split(r"[/\\\s]+", text):
-        seg = raw.strip("'\"`,;:()[]{}").casefold()
+    for m in re.finditer(r"[^/\\\s]+", text):
+        seg = m.group(0).strip("'\"`,;:()[]{}").casefold()
         if seg in _DENY_SEGMENTS or seg.startswith(".env."):
             return "denied_path", f"References forbidden path or credential entry: {seg}"
     return None
 
 
-def _expr_parts(node: ast.AST, seen_div: set[int] | None = None) -> list[str]:
+def _expr_parts(node: ast.AST, seen_div: set[int] | None = None, step=None) -> list[str]:
     parts: list[str] = []
     stack: list[ast.AST] = [node]
     steps = 0
@@ -122,13 +122,18 @@ def _expr_parts(node: ast.AST, seen_div: set[int] | None = None) -> list[str]:
         if steps > MAX_AST_NODES or len(stack) > MAX_AST_STACK:
             raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner AST budget")
         cur = stack.pop()
+        if step is not None:
+            step(cur)
         if isinstance(cur, ast.Constant) and isinstance(cur.value, str):
-            parts.extend(p.casefold() for p in re.split(r"[/\\]", cur.value) if p)
-            if len(parts) > MAX_AST_NODES:
-                raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner budget")
+            for m in re.finditer(r"[^/\\]+", cur.value):
+                if len(parts) >= MAX_AST_NODES:
+                    raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner budget")
+                parts.append(m.group(0).casefold())
         elif isinstance(cur, ast.BinOp) and isinstance(cur.op, ast.Div):
             if seen_div is not None:
                 seen_div.add(id(cur))
+            if len(stack) + 2 > MAX_AST_STACK:
+                raise _ScanBudgetExceeded(getattr(node, "lineno", None), "Expression exceeds scanner AST budget")
             stack.append(cur.right)
             stack.append(cur.left)
         elif isinstance(cur, ast.Call):
@@ -163,6 +168,27 @@ class _PythonScanner:
         self.nodes += 1
         if self.nodes > MAX_AST_NODES:
             self._exceed(node, "AST node count exceeds scanner budget")
+
+    @staticmethod
+    def _reverse_tail(items: list, start: int) -> None:
+        lo, hi = start, len(items) - 1
+        while lo < hi:
+            items[lo], items[hi] = items[hi], items[lo]
+            lo += 1
+            hi -= 1
+
+    def _push_one(self, stack: list[tuple[str, object]], item: tuple[str, object], node: ast.AST | None) -> None:
+        if len(stack) >= MAX_AST_STACK:
+            self._exceed(node, "AST traversal stack exceeds scanner budget")
+        stack.append(item)
+
+    def _push_nodes(self, stack: list[tuple[str, object]], nodes, node: ast.AST | None) -> None:
+        start = len(stack)
+        for child in nodes:
+            if len(stack) >= MAX_AST_STACK:
+                self._exceed(node, "AST traversal stack exceeds scanner budget")
+            stack.append(("node", child))
+        self._reverse_tail(stack, start)
 
     @staticmethod
     def _exceed(node: ast.AST | None, message: str, *, scan_wide: bool = False) -> None:
@@ -248,8 +274,8 @@ class _PythonScanner:
         steps: list[tuple[str, object]] = []
         pairs: list[tuple[ast.AST, ast.AST | None]] = [(target, value)]
         while pairs:
-            self._step(None)
             tgt, val = pairs.pop()
+            self._step(tgt)
             if isinstance(tgt, ast.Name):
                 steps.append(("bind", (tgt.id, self._alias_value(val) if val is not None else "", tgt)))
             elif isinstance(tgt, (ast.Tuple, ast.List)):
@@ -265,6 +291,8 @@ class _PythonScanner:
                     for te in reversed(tgt.elts):
                         pairs.append((te, None))
             elif isinstance(tgt, ast.Starred):
+                if len(pairs) >= MAX_AST_STACK:
+                    self._exceed(tgt, "AST unpacking exceeds scanner stack limit")
                 pairs.append((tgt.value, None))
             else:
                 steps.append(("node", tgt))
@@ -273,47 +301,79 @@ class _PythonScanner:
         return steps
 
     @staticmethod
-    def _args_outer(args: ast.arguments) -> tuple[list[ast.AST], list[str]]:
-        all_args = [*args.posonlyargs, *args.args, *args.kwonlyargs]
+    def _iter_args(args: ast.arguments):
+        yield from args.posonlyargs
+        yield from args.args
+        yield from args.kwonlyargs
         if args.vararg is not None:
-            all_args.append(args.vararg)
+            yield args.vararg
         if args.kwarg is not None:
-            all_args.append(args.kwarg)
-        outer = [
-            *args.defaults,
-            *(d for d in args.kw_defaults if d is not None),
-            *(a.annotation for a in all_args if a.annotation is not None),
-        ]
-        return outer, [a.arg for a in all_args]
+            yield args.kwarg
+
+    def _args_outer(self, args: ast.arguments, node: ast.AST, max_outer: int) -> tuple[list[ast.AST], dict[str, str]]:
+        self._step(args)
+        params: dict[str, str] = {}
+        for a in self._iter_args(args):
+            self._step(a)
+            self._charge(len(a.arg), a, "Symbol table exceeds scanner budget")
+            params[a.arg] = ""
+        outer: list[ast.AST] = []
+        for d in args.defaults:
+            if len(outer) >= max_outer:
+                self._exceed(node, "AST traversal stack exceeds scanner budget")
+            outer.append(d)
+        for d in args.kw_defaults:
+            if d is None:
+                continue
+            if len(outer) >= max_outer:
+                self._exceed(node, "AST traversal stack exceeds scanner budget")
+            outer.append(d)
+        for a in self._iter_args(args):
+            if a.annotation is None:
+                continue
+            if len(outer) >= max_outer:
+                self._exceed(node, "AST traversal stack exceeds scanner budget")
+            outer.append(a.annotation)
+        return outer, params
 
     def _check_import(self, node: ast.Import) -> None:
         line = getattr(node, "lineno", None)
         for a in node.names:
+            self._step(a)
             top = a.name.split(".", 1)[0]
             self._bind(a.asname or top, a.name if a.asname else top, node=node)
             if top == "ctypes":
                 self.add("warning", "import_ctypes", self.rel, line, "Imports ctypes")
             elif top in ("urllib", "socket") or a.name == "http.client" or a.name.startswith("http.client."):
                 self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {a.name}")
+            if self._is_capped is not None and self._is_capped():
+                return
 
     def _check_import_from(self, node: ast.ImportFrom) -> None:
         if not node.module or node.level:
+            for a in node.names:
+                self._step(a)
             return
         line = getattr(node, "lineno", None)
         mod, top = node.module, node.module.split(".", 1)[0]
         for a in node.names:
+            self._step(a)
             if a.name != "*":
                 if len(mod) + 1 + len(a.name) > MAX_RESOLVED_LEN:
                     self._exceed(node, "Imported alias exceeds scanner length limit")
                 self._bind(a.asname or a.name, f"{mod}.{a.name}", node=node)
             if mod == "http" and a.name == "client":
                 self.add("warning", "network_import", self.rel, line, "Imports outbound network module: http.client")
+            if self._is_capped is not None and self._is_capped():
+                return
         if top == "ctypes":
             self.add("warning", "import_ctypes", self.rel, line, "Imports ctypes")
         elif top in ("urllib", "socket") or mod == "http.client" or mod.startswith("http.client."):
             self.add("warning", "network_import", self.rel, line, f"Imports outbound network module: {mod}")
 
     def _check_call(self, node: ast.Call) -> None:
+        if len(node.args) + len(node.keywords) > MAX_AST_NODES:
+            self._exceed(node, "AST node count exceeds scanner budget")
         line = getattr(node, "lineno", None)
         target = self._resolve(node.func)
         base = target.removeprefix("builtins.")
@@ -343,7 +403,7 @@ class _PythonScanner:
             if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
                 self.add("warning", "dynamic_import", self.rel, line, f"Dynamic import via {target}()")
         if target in _PATH_CALLS or target.endswith(".joinpath") or (isinstance(node.func, ast.Attribute) and node.func.attr == "joinpath"):
-            parts = _expr_parts(node)
+            parts = _expr_parts(node, step=self._step)
             if ".git" in parts and "hooks" in parts:
                 self.add("error", "git_hooks", self.rel, line, "Constructs forbidden .git/hooks path")
 
@@ -371,132 +431,149 @@ class _PythonScanner:
                 continue
             if op == "assign":
                 targets, value_expr = payload  # type: ignore[misc]
-                steps: list[tuple[str, object]] = []
+                start = len(stack)
                 for tgt in targets:
-                    steps.extend(self._resolve_bindings(tgt, value_expr))
-                    if len(stack) + len(steps) > MAX_AST_STACK:
-                        self._exceed(tgt, "AST traversal stack exceeds scanner budget")
-                for step in reversed(steps):
-                    stack.append(step)
+                    for step in self._resolve_bindings(tgt, value_expr):
+                        self._push_one(stack, step, tgt)
+                self._reverse_tail(stack, start)
                 continue
             node = payload
             self._step(node if isinstance(node, ast.AST) else None)
             if isinstance(node, ast.Module):
-                if len(stack) + len(node.body) + 2 > MAX_AST_STACK:
-                    self._exceed(node, "AST traversal stack exceeds scanner budget")
-                stack.append(("pop_scope", None))
-                for stmt in reversed(node.body):
-                    stack.append(("node", stmt))
-                stack.append(("push_scope", ({}, "module")))
+                start = len(stack)
+                self._push_one(stack, ("push_scope", ({}, "module")), node)
+                for stmt in node.body:
+                    self._push_one(stack, ("node", stmt), node)
+                self._push_one(stack, ("pop_scope", None), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                outer, params = self._args_outer(node.args)
-                self._charge(sum(len(p) for p in params), node, "Symbol table exceeds scanner budget")
-                ops: list[tuple[str, object]] = [("node", d) for d in node.decorator_list]
-                ops.extend(("node", x) for x in outer)
+                outer, params = self._args_outer(node.args, node, MAX_AST_STACK - len(stack))
+                for tp in getattr(node, "type_params", ()):
+                    self._step(tp)
+                start = len(stack)
+                for d in node.decorator_list:
+                    self._push_one(stack, ("node", d), node)
+                for x in outer:
+                    self._push_one(stack, ("node", x), node)
                 if node.returns is not None:
-                    ops.append(("node", node.returns))
-                ops.append(("bind", (node.name, "", node)))
-                ops.append(("push_scope", ({p: "" for p in params}, "func")))
-                ops.extend(("node", s) for s in node.body)
-                ops.append(("pop_scope", None))
-                if len(stack) + len(ops) > MAX_AST_STACK:
-                    self._exceed(node, "AST traversal stack exceeds scanner budget")
-                stack.extend(reversed(ops))
+                    self._push_one(stack, ("node", node.returns), node)
+                self._push_one(stack, ("bind", (node.name, "", node)), node)
+                self._push_one(stack, ("push_scope", (params, "func")), node)
+                for s in node.body:
+                    self._push_one(stack, ("node", s), node)
+                self._push_one(stack, ("pop_scope", None), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.Lambda):
-                outer, params = self._args_outer(node.args)
-                self._charge(sum(len(p) for p in params), node, "Symbol table exceeds scanner budget")
-                ops = [("node", x) for x in outer]
-                ops.append(("push_scope", ({p: "" for p in params}, "func")))
-                ops.append(("node", node.body))
-                ops.append(("pop_scope", None))
-                if len(stack) + len(ops) > MAX_AST_STACK:
-                    self._exceed(node, "AST traversal stack exceeds scanner budget")
-                stack.extend(reversed(ops))
+                outer, params = self._args_outer(node.args, node, MAX_AST_STACK - len(stack))
+                start = len(stack)
+                for x in outer:
+                    self._push_one(stack, ("node", x), node)
+                self._push_one(stack, ("push_scope", (params, "func")), node)
+                self._push_one(stack, ("node", node.body), node)
+                self._push_one(stack, ("pop_scope", None), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.ClassDef):
-                ops = [("node", d) for d in node.decorator_list]
-                ops.extend(("node", b) for b in node.bases)
-                ops.extend(("node", kw.value) for kw in node.keywords)
-                ops.append(("push_scope", ({}, "class")))
-                ops.extend(("node", s) for s in node.body)
-                ops.append(("pop_scope", None))
-                ops.append(("bind", (node.name, "")))
-                stack.extend(reversed(ops))
+                for tp in getattr(node, "type_params", ()):
+                    self._step(tp)
+                start = len(stack)
+                for d in node.decorator_list:
+                    self._push_one(stack, ("node", d), node)
+                for b in node.bases:
+                    self._push_one(stack, ("node", b), node)
+                for kw in node.keywords:
+                    self._step(kw)
+                    self._push_one(stack, ("node", kw.value), node)
+                self._push_one(stack, ("push_scope", ({}, "class")), node)
+                for s in node.body:
+                    self._push_one(stack, ("node", s), node)
+                self._push_one(stack, ("pop_scope", None), node)
+                self._push_one(stack, ("bind", (node.name, "", node)), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
                 elts = (node.key, node.value) if isinstance(node, ast.DictComp) else (node.elt,)
                 gens = node.generators
-                ops = [("node", gens[0].iter), ("push_scope", ({}, "comp"))]
+                start = len(stack)
+                self._push_one(stack, ("node", gens[0].iter), node)
+                self._push_one(stack, ("push_scope", ({}, "comp")), node)
                 for idx, gen in enumerate(gens):
+                    self._step(gen)
                     if idx > 0:
-                        ops.append(("node", gen.iter))
-                    ops.append(("assign", ((gen.target,), None)))
-                    ops.extend(("node", cond) for cond in gen.ifs)
-                ops.extend(("node", elt) for elt in elts)
-                ops.append(("pop_scope", None))
-                stack.extend(reversed(ops))
+                        self._push_one(stack, ("node", gen.iter), node)
+                    self._push_one(stack, ("assign", ((gen.target,), None)), node)
+                    for cond in gen.ifs:
+                        self._push_one(stack, ("node", cond), node)
+                for elt in elts:
+                    self._push_one(stack, ("node", elt), node)
+                self._push_one(stack, ("pop_scope", None), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.Import):
                 self._check_import(node)
             elif isinstance(node, ast.ImportFrom):
                 self._check_import_from(node)
             elif isinstance(node, ast.Assign):
-                stack.append(("assign", (node.targets, node.value)))
-                stack.append(("node", node.value))
+                self._push_one(stack, ("assign", (node.targets, node.value)), node)
+                self._push_one(stack, ("node", node.value), node)
             elif isinstance(node, ast.AnnAssign):
-                ops = [("node", node.annotation)]
+                start = len(stack)
+                self._push_one(stack, ("node", node.annotation), node)
                 if node.value is not None:
-                    ops.append(("node", node.value))
-                    ops.append(("assign", ((node.target,), node.value)))
+                    self._push_one(stack, ("node", node.value), node)
+                    self._push_one(stack, ("assign", ((node.target,), node.value)), node)
                 elif not isinstance(node.target, ast.Name):
-                    ops.append(("node", node.target))
-                stack.extend(reversed(ops))
+                    self._push_one(stack, ("node", node.target), node)
+                else:
+                    self._step(node.target)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.NamedExpr):
-                stack.append(("bind_named", (node.target.id, node.value)))
-                stack.append(("node", node.value))
+                self._step(node.target)
+                self._push_one(stack, ("bind_named", (node.target.id, node.value)), node)
+                self._push_one(stack, ("node", node.value), node)
             elif isinstance(node, (ast.For, ast.AsyncFor)):
-                ops = [("node", node.iter), ("assign", ((node.target,), None))]
-                ops.extend(("node", s) for s in node.body)
-                ops.extend(("node", s) for s in node.orelse)
-                stack.extend(reversed(ops))
+                start = len(stack)
+                self._push_one(stack, ("node", node.iter), node)
+                self._push_one(stack, ("assign", ((node.target,), None)), node)
+                for s in node.body:
+                    self._push_one(stack, ("node", s), node)
+                for s in node.orelse:
+                    self._push_one(stack, ("node", s), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, (ast.With, ast.AsyncWith)):
-                ops = []
+                start = len(stack)
                 for item in node.items:
-                    ops.append(("node", item.context_expr))
+                    self._step(item)
+                    self._push_one(stack, ("node", item.context_expr), node)
                     if item.optional_vars is not None:
-                        ops.append(("assign", ((item.optional_vars,), None)))
-                ops.extend(("node", s) for s in node.body)
-                stack.extend(reversed(ops))
+                        self._push_one(stack, ("assign", ((item.optional_vars,), None)), node)
+                for s in node.body:
+                    self._push_one(stack, ("node", s), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.ExceptHandler):
-                ops = []
+                start = len(stack)
                 if node.type is not None:
-                    ops.append(("node", node.type))
+                    self._push_one(stack, ("node", node.type), node)
                 if node.name:
-                    ops.append(("bind", (node.name, "")))
-                ops.extend(("node", s) for s in node.body)
-                stack.extend(reversed(ops))
+                    self._push_one(stack, ("bind", (node.name, "", node)), node)
+                for s in node.body:
+                    self._push_one(stack, ("node", s), node)
+                self._reverse_tail(stack, start)
             elif isinstance(node, ast.Constant):
                 if isinstance(node.value, (str, bytes)):
                     val = node.value.decode("latin-1") if isinstance(node.value, bytes) else node.value
                     if hit := _denied_text(val):
                         self.add("error", hit[0], self.rel, getattr(node, "lineno", None), hit[1])
             elif isinstance(node, ast.BinOp):
+                self._step(node.op)
                 if isinstance(node.op, ast.Div) and id(node) not in self._checked_div:
-                    parts = _expr_parts(node, self._checked_div)
+                    parts = _expr_parts(node, self._checked_div, step=self._step)
                     if ".git" in parts and "hooks" in parts:
                         self.add("error", "git_hooks", self.rel, getattr(node, "lineno", None), "Constructs forbidden .git/hooks path")
-                stack.append(("node", node.right))
-                stack.append(("node", node.left))
+                self._push_one(stack, ("node", node.right), node)
+                self._push_one(stack, ("node", node.left), node)
             elif isinstance(node, ast.Call):
                 self._check_call(node)
-                children = list(ast.iter_child_nodes(node))
-                if len(stack) + len(children) > MAX_AST_STACK:
-                    self._exceed(node, "AST traversal stack exceeds scanner budget")
-                for child in reversed(children):
-                    stack.append(("node", child))
+                self._push_nodes(stack, ast.iter_child_nodes(node), node)
             elif isinstance(node, ast.AST):
-                children = list(ast.iter_child_nodes(node))
-                if len(stack) + len(children) > MAX_AST_STACK:
-                    self._exceed(node, "AST traversal stack exceeds scanner budget")
-                for child in reversed(children):
-                    stack.append(("node", child))
+                self._push_nodes(stack, ast.iter_child_nodes(node), node)
 
 
 def _scan_python(rel: str, raw: bytes, add, scan_budget: list[int] | None = None, is_capped=None) -> bool:

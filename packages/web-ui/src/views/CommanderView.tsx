@@ -655,7 +655,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       const wsId = resolveRaceWorkspace(primaryRaceMeta, activeWorkspaceId);
       targets.push({
         key: 'primary', paneId: primaryPaneId, isPrimary: true, target, title: `${node.name} · ${label}`,
-        workspaceId: wsId, canOpenFull: Boolean(wsId && activeWorkspaceId), thread, raceMeta: primaryRaceMeta,
+        workspaceId: wsId, canOpenFull: Boolean(wsId && activeWorkspaceId && activeWorkspaceId === wsId), thread, raceMeta: primaryRaceMeta,
       });
     }
     for (const pane of extraPanes) {
@@ -1553,6 +1553,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       {compareOpen && canCompare && <RaceDiffCompareDialog targets={raceCompareTargets} epoch={epoch}
         close={() => setCompareOpen(false)} onOpenFull={item => {
           if (!item.canOpenFull || !item.workspaceId) return;
+          if (item.isPrimary && (!activeWorkspaceId || activeWorkspaceId !== item.workspaceId)) return;
           setCompareOpen(false);
           if (item.isPrimary) {
             rowProps.openDiff({});

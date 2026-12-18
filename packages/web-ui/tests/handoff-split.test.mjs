@@ -1469,6 +1469,52 @@ test('RaceDiffCompareDialog uses raceMeta.workspaceId before thread detail loads
   assert.equal(refreshed.length, 2);
   d2.unmount();
   withoutMeta.unmount();
+
+  // Primary "Full diff" stays disabled and blocked when activeWorkspaceId differs from raceMeta.workspaceId.
+  const sel = { node: 'desk', adapter: 'codex', workspace: '', thread: 't-mismatch' };
+  const tKey = mockState.threadKey(sel, 't-mismatch');
+  state.selection = sel;
+  state.threads.set(tKey, {
+    approvals: [], artifacts: [], revision: 1, detail: { id: 't-mismatch', workspace_id: 'ws-parent', messages: [] },
+  });
+  const mismatchView = fixture(ctx, () => AgentPane({
+    ...launchedProps,
+    selection: sel,
+    primaryRaceMeta: { raceId: 'r', taskId: 'race-1', parentWorkspaceId: 'ws-parent', workspaceId: 'ws-child', branch: 'hyperade/race-1' },
+    extraPanes: [
+      { paneId: 'p2', nodeId: 'desk', adapterId: 'other', threadId: 't2', workspaceId: 'ws-other',
+        raceMeta: { raceId: 'r', taskId: 'race-2', parentWorkspaceId: 'ws-parent', workspaceId: 'ws-other', branch: 'hyperade/race-2' } },
+    ],
+    paneStatus: {},
+  }));
+  mismatchView();
+  await setImmediate();
+  button(mismatchView(), 'raceCompareDiffs').onClick();
+  const cmp3 = nodes(mismatchView()).find(n => n.type?.name === 'RaceDiffCompareDialog');
+  const d3 = fixture(ctx, () => cmp3.type(cmp3.props));
+  const primaryBtn = button(find(d3(), 'section')[0].children, 'raceCompareOpenFull');
+  assert.equal(primaryBtn.disabled, true);
+  primaryBtn.onClick();
+  const openDiffModal = () => nodes(mismatchView()).find(n => n.type === 'lazy' && 'readCheckpoint' in (n.props ?? {}));
+  assert.ok(nodes(mismatchView()).find(n => n.type?.name === 'RaceDiffCompareDialog'));
+  assert.equal(openDiffModal(), undefined);
+  // Even a stale callback claiming canOpenFull=true is blocked while activeWorkspaceId is ws-parent.
+  cmp3.props.onOpenFull({ ...cmp3.props.targets[0], canOpenFull: true });
+  assert.equal(openDiffModal(), undefined);
+  d3.unmount();
+
+  state.threads.set(tKey, {
+    approvals: [], artifacts: [], revision: 2, detail: { id: 't-mismatch', workspace_id: 'ws-child', messages: [] },
+  });
+  const cmp4 = nodes(mismatchView()).find(n => n.type?.name === 'RaceDiffCompareDialog');
+  const d4 = fixture(ctx, () => cmp4.type(cmp4.props));
+  const matchedBtn = button(find(d4(), 'section')[0].children, 'raceCompareOpenFull');
+  assert.equal(matchedBtn.disabled, false);
+  matchedBtn.onClick();
+  assert.equal(nodes(mismatchView()).find(n => n.type?.name === 'RaceDiffCompareDialog'), undefined);
+  assert.equal(openDiffModal()?.props.workspaceId, 'ws-child');
+  d4.unmount();
+  mismatchView.unmount();
 });
 
 test('CommanderView closes projectDialog and resets S2 state on target switch, isolates treeTask on first render, blocks busy closePrimary, and guards same-tuple uploads/receipts', async ctx => {

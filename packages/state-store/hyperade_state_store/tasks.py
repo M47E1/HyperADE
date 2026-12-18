@@ -202,20 +202,21 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
     req_match = None if turn_id else request_id
     match_seq = turn_seq if not turn_id and not request_id else None
     # A new turn ID wins over a request ID reused after the node's cache expires.
-    if instance_id:
-        duplicate = db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND
-                                  (turn_id=? OR (node_instance_id=? AND (request_id=? OR turn_seq=?)))""",
-                               (task_id, turn_id, instance_id, req_match, match_seq)).fetchone()
-    else:
-        duplicate = db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND
-                                  (turn_id=? OR request_id=? OR (node_instance_id='' AND turn_seq=?))""",
-                               (task_id, turn_id, req_match, match_seq)).fetchone()
+    # Partition turn_id, request_id, and turn_seq dedup by node_instance_id (legacy '' only matches '').
+    duplicate = db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND node_instance_id=? AND
+                              (turn_id=? OR request_id=? OR turn_seq=?)""",
+                           (task_id, instance_id, turn_id, req_match, match_seq)).fetchone()
     if duplicate:
         return None  # Duplicate receipt: no new turn or prompt to project.
-    if row and turn_id and row["turn_id"]:
+    same_inst_echo = row is not None and (
+        (row["node_instance_id"] or "") == instance_id
+        or not (row["node_instance_id"] or "") and bool(instance_id)
+        and since is not None and (row["started_seq"] or 0) > since
+    )
+    if same_inst_echo and turn_id and row["turn_id"]:
         echo = turn_id == row["turn_id"]
     else:
-        echo = row and since is not None and (row["started_seq"] or 0) > since
+        echo = same_inst_echo and since is not None and (row["started_seq"] or 0) > since
     if echo:
         turn_id = turn_id or row["turn_id"]
         if turn_id and not row["turn_id"]:
@@ -327,8 +328,10 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
     if row["state"] not in ("RUNNING", "WAITING_APPROVAL"):
         return
     if turn_id and turn_id != row["turn_id"]:
-        if row["turn_id"] or db.execute("SELECT 1 FROM task_receipts WHERE task_id=? AND turn_id=?",
-                                       (row["id"], turn_id)).fetchone():
+        row_inst = row["node_instance_id"] or ""
+        if row["turn_id"] or db.execute(
+                "SELECT 1 FROM task_receipts WHERE task_id=? AND node_instance_id=? AND turn_id=?",
+                (row["id"], row_inst, turn_id)).fetchone():
             return
         _bind_turn(db, row, turn_id)
         row = _current(db, key, node_generation)

@@ -76,12 +76,18 @@ def append(db, event, *, local_only=False, outbox=None, now=None, raw=None, appr
     return seq
 
 
+PURGED_TYPE = "_purged"
+
+
 def purge_node(db, node_id):
-    db.execute("DELETE FROM events WHERE node_id=?", (node_id,))
+    """Replace a removed node's rows in place so contiguous cold SSE replay never stalls on a gap."""
+    db.execute("""UPDATE events SET type=?, node_id='', node_generation='', adapter_id='',
+                  thread_id='', payload_json='{}', local_only=0, origin=NULL
+                  WHERE node_id=?""", (PURGED_TYPE, node_id))
 
 
 def replay(db, since, limit=32):
-    return db.execute("""SELECT seq, payload_json, local_only FROM events
+    return db.execute("""SELECT seq, payload_json, local_only, type FROM events
                          WHERE seq > ? ORDER BY seq LIMIT ?""", (since, limit)).fetchall()
 
 

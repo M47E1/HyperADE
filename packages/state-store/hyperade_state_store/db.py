@@ -124,6 +124,11 @@ _MIGRATIONS = (
         """CREATE TABLE IF NOT EXISTS revoked_generations (
             node_id TEXT NOT NULL, node_generation TEXT NOT NULL, PRIMARY KEY(node_id, node_generation)
         )""",
+        """INSERT OR IGNORE INTO revoked_generations(node_id, node_generation)
+           SELECT DISTINCT node_id, node_generation FROM tasks WHERE revoked=1 AND node_generation != ''""",
+        """CREATE TABLE IF NOT EXISTS node_generations (
+            node_id TEXT PRIMARY KEY, generation TEXT NOT NULL
+        )""",
     ),
 )
 

@@ -667,6 +667,7 @@ export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt
   const old = getThreadState(current, key);
   if (readAt < (old.detailVersion ?? 0)) return;
   const next = { ...old, detail, detailVersion: readAt, turnSeq: detail?.turn_seq, inst: detail?.node_instance_id ?? old.inst };
+  if (detail?.node_instance_id && old.inst && detail.node_instance_id !== old.inst) Object.assign(next, resetTurn, { approvals: [] });
   if (detail && old.version <= readAt) {
     next.approvals = (detail.pending_approvals ?? []).filter(row => !old.dismissed.includes(row.request_id));
     if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
@@ -685,10 +686,13 @@ export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, t
   const id = getThreadState(current, threadKey(target, thread_id)).redirect ?? thread_id;
   const key = threadKey(target, id);
   const old = getThreadState(current, key);
-  const same = !inst || !old.inst || inst === old.inst;
-  const newer = same && (old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter);
+  if (inst && old.inst && inst !== old.inst) {
+    void refreshThread(target, id, current.epoch, new AbortController().signal).catch(() => {});
+    return id;
+  }
+  const newer = old.version > startedAfter || (old.runningVersion ?? 0) > startedAfter;
   const ord = turn_seq! - old.turnSeq!;
-  if (same && (ord < 0 || (ord === 0 || newer) && !(ord > 0) && turn_id && old.turn && turn_id !== old.turn)) return id;
+  if (ord < 0 || (ord === 0 || newer) && !(ord > 0) && turn_id && old.turn && turn_id !== old.turn) return id;
   const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request, inst: inst ?? old.inst,
     turn: turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1 };
   if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|cancell?ed|interrupted)$/i.test(status), ++version);

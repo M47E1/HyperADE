@@ -33,10 +33,12 @@ HANDOFF_ORIGIN_HEADER = "X-HyperADE-Handoff-Origin"
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
 _URL_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
-_MASK_SAFE = re.compile(
-    r"""(?i)(?:https?|ssh|git)://[^\s"'`<>)\]}]+"""
-    r"""|(?<![A-Za-z0-9_:/.-])git@[^\s:@/\\]+:[^\s"'`<>)\]}]+"""
-    r"""|(?<![A-Za-z0-9_~/.-])(?:/(?:api|node/v1|ext)/[^\s"'`<>)\]}]+|/dev/null(?![A-Za-z0-9_./-]))"""
+_MASK_URL = re.compile(
+    r"""(?i)(?:https?|ssh|git)://[^\s"'`<>|;,)\]}]+"""
+    r"""|(?<![A-Za-z0-9_:/\\.-])git@[^\s:@/\\]+:[^\s"'`<>|;,)\]}]+"""
+)
+_MASK_API = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_~:/\\.-])(?:/(?:api|node/v1|ext)/[^\s"'`<>|;,)\]}]+|/dev/null(?![A-Za-z0-9_./-]))"""
 )
 _FILE_URL = re.compile(r"""(?i)\bfile://[^\s"'`<>|;,)\]}]+""")
 _UNC_PATH = re.compile(r"""(?<![A-Za-z0-9_\\/])\\\\[^\\/\s"'`<>|;]+\\[^\s"'`<>|;,)\]}]+""")
@@ -45,14 +47,10 @@ _POSIX_ROOTS = (
     r"srv|opt|var|mnt|media|etc|root|tmp|private|Volumes|data|home|Users|"
     r"workspace|workspaces|proc|sys|run|usr/local/var"
 )
-_QUOTED_DQ = re.compile(
-    rf'(?i)"(?:file://[^"\r\n]+|\\\\[^\\/"\r\n]+\\[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+'
-    rf'|/+(?:(?:[^/"\r\n]+/)+[^/"\r\n]+|(?:{_POSIX_ROOTS})))"'
-)
-_QUOTED_SQ = re.compile(
-    rf"(?i)'(?:file://[^'\r\n]+|\\\\[^\\/'\r\n]+\\[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+"
-    rf"|/+(?:(?:[^/'\r\n]+/)+[^/'\r\n]+|(?:{_POSIX_ROOTS})))'"
-)
+_QUOTED_WIN_DQ = re.compile(r'(?i)"(?:file://[^"\r\n]+|\\\\[^\\/"\r\n]+\\[^"\r\n]+|[A-Za-z]:[\\/][^"\r\n]+)"')
+_QUOTED_WIN_SQ = re.compile(r"(?i)'(?:file://[^'\r\n]+|\\\\[^\\/'\r\n]+\\[^'\r\n]+|[A-Za-z]:[\\/][^'\r\n]+)'")
+_QUOTED_POSIX_DQ = re.compile(rf'(?i)"/+(?:(?:[^/"\r\n]+/)+[^/"\r\n]+|(?:{_POSIX_ROOTS}))"')
+_QUOTED_POSIX_SQ = re.compile(rf"(?i)'/+(?:(?:[^/'\r\n]+/)+[^/'\r\n]+|(?:{_POSIX_ROOTS}))'")
 _POSIX_GEN = re.compile(r"""(?<![A-Za-z0-9_~/.-])/+(?:[^\s/"'`<>|;,)\]}]+/)+[^\s/"'`<>|;,)\]}]+""")
 _POSIX_PATH = re.compile(
     rf"""(?<![A-Za-z0-9_~/.-])/(?:(?:{_POSIX_ROOTS})/[^\s"'`<>|;,)\]}}]+|(?:{_POSIX_ROOTS})(?![A-Za-z0-9_./-]))"""
@@ -93,7 +91,8 @@ def _strip_root(text, root):
 
 def _clean_safe(value):
     value = _URL_USERINFO.sub(r"\1", value)
-    return redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", value)))
+    value = redact_credentials(_SECRET.sub("[REDACTED]", _PEM.sub("[REDACTED]", value)))
+    return _DRIVE_PATH.sub("<path>", _UNC_PATH.sub("<path>", value))
 
 
 def _clean(text, root=None):
@@ -103,25 +102,31 @@ def _clean(text, root=None):
     sentinel = "HYPMASK"
     while sentinel in text:
         sentinel += "Z"
-    saved = []
+    saved = {}
 
     def mask(match):
         token = f"{sentinel}{len(saved)}E"
-        saved.append((token, _clean_safe(match.group(0))))
+        saved[token] = _clean_safe(match.group(0))
         return token
 
-    text = _MASK_SAFE.sub(mask, text)
+    # Mask URLs first, then scrub repo root and Windows/file/UNC paths BEFORE masking /api/ paths
+    # so inputs like D:/api/private/report.txt can never masquerade as virtual API routes.
+    text = _MASK_URL.sub(mask, text)
     text = _strip_root(text, root)
-    text = _redact(text)
-    text = _QUOTED_DQ.sub('"<path>"', text)
-    text = _QUOTED_SQ.sub("'<path>'", text)
+    text = _QUOTED_WIN_DQ.sub('"<path>"', text)
+    text = _QUOTED_WIN_SQ.sub("'<path>'", text)
     text = _FILE_URL.sub("<path>", text)
     text = _UNC_PATH.sub("<path>", text)
     text = _DRIVE_PATH.sub("<path>", text)
+    text = _MASK_API.sub(mask, text)
+    text = _redact(text)
+    text = _QUOTED_POSIX_DQ.sub('"<path>"', text)
+    text = _QUOTED_POSIX_SQ.sub("'<path>'", text)
     text = _POSIX_GEN.sub("<path>", text)
     text = _POSIX_PATH.sub("<path>", text)
-    for token, value in saved:
-        text = text.replace(token, value)
+    if saved:
+        restore = re.compile(rf"{sentinel}(?:0|[1-9][0-9]*)E")
+        text = restore.sub(lambda m: saved.get(m.group(0), m.group(0)), text)
     return text
 
 
@@ -388,10 +393,11 @@ def prepare_handoff(app, args, *, include_workspace=False, caller_id="local"):
                    open_questions=args.get("open_questions", []), constraints=args.get("constraints", []),
                    source_summary=dict(adapter_id=aid, turn_count=turns))
     clean, patch, warnings = redact_handoff(handoff, raw.decode() if raw else None, root=root)
-    if hasattr(app, "record_handoff_origin"):
+    # Only record/expose a verified same-workspace origin when the thread is authoritatively bound on Node.
+    if bound is not None and hasattr(app, "record_handoff_origin"):
         app.record_handoff_origin(clean["handoff_id"], root, caller_id, clean["repo_ref"], clean["patch_sha256"])
     result = dict(handoff=clean, patch=patch, warnings=warnings)
-    if include_workspace and isinstance(ws, dict) and isinstance(ws.get("id"), str) and ws["id"]:
+    if bound is not None and include_workspace and isinstance(ws, dict) and isinstance(ws.get("id"), str) and ws["id"]:
         result["source_workspace_id"] = ws["id"]
         result["source_root_sha256"] = sha256(os.path.normcase(os.path.realpath(root)).encode()).hexdigest()
     return result

@@ -97,6 +97,22 @@ class OpenWorkspaceTests(unittest.TestCase):
                 self.assertEqual(self.post(403), {"error": "forbidden"})
         self.launch.assert_not_called()
 
+    def test_mode_round_trip_during_body_read_is_rejected(self):
+        from hyperade_hub_gateway.server import Handler
+
+        hub = self.server.gateway
+        orig_body = Handler._body
+
+        def flipped_body(handler, limit):
+            raw = orig_body(handler, limit)
+            hub.toggle_demo(True)
+            hub.toggle_demo(False)
+            return raw
+
+        with patch.object(Handler, "_body", flipped_body):
+            self.assertEqual(self.post(403), {"error": "forbidden"})
+        self.launch.assert_not_called()
+
 
 class LauncherTests(unittest.TestCase):
     project = Path("project & notes")

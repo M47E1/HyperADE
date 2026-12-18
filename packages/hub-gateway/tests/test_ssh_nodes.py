@@ -668,10 +668,14 @@ class SshNodeTests(unittest.TestCase):
         # #10: sqlite3.Error during tasks.pending must not save link or leave fake success.
         import sqlite3, zipfile
         bad = ssh._Link(dict(HOST, id="sqlfail"), False, agent=None)
-        with patch.object(self.manager, "_authenticate"), \
-                patch.object(ssh.tasks, "pending", side_effect=sqlite3.OperationalError("locked")):
-            with self.assertRaises(sqlite3.OperationalError):
-                self.manager._monitor(bad, Mock(), tunnel_proc)
+        self.manager._links["sqlfail"] = bad
+        try:
+            with patch.object(self.manager, "_authenticate"), \
+                    patch.object(ssh.tasks, "pending", side_effect=sqlite3.OperationalError("locked")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    self.manager._monitor(bad, Mock(), tunnel_proc)
+        finally:
+            self.manager._links.pop("sqlfail", None)
         self.assertFalse(bad.saved)
         self.assertNotIn("sqlfail", self.hub.remote)
         # #5a: initial-connect failure retires launched remote agent so its lock is not leaked.
@@ -815,6 +819,7 @@ class SshNodeTests(unittest.TestCase):
     def test_revb_restore_always_backfills_and_remove_failure_is_retryable(self):
         import sqlite3
         from hyperade_hub_gateway.remote import CursorReset
+        from hyperade_state_store import search
 
         # #2: restore() backfills legacy empty-gen tasks even when registration_id is already on disk.
         reg = "b" * 32
@@ -841,13 +846,64 @@ class SshNodeTests(unittest.TestCase):
             self.manager.connect(dict(HOST, host="worker"))
         self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "node_id_already_registered"))
         self.assertEqual(self.manager.rows(), [])
-        # Persisted pending_removal stays reserved across restart if revoke fails again, then cleans on retry.
+        # Persisted pending_removal stays reserved across restart if revoke fails again, then cleans tasks+events+search (S3).
         saved = json.loads(self.manager.path.read_bytes())
         self.assertTrue(saved["nodes"][0]["pending_removal"])
+        with patch.object(search, "purge_nodes", wraps=search.purge_nodes) as spy_purge:
+            fresh_fail = ssh.SshNodeManager(self.hub, ssh_bin=self.manager.ssh_bin)
+            self.hub.ssh_nodes = self.manager = fresh_fail
+            with patch.object(tasks, "revoke_node", side_effect=sqlite3.OperationalError("still locked")):
+                fresh_fail.restore()
+            self.assertIn("box", fresh_fail)
+            # #5: concurrent reconnect() cannot resurrect a pending_removal link after wait.
+            old_link = fresh_fail._links["box"]
+            old_link.spec["pending_removal"] = False
+            old_link.worker = Mock(join=lambda: old_link.spec.__setitem__("pending_removal", True))
+            with self.assertRaises(AdapterError) as rctx:
+                fresh_fail.reconnect("box")
+            self.assertEqual((rctx.exception.status, rctx.exception.code), (409, "ssh_stopped"))
 
-        self.manager.remove("box")
-        self.assertNotIn("box", self.manager)
+            fresh_ok = ssh.SshNodeManager(self.hub, ssh_bin=self.manager.ssh_bin)
+            self.hub.ssh_nodes = self.manager = fresh_ok
+            fresh_ok.restore()
+            self.assertNotIn("box", fresh_ok)
+            self.assertTrue(any(call.args[1] == {"box"} for call in spy_purge.call_args_list))
         with self.hub.store.transaction() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM events WHERE node_id='box'").fetchone()[0], 0)
         with self.assertRaises(CursorReset):
             self.hub.log.read(old_cursor, Event())
+
+    def test_revb_r1_backfill_save_and_bind_failures_fail_closed(self):
+        import sqlite3
+
+        # #4: _save() failure during registration_id backfill does NOT bind tasks or start the node.
+        write_private(self.manager.path, json.dumps({"schema": 1, "nodes": [HOST]}).encode())
+        with self.hub.store.transaction() as db:
+            tasks.start(db, ("box", "codex", "legacy3"), {"turn_id": "l3"})
+        with patch.object(self.manager, "_save", side_effect=OSError("disk full")), \
+                patch.object(self.manager, "_start") as spy_start:
+            self.manager.restore()
+            spy_start.assert_not_called()
+        self.assertTrue(self.manager._load_error)
+        self.assertNotIn("box", self.manager)
+        with self.hub.store.transaction() as db:
+            row, = tasks.pending(db, "box")
+            self.assertEqual(row["node_generation"], "")
+
+        # #4: bind_node_generation() failure after _save() also fails closed without starting the node.
+        with patch.object(tasks, "bind_node_generation", side_effect=sqlite3.OperationalError("busy")), \
+                patch.object(self.manager, "_start") as spy_start:
+            self.manager.restore()
+            spy_start.assert_not_called()
+        self.assertTrue(self.manager._load_error)
+        reg = json.loads(self.manager.path.read_bytes())["nodes"][0]["registration_id"]
+        self.assertRegex(reg, r"^[0-9a-f]{32}$")
+
+        # Retrying restore() succeeds, binds legacy3 to persisted reg, and starts the node.
+        with patch.object(self.manager, "_start") as spy_start:
+            self.manager.restore()
+            spy_start.assert_called_once()
+        self.assertFalse(self.manager._load_error)
+        with self.hub.store.transaction() as db:
+            self.assertEqual(tasks.pending(db, "box", node_generation=reg)[0]["thread_id"], "legacy3")
+        self.manager._links.clear()

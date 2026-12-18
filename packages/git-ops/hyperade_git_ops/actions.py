@@ -16,7 +16,8 @@ from urllib.request import url2pathname
 
 from . import checkpoint as cp
 from .runner import AGENT_DIRS, Git, GitOpError, _environment
-from .worktree import _allowed, _dirty, _is_managed, _plain, _read_file, _repository, _worktree_fields
+from .worktree import (_allowed, _dirty, _is_managed, _plain, _read_file, _repository, _verify_identity,
+                       _worktree_fields)
 
 _BRANCH = re.compile(r"[\w][\w./-]{0,254}")
 _DISCARD = "git/discard"
@@ -387,11 +388,14 @@ def _check_source_worktree(git, source_branch, data_dir=None):
             if not source_path.is_dir() or not _plain(source_path / ".git").exists():
                 raise GitOpError(409, "source_worktree_dirty", unverifiable)
             source_git = git.at(source_path)
+            primary_git = source_git.at(git.root)
+            if not _verify_identity(primary_git, source_git, source_path, source_branch):
+                raise GitOpError(409, "source_worktree_dirty", unverifiable)
             row = dict(path=str(source_path), branch=source_branch)
             managed = index != 0 and _is_managed(row, primary_path, data_dir)
             dirty = _dirty(source_git, managed)
             merging = bool(_rev(source_git, "MERGE_HEAD"))
-        except OSError:
+        except (OSError, UnicodeError):
             raise GitOpError(409, "source_worktree_dirty", unverifiable) from None
         except GitOpError as exc:
             if exc.code in ("unsafe_path", "unsafe_git_config", "unsafe_git_command",

@@ -1151,3 +1151,181 @@ class StateRoutes(unittest.TestCase):
         finally:
             release.set()
             holder_thread.join(2)
+
+    def test_rev_r1_deadlock_mesh_cleanup_cold_replay_probe_and_close(self):
+        import sqlite3
+        import time
+        from hyperade_adapter_base import AdapterError
+        from hyperade_hub_gateway.gateway import EventLog
+        from hyperade_hub_gateway.remote import RemoteNode
+        from hyperade_state_store import events, tasks
+
+        with self.hub(Mock(return_value=reply({"thread_id": "t", "turn_id": "a"}))) as hub:
+            # Rev-A R1 #1: write_scope called on the same thread during toggle_demo reload raises 409 (no deadlock).
+            caught = {}
+            orig_reload = hub._reload_extensions
+
+            def bad_reload():
+                try:
+                    with hub.write_scope(allow_demo=False):
+                        pass
+                except AdapterError as exc:
+                    caught["err"] = (exc.status, exc.code)
+                return orig_reload()
+
+            with patch.object(hub, "_reload_extensions", side_effect=bad_reload):
+                hub.toggle_demo(True)
+            self.assertEqual(caught.get("err"), (409, "demo_mode_changed"))
+            hub.toggle_demo(False)
+
+            # #8: enter-demo timeout replaces _agent_setup_cancel with a fresh unset Event (old ref stays set).
+            hub._drain_timeout = 0.1
+            old_cancel = hub._agent_setup_cancel
+            with hub.write_scope(allow_demo=False):
+                with self.assertRaises(AdapterError) as ctx:
+                    hub.toggle_demo(True)
+                self.assertEqual(ctx.exception.code, "hub_busy")
+            self.assertTrue(old_cancel.is_set())
+            self.assertIsNot(hub._agent_setup_cancel, old_cancel)
+            self.assertFalse(hub._agent_setup_cancel.is_set())
+            hub._drain_timeout = 10.0
+
+            # #9: exit-demo rollback restores demo_mode=True and demotes published extensions even on broken DB.
+            hub.toggle_demo(True)
+            published_ext = Mock()
+            orig_ext = hub.extensions
+
+            def failing_reload_after_publish():
+                hub.extensions = published_ext
+                raise RuntimeError("reload boom")
+
+            orig_reset = hub.log.reset
+            orig_bind = hub.notify_store.bind_store
+            with patch.object(hub, "_reload_extensions", side_effect=failing_reload_after_publish), \
+                    patch.object(hub, "_reload_extensions_locked", side_effect=RuntimeError("swap fail")), \
+                    patch.object(hub.log, "reset", side_effect=lambda s=None: (_ for _ in ()).throw(sqlite3.DatabaseError("corrupt")) if s is None else orig_reset(s)), \
+                    patch.object(hub.notify_store, "bind_store", side_effect=lambda s=None: (_ for _ in ()).throw(sqlite3.DatabaseError("corrupt")) if s is None else orig_bind(s)):
+                with self.assertRaisesRegex(RuntimeError, "reload boom"):
+                    hub.toggle_demo(False)
+            self.assertTrue(hub.demo_mode)
+            self.assertIs(hub.extensions, orig_ext)
+            published_ext.close.assert_called_once()
+            self.assertIsNone(hub.log.store)
+            hub.toggle_demo(False)
+
+            # #1 & #3: mesh unpair failure still detaches, revokes, and closes client, blocks reuse, then retries cleanly;
+            # same-ID re-pair isolates old tasks via node_generations.
+            gen1 = hub._ensure_mesh_generation("peer1")
+            with hub.store.transaction() as db:
+                tasks.start(db, ("peer1", "codex", "mt"), {"turn_id": "m1"}, explicit=True, node_generation=gen1)
+            peer = Mock(peer={"id": "peer1", "public_key": "pk1", "name": "P1", "tailscale_ip": "100.64.0.2", "port": 18090})
+            peer.revoke.return_value = True
+            hub.remote["peer1"] = peer
+            with patch.object(events, "purge_node", side_effect=sqlite3.OperationalError("db locked")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    hub.unpair_node("peer1")
+            self.assertNotIn("peer1", hub.remote)
+            self.assertIsNone(hub._node("peer1", False))
+            peer.revoke.assert_called_once()
+            peer.close.assert_called_once()
+            with self.assertRaises(AdapterError) as cctx:
+                hub._check_mesh_id(peer.peer, None)
+            self.assertEqual((cctx.exception.status, cctx.exception.code), (409, "node_id_already_registered"))
+            # Retry cleanup succeeds and revokes old task + allows fresh generation on re-pair.
+            st, _, raw = hub.unpair_node("peer1")
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["unpaired"])
+            gen2 = hub._ensure_mesh_generation("peer1", force_new=True)
+            self.assertNotEqual(gen2, gen1)
+            with hub.store.transaction() as db:
+                self.assertEqual(tasks.list_tasks(db, node_id="peer1"), [])
+                self.assertIsNone(tasks.start(db, ("peer1", "codex", "mt"), {"turn_id": "m2"},
+                                              explicit=True, node_generation=gen1))
+                self.assertIsNotNone(tasks.start(db, ("peer1", "codex", "mt"), {"turn_id": "m3"},
+                                                 explicit=True, node_generation=gen2))
+
+            # #2: cold SSE replay across reopened EventLog skips in-place _purged middle seq without stalling.
+            base_cursor = hub.log.cursor()
+            hub.log.add({"type": "turn.delta", "node_id": "keep", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "10"}})
+            hub.log.add({"type": "turn.delta", "node_id": "dropme", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "11"}})
+            hub.log.add({"type": "turn.delta", "node_id": "keep", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "12"}})
+            with hub.store.transaction() as db:
+                events.purge_node(db, "dropme")
+            cold = EventLog(hub.store)
+            stop = Event()
+            stream = cold.read(base_cursor, stop)
+            f1 = json.loads(next(stream).decode().split("data: ", 1)[1])
+            f2 = json.loads(next(stream).decode().split("data: ", 1)[1])
+            self.assertEqual((f1["payload"]["delta"], f2["payload"]["delta"]), ("10", "12"))
+            # Tail _purged row advances cursor cleanly and yields a subsequent live event.
+            tail_cursor = cold.cursor()
+            cold.add({"type": "turn.delta", "node_id": "dropme2", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "gone"}})
+            with hub.store.transaction() as db:
+                events.purge_node(db, "dropme2")
+            cold2 = EventLog(hub.store)
+            got_live = []
+            def reader():
+                s = cold2.read(tail_cursor, stop, deadline=time.time() + 3)
+                got_live.append(json.loads(next(s).decode().split("data: ", 1)[1]))
+            rt = Thread(target=reader)
+            rt.start()
+            time.sleep(0.05)
+            cold2.add({"type": "turn.delta", "node_id": "keep", "adapter_id": "codex", "thread_id": "t", "payload": {"delta": "live"}})
+            rt.join(3)
+            stop.set()
+            self.assertEqual(got_live[0]["payload"]["delta"], "live")
+
+            # #10: concurrent /status probes are serialized per slot; probe 1 (i1) cannot evict probe 2 (i2).
+            remote = Mock(spec=RemoteNode)
+            p1_in, p1_go, p2_in = Event(), Event(), Event()
+            status_calls = [0]
+
+            def remote_req(method, target, headers, body):
+                if target.endswith("/status"):
+                    status_calls[0] += 1
+                    n = status_calls[0]
+                    if n == 1:
+                        p1_in.set()
+                        self.assertTrue(p1_go.wait(5))
+                        return reply({"ok": True, "instance_id": "i1"})
+                    p2_in.set()
+                    return reply({"ok": True, "instance_id": "i2"})
+                prompt = json.loads(body)["prompt"]
+                inst = "i1" if prompt == "p1" else "i2"
+                return reply({"thread_id": "pt", "turn_id": prompt, "turn_seq": 1, "node_instance_id": inst})
+
+            remote.request.side_effect = remote_req
+            hub.remote["pnode"] = remote
+            t1 = Thread(target=hub.task_request, args=("pnode", remote, "/node/v1/agents/codex/turns", {}, b'{"prompt":"p1","thread_id":"pt"}'))
+            t2 = Thread(target=hub.task_request, args=("pnode", remote, "/node/v1/agents/codex/turns", {}, b'{"prompt":"p2","thread_id":"pt"}'))
+            t1.start()
+            self.assertTrue(p1_in.wait(3))
+            t2.start()
+            time.sleep(0.05)
+            self.assertFalse(p2_in.is_set())  # Serialized behind probe 1.
+            p1_go.set()
+            t1.join(3)
+            t2.join(3)
+            self.assertTrue(p2_in.is_set())
+            self.assertEqual(hub._node_instances[("pnode", "")], "i2")
+            del hub.remote["pnode"]
+
+        # #7: close(timeout=0.1) returns promptly even when hub.lock is held (bounding ssh_nodes.close).
+        hub3 = Gateway(data_dir=self.root / "close-lock", demo=True)
+        held, release = Event(), Event()
+        def hold_lock():
+            with hub3.lock:
+                held.set()
+                release.wait(5)
+        th = Thread(target=hold_lock)
+        th.start()
+        self.assertTrue(held.wait(2))
+        try:
+            t0 = time.monotonic()
+            hub3.close(timeout=0.1)
+            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertTrue(hub3.closed.is_set())
+            self.assertTrue(hub3.ssh_nodes._closed)
+        finally:
+            release.set()
+            th.join(2)

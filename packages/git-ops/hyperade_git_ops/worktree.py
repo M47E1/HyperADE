@@ -279,6 +279,18 @@ def list_worktrees(workspace, data_dir):
     return rows
 
 
+def _verify_identity(primary, target, dest, branch):
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    identity = target.run(*common, "--show-toplevel", "--symbolic-full-name", "HEAD").decode().splitlines()
+    expected_common = primary.run(*common).decode().strip()
+    if len(identity) != 3 or not expected_common or not identity[0] or not identity[1]:
+        return False
+    norm = lambda p: os.path.normcase(os.path.abspath(p))
+    return (norm(identity[0]) == norm(expected_common)
+            and norm(identity[1]) == norm(dest)
+            and identity[2] == "refs/heads/" + branch)
+
+
 def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=False):
     from .checkpoint import _clear_checkpoints
 
@@ -294,10 +306,7 @@ def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=
     # The Git listing can outlive a moved checkout or a replaced .git pointer.
     target = git.at(dest)
     git = target.at(_plain(Path(rows[0]["path"])))
-    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
-    identity = target.run(*common, "--show-toplevel", "--symbolic-full-name", "HEAD").decode().splitlines()
-    if (len(identity) != 3 or Path(identity[0]) != Path(git.run(*common).decode().strip())
-            or Path(identity[1]) != dest or identity[2] != "refs/heads/" + branch):
+    if not _verify_identity(git, target, dest, branch):
         raise GitOpError(403, "unmanaged_worktree", "Worktree identity changed")
     paths = _dirty(target, True)
     if paths and not force:

@@ -28,6 +28,7 @@ import urllib.request
 import zipfile
 import zlib
 
+from hyperade_adapter_base import AdapterError
 from hyperade_drop.fs import Directory
 from hyperade_hub_gateway import extensions as hub_extensions
 from hyperade_hub_gateway.extensions import (
@@ -1447,7 +1448,7 @@ class InstallAndCliTests(_TempCase):
                 self.assertFalse(dest.exists())
                 self.assertEqual(store.load(), prior)
 
-        # Rollback leaves dest untouched if replaced by a different directory (samestat mismatch).
+        # Rollback leaves dest untouched and NEVER restores prior trusted state if replaced (samestat mismatch).
         moved_away = self.root / "moved-away-ext"
         def swap_and_fail():
             os.rename(dest, moved_away)
@@ -1461,7 +1462,10 @@ class InstallAndCliTests(_TempCase):
         self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
         self.assertEqual((dest / "keep.txt").read_text(encoding="utf-8"), "unrelated")
         self.assertTrue(moved_away.is_dir())
-        self.assertEqual(store.load(), prior)
+        self.assertEqual(store.load(), {
+            **prior,
+            "demo-ext": {"enabled": False, "trusted_sha256": "", "warnings_accepted": False},
+        })
 
         # TemporaryDirectory failure still removes empty extensions-staging directory (S1).
         data_s1 = self.root / "hub-s1"
@@ -2340,6 +2344,161 @@ class RemediationRegressionTests(_TempCase):
             with self.assertRaises(ExtCliError):
                 ext_cli._write_stream_excl(dest, [bad], io.BytesIO(b"x"), 1024)
             self.assertFalse((dest / bad).exists())
+
+    def test_install_rollback_does_not_restore_trust_on_replacement_or_rewrite(self):
+        arc = _make_zip(_sample_files("demo-ext"))
+        cat = _catalog_bytes(arc)
+        fetch = lambda u, _l: cat if u.endswith("registry.json") else arc
+        store = ExtensionStateStore(self.data)
+        dest = self.data / "extensions" / "demo-ext"
+        prior = {"demo-ext": {"enabled": True, "trusted_sha256": "a" * 64, "warnings_accepted": True}}
+        write_private(store.path, encode_json(prior))
+        moved = self.root / "replaced-out"
+
+        def replace_with_identical_state_bytes():
+            raw = store.path.read_bytes()
+            os.rename(dest, moved)
+            dest.mkdir()
+            (dest / "marker.txt").write_text("new", encoding="utf-8")
+            # State file remains byte-identical (and even if stat were identical, dir_matches is False).
+            self.assertEqual(store.path.read_bytes(), raw)
+            raise RuntimeError("reload boom")
+
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, trust=False,
+                              fetch=fetch, notify_hub=False, on_commit=replace_with_identical_state_bytes)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertEqual((dest / "marker.txt").read_text(encoding="utf-8"), "new")
+        self.assertEqual(store.load()["demo-ext"], {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
+
+        # Concurrent rewrite of identical state bytes (new file identity) also skips rollback.
+        data2 = self.root / "hub-rewrite"
+        data2.mkdir(mode=0o700)
+        store2 = ExtensionStateStore(data2)
+        dest2 = data2 / "extensions" / "demo-ext"
+        write_private(store2.path, encode_json(prior))
+
+        def rewrite_same_bytes():
+            write_private(store2.path, store2.path.read_bytes())
+            raise RuntimeError("reload boom")
+
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=data2, trust=False,
+                              fetch=fetch, notify_hub=False, on_commit=rewrite_same_bytes)
+        self.assertEqual((ctx.exception.status, ctx.exception.code), (500, "reload_failed"))
+        self.assertTrue(dest2.is_dir())
+        self.assertEqual(store2.load()["demo-ext"], {"enabled": False, "trusted_sha256": "", "warnings_accepted": False})
+
+    def test_protected_root_redirected_to_extensions_blocks_install_and_remove(self):
+        data = self.root / "hub-redir"
+        managed = data / "extensions"
+        existing = managed / "keep-ext"
+        managed.mkdir(parents=True)
+        init_extension("keep-ext", "api", existing)
+        enable_extension("keep-ext", data, notify_hub=False)
+        state_before = ExtensionStateStore(data).load()
+
+        fake_home = self.root / "fake-home-codex"
+        fake_home.mkdir()
+        dot_codex = fake_home / ("." + "codex")
+        if os.name == "nt":
+            proc = subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dot_codex), str(managed)],
+                                  capture_output=True)
+            if proc.returncode != 0:
+                self.skipTest("Unable to create Windows directory junction")
+            self.addCleanup(lambda: dot_codex.rmdir() if os.path.lexists(dot_codex) else None)
+        else:
+            try:
+                dot_codex.symlink_to(managed)
+            except (OSError, NotImplementedError):
+                self.skipTest("Unable to create directory symlink")
+            self.addCleanup(lambda: dot_codex.unlink(missing_ok=True))
+
+        fetch = Mock(side_effect=AssertionError("fetch should not be called"))
+        with patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+            with self.assertRaises(ExtCliError) as ctx:
+                install_extension("new-ext", data_dir=data, fetch=fetch, notify_hub=False)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+            fetch.assert_not_called()
+            self.assertFalse((data / "extensions-staging").exists())
+            self.assertFalse((managed / "new-ext").exists())
+
+            with self.assertRaises(ExtCliError) as ctx:
+                remove_extension("keep-ext", data, notify_hub=False)
+            self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+            self.assertTrue(existing.is_dir())
+            self.assertEqual(ExtensionStateStore(data).load(), state_before)
+
+            with self.assertRaises(AdapterError) as ctx:
+                ExtensionStateStore(data).delete_extension("keep-ext")
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertTrue(existing.is_dir())
+            self.assertEqual(ExtensionStateStore(data).load(), state_before)
+
+        # Also reject when redirected to dangling target dest or extensions-staging.
+        for suffix in ("extensions-staging", os.path.join("extensions", "new-ext")):
+            if os.path.lexists(dot_codex):
+                dot_codex.rmdir() if os.name == "nt" else dot_codex.unlink()
+            tgt = data / suffix
+            if os.name == "nt":
+                subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(dot_codex), str(tgt)],
+                               check=True, capture_output=True)
+            else:
+                dot_codex.symlink_to(tgt)
+            with patch.dict(os.environ, {"HOME": str(fake_home), "USERPROFILE": str(fake_home)}):
+                with self.assertRaises(ExtCliError) as ctx:
+                    install_extension("new-ext", data_dir=data, fetch=fetch, notify_hub=False)
+                self.assertEqual((ctx.exception.status, ctx.exception.code), (403, "unsafe_directory"))
+            self.assertFalse(tgt.exists())
+
+    def test_scanner_import_alias_arg_budgets_and_check_missing_cap(self):
+        ext = self._scaffold("ast-gaps")
+        # Single import with > MAX_AST_NODES repeated short aliases.
+        (ext / "backend.py").write_text("import " + ", ".join(["os"] * 120) + "\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_AST_NODES", 100):
+            res = scan_extension(ext)
+        self.assertFalse(res["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res["findings"] if f["severity"] == "error"})
+
+        # Relative import-from aliases also count against MAX_AST_NODES.
+        (ext / "backend.py").write_text("from . import " + ", ".join(f"a{i}" for i in range(120)) + "\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_AST_NODES", 100):
+            res_rel = scan_extension(ext)
+        self.assertFalse(res_rel["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_rel["findings"] if f["severity"] == "error"})
+
+        # Function parameters (posonly/args/kwonly) count against MAX_AST_NODES.
+        params = ", ".join(f"p{i}" for i in range(40)) + ", /, " + ", ".join(f"q{i}" for i in range(40)) + ", *, " + ", ".join(f"k{i}" for i in range(40))
+        (ext / "backend.py").write_text(f"def f({params}): pass\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_AST_NODES", 100):
+            res_fn = scan_extension(ext)
+        self.assertFalse(res_fn["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_fn["findings"] if f["severity"] == "error"})
+
+        # Single wide list and tuple exceeding MAX_AST_STACK (lazy push, no full child list).
+        for lit in ("[" + ", ".join(["1"] * 80) + "]", "(" + ", ".join(["1"] * 80) + ")"):
+            (ext / "backend.py").write_text(f"x = {lit}\n", encoding="utf-8")
+            with patch.object(ext_scanner, "MAX_AST_STACK", 50):
+                res_w = scan_extension(ext)
+            self.assertFalse(res_w["ok"])
+            self.assertIn("scan_budget_exceeded", {f["code"] for f in res_w["findings"] if f["severity"] == "error"})
+
+        # Wide ClassDef body and comprehension ifs respect MAX_AST_STACK lazily.
+        (ext / "backend.py").write_text("class C:\n" + " pass\n" * 80, encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_AST_STACK", 50):
+            res_cls = scan_extension(ext)
+        self.assertFalse(res_cls["ok"])
+        self.assertIn("scan_budget_exceeded", {f["code"] for f in res_cls["findings"] if f["severity"] == "error"})
+
+        # check_extension caps missing_import findings at MAX_FINDINGS and emits scan_budget_exceeded.
+        (ext / "backend.py").write_text("\n".join(f"import nonexistent_cap_mod_{i}" for i in range(25)) + "\n", encoding="utf-8")
+        with patch.object(ext_scanner, "MAX_FINDINGS", 6):
+            res_cap = check_extension(ext)
+        self.assertFalse(res_cap["ok"])
+        self.assertEqual(len(res_cap["findings"]), 6)
+        codes = {f["code"] for f in res_cap["findings"] if f["severity"] == "error"}
+        self.assertIn("missing_import", codes)
+        self.assertIn("scan_budget_exceeded", codes)
 
 
 if __name__ == "__main__":

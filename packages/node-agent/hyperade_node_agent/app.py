@@ -459,7 +459,8 @@ class NodeApp(AgentManagement):
                         Thread(target=self._relay, args=(aid, adapter), daemon=True).start()
                         return
         except BaseException:
-            adapter.close()
+            with suppress(BaseException):
+                adapter.close()
             raise
         adapter.close()
 

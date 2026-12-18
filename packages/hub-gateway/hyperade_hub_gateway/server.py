@@ -397,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
         if self._one("Content-Type", "").partition(";")[0].strip().lower() != "application/json":
             raise AdapterError(415, "unsupported_media", "Expected application/json")
 
-    def _open_workspace(self, body):
+    def _open_workspace(self, body, *, epoch=None):
         if self.command != "POST":
             return self._deny(405, "method_not_allowed")
         self._require_json()
@@ -406,19 +406,27 @@ class Handler(BaseHTTPRequestHandler):
                 or not isinstance(data["workspace_id"], str) or data["target"] not in OPEN_TARGETS):
             return self._deny(400, "invalid_request")
         hub = self.server.gateway
+        if epoch is not None and hub.mode_epoch() != epoch:
+            raise AdapterError(403, "forbidden", "Mode changed")
         with hub.lock:
             local, floor = hub.local, hub.log.floor
         path = local.workspace_path(data["workspace_id"]) if isinstance(local, EmbeddedNode) else None
-        # toggle_demo resets the event floor, including a round trip back to live.
-        with hub.write_scope(allow_demo=False, demo_error=("forbidden", 403, "Mode changed")), hub.lock:
-            if hub.demo_mode or hub.log.floor != floor:
-                raise AdapterError(403, "forbidden", "Mode changed")
-            if path is None:
-                raise AdapterError(404, "not_found", "Unknown local workspace")
-            try:
-                launch_workspace(data["target"], path)
-            except OSError as exc:
-                raise AdapterError(503, "launch_failed", "Unable to open workspace") from exc
+        # toggle_demo resets the event floor and bumps mode_epoch, including a round trip back to live.
+        try:
+            with hub.write_scope(expected_epoch=epoch, allow_demo=False,
+                                 demo_error=("forbidden", 403, "Mode changed")), hub.lock:
+                if hub.demo_mode or hub.log.floor != floor:
+                    raise AdapterError(403, "forbidden", "Mode changed")
+                if path is None:
+                    raise AdapterError(404, "not_found", "Unknown local workspace")
+                try:
+                    launch_workspace(data["target"], path)
+                except OSError as exc:
+                    raise AdapterError(503, "launch_failed", "Unable to open workspace") from exc
+        except AdapterError as exc:
+            if exc.code == "demo_mode_changed":
+                raise AdapterError(403, "forbidden", "Mode changed") from None
+            raise
         return self._send(reply({"ok": True}))
 
     def _handle(self):
@@ -521,7 +529,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if open_body is not None:
-                return self._open_workspace(open_body)
+                return self._open_workspace(open_body, epoch=epoch)
             restore = method == "POST" and url.path.endswith("/restore") and CHECKPOINT_ROUTE.fullmatch(url.path)
             if git_action and hub.demo_mode:
                 return self._deny(403, "git_actions_disabled_in_demo")

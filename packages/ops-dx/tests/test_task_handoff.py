@@ -706,3 +706,46 @@ class TaskRelay(unittest.TestCase):
         hub.unpair_node("peer1")
         self.assertFalse(hub.verify_handoff_origin("mesh_ho_1", "peer1", ident, "ws",
                                                    repo_ref=p2["handoff"]["repo_ref"], patch_sha256=None))
+
+        # Rev-B R1 #13: D:/api/... and url|D:\... and query drive paths are scrubbed; /api/users/42 & URLs survive.
+        p3 = self.call("prepare", PREPARE | dict(
+            done_items=[
+                "win D:/api/private/report.txt",
+                r"pipe https://example.test/x|D:\secret\a.txt",
+                r"q https://example.test/a?p=D:\secret\x",
+            ],
+            next_step="keep /api/users/42 and https://example.test/users/42",
+        ), 200)
+        ho3 = p3["handoff"]
+        self.assertEqual(ho3["done_items"][0], "win <path>")
+        self.assertEqual(ho3["done_items"][1], "pipe https://example.test/x|<path>")
+        self.assertEqual(ho3["done_items"][2], "q https://example.test/a?p=<path>")
+        self.assertEqual(ho3["next_step"], "keep /api/users/42 and https://example.test/users/42")
+        self.assertEqual(verify_patch(ho3, p3["patch"]), p3["patch"].encode())
+
+        # Rev-B R1 #14: unbound thread (_thread_workspace is None) never registers same-workspace origin.
+        tgt_adapter = self.target._adapter("target")
+        with patch.object(tgt_adapter, "get_thread", return_value=dict(id="unbound", running=False, messages=[])):
+            u_prep = self.http("handoff/prepare", dict(node_id="target", adapter_id="target", thread_id="unbound",
+                                                       workspace_id="dst", done_items=["ok"], next_step="go",
+                                                       include_patch=False), 200)
+            # Direct Node prepare with origin header also omits source_workspace_id when unbound.
+            raw_st, _, raw_body = self.target.request(
+                "POST", "/node/v1/handoff/prepare", {"X-HyperADE-Handoff-Origin": "1"},
+                encode_json(dict(adapter_id="target", thread_id="unbound", workspace_id="dst",
+                                 done_items=["ok"], next_step="go", include_patch=False)),
+            )
+            self.assertEqual(raw_st, 200)
+            self.assertNotIn("source_workspace_id", json.loads(raw_body))
+        u_ho = u_prep["handoff"]
+        self.assertNotIn(u_ho["handoff_id"], self.target._handoff_origins)
+        self.assertEqual(self.call("apply", dict(adapter_id="target", workspace_id="dst",
+                                                 handoff=u_ho, use_worktree=False), 409)["error"],
+                         "worktree_isolation_required")
+        self.assertEqual(self.http("handoff/apply", dict(target_node_id="target", adapter_id="target",
+                                                         workspace_id="dst", handoff=u_ho, use_worktree=False),
+                                   409)["error"], "worktree_isolation_required")
+        # Isolated worktree handoff from an unbound thread still succeeds.
+        iso = self.http("handoff/apply", dict(target_node_id="target", adapter_id="target",
+                                              workspace_id="dst", handoff=u_ho, use_worktree=True), 200)
+        self.assertTrue(iso["worktree_branch"].startswith("hyperade/ho-"))

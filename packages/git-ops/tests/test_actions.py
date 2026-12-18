@@ -423,6 +423,33 @@ class GitActions(unittest.TestCase):
                 patch.object(actions, "_dirty", side_effect=PermissionError("denied")):
             self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
 
+    def test_source_worktree_identity_mismatch_blocks_merge(self):
+        task = self.source_worktree()
+        (task / "tracked").write_bytes(b"task\n")
+        ops.stage(task, ["tracked"])
+        ops.commit(task, "task")
+        expected = "Cannot verify source worktree cleanliness before merge"
+        stale_rows = [
+            {"worktree": str(self.repo), "branch": "refs/heads/main"},
+            {"worktree": str(task), "branch": "refs/heads/hyperade/test"},
+        ]
+        # Different branch or detached HEAD behind a stale worktree listing must fail closed.
+        git(task, "switch", "-c", "hyperade/other")
+        with patch.object(actions, "_worktree_fields", return_value=stale_rows):
+            self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+        git(task, "switch", "--detach", "HEAD")
+        with patch.object(actions, "_worktree_fields", return_value=stale_rows):
+            self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+        git(task, "switch", "hyperade/test")
+        # Replacing the registered directory with an unrelated clean Git repo fails without mocks.
+        shutil.rmtree(task)
+        task.mkdir()
+        git(task, "init", "--template=", "-b", "hyperade/test")
+        (task / "other").write_bytes(b"clean\n")
+        git(task, "add", "other")
+        git(task, "commit", "-m", "unrelated")
+        self.assertEqual(self.rejected_merge("source_worktree_dirty").message, expected)
+
     def test_merge_conflict_abort_and_resolve_with_merge_commit(self):
         self.diverge()
         branch = "hyperade/test"

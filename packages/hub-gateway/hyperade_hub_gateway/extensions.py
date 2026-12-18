@@ -423,11 +423,22 @@ class ExtensionStateStore:
             write_private(self.path, _private_bytes(state))
 
     def delete_extension(self, ext_id, *, reload=None):
-        root = self.managed / validate_ext_id(ext_id)
+        from hyperade_ops_dx.ext_cli import ExtCliError, _reject_protected_dir
+
+        ext_id = validate_ext_id(ext_id)
+        root = self.managed / ext_id
+        try:
+            _reject_protected_dir(self.data)
+            _reject_protected_dir(self.managed)
+            _reject_protected_dir(root, reject_containing=True)
+        except ExtCliError as exc:
+            raise AdapterError(403, "forbidden", exc.message) from None
         revoked = False
         try:
             with self.lock(), Directory(self.managed) as parent:
                 with Directory(root) as child:
+                    _reject_protected_dir(parent.path)
+                    _reject_protected_dir(child.path, reject_containing=True)
                     manifest = validate_extension_manifest(decode_json(_read(root / "extension.json", 64 << 10)))
                     if child.path != parent.path / ext_id or manifest["id"] != ext_id:
                         raise ValueError("Not a managed extension")
@@ -442,6 +453,8 @@ class ExtensionStateStore:
                     child.same_location()
                     _remove_contents(root)
                 os.rmdir(root if os.name == "nt" else ext_id, dir_fd=parent.fd)
+        except ExtCliError as exc:
+            raise AdapterError(403, "forbidden", exc.message) from None
         except (OSError, ValueError):
             raise AdapterError(403, "forbidden", "Only plain managed extensions can be removed") from None
         finally:

@@ -397,6 +397,7 @@ class SshNodeManager:
     def _reserve(self, spec, *, saved):
         node_id = spec["id"]
         if (node_id == self.hub.local_id or node_id in self._links or node_id in self.hub.remote
+                or node_id in getattr(self.hub, "_pending_mesh_cleanup", ())
                 or any(p["id"] == node_id for p in self.hub.registry["nodes"])
                 or self.hub.ephemeral.get(node_id) is not None):
             raise _error("node_id_already_registered", 409)
@@ -404,6 +405,7 @@ class SshNodeManager:
         return link
 
     def _purge_revoked(self, node_id, reg):
+        self.hub.log.purge_node(node_id)
         self.hub.log.purge_projections(node_id)
         self.hub._drop_pending_reconciliation(node_id)
         self.hub.purge_handoff_origins(node_id)
@@ -412,6 +414,7 @@ class SshNodeManager:
             with self.hub.store.transaction() as db:
                 tasks.revoke_node(db, node_id, reg)
                 events.purge_node(db, node_id)
+            search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
 
     def restore(self):
@@ -441,16 +444,27 @@ class SshNodeManager:
                 self._load_error = True
                 return
             if backfilled:
-                with suppress(OSError, AdapterError):
+                try:
                     self._save()
+                except (OSError, AdapterError):
+                    # Never bind tasks or launch nodes with an unpersisted registration_id.
+                    self._links.clear()
+                    self._load_error = True
+                    return
             # Always idempotently bind legacy empty-generation rows even if registration_id was saved earlier.
             if self.hub.store is not None:
                 active = [(link.spec["id"], link.spec["registration_id"])
                           for link in self._links.values() if not link.spec.get("pending_removal")]
                 if active:
-                    with suppress(sqlite3.Error), self.hub.store.transaction() as db:
-                        for node_id, reg in active:
-                            tasks.bind_node_generation(db, node_id, reg)
+                    try:
+                        with self.hub.store.transaction() as db:
+                            for node_id, reg in active:
+                                tasks.bind_node_generation(db, node_id, reg)
+                    except sqlite3.Error:
+                        # Fail closed so nodes cannot start while legacy rows remain unbound; retryable via restore().
+                        self._links.clear()
+                        self._load_error = True
+                        return
             for node_id, link in list(self._links.items()):
                 if link.spec.get("pending_removal"):
                     try:
@@ -724,6 +738,8 @@ class SshNodeManager:
         replay = {"due": None, "deadline": None}
         with self.hub.lock:
             self._live(link)
+            if link.spec.get("pending_removal") or self._links.get(node_id) is not link:
+                raise _error("ssh_stopped", 503)
             pending = ()
             if self.hub.store is not None:
                 with self.hub.store.transaction() as db:
@@ -761,7 +777,9 @@ class SshNodeManager:
                 if now >= replay["due"] or now >= replay["deadline"]:
                     queued, pending = pending, ()
                     replay["due"] = None
-                    self.hub._start_reconciliation(queued)
+                    with self.hub.lock:
+                        if not link.spec.get("pending_removal") and self._links.get(node_id) is link:
+                            self.hub._start_reconciliation(queued)
                 else:
                     wait_s = min(.25, max(.01, replay["due"] - now))
             if link.stop.wait(wait_s):
@@ -872,9 +890,10 @@ class SshNodeManager:
                 raise _error("ssh_connecting", 409)
             children = self._cancel(old)
         self._terminate(children)
-        old.worker.join()
+        if old.worker is not None:
+            old.worker.join()
         with self.hub.lock:
-            if self._get(node_id) is not old:
+            if self._get(node_id) is not old or old.spec.get("pending_removal") or not old.saved:
                 raise _error("ssh_stopped", 409)
             if old.agent and old.agent.expires is None:
                 old.agent.expires = monotonic() + _GRACE
@@ -900,6 +919,7 @@ class SshNodeManager:
                 try:
                     self._purge_revoked(node_id, reg)
                 except BaseException:
+                    self.hub.log.purge_node(node_id)
                     self.hub.log.purge_projections(node_id)
                     self.hub._drop_pending_reconciliation(node_id)
                     self.hub.purge_handoff_origins(node_id)
@@ -910,7 +930,6 @@ class SshNodeManager:
                     link.saved = False
                 del self._links[node_id]
                 if was_saved:
-                    search.update(self.hub.store, search.purge_nodes, {node_id})
                     self.hub._mesh_changed()
         finally:
             self._terminate(children)
@@ -923,23 +942,50 @@ class SshNodeManager:
             self._run(link.spec, _CLEANUP, error="ssh_cleanup_failed")
         return {"removed": True, "node_id": node_id, "cleanup_remote": cleanup_remote}
 
-    def pause(self, *, demo=False):
-        with self.hub.lock:
+    def pause(self, *, demo=False, deadline=None):
+        acquired = (self.hub.lock.acquire() if deadline is None
+                    else self.hub.lock.acquire(timeout=max(0.0, deadline - monotonic())))
+        if acquired:
+            try:
+                if demo and not self.hub.demo_mode:
+                    return
+                for link in list(self._links.values()):
+                    self._cancel(link)
+                self._links.clear()
+                children = tuple(self._children)
+            finally:
+                self.hub.lock.release()
+        else:
             if demo and not self.hub.demo_mode:
                 return
-            for link in self._links.values():
-                self._cancel(link)
-            self._links.clear()
-            children = tuple(self._children)
+            with suppress(RuntimeError):
+                for link in list(self._links.values()):
+                    with suppress(BaseException):
+                        link.stop.set()
+            children = ()
+            with suppress(RuntimeError):
+                children = tuple(list(self._children))
         self._terminate(children)
 
-    def close(self):
-        with self.hub.lock:
-            self._closed = True
-            workers = tuple(self._workers)
-        self.pause()
+    def close(self, *, deadline=None):
+        self._closed = True
+        acquired = (self.hub.lock.acquire() if deadline is None
+                    else self.hub.lock.acquire(timeout=max(0.0, deadline - monotonic())))
+        if acquired:
+            try:
+                workers = tuple(self._workers)
+            finally:
+                self.hub.lock.release()
+        else:
+            workers = ()
+            with suppress(RuntimeError):
+                workers = tuple(list(self._workers))
+        self.pause(deadline=deadline)
         for worker in workers:
-            worker.join()
+            if deadline is None:
+                worker.join()
+            else:
+                worker.join(timeout=max(0.0, deadline - monotonic()))
 
     def route(self, method, path, query, payload):
         self._live()

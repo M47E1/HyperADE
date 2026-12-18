@@ -418,3 +418,38 @@ class StoreTests(unittest.TestCase):
                                              explicit=True, live_instance="i2"))
             self.assertIsNone(tasks.start(db, kr, {"turn_seq": 1, "node_instance_id": "i2"},
                                           explicit=True, live_instance="i2"))
+
+            # Rev-B R1 #2: purge_node leaves in-place _purged tombstones preserving contiguous seqs.
+            s1 = events.append(db, dict(node_id="keep", adapter_id="codex", thread_id="t", type="turn.delta", payload={"delta": "a"}))
+            s2 = events.append(db, dict(node_id="gone", adapter_id="codex", thread_id="t", type="turn.delta", payload={"delta": "secret"}, seq=7, ts="2026-12-01T00:00:00Z"))
+            s3 = events.append(db, dict(node_id="keep", adapter_id="codex", thread_id="t", type="turn.delta", payload={"delta": "b"}))
+            events.purge_node(db, "gone")
+            rows = events.replay(db, s1 - 1)
+            self.assertEqual([(r["seq"], r["type"]) for r in rows], [(s1, "turn.delta"), (s2, events.PURGED_TYPE), (s3, "turn.delta")])
+            mid = db.execute("SELECT node_id, node_generation, adapter_id, thread_id, payload_json, origin FROM events WHERE seq=?", (s2,)).fetchone()
+            self.assertEqual(tuple(mid), ("", "", "", "", "{}", None))
+
+            # Rev-B R1 #11: turn_id dedup, echo, and observe binding are partitioned by node_instance_id.
+            kt = ("local", "codex", "reuse-tid")
+            self.assertIsNotNone(tasks.start(db, kt, {"turn_id": "same", "turn_seq": 1, "node_instance_id": "i1"}, explicit=True))
+            self.assertIsNone(tasks.start(db, kt, {"turn_id": "same", "turn_seq": 1, "node_instance_id": "i1"}, explicit=True))
+            self.assertIsNotNone(tasks.start(db, kt, {"turn_id": "same", "turn_seq": 1, "node_instance_id": "i2"},
+                                             explicit=True, live_instance="i2"))
+            self.assertEqual(db.execute("SELECT turn_count FROM tasks WHERE thread_id='reuse-tid'").fetchone()[0], 2)
+            # Duplicate on i2 is still rejected.
+            self.assertIsNone(tasks.start(db, kt, {"turn_id": "same", "turn_seq": 1, "node_instance_id": "i2"},
+                                          explicit=True, live_instance="i2"))
+            # New i3 turn without turn_id can bind SSE turn_id="same" even though i1/i2 recorded it.
+            self.assertIsNotNone(tasks.start(db, kt, {"turn_seq": 1, "node_instance_id": "i3"},
+                                             explicit=True, live_instance="i3"))
+            tasks.observe(db, dict(node_id="local", adapter_id="codex", thread_id="reuse-tid",
+                                   type="turn.started", payload={"turn_id": "same"}))
+            self.assertEqual(db.execute("SELECT turn_id FROM task_runs JOIN tasks ON id=task_id WHERE thread_id='reuse-tid'").fetchone()[0], "same")
+
+            # S1: reopening a v8 DB backfills revoked_generations from revoked tasks with non-empty node_generation.
+            db.execute("DELETE FROM revoked_generations")
+        self.store.close()
+        self.store = StateStore(self.root)
+        with self.store.transaction() as db:
+            backfilled = {tuple(r) for r in db.execute("SELECT node_id, node_generation FROM revoked_generations")}
+            self.assertIn(("box", "genB"), backfilled)
