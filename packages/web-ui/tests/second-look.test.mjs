@@ -134,7 +134,7 @@ test('Second Look selects only a completed final text row across history and the
   }
 });
 
-test('a stale split action jumps without evicting any pane, draft or retry', ctx => {
+test('a stale split action leaves panes, drafts, retry, and main pane untouched when full', ctx => {
   const render = fixture(ctx, CommanderView);
   const props = type => walk(render()).find(n => n.type === type).props;
   const source = { nodeId: 'local', adapterId: 'codex', threadId: 't' };
@@ -154,6 +154,9 @@ test('a stale split action jumps without evicting any pane, draft or retry', ctx
   stale.onOpenReview({ ...result, review_thread_id: 'new' }, 'split');
   assert.deepEqual(props('pane').extraPanes, extraPanes);
   assert.equal(props('pane').getPaneLocal(last), local);
+  assert.deepEqual(jumps, []);
+  assert.equal(props('review').canSplit, false);
+  props('review').onOpenReview({ ...result, review_thread_id: 'new' }, 'jump');
   assert.deepEqual(jumps.map(dest => dest.thread), ['new']);
 });
 

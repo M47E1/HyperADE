@@ -699,9 +699,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setPatch({ ...request, scope: diffScope });
     }, [diffScope, onCloseSplitDiff]) };
   const diffOpen = patch?.scope === diffScope;
-  const lastReply = useMemo(() => !demo && thread && !blocked && onOpenSecondLook && live.detail && !live.error
+  const lastReply = useMemo(() => !demo && thread && !blocked && onOpenSecondLook && live.detail
     ? secondLookReplyIndex(live.detail, running || !final) : -1,
-    [demo, thread, blocked, onOpenSecondLook, live.detail, live.error, running, final]);
+    [demo, thread, blocked, onOpenSecondLook, live.detail, running, final]);
   const openSecondLook = useCallback(() => onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, title: live.detail?.title || listedThread?.title }), [onOpenSecondLook, target.node, target.adapter, thread, live.detail?.title, listedThread?.title]);
   const raceCompareTargets = useMemo(() => {
     const targets: RaceCompareTarget[] = [];
@@ -2035,15 +2035,16 @@ export default function CommanderView() {
   }, [handleUpdatePane]);
 
   const handleOpenSecondLook = useCallback((res: SecondLookResponse, mode: 'jump' | 'split') => {
-    setSecondLookSource(undefined);
     const threadId = canonicalThread(getState(), { node: res.review_node_id, adapter: res.review_adapter_id }, res.review_thread_id);
-    const jump = () => {
+    if (mode !== 'split') {
+      setSecondLookSource(undefined);
       setPrimaryRace(undefined);
       selectCommander({ node: res.review_node_id, adapter: res.review_adapter_id, workspace: '', thread: threadId });
-    };
-    if (mode !== 'split') return jump();
+      return;
+    }
     setExtraPanes(prev => {
-      if (prev.length + 1 >= maxColsRef.current) { jump(); return prev; }
+      if (prev.length + 1 >= maxColsRef.current) return prev;
+      setSecondLookSource(undefined);
       const next: SplitPaneState = { paneId: 'pane-' + newId().slice(0, 12), nodeId: res.review_node_id, adapterId: res.review_adapter_id, threadId, workspaceId: '' };
       setFocusedPaneId(next.paneId);
       return [...prev, next];
