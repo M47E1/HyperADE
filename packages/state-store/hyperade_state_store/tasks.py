@@ -216,6 +216,8 @@ def start(db, key, payload, *, explicit=False, since=None, seq=None, node_genera
     )
     if same_inst_echo and turn_id and row["turn_id"]:
         echo = turn_id == row["turn_id"]
+    elif same_inst_echo and turn_seq is not None and row["turn_seq"] and turn_seq > row["turn_seq"]:
+        echo = False
     else:
         echo = same_inst_echo and since is not None and (row["started_seq"] or 0) > since
     if echo:
@@ -303,10 +305,12 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
     turn_id = _turn_id(payload)
     gen = "" if node_generation is None else node_generation
     row = _current(db, key, gen)
+    ev_inst = _text(payload, "node_instance_id") or ""
     initial = _text(payload, "initial_thread_id")
     if not row and kind == "thread.updated" and initial and initial != key[2] and not _other_live_generation(db, key, gen):
         old = _current(db, (*key[:2], initial), gen)
-        if old and (not turn_id or not old["turn_id"] or old["turn_id"] == turn_id):
+        old_inst = (old["node_instance_id"] or "") if old else ""
+        if old and (not ev_inst or not old_inst or ev_inst == old_inst) and (not turn_id or not old["turn_id"] or old["turn_id"] == turn_id):
             if _is_revoked_generation(db, key, gen) or not _drop_revoked(db, key, gen):
                 return
             db.execute("UPDATE tasks SET thread_id=? WHERE id=?", (key[2], old["id"]))
@@ -318,7 +322,6 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
         row = _current(db, key, node_generation)
     if not row:
         return
-    ev_inst = _text(payload, "node_instance_id") or ""
     row_inst = row["node_instance_id"] or ""
     if ev_inst and row_inst and ev_inst != row_inst:
         return
@@ -331,6 +334,8 @@ def observe(db, event, *, seq=None, approving=(), node_generation=None):
                        confirm_inferred=True)
         return
     if row["state"] not in ("RUNNING", "WAITING_APPROVAL"):
+        return
+    if not row["turn_id"] and row_inst and not ev_inst and seq is not None and row["started_seq"] is not None and seq <= row["started_seq"]:
         return
     if turn_id and turn_id != row["turn_id"]:
         if row["turn_id"] or db.execute(
