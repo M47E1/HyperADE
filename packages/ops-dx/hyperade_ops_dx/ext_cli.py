@@ -699,6 +699,37 @@ def _notify_hub_reload(hub_port: int = 18089, hub_token: str | None = None, *, t
             conn.close()
 
 
+def _posix_clear_dir_fd(root_fd: int) -> None:
+    stack: list[tuple[int, list[str], str | None]] = [(root_fd, os.listdir(root_fd), None)]
+    try:
+        while stack:
+            fd, names, own_name = stack[-1]
+            if not names:
+                stack.pop()
+                if own_name is not None:
+                    os.close(fd)
+                    os.rmdir(own_name, dir_fd=stack[-1][0])
+                continue
+            entry = names.pop()
+            st = os.lstat(entry, dir_fd=fd)
+            if stat.S_ISDIR(st.st_mode):
+                child_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    child_names = os.listdir(child_fd)
+                except BaseException:
+                    os.close(child_fd)
+                    raise
+                stack.append((child_fd, child_names, entry))
+            else:
+                os.unlink(entry, dir_fd=fd)
+    except BaseException:
+        for fd, _, own_name in stack:
+            if own_name is not None:
+                with suppress(OSError):
+                    os.close(fd)
+        raise
+
+
 def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None) -> None:
     try:
         with Directory(path.parent) as parent:
@@ -729,30 +760,46 @@ def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None)
                     finally:
                         _close(handle)
                     return
-                # POSIX has no rmdir-by-fd; isolate in a private 0700 directory before verifying and deleting.
+                # POSIX has no rmdir-by-fd; isolate in a private 0700 directory and clear strictly via dir_fd.
                 import secrets as _secrets
                 claim = "rb-" + _secrets.token_hex(12)
                 os.mkdir(claim, 0o700, dir_fd=parent.fd)
+                private = -1
+                private_stat = None
                 try:
                     private = os.open(claim, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent.fd)
+                    private_stat = os.fstat(private)
+                    if not stat.S_ISDIR(private_stat.st_mode) or os.listdir(private):
+                        return
                     try:
-                        try:
-                            os.rename(name, "dir", src_dir_fd=parent.fd, dst_dir_fd=private)
-                        except FileNotFoundError:
-                            return
-                        moved = os.lstat("dir", dir_fd=private)
+                        os.rename(name, "dir", src_dir_fd=parent.fd, dst_dir_fd=private)
+                    except FileNotFoundError:
+                        return
+                    try:
+                        dir_fd = os.open("dir", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=private)
+                    except OSError:
+                        with suppress(OSError, ExtCliError):
+                            _posix_rename_noreplace(private, "dir", parent.fd, name)
+                        _LOG.warning("Skipping rollback removal; directory identity changed: %s", name)
+                        return
+                    try:
+                        moved = os.fstat(dir_fd)
                         if not stat.S_ISDIR(moved.st_mode) or not os.path.samestat(moved, expected_stat):
                             with suppress(OSError, ExtCliError):
                                 _posix_rename_noreplace(private, "dir", parent.fd, name)
                             _LOG.warning("Skipping rollback removal; directory identity changed: %s", name)
                             return
-                        _remove_contents(parent.path / claim / "dir")
-                        os.rmdir("dir", dir_fd=private)
+                        _posix_clear_dir_fd(dir_fd)
                     finally:
-                        os.close(private)
+                        os.close(dir_fd)
+                    os.rmdir("dir", dir_fd=private)
                 finally:
                     with suppress(OSError):
-                        os.rmdir(claim, dir_fd=parent.fd)
+                        if private_stat is not None and os.path.samestat(os.lstat(claim, dir_fd=parent.fd), private_stat):
+                            os.rmdir(claim, dir_fd=parent.fd)
+                    if private >= 0:
+                        with suppress(OSError):
+                            os.close(private)
                 return
             _remove_contents(parent.path / name)
             os.rmdir(parent._entry(name), dir_fd=parent.fd)
@@ -1366,12 +1413,17 @@ def main(argv=None) -> int:
                     except (OSError, ValueError):
                         raise ExtCliError(500, "state_write_failed", "Failed to save extension state") from None
                     stage_root: Path | None = None
+                    tmp_ctx: TemporaryDirectory[str] | None = None
                     try:
-                        stage_root = _ensure_child_dir(store.data, "extensions-staging")
-                        with TemporaryDirectory(prefix="init-", dir=stage_root) as tmp:
-                            result = init_extension(ext_id, args.template, Path(tmp) / ext_id)
-                            dest, _ = _rename_dir_noreplace(Path(tmp) / ext_id, store.managed, ext_id)
-                            return dict(result, path=str(dest))
+                        try:
+                            stage_root = _ensure_child_dir(store.data, "extensions-staging")
+                            tmp_ctx = TemporaryDirectory(prefix="init-", dir=stage_root)
+                        except (OSError, ValueError):
+                            raise ExtCliError(500, "staging_failed", "Failed to prepare staging directory") from None
+                        staged = Path(tmp_ctx.name) / ext_id
+                        result = init_extension(ext_id, args.template, staged)
+                        dest, _ = _rename_dir_noreplace(staged, store.managed, ext_id)
+                        return dict(result, path=str(dest))
                     except BaseException as exc:
                         preexisting = isinstance(exc, ExtCliError) and exc.code in ("already_exists", "already_installed")
                         if preexisting or not os.path.lexists(target):
@@ -1381,6 +1433,9 @@ def main(argv=None) -> int:
                                 _LOG.warning("Failed to restore extension state after init failure: %s", ext_id, exc_info=True)
                         raise
                     finally:
+                        if tmp_ctx is not None:
+                            with suppress(OSError):
+                                tmp_ctx.cleanup()
                         if stage_root is not None:
                             with suppress(OSError):
                                 stage_root.rmdir()
