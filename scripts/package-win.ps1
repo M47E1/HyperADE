@@ -149,7 +149,8 @@ if (!$Standalone) {
     Remove-Item -LiteralPath $adapterStage -Recurse -Force
 }
 foreach ($entry in 'hyperade_hub_gateway/__main__.py', 'hyperade_ops_dx/launcher.py', 'hyperade_ops_dx/updater.py',
-                    'hyperade_state_store/__init__.py') {
+                    'hyperade_state_store/__init__.py',
+                    'hyperade_mcp_server/__main__.py', 'hyperade_mcp_server/server.py', 'hyperade_mcp_server/tools.py') {
     if (!(Test-Path -LiteralPath "$stage/hub/$entry" -PathType Leaf)) { throw "Missing bundled entry: $entry" }
 }
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')

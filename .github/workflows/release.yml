@@ -64,7 +64,7 @@ jobs:
             'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_protocol', 'hyperade_mesh_auth',
             'hyperade_loopback_auth', 'hyperade_drop', 'hyperade_artifact_sandbox', 'hyperade_ops_dx',
             'hyperade_notify', 'hyperade_qr', 'hyperade_git_diff', 'hyperade_git_ops', 'hyperade_adapter_base',
-            'hyperade_ephemeral_worker', 'hyperade_state_store',
+            'hyperade_ephemeral_worker', 'hyperade_state_store', 'hyperade_mcp_server',
             'hyperade_adapter_acp', 'hyperade_adapter_agy_acp', 'hyperade_adapter_codex',
             'hyperade_adapter_claude_code', 'hyperade_adapter_dsh', 'hyperade_adapter_pi_rpc'
           )
@@ -93,7 +93,7 @@ jobs:
                 throw "Missing backend module: $module"
               }
             }
-            foreach ($module in 'hyperade_hub_gateway', 'hyperade_node_agent') {
+            foreach ($module in 'hyperade_hub_gateway', 'hyperade_node_agent', 'hyperade_mcp_server') {
               if (!(Test-Path -LiteralPath "$package/hub/$module/__main__.py" -PathType Leaf)) {
                 throw "Missing backend entry: $module"
               }
@@ -108,11 +108,11 @@ jobs:
             $hub = (Resolve-Path -LiteralPath "$package/hub").Path
             if ($isLite) {
               if ((Test-Path "$package/python") -or (Test-Path "$package/coreclr.dll")) { throw 'Unexpected Lite runtime.' }
-              python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_adapter_codex' $hub (Join-Path $hub 'adapters.zip')
+              python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_mcp_server, hyperade_adapter_codex' $hub (Join-Path $hub 'adapters.zip')
             } else {
               if (!(Test-Path "$package/coreclr.dll" -PathType Leaf) -or
                   !(Test-Path "$package/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
-              & "$package/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker' $hub
+              & "$package/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_mcp_server' $hub
             }
             if ($LASTEXITCODE) { throw "Backend import smoke failed: $package" }
           }
