@@ -402,10 +402,15 @@ class HandoffProjection(HubHTTP, unittest.TestCase):
                    r"-I/" + WIN_HOME.replace("\\", "/"))
         self.emit(tool | dict(call_id="flags", summary=command))
         self.emit(tool | dict(call_id="quoted", summary='cc "-I/srv/customer data/include"'))
+        self.emit(tool | dict(call_id="opt_quoted", summary='cc -I"/srv/customer data/include/"'))
+        self.emit(tool | dict(call_id="eq_quoted", summary="cc --include='/srv/customer data/include/'"))
+        self.emit(tool | dict(call_id="win_quoted", summary=r'cl /Fo"C:\private data\obj\"'))
         self.emit(tool | dict(call_id="escaped", summary=r"cc -I/srv/customer\ data/include"))
+        self.emit(tool | dict(call_id="esc_semi", summary=r"cc -I/srv/customer\;data/include"))
         self.emit(tool | dict(call_id="long", summary="cc " + "x" * 492 + " -I/srv/customer/include"))
         checks = self.prepare()["provenance"]["verifications"]
-        self.assertEqual([v["call_id"] for v in checks], ["flags", "quoted", "escaped", "long"])
+        self.assertEqual([v["call_id"] for v in checks],
+                         ["flags", "quoted", "opt_quoted", "eq_quoted", "win_quoted", "escaped", "esc_semi", "long"])
         self.assertIn("<path>", checks[0]["summary"])
         for check in checks:
             self.assertLessEqual(len(check["summary"]), 512)

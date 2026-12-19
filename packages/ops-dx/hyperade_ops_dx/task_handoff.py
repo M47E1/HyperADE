@@ -43,8 +43,8 @@ _COMMAND_TOOLS = frozenset((
 _VERIFICATION_NOTE = "tool_call status=ok does not prove test assertions passed"
 _HOME_TAIL = re.compile(r"""(?:"~[/\\][^"\r\n]*"|'~[/\\][^'\r\n]*'|~[/\\][^\s"'<>|;,)\]}]*)""")
 _OPTION_PATH = re.compile(
-    r"(?<![\w./\\-])(--?[A-Za-z][\w.-]*?[:=]?|/[A-Za-z][\w.-]*?(?:[:=]|(?=[A-Za-z]:|\\)))"
-    r"""(?:[A-Za-z]:)?[/\\][^\s"'<>|;]*"""
+    r"""(?<![\w./\\-])(--?[A-Za-z][\w.-]*?[:=]?|/[A-Za-z][\w.-]*?(?:[:=]|(?=["'`]?(?:[A-Za-z]:|\\))))"""
+    r"""["'`]?(?:[A-Za-z]:)?[/\\][^\s"'`<>|;]*"""
 )
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
@@ -254,8 +254,8 @@ def _project_file(path, root_sha256):
 def _project_text(value):
     # Attached paths have no word boundary after options such as -I, -isystem or /Fo.
     if _OPTION_PATH.search(value):
-        if re.search(r"""["']|[\\^`]\s""", value):
-            return ""  # A quoted or escaped argument may continue beyond whitespace.
+        if re.search(r"""["'`]|[\\^][\s"'`<>|;&(),)\]}]""", value):
+            return ""  # A quoted or escaped argument may continue beyond a delimiter.
         value = _OPTION_PATH.sub(r"\1<path>", value)
     # _clean applies _redact, which can leave a home-relative suffix. Don't export that suffix either.
     return _HOME_TAIL.sub("<path>", _clean(value))[:512]
