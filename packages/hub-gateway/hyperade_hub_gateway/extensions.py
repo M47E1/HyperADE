@@ -908,6 +908,30 @@ class HubExtensionContext(ExtensionContext):
     def get_config(self) -> dict:
         return self._store.get_config(self._manifest["id"], self._manifest)
 
+    def _private_file(self, name: str, *, create: bool):
+        if not plain_segment(name) or sensitive_segment(name) or name.lower() == "config.json":
+            raise ValueError("Invalid private storage filename")
+        root = self._store._config_paths(self._manifest["id"])[0].parent / "data"
+        if create:
+            _ensure_lock_dir(root.parent.parent)
+            with private_directory(root.parent, create=True):
+                pass
+        return root, root / name
+
+    def read_private(self, name: str, *, max_bytes: int = DEFAULT_MAX_JSON_BYTES) -> bytes:
+        root, path = self._private_file(name, create=False)
+        with private_directory(root, create=False):
+            return read_private(path, max_bytes=max_bytes)
+
+    def write_private(self, name: str, data: bytes) -> None:
+        if not isinstance(data, (bytes, bytearray)):
+            raise ValueError("Expected bytes")
+        if len(data) > DEFAULT_MAX_JSON_BYTES:
+            raise ValueError("Private file exceeds size limit")
+        root, path = self._private_file(name, create=True)
+        with private_directory(root, create=True):
+            write_private(path, bytes(data))
+
     def request_node_ext(self, node_id, ext_id, method, subpath, body=None, headers=None):
         node_id, ext_id = validate_node_id(node_id), validate_ext_id(ext_id)
         path = quote(extension_subpath(subpath), safe="/")

@@ -139,14 +139,26 @@ export function mount(_slot, container, api) {
     secret.value = "";
     status.textContent = "Saving…";
     try {
+      const payload = config && typeof config.revision === "number"
+        ? { ...patch, expected_revision: config.revision } : patch;
       const data = await api.fetchExt(path, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
       });
       if (disposed) return;
       show(data, selected);
       status.textContent = "Settings saved.";
-    } catch {
+    } catch (err) {
       if (disposed) return;
+      if (err && err.status === 409) {
+        status.textContent = "Settings changed in another window. Reloading…";
+        try {
+          const fresh = await api.fetchExt("config");
+          if (!disposed) { show(fresh); status.textContent = "Settings changed in another window. Review and save again."; }
+        } catch {
+          if (!disposed) controls.disabled = false;
+        }
+        return;
+      }
       controls.disabled = false;
       status.textContent = "Save failed. Check the channel settings and re-enter any new key.";
     }

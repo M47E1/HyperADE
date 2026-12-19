@@ -17,7 +17,7 @@ from urllib import error, parse, request
 _CONFIG_LIMIT = 64 << 10
 _REQUEST_LIMIT = 1 << 20  # Hub DEFAULT_MAX_JSON_BYTES
 _RESPONSE_LIMIT = 2 << 20
-_DEFAULTS = {"enabled": False, "active_channel": "", "channels": []}
+_DEFAULTS = {"enabled": False, "active_channel": "", "channels": [], "revision": 0}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}")
@@ -210,7 +210,7 @@ def _contains_key(raw, channels):
 
 
 def _merge(old, patch, timeout, initial=""):
-    if patch.keys() - _DEFAULTS.keys() or type(patch.get("enabled", False)) is not bool:
+    if "revision" in patch or patch.keys() - _DEFAULTS.keys() or type(patch.get("enabled", False)) is not bool:
         raise ValueError
     cfg = {**old, **patch}
     if not isinstance(cfg["channels"], list) or len(cfg["channels"]) > 16:
@@ -241,14 +241,15 @@ def _public(cfg, blocked, timeout):
         row["has_api_key"] = bool(channel["api_key"])
         rows.append(row)
     return {"enabled": cfg["enabled"] and not blocked, "active_channel": cfg["active_channel"],
-            "channels": rows, "host_blocked": blocked, "default_timeout_s": timeout}
+            "channels": rows, "host_blocked": blocked, "default_timeout_s": timeout,
+            "revision": cfg["revision"]}
 
 
 def _path(directory):
     path = Path(directory) / "channels.json"
     info = path.parent.lstat()
     if (not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-            or (os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o022))):
+            or (os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
         raise OSError
     try:
         info = path.lstat()
@@ -260,31 +261,55 @@ def _path(directory):
     return path, info
 
 
-def _load(directory):
-    if not directory:
-        return _DEFAULTS
-    path, info = _path(directory)
-    if info is None:
-        return _DEFAULTS
-    with path.open("rb") as stream:
-        if not os.path.samestat(info, os.fstat(stream.fileno())):
-            raise OSError
-        raw = stream.read(_CONFIG_LIMIT + 1)
+def _load(ctx):
+    reader = getattr(ctx, "read_private", None)
+    if callable(reader):
+        try:
+            raw = reader("channels.json", max_bytes=_CONFIG_LIMIT)
+        except FileNotFoundError:
+            return dict(_DEFAULTS)
+    else:
+        if os.name == "nt":
+            raise OSError("Private storage requires host ACL verification on Windows")
+        directory = getattr(ctx, "data_dir", None)
+        if not directory:
+            return dict(_DEFAULTS)
+        path, info = _path(directory)
+        if info is None:
+            return dict(_DEFAULTS)
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                raise OSError
+            raw = stream.read(_CONFIG_LIMIT + 1)
     if len(raw) > _CONFIG_LIMIT:
         raise OSError
-    return _merge(_DEFAULTS, _object(raw), 30)
+    saved = _object(raw)
+    revision = saved.pop("revision", 0)
+    if type(revision) is not int or not 0 <= revision < 2**53:
+        raise ValueError
+    cfg = _merge(_DEFAULTS, saved, 30)
+    cfg["revision"] = revision
+    return cfg
 
 
-def _save(directory, cfg):
-    if not directory:
-        raise OSError
-    path, _ = _path(directory)
+def _save(ctx, cfg):
     raw = _encode(cfg)
     if len(raw) > _CONFIG_LIMIT:
         raise ValueError
+    writer = getattr(ctx, "write_private", None)
+    if callable(writer):
+        writer("channels.json", raw)
+        return
+    if os.name == "nt":
+        raise OSError("Private storage requires host ACL verification on Windows")
+    directory = getattr(ctx, "data_dir", None)
+    if not directory:
+        raise OSError
+    path, _ = _path(directory)
     temp = NamedTemporaryFile(dir=path.parent, delete=False)
     try:
         with temp:
+            os.fchmod(temp.fileno(), 0o600)
             temp.write(raw)
             temp.flush()
             os.fsync(temp.fileno())
@@ -356,20 +381,27 @@ def register_hub(ctx):
                 host = ctx.get_config()
                 blocked = host.get("enabled", True) is not True
                 timeout = _timeout(host.get("timeout_s", 30))
-                cfg = _load(ctx.data_dir)
+                cfg = _load(ctx)
             except (OSError, ValueError, RecursionError):
                 return 503, {"error": "configuration_unavailable"}
             if settings:
                 if req.method == "POST":
                     try:
                         patch = _object(req.body)
+                        if "expected_revision" in patch:
+                            expected = patch.pop("expected_revision")
+                            if type(expected) is not int or expected < 0:
+                                raise ValueError
+                            if expected != cfg["revision"]:
+                                return 409, {"error": "config_conflict", "revision": cfg["revision"]}
                         if req.subpath == "active" and (patch.keys() != {"active_channel"}
                                                        or not patch["active_channel"]):
                             raise ValueError
                         if blocked and patch.get("enabled") is True:
                             return 403, {"error": "forwarding_blocked_by_host"}
                         cfg = _merge(cfg, patch, timeout, host.get("active_channel", ""))
-                        _save(ctx.data_dir, cfg)
+                        cfg["revision"] = cfg["revision"] + 1
+                        _save(ctx, cfg)
                     except (ValueError, RecursionError):
                         return 400, {"error": "invalid_config"}
                     except OSError:

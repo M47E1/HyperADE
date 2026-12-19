@@ -22,6 +22,7 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth import HEADER_TOKEN
+from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES
 from hyperade_protocol._extension_runtime import ExtensionRequest
 from test_modules_catalog import MODULES_DIR, _StubContext, _load_script
@@ -66,16 +67,26 @@ def provider(body, *, status=200, headers="", address=ADDRESS, peer=None):
                               sent=lambda: b"".join(call.args[0] for call in tls.sendall.call_args_list))
 
 
+class _PrivateStubContext(_StubContext):
+    def read_private(self, name, *, max_bytes=DEFAULT_MAX_JSON_BYTES):
+        with private_directory(self.data_dir, create=False):
+            return read_private(self.data_dir / name, max_bytes=max_bytes)
+
+    def write_private(self, name, data):
+        with private_directory(self.data_dir, create=True):
+            write_private(self.data_dir / name, bytes(data))
+
+
 class ModuleTests(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
+        self.directory = Path(tmp.name) / "private"
         self.mount()
 
     def mount(self, **settings):
         self.backend = _load_script("_test_model_gateway", MODULE / "backend.py")
-        self.ctx = _StubContext(NAME, MODULE, self.directory, settings)
+        self.ctx = _PrivateStubContext(NAME, MODULE, self.directory, settings)
         self.backend.register_hub(self.ctx)
         self.ctx._activate()
         self.addCleanup(self.ctx._close)
@@ -94,12 +105,31 @@ class ModuleTests(unittest.TestCase):
     def configure(self):
         return self.call(body={"enabled": True, "active_channel": "main", "channels": [PRIMARY, SECONDARY]})
 
+    def test_stale_revision_rejected_and_windows_requires_private_storage(self):
+        first = self.call(body={"channels": [PRIMARY], "expected_revision": 0})
+        self.assertEqual(first["revision"], 1)
+        second = self.call(body={"channels": [PRIMARY, SECONDARY], "expected_revision": 1})
+        self.assertEqual(second["revision"], 2)
+        conflict = self.call(body={"channels": [PRIMARY], "expected_revision": 1}, status=409)
+        self.assertEqual(conflict, {"error": "config_conflict", "revision": 2})
+        self.assertEqual(len(self.call()["channels"]), 2)
+        with patch.object(self.backend.os, "name", "nt"):
+            plain = _StubContext(NAME, MODULE, self.directory.parent / "plain", {})
+            self.backend.register_hub(plain)
+            plain._activate()
+            self.addCleanup(plain._close)
+            status, _, data = plain._dispatch(
+                ExtensionRequest("POST", "config", {}, {}, json.dumps({"channels": [PRIMARY]}).encode(),
+                                 direct_loopback_owner=True))
+            self.assertEqual(status, 503, data)
+            self.assertFalse((self.directory.parent / "plain").exists())
+
     def test_default_off_and_not_ready_have_no_network_even_during_import(self):
         with (patch.object(socket, "socket") as sock, patch.object(socket, "getaddrinfo") as dns,
               patch.object(socket, "create_connection") as connect, patch("urllib.request.build_opener") as opener):
             self.mount()
             self.assertFalse(self.call()["enabled"])
-            self.assertEqual(list(self.directory.iterdir()), [])
+            self.assertEqual(list(self.directory.iterdir()) if self.directory.exists() else [], [])
             self.call(body={"channels": [PRIMARY]})
             for path, body in (("v1/models", None), ("v1/chat/completions", CHAT)):
                 self.assertEqual(self.call(path, body, status=503)["error"], "forwarding_disabled")
@@ -180,7 +210,7 @@ class ModuleTests(unittest.TestCase):
             self.call(body=bad, status=400)
         for bad in ({"active_channel": "unknown"}, {"active_channel": "backup", "enabled": False}, {}):
             self.call("active", bad, status=400)
-        with patch.object(os, "replace", side_effect=OSError(KEY)):
+        with patch.object(self.ctx, "write_private", side_effect=OSError(KEY)):
             self.call(body={"enabled": False}, status=503)
         self.assertEqual(self.call(), before)
         self.assertEqual([p.name for p in self.directory.iterdir()], ["channels.json"])
