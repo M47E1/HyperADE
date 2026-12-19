@@ -570,9 +570,11 @@ class DemoModulesCatalogTests(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             mods = Path(tmp) / "modules"
             d = _make_base(mods)
-            (d / "big.txt").write_bytes(b"x" * 2048)
-            with mock.patch.object(builder, "_MAX_MODULE_BYTES", 1024):
-                with self.assertRaises(ValueError):
+            license_size = len((ROOT / "LICENSE").read_bytes().replace(b"\r\n", b"\n"))
+            with mock.patch.object(builder, "_MAX_MODULE_BYTES", license_size + 1024):
+                builder.build_modules(mods, check=True)  # LICENSE and extension.json fit.
+                (d / "big.txt").write_bytes(b"x" * 1025)
+                with self.assertRaisesRegex(ValueError, r"maximum total size .*: demo$"):
                     builder.build_modules(mods, check=True)
 
         with TemporaryDirectory() as tmp:

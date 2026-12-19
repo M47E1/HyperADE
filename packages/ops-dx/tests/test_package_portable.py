@@ -118,6 +118,10 @@ class BundleBuilderTests(unittest.TestCase):
             verify_release.check_bundle(release, "wrong", expected)
         with self.assertRaisesRegex(ValueError, "SSH node archive"):
             verify_release.check_bundle(release, __version__, (b"tampered", expected[1]))
+        # A matching filename must not hide stale versions inside the archive.
+        renamed = release.rename(self.out / "HyperADE-v9.9.9-commercial-portable.tar.gz")
+        with self.assertRaisesRegex(ValueError, r"Version mismatch: .*__init__\.py"):
+            verify_release.check_bundle(renamed, "9.9.9", expected)
 
     def test_audit_rejects_tracked_secrets_before_reading_bytes(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
@@ -328,3 +332,86 @@ class BundleBuilderTests(unittest.TestCase):
             lstat.return_value.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
             with self.assertRaisesRegex(ValueError, "reparse point"):
                 portable._entry(probe)
+
+
+class ReleaseArchiveTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from hyperade_node_agent import __version__
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import verify_release
+        cls.verifier = verify_release
+        cls.version = __version__
+        cls.node = verify_release.build_node_pyz_bytes()
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name)
+
+    def _windows(self, *, commercial=True, marker=None, root=None, extra=None):
+        kind = "commercial-full" if commercial else "full"
+        path = self.folder / f"HyperADE-v{self.version}-win-x64-{kind}.zip"
+        root = root or f"HyperADE-win-x64-{kind}"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(root + "/", b"")
+            if marker is None:
+                marker = json.dumps({"edition": "full", "commercial": commercial})
+            archive.writestr(root + "/manifest.json", marker)
+            archive.writestr(root + "/web-dist/index.html", b"UI")
+            if not commercial:
+                for i in range(28):
+                    archive.writestr(f"{root}/web-dist/theme/sprites/{i}.webp", b"fixture")
+            for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
+                archive.write(ROOT / name, f"{root}/{name}")
+            for module in ("hyperade_hub_gateway", "hyperade_node_agent", "hyperade_mcp_server"):
+                archive.writestr(f"{root}/hub/{module}/__init__.py", f'__version__ = "{self.version}"')
+            archive.writestr(f"{root}/hub/hyperade_mcp_server/server.py", f'SERVER_VERSION = "{self.version}"')
+            pyz = f"{root}/hub/hyperade_hub_gateway/hyperade-node.pyz"
+            archive.writestr(pyz, self.node[0])
+            archive.writestr(pyz + ".sha256", self.node[1] + "\n")
+            if extra is not None:
+                archive.writestr(extra, b"fixture")
+        self.verifier.check_bundle(path, self.version, self.node)
+
+    def test_windows_manifest_rejects_duplicate_keys_extra_keys_and_numeric_booleans(self):
+        for commercial in (True, False):
+            self._windows(commercial=commercial)
+            marker = json.dumps({"edition": "full", "commercial": int(commercial)})
+            with self.assertRaisesRegex(ValueError, "Wrong edition manifest"):
+                self._windows(commercial=commercial, marker=marker)
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+            self._windows(marker='{"edition":"lite","edition":"full","commercial":true}')
+        with self.assertRaisesRegex(ValueError, "Wrong edition manifest"):
+            self._windows(marker='{"edition":"full","commercial":true,"extra":0}')
+
+    def test_windows_rejects_foreign_roots_paths_and_non_regular_members(self):
+        root = "HyperADE-win-x64-commercial-full"
+        with self.assertRaisesRegex(ValueError, "Expected archive root"):
+            self._windows(root="HyperADE-win-x64-full")
+        with self.assertRaisesRegex(ValueError, "Expected archive root"):
+            self._windows(extra="foreign/file")
+        for path in ("C:relative", "C:/absolute", "//host/share", r"\\host\share", f"{root}/../outside"):
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Unsafe release member"):
+                self._windows(extra=path)
+        with self.assertRaisesRegex(ValueError, "Duplicate release member"):
+            self._windows(extra=root + r"\WEB-DIST\index.html")
+        for attrs in (stat.S_IFLNK << 16, stat.S_IFIFO << 16, stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            info = zipfile.ZipInfo(root + "/special")
+            info.external_attr = attrs
+            with self.subTest(attrs=attrs), self.assertRaisesRegex(ValueError, "Unsafe ZIP member type"):
+                self._windows(extra=info)
+
+    def test_portable_rejects_wrapper_links_and_devices_before_reading_contents(self):
+        path = self.folder / f"HyperADE-v{self.version}-portable.tar.gz"
+        for kind in (tarfile.REGTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE):
+            regular = kind == tarfile.REGTYPE
+            member = tarfile.TarInfo("wrapper/LICENSE" if regular else "packages/special")
+            member.type = kind
+            if member.issym() or member.islnk():
+                member.linkname = "LICENSE"
+            with tarfile.open(path, "w:gz") as archive:
+                archive.addfile(member)
+            error = "Unexpected portable root" if regular else "Unsafe tar member type"
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, error):
+                self.verifier.check_bundle(path, self.version, self.node)
