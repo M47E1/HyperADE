@@ -217,7 +217,11 @@ def _work_target(db, scope, args):
         if len(leased) != 1:
             raise AdapterError(400, "task_id_required", "Specify the task to update")
         task_id, = leased
-    if expected is None:
+        leased_epoch = scope.task_epochs[task_id]
+        if expected is not None and (type(expected) is not int or expected != leased_epoch):
+            raise rooms.StaleEpoch("Stale task lease")
+        expected = leased_epoch
+    elif expected is None:
         expected = scope.task_epochs.get(task_id)
         if expected is None:
             raise AdapterError(409, "task_epoch_required", "Claim first or pass the latest task.epoch")
@@ -393,7 +397,7 @@ class RoomBroker:
                         artifacts = made.register(db, *prepared) if paths is not None else []
                 if not check_files:
                     # Publish a lease only after both task and artifacts have committed, still under the CV.
-                    if action == "done":
+                    if action == "done" or task["status"] in ("done", "cancelled"):
                         scope.task_epochs.pop(task_id, None)
                     else:
                         scope.task_epochs[task_id] = task["epoch"]

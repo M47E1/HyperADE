@@ -299,6 +299,8 @@ class McpHttpServer(BorrowedListener, ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], mcp: McpServer):
+        if getattr(getattr(mcp, "registry", None), "_room_token", None):
+            raise ValueError("Room-scoped MCP servers only support stdio transport")
         host, port = address
         host = validate_loopback_host(host)
         self.mcp = mcp

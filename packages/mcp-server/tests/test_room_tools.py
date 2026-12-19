@@ -10,8 +10,9 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from hyperade_loopback_auth.fs import write_private
-from hyperade_mcp_server import HubClient, McpServer, ToolRegistry
+from hyperade_mcp_server import HubClient, McpServer, ToolRegistry, serve_http
 from hyperade_mcp_server import __main__ as cli
+from hyperade_mcp_server.server import McpHttpServer
 from test_mcp_server import ServerCase, frame, sized, tool
 
 ROOM_TOKEN = "rmtok-" + "e" * 64
@@ -162,3 +163,14 @@ class RoomToolsTests(ServerCase):
                 self.assertNotIn(ROOM_TOKEN, err.getvalue())
                 http.assert_not_called()
                 stdio.assert_not_called()
+
+    def test_http_server_rejects_room_scoped_registry(self):
+        hub = Mock(spec=HubClient)
+        mcp = McpServer(ToolRegistry(hub, room_token=ROOM_TOKEN))
+        with patch("hyperade_mcp_server.server.ThreadingHTTPServer.__init__") as bind:
+            for call in (lambda: McpHttpServer(("127.0.0.1", 0), mcp), lambda: serve_http(mcp, "127.0.0.1", 0)):
+                with self.assertRaises(ValueError) as ctx:
+                    call()
+                self.assertIn("stdio", str(ctx.exception))
+                self.assertNotIn(ROOM_TOKEN, str(ctx.exception))
+            bind.assert_not_called()

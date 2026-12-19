@@ -454,9 +454,14 @@ class RoomBrokerTests(unittest.TestCase):
         for action in ("update", "need", "done"):
             self.assertEqual(self.work(action, 409, i=3)["error"], "task_epoch_required")
         updated = self.work("update", i=3, expected_task_epoch=claimed["epoch"])["task"]
+        self.assertEqual(self.api(0, "work", 409, action="done", expected_task_epoch=updated["epoch"])["error"],
+                         "stale_epoch")
         self.assertEqual(self.work("done", 409)["error"], "stale_epoch")
         self.assertEqual(self.api(3, "work", action="need")["task"]["epoch"], updated["epoch"] + 1)
-        self.assertEqual(self.api(3, "work", action="done")["task"]["status"], "done")
+        done = self.api(3, "work", action="done")["task"]
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(self.work("update", i=3, expected_task_epoch=done["epoch"],
+                                   summary="post")["task"]["status"], "done")
         self.assertEqual(self.work("update", 409, i=3)["error"], "task_epoch_required")
         self.assertEqual(self.api(3, "work", 400, action="update")["error"], "task_id_required")
 
