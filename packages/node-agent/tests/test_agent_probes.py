@@ -32,6 +32,7 @@ class AgentProbeTests(unittest.TestCase):
         custom = dict(id="extra", display_name="Extra", command="extra-cli", args=["--extra"])
         conflicts = [dict(custom, id=aid, command="legacy-" + aid, args=["--mode", aid])
                      for aid in ("goose", "auggie", "cline", "copilot")]
+        public = [dict(id=r["id"], display_name="Extra", command=r["command"], source="node") for r in conflicts]
         rows = [custom, *conflicts]
         for on_disk in (False, True):
             with self.subTest(on_disk=on_disk), TemporaryDirectory() as tmp, \
@@ -43,7 +44,9 @@ class AgentProbeTests(unittest.TestCase):
                 options = dict(data_dir=tmp, adapters={}, auto_probe=False, drop_enabled=False)
                 with closing(NodeApp(custom_acp=[] if on_disk else rows, **options)) as app:
                     state = app.setup_state()
-                    self.assertEqual(state["custom_acp_conflicts"], conflicts)
+                    self.assertEqual(state["custom_acp_conflicts"], public)
+                    self.assertNotIn("--mode", json.dumps(state))
+                    self.assertEqual(app._custom_acp_conflicts, conflicts)
                     self.assertEqual(app._custom_acp, [custom])
                     presets = acp_presets(app._custom_acp)
                     self.assertEqual(presets["extra"], custom)
@@ -54,12 +57,14 @@ class AgentProbeTests(unittest.TestCase):
                     self.assertEqual(path.exists(), on_disk)
                     app.set_adapter_path("codex", None)
                     self.assertEqual(json.loads(path.read_bytes())["custom_acp"], [custom])
+                    self.assertEqual(json.loads(path.read_bytes())["custom_acp_conflicts"], conflicts)
                     with self.assertRaises(ValueError):
                         app._save_agents({}, rows)
                     remaining = app.update_custom_acp(dict(action="remove", id="goose"))
-                    self.assertEqual(remaining["custom_acp_conflicts"], conflicts[1:])
+                    self.assertEqual(remaining["custom_acp_conflicts"], public[1:])
                 with closing(NodeApp(**options)) as app:
-                    self.assertEqual(app.setup_state()["custom_acp_conflicts"], conflicts[1:])
+                    self.assertEqual(app.setup_state()["custom_acp_conflicts"], public[1:])
+                    self.assertEqual(app._custom_acp_conflicts, conflicts[1:])
                     for row in conflicts[1:]:
                         app.update_custom_acp(dict(action="remove", id=row["id"]))
                     self.assertEqual(app.setup_state()["custom_acp_conflicts"], [])

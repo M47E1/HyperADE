@@ -13,6 +13,7 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_hub_gateway.extensions import _trusted_sddl
 from hyperade_hub_gateway.gateway import Gateway
@@ -202,6 +203,7 @@ class SetupOnboardingTests(unittest.TestCase):
                 store.save(invalid)
         conflicts = [dict(CUSTOM, id=aid, command="legacy-" + aid, args=["--acp", aid])
                      for aid in ("goose", "auggie", "cline", "copilot")]
+        public = [dict(id=r["id"], display_name="Extra", command=r["command"], source="setup") for r in conflicts]
         raw = json.dumps(dict(custom_acp=[*conflicts, CUSTOM], host_node={"port": 19090})).encode()
         write_private(store.legacy_path, raw)
         self.assertEqual(store.load()["custom_acp"], [CUSTOM])
@@ -213,7 +215,8 @@ class SetupOnboardingTests(unittest.TestCase):
                 state = hub.setup_state()
                 self.assertNotIn("error", state)
                 self.assertEqual(state["host_node"]["port"], 19090)
-                self.assertEqual(state["custom_acp_conflicts"], conflicts)
+                self.assertEqual(state["custom_acp_conflicts"], public)
+                self.assertEqual(hub.setup_store.custom_acp_conflicts, conflicts)
                 self.assertEqual(hub.local.app._custom_acp, [CUSTOM])
                 self.assertEqual([r["id"] for r in state["custom_acp"] if r.get("conflict")],
                                  [r["id"] for r in conflicts])
@@ -224,9 +227,10 @@ class SetupOnboardingTests(unittest.TestCase):
                 renamed = dict(conflicts[0], id="my-goose")
                 hub.setup_custom_acp(dict(action="add", **renamed))
                 result = hub.setup_custom_acp(dict(action="remove", id="goose"))
-                self.assertEqual(result["custom_acp_conflicts"], conflicts[1:])
+                self.assertEqual(result["custom_acp_conflicts"], public[1:])
             with closing(Gateway(data_dir=self.data)) as hub:
-                self.assertEqual(hub.setup_state()["custom_acp_conflicts"], conflicts[1:])
+                self.assertEqual(hub.setup_state()["custom_acp_conflicts"], public[1:])
+                self.assertEqual(hub.setup_store.custom_acp_conflicts, conflicts[1:])
                 for row in conflicts[1:]:
                     hub.setup_custom_acp(dict(action="remove", id=row["id"]))
                 self.assertEqual(hub.setup_state()["custom_acp_conflicts"], [])
@@ -234,6 +238,83 @@ class SetupOnboardingTests(unittest.TestCase):
         self.assertEqual(store.custom_acp_conflicts, [])
         self.assertNotIn("custom_acp_conflicts", json.loads(store.path.read_bytes()))
         self.assertEqual(store.legacy_path.read_bytes(), raw)
+
+    def test_acp_conflicts_are_redacted_and_resolved_by_record_from_either_route(self):
+        store = SetupStore(self.data)
+        node_path = self.data / "local-node" / "agent-config.json"
+        goose = dict(CUSTOM, id="goose", command="setup-goose")
+        cline = dict(CUSTOM, id="cline")
+        copies = [dict(CUSTOM, id=aid) for aid in ("auggie", "copilot")]
+        setup_rows = [goose, cline, *copies]
+        node_rows = [dict(goose, command="node-goose"), dict(cline, args=["--node-secret"]), *copies]
+        node_custom = dict(CUSTOM, id="node-extra")
+        with private_directory(store.path.parent, create=True):
+            write_private(store.path, json.dumps(dict(custom_acp=[CUSTOM, *setup_rows])).encode())
+        write_private(node_path, json.dumps(dict(adapter_paths={}, custom_acp=[node_custom, *node_rows])).encode())
+        setup, node = "/api/setup", "/api/nodes/local/agents"
+
+        def api(path, payload=None, expected=200):
+            code, _, raw = request(srv.server_port, "GET" if payload is None else "POST", path, payload)
+            self.assertEqual(code, expected, raw)
+            for marker in (b'"args"', b"fixture", b"node-secret"):
+                self.assertNotIn(marker, raw)
+            return json.loads(raw)
+
+        def remove(root, aid, expected=200, **options):
+            return api(root + "/custom-acp", dict(action="remove", id=aid, **options), expected)
+
+        with patch.object(NodeApp, "_discover_adapters"), patch.object(NodeApp, "_schedule_probes"), \
+                patch("hyperade_node_agent.discovery._locate", return_value=(False, "not_in_path")), \
+                patch("hyperade_hub_gateway.onboarding.running_wsl_distros", return_value=[]):
+            with running(GatewayServer(("127.0.0.1", 0), Gateway(data_dir=self.data), token=TOKEN)) as srv:
+                for path in (setup + "/state", node + "/setup"):
+                    state = api(path)
+                    self.assertCountEqual([(r["id"], r["source"], r["command"]) for r in state["custom_acp_conflicts"]],
+                                          [("goose", "setup", "setup-goose"), ("goose", "node", "node-goose"),
+                                           ("cline", "setup", "extra-cli"), ("cline", "node", "extra-cli"),
+                                           ("auggie", "both", "extra-cli"), ("copilot", "both", "extra-cli")])
+                    self.assertEqual(len([r for r in state["custom_acp"] if r.get("conflict")]), 6)
+                original = store.path.read_bytes(), node_path.read_bytes()
+                for root in (node, setup):
+                    for aid in ("goose", "cline"):
+                        self.assertEqual(remove(root, aid, 409)["error"], "ambiguous_acp_conflict")
+                self.assertEqual((store.path.read_bytes(), node_path.read_bytes()), original)
+                app = srv.gateway.local.app
+                self.assertNotIn("setup-goose", json.dumps(app.setup_state(remote=True)))
+                with self.assertRaises(AdapterError) as blocked:
+                    app.update_custom_acp(dict(action="remove", id="auggie"), remote=True)
+                self.assertEqual(blocked.exception.status, 403)
+                with patch("hyperade_hub_gateway.setup.write_private", side_effect=OSError):
+                    self.assertEqual(remove(node, "auggie", 503)["error"], "setup_write_failed")
+                self.assertEqual(app._custom_acp_conflicts, node_rows)
+                self.assertEqual(json.loads(node_path.read_bytes())["custom_acp_conflicts"], node_rows)
+                self.assertEqual(store.path.read_bytes(), original[0])
+                remove(node, "auggie")
+                remove(setup, "copilot", source="both")
+                remove(node, "goose", source="setup")
+                remove(setup, "cline", source="node")
+                self.assertEqual(store.load()["custom_acp"], [CUSTOM])
+                self.assertEqual(store.custom_acp_conflicts, [cline])
+                self.assertEqual(json.loads(node_path.read_bytes()), dict(
+                    adapter_paths={}, custom_acp=[node_custom], custom_acp_conflicts=[node_rows[0]]))
+
+            with running(GatewayServer(("127.0.0.1", 0), Gateway(data_dir=self.data), token=TOKEN)) as srv:
+                for path in (setup + "/state", node + "/setup"):
+                    self.assertCountEqual([(r["id"], r["source"]) for r in api(path)["custom_acp_conflicts"]],
+                                          [("goose", "node"), ("cline", "setup")])
+                remove(node, "cline")
+                remove(setup, "goose")
+                for path in (setup + "/state", node + "/setup"):
+                    self.assertEqual(api(path)["custom_acp_conflicts"], [])
+            with closing(Gateway(data_dir=self.data)) as hub:
+                self.assertEqual(hub.setup_state()["custom_acp_conflicts"], [])
+                self.assertEqual(hub._setup["custom_acp"], [CUSTOM])
+                self.assertEqual(hub.local.app._custom_acp, [node_custom])
+
+    def test_setup_conflict_fallback_without_embedded_node_never_exposes_args(self):
+        write_private(SetupStore(self.data).legacy_path, json.dumps(dict(custom_acp=[dict(CUSTOM, id="goose")])).encode())
+        conflicts = self.hub(app=False)._setup_snapshot()["custom_acp_conflicts"]
+        self.assertEqual(conflicts, [dict(id="goose", display_name="Extra", command="extra-cli", source="setup")])
 
     @unittest.skipIf(os.name == "nt", "POSIX directory modes")
     def test_existing_0755_data_directory_is_not_tightened(self):

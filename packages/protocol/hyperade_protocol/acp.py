@@ -26,6 +26,16 @@ def partition_stored_acp(rows, conflicts):
     return active, [row for row in presets if row["id"] in _NEW_BUILTINS] + saved
 
 
+def acp_conflict_views(node_rows, setup_rows=()):
+    """Compare private presets before projecting them: even args-only differences matter."""
+    def view(row, source):
+        return dict(id=row["id"], display_name=row["display_name"], command=row["command"], source=source)
+
+    result = [view(row, "both" if row in setup_rows else "node") for row in node_rows]
+    result.extend(view(row, "setup") for row in setup_rows if row not in node_rows)
+    return result
+
+
 def _validate(rows, reserved):
     if not isinstance(rows, list) or len(rows) > 32:
         raise ValueError("Expected a list of up to 32 ACP presets")

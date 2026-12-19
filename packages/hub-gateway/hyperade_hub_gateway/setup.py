@@ -101,7 +101,7 @@ class SetupStore:
 
     def save(self, value, *, keep_conflicts=()):
         value = validate_setup(value)
-        conflicts = [row for row in self.custom_acp_conflicts if row["id"] in keep_conflicts]
+        conflicts = [row for row in self.custom_acp_conflicts if row in keep_conflicts]
         raw = encode_json(dict(value, custom_acp_conflicts=conflicts) if conflicts else value)
         if len(raw) > SETUP_LIMIT:
             raise ValueError("Setup exceeds size limit")

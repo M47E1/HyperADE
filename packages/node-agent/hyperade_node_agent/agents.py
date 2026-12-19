@@ -1,6 +1,5 @@
 """Private node-owned executable preferences and bounded probe scheduling."""
 
-from copy import deepcopy
 from threading import Lock, Thread
 from time import monotonic
 
@@ -10,8 +9,8 @@ from hyperade_adapter_base.probe import (
     ERROR, MISSING, PROBE_ERRORS, acquire_probe_lock, missing, probe_cancelled, probe_error, receipt, stop_probe_on,
 )
 from hyperade_loopback_auth.fs import read_private, write_private
-from hyperade_protocol import decode_json, encode_json, validate_adapter_id
-from hyperade_protocol.acp import partition_stored_acp, validate_custom_acp
+from hyperade_protocol import ADAPTER_IDS, decode_json, encode_json, validate_adapter_id
+from hyperade_protocol.acp import acp_conflict_views, partition_stored_acp, validate_custom_acp
 
 from .discovery import _PROFILES, acp_presets
 
@@ -41,6 +40,7 @@ def read_agent_config(path, initial=()):
 
 class AgentManagement:
     _custom_acp_conflicts = ()
+    _read_setup_conflicts = _resolve_setup_conflict = None
 
     def _require_agent_setup(self):
         if self._closed.is_set():
@@ -56,9 +56,10 @@ class AgentManagement:
         if not self._closed.is_set():
             self.events.publish("system", AgentEvent(0, utc_now(), self.node_id, "system", "mesh.updated", {}))
 
-    def _save_agents(self, paths, custom, *, remove_id=None):
+    def _save_agents(self, paths, custom, *, conflicts=None):
         custom = validate_custom_acp(custom)
-        conflicts = [row for row in self._custom_acp_conflicts if row["id"] != remove_id]
+        if conflicts is None:
+            conflicts = self._custom_acp_conflicts
         config = dict(adapter_paths=paths, custom_acp=custom)
         if conflicts:
             config["custom_acp_conflicts"] = conflicts
@@ -72,17 +73,17 @@ class AgentManagement:
         self._adapter_paths, self._custom_acp = paths, custom
         self._custom_acp_conflicts = conflicts
 
-    def setup_state(self, *, setup_conflicts=()):
+    def setup_state(self, *, remote=False):
         with self._discovery_lock:
-            conflicts = list(self._custom_acp_conflicts)
-            conflicts.extend(row for row in setup_conflicts if row not in conflicts)
+            setup = self._read_setup_conflicts() if not remote and self._read_setup_conflicts else ()
+            conflicts = acp_conflict_views(self._custom_acp_conflicts, setup)
             custom = [{k: row[k] for k in ("id", "display_name", "command")} for row in self._custom_acp]
             # Existing setup clients render the removal action from this display list only.
-            for aid, row in {row["id"]: row for row in conflicts}.items():
-                custom.append(dict(id=aid, display_name=f'{row["display_name"]}（内置 ID 冲突，已停用）',
-                                   command=row["command"], conflict=True))
+            for row in conflicts:
+                label = f'{row["display_name"]}（{row["source"]} · 内置 ID 冲突，已停用）'
+                custom.append(dict(row, display_name=label, conflict=True))
             return {"diagnostics": self.diagnose_adapters(), "adapter_paths": self._adapter_paths.copy(),
-                    "custom_acp": custom, "custom_acp_conflicts": deepcopy(conflicts)}
+                    "custom_acp": custom, "custom_acp_conflicts": conflicts}
 
     def _schedule_probes(self, *, clear_status=False):
         with self._lock:
@@ -220,10 +221,27 @@ class AgentManagement:
             self._require_agent_setup()
             return result
 
-    def update_custom_acp(self, payload, *, legacy=False):
+    def update_custom_acp(self, payload, *, legacy=False, remote=False):
         args = dict(payload)
         action = args.pop("action", None)
         aid = validate_adapter_id(args.get("id"))
+        if action == "remove" and aid in ADAPTER_IDS:
+            if args.keys() - {"id", "source"}:
+                raise ValueError("Invalid ACP action")
+            source = args.get("source")
+            if self._resolve_setup_conflict:
+                if remote:
+                    raise AdapterError(403, "local_setup_only", "请在本机解决 ACP 配置冲突")
+                self._resolve_setup_conflict(aid, source)
+            else:
+                with self._discovery_lock:
+                    self._require_agent_setup()
+                    if source not in (None, "node"):
+                        raise ValueError("Invalid ACP conflict source")
+                    keep = [row for row in self._custom_acp_conflicts if row["id"] != aid]
+                    self._save_agents(self._adapter_paths, self._custom_acp, conflicts=keep)
+            self._agents_changed()
+            return self.setup_state(remote=remote)
         with self._probe_lock_for(aid):
             result = None
             if action == "add":
@@ -249,13 +267,13 @@ class AgentManagement:
                 else:
                     raise ValueError("Invalid ACP action")
                 self._require_agent_setup()
-                self._save_agents(self._adapter_paths, rows, remove_id=aid if action == "remove" else None)
+                self._save_agents(self._adapter_paths, rows)
                 self._discover_adapters(self._skip_agy_permissions, rows)
                 if result is not None and (adapter := self._adapters.get(aid)) is not None:
                     self._record_probe(aid, adapter, result)
                 else:
                     self._agents_changed()
-                return self.setup_state()
+                return self.setup_state(remote=remote)
 
     def _custom_add_rows(self, aid, args, legacy):
         rows = validate_custom_acp([*self._custom_acp, args])

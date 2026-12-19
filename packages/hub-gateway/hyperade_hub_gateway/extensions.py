@@ -4,6 +4,7 @@ import ctypes
 import errno
 import gzip
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -48,6 +49,7 @@ _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
 _GENERATION = "_generation"  # Manifest field keys must start with a letter.
+_ORIGINS = "_origins"
 _DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", ".git" + "config"})
 
 
@@ -136,29 +138,40 @@ def _private_bytes(value):
     return raw
 
 
-def _same_generation(manifest, normal, secrets):
-    if _GENERATION not in normal and _GENERATION not in secrets:
+def _secrets_match(manifest, normal, secrets, origins):
+    if _GENERATION not in normal and _GENERATION not in secrets and _ORIGINS not in secrets:
         return True  # Legacy pair.
     generation = normal.get(_GENERATION)
-    if isinstance(generation, str) and generation and generation == secrets.get(_GENERATION):
-        return True
-    logging.getLogger(__name__).warning("Config generation mismatch for %s; ignoring secrets", manifest.get("id"))
-    return False
+    if not isinstance(generation, str) or not generation or generation != secrets.get(_GENERATION):
+        logging.getLogger(__name__).warning("Config generation mismatch for %s; ignoring secrets", manifest.get("id"))
+        return False
+    if secrets.keys() - {_GENERATION} and secrets.get(_ORIGINS) != origins:
+        logging.getLogger(__name__).warning("Service origin mismatch for %s; ignoring secrets", manifest.get("id"))
+        return False
+    return True
 
 
-def _service_origin(value):
-    if isinstance(value, str):
+def _service_origins(manifest, normal):
+    # Bind by field, including defaults: swapping endpoints or upgrading a manifest can redirect a secret.
+    origins = {}
+    for field in manifest.get("config_schema", []):
+        key = field["key"]
+        if field["type"] != "url" and not (
+                field["type"] == "string" and key.rsplit("_", 1)[-1] in ("url", "endpoint", "origin")):
+            continue
+        value = normal.get(key, field.get("default"))
         try:
-            url = urlsplit(value)
-            if url.hostname:
-                port = url.port
-                if port is None:
-                    port = {"http": 80, "https": 443}.get(url.scheme)
-                return url.scheme, url.hostname, port
+            validate_config_value({"type": "url"}, value)
         except ValueError:
-            pass
-    # A string-valued endpoint may not be a parseable URL. Only trust an exact match.
-    return value
+            continue  # Unset URL or ordinary string, not a service address.
+        url = urlsplit(value)
+        host = url.hostname
+        try:
+            host = str(ipaddress.ip_address(host))
+        except ValueError:
+            pass  # DNS name.
+        origins[key] = [url.scheme, host, url.port or (443 if url.scheme == "https" else 80)]
+    return origins
 
 
 def _remove_contents(root):
@@ -503,7 +516,7 @@ class ExtensionStateStore:
 
     @staticmethod
     def _merged(manifest, normal, secrets):
-        if not _same_generation(manifest, normal, secrets):
+        if not _secrets_match(manifest, normal, secrets, _service_origins(manifest, normal)):
             secrets = {}
         values = {}
         for field in manifest.get("config_schema", []):
@@ -536,19 +549,15 @@ class ExtensionStateStore:
             config_path, secret_path = self._config_paths(ext_id)
             old_normal, old_secrets = _read_private_object(config_path), _read_private_object(secret_path)
             normal = old_normal.copy()
-            matched = _same_generation(manifest, normal, old_secrets)
-            # Discard all old credentials before applying any newly supplied ones, in either key order.
-            secrets = old_secrets.copy() if matched else {}
+            previous_origins = _service_origins(manifest, old_normal)
+            matched = _secrets_match(manifest, old_normal, old_secrets, previous_origins)
             for key, value in values.items():
                 field = fields[key]
-                if field["type"] == "secret":
-                    continue
-                normal[key] = validate_config_value(field, value)
-                if field["type"] == "url" or (isinstance(value, str) and
-                                              key.rsplit("_", 1)[-1] in ("url", "endpoint", "origin")):
-                    previous = old_normal.get(key, field.get("default"))
-                    if _service_origin(previous) != _service_origin(value):
-                        secrets.clear()
+                if field["type"] != "secret":
+                    normal[key] = validate_config_value(field, value)
+            # Discard stale credentials before applying explicit replacements, in either key order.
+            origins = _service_origins(manifest, normal)
+            secrets = old_secrets.copy() if matched and previous_origins == origins else {}
             for key, value in values.items():
                 field = fields[key]
                 if field["type"] != "secret":
@@ -557,6 +566,10 @@ class ExtensionStateStore:
                     secrets.pop(key, None)
                 elif value != "":
                     secrets[key] = validate_config_value(field, value)
+            if secrets.keys() - {_GENERATION, _ORIGINS}:
+                secrets[_ORIGINS] = origins
+            else:
+                secrets.pop(_ORIGINS, None)
             if matched and _GENERATION in old_normal and normal == old_normal and secrets == old_secrets:
                 return self.public_config(ext_id, manifest)
             # Validate both documents before either atomic replacement.

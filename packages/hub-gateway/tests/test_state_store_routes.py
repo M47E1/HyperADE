@@ -17,8 +17,9 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.remote import CursorReset, PREFIX, RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
+from hyperade_loopback_auth.fs import write_private
 from hyperade_notify import normalize_agent_event
-from hyperade_state_store import StateStore, events, search, tasks
+from hyperade_state_store import StateStore, artifacts, db as store_db, events, search, tasks
 from test_hub_gateway import TOKEN, read_events, request, running
 
 
@@ -243,6 +244,75 @@ class StateRoutes(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT body FROM messages_index").fetchone()[0], "word " * 128 + "before tail")
                 self.assertFalse(db.execute("SELECT * FROM search_fragments").fetchall())
 
+    def test_missing_registry_after_v7_upgrade_reserves_history_without_generations(self):
+        with closing(sqlite3.connect(self.root / "state.db")) as db, db:
+            db.create_function("strip_artifacts", 1, search.strip_artifacts)
+            db.create_function("strip_event", 1, artifacts.strip_event)
+            db.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
+            for version, statements in enumerate(store_db._MIGRATIONS[:7], 1):
+                for sql in statements:
+                    db.execute(sql)
+                db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+            event = dict(turn("completed"), node_id="desk")
+            db.execute("""INSERT INTO events(ts,node_id,adapter_id,thread_id,type,payload_json)
+                          VALUES (?, 'desk','codex','thread','turn.completed',?)""", (time(), json.dumps(event)))
+            db.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at)
+                          VALUES ('worker','codex','thread','DONE',?,?)""", (time(), time()))
+            db.execute("""INSERT INTO search_threads(node_id,adapter_id,thread_id,title)
+                          VALUES ('ephemeral-a','codex','thread','preserved')""")
+            db.execute("INSERT INTO messages_index(thread,slot,body) SELECT id,'meta',title FROM search_threads")
+
+        with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING") as logs, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub._recovering_mesh_ids, {"desk", "worker", "ephemeral-a"})
+            self.assertFalse(hub._pending_mesh_cleanup)
+            self.assertIn(hub.registry_warning, "\n".join(logs.output))
+            self.assertEqual(hub.pair_node({})[0], 503)
+            with patch.object(hub.ssh_nodes, "_start") as start, patch.object(hub.ssh_nodes, "_result"):
+                for node in hub._recovering_mesh_ids:
+                    with self.assertRaises(AdapterError) as blocked:
+                        hub.ssh_nodes.connect(dict(id=node, name="SSH", host="example.test"))
+                    self.assertEqual(blocked.exception.code, "node_id_already_registered")
+                start.assert_not_called()
+            hello = dict(initiator="ephemeral-a", responder="local", timestamp=0, nonce="", ephemeral="", signature="")
+            with patch.object(hub.ephemeral, "_find_invite"), self.assertRaises(AdapterError) as blocked:
+                hub.ephemeral.connect(json.dumps(dict(invite_token="", public_key="", client_hello=hello)).encode(), "peer")
+            self.assertEqual(blocked.exception.code, "node_id_in_use")
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT * FROM node_generations").fetchall())
+                self.assertEqual(json.loads(events.replay(db, 0)[0]["payload_json"]), event)
+                self.assertEqual(tasks.list_tasks(db, node_id="worker")[0]["state"], "DONE")
+                self.assertEqual(search.query(db, "preserved")[0]["node_id"], "ephemeral-a")
+
+    def test_missing_registry_excludes_local_system_and_known_ssh_history(self):
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        write_private(self.root / "ssh-nodes.json", json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            for node in ("local", "hub", "system", "sshbox"):
+                events.append(db, dict(frame("mesh.updated", adapter_id="system"), node_id=node))
+            search.index_thread(db, "sshbox", "codex", dict(id="thread", title="ssh history"))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_called_once()
+            self.assertTrue(hub._registry_authoritative)
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIsNone(hub.registry_warning)
+
+    def test_missing_registry_rejects_pending_ssh_cleanup_from_another_generation(self):
+        spec = dict(id="desk", name="SSH", host="example.test", registration_id="a" * 32, pending_removal=True)
+        write_private(self.root / "ssh-nodes.json", json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            events.append(db, dict(turn("started", turn_id="one"), node_id="desk"), node_generation="b" * 32)
+        with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub._recovering_mesh_ids, {"desk"})
+            self.assertTrue(hub.ssh_nodes.load_error)
+            with self.assertRaises(AdapterError):
+                hub.ssh_nodes.remove("desk")
+            with hub.store.transaction() as db:
+                self.assertEqual(events.replay(db, 0)[0]["type"], "turn.started")
+                self.assertEqual(tasks.list_tasks(db, node_id="desk")[0]["state"], "RUNNING")
+
     def test_missing_registry_preserves_history_until_restored_or_explicitly_removed(self):
         peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
                     public_key="ed25519:" + "A" * 43, adapters=["codex"], drop_enabled=False)
@@ -272,6 +342,9 @@ class StateRoutes(unittest.TestCase):
                     self.assertEqual(blocked.exception.code, "mesh_registry_unavailable")
                     self.assertFalse(path.exists())
                     self.assertFalse(hub.remote)
+                    self.assertEqual(hub._recovering_mesh_ids, {"desk"})
+                    with self.assertRaises(AdapterError):
+                        hub.ssh_nodes._purge_revoked("desk", "other-generation")
                     check_history(hub)
 
         config.write_text(json.dumps(registry), encoding="utf-8")

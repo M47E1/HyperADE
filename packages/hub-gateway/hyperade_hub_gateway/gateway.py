@@ -397,6 +397,7 @@ class Gateway(SetupOnboarding):
         self._conn_seq = 0
         self._removed_mesh_nodes = set()
         self._pending_mesh_cleanup = set()
+        self._recovering_mesh_ids = set()  # Reserved until registry recovery, never a cleanup queue.
         self._pending_reverse_revokes = {}
         self._mesh_generations = {}
         self._handoff_origins = OrderedDict()
@@ -528,6 +529,8 @@ class Gateway(SetupOnboarding):
                 node.close()
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if isinstance(self.local, EmbeddedNode):
+            self.local.app._read_setup_conflicts = lambda: self.setup_store.custom_acp_conflicts
+            self.local.app._resolve_setup_conflict = self._resolve_acp_conflict
             self.local.app.set_mesh_callbacks(on_mutual_pair=self.on_mutual_pair, on_peer_revoked=self.on_peer_revoked,
                                               on_pair_confirmed=self.on_pair_confirmed,
                                               transaction_lock=self.pair_lock)
@@ -576,9 +579,28 @@ class Gateway(SetupOnboarding):
             return
         peer_ids = {row["id"] for row in self._peers()}
         ssh_nodes = getattr(self, "ssh_nodes", None)
-        ssh_ids, ssh_err = ssh_nodes.snapshot_ids() if ssh_nodes is not None else (set(), False)
+        ssh_ids, ssh_err = ssh_nodes.snapshot_registrations() if ssh_nodes is not None else ({}, False)
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
+            if not self._registry_authoritative:
+                # v7/early v8 can have remote history but no generation rows yet.
+                history = set(stored)  # Explicit Mesh generations take precedence over SSH claims.
+                for node_id, gen in db.execute("""
+                        SELECT node_id, node_generation FROM events
+                        UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0
+                        UNION SELECT node_id, '' FROM search_threads"""):
+                    if ssh_err or node_id not in ssh_ids or (gen and gen != ssh_ids[node_id]):
+                        history.add(node_id)
+                history.difference_update((None, "", self.local_id, "hub", "system"))
+                self._recovering_mesh_ids.update(history)
+                if self._recovering_mesh_ids:
+                    self.registry_warning = (f"nodes.json missing at startup; preserved history for "
+                                             f"{len(self._recovering_mesh_ids)} remote node(s). "
+                                             "Restore the registry and restart the Hub before pairing.")
+                    logger.warning(self.registry_warning)
+                    return
+                self._registry_authoritative = True
+                return
             for node_id in peer_ids:
                 gen = stored.get(node_id)
                 if not gen:
@@ -589,14 +611,6 @@ class Gateway(SetupOnboarding):
                     tasks.bind_node_generation(db, node_id, gen)
                 self._mesh_generations[node_id] = gen
             orphans = [(nid, gen) for nid, gen in stored.items() if nid not in peer_ids and nid != self.local_id]
-        if not self._registry_authoritative:
-            # Only a fresh installation can treat the fallback registry as an empty one.
-            if orphans:
-                self.registry_warning = (f"nodes.json missing at startup; preserved history for {len(orphans)} "
-                                         "remote node(s). Restore the registry and restart the Hub before pairing.")
-                logger.warning(self.registry_warning)
-                return
-            self._registry_authoritative = True
         for node_id, old_gen in orphans:
             try:
                 ssh_owned = ssh_err or node_id in ssh_ids
@@ -634,7 +648,8 @@ class Gateway(SetupOnboarding):
     def _node_generation(self, node_id):
         if not node_id:
             return None
-        if node_id in getattr(self, "_pending_mesh_cleanup", ()):
+        if (node_id in getattr(self, "_pending_mesh_cleanup", ())
+                or node_id in getattr(self, "_recovering_mesh_ids", ())):
             return None
         ssh_nodes = getattr(self, "ssh_nodes", None)
         if ssh_nodes is not None:

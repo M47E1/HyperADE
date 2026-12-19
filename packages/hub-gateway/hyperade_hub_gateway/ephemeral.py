@@ -512,6 +512,7 @@ class EphemeralManager:
             self._expire(now)
             token = self._find_invite(data["invite_token"], peer, now)
             if (node_id in self.nodes or node_id == self.hub.local_id or node_id in self.hub.ssh_nodes
+                    or node_id in getattr(self.hub, "_recovering_mesh_ids", ())
                     or any(row["id"] == node_id for row in self.hub.registry["nodes"])):
                 _error(409, "node_id_in_use")
             if len(self.nodes) >= _MAX_NODES:

@@ -12,7 +12,9 @@ from hyperade_adapter_base import AdapterError
 from hyperade_adapter_base.discovery import running_wsl_distros
 from hyperade_mesh_auth import parse_public_key
 from hyperade_ops_dx.firewall import probe_firewall
+from hyperade_protocol import ADAPTER_IDS
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
+from hyperade_protocol.acp import acp_conflict_views
 from hyperade_protocol.listeners import start_listener, stop_listener, tailnet_ipv4
 from hyperade_qr import public_https_qr
 
@@ -57,7 +59,7 @@ class SetupOnboarding:
 
     def _save_setup(self, *, remove_acp=None, **changes):
         # Incremental settings edits must not discard unresolved presets.
-        keep = {row["id"] for row in self.setup_store.custom_acp_conflicts} - {remove_acp}
+        keep = [row for row in self.setup_store.custom_acp_conflicts if row != remove_acp]
         try:
             self._setup = self.setup_store.save(dict(self._setup, **changes), keep_conflicts=keep)
         except ValueError:
@@ -191,9 +193,9 @@ class SetupOnboarding:
         with self._setup_lock:
             self._live_setup()
             app = self.local.app if isinstance(self.local, EmbeddedNode) else None
-            conflicts = self.setup_store.custom_acp_conflicts
-            agents = app.setup_state(setup_conflicts=conflicts) if app else {
-                "diagnostics": [], "custom_acp": [], "adapter_paths": {}, "custom_acp_conflicts": deepcopy(conflicts)}
+            agents = app.setup_state() if app else {
+                "diagnostics": [], "custom_acp": [], "adapter_paths": {},
+                "custom_acp_conflicts": acp_conflict_views((), self.setup_store.custom_acp_conflicts)}
             return {**agents,
                     "ext_dirs": list(self._setup["ext_dirs"]),
                     "fixed_ext_dirs": [path for path in merge_dirs(resolve_ext_dirs(self._ext_dirs))
@@ -233,6 +235,35 @@ class SetupOnboarding:
             self._live_setup()
             return {"diagnostics": diagnostics, "mesh": self.state()}
 
+    def _resolve_acp_conflict(self, aid, source):
+        """Both owner routes resolve the same private record, never two different presets by ID."""
+        app = self.local.app
+        with self._setup_lock, app._discovery_lock:
+            self._live_setup(write=True)
+            app._require_agent_setup()
+            original = app._custom_acp_conflicts
+            node = next((row for row in original if row["id"] == aid), None)
+            setup = next((row for row in self.setup_store.custom_acp_conflicts if row["id"] == aid), None)
+            if node and setup and node != setup and source not in ("node", "setup"):
+                raise AdapterError(409, "ambiguous_acp_conflict", "同一 ID 有不同的配置，请指定来源 node 或 setup")
+            if source is None or (source == "both" and node == setup):
+                target = node or setup
+            elif source in ("node", "setup"):
+                target = node if source == "node" else setup
+            else:
+                raise ValueError("Invalid ACP conflict source")
+            if not target:
+                raise AdapterError(409, "acp_conflict_changed", "配置冲突已变更，请刷新后重试")
+            if node == target:
+                app._save_agents(app._adapter_paths, app._custom_acp, conflicts=[r for r in original if r != target])
+            if setup == target:
+                try:
+                    self._save_setup(remove_acp=target)
+                except AdapterError:
+                    if node == target:
+                        app._save_agents(app._adapter_paths, app._custom_acp, conflicts=original)
+                    raise
+
     def setup_custom_acp(self, payload):
         with self.agent_setup_scope(write=True) as cancel:
             if not isinstance(self.local, EmbeddedNode):
@@ -243,9 +274,9 @@ class SetupOnboarding:
             self._live_setup(write=True)
             if cancel.is_set():
                 raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
-            with app._discovery_lock:
-                self._save_setup(custom_acp=app._custom_acp,
-                                 remove_acp=payload["id"] if payload["action"] == "remove" else None)
+            if not (payload["action"] == "remove" and payload["id"] in ADAPTER_IDS):
+                with app._discovery_lock:
+                    self._save_setup(custom_acp=app._custom_acp)
         result = self.setup_rescan()
         with self._setup_lock:
             self._live_setup()

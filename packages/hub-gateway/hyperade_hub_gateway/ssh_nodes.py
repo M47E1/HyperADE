@@ -564,22 +564,27 @@ class SshNodeManager:
 
     def snapshot_ids(self):
         """Return (known_ssh_node_ids, registry_unreadable) including entries not yet restored into _links."""
-        ids = set(self._links) | set(self._reserved_failed_ids)
+        registrations, error = self.snapshot_registrations()
+        return set(registrations), error
+
+    def snapshot_registrations(self):
+        registrations = dict.fromkeys(self._reserved_failed_ids)
+        registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
         try:
             self.path.lstat()
             registry = decode_json(read_private(self.path, max_bytes=1 << 20))
             if (not isinstance(registry, dict) or registry.keys() != {"schema", "nodes"}
                     or type(registry["schema"]) is not int or registry["schema"] != 1
                     or not isinstance(registry["nodes"], list)):
-                return ids, True
+                return registrations, True
             for row in registry["nodes"]:
-                if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
-                    ids.add(row["id"])
+                spec = _spec(row, require_name=True, stored=True)
+                registrations[spec["id"]] = spec.get("registration_id")
         except FileNotFoundError:
-            return ids, self._load_error
-        except (OSError, ValueError, TypeError, AdapterError):
-            return ids, True
-        return ids, self._load_error
+            return registrations, self._load_error
+        except (OSError, KeyError, ValueError, TypeError, AdapterError):
+            return registrations, True
+        return registrations, self._load_error
 
     def __contains__(self, node_id):
         return node_id in self._links
@@ -598,8 +603,13 @@ class SshNodeManager:
         if self._load_error:
             raise _error("ssh_registry_unavailable", 503)
 
+    def _check_mesh_recovery(self, node_id):
+        if node_id in getattr(self.hub, "_recovering_mesh_ids", ()):
+            raise _error("node_id_already_registered", 409)
+
     def _reserve(self, spec, *, saved):
         node_id = spec["id"]
+        self._check_mesh_recovery(node_id)
         if (node_id == self.hub.local_id or node_id in self._links or node_id in self._reserved_failed_ids
                 or node_id in self.hub.remote
                 or node_id in getattr(self.hub, "_pending_mesh_cleanup", ())
@@ -618,6 +628,7 @@ class SshNodeManager:
             self._reserved_failed_ids = prior
 
     def _purge_revoked(self, node_id, reg):
+        self._check_mesh_recovery(node_id)
         self.hub.log.purge_node(node_id)
         self.hub.log.purge_projections(node_id)
         self.hub._drop_pending_reconciliation(node_id)
@@ -1198,7 +1209,9 @@ class SshNodeManager:
 
     def _get(self, node_id):
         self._live()
-        link = self._links.get(validate_node_id(node_id))
+        node_id = validate_node_id(node_id)
+        self._check_mesh_recovery(node_id)
+        link = self._links.get(node_id)
         if link is None:
             raise _error("not_found", 404)
         return link

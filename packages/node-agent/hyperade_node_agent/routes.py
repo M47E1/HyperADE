@@ -250,7 +250,7 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                 except ValueError:
                     return json_reply(400, {"error": "invalid_request"})
             case "GET", ["agents", "setup"]:
-                return json_reply(200, app.setup_state())
+                return json_reply(200, app.setup_state(remote=remote))
             case "POST", ["agents", "rescan"]:
                 if json_body(body):
                     raise ValueError("Unexpected rescan payload")
@@ -261,7 +261,7 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
                     raise ValueError("Expected adapter_id and path")
                 return json_reply(200, app.set_adapter_path(validate_adapter_id(payload["adapter_id"]), payload["path"]))
             case "POST", ["agents", "custom-acp"]:
-                return json_reply(200, app.update_custom_acp(json_body(body)))
+                return json_reply(200, app.update_custom_acp(json_body(body), remote=remote))
             case "GET", ["artifacts", kind, cap]:
                 try:
                     data, out = app.read_artifact(kind, cap, remote=remote)
