@@ -190,24 +190,26 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
         kind = "question"
     if not isinstance(name, str) or not name.strip():
         name = "Question" if kind == "question" else "Tool approval"
-    filtered = filtered or req_id in turn.filtered_prompts or blocked_prompt(payload)
+    filtered = filtered or turn.prompt_overflow or req_id in turn.filtered_prompts or blocked_prompt(payload)
 
     def forward(item, decision, reason, answer):
         wire = _map_adapter_decision(item, decision, answer)
         terminal = _adapter_terminal(item, wire, decision)
-        target = "threads/" + quote(key[2], safe="") + "/approve"
+        # The guard just reverified the receipt; the native thread may have been renamed since registration.
+        live_key = (*key[:2], turn.task_thread_id or key[2])
+        target = "threads/" + quote(live_key[2], safe="") + "/approve"
         # Do not recurse through task_request: the Room item already owns the claim.
-        with hub.log.command((key, req_id)) as since:
+        with hub.log.command((live_key, req_id)) as since:
             hub.room_runner._request(turn.seat, "POST", target, {"request_id": req_id, "decision": wire},
                                      node=turn.node)
 
             def project(db):
-                run = _task_run(db, key, turn.generation)
+                run = _task_run(db, live_key, turn.generation)
                 if run and run["dispatch_id"] == turn.request_id:
-                    tasks.answer(db, key, req_id, since=since, node_generation=turn.generation)
+                    tasks.answer(db, live_key, req_id, since=since, node_generation=turn.generation)
 
             with hub.lock:
-                hub.log.project(project, node_id=key[0], node_generation=turn.generation)
+                hub.log.project(project, node_id=live_key[0], node_generation=turn.generation)
                 hub.room_runner._submit(turn)
         return {"terminal": terminal}
 
@@ -217,23 +219,6 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
         options=options, filtered=filtered, handler=forward)
     turn.decisions[req_id] = item["id"]
     return item
-
-
-def _same_receipt(turn, *sources, require_identity=True):
-    """Reject conflicting evidence; early detail also needs positive turn identity."""
-    receipt = turn.receipt
-    seq, instance = receipt.get("turn_seq"), receipt.get("node_instance_id")
-    matched = False
-    for data in sources:
-        tid = data.get("turn_id") or data.get("turnId")
-        if (tid and tid != receipt["turn_id"]
-                or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
-                or data.get("node_instance_id", instance) != instance):
-            return False
-        if tid or (instance and data.get("node_instance_id") == instance
-                   and seq is not None and data.get("turn_seq") == seq):
-            matched = True
-    return matched or not require_identity
 
 
 def sync_thread_detail(hub, key, generation, detail, read_started, *, replay=False):
@@ -288,7 +273,7 @@ def sync_thread_detail(hub, key, generation, detail, read_started, *, replay=Fal
             for entry in pending:
                 req_id = entry.get("request_id") or entry.get("approval_id")
                 if (not isinstance(req_id, str) or not req_id or not _matches_run(run, entry)
-                        or replay and not _same_receipt(turn, detail, entry)):
+                        or replay and not turn.matches_receipt(detail, entry)):
                     complete = False  # A mismatched/unnamed prompt is not evidence of absence.
                     continue
                 if req_id not in resolved:
@@ -341,11 +326,11 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                     req_id = payload.get("request_id") or payload.get("approval_id")
                     if isinstance(req_id, str):
                         def replay_event(confirmed, blocked):
-                            if _same_receipt(confirmed, payload, require_identity=False):
-                                observe_published(hub, dict(event, thread_id=confirmed.task_thread_id),
-                                                  node_generation, filtered=blocked)
+                            observe_published(hub, dict(event, thread_id=confirmed.task_thread_id),
+                                              node_generation, filtered=blocked)
                         hub.room_runner.defer_prompt(key, node_generation, req_id, replay_event,
-                                                     filtered or blocked_prompt(payload), payload)
+                                                     filtered or blocked_prompt(payload), payload,
+                                                     require_identity=False)
                     return
             if event.get("node_generation", node_generation) != node_generation or not _matches_run(run, payload):
                 return

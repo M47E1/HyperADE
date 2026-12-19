@@ -307,6 +307,7 @@ class _Turn:
     unconfirmed: bool = False
     decisions: dict = field(default_factory=dict)
     filtered_prompts: set[str] = field(default_factory=set, repr=False)
+    prompt_overflow: bool = False
     task_thread_id: str | None = None
     receipt: dict | None = None
     node: object = None
@@ -335,6 +336,22 @@ class _Turn:
         if self.collection:
             self.collection.threads.add((*self.origin, thread_id))
 
+    def matches_receipt(self, *sources, require_identity=True):
+        """Reject conflicting evidence; early detail also needs positive turn identity."""
+        receipt = self.receipt
+        seq, instance = receipt.get("turn_seq"), receipt.get("node_instance_id")
+        matched = False
+        for data in sources:
+            tid = data.get("turn_id") or data.get("turnId")
+            if (tid and tid != receipt["turn_id"]
+                    or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
+                    or data.get("node_instance_id", instance) != instance):
+                return False
+            if tid or (instance and data.get("node_instance_id") == instance
+                       and seq is not None and data.get("turn_seq") == seq):
+                matched = True
+        return matched or not require_identity
+
     def cancel_prompts(self, db, requests, reason, before=None):
         """Only unclaimed decisions of this dispatch; never race a resolving /approve."""
         cancelled = []
@@ -358,7 +375,7 @@ class RoomRunner:
         self._running = {}  # (room, seat) -> _Turn; protected by hub.lock
         self._blind = {}
         self._isolated = {}  # request_id -> unresolved delivery, independent of live turns
-        self._early_prompts = {}  # (node, adapter, generation, thread, request) -> candidates, filtered
+        self._early_prompts = {}  # (node, adapter, generation, thread, request) -> candidates by proof
         self._retiring = set()
         self._pending_advance = {}
         self._workers = ThreadPoolExecutor(max_workers=12, thread_name_prefix="room-start")
@@ -735,6 +752,8 @@ class RoomRunner:
                 if sid and turn.token:
                     self.hub.room_broker.revoke_seat_scope(turn.token)
                 turn.token = None
+                if turn.request_id in self._isolated:
+                    self._end_start(turn.request_id, keep_isolation=True)
         return retired
 
     def _take_runs(self, rid=None, *, root=None, epoch=None):
@@ -1535,39 +1554,52 @@ class RoomRunner:
             raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
         return False
 
-    def defer_prompt(self, key, generation, req_id, callback, filtered, *sources):
-        bucket = (*key[:2], generation, key[2], req_id)
-        if bucket not in self._early_prompts and len(self._early_prompts) >= 256:
-            return
-        candidates, blocked = self._early_prompts.get(bucket, ({}, False))
-        # Keep outer and nested evidence distinct; a stale snapshot cannot overwrite a valid one.
-        if len(candidates) < 8:
-            fields = ("turn_id", "turnId", "turn_seq", "node_instance_id")
-            proof = json.dumps([{k: data[k] for k in fields if k in data} for data in sources])
-            candidates.setdefault(proof, callback)
-        self._early_prompts[bucket] = candidates, blocked or filtered
+    def _live_starts(self, scope):
+        # A quarantined turn can remain in _running without a token, but can no longer claim prompts.
+        return (turn for turn in self._running.values() if turn.token and not turn.receipt
+                and turn.request_id in self._isolated and (*turn.origin, turn.generation) == scope)
 
-    def _end_start(self, request, confirmed=None):
+    def defer_prompt(self, key, generation, req_id, callback, filtered, *sources, require_identity=True):
+        bucket = (*key[:2], generation, key[2], req_id)
+        candidates = self._early_prompts.get(bucket, {})
+        # Keep outer and nested evidence distinct; a stale snapshot cannot overwrite a valid one.
+        fields = ("turn_id", "turnId", "turn_seq", "node_instance_id")
+        proof = json.dumps([{k: data[k] for k in fields if k in data} for data in sources])
+        if proof in candidates:
+            callback, blocked, sources, require_identity = candidates[proof]
+            filtered = blocked or filtered  # Only identical evidence can merge before confirmation.
+        elif len(candidates) >= 8 or (not candidates and len(self._early_prompts) >= 256):
+            if filtered:
+                # We cannot pin this denial to a thread yet. Fence only starts already in flight.
+                for turn in self._live_starts(bucket[:3]):
+                    turn.prompt_overflow = True
+            return
+        candidates[proof] = callback, filtered, sources, require_identity
+        self._early_prompts[bucket] = candidates
+
+    def _end_start(self, request, confirmed=None, *, keep_isolation=False):
         """Under hub.lock, after commit. Only replay against the verified thread or its aliases."""
-        record = self._isolated.pop(request, None)
+        record = self._isolated.get(request) if keep_isolation else self._isolated.pop(request, None)
         if not record or not self._early_prompts:
             return
         scope = (*record.origin, record.generation)
         # Even an explicit start can receive a native alias before its receipt.
-        pending = any((*r.origin, r.generation) == scope and (r.thread_id is None or r.key in self._running)
-                      for r in self._isolated.values())
+        pending = any(self._live_starts(scope))
         replay = []
         for bucket in list(self._early_prompts):
             if bucket[:3] != scope:
                 continue
             tid, req_id = bucket[3:]
             if confirmed and tid in confirmed.aliases:
-                candidates, filtered = self._early_prompts.pop(bucket)
-                if filtered:
-                    confirmed.filtered_prompts.add(req_id)
-                replay.extend((callback, req_id) for callback in candidates.values())
+                for callback, filtered, sources, require_identity in self._early_prompts.pop(bucket).values():
+                    if not confirmed.matches_receipt(*sources, require_identity=require_identity):
+                        continue
+                    if filtered:
+                        confirmed.filtered_prompts.add(req_id)
+                    replay.append((callback, req_id))
             elif not pending:
                 del self._early_prompts[bucket]
+        # Merge all matching aliases before even the first inbox write.
         for callback, req_id in replay:
             callback(confirmed, req_id in confirmed.filtered_prompts)
 
