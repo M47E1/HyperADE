@@ -538,6 +538,7 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         from hyperade_adapter_codex.approvals import has_prompt_content, require_reviewable
         for prompt in (
             {"method": "item/fileChange/requestApproval", "itemId": "i", "tool_call": {"toolCallId": "i"}},
+            {"method": "item/fileChange/requestApproval", "questions": [{"question": "Continue?"}]},
             {"method": "item/fileChange/requestApproval", "options": [{"optionId": "a", "name": "Allow"}]},
             {"tool_call": {"toolCallId": "i"}},
             {"options": [{"optionId": "x"}]},

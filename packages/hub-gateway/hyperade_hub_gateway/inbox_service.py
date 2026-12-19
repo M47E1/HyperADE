@@ -635,8 +635,8 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
         # inspects raw adapter.get_thread() for adapter-level turn_seq without blocking legacy stubs.
         meta = {k: v for k, v in detail.items() if k != "messages"}
         bound_turn = bool(detail.get("turn_id") or detail.get("turnId"))
-        native_or_flag = any(detail.get(k) for k in (
-            "filtered", "truncated", "has_secret", "questions", "method", "command", "tool_call", "options"))
+        native_or_flag = (any(detail.get(k) for k in ("filtered", "truncated", "has_secret"))
+                          or any(k in detail for k in ("questions", "method", "command", "tool_call", "options")))
         if (row is None and raw_decision not in ("decline", "cancel")
                 and (bound_turn or has_secret(meta) or native_or_flag or (_native_prompt(detail) and blocked_prompt(detail)))):
             return reply({"error": "filtered_decision_blocked"}, 403)

@@ -1053,6 +1053,7 @@ class NodeAgentTest(unittest.TestCase):
             {"id": "t1", "messages": [], "turn_seq": 2},
             {"id": "t1", "messages": [], "questions": [{"id": "q1", "question": "token", "isSecret": True}]},
             {"id": "t1", "messages": [], "tool_call": {"toolCallId": "x"}},
+            {"id": "t1", "messages": [], "tool_call": {}, "options": []},
             {"id": "t1", "messages": [], "nested": {"isSecret": True}},
         ):
             stub = Mock()

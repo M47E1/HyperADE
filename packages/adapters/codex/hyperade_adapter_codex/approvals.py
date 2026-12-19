@@ -60,6 +60,8 @@ def has_prompt_content(payload):
         command = " ".join(command)
     if method == "item/commandExecution/requestApproval":
         return _text(command)
+    if method == "item/fileChange/requestApproval":
+        return any(_text(payload.get(k)) for k in ("reason", "grantRoot", "summary", "message"))
     questions = payload.get("questions")
     if method == "item/tool/requestUserInput" or questions:
         return isinstance(questions, list) and bool(questions) and all(
@@ -67,8 +69,6 @@ def has_prompt_content(payload):
             and (method != "item/tool/requestUserInput" or _text(q.get("id"))) for q in questions
         )
     fields = ("summary", "message", "reason", "text", "body", "title", "grantRoot")
-    if method == "item/fileChange/requestApproval":
-        return any(_text(payload.get(k)) for k in ("reason", "grantRoot", "summary", "message"))
     tool_call = payload.get("tool_call")
     has_tool = isinstance(tool_call, dict) and any(
         _text(tool_call.get(k)) for k in ("title", "command", "summary", "description", "message", "reason", "path")

@@ -76,8 +76,8 @@ def _check_approval(adapter, thread_id, request_id):
     meta = {k: v for k, v in detail.items() if k != "messages"}
     bound_turn = bool(detail.get("turn_id") or detail.get("turnId")
                       or (type(detail.get("turn_seq")) is int and detail["turn_seq"] > 0))
-    native_or_flag = any(detail.get(k) for k in (
-        "filtered", "truncated", "has_secret", "questions", "method", "command", "tool_call", "options"))
+    native_or_flag = (any(detail.get(k) for k in ("filtered", "truncated", "has_secret"))
+                      or any(k in detail for k in ("questions", "method", "command", "tool_call", "options")))
     if "pending_approvals" not in detail and not bound_turn and not native_or_flag and not has_secret(meta):
         return  # Legacy adapters without a pending-list contract own the lookup.
     pending = detail.get("pending_approvals")
