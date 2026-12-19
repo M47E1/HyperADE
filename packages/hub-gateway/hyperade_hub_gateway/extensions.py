@@ -768,6 +768,8 @@ class _LoadPolicy:
         # Same verified tree as the executable pins, never the ordinary trust
         # confirmation. Keep the verdict on the host, not on the plugin context.
         self.granted_capabilities.pop(ext_id, None)
+        if ext_id in _HUB_GRANTS:
+            self.granted_capabilities[ext_id] = ()
         note = manifest.get("permissions_note", "")
         approved = record.get("privileged_grants") if record else None
         for owner, grants in _HUB_GRANTS.items():

@@ -414,6 +414,19 @@ class IngressTests(unittest.TestCase):
         self.assert_unprivileged(quota)
         self.http("GET", "/api/ext/quota-panel/summary", owner=True, expected=403)
 
+    def test_prefix_drift_and_missing_note_still_return_403(self):
+        for tag, mutate in (("case", lambda note: note.replace("usage.read", "Usage.read").replace("inbox.list", "Inbox.list")),
+                            ("empty", lambda _note: "")):
+            self.hub.extensions.close()
+            for ext_id, route in ((QUOTA, "/api/ext/quota-panel/summary"), (BOT, "/api/ext/bot-bridge/audit")):
+                path = shutil.copytree(MODULES_DIR / ext_id, self.root / f"drift-{tag}-{ext_id}")
+                manifest = path / "extension.json"
+                data = json.loads(manifest.read_bytes())
+                data["permissions_note"] = mutate(data.get("permissions_note", ""))
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+                self.mount(path)
+                self.http("GET", route, owner=True, expected=403)
+
     def test_copied_declaration_under_another_id_is_not_authority(self):
         self.hub.extensions.close()
         path = shutil.copytree(MODULES_DIR / BOT, self.root / "copy")
