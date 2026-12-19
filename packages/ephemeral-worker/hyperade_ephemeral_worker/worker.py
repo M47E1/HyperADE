@@ -1042,6 +1042,7 @@ class Worker:
         self._conn_gen = 0
         self._connecting = False
         self.stopping = threading.Event()
+        self._signal_stop = False
         self.node_id = "ephemeral-" + secrets.token_hex(10)
         self.sid, self.key, self.drop, self.rtt_ms = None, None, None, None
 
@@ -1169,8 +1170,25 @@ class Worker:
             pass
         return info
 
+    def _on_signal(self, *_):
+        # A Python signal can interrupt Event.wait while its condition lock is held.
+        self._signal_stop = True
+
+    def _stopped(self):
+        if self._signal_stop:
+            self.stopping.set()
+            self._signal_stop = False
+        return self.stopping.is_set()
+
+    def _wait(self, seconds):
+        while seconds > 0 and not self._stopped():
+            interval = min(0.1, seconds)
+            self.stopping.wait(interval)
+            seconds -= interval
+        return self._stopped()
+
     def _exec(self, raw, *, session_id=None):
-        if self.stopping.is_set():
+        if self._stopped():
             return _result(503, {"error": "worker_stopping"})
         argv, timeout = validate_exec_request(_object(raw))
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("HYPERADE_")}
@@ -1182,7 +1200,7 @@ class Worker:
         child = job = None
         try:
             with self._session_lock:
-                if self.stopping.is_set():
+                if self._stopped():
                     return _result(503, {"error": "worker_stopping"})
                 if not (self.allow_commands and self.sid and (session_id is None or self.sid == session_id)
                         and self.key is not None and self._session_exec):
@@ -1212,7 +1230,7 @@ class Worker:
             started = time.monotonic()
             deadline = started + timeout
             while child.poll() is None:
-                if self.stopping.is_set():
+                if self._stopped():
                     cancelled = True
                     break
                 remaining = deadline - time.monotonic()
@@ -1270,7 +1288,7 @@ class Worker:
                     sid, key, granted = self.sid, self.key, self._session_exec
                 if not (self.allow_commands and sid and key is not None and granted):
                     result = _result(403, {"error": "commands_not_allowed"})
-                elif self.stopping.is_set():
+                elif self._stopped():
                     result = _result(503, {"error": "worker_stopping"})
                 else:
                     result = self._exec(_binary(job["body_b64"], EXEC_REQUEST_LIMIT), session_id=sid)
@@ -1297,7 +1315,7 @@ class Worker:
         deadline = time.monotonic() + _REPLY_BUDGET
         for attempt in range(len(_REPLY_BACKOFF) + 1):
             start = time.monotonic()
-            if self.stopping.is_set() or start >= deadline:
+            if self._stopped() or start >= deadline:
                 break
             try:
                 answer = self._post("reply", result, timeout=deadline - start)
@@ -1309,7 +1327,7 @@ class Worker:
                 if exc.status not in (429, 503) or attempt == len(_REPLY_BACKOFF):
                     break
                 wait = _REPLY_BACKOFF[attempt]
-                if time.monotonic() + wait >= deadline or self.stopping.wait(wait):
+                if time.monotonic() + wait >= deadline or self._wait(wait):
                     break
             else:
                 self.rtt_ms = (time.monotonic() - start) * 1000
@@ -1338,30 +1356,33 @@ class Worker:
 
     def run(self):
         previous = {}
-        if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGINT, signal.SIGTERM):
-                previous[sig] = signal.signal(sig, lambda *_: self.stopping.set())
         try:
-            if not self.sid:
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    previous[sig] = signal.signal(sig, self._on_signal)
+            if not self.sid and not self._stopped():
                 self.connect()
             last_probe, telemetry = float("-inf"), None
-            while not self.stopping.is_set():
+            while not self._stopped():
                 try:
                     if time.monotonic() - last_probe >= 10:
                         telemetry, last_probe = self.telemetry(), time.monotonic()
                         if self.drop:
                             self.drop.prune()
-                    polled = self.poll_once(telemetry=telemetry)
-                    if (job := polled.get("task")) is not None and not self.stopping.is_set():
+                    if self._stopped():
+                        break
+                    polled = self.poll_once(wait_seconds=1, telemetry=telemetry)
+                    if not self._stopped() and (job := polled.get("task")) is not None:
                         self.send_reply(self.task(job))
                 except TunnelRejected as exc:
                     if exc.status in (401, 403, 404, 409):
                         break
-                    self.stopping.wait(1)
+                    self._wait(1)
                 except (OSError, http.client.HTTPException, ValueError, RecursionError):
-                    self.stopping.wait(1)
+                    self._wait(1)
         finally:
             try:
+                self._stopped()
                 self.disconnect()
                 if self.drop:
                     self.drop.close()

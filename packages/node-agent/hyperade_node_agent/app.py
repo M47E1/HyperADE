@@ -30,7 +30,7 @@ from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_files
 from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
-from hyperade_loopback_auth.fs import read_private, write_private
+from hyperade_loopback_auth.fs import ensure_state_dir, read_private, write_private
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
 
 from . import __version__
@@ -276,7 +276,7 @@ class NodeApp(AgentManagement):
         self.data_dir = Path(data_dir if data_dir is not None else _default_data(node_id)).absolute()
         self._media = self.data_dir / "media"
         for directory in (self.data_dir, self._media):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            ensure_state_dir(directory)
             if not is_plain_local(directory) or not _private(directory):
                 raise PermissionError("Node state directory must be private and local")
 

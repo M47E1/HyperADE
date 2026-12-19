@@ -102,6 +102,55 @@ class WorkerTests(unittest.TestCase):
         drop.close.assert_called_once()
         self.assertIsNone(worker.key)
 
+    def test_signals_during_retry_wait_only_set_a_flag(self):
+        for sig in (w.signal.SIGINT, w.signal.SIGTERM):
+            worker = self.worker()
+            worker.sid, worker.key = "a" * 32, bytes(32)
+            worker.drop = drop = MagicMock()
+            handlers = {}
+
+            def register(number, handler):
+                handlers[number] = handler
+                return w.signal.SIG_DFL
+
+            def interrupted(interval):
+                self.assertLessEqual(interval, 0.1)
+                handlers[sig](sig, None)
+                set_event.assert_not_called()
+                self.assertFalse(worker.stopping.is_set())
+
+            with (self.subTest(sig=sig), patch.object(w.signal, "signal", side_effect=register),
+                  patch.object(worker.stopping, "set", wraps=worker.stopping.set) as set_event,
+                  patch.object(worker.stopping, "wait", side_effect=interrupted) as wait,
+                  patch.object(worker, "telemetry", return_value={}),
+                  patch.object(worker, "poll_once", side_effect=OSError) as poll,
+                  patch.object(worker, "_http") as http):
+                worker.run()
+            self.assertTrue(worker.stopping.is_set())
+            set_event.assert_called_once()
+            wait.assert_called_once()
+            self.assertEqual(poll.call_count, 1)
+            self.assertLessEqual(poll.call_args.kwargs["wait_seconds"], 1)
+            self.assertEqual(http.call_args.args[1], w.API + "disconnect")
+            drop.close.assert_called_once()
+            self.assertEqual(handlers[sig], w.signal.SIG_DFL)
+
+    def test_signal_during_poll_prevents_dispatch_of_returned_work(self):
+        worker = self.worker()
+        worker.sid, worker.key = "a" * 32, bytes(32)
+
+        def poll(**_):
+            worker._on_signal(w.signal.SIGTERM, None)
+            return {"task": {"kind": "exec"}}
+
+        with (patch.object(worker, "telemetry", return_value={}),
+              patch.object(worker, "poll_once", side_effect=poll),
+              patch.object(worker, "task", side_effect=AssertionError("work after stop")),
+              patch.object(worker, "_http")):
+            worker.run()
+        self.assertTrue(worker.stopping.is_set())
+        self.assertIsNone(worker.sid)
+
     def test_missing_gpu_probe_is_safe(self):
         with patch.object(w.subprocess, "run", side_effect=FileNotFoundError) as run:
             self.assertEqual(w.gpu_probe(), {})

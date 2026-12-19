@@ -56,6 +56,7 @@ from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, FILES_ROUTE, GIT_ACTIO
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
+from .paths import startup_id
 from .room_broker import ROOM_MCP, handle_room_mcp
 from .room_runner import ROOM_DELETE, handle_rooms
 from .setup import SETUP_LIMIT
@@ -139,6 +140,9 @@ class GatewayServer(BorrowedListener, ThreadingHTTPServer):
             self.browser = BrowserSessions()
             self._slots, self.drop_spools = BoundedSemaphore(64), BoundedSemaphore(4)
             self.ephemeral_replies = BoundedSemaphore(4)
+        # Mobile and primary share the same 64 slots; reserve 24 for non-SSE traffic.
+        self._sse_slots = (primary._sse_slots if primary is not None and self._slots is primary._slots
+                           else BoundedSemaphore(40))
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         super().__init__(address, Handler, borrowed=primary is not None)
@@ -643,10 +647,15 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/" and url.query and "ticket" in parse_qs(url.query, max_num_fields=16, keep_blank_values=True):
                     return self._deny(403, "ingress_denied")
             if method == "GET" and path == "/api/health":
-                result = reply({"ok": True, "service": "hyperade-hub", "version": __version__,
-                                    "shell_protocol": 1, "demo_mode": hub.demo_mode})
+                health = {"ok": True, "service": "hyperade-hub", "version": __version__,
+                          "shell_protocol": 1, "demo_mode": hub.demo_mode}
                 nonce = self._one(HEADER_NONCE)
-                if loop and nonce and nonce.isascii() and len(nonce) <= 256:
+                probe = loop and nonce and nonce.isascii() and len(nonce) <= 256
+                if probe and not srv.borrowed and url.query in ("startup", "startup=web"):
+                    health["startup"] = startup_id(srv.token, hub.data, hub.config, hub.registry, hub._ext_dirs,
+                                                   hub.web_dist if url.query == "startup=web" else None, hub.demo_mode)
+                result = reply(health)
+                if probe:
                     result[1][HEADER_PROOF] = proof(srv.token, nonce)
                 return self._send(result)
             token = loop and accepts(srv.token, self._one(HEADER_TOKEN))
@@ -866,10 +875,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(403, "local_setup_only")
             desktop_route = (path in ("/api/events", "/api/mesh/state")
                              or path.endswith("/drop/outbox/share") or path.startswith("/api/ext/"))
-            return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
-                                  git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
-                                  local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
-                                  access_exp=access_exp, access_clock=access.clock if access is not None else None)
+            slots = srv._sse_slots if self.command == "GET" and path == "/api/events" else None
+            if slots is not None and not slots.acquire(blocking=False):
+                return self._deny(503, "event_stream_limit")
+            try:
+                return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
+                                      git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
+                                      local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
+                                      access_exp=access_exp, access_clock=access.clock if access is not None else None)
+            finally:
+                if slots is not None:
+                    slots.release()
         except CursorReset:
             return self._deny(409, "event_cursor_out_of_window")
         except (AdapterError, DropError, HandoffError) as exc:

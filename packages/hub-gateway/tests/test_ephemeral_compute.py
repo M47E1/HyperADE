@@ -94,7 +94,7 @@ class EphemeralComputeTests(unittest.TestCase):
     def hub(self, *, registry=None, local=None, **opts):
         self.hosts += 1
         data = self.root / f"hub-{self.hosts}"
-        data.mkdir()
+        data.mkdir(mode=0o700)
         config = data / "nodes.json"
         if registry is not None:
             config.write_bytes(registry)

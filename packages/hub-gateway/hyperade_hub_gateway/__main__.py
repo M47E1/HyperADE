@@ -1,8 +1,12 @@
 """Run the gateway from workspace sources with no install step."""
 
 import argparse
+import os
 import sys
 from threading import Thread
+
+from hyperade_loopback_auth.fs import InstanceBusy, default_token_path, ensure_state_dir
+from hyperade_loopback_auth.shutdown import serve, shutdown_signals
 
 from .gateway import Gateway
 from .paths import default_data_dir
@@ -19,6 +23,16 @@ def main():
     for option in ("demo", "isolated-token", "parent-stdin"):
         parser.add_argument("--" + option, action="store_true")
     args = parser.parse_args()
+    try:
+        with shutdown_signals() as requested:
+            _run(args, requested)
+    except (InstanceBusy, PermissionError) as exc:
+        parser.exit(2, f"hyperade hub: {exc}\n")
+
+
+def _run(args, requested):
+    if os.name == "posix" and not args.isolated_token:
+        ensure_state_dir(default_token_path().parent)
     hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=args.web_dist, demo=args.demo,
                   ext_dirs=args.ext_dir)
     try:
@@ -29,12 +43,12 @@ def main():
             if args.parent_stdin:
                 def watch_parent():
                     try:
-                        while sys.stdin.buffer.read(4096):
+                        while sys.stdin is not None and os.read(sys.stdin.fileno(), 4096):
                             pass
                     finally:
                         server.shutdown()
                 Thread(target=watch_parent, daemon=True).start()
-            server.serve_forever()
+            serve(server, requested)
     except KeyboardInterrupt:
         pass
     finally:

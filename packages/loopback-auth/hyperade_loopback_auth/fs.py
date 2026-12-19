@@ -1,6 +1,7 @@
 """Private, single-link token files. Never follow a path component indirectly."""
 
 import os
+import re
 import secrets
 import stat
 from contextlib import contextmanager
@@ -22,15 +23,26 @@ def default_token_path(app_name: str = "HyperADE") -> Path:
     return base / app_name.lower() / "loopback.token"
 
 
+def _windows_reserved(name):
+    if ":" in name or name.endswith((" ", ".")):
+        return True
+    check = getattr(os.path, "isreserved", None)
+    if check is not None:
+        return check(name)
+    stem = name.partition(".")[0].rstrip(" ").upper()
+    return (bool(re.search(r'[<>"/\\|?*\x00-\x1f]', name))
+            or stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+            or bool(re.fullmatch(r"(?:COM|LPT)[1-9¹²³]", stem)))
+
+
 def _path(path):
     path = Path(path) if path is not None else default_token_path()
     if not path.is_absolute():
         path = Path.cwd() / path
-    if not path.is_absolute() or ".." in path.parts or not path.name or path.is_reserved():
+    if not path.is_absolute() or ".." in path.parts or not path.name:
         raise ValueError("invalid token path")
     if os.name == "nt" and (len(path.drive) != 2 or not path.drive.endswith(":") or any(
-        ":" in part or part.endswith((" ", ".")) or Path(part).is_reserved()
-        for part in path.parts[1:]
+        _windows_reserved(part) for part in path.parts[1:]
     )):
         raise ValueError("use an ordinary local Windows path")
     return path
@@ -128,6 +140,62 @@ def private_directory(path, *, create=False):
     else:
         with _posix_parent(path / ".anchor", create=create):
             yield
+
+
+def ensure_state_dir(path):
+    """Create missing components privately; never repair permissions on existing directories."""
+    path = _path(path)
+    if os.name == "nt":
+        from . import _windows
+        with _windows._parent_handles(path / ".anchor", create=True):
+            pass
+    else:
+        # A node or Hub may be the first writer under the shared credential directory.
+        state = default_token_path().parent
+        if state in path.parents:
+            with private_directory(state, create=True):
+                pass
+        with private_directory(path, create=True):
+            pass
+    return path
+
+
+class InstanceBusy(RuntimeError):
+    """Another Hub holds the data directory lock."""
+
+
+def instance_lock(path):
+    """Keep the returned file open for the lifetime of the instance. Never unlink the lock."""
+    path = _path(path)
+    if os.name == "nt":
+        from . import _windows
+        try:
+            return _windows.exclusive_file(path)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 32:  # ERROR_SHARING_VIOLATION
+                raise
+    else:
+        import fcntl
+
+        with _posix_parent(path, create=False) as parent:
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path.name, flags, 0o600, dir_fd=parent)
+            try:
+                info = os.fstat(fd)
+                _safe_stat(info)
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                    raise PermissionError("lock must be owned by this user and mode 0600")
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(info, os.lstat(path.name, dir_fd=parent)):
+                    raise PermissionError("lock file changed during startup")
+                return os.fdopen(fd, "r+b", buffering=0)
+            except BlockingIOError:
+                os.close(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+    raise InstanceBusy("Another Hub is already using this data directory. "
+                       "Use the running Hub's listen address or choose a different --data-dir.")
 
 
 def read_private(path, *, max_bytes=None):

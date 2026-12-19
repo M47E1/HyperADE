@@ -13,6 +13,16 @@ from hyperade_adapter_base import strict_json_loads
 from .transport import MAX_LINE
 
 
+def _reserved_id(name):
+    if os.name != "nt":
+        return False
+    check = getattr(os.path, "isreserved", None)
+    if check is not None:
+        return check(name)
+    # Transcript IDs already exclude spaces, $, superscripts and path separators.
+    return bool(re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", name.partition(".")[0], re.I))
+
+
 def _safe(path, directory=False):
     for part in (*reversed(path.parents), path):
         info = part.lstat()
@@ -52,7 +62,7 @@ class TranscriptStore:
 
     def _transcript(self, thread_id):
         if (not isinstance(thread_id, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}", thread_id)
-                or thread_id.endswith(".") or Path(thread_id).is_reserved()):
+                or thread_id.endswith(".") or _reserved_id(thread_id)):
             raise OSError("Invalid transcript ID")
         return self.brain / thread_id / ".system_generated" / "logs" / "transcript.jsonl"
 

@@ -25,7 +25,7 @@ from hyperade_adapter_base.blocks import redact
 from hyperade_adapter_base.probe import stop_probe_on
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
-from hyperade_loopback_auth.fs import write_private
+from hyperade_loopback_auth.fs import ensure_state_dir, instance_lock, write_private
 from hyperade_mesh_auth import (
     format_public_key,
     generate_keypair,
@@ -64,6 +64,7 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node, object_body
 from .notify import NotifyStore
+from .paths import INSTANCE_LOCK
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
@@ -341,9 +342,23 @@ class Gateway(SetupOnboarding):
                  lan_source_ip=_lan_source_ip, ephemeral_endpoint=None, clock=None,
                  heartbeat_timeout_s=25.0, grace_period_s=120.0, room_dispatch=None):
         self._started_at = datetime.now(timezone.utc)
-        data = Path(os.path.abspath(data_dir))
-        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        data = ensure_state_dir(data_dir)
         self.config, self.theme = Path(config) if config else data / "nodes.json", data / "theme-custom"
+        self.demo_mode, self.discover, self.pair = demo, discover, pair
+        self._lan_source_ip = lan_source_ip
+        self._ext_dirs = tuple(ext_dirs or ())
+        self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
+        self.web_dist = web_dist
+        # Even a demo Hub can enter _real() later. Hold through the last store close.
+        self._instance_lock = instance_lock(data / INSTANCE_LOCK)
+        try:
+            self._start(notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s, room_dispatch)
+        except BaseException:
+            self._instance_lock.close()
+            raise
+
+    def _start(self, notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s, room_dispatch):
+        data, demo = self.data, self.demo_mode
         self.theme.mkdir(mode=0o700, exist_ok=True)
         self.theme_store = ThemeStore(self.theme)
         try:
@@ -357,7 +372,7 @@ class Gateway(SetupOnboarding):
         self._lan_networks = tuple(map(ipaddress.ip_network, cfg.get("lan_pair_cidrs", ())))
         self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
-        self.assets = AssetCache(web_dist if web_dist else Path(__file__).with_name("demo-web"))
+        self.assets = AssetCache(self.web_dist or Path(__file__).with_name("demo-web"))
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
         self._decision_handlers, self._decision_handlers_lock = {}, Lock()
         self.store = self._reconciler = None
@@ -385,12 +400,8 @@ class Gateway(SetupOnboarding):
         self._probe_locks = {}
         self._retired_instances = deque(maxlen=64)
         self._closing = False
-        self.demo_mode, self.discover, self.pair = demo, discover, pair
-        self._lan_source_ip = lan_source_ip
-        self._ext_dirs = tuple(ext_dirs or ())
-        self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
         self.updater = UpdateManager(data)
-        self.local_id = validate_node_id(getattr(local_node, "node_id", "local"))
+        self.local_id = validate_node_id(getattr(self.local, "node_id", "local"))
         self.local_ip = "127.0.0.1"
         self.seed, self.public = generate_keypair()
         self.simulated = {node: DemoNode(node, name, self._publish_demo) for node, name in
@@ -2294,6 +2305,14 @@ class Gateway(SetupOnboarding):
                 return
             self._closing = True
             self._mode_cv.notify_all()
+        with self._instance_lock:
+            try:
+                self._close_services(timeout)
+            finally:
+                if self.store is not None:
+                    self.store.close()
+
+    def _close_services(self, timeout):
         self.ephemeral.begin_close()
         self.automations.stop()
         self._reconcile_wake.set()
@@ -2349,4 +2368,3 @@ class Gateway(SetupOnboarding):
             self._reconciler.join(timeout=2 if timeout is None else max(0.0, deadline - monotonic()))
         if self.store is not None:
             search.update(self.store, search.flush)
-            self.store.close()

@@ -285,7 +285,7 @@ class _HubFixture(unittest.TestCase):
     def make_hub(self, *, demo=False, use_start_listener=False, **opts):
         self._hub_index += 1
         data = self.root / f"hub-{self._hub_index}"
-        data.mkdir()
+        data.mkdir(mode=0o700)
         with patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError):
             hub = Gateway(data_dir=data, clock=self.clock, local_node=UnavailableNode(), demo=demo, **opts)
         self.stack.callback(hub.close)

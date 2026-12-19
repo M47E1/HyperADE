@@ -8,13 +8,33 @@ from pathlib import Path
 from subprocess import TimeoutExpired, run
 from threading import Event, Thread
 from time import monotonic, sleep
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from hyperade_adapter_acp import AcpAdapter
 from hyperade_adapter_acp.transport import AcpClient
 from hyperade_adapter_agy_acp import AgyAcpAdapter
+from hyperade_adapter_agy_acp import store
 from hyperade_adapter_agy_acp.transport import MAX_LINE
 from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+
+
+class TranscriptPaths(unittest.TestCase):
+    def test_missing_path_method_on_old_and_new_windows_and_posix(self):
+        transcripts = store.TranscriptStore(Path.cwd())
+        check = Mock(return_value=True)
+        platform = SimpleNamespace(name="nt", path=SimpleNamespace(isreserved=check))
+        with patch.object(store, "os", platform), patch.object(Path, "is_reserved", property(), create=True):
+            with self.assertRaises(OSError):
+                transcripts._transcript("blocked")
+            check.assert_called_once_with("blocked")
+            del platform.path.isreserved
+            for name in ("CON", "prn.abc", "NUL", "aux.0", "COM1", "com9", "lpt1.x", "LPT9", "test."):
+                with self.subTest(name=name), self.assertRaises(OSError):
+                    transcripts._transcript(name)
+            self.assertIn("COM10", transcripts._transcript("COM10").parts)
+            platform.name = "posix"
+            self.assertIn("CON", transcripts._transcript("CON").parts)
 
 
 def pipe():

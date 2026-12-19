@@ -933,6 +933,7 @@ class Wave4ATests(unittest.TestCase):
                     self.assertEqual(hub.remote[node.mesh_node_id].node_id, identity)
                     hub.remote[node.mesh_node_id].refresh_adapters()
                     self.assertTrue(hub.remote[node.mesh_node_id].sid)
+                    hub.close()
                     with patch("hyperade_hub_gateway.gateway.current", return_value=hub.seed.hex()):
                         restarted = Gateway(data_dir=root / name, local_node=UnavailableNode())
                     self.hubs.callback(restarted.close)

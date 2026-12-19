@@ -8,6 +8,7 @@ import sys
 from ipaddress import ip_network
 from threading import Thread
 
+from hyperade_loopback_auth.shutdown import serve, shutdown_signals
 from hyperade_mesh_auth import parse_public_key
 from hyperade_protocol import DEFAULT_ALLOWED_CIDRS
 
@@ -52,6 +53,11 @@ def main(*, stop_requested=None):
         parser.error("expected a finite nonnegative parent stdin grace")
     if args.print_pair_code and (args.print_bound or args.port == 0):
         parser.error("bound JSON and pairing code cannot share stdout")
+    with shutdown_signals() as requested:
+        _run(args, requested, stop_requested)
+
+
+def _run(args, requested, stop_requested):
     app = NodeApp(args.node_id, args.name or args.node_id, data_dir=args.data_dir, drop_dir=args.drop_dir,
                   ephemeral_peer=args.ephemeral_peer,
                   allowed_roots=args.artifact_root, ext_dirs=resolve_ext_dirs(args.ext_dir),
@@ -71,7 +77,7 @@ def main(*, stop_requested=None):
                 finally:
                     server.shutdown_after_grace(args.parent_stdin_grace, stop_requested)
             Thread(target=watch_parent, daemon=True).start()
-        server.serve_forever()
+        serve(server, requested)
 
 if __name__ == "__main__":
     try:

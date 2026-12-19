@@ -196,6 +196,21 @@ def private_directory(path, *, create):
             _close(handle)
 
 
+def exclusive_file(path):
+    with _parent_handles(path, create=False), _security() as security:
+        # OPEN_ALWAYS + FILE_SHARE_READ: exactly one writer, no replacement.
+        # Read-only directory snapshots can still inspect the empty marker.
+        handle = _open(path, _READ | _WRITE, 1, 4, _REPARSE, c.byref(security))
+        try:
+            _inspect(handle)
+            _check_private(handle, security)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        except BaseException:
+            _close(handle)
+            raise
+        return os.fdopen(fd, "r+b", buffering=0)
+
+
 def read_private(path, *, max_bytes=None):
     with _parent_handles(path, create=False):
         handle = _open(path, _READ, 1, _OPEN, _REPARSE)
