@@ -1841,13 +1841,15 @@ class Gateway(SetupOnboarding):
         if found:
             self._pending_reverse_revokes.setdefault(node_id, set()).update(found)
 
-    def _flush_reverse_revokes(self, node_id):
+    def _flush_reverse_revokes(self, node_id) -> bool | None:
+        """Return whether peers were revoked, or None if revocation must wait."""
         pending = self._pending_reverse_revokes.get(node_id)
         if not pending:
             return False
+        if not isinstance(self.local, EmbeddedNode):
+            return None
         for rid in list(pending):
-            if isinstance(self.local, EmbeddedNode):
-                self.local.app.revoke_peer(rid, notify=False)
+            self.local.app.revoke_peer(rid, notify=False)
             pending.discard(rid)
         self._pending_reverse_revokes.pop(node_id, None)
         return True
@@ -1855,10 +1857,8 @@ class Gateway(SetupOnboarding):
     def unpair_node(self, node_id: str):
         with self._mesh_requests:
             client = None
-            had_reverse = False
             revoked = False
-            failed = False
-            retry_only = False
+            removed = False
             try:
                 with self.pair_lock, self.lock:
                     if self.demo_mode:
@@ -1870,33 +1870,27 @@ class Gateway(SetupOnboarding):
                         return reply({"error": "local_setup_only"}, 403)
                     client = self.remote.get(node_id)
                     if client is None:
-                        if node_id in self._pending_mesh_cleanup or node_id in self._pending_reverse_revokes:
-                            if self.ssh_nodes.load_error:
-                                return reply({"error": "ssh_registry_unavailable"}, 503)
-                            self._collect_reverse_peers(node_id)
-                            had_reverse = self._flush_reverse_revokes(node_id)
-                            self._remove_mesh_nodes({node_id})
-                            retry_only = True
-                        else:
+                        if node_id not in self._pending_mesh_cleanup and node_id not in self._pending_reverse_revokes:
                             return reply({"error": "not_found"}, 404)
-                    else:
-                        self._pending_mesh_cleanup.add(node_id)
-                        self._collect_reverse_peers(node_id, client)
-                        had_reverse = self._flush_reverse_revokes(node_id)
-                        self._remove_mesh_nodes({node_id})
-            except BaseException:
-                failed = True
-                if client is not None:
-                    with self.pair_lock, self.lock:
-                        self.remote.pop(node_id, None)
-                        self._pending_mesh_cleanup.add(node_id)
-                raise
+                        if self.ssh_nodes.load_error:
+                            return reply({"error": "ssh_registry_unavailable"}, 503)
+                    self._pending_mesh_cleanup.add(node_id)
+                    self._collect_reverse_peers(node_id, client)
+                    had_reverse = self._flush_reverse_revokes(node_id)
+                    if had_reverse is None:
+                        return reply({"error": "reverse_revoke_unavailable"}, 503)
+                    self._remove_mesh_nodes({node_id})
+                    removed = True
             finally:
                 if client is not None:
+                    if not removed:
+                        with self.pair_lock, self.lock:
+                            self.remote.pop(node_id, None)
+                            self._pending_mesh_cleanup.add(node_id)
                     try:
                         revoked = client.revoke()
                     except BaseException:
-                        if not failed:
+                        if removed:
                             raise
                     finally:
                         with suppress(BaseException):
@@ -1905,7 +1899,7 @@ class Gateway(SetupOnboarding):
                             client.pump.join(timeout=2.25)
             if had_reverse:
                 self._mesh_changed()
-            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": False if retry_only else revoked})
+            return reply({"unpaired": True, "node_id": node_id, "remote_revoked": revoked})
 
     def _remove_mesh_nodes(self, node_ids):
         # Detach and reserve node_ids first so a DB/IO failure never leaves old peers routable or reusable.

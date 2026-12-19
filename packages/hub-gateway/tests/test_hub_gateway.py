@@ -974,6 +974,41 @@ class Wave4ATests(unittest.TestCase):
             hub = self.gateway(root, local_node=UnavailableNode())
             self.assertEqual(hub.remote["legacy-peer"].node_id, "local")
 
+    def test_unpair_waits_for_reverse_revoke_before_removing_peer(self):
+        _, key = generate_keypair()
+        peer = {"id": "desk", "name": "Desk", "tailscale_ip": "127.0.0.1", "port": 18090,
+                "public_key": format_public_key(key), "adapters": [], "drop_enabled": False,
+                "reverse_peer_id": "reverse-desk"}
+        for unavailable_attempts in (0, 2):
+            with (self.subTest(unavailable_attempts=unavailable_attempts), self.hub_directory() as folder,
+                  patch.object(RemoteNode, "events", side_effect=self.empty_events),
+                  patch.object(RemoteNode, "revoke", return_value=True) as revoke):
+                config = self.saved_registry(folder, nodes=[peer])
+                hub = self.gateway(folder, config=config, local_node=UnavailableNode())
+                client = hub.remote["desk"]
+                for _ in range(unavailable_attempts):
+                    status, _, raw = hub.unpair_node("desk")
+                    self.assertEqual((status, json.loads(raw)), (503, {"error": "reverse_revoke_unavailable"}))
+                    self.assertNotIn("desk", hub.remote)
+                    self.assertTrue(client.stopped.is_set())
+                    self.assertIn("desk", hub._pending_mesh_cleanup)
+                    self.assertEqual(hub._pending_reverse_revokes["desk"], {"reverse-desk"})
+                    self.assertEqual(hub.registry["nodes"], [peer])
+                    self.assertEqual(json.loads(config.read_bytes())["nodes"], [peer])
+
+                hub.local = EmbeddedNode(Mock(node_id="local"))
+                status, _, raw = hub.unpair_node("desk")
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(raw), {"unpaired": True, "node_id": "desk",
+                                                   "remote_revoked": unavailable_attempts == 0})
+                hub.local.app.revoke_peer.assert_called_once_with("reverse-desk", notify=False)
+                revoke.assert_called_once_with()
+                self.assertNotIn("desk", hub.remote)
+                self.assertNotIn("desk", hub._pending_mesh_cleanup)
+                self.assertNotIn("desk", hub._pending_reverse_revokes)
+                self.assertEqual(hub.registry["nodes"], [])
+                self.assertEqual(json.loads(config.read_bytes())["nodes"], [])
+
     def test_transport_classification_and_udp_route_selection(self):
         for ip, expected in (("127.0.0.2", "loopback"), ("::1", "loopback"), ("100.64.0.2", "tailscale"),
                              ("fd7a:115c:a1e0::2", "tailscale"), ("fd12::2", "lan"), ("10.0.0.2", "lan")):

@@ -268,6 +268,50 @@ class ScannerTests(_TempCase):
         self.assertFalse(bad["ok"])
         self.assertIn("compile_failed", {f["code"] for f in bad["findings"]})
 
+    def test_check_rejects_protected_temp_parent_before_creation(self):
+        ext = self._scaffold()
+        home = self.root / "fake-home"
+        protected = home / ("." + "claude")
+        sub = protected / "sub"
+        sub.mkdir(parents=True)
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            for parent in (protected, sub):
+                out = io.StringIO()
+                with (self.subTest(parent=parent), patch("os.open", wraps=os.open) as opened,
+                      patch.object(ext_cli, "mkdtemp", wraps=ext_cli.mkdtemp) as create):
+                    with patch("tempfile.gettempdir", return_value=str(parent)), redirect_stdout(out):
+                        self.assertEqual(ext_main(["--json", "check", str(ext)]), 1)
+                    self.assertEqual(json.loads(out.getvalue())["findings"][0]["code"], "compile_failed")
+                    # A first lookup can probe TMPDIR with a file that is immediately unlinked.
+                    with patch.dict(os.environ, {"TMPDIR": str(parent)}), patch("tempfile.tempdir", None):
+                        self.assertFalse(check_extension(ext)["ok"])
+                    create.assert_not_called()
+                    self.assertFalse(any(call.args[1] & os.O_CREAT for call in opened.call_args_list))
+
+            # The isolated directory can safely be a sibling of the protected tree.
+            with (patch("tempfile.gettempdir", return_value=str(home)),
+                  patch.object(ext_cli, "mkdtemp", wraps=ext_cli.mkdtemp) as create):
+                report = check_extension(ext)
+            self.assertTrue(report["ok"], report["findings"])
+            create.assert_called_once_with(prefix="hyperade-chk-", dir=str(home))
+            self.assertEqual(list(home.iterdir()), [protected])
+            self.assertEqual(list(protected.iterdir()), [sub])
+            self.assertEqual(list(sub.iterdir()), [])
+
+    def test_check_uses_validated_temp_parent_and_cleans_up(self):
+        ext = self._scaffold()
+        with (patch("tempfile.gettempdir", return_value=str(self.root)),
+              patch.object(ext_cli, "mkdtemp", wraps=ext_cli.mkdtemp) as create):
+            report = check_extension(ext)
+        self.assertTrue(report["ok"], report["findings"])
+        create.assert_called_once_with(prefix="hyperade-chk-", dir=str(self.root))
+        self.assertEqual(list(self.root.glob("hyperade-chk-*")), [])
+
+        with patch.object(ext_cli, "mkdtemp", side_effect=OSError("no space")):
+            report = check_extension(ext)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["findings"][0]["code"], "compile_failed")
+
     def test_scan_single_snapshot_matches_tree_hash_and_detects_mid_scan_change(self):
         ext = self._scaffold("snap-ext")
         (ext / "assets").mkdir()
@@ -1245,6 +1289,28 @@ class InstallAndCliTests(_TempCase):
         managed = self.data / "extensions"
         self.assertFalse(managed.exists() and any(managed.iterdir()))
         self.assertFalse((self.data / "extensions-staging").exists())
+
+    def test_temp_cleanup_skips_directories_when_initial_lstat_fails(self):
+        ext = self._scaffold()
+        archive = _make_zip(_sample_files())
+        target = self.data / "extensions" / "demo-ext"
+        target.parent.mkdir()
+        out = io.StringIO()
+        # Simulate a directory that disappeared between mkdtemp and lstat.
+        with (patch.object(ext_cli, "mkdtemp", return_value=str(self.root / "gone")),
+              patch.object(ext_cli, "_safe_remove_dir") as remove,
+              self.assertLogs(ext_cli.__name__, level="WARNING") as logs):
+            self.assertFalse(check_extension(ext)["ok"])
+            with self.assertRaises(FileNotFoundError):
+                install_extension("demo-ext", data_dir=self.data, notify_hub=False,
+                                  fetch=self._fetcher(_catalog_bytes(archive), archive))
+            with redirect_stdout(out):
+                rc = ext_main(["--data-dir", str(self.data), "--json", "init", "demo-ext",
+                               "--template", "api", "--dir", str(target)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(json.loads(out.getvalue())["error"], "staging_failed")
+            remove.assert_not_called()
+        self.assertEqual(len(logs.records), 3)
 
     @unittest.skipUnless(os.name == "posix", "POSIX directory modes")
     def test_install_creates_private_data_dir_but_never_repairs_existing_permissions(self):

@@ -1182,6 +1182,8 @@ class StateRoutes(unittest.TestCase):
             self.assertFalse(search.query(db, "preserved"))
 
     def test_only_paired_nodes_searchable_before_limit_and_removal_purges_index(self):
+        from hyperade_hub_gateway.local import EmbeddedNode
+
         with self.hub() as hub, patch.object(hub, "_save_registry"):
             for node in ("desk", "offline"):
                 peer = {"id": node, "reverse_peer_id": "paired-" + node}
@@ -1198,7 +1200,9 @@ class StateRoutes(unittest.TestCase):
             self.assertFalse(self.search("shared", node_id="removed"))
             for node in ("desk", "offline"):
                 hub.log.add(dict(turn("delta", "chat", delta="buffered"), node_id=node))
+            hub.local = EmbeddedNode(Mock(node_id="local"))
             self.api("POST", "/api/mesh/unpair", {"node_id": "desk"})
+            hub.local.app.revoke_peer.assert_called_once_with("paired-desk", notify=False)
             hub.on_peer_revoked("paired-offline")
             with hub.store.transaction() as db:
                 self.assertFalse(db.execute("SELECT * FROM search_fragments").fetchall())
@@ -1267,7 +1271,10 @@ class StateRoutes(unittest.TestCase):
         return hub.notify_store._state[1]
 
     def test_unpair_revokes_and_closes_even_when_mesh_broadcast_fails(self):
+        from hyperade_hub_gateway.local import EmbeddedNode
+
         with self.hub() as hub:
+            hub.local = EmbeddedNode(Mock(node_id="local"))
             peer = {"id": "desk", "reverse_peer_id": "paired"}
             client = Mock(peer=peer)
             client.revoke.return_value = True
@@ -1276,6 +1283,7 @@ class StateRoutes(unittest.TestCase):
             with (patch.object(hub.log, "add", side_effect=sqlite3.OperationalError("busy")),
                   self.assertLogs("hyperade_hub_gateway.gateway", "WARNING")):
                 result = self.api("POST", "/api/mesh/unpair", {"node_id": "desk"})
+            hub.local.app.revoke_peer.assert_called_once_with("paired", notify=False)
             self.assertTrue(result["remote_revoked"])
             client.revoke.assert_called_once_with()
             client.close.assert_called_once_with()

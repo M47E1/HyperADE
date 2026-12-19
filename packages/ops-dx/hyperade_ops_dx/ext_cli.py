@@ -17,6 +17,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 import zlib
 from contextlib import contextmanager, nullcontext, suppress
@@ -955,6 +956,16 @@ def _safe_remove_dir(path: Path, *, expected_stat: os.stat_result | None = None)
         pass
 
 
+def _cleanup_temp_dir(path: Path | None, expected_stat: os.stat_result | None) -> None:
+    if path is None:
+        return
+    if expected_stat is None:
+        _LOG.warning("Skipping temporary directory cleanup; identity unavailable: %s", path.name)
+        return
+    with suppress(OSError, ExtCliError):
+        _safe_remove_dir(path, expected_stat=expected_stat)
+
+
 @contextmanager
 def _lock_store(store: ExtensionStateStore):
     _reject_protected_dir(store.data)
@@ -1344,9 +1355,7 @@ def install_extension(ext_id: str, *, data_dir, release_tag: str | None = None,
                         raise ExtCliError(500, "reload_failed", "Failed to reload extensions after installation") from None
                     raise
     finally:
-        if tmp_dir is not None:
-            with suppress(OSError, ExtCliError):
-                _safe_remove_dir(tmp_dir, expected_stat=tmp_stat)
+        _cleanup_temp_dir(tmp_dir, tmp_stat)
         if stage_created:
             with suppress(OSError, ValueError, ExtCliError), store.lock():
                 with Directory(data) as parent:
@@ -1669,19 +1678,24 @@ def check_extension(ext_dir) -> dict:
         safe_cwd: Path | None = None
         safe_cwd_stat: os.stat_result | None = None
         try:
-            safe_cwd = Path(mkdtemp(prefix="hyperade-chk-"))
+            # On first use gettempdir() probes environment candidates by writing a file.
+            if tempfile.tempdir is None:
+                for key in ("TMPDIR", "TEMP", "TMP"):
+                    if candidate := os.environ.get(key):
+                        _reject_protected_dir(candidate)
+            temp_parent = tempfile.gettempdir()
+            _reject_protected_dir(temp_parent)
+            safe_cwd = Path(mkdtemp(prefix="hyperade-chk-", dir=temp_parent))
             safe_cwd_stat = os.lstat(safe_cwd)
             proc = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-X", "utf8", "-c", code],
                 input=bytes(payload), cwd=safe_cwd, capture_output=True,
                 env=env, timeout=10, check=False,
             )
-        except (subprocess.SubprocessError, OSError):
+        except (subprocess.SubprocessError, OSError, ValueError, ExtCliError):
             return fail("Isolated AST compile check failed")
         finally:
-            if safe_cwd is not None:
-                with suppress(OSError, ExtCliError):
-                    _safe_remove_dir(safe_cwd, expected_stat=safe_cwd_stat)
+            _cleanup_temp_dir(safe_cwd, safe_cwd_stat)
         if proc.returncode != 0:
             lines = [ln for ln in proc.stderr.decode("utf-8", errors="replace").splitlines() if ln.strip()]
             return fail(lines[-1][:240] if lines else "Isolated AST compile check failed")
@@ -1991,9 +2005,7 @@ def main(argv=None) -> int:
                                 _LOG.warning("Failed to restore extension state after init failure: %s", ext_id, exc_info=True)
                         raise
                     finally:
-                        if tmp_dir is not None:
-                            with suppress(OSError, ExtCliError):
-                                _safe_remove_dir(tmp_dir, expected_stat=tmp_stat)
+                        _cleanup_temp_dir(tmp_dir, tmp_stat)
                         if stage_root is not None:
                             with suppress(OSError, ExtCliError):
                                 _reject_protected_dir(stage_root, reject_containing=True)
