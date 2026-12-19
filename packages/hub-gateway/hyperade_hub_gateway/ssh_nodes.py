@@ -334,9 +334,20 @@ try:
             return False
         except FileNotFoundError:
             return True
-    verified = "/dev/fd/" + str(file) if posix else str(tmp)
-    if posix and not os.path.samestat(os.fstat(file), os.stat(verified)):
-        raise SystemExit(1)
+    verified = str(tmp)
+    if posix:
+        for candidate in ("/proc/self/fd/" + str(file), "/dev/fd/" + str(file)):
+            try:
+                if os.path.samestat(os.fstat(file), os.stat(candidate)):
+                    verified = candidate
+                    break
+            except OSError:
+                continue
+        else:
+            # BSD fdescfs can report a device rather than the verified archive.
+            if not os.path.samestat(os.fstat(file), os.lstat(tmp, dir_fd=fd)):
+                raise SystemExit(1)
+            verified = str(directory / tmp)
     # Only the per-node guard and the digest pin live for the whole session.
     os.close(cache_lock)
     sys.argv = [verified, *sys.argv[3:]]

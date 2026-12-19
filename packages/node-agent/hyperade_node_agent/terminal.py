@@ -440,6 +440,9 @@ class _PosixPTY:
         return self.child.poll() is not None
 
     def _pty_sid(self):
+        if hasattr(os, "tcgetsid"):
+            with suppress(OSError):
+                return os.tcgetsid(self.master)
         with suppress(ImportError, AttributeError, OSError, struct.error):
             import fcntl
             import termios
@@ -497,7 +500,8 @@ class _PosixPTY:
                 except ProcessLookupError:
                     pass
                 except PermissionError as exc:
-                    if sys.platform != "darwin" or self.child.poll() is None:
+                    # Darwin can report EPERM for a zombie foreground group even while the shell lives.
+                    if sys.platform != "darwin":
                         failure = exc
                 except OSError as exc:
                     failure = exc

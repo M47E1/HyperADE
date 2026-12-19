@@ -315,6 +315,40 @@ class NodeArchiveTests(unittest.TestCase):
                 fs.unlink.assert_called_once_with("run-" + tag + ".stage", dir_fd=13)
                 fs.replace.assert_not_called()
 
+    def test_posix_launch_fallback_requires_same_private_copy(self):
+        tag, data = "a" * 32, b"archive"
+        digest = hashlib.sha256(data).hexdigest()
+        name = "run-" + tag + ".pyz"
+        fs = Mock(O_RDONLY=0, O_NOFOLLOW=1, O_DIRECTORY=2, O_RDWR=4, O_CREAT=8, O_EXCL=16,
+                  O_NONBLOCK=32, O_BINARY=0, path=os.path)
+        fs.name, fs.geteuid.return_value = "posix", 17
+
+        def info(fd):
+            mode = stat.S_IFDIR | 0o700 if fd in (11, 12, 14) else stat.S_IFREG | 0o600
+            return SimpleNamespace(st_dev=1, st_ino=fd, st_uid=17, st_mode=mode, st_nlink=1, st_mtime=time.time())
+
+        fs.fstat.side_effect = info
+        for same in (True, False):
+            fs.reset_mock()
+            fs.open.side_effect = range(10, 19)  # Agent directory 14, marker 16, run copy 17.
+            marker = io.BytesIO(digest.encode())
+            marker.fileno = lambda: 16
+            fs.fdopen.side_effect = [marker, io.BytesIO(), io.BytesIO(data)]
+            fs.stat.side_effect = [FileNotFoundError(), info(19)]  # No procfs; fdescfs reports another inode.
+            fs.lstat.return_value = info(17 if same else 18)
+            with patch.dict(sys.modules, os=fs, fcntl=Mock(LOCK_EX=1, LOCK_NB=2)), \
+                    patch.object(sys, "argv", ["-c", digest, tag, "box"]), patch.object(sys, "path", sys.path[:]), \
+                    patch("zipimport.zipimporter", side_effect=SystemExit(0)) as importer, \
+                    self.assertRaises(SystemExit) as result:
+                exec(ssh._LAUNCH, {})
+            self.assertEqual([c.args[0] for c in fs.stat.call_args_list], ["/proc/self/fd/17", "/dev/fd/17"])
+            fs.lstat.assert_called_once_with(name, dir_fd=14)
+            self.assertEqual(result.exception.code, 0 if same else 1)
+            if same:
+                importer.assert_called_once_with(str(Path.home() / ".cache" / "hyperade" / "agent" / name))
+            else:
+                importer.assert_not_called()
+
     def test_builder_excludes_private_and_indirect_sources(self):
         builder = runpy.run_path(str(BUILDER))
         with tempfile.TemporaryDirectory() as temp:

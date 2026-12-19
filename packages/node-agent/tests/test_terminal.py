@@ -253,6 +253,29 @@ class TerminalTests(unittest.TestCase):
         self.assertCountEqual([c.args for c in api.killpg.call_args_list],
                               [(g, sig) for sig in (15, 9) for g in (100, 200, 300, 500)])
 
+    def test_darwin_tcgetsid_then_zombie_foreground_with_live_shell(self):
+        backend, api = self.mock_posix("darwin")
+        del backend._pty_sid  # Use the real SID lookup on both passes.
+        backend.child.poll.return_value = None
+        api.tcgetsid.side_effect = [backend.pid, OSError()]
+        ioctl = Mock(side_effect=OSError)
+
+        def sid(pid):
+            if pid != backend.pid:
+                raise ProcessLookupError
+            return backend.pid
+
+        api.getsid.side_effect = sid
+        api.killpg.side_effect = [None, None, PermissionError(), None]
+        with patch.dict(sys.modules, fcntl=SimpleNamespace(ioctl=ioctl), termios=SimpleNamespace(TIOCGSID=1)), \
+                patch.object(term.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(backend.terminate(), 7)
+        api.tcgetsid.assert_called_with(backend.master)
+        ioctl.assert_called_once()
+        calls = [c.args for c in api.killpg.call_args_list]
+        self.assertCountEqual(calls[:2], [(100, 15), (200, 15)])
+        self.assertEqual(calls[2:], [(200, 0), (100, 9)])
+
     def test_darwin_zombie_group_permission_error_after_term(self):
         backend, api = self.mock_posix("darwin")
         api.tcgetpgrp.return_value = backend.pid
