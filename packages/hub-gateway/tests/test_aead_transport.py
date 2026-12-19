@@ -15,10 +15,11 @@ from unittest.mock import patch
 from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
 from hyperade_hub_gateway.gateway import Gateway
-from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode
+from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, _Connection
 from hyperade_mesh_auth import (
     ClientHandshake,
     SessionStore,
+    StreamExhausted,
     aead,
     format_public_key,
     generate_keypair,
@@ -112,13 +113,38 @@ class TransportFixture(unittest.TestCase):
 
 
 class NegotiationTests(TransportFixture):
+    PROTECTED = (
+        {}, {"transport": "loopback"}, {"transport": "tailscale", "tailscale_ip": "100.64.1.2"},
+        {"transport": "reverse_tunnel"}, {"transport": "ssh"},
+    )
+    BLOCKED = (
+        {"transport": "lan"}, {"transport": "unknown"}, {"require_encryption": True},
+        {"transport": "ssh", "require_encryption": True}, {"tailscale_ip": "192.168.1.12"}, {"tailscale_ip": "fd01::1"},
+        *({"transport": label, "tailscale_ip": "192.168.1.12"}
+          for label in ("loopback", "tailscale", "ssh", "reverse_tunnel")),
+        {"transport": "tailscale", "tailscale_ip": "fd01::1"},
+        {"transport": "loopback", "tailscale_ip": "::ffff:10.0.0.1"},
+        {"transport": "tailscale", "tailscale_ip": "127.0.0.1"},
+        {"transport": "loopback", "tailscale_ip": "100.64.1.2"},
+        {"transport": "ssh", "tailscale_ip": "100.64.1.2"},
+    )
+
+    def setUp(self):
+        super().setUp()
+
+        # Exercise the configured IP policy, but dial only the loopback fixture.
+        def dial(peer, timeout, stopped):
+            return _Connection(dict(peer, tailscale_ip="127.0.0.1"), timeout, stopped)
+
+        self.stack.enter_context(patch("hyperade_hub_gateway.remote._Connection", dial))
+
     def test_missing_optional_backend_and_legacy_address_classification(self):
         with patch.object(aead, "is_available", return_value=False) if HAS_CRYPTO else nullcontext():
-            for opts in ({"transport": "lan"}, {"transport": "unknown"}, {"require_encryption": True},
-                         {"tailscale_ip": "192.168.1.12"}, {"tailscale_ip": "fd01::1"}):
-                with self.subTest(opts=opts), self.assertRaises(AdapterError) as error:
-                    self.client(**opts).refresh_adapters()
-                self.assertEqual((error.exception.status, error.exception.code), (501, "optional_crypto_required"))
+            for opts in self.BLOCKED:
+                with self.subTest(opts=opts):
+                    with self.assertRaises(AdapterError) as error:
+                        self.client(**opts).refresh_adapters()
+                    self.assertEqual((error.exception.status, error.exception.code), (501, "optional_crypto_required"))
             with closing(RemoteNode(self.peer, "client", self.seed, require_encryption=True)) as strict:
                 with self.assertRaises(AdapterError) as error:
                     strict.refresh_adapters()
@@ -126,15 +152,16 @@ class NegotiationTests(TransportFixture):
             self.assertFalse(self.paths())
             status, _, body = self.raw("POST", V2, b"{}", JSON)
             self.assertEqual((status, decode_json(body)), (501, {"error": "optional_crypto_required"}))
-            for opts in ({}, {"transport": "ssh"}, {"transport": "tailscale"}, {"transport": "reverse_tunnel"}):
+            for opts in self.PROTECTED:
                 client = self.client(**opts)
                 client.refresh_adapters()
                 self.assertEqual(client.store.get(client.sid).version, 1)
-            self.assertEqual(self.paths(), [V2] + [HANDSHAKE, STATUS] * 4)
+            expected = [V2] + [HANDSHAKE, STATUS] * len(self.PROTECTED)
+            self.assertEqual(self.paths(), expected)
             client.require_encryption = True
             with self.assertRaises(AdapterError):
                 client.refresh_adapters()
-            self.assertEqual(self.paths(), [V2] + [HANDSHAKE, STATUS] * 4)
+            self.assertEqual(self.paths(), expected)
             self.assertTrue(self.client(tailscale_ip="100.64.1.2")._allow_v1())
             self.assertTrue(self.client(tailscale_ip="fd7a:115c:a1e0::2")._allow_v1())
 
@@ -143,23 +170,56 @@ class NegotiationTests(TransportFixture):
         with nullcontext() if HAS_CRYPTO else patch.object(aead, "is_available", return_value=True):
             for code in (404, 405):
                 self.server.reject_v2 = code
-                for transport in ("loopback", "tailscale", "reverse_tunnel", "ssh"):
-                    client = self.client(transport=transport)
+                for opts in self.PROTECTED:
+                    client = self.client(**opts)
                     client.refresh_adapters()
                     self.assertEqual(client.store.get(client.sid).version, 1)
                     self.assertEqual(self.paths()[-3:], [V2, HANDSHAKE, STATUS])
-                for opts in ({"transport": "lan"}, {"transport": "ssh", "require_encryption": True}):
-                    before = len(self.paths())
-                    with self.subTest(code=code, opts=opts), self.assertRaises(AdapterError) as error:
-                        self.client(**opts).refresh_adapters()
-                    self.assertEqual(error.exception.code, "encryption_required")
-                    self.assertEqual(self.paths()[before:], [V2])
+                for opts in self.BLOCKED:
+                    with self.subTest(code=code, opts=opts):
+                        before = len(self.paths())
+                        with self.assertRaises(AdapterError) as error:
+                            self.client(**opts).refresh_adapters()
+                        self.assertEqual((error.exception.status, error.exception.code), (502, "encryption_required"))
+                        self.assertEqual(self.paths()[before:], [V2])
             for code in (400, 401, 403, 500, 501):
                 self.server.reject_v2 = code
                 before = len(self.paths())
                 with self.assertRaises((AdapterError, ValueError)):
                     self.client(transport="loopback").refresh_adapters()
                 self.assertEqual(self.paths()[before:], [V2])
+
+    def test_node_v1_handshake_requires_protected_tcp_source(self):
+        def handshake(ip, version=1):
+            def finish(sock, address):
+                RecordingHandler(sock, (ip, address[1]), self.server)
+
+            # Admit the simulated source at ingress; only v1 should be restricted further.
+            self.app.allowed_cidrs = (ip,)
+            hello = ClientHandshake("client", "desk", self.seed, self.key, SessionStore(), version=version)
+            with patch.object(self.server, "finish_request", finish):
+                status, _, body = self.raw("POST", HANDSHAKE if version == 1 else V2, encode_json(asdict(hello.hello)),
+                                           JSON | {"X-Forwarded-For": "127.0.0.1"})
+            return status, decode_json(body)
+
+        for ip in ("192.168.1.2", "fd12::2", "::ffff:10.0.0.1", "203.0.113.2"):
+            with self.subTest(ip=ip):
+                self.assertEqual(handshake(ip), (403, {"error": "encryption_required"}))
+        for ip in ("127.0.0.1", "::1", "100.64.1.2", "fd7a:115c:a1e0::2", "::ffff:127.0.0.1", "::ffff:100.64.1.2"):
+            with self.subTest(ip=ip):
+                self.assertEqual(handshake(ip)[0], 200)
+        self.assertEqual(handshake("192.168.1.2", version=2)[0], 200 if HAS_CRYPTO else 501)
+
+    def test_pinned_write_stops_after_stream_exhaustion_rekeys(self):
+        client = self.client()
+        pinned = client._session().session_id
+        # Exhaustion during signing, after the session store returned a live session.
+        with (patch("hyperade_hub_gateway.remote.sign_session_request", side_effect=StreamExhausted) as sign,
+              self.assertRaises(AdapterError) as error):
+            client.request("POST", PREFIX + "/pair/confirm", JSON, b"{}", expected_session=pinned)
+        self.assertNotEqual(client.sid, pinned)
+        self.assertEqual((error.exception.status, error.exception.code), (409, "node_changed"))
+        sign.assert_called_once()
 
     def test_distinct_strict_handshake_endpoints_and_replay(self):
         def hello(version):

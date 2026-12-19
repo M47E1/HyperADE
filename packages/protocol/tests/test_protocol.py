@@ -339,13 +339,28 @@ class ValidationTests(unittest.TestCase):
         self.assertTrue({"kind", "transport", "capabilities"}.isdisjoint(value["nodes"][0]))
         node = value["nodes"][0]
         for kind in ("host", "endpoint"):
-            for transport in ("loopback", "lan", "tailscale"):
-                node.update(kind=kind, transport=transport, capabilities={"compute": True, "agents": False})
+            for transport, ip in (
+                ("loopback", "127.0.0.2"), ("loopback", "::1"), ("lan", "192.168.1.4"), ("lan", "100.64.0.3"),
+                ("tailscale", "100.64.0.2"), ("tailscale", "fd7a:115c:a1e0::1"),
+            ):
+                node.update(kind=kind, transport=transport, tailscale_ip=ip,
+                            capabilities={"compute": True, "agents": False})
                 self.assertEqual(p.validate_nodes_registry(value), value)
         node["capabilities"] = {}
         self.assertEqual(p.validate_nodes_registry(value), value)
         node["hub_id"] = "hub-" + "a" * 24
         self.assertEqual(p.validate_nodes_registry(value), value)
+
+    def test_protected_transport_must_match_registry_address(self):
+        value = registry()
+        for transport, ips in (
+            ("loopback", ("100.64.0.2", "192.168.1.2", "fd12::2", "::ffff:10.0.0.2")),
+            ("tailscale", ("127.0.0.1", "::1", "100.128.0.1", "192.168.1.2", "fd12::2", "2001:db8::2")),
+        ):
+            for ip in ips:
+                value["nodes"][0].update(transport=transport, tailscale_ip=ip)
+                with self.subTest(transport=transport, ip=ip), self.assertRaises(ValueError):
+                    p.validate_nodes_registry(value)
 
     def test_lan_pair_cidrs_is_independent_and_strict(self):
         value = registry()

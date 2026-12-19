@@ -11,6 +11,7 @@ from typing import cast
 from .constants import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, MAX_BLOCKS_BYTES, MAX_TOOL_OUTPUT_BYTES, THREAD_OPTIONAL_EVENTS,
 )
+from .listeners import TAILSCALE_IPV4
 from .types import AgentEvent, ContentBlock, Message, NodesRegistry, TurnRequest
 
 _NODE_ID = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
@@ -20,6 +21,7 @@ _IP = re.compile(r"[0-9A-Fa-f:.]+")
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _CIDR = re.compile(r"^(?:[0-9.]+/(?:[0-9]|[12][0-9]|3[0-2])|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*/(?:[0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))$")
 _LAN_PREFIXES = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+_TAILNET_PREFIXES = (TAILSCALE_IPV4, ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 _UTC = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?Z$")
 
 
@@ -168,6 +170,15 @@ def validate_handoff(value: object) -> dict:
     return row
 
 
+def classify_peer_address(value: object) -> str:
+    """Classify the literal dial address independently of the peer's transport label."""
+    address = ipaddress.ip_address(_text(value, "tailscale_ip", _IP))
+    address = getattr(address, "ipv4_mapped", None) or address
+    if address.is_loopback:
+        return "loopback"
+    return "tailscale" if any(address in network for network in _TAILNET_PREFIXES) else "lan"
+
+
 def validate_nodes_registry(value: object) -> NodesRegistry:
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:
@@ -212,7 +223,7 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
         _text(node["name"], "name")
         if "icon" in node:
             _text(node["icon"], "icon")
-        ipaddress.ip_address(_text(node["tailscale_ip"], "tailscale_ip", _IP))
+        actual = classify_peer_address(node["tailscale_ip"])
         if type(node["port"]) is not int or not 1024 <= node["port"] <= 65535:
             raise ValueError("port must be an integer in [1024, 65535]")
         _text(node["public_key"], "public_key", _KEY)
@@ -224,7 +235,8 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
             raise ValueError("drop_enabled must be boolean")
         if "kind" in node and node["kind"] not in ("host", "endpoint"):
             raise ValueError("invalid persistent node kind")
-        if "transport" in node and node["transport"] not in ("loopback", "lan", "tailscale"):
+        # An explicit LAN policy can require encryption even on a protected address.
+        if "transport" in node and node["transport"] not in ("lan", actual):
             raise ValueError("invalid persistent node transport")
         if "capabilities" in node:
             caps = _record(node["capabilities"], "capabilities", "", "compute agents drop telemetry")

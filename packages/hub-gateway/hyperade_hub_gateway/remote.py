@@ -1,7 +1,6 @@
 """A pinned node identity, one handshake per session, and a bounded idle pool."""
 
 import http.client
-import ipaddress
 import math
 import re
 import socket
@@ -44,6 +43,7 @@ from hyperade_protocol import (
     validate_ext_telemetry,
     validate_node_id,
 )
+from hyperade_protocol.validation import classify_peer_address
 
 from .tailscale import TAILNET
 
@@ -249,11 +249,13 @@ class RemoteNode:
     def _allow_v1(self):
         if self.require_encryption or self.peer.get("require_encryption"):
             return False
-        if "transport" in self.peer:
-            return self.peer["transport"] in ("loopback", "tailscale", "reverse_tunnel", "ssh")
-        # Legacy registries omit transport. Mirror gateway.classify_transport without a circular import.
-        ip = self.peer.get("tailscale_ip")
-        return isinstance(ip, str) and (ipaddress.ip_address(ip).is_loopback or is_allowed_ip(ip, TAILNET))
+        try:
+            actual = classify_peer_address(self.peer.get("tailscale_ip"))
+        except ValueError:
+            return False
+        transport = self.peer.get("transport", actual)  # Legacy registries omit transport.
+        return (actual == "loopback" and transport in ("loopback", "ssh", "reverse_tunnel")
+                or actual == "tailscale" and transport in ("tailscale", "reverse_tunnel"))
 
     def _handshake(self):
         available = aead.is_available()
@@ -295,11 +297,11 @@ class RemoteNode:
         session = self._live_session() if metadata else self._session()
         if session is None:
             raise ValueError("Metadata requires a live session")
-        if expected_session is not None and session.session_id != expected_session:
-            raise AdapterError(409, "node_changed", "Target session changed")
         chunk = method == "POST" and target.partition("?")[0] == PREFIX + "/drop/chunk"
         timeout = 3 if metadata else 90 if chunk else None
         for attempt in range(2):
+            if expected_session is not None and session.session_id != expected_session:
+                raise AdapterError(409, "node_changed", "Target session changed")
             try:
                 auth = sign_session_request(session, method, target, **(binding or {"body": body or b""}))
             except StreamExhausted:

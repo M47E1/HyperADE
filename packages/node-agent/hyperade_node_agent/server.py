@@ -15,7 +15,7 @@ from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
 from hyperade_drop.outbox import Download
 from hyperade_drop.protocol import BUFFER_SIZE, MAX_CHUNK
-from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, aead, is_allowed_ip
+from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, TAILNET_CIDRS, aead, is_allowed_ip
 from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, encode_json,
@@ -288,6 +288,10 @@ class _Handler(BaseHTTPRequestHandler):
                 if accept is None:
                     return self._json(404, {"error": "not_found"})
             else:
+                ip = ip_address(self.client_address[0])
+                ip = getattr(ip, "ipv4_mapped", None) or ip
+                if not ip.is_loopback and not is_allowed_ip(str(ip), TAILNET_CIDRS):
+                    return self._json(403, {"error": "encryption_required"})
                 accept = app.accept_handshake
             payload = json_body(body)
             try:

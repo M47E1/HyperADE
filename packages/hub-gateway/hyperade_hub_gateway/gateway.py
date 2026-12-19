@@ -1371,7 +1371,7 @@ class Gateway(SetupOnboarding):
             if any(n["tailscale_ip"] == ip and n["port"] == port for n in self.registry["nodes"]):
                 return reply({"error": "node_already_paired"}, 409)
             if tailnet:
-                transport, options = "tailscale", {}
+                transport, options = classify_transport(ip), {}
                 local = self.discover_nodes()["self"]
                 if not local:
                     return reply({"error": "tailscale_unavailable"}, 503)
