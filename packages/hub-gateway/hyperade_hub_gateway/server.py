@@ -591,12 +591,10 @@ class Handler(BaseHTTPRequestHandler):
                     raise AdapterError(405, "method_not_allowed", "Expected POST")
                 if self.path != path:
                     raise ValueError("Unexpected Room MCP path or query")
-                operation = path[len(ROOM_MCP):]
-                result = handle_room_mcp(self, hub, operation, epoch=epoch,
-                                         owner=accepts(srv.token, self._one(HEADER_TOKEN)))
-                if operation == "work":
-                    hub.room_runner.task_updated(object_body(result[2])["task"]["room_id"], epoch)
-                return self._send(result)
+                return self._send(handle_room_mcp(
+                    self, hub, path[len(ROOM_MCP):], epoch=epoch,
+                    owner=accepts(srv.token, self._one(HEADER_TOKEN)),
+                    on_work=lambda rid: hub.room_runner.task_updated(rid, epoch)))
             room_route = path == "/api/rooms" or path.startswith("/api/rooms/")
             if room_route:
                 deferred_body = self.command == "POST"

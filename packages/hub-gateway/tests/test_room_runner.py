@@ -2,14 +2,16 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from hashlib import sha256
 from itertools import count
 import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import Mock, patch
 
@@ -21,12 +23,14 @@ from hyperade_hub_gateway.remote import reply
 from hyperade_hub_gateway.room_runner import worktree_task_id
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_node_agent import NodeApp
-from hyperade_state_store import made, rooms, search
+from hyperade_state_store import StateStore, made, rooms, search, tasks
 from test_hub_gateway import TOKEN, request, running
 
 BASE = "/api/rooms"
 LOCAL = dict(node_id="local", adapter_id="codex", workspace_id="source")
 READER = dict(LOCAL, permission_tier="read_only")
+SECOND = dict(READER, workspace_id="second")
+THIRD = dict(READER, workspace_id="third")
 HEADER = "X-HyperADE-Room-Token"
 
 
@@ -57,7 +61,7 @@ class RoomRunnerTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.root = Path(stack.enter_context(TemporaryDirectory())).resolve()
         self.repo = self.root / "source"
-        self.catalog = {"source": str(self.repo)}
+        self.catalog = {name: str(self.root / name) for name in ("source", "second", "third")}
         self.calls = []
         self.serial = count(1)
         self.seq = count(1)
@@ -172,6 +176,95 @@ class RoomRunnerTests(unittest.TestCase):
             if epoch < 10**25:
                 self.assertTrue(task.endswith(f"-e{epoch}"))
         self.assertNotEqual(worktree_task_id("room", "abc", 11), worktree_task_id("room", "abc", 12))
+        for epoch in (2**63 - 1, 10**90):
+            retry = worktree_task_id("room" * 20, "x" * 32, epoch, seat_id="seat-id", attempt=1)
+            self.assertRegex(retry, r"^[a-z0-9][a-z0-9_-]{0,47}$")
+            self.assertRegex(retry, r"-[0-9a-f]{6}$")
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_colliding_nicknames_and_room_prefixes_get_distinct_branches(self):
+        repository(self.repo)
+        _, b = self.room(dict(LOCAL, nickname="a", is_starter=True), dict(LOCAL, nickname="a-", is_starter=True))
+        self.send()
+        first, second = self.state()["seats"]
+        primary = f"rm-{self.rid[:8]}-a-e1"
+        self.assertEqual(first["worktree_task_id"], primary)
+
+        def retry(rid, sid):
+            digest = sha256("\0".join((rid, sid, "1", "1")).encode()).hexdigest()[:6]
+            return primary + "-" + digest
+
+        self.assertEqual(second["worktree_task_id"], retry(self.rid, b["id"]))
+        other = self.rid[:8] + "another"
+        with self.hub.store.transaction() as db:
+            rooms.create_room(db, "Other", "divide", room_id=other)
+            c = rooms.add_seat(db, other, **LOCAL, nickname="a")
+        self.runner.dispatch(other, "Independent checkout", "different-room")
+        self.assertEqual(self.calls[-1][0]["workspace_id"], "ws-" + retry(other, c["id"]))
+        self.assertEqual(len({call[0]["workspace_id"] for call in self.calls}), 3)
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_late_dirty_delete_preserves_bindings_and_repairs_partial_retirement(self):
+        repository(self.repo)
+        a, b = self.room(dict(LOCAL, is_starter=True), dict(LOCAL, is_starter=True))
+        self.send()
+        for call in self.calls[:]:
+            self.finish(call)
+        original = self.state()["seats"]
+        dirty = original[1]["worktree_task_id"]
+        path = Path(self.catalog["ws-" + dirty]) / "file.txt"
+
+        def race(*args, **kwargs):
+            if kwargs["action"] == "delete" and kwargs["task_id"] == dirty:
+                with self.assertRaises(AdapterError) as caught:
+                    self.runner.dispatch(self.rid, "Blocked", "retirement")
+                self.assertEqual(caught.exception.code, "room_retiring")
+                path.write_bytes(b"late edit")
+            return self.worktrees(*args, **kwargs)
+
+        self.app.worktrees.side_effect = race
+        self.seat(b, 403, action="rebind", node_id="remote", permission_tier="full_access")
+        self.assertTrue(path.exists())
+        for method, target, body in (("POST", self.seat_path(b), {"action": "rebind", "workspace_id": "other"}),
+                                     ("DELETE", self.seat_path(b), None), ("DELETE", self.path, None)):
+            path.write_bytes(b"base\n")
+            self.assertEqual(self.api(method, target, body, 409)["error"], "dirty_worktree")
+            state = self.state()
+            self.assertFalse(self.runner._retiring)
+            self.assertEqual(state["room"]["status"], "active")
+            self.assertEqual(state["seats"][1], original[1])
+            self.assertEqual(path.read_bytes(), b"late edit")
+        repaired = state["seats"][0]
+        self.assertEqual((repaired["id"], repaired["status"]), (a["id"], "idle"))
+        self.assertIsNone(repaired["worktree_task_id"])
+        self.assertIsNone(repaired["worktree_branch"])
+        self.assertNotIn("ws-" + original[0]["worktree_task_id"], self.catalog)
+        self.assertEqual(len(self.calls), 2)
+        self.send("@atlas retry")
+        self.assertNotEqual(self.state()["seats"][0]["worktree_task_id"], original[0]["worktree_task_id"])
+
+    def test_overlapping_batch_rejected_before_any_charge_or_turn(self):
+        for mode, path in (("independent", self.repo), ("divide", self.repo / "child")):
+            with self.subTest(mode=mode):
+                self.catalog["second"] = str(path)
+                self.room(dict(READER, is_starter=True), dict(SECOND, is_starter=True), mode=mode)
+                with self.hub.store.transaction() as db:
+                    rooms.reserve_unassisted_turn(db, self.rid, expected_room_epoch=1)
+                with patch.object(rooms, "reserve_unassisted_turn", wraps=rooms.reserve_unassisted_turn) as charge:
+                    self.assertEqual(self.send(status=409)["error"], "workspace_conflict")
+                    if mode == "divide":
+                        for title in ("First", "Second"):
+                            self.api("POST", self.path + "/tasks", {"title": title}, 201)
+                        with self.assertRaises(AdapterError) as caught:
+                            self.runner.advance_room(self.rid)
+                        self.assertEqual(caught.exception.code, "workspace_conflict")
+                        self.assertEqual([t["status"] for t in self.state()["tasks"]], ["open", "open"])
+                    charge.assert_not_called()
+                current = self.state()["room"]
+                self.assertEqual((current["unassisted_turns"], current["phase"]), (1, "idle"))
+                self.assertFalse(self.messages())
+                self.assertFalse(self.calls)
+                self.assertFalse(self.runner._running)
 
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_parallel_git_isolation_dirty_retirement_and_rebind(self):
@@ -220,7 +313,7 @@ class RoomRunnerTests(unittest.TestCase):
         self.finish(self.calls[-1])
         (paths[1] / "file.txt").write_bytes(b"base\n")
         self.assertTrue(self.api("DELETE", self.path)["ok"])
-        self.assertEqual(set(self.catalog), {"source"})
+        self.assertEqual(set(self.catalog), {"source", "second", "third"})
 
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_epoch_race_rolls_back_only_fresh_checkout(self):
@@ -239,7 +332,7 @@ class RoomRunnerTests(unittest.TestCase):
         seat = self.state()["seats"][0]
         self.assertEqual((seat["workspace_id"], seat["epoch"], seat["worktree_task_id"]), ("other", 2, None))
         self.assertEqual(self.state()["room"]["phase"], "idle")
-        self.assertEqual(set(self.catalog), {"source"})
+        self.assertEqual(set(self.catalog), {"source", "second", "third"})
         self.assertFalse(self.calls)
 
     def test_remote_never_falls_back_to_source(self):
@@ -317,6 +410,87 @@ class RoomRunnerTests(unittest.TestCase):
         self.finish(self.call_for(a))
         self.assertEqual(self.state()["room"]["phase"], "idle")
 
+    def test_mcp_large_work_response_notifies_after_commit_before_encoding(self):
+        (a,) = self.room(READER)
+        self.send()
+        with self.hub.store.transaction() as db:
+            task = rooms.create_task(db, self.rid, title="Large", description="x" * (1 << 20))
+        with patch.object(self.runner, "task_updated") as notified:
+            result = self.mcp(a, "work", action="claim", task_id=task["id"])
+            notified.assert_called_once_with(self.rid, self.hub.mode_epoch())
+        self.assertGreater(len(json.dumps(result)), 1 << 20)
+        self.assertEqual(result["task"]["status"], "doing")
+        self.assertEqual(result["task"], self.state()["tasks"][0])
+
+    def test_blind_mcp_work_rejected_and_released_summaries_cleared(self):
+        a, b = self.room(READER, SECOND, mode="independent")
+        with self.hub.store.transaction() as db:
+            task = rooms.create_task(db, self.rid, title="Claimed")
+            guards = dict(expected_room_epoch=1, expected_seat_epoch=1)
+            claimed = rooms.claim_task(db, self.rid, task["id"], b["id"], **guards)
+            rooms.update_task(db, self.rid, task["id"], seat_id=b["id"], expected_task_epoch=claimed["epoch"],
+                              result_summary="NotForPeers", **guards)
+        self.send()
+        for action, seat in (("claim", a), ("update", b), ("done", b), ("need", b)):
+            result = self.mcp(seat, "work", 403, action=action, task_id=task["id"], summary="BlindSecret")
+            self.assertEqual(result, {"error": "blind_phase_isolated"})
+        self.seat(b, action="rebind", **THIRD)
+        released = self.state()["tasks"][0]
+        self.assertEqual((released["status"], released["result_summary"]), ("open", ""))
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_blind_blocks_historical_tasks_by_registered_id_and_shared_checkout_root(self):
+        repository(self.repo)
+        a, b = self.room(SECOND, LOCAL, mode="independent")
+        self.send("@beacon prepare")
+        wid = self.calls[-1][0]["workspace_id"]
+        self.finish(self.calls[-1])
+        root = Path(self.catalog[wid])
+        self.app.health.return_value["adapters"]["claude-code"] = {}
+        self.catalog["historical"] = str(root)
+        routes = {}
+        with self.hub.store.transaction() as db:
+            for workspace in (wid, "historical", "source"):
+                adapter = "claude-code" if workspace == "historical" else "codex"
+                old = tasks.start(db, ("local", adapter, "old-" + workspace), {"workspace_id": workspace})
+                binding = made.Binding(str(old), "local", adapter, self.catalog[workspace])
+                item, = made.register(db, binding, {"report.txt": (7, "a" * 64)})
+                routes[workspace] = (f"/api/tasks/{old}/made", item["artifact_id"])
+        # Only the OS-specific root safety primitive is stubbed; IDs, catalog and bindings are real.
+        with patch("hyperade_hub_gateway.made_service._checked_root", side_effect=lambda path: path.resolve()):
+            self.assertTrue(self.api("GET", routes["historical"][0])["items"])
+            del self.catalog["historical"]  # The checkout must be unambiguous at dispatch.
+            self.send()
+            self.catalog["historical"] = str(root)
+            self.assertEqual(self.call_for(b)[0]["workspace_id"], wid)
+            self.finish(self.call_for(b), "BlindCanary")
+            for workspace, (route, artifact) in routes.items():
+                for method, path, body in (("GET", route, None), ("POST", route, {"paths": ["report.txt"]}),
+                                           ("GET", route + "/" + artifact + "/download", None)):
+                    error = self.api(method, path, body, 403)["error"]
+                    self.assertEqual(error, "blind_phase_isolated")
+            self.finish(self.call_for(a))
+            self.assertTrue(self.api("GET", routes["historical"][0])["items"])
+
+    def test_blind_start_mid_artifact_registration_rolls_back_whole_batch(self):
+        self.room(READER, mode="independent")
+        self.catalog["alias"] = str(self.repo)
+        with self.hub.store.transaction() as db:
+            old = tasks.start(db, ("local", "codex", "historical"), {"workspace_id": "alias"})
+
+        def start_during_hash(root, paths):
+            self.runner.dispatch(self.rid, "Concurrent question", "during-hash")
+            return {"report.txt": (7, "a" * 64)}
+
+        service = "hyperade_hub_gateway.made_service."
+        with (patch(service + "_checked_root", side_effect=lambda path: path.resolve()),
+              patch(service + "Directory"), patch(service + "_fingerprints", side_effect=start_during_hash)):
+            result = self.api("POST", f"/api/tasks/{old}/made", {"paths": ["report.txt"]}, 403)
+        self.assertEqual(result["error"], "workspace_unavailable")
+        self.assertEqual(self.state()["room"]["phase"], "blind_collect")
+        with self.hub.store.transaction() as db:
+            self.assertFalse(made.list_items(db, made.Binding(str(old), "local", "codex", str(self.repo))))
+
     def test_concurrent_review_creation_and_stopped_work_is_not_restarted(self):
         a, b = self.room(READER, READER)
         with self.hub.store.transaction() as db:
@@ -336,8 +510,140 @@ class RoomRunnerTests(unittest.TestCase):
         self.assertEqual(self.state()["tasks"][1]["status"], "open")
         self.assertEqual(self.state()["room"]["phase"], "idle")
 
+    def test_blind_stop_or_rebind_before_receipt_keeps_search_and_artifacts_hidden(self):
+        for action in ("stop", "rebind"):
+            with self.subTest(action=action):
+                a, b = self.room(READER, SECOND, mode="independent")
+                entered, release = Event(), Event()
+                secret = "BlindRace" + action
+
+                def delayed(adapter, payload):
+                    receipt = self.start(adapter, payload)
+                    if payload["workspace_id"] == "source" and "thread_id" not in payload:
+                        self.publish((payload, receipt), "turn.delta", delta=secret)
+                        entered.set()
+                        self.assertTrue(release.wait(4))
+                    return receipt
+
+                self.app.start_turn.side_effect = delayed
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    request_future = pool.submit(self.send, "Question", 409)
+                    try:
+                        self.assertTrue(entered.wait(3))
+                        group = self.runner._blind[self.rid]
+                        self.assertIn(("local", "codex", "source"), group.pending)
+                        changes = {"pause_room": False} if action == "stop" else {"workspace_id": "third"}
+                        self.seat(a, action=action, **changes)
+                        with self.hub.store.transaction() as db:
+                            self.assertTrue(search.query(db, secret))
+                        self.assertFalse(self.api("GET", "/api/search?q=" + secret)["results"])
+                    finally:
+                        release.set()
+                    self.assertEqual(request_future.result(timeout=4)["error"], "stale_epoch")
+                stale = next(call for call in self.calls[-2:] if call[0]["workspace_id"] == "source")
+                tid = stale[1]["thread_id"]
+                self.assertIn(("local", "codex", tid), group.threads)
+                self.assertFalse(group.pending)
+                self.assertIsNone(self.state()["seats"][0]["thread_id"])
+                self.assertFalse(self.api("GET", "/api/search?q=" + secret)["results"])
+                with self.hub.store.transaction() as db:
+                    task_id = db.execute("SELECT id FROM tasks WHERE thread_id=?", (tid,)).fetchone()[0]
+                self.assertEqual(self.api("GET", f"/api/tasks/{task_id}/made", status=403)["error"],
+                                 "blind_phase_isolated")
+                renamed = (stale[0], dict(stale[1], thread_id="late-" + action))
+                self.publish(renamed, "thread.updated", initial_thread_id=tid)
+                self.publish(renamed, text="RenamedRace" + action)
+                self.assertIn(("local", "codex", "late-" + action), group.threads)
+                with self.hub.store.transaction() as db:
+                    self.assertTrue(search.query(db, "RenamedRace" + action))
+                self.assertFalse(self.api("GET", "/api/search?q=RenamedRace" + action)["results"])
+                self.finish(self.call_for(b))
+                self.assertEqual(self.state()["room"]["lead_seat_id"], b["id"])
+                self.assertEqual(self.call_for(b), self.calls[-1])
+                self.finish(self.calls[-1])
+                self.assertTrue(self.api("GET", "/api/search?q=RenamedRace" + action)["results"])
+
+    def test_rename_event_before_or_after_receipt_then_native_only_terminal(self):
+        for early in (False, True):
+            with self.subTest(early=early):
+                a, b = self.room(READER, SECOND, mode="independent")
+                name = "native-" + str(early)
+
+                def rename(receipt):
+                    event = dict(type="thread.updated", ts=utc_now(), node_id="local", adapter_id="codex",
+                                 seq=next(self.seq), thread_id=name, payload={"initial_thread_id": receipt["thread_id"]})
+                    self.hub._publish(event, demo=False)
+                    final = ({}, dict(receipt, thread_id=name))
+                    self.publish(final, text="RenamedAnswer" + str(early))
+
+                def start(adapter, payload):
+                    receipt = self.start(adapter, payload)
+                    if early and payload["workspace_id"] == "second":
+                        rename(receipt)
+                    return receipt
+
+                self.app.start_turn.side_effect = start
+                self.send()
+                if not early:
+                    turn = self.runner._running[self.rid, b["id"]]
+                    receipt = self.call_for(b)[1]
+                    wrong = dict(type="thread.updated", node_id="local", adapter_id="codex", thread_id="unrelated",
+                                 payload={"initial_thread_id": receipt["thread_id"]})
+                    with self.hub.lock:
+                        self.runner.observe(wrong, "old-generation")
+                        self.runner.observe(dict(wrong, adapter_id="other"), "")
+                        self.runner.observe(dict(wrong, node_id="other"), "")
+                        self.assertNotIn("unrelated", turn.aliases)
+                    rename(receipt)
+                self.drain()
+                current = self.state()["seats"][1]
+                self.assertEqual((current["thread_id"], current["status"]), (name, "idle"))
+                self.assertIn(("local", "codex", name), self.runner._blind[self.rid].threads)
+                self.assertFalse(self.api("GET", "/api/search?q=RenamedAnswer" + str(early))["results"])
+                self.finish(self.call_for(a))
+                self.assertIn("RenamedAnswer" + str(early), self.calls[-1][0]["prompt"])
+                self.finish(self.calls[-1])
+                self.assertEqual(self.state()["room"]["phase"], "idle")
+
+    def test_only_eligible_original_participants_can_synthesize(self):
+        a, b = self.room(READER, SECOND, mode="independent")
+
+        def fail_lead(adapter, payload):
+            if payload["workspace_id"] == "source":
+                return {"accepted": False}
+            return self.start(adapter, payload)
+
+        self.app.start_turn.side_effect = fail_lead
+        self.assertEqual(self.send(status=502)["error"], "invalid_turn_receipt")
+        self.app.start_turn.side_effect = self.start
+        self.assertIn(a["id"], self.runner._blind[self.rid].failed_start_seats)
+        self.finish(self.call_for(b))
+        self.assertEqual(self.state()["room"]["lead_seat_id"], b["id"])
+        self.assertEqual(self.calls[-1], self.call_for(b))
+        self.finish(self.calls[-1])
+
+        a, b = self.room(READER, SECOND, mode="independent")
+        self.send()
+        self.finish(self.call_for(a), kind="turn.stopped")
+        self.finish(self.call_for(b))
+        self.assertEqual(self.state()["room"]["lead_seat_id"], b["id"])
+        self.finish(self.calls[-1])
+
+        a, b = self.room(READER, SECOND, mode="independent")
+        self.send()
+        before = len(self.calls)
+        self.api("POST", self.path + "/seats", THIRD, 201)
+        self.seat(a, action="stop", pause_room=False)
+        self.assertIn(a["id"], self.runner._blind[self.rid].stopped_seats)
+        self.seat(b, action="rebind", **SECOND)
+        self.drain()
+        self.assertEqual(len(self.calls), before)
+        self.assertEqual(self.state()["room"]["phase"], "idle")
+        self.assertEqual(self.messages()[0]["kind"], "system")
+        self.assertIn("No eligible participant", self.messages()[0]["body"])
+
     def test_blind_isolation_and_lead_synthesis(self):
-        a, b, c = self.room(READER, READER, READER, mode="independent")
+        a, b, c = self.room(READER, SECOND, THIRD, mode="independent")
         self.seat(c, action="dormant")
         secret = "BlindCanaryB"
         with self.hub.store.transaction() as db:
@@ -403,7 +709,7 @@ class RoomRunnerTests(unittest.TestCase):
         self.assertTrue(all("thread_id" not in c[0] and secret not in c[0]["prompt"] for c in self.calls[-2:]))
 
     def test_stale_binding_and_lead_fallback(self):
-        a, b, c = self.room(READER, READER, READER, mode="independent")
+        a, b, c = self.room(READER, SECOND, THIRD, mode="independent")
         self.send()
         old = self.call_for(a)
         self.seat(a, action="dormant")
@@ -428,7 +734,7 @@ class RoomRunnerTests(unittest.TestCase):
         self.assertIn("self-review", review["description"])
         self.finish(self.calls[-1])
         self.assertEqual(self.state()["room"]["phase"], "idle")
-        self.room(READER, READER, mode="independent", max_turns=2)
+        self.room(READER, SECOND, mode="independent", max_turns=2)
         self.runner.dispatch(self.rid, "Independent", "scheduled")
         count_before = len(self.calls)
         for call in self.calls[-2:]:
@@ -441,10 +747,20 @@ class RoomRunnerTests(unittest.TestCase):
 
     def test_receipt_required_and_rejection_does_not_leave_seat_busy(self):
         self.room(READER)
-        self.app.start_turn.side_effect = lambda *_: {"thread_id": "invalid", "accepted": False}
-        with self.assertRaises(AdapterError) as caught:
-            self.runner.dispatch(self.rid, "Question", "tick")
-        self.assertEqual(caught.exception.code, "unconfirmed_receipt")
+        for i, bad in enumerate(({"thread_id": "invalid", "turn_id": "ignored", "accepted": False},
+                                 {"turn_id": "missing-thread"}, {"thread_id": "  ", "turn_id": "id"},
+                                 {"thread_id": "invalid", "turn_id": []}, {"thread_id": "valid"})):
+            self.app.start_turn.side_effect = lambda *_, result=bad: result
+            with self.assertRaises(AdapterError) as caught:
+                self.runner.dispatch(self.rid, "Question", f"tick-{i}")
+            self.assertEqual((caught.exception.status, caught.exception.code), (502, "invalid_turn_receipt"))
+            self.assertFalse(self.hub.log._projections)
+            before = self.hub.log.cursor()
+            self.assertTrue(self.hub.log.add({"type": "thread.updated", "ts": utc_now(), "node_id": "local",
+                                              "adapter_id": "codex", "thread_id": "next", "payload": {}}))
+            self.assertGreater(self.hub.log.cursor(), before)
+        with self.hub.store.transaction() as db:
+            self.assertFalse(db.execute("SELECT id FROM tasks").fetchall())
         self.assertEqual(self.state()["seats"][0]["status"], "idle")
         self.assertEqual(self.state()["room"]["phase"], "idle")
         self.assertFalse(self.hub.room_broker._tokens)
@@ -584,6 +900,94 @@ class RoomRunnerTests(unittest.TestCase):
         for method in ("GET", "DELETE"):
             self.api(method, self.path, status=410)
         self.api("GET", "/missing", status=404)
+
+    def test_failed_demo_cancellation_rolls_back_without_forgetting_runs_or_tokens(self):
+        a, _ = self.room(READER, SECOND, mode="independent")
+        broker = self.hub.room_broker
+        with patch.object(broker, "issue_seat_scope", wraps=broker.issue_seat_scope) as issue:
+            self.send()
+            self.assertEqual([c.kwargs["room_epoch"] for c in issue.call_args_list], [1, 1])
+        group = self.runner._blind[self.rid]
+        token = self.runner.mcp_env(self.rid, a["id"], a["epoch"])
+        pending = self.hub.request_room_tool_decision(
+            self.rid, a["id"], "ExitPlanMode", expected_room_epoch=1, expected_seat_epoch=a["epoch"],
+            request_id="switch-rollback", handler=Mock())
+        before = self.state()
+        with patch.object(rooms, "_pause", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.hub.toggle_demo(True)
+        self.assertFalse(self.hub.demo_mode)
+        self.assertEqual(self.state(), before)
+        self.assertIs(self.runner._blind[self.rid], group)
+        self.assertIn(pending["id"], self.hub._decision_handlers)
+        self.assertEqual(len(self.runner._running), 2)
+        self.assertEqual(self.runner.mcp_env(self.rid, a["id"], a["epoch"]), token)
+        self.assertEqual(len(self.mcp(a, "peers")["peers"]), 2)
+        self.hub.toggle_demo(True)
+        self.assertFalse(self.runner._running or self.runner._blind or broker._tokens)
+        self.assertNotIn(pending["id"], self.hub._decision_handlers)
+        self.hub.toggle_demo(False)
+        room = self.state()["room"]
+        self.assertEqual((room["status"], room["phase"], room["epoch"]), ("paused", "idle", 2))
+
+    def test_close_retries_after_nonblocking_lock_miss(self):
+        self.room(READER)
+        self.send()
+        passed = Event()
+        early = self.runner.close
+
+        def close():
+            early()
+            passed.set()
+
+        with patch.object(self.runner, "close", side_effect=close), ThreadPoolExecutor(max_workers=1) as pool:
+            with self.hub.lock:
+                future = pool.submit(self.hub.close, timeout=4)
+                self.assertTrue(passed.wait(2))
+                self.assertTrue(self.runner._running)
+            future.result(timeout=6)
+        self.assertFalse(self.runner._running)
+        store = StateStore(self.hub.data)
+        self.addCleanup(store.close)
+        with store.transaction() as db:
+            room = rooms.get_room(db, self.rid)
+            self.assertEqual((room["status"], room["phase"], room["epoch"]), ("paused", "idle", 2))
+            self.assertEqual(rooms.list_seats(db, self.rid)[0]["status"], "idle")
+
+    def test_cold_start_pauses_orphans_and_retries_failed_reconciliation(self):
+        root = self.root / "cold"
+        store = StateStore(root)
+        try:
+            with store.transaction() as db:
+                for phase in ("running", "blind_collect", "synthesizing", "idle"):
+                    mode = "divide" if phase == "running" else "independent"
+                    rooms.create_room(db, phase, mode, room_id=phase)
+                    if phase == "idle":
+                        continue
+                    seat = rooms.add_seat(db, phase, **READER)
+                    task = rooms.create_task(db, phase, title="Interrupted")
+                    rooms.claim_task(db, phase, task["id"], seat["id"], expected_room_epoch=1, expected_seat_epoch=1)
+                    rooms.seat_set_status(db, phase, seat["id"], "busy")
+                    db.execute("UPDATE rooms SET phase=? WHERE id=?", (phase, phase))
+        finally:
+            store.close()
+        hub = Gateway(data_dir=root, demo=True, local_node=EmbeddedNode(self.app))
+        self.addCleanup(hub.close)
+        with patch.object(rooms, "_pause", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                hub.toggle_demo(False)
+        self.assertTrue(hub.demo_mode)
+        self.assertIsNone(hub.store)
+        self.assertIsNone(hub.log.store)
+        hub.toggle_demo(False)
+        with hub.store.transaction() as db:
+            for phase in ("running", "blind_collect", "synthesizing"):
+                room = rooms.get_room(db, phase)
+                self.assertEqual((room["status"], room["phase"], room["epoch"]), ("paused", "idle", 2))
+                self.assertEqual(rooms.list_seats(db, phase)[0]["status"], "idle")
+                task, = rooms.list_tasks(db, phase)
+                self.assertEqual((task["status"], task["owner_seat_id"]), ("open", None))
+            self.assertEqual(rooms.get_room(db, "idle")["status"], "active")
 
     def test_http_security_and_demo_revocation(self):
         (a,) = self.room(READER)

@@ -139,9 +139,10 @@ def _item(items, artifact_id):
 def _load_local_task(hub, task_id):
     if hub.demo_mode or hub.store is None:
         raise AdapterError(403, "forbidden", "Artifacts are disabled in demo mode")
-    with hub.store.transaction() as db:
+    with hub.lock, hub.store.transaction() as db:
         task = made.task(db, task_id)
-        if task and hub.room_runner.blind_threads(db)(task):
+        hidden = hub.room_runner.blind_workspaces(db)
+        if task and (hub.room_runner.blind_threads(db)(task) or hidden and hidden(task)):
             raise AdapterError(403, "blind_phase_isolated", "Blind turn artifacts are isolated")
     if task is None:
         raise AdapterError(404, "not_found", "Unknown task")
@@ -149,16 +150,24 @@ def _load_local_task(hub, task_id):
     if (not isinstance(local, EmbeddedNode) or task["node_id"] != hub.local_id
             or task["node_generation"] or local.node_id != hub.local_id):
         raise AdapterError(403, "local_task_only", "Expected a local task")
-    return task, local
+    # A different catalog ID may still name a participant's checkout. Resolve outside both locks.
+    root = None
+    if hidden:
+        try:
+            root = _workspace(local, task)
+        except (made.BindingChanged, OSError):
+            raise AdapterError(403, "workspace_unavailable", "Workspace unavailable") from None
+        if hidden(task, root):
+            raise AdapterError(403, "blind_phase_isolated", "Blind turn artifacts are isolated")
+    return task, local, root
 
 
 def _serve(hub, task_id, artifact_id, paths):
-    task, local = _load_local_task(hub, task_id)
-
-    root = _workspace(local, task)
+    task, local, root = _load_local_task(hub, task_id)
+    root = root or _workspace(local, task)
     binding = made.Binding(task_id, task["node_id"], task["adapter_id"], str(root))
-    with hub.store.transaction() as db:
-        if made.task(db, task_id) != task or hub.room_runner.blind_threads(db)(task):
+    with hub.lock, hub.store.transaction() as db:
+        if made.task(db, task_id) != task or hub.room_runner.blind_task(db, task, root):
             raise made.BindingChanged()
         items = made.list_items(db, binding)
     if not paths and not artifact_id:
@@ -177,12 +186,12 @@ def _serve(hub, task_id, artifact_id, paths):
             raise made.BindingChanged()
         directory.same_location()
 
-    with hub.store.transaction() as db:
+    with hub.lock, hub.store.transaction() as db:
         if paths:
             items = made.register(db, binding, files)
         elif _item(made.list_items(db, binding), artifact_id) != item:
             raise AdapterError(409, "artifact_changed", "Artifact changed")
-        if made.task(db, task_id) != task or hub.room_runner.blind_threads(db)(task):
+        if made.task(db, task_id) != task or hub.room_runner.blind_task(db, task, root):
             raise made.BindingChanged()  # Roll back the whole batch if the task moved.
     if artifact_id:
         return 200, download_headers(Path(path).name), data

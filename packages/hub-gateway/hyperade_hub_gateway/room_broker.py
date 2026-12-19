@@ -365,7 +365,8 @@ class RoomBroker:
         # Usually one transaction. Only file/binding checks require a second pass.
         while True:
             with self._hub.write_scope(expected_epoch=epoch, demo_error=_DEMO), self._hub.lock, self._cv:
-                with self._bound(token, write=True) as (db, scope, _, seat):
+                with self._bound(token, write=True) as (db, scope, room, seat):
+                    _require_visible(room)
                     guards = dict(expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
                     context = self._hub.room_permission_context(seat["node_id"], owner_on_loopback=owner)
                     if prepared is None:
@@ -478,7 +479,7 @@ class _Disconnect:
             return True
 
 
-def handle_room_mcp(handler, hub, operation, *, epoch, owner):
+def handle_room_mcp(handler, hub, operation, *, epoch, owner, on_work=None):
     token = handler._one("X-HyperADE-Room-Token")
     if not token:
         raise AdapterError(401, "invalid_room_token", "Room token required")
@@ -492,5 +493,8 @@ def handle_room_mcp(handler, hub, operation, *, epoch, owner):
     if operation == "wait":
         handler.close_connection = True
         cancel = _Disconnect(handler.connection)
-    return reply(hub.room_broker.call(token, operation, args, expected_epoch=epoch,
-                                      owner_on_loopback=owner, cancel_event=cancel))
+    data = hub.room_broker.call(token, operation, args, expected_epoch=epoch,
+                                owner_on_loopback=owner, cancel_event=cancel)
+    if operation == "work" and on_work is not None:
+        on_work(data["task"]["room_id"])
+    return reply(data)

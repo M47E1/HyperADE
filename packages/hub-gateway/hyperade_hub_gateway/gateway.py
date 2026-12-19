@@ -419,22 +419,31 @@ class Gateway(SetupOnboarding):
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
         self._load_setup()
-        if self.store is None:
+        fresh = self.store is None
+        if fresh:
             self.store = StateStore(self.data)
+        try:
+            with self.lock:
+                self._load_mesh_generations()
+            with self.store.transaction() as db:
+                inbox.cancel_stale_mcp(db)
+                cancelled_room = inbox.cancel_stale_room(db)
+                if fresh:
+                    self.room_runner.reconcile_stale(db)
+                inbox.mark_stale_resolving(db, reason="hub_restarted")
+                pending = tasks.pending(db)
+                latest = db.execute("""SELECT max(version) FROM (
+                    SELECT max(read_version, metadata_version) AS version FROM search_threads
+                    UNION ALL SELECT read_version FROM search_workspaces)""").fetchone()[0]
+                self._search_version = max(self._search_version, latest or 0)
+        except BaseException:
+            if fresh:
+                store, self.store = self.store, None
+                store.close()
+            raise
         if not self.demo_mode and self.log.store is not self.store:
             self.log = EventLog(self.store, generation_of=self._node_generation)
             self.notify_store.bind_store(self.store)
-        with self.lock:
-            self._load_mesh_generations()
-        with self.store.transaction() as db:
-            inbox.cancel_stale_mcp(db)
-            cancelled_room = inbox.cancel_stale_room(db)
-            inbox.mark_stale_resolving(db, reason="hub_restarted")
-            pending = tasks.pending(db)
-            latest = db.execute("""SELECT max(version) FROM (
-                SELECT max(read_version, metadata_version) AS version FROM search_threads
-                UNION ALL SELECT read_version FROM search_workspaces)""").fetchone()[0]
-            self._search_version = max(self._search_version, latest or 0)
         inbox_service.discard_decision_handlers(self, cancelled_room)
         if self.local is None:
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
@@ -647,7 +656,7 @@ class Gateway(SetupOnboarding):
                 raise
             if added and not demo and getattr(self, "store", None) is not None:
                 inbox_service.observe_published(self, event, gen, filtered=filtered)
-                self.room_runner.observe(event)
+                self.room_runner.observe(event, gen)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
                                        ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
                 self._wake_reconciler()
@@ -977,7 +986,8 @@ class Gateway(SetupOnboarding):
             return seen
         return current_id
 
-    def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None):
+    def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None,
+                     validate_receipt=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
         request = object_body(body)
@@ -998,7 +1008,14 @@ class Gateway(SetupOnboarding):
                     return result
                 receipt = None
                 if not approval:
-                    receipt = decode_json(result[2])
+                    try:
+                        receipt = decode_json(result[2])
+                        if validate_receipt is not None and validate_receipt(receipt) is False:
+                            raise ValueError("Invalid receipt")
+                    except ValueError:
+                        if validate_receipt is None:
+                            raise
+                        raise AdapterError(502, "invalid_turn_receipt", "Invalid node turn receipt") from None
                     if action == "steer" and receipt.get("mode") != "restart":
                         return result
                     for name in ("workspace_id", "request_id"):
@@ -1784,6 +1801,7 @@ class Gateway(SetupOnboarding):
                         with self.store.transaction() as db:
                             inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
                             inbox.cancel_stale_room(db, reason="demo_mode_enabled")
+                            self.room_runner.enter_demo(db)
                     if not enabled:
                         pending = self._real()
                     live = None if enabled else self.store
@@ -1799,7 +1817,7 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
-                        self.room_runner.enter_demo()
+                        self.room_runner.clear_runs()
                         self.room_broker.enter_demo()
                         if isinstance(self.local, EmbeddedNode):
                             local_terminals = self.local.app.terminals
@@ -2240,6 +2258,7 @@ class Gateway(SetupOnboarding):
                 break
         try:
             if len(acquired) == 3:
+                self.room_runner.finalize_close()
                 self._stop_cloudflare(permanent=True)
                 self._stop_mobile()
                 self._stop_host()
