@@ -140,6 +140,15 @@ class AutomationTests(unittest.TestCase):
     def tick(self):
         self.hub.automations.tick(self.hub.mode_epoch())
 
+    def interval(self, **changes):
+        self.hub.automations.stop()
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None, timeout_s=10, **changes)
+
+    def next_run(self):
+        self.now += 60
+        self.tick()
+        return self.runs()[0]["run_id"]
+
     @contextmanager
     def reject_commit(self):
         # Fail SQLite's COMMIT itself, after the DML and any pending file write.
@@ -438,6 +447,22 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn(KEY, text)
         self.assertLess(len(text.encode()), 2200)
 
+    def test_webhook_mentions_only_come_from_literal_template_text(self):
+        body = b"@atlas @unknown"
+        template = "Review {{auto_name}} {{body_preview}} @{{body_preview}}atlas"
+        self.create(secret=None, name="@other", prompt_template=template)
+        with patch.object(self.hub.automations, "_secrets", return_value={AUTO: KEY}):
+            for i, names in enumerate((frozenset(), frozenset({"lead-2"}))):
+                if i:
+                    self.api("POST", ITEM, {"prompt_template": "@Lead-2 @lead-2 user@mail " + template})
+                self.hook(custom(self.now, nonce=NONCE + str(i), body=body), body=body)
+                self.assertIsNone(self.finished()["worktree_task_id"])
+                call = self.dispatch.call_args
+                self.assertIn(body.decode(), call.args[1])
+                self.assertIn("@other", call.args[1])
+                self.assertIsInstance(call.kwargs["mentions"], frozenset)
+                self.assertEqual(call.kwargs["mentions"], names)
+
     def test_oversized_webhook_closes_before_verification_and_bounds_drain(self):
         self.create(secret=None)
         deny = Handler._deny
@@ -516,7 +541,7 @@ class AutomationTests(unittest.TestCase):
             entered.set()
             release.wait(5)
 
-        self.dispatch.side_effect = hold
+        self.hub.automations.room_dispatch = hold  # Legacy dispatcher, no keyword arguments.
         first = self.hook()
         self.assertTrue(entered.wait(3))
         second = custom(self.now, nonce=NONCE + "b")
@@ -637,6 +662,29 @@ class AutomationTests(unittest.TestCase):
             self.assertEqual(self.api("POST", ITEM, {"target": target}, status=400)["error"], expected)
             self.now += 60
             self.tick()
+            self.assertIn(expected, self.finished("failed")["summary"])
+            app.worktrees.assert_not_called()
+            send.assert_not_called()
+
+    def test_git_subdirectory_rejected_at_edit_admission_and_dispatch(self):
+        repo = self.root / "repo"
+        workspace = repo / "nested" / "workspace"
+        workspace.mkdir(parents=True)
+        target = dict(workspace_id="original", adapter_id="codex")
+        expected = "git_subdirectory_unsupported"
+        with (patch.object(self.hub.local, "workspace_path", create=True, return_value=workspace) as resolve,
+              patch.object(automations, "is_plain_local", side_effect=lambda path: path == workspace),
+              patch.object(self.hub.local, "app", create=True) as app, patch.object(self.hub, "task_request") as send):
+            self.interval(target_kind="thread", target=target)
+            (repo / ".git").write_text("gitdir: elsewhere", encoding="utf-8")
+            self.assertEqual(self.api("POST", ITEM, {"target": target}, status=400)["error"], expected)
+            self.now += 60
+            with self.assertRaises(AdapterError) as refused:
+                self.hub.automations.submit(AUTO, self.hub.mode_epoch())
+            self.assertEqual(refused.exception.code, expected)
+            self.assertIn(expected, self.finished("failed")["summary"])
+            resolve.side_effect = [None, workspace]  # Resolvable only in the worker.
+            self.next_run()
             self.assertIn(expected, self.finished("failed")["summary"])
             app.worktrees.assert_not_called()
             send.assert_not_called()
@@ -805,6 +853,147 @@ class AutomationTests(unittest.TestCase):
             self.finished("timeout")
             self.assertEqual(send.call_count, 2)
 
+    def test_timeout_stops_exact_turn_and_holds_slot_until_terminal_projection(self):
+        service = self.hub.automations
+        self.interval(target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        with patch.object(self.hub.local, "request", side_effect=[
+                reply({"thread_id": "existing", "turn_id": "one", "turn_seq": 7, "node_instance_id": "unit"}),
+                reply({"ok": True}),
+                reply({"thread_id": "existing", "turn_id": "two", "turn_seq": 9, "node_instance_id": "unit"}),
+                reply({"error": "stale_turn_seq"}, 409)]) as send:
+            run_id = self.next_run()
+            self.wait_for(lambda: service._running[run_id].task)
+            self.now += 10
+            self.tick()
+            self.assertEqual(self.finished("timeout")["run_id"], run_id)
+            method, path, headers, raw = send.call_args.args
+            self.assertEqual((method, path), ("POST", "/node/v1/agents/codex/threads/existing/stop"))
+            self.assertEqual(headers["Content-Type"], "application/json")
+            self.assertEqual(json.loads(raw), {"expected_turn_seq": 7})
+            self.tick()
+            self.assertEqual(send.call_count, 2)
+            self.now += 50
+            with self.assertRaises(AdapterError) as refused:
+                service.submit(AUTO, self.hub.mode_epoch())
+            self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
+            self.publish("turn.stopped", turn_id="one", node_instance_id="unit")
+            self.assertEqual(service._draining[run_id].projection[2], "ABORTED")
+            self.tick()  # Release the old slot and admit the due run.
+            second = self.runs()[0]["run_id"]
+            self.assertNotEqual(second, run_id)
+            self.wait_for(lambda: service._running[second].task)
+            self.now += 10
+            self.tick()
+            self.assertEqual(send.call_count, 4)
+            self.assertEqual(service._draining, {})  # 409: no matching turn left to stop.
+            self.assertEqual([row["status"] for row in self.runs()], ["timeout", "timeout"])
+
+    def async_room(self):
+        self.interval()
+        with self.hub.store.transaction() as db:
+            room = rooms.create_room(db, "Review", "independent", room_id="r-1")
+            db.execute("UPDATE rooms SET phase='running' WHERE id='r-1'")
+        self.dispatch.return_value = {"async": True, "room_id": "r-1", "room_epoch": room["epoch"],
+                                      "worktree_task_ids": ["seat-tree"]}
+
+    def test_room_receipt_waits_for_callback_or_invalidation(self):
+        self.async_room()
+        service = self.hub.automations
+        with patch.object(self.hub.notify_store, "dispatch_event") as notify:
+            run_id = self.next_run()
+            binding = self.wait_for(lambda: service._running[run_id].room)
+            self.assertEqual(binding.root_id, "run-" + run_id)
+            with self.hub.store.transaction() as db:
+                db.execute("UPDATE rooms SET phase='idle' WHERE id='r-1'")
+            self.tick()
+            row = self.runs()[0]
+            self.assertEqual(row["status"], "running")
+            self.assertIsNone(row["worktree_task_id"])
+            notify.assert_not_called()
+            service.finish_room_run(run_id, "ok", KEY)
+            service.finish_room_run(run_id, "failed")
+            self.assertNotIn(KEY, self.finished()["summary"])
+            notify.assert_called_once()
+            self.assertNotIn(KEY, str(notify.call_args))
+            self.assertEqual(notify.call_args.args[0]["type"], "turn.completed")
+        run_id = self.next_run()
+        self.wait_for(lambda: service._running[run_id].room)
+        with self.hub.store.transaction() as db:
+            db.execute("UPDATE rooms SET status='paused' WHERE id='r-1'")
+        self.tick()
+        self.assertEqual(self.finished("failed")["run_id"], run_id)
+
+    def test_early_room_result_waits_for_valid_receipt_and_never_retries_dispatch(self):
+        self.async_room()
+        service = self.hub.automations
+        seen = []
+
+        def dispatch(room_id, prompt, run_id, *, mentions):
+            service.finish_room_run(run_id, "failed", KEY)
+            service.finish_room_run(run_id, "ok")
+            with self.hub.store.transaction() as db:
+                seen.append(db.execute("SELECT status FROM automation_runs WHERE run_id=?", (run_id,)).fetchone()[0])
+            return self.dispatch.return_value
+
+        service.room_dispatch = dispatch
+        self.next_run()
+        self.assertNotIn(KEY, self.finished("failed")["summary"])
+        self.assertEqual(seen, ["running"])
+        self.assertFalse(service._running)
+        service.room_dispatch = self.dispatch
+        receipt = self.dispatch.return_value
+        self.dispatch.side_effect = [dict(receipt, ok=False), dict(receipt, status="failed"), TypeError("dispatch")]
+        for _ in range(3):
+            self.next_run()
+            self.finished("failed")
+        self.assertEqual(self.dispatch.call_count, 3)
+
+    def test_late_room_receipt_is_stopped_without_reopening_timeout(self):
+        self.async_room()
+        service = self.hub.automations
+
+        def late(room_id, prompt, run_id):
+            self.now += 10
+            self.tick()  # The deadline passes while the legacy dispatcher is still running.
+            return self.dispatch.return_value
+
+        service.room_dispatch = late
+        service.room_cancel = Mock()
+        run_id = self.next_run()
+        self.wait_for(lambda: service.room_cancel.called)
+        service.room_cancel.assert_called_once_with("r-1", run_id, 1)
+        self.finished("timeout")
+        self.assertFalse(service._running or service._draining)
+
+    def test_room_timeout_cancels_once_and_drains_until_callback_or_idle(self):
+        self.async_room()
+        service = self.hub.automations
+        service.room_cancel = Mock(side_effect=RuntimeError("unconfirmed"))
+        run_id = self.next_run()
+        binding = self.wait_for(lambda: service._running[run_id].room)
+        self.now += 10
+        self.tick()
+        self.tick()
+        service.room_cancel.assert_called_once_with("r-1", run_id, binding.room_epoch)
+        self.finished("timeout")
+        self.now += 50
+        with self.assertRaises(AdapterError) as refused:
+            service.submit(AUTO, self.hub.mode_epoch())
+        self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
+        service.finish_room_run(run_id, "ok")
+        self.assertNotIn(run_id, service._draining)
+        self.finished("timeout")
+        self.tick()
+        second = self.runs()[0]["run_id"]
+        self.wait_for(lambda: service._running[second].room)
+        self.now += 10
+        self.tick()
+        self.assertIn(second, service._draining)
+        with self.hub.store.transaction() as db:
+            db.execute("UPDATE rooms SET phase='idle' WHERE id='r-1'")
+        self.tick()
+        self.assertFalse(service._draining)
+
     def test_room_unbound_exception_deadline_and_redacted_notifications(self):
         self.create(timeout_s=10)
         self.hub.automations.room_dispatch = None
@@ -827,12 +1016,13 @@ class AutomationTests(unittest.TestCase):
             release.wait(5)
             done.set()
 
-        self.dispatch.side_effect = hold
-        self.hook(custom(self.now, nonce=NONCE + "late"))
+        self.hub.automations.room_dispatch = hold
+        run = self.hook(custom(self.now, nonce=NONCE + "late"))
         self.assertTrue(entered.wait(3))
         self.now += 10
         self.tick()
         self.finished("timeout")
+        self.assertNotIn(run["run_id"], self.hub.automations._draining)
         release.set()
         self.assertTrue(done.wait(3))
         self.finished("timeout")

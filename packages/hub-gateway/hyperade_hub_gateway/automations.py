@@ -1,8 +1,10 @@
 """Owner-managed automations. Signed input can trigger a rule, never select its target."""
 
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 import hmac
+import inspect
 import json
 import math
 import re
@@ -35,6 +37,7 @@ _CUSTOM = ("X-HyperADE-Signature-V2", "X-HyperADE-Timestamp", "X-HyperADE-Nonce"
 _GITHUB = ("X-Hub-Signature-256", "X-GitHub-Delivery")
 _SIGNATURE = re.compile(r"sha256=[a-f0-9]{64}")
 _PLACEHOLDER = re.compile(r"\{\{(auto_name|event|body_preview)\}\}")
+_MENTION = re.compile(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _DEFAULTS = dict(enabled=False, interval_s=None, webhook_mode=None, allow_tunnel=False,
                  cooldown_s=60, max_concurrent=1, max_runs_per_hour=10, timeout_s=1800)
@@ -63,6 +66,21 @@ class _InvalidThreadTarget(AdapterError):
 def _require_local(target, local_id):
     if target.get("node_id") != local_id:
         raise _InvalidThreadTarget("remote_thread_automation_unsupported")
+
+
+def _workspace(node, workspace):
+    """Preflight known roots; dispatch must also reject an unresolved workspace."""
+    root = node.workspace_path(workspace) if workspace and hasattr(node, "workspace_path") else None
+    if not root or not is_plain_local(root):
+        return None, False
+    with suppress(FileNotFoundError):
+        (root / ".git").lstat()
+        return root, True
+    for parent in root.parents:
+        with suppress(FileNotFoundError):
+            (parent / ".git").lstat()
+            raise _InvalidThreadTarget("git_subdirectory_unsupported")
+    return root, False
 
 
 def _validate(rule, local_id):
@@ -141,6 +159,11 @@ def _verify(rule, key, headers, body, now):
     return nonce, expires
 
 
+def _template_mentions(template: str) -> frozenset[str]:
+    # A placeholder is a boundary, never part of a nickname.
+    return frozenset(_MENTION.findall(_PLACEHOLDER.sub(" ", template).lower()))
+
+
 def _render(rule, body, key):
     values = {"auto_name": rule["name"], "event": rule["trigger_kind"], "body_preview": ""}
     if body and "{{body_preview}}" in rule["prompt_template"]:
@@ -160,30 +183,38 @@ class _Turn:
     start_seq: int
 
 
+@dataclass(frozen=True)
+class _RoomRun:
+    room_id: str
+    room_epoch: int
+    root_id: str
+
+
 @dataclass
 class _Run:
     run_id: str
-    worktree_task_id: str
+    auto_id: str
+    worktree_task_id: str | None
     deadline: float
     task: _Turn | None = None
     projection: tuple[int, int, str] | None = None
+    room: _RoomRun | None = None
+    room_status: str | None = None
 
 
 class Automations:
-    """Bind room_dispatch(room_id, prompt, run_id) to the room runner.
-
-    A successful return acknowledges dispatch. Raise on failure/timeout; no
-    runner output is forwarded to the sender or the notification queue.
-    """
+    """Async room receipts bind a run; only finish_room_run reports its outcome."""
 
     def __init__(self, hub, *, clock=None, room_dispatch=None):
         self.hub = hub
         self.clock = clock or time
         self.room_dispatch = room_dispatch
+        self.room_cancel: Callable[[str, str, int], None] | None = None
         self.path = hub.data / ".hyperade-private" / "automations-secrets.json"
         self.stop_event = Event()
         self._lock = Lock()  # Hold across SQLite commit and file/map finalization, never across dispatch.
-        self._running = {}
+        self._running: dict[str, _Run] = {}
+        self._draining: dict[str, _Run] = {}
 
     def _secrets(self, db):
         keys, unresolved = self._secret_state(db)
@@ -288,8 +319,11 @@ class Automations:
         # A pending revision must differ from its predecessor even with a frozen/backwards clock.
         rule.update(patch, updated_at=max(now, math.nextafter(old["updated_at"], math.inf)) if old else now)
         target = _validate(rule, self.hub.local_id)
-        if rule["target_kind"] == "thread" and target.get("thread_id"):
-            self._thread_target(target)  # May read the Node and project a thread; no store lock here.
+        if rule["target_kind"] == "thread":
+            if target.get("thread_id"):
+                self._thread_target(target)  # May project a thread; no store lock here.
+            else:
+                _workspace(self.hub.local, target["workspace_id"])
         keys = self._change(auto_id, old, rule, supplied)
         return reply(_public(rule, keys), 200 if old else 201)
 
@@ -384,7 +418,8 @@ class Automations:
                 raise _error(429, "cooldown")
             running = db.execute("SELECT count(*) FROM automation_runs WHERE auto_id=? AND status='running'",
                                  (auto_id,)).fetchone()[0]
-            if running >= row["max_concurrent"]:
+            draining = sum(run.auto_id == auto_id for run in self._draining.values())
+            if running + draining >= row["max_concurrent"]:
                 raise _error(429, "max_concurrent")
             recent = db.execute("SELECT count(*) FROM automation_runs WHERE auto_id=? AND started_at>?",
                                 (auto_id, now - 3600)).fetchone()[0]
@@ -392,7 +427,8 @@ class Automations:
                 raise _error(429, "max_runs_per_hour")
 
             run_id = secrets.token_hex(6)
-            run = _Run(run_id, f"auto-{auto_id[:8].lower()}-{run_id}", now + row["timeout_s"])
+            task_id = f"auto-{auto_id[:8].lower()}-{run_id}" if row["target_kind"] == "thread" else None
+            run = _Run(run_id, auto_id, task_id, now + row["timeout_s"])
             db.execute("UPDATE automations SET last_triggered_at=? WHERE id=?", (now, auto_id))
             db.execute("""INSERT INTO automation_runs(run_id,auto_id,worktree_task_id,dedupe_key,started_at)
                           VALUES (?,?,?,?,?)""", (run_id, auto_id, run.worktree_task_id, nonce, now))
@@ -413,8 +449,10 @@ class Automations:
                 target = decode_json(rule["target_json"])
                 if not room:
                     _require_local(target, self.hub.local_id)  # Reject legacy remote rules before acknowledging.
+                    _workspace(self.hub.local, target.get("workspace_id"))
+                mentions = _template_mentions(rule["prompt_template"]) if room else None
                 prompt = _render(rule, body, key)
-                Thread(target=self._execute, args=(run, epoch, target, prompt, dispatch),
+                Thread(target=self._execute, args=(run, epoch, target, prompt, dispatch, mentions),
                        name="hyperade-automation-run", daemon=True).start()
             except _InvalidThreadTarget as exc:
                 self._finish(run, "failed", exc.code)
@@ -453,16 +491,11 @@ class Automations:
             if not workspace and node.app.list_workspaces(adapter):
                 # Never let an adapter silently fall back to a default checkout.
                 raise _error(409, "workspace_required")
-        root, git = None, False
-        if workspace:
-            root = node.workspace_path(workspace) if hasattr(node, "workspace_path") else None
-            if not root or not is_plain_local(root):
-                raise _error(404, "workspace_not_found")
-            with suppress(FileNotFoundError):
-                (root / ".git").lstat()
-                git = True
-            if git and target.get("thread_id"):
-                raise _InvalidThreadTarget("thread_id_incompatible_with_worktree")
+        root, git = _workspace(node, workspace)
+        if workspace and not root:
+            raise _error(404, "workspace_not_found")
+        if git and target.get("thread_id"):
+            raise _InvalidThreadTarget("thread_id_incompatible_with_worktree")
         return node, path, workspace, root, git
 
     def _thread(self, run, epoch, target, prompt):
@@ -508,22 +541,34 @@ class Automations:
                                  (node_id, adapter, request_id)).fetchone()
             if not binding:
                 raise _error(502, "unconfirmed_receipt")
-            run.task = _Turn(binding["task_id"], binding["turn_count"], receipt["thread_id"],
-                             binding["turn_id"], start_seq)
+        self._bind(run, task=_Turn(binding["task_id"], binding["turn_count"], receipt["thread_id"],
+                                   binding["turn_id"], start_seq))
 
-    def _execute(self, run, epoch, target, prompt, room_dispatch):
+    def _execute(self, run, epoch, target, prompt, room_dispatch, mentions):
         try:
             with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
                 self._guard(run)
                 if room_dispatch is None:
                     self._thread(run, epoch, target, prompt)
                     return
-                result = room_dispatch(target["room_id"], prompt, run.run_id)
+                args = (target["room_id"], prompt, run.run_id)
+                try:
+                    inspect.signature(room_dispatch).bind(*args, mentions=mentions)
+                except (TypeError, ValueError):
+                    result = room_dispatch(*args)  # Legacy three-argument dispatcher.
+                else:
+                    result = room_dispatch(*args, mentions=mentions)
                 if isinstance(result, dict) and result.get("status") == "timeout":
                     raise TimeoutError
                 if result is False or isinstance(result, dict) and (
                         result.get("ok") is False or result.get("status") == "failed"):
                     raise _error(502, "dispatch_failed")
+                if isinstance(result, dict) and result.get("async") is True:
+                    if result["room_id"] != target["room_id"] or type(result["room_epoch"]) is not int:
+                        raise _error(502, "invalid_receipt")
+                    self._bind(run, room=_RoomRun(result["room_id"], result["room_epoch"],
+                                                  result.get("root_id") or "run-" + run.run_id))
+                    return
                 self._finish(run, "ok")
         except Exception as exc:
             if not self.hub.closed.is_set():
@@ -531,9 +576,37 @@ class Automations:
                 reason = exc.code if isinstance(exc, _InvalidThreadTarget) else None
                 self._finish(run, "timeout" if timeout else "failed", reason)
 
+    def _bind(self, run, *, task=None, room=None):
+        with self._lock:
+            run.task, run.room = task, room
+            late = self._running.get(run.run_id) is not run
+            status = run.room_status
+        if status:
+            self._finish(run, status)
+        elif late:
+            self._cancel(run)  # Timed out before the receipt. Do not resurrect the run.
+
+    def finish_room_run(self, run_id: str, status: str, summary: str | None = None) -> None:
+        """Only accept terminal state, never runner output. A callback can beat dispatch."""
+        if status not in ("ok", "failed") or self.hub.closed.is_set():
+            return
+        with self._lock:
+            run = self._running.get(run_id) or self._draining.get(run_id)
+            if not run or run.worktree_task_id is not None or run.room_status is not None:
+                return
+            run.room_status = status  # At most one pending result per admitted room run.
+            if run.room is None:
+                return
+            if run_id in self._draining:
+                del self._draining[run_id]  # Already settled as timeout.
+                return
+        self._finish(run, status)
+
     def _finish(self, run, status, reason=None):
         # Never persist adapter output, exceptions, prompts or incoming headers.
         with self._lock:
+            if self._running.get(run.run_id) is not run:
+                return
             with self.hub.store.transaction() as db:
                 now = self.clock()
                 if now >= run.deadline:
@@ -542,7 +615,10 @@ class Automations:
                 changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
                                         WHERE run_id=? AND status='running'""",
                                      (status, now, summary, run.run_id)).rowcount
-            self._running.pop(run.run_id, None)
+            drain = status == "timeout" and (run.task is not None or run.room is not None and not run.room_status)
+            if drain:
+                self._draining[run.run_id] = run
+            del self._running[run.run_id]
         if changed and not self.hub.demo_mode and not self.hub.closed.is_set():
             try:
                 self.hub.notify_store.dispatch_event({
@@ -552,15 +628,63 @@ class Automations:
                 })
             except Exception:
                 pass  # The run is final even if the notification queue is unavailable.
+        if drain:
+            self._cancel(run)
+
+    def _cancel(self, run):
+        # Stop requests can synchronously publish terminal events. Hold neither lock.
+        if run.room:
+            if self.room_cancel is not None:
+                with suppress(Exception):
+                    self.room_cancel(run.room.room_id, run.run_id, run.room.room_epoch)
+            return
+        try:
+            ended = self._stop_thread(run)
+        except AdapterError as exc:
+            ended = exc.status in (404, 409)
+        except Exception:
+            return  # Unknown delivery: keep the slot until the turn ends.
+        if ended:
+            with self._lock:
+                self._draining.pop(run.run_id, None)
+
+    def _stop_thread(self, run):
+        """Return True only if this exact turn is already gone, not just on stop ACK."""
+        with self.hub.store.transaction() as db:
+            row = self._turn_row(db, run)
+        if (not row or row["node_id"] != self.hub.local_id or row["turn_count"] != run.task.turn_count
+                or row["state"] in ("ABORTED", "DONE")):
+            return True
+        tid = quote(row["thread_id"], safe="")
+        path = f"/api/nodes/{row['node_id']}/agents/{row['adapter_id']}/threads/{tid}/stop"
+        node, target = self.hub.route_node("POST", path, "")
+        if node is None or node is not self.hub.local:
+            return True
+        instance = getattr(node.app if isinstance(node, EmbeddedNode) else node, "instance_id", None)
+        if instance and row["node_instance_id"] and instance != row["node_instance_id"]:
+            return True
+        if row["turn_seq"] is None:
+            return False  # A legacy receipt cannot safely stop a recycled thread.
+        raw = encode_json({"expected_turn_seq": row["turn_seq"]})
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        status, _, data = node.request("POST", target, headers, raw)
+        if not 200 <= status < 300:
+            return status in (404, 409)
+        result = object_body(data)
+        return result.get("running") is False or result.get("status") in (
+            "completed", "failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
 
     def reconcile_stale_runs(self):
-        with self.hub.store.transaction() as db:
-            db.execute("""UPDATE automation_runs SET status='failed', finished_at=?, summary='hub_restarted'
-                          WHERE status='running'""", (self.clock(),))
+        with self._lock:
+            with self.hub.store.transaction() as db:
+                db.execute("""UPDATE automation_runs SET status='failed', finished_at=?, summary='hub_restarted'
+                              WHERE status='running'""", (self.clock(),))
+            self._running.clear()
+            self._draining.clear()
 
     def observe_turn(self, key, *, replacing=False):
         """Gateway holds its publication lock. Snapshot the committed task, not the raw event."""
-        if not self._running or key[0] != self.hub.local_id:
+        if not (self._running or self._draining) or key[0] != self.hub.local_id:
             return
         with suppress(sqlite3.Error), self._lock, self.hub.store.transaction() as db:
             row = db.execute("""SELECT t.id, t.turn_count, t.state, r.request_id FROM tasks t
@@ -569,18 +693,24 @@ class Automations:
                                 WHERE t.node_id=? AND t.adapter_id=? AND (t.thread_id=? OR tr.initial_thread_id=?)
                                   AND t.revoked=0 AND r.request_id LIKE 'automation-%'""", (*key, key[2])).fetchone()
             if row and (replacing or row["state"] in ("ABORTED", "DONE")):
-                run = self._running.get(row["request_id"].removeprefix("automation-"))
+                run_id = row["request_id"].removeprefix("automation-")
+                run = self._running.get(run_id) or self._draining.get(run_id)
                 if run:
                     run.projection = (row["id"], row["turn_count"], row["state"])
 
     @staticmethod
-    def _turn_status(db, run):
+    def _turn_row(db, run):
         turn = run.task
-        row = db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.state, t.turn_count,
-                                   r.turn_id, r.node_instance_id, r.turn_seq, r.request_id
-                            FROM tasks t JOIN task_receipts r ON r.task_id=t.id
-                            WHERE t.id=? AND r.turn_count=? AND t.revoked=0 AND r.request_id=?""",
-                         (turn.task_id, turn.turn_count, "automation-" + run.run_id)).fetchone()
+        return db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.state, t.turn_count,
+                                    r.turn_id, r.node_instance_id, r.turn_seq, r.request_id
+                             FROM tasks t JOIN task_receipts r ON r.task_id=t.id
+                             WHERE t.id=? AND r.turn_count=? AND t.revoked=0 AND r.request_id=?""",
+                          (turn.task_id, turn.turn_count, "automation-" + run.run_id)).fetchone()
+
+    @classmethod
+    def _turn_status(cls, db, run):
+        turn = run.task
+        row = cls._turn_row(db, run)
         if not row:
             return "failed"
         advanced = row["turn_count"] != turn.turn_count
@@ -640,6 +770,12 @@ class Automations:
             return "failed" if failed else "ok"
         return "failed"
 
+    @staticmethod
+    def _room_inactive(db, room, *, draining=False):
+        row = db.execute("SELECT status, epoch, phase FROM rooms WHERE id=?", (room.room_id,)).fetchone()
+        return (not row or row["status"] != "active" or row["epoch"] != room.room_epoch
+                or draining and row["phase"] == "idle")
+
     def tick(self, epoch=None):
         if epoch is None:
             epoch = self.hub.mode_epoch()
@@ -652,6 +788,12 @@ class Automations:
                         finished.append((run, "timeout"))
                     elif run.task and (status := self._turn_status(db, run)):
                         finished.append((run, status))
+                    elif run.room and (run.room_status or self._room_inactive(db, run.room)):
+                        finished.append((run, run.room_status or "failed"))
+                for run_id, run in list(self._draining.items()):
+                    if (run.task and self._turn_status(db, run) is not None
+                            or run.room and self._room_inactive(db, run.room, draining=True)):
+                        del self._draining[run_id]
                 due = db.execute("""SELECT id FROM automations WHERE enabled=1 AND trigger_kind='interval'
                                     AND coalesce(last_triggered_at, created_at)+interval_s <= ?""", (now,)).fetchall()
             for run, status in finished:
