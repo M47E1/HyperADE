@@ -1,7 +1,7 @@
 """Lock boundary tests. Pause one operation, never infer progress from a sleep."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -15,7 +15,9 @@ from unittest.mock import Mock, patch
 from hyperade_adapter_base import AdapterError
 from hyperade_hub_gateway import automations, ephemeral, notify
 from hyperade_hub_gateway.approvals import ExternalApprovalStore
-from hyperade_hub_gateway.remote import PREFIX, CursorReset, _Connection
+from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.local import UnavailableNode
+from hyperade_hub_gateway.remote import PREFIX, CursorReset, _Connection, reply
 from hyperade_loopback_auth.fs import read_private
 from hyperade_mesh_auth import HEADER_NONCE, HEADER_SESSION_ID, aead, sign_session_request
 from hyperade_state_store import StateStore
@@ -429,6 +431,43 @@ class ConfigTests(unittest.TestCase):
         backup, = self.root.glob(".notify-recovery-*.token")
         self.assertEqual(backup.read_bytes(), before)
 
+    def test_notify_rollback_preserves_same_inode_rewrite_during_claim(self):
+        service = self.notifications()
+        path = self.root / "notify.json"
+        before = path.read_bytes()
+
+        def simulate_posix(directory, _name, stream):
+            # Windows pins the file. Release it and map POSIX dir_fd operations to a real test slot.
+            version = notify._file_version(os.fstat(stream.fileno()))
+            stream.close()
+            slot = self.root / "claimed"
+            with patch.object(notify, "os") as fs:
+                fs.rename.side_effect = lambda *a, **kw: path.rename(slot)
+                fs.lstat.side_effect = lambda *a, **kw: slot.lstat()
+                fs.link.side_effect = lambda *a, **kw: os.link(slot, path)
+                fs.unlink.side_effect = lambda *a, **kw: slot.unlink()
+                notify._delete_posix(directory.fd, version)
+
+        emulate = patch.object(notify.Directory, "delete_open", simulate_posix) if os.name == "nt" else nullcontext()
+        with self.reject_commit(), emulate:
+            with blocked(notify, "_delete_posix") as claiming:
+                failed = self.pool.submit(service.update, {"enabled": False})
+                self.assertTrue(claiming.wait(2))
+                info = path.stat()
+                rewritten = b'{"min_interval":19}'.ljust(info.st_size)
+                path.write_bytes(rewritten)
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+                changed = path.stat()
+                self.assertTrue(os.path.samestat(info, changed))
+                self.assertEqual(changed.st_size, info.st_size)
+                self.assertNotEqual(changed.st_mtime_ns, info.st_mtime_ns)
+            with self.assertRaises(AdapterError) as error:
+                failed.result(2)
+        self.assertEqual(error.exception.code, "notify_recovery_required")
+        self.assertEqual(path.read_bytes(), rewritten)
+        backup, = self.root.glob(".notify-recovery-*.token")
+        self.assertEqual(backup.read_bytes(), before)
+
     def test_first_notify_rollback_never_deletes_a_replacement(self):
         service = notify.NotifyStore(self.root)
         self.addCleanup(service.close)
@@ -437,7 +476,8 @@ class ConfigTests(unittest.TestCase):
         newer = self.root / "other.token"
         newer.write_bytes(b'{"min_interval":19}')
         with self.reject_commit():
-            with blocked(notify.Directory, "delete_open") as deleting:
+            claim = blocked(notify.Directory, "delete_open") if os.name == "nt" else blocked(notify, "_delete_posix")
+            with claim as deleting:
                 failed = self.pool.submit(service.update, {"events": []})
                 self.assertTrue(deleting.wait(2))
                 if os.name == "nt":  # The checked handle pins the name through deletion.
@@ -512,6 +552,41 @@ class ConfigTests(unittest.TestCase):
 
 
 class RemoteTests(TransportFixture):
+    def test_remote_execution_receipt_prevents_approval_retry(self):
+        client = self.client(adapters=["codex"])
+        client.adapters = {"codex": {}}
+        with patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError):
+            hub = Gateway(data_dir=self.root / "hub", local_node=UnavailableNode())
+        self.stack.callback(hub.close)
+        hub.remote["desk"] = client
+        for flag in ("executed", "action_completed"):
+            item = hub.record_decision(source="adapter", kind="approval", node_id="desk", adapter_id="codex",
+                                       thread_id="t", request_id=flag)
+            # Only the node's business response is injected; use the real signed HTTP path.
+            conflict = reply({"error": "conflict", flag: True}, 409)
+            with self.subTest(flag=flag), patch("hyperade_node_agent.server.dispatch", return_value=conflict) as send:
+                status, _, raw = hub.resolve_decision(item["id"], "accept")
+                result = json.loads(raw)
+                self.assertEqual((status, result["error"], result["status"]),
+                                 (503, "needs_reconcile", "needs_reconcile"))
+                self.assertTrue(result["action_completed"])
+                self.assertFalse(result["projection_confirmed"])
+                again = json.loads(hub.resolve_decision(item["id"], "accept")[2])
+                self.assertTrue(again["already_settled"])
+                self.assertEqual(again["status"], "needs_reconcile")
+                send.assert_called_once()
+
+    def test_remote_error_filters_non_boolean_execution_flags(self):
+        client = self.client()
+        target = PREFIX + "/agents/codex/threads/t/approve"
+        for body, expected in (
+            ({"error": "conflict", "executed": "yes", "action_completed": 1}, {"error": "conflict"}),
+            ({"error": "private_code", "executed": False, "action_completed": True},
+             {"error": "node_request_failed", "executed": False, "action_completed": True}),
+        ):
+            with patch("hyperade_node_agent.server.dispatch", return_value=reply(dict(body, detail="private"), 409)):
+                self.assertEqual(self.post(client, target, {}, 409), expected)
+
     def test_handshake_failure_is_shared_then_retried(self):
         client = self.client()
         with ThreadPoolExecutor(2) as pool:

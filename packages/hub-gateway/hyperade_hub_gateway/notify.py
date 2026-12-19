@@ -169,13 +169,41 @@ def _save(directory, temp):
         raise OSError("Notification preferences changed during publication")
 
 
+def _delete_posix(parent, version):
+    # A writer can change the same inode after open_read. Recheck the full
+    # published version on the entry actually moved into our private directory.
+    slot = ".notify-claim-" + secrets.token_hex(12)
+    os.mkdir(slot, 0o700, dir_fd=parent)
+    try:
+        private = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            os.rename(_FILENAME, "file", src_dir_fd=parent, dst_dir_fd=private)
+            try:
+                moved = os.lstat("file", dir_fd=private)
+                if moved.st_nlink != 1 or _file_version(moved) != version:
+                    raise OSError("Notification preferences changed during rollback")
+                os.unlink("file", dir_fd=private)
+            except OSError:
+                os.link("file", _FILENAME, src_dir_fd=private, dst_dir_fd=parent, follow_symlinks=False)
+                os.unlink("file", dir_fd=private)
+                raise
+        finally:
+            os.close(private)
+    finally:
+        with suppress(OSError):  # Keep the claimed file if the public name was reclaimed.
+            os.rmdir(slot, dir_fd=parent)
+
+
 def _rollback(directory, temp, previous):
     # Delete only the verified handle (Windows) or its claimed entry (POSIX).
     with directory.open_read(_FILENAME, delete=True) as stream:
         info = os.fstat(stream.fileno())
         if not info.st_ino or _file_version(info) != temp.version:
             raise OSError("Notification preferences no longer owned by this writer")
-        directory.delete_open(_FILENAME, stream)
+        if os.name == "nt":
+            directory.delete_open(_FILENAME, stream)
+        else:
+            _delete_posix(directory.fd, temp.version)
 
     # A competing writer may already have reclaimed the name. Never replace it.
     directory.same_location()

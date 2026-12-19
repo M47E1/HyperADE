@@ -465,41 +465,46 @@ class RemoteNode:
             if not 200 <= response.status < 300:
                 raw = _bounded(response, JSON_LIMIT)
                 status = response.status if 400 <= response.status <= 599 else 502
-                error = "node_request_failed"
-                hint = None
+                safe = {"error": "node_request_failed"}
                 if _media(response) == JSON:
                     try:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
-                        if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
-                            error = value["error"]
+                        if not isinstance(value, dict):
+                            return reply(safe, status)
+                        for key in ("executed", "action_completed"):
+                            if type(value.get(key)) is bool:
+                                safe[key] = value[key]
+                        error = value.get("error")
+                        if error in _PUBLIC_ERRORS:
+                            safe["error"] = error
                             if (method == "POST" and status == 404 and error == "not_found"
                                     and re.fullmatch(PREFIX + r"/agents/[^/]+/turns", target)
                                     and (value.get("session_missing") is True
                                          or missing_session_message(value.get("message")))):
-                                return reply({"error": error, "session_missing": True}, status)
+                                return reply(dict(safe, session_missing=True), status)
                             seq = value.get("pre_restore_seq")
                             if method == "POST" and target.endswith("/restore") and type(seq) is int and seq > 0:
-                                return reply({"error": error, "pre_restore_seq": seq}, status)
+                                return reply(dict(safe, pre_restore_seq=seq), status)
                             if method == "POST" and status == 409 and target.endswith("/git/merge") and error == "merge_conflict":
                                 paths = value.get("conflicts")
                                 if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:100]):
-                                    return reply({"error": error, "conflicts": paths[:100]}, status)
+                                    return reply(dict(safe, conflicts=paths[:100]), status)
                             if method == "POST" and target.endswith("/git/discard") and error == "checkpoint_conflict":
                                 oid = value.get("checkpoint_id")
                                 if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid):
-                                    return reply({"error": error, "checkpoint_id": oid}, status)
+                                    return reply(dict(safe, checkpoint_id=oid), status)
                             if ((error == "dirty_worktree" and method == "DELETE"
                                  or error == "source_worktree_dirty" and method == "POST" and target.endswith("/git/merge"))
                                     and status == 409):
                                 paths = value.get("dirty_paths")
                                 if isinstance(paths, list) and all(isinstance(p, str) for p in paths[:50]):
-                                    return reply({"error": error, "dirty_paths": paths[:50]}, status)
+                                    return reply(dict(safe, dirty_paths=paths[:50]), status)
                             if error == "acp_probe_failed":
-                                hint = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
-                                        "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
+                                safe["message"] = ("ACP 尚未登录，请先在目标节点登录" if value.get("message") ==
+                                                   "ACP 尚未登录，请先在目标节点登录" else "ACP 握手失败或超时")
                     except ValueError:
                         pass
-                return reply({"error": error, **({"message": hint} if hint else {})}, status)
+                return reply(safe, status)
             if _media(response) != JSON:
                 raise ValueError("Expected node JSON")
             prepare = method == "POST" and target == PREFIX + "/handoff/prepare"
