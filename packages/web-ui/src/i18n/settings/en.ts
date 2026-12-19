@@ -236,6 +236,7 @@ export default {
   "extCatBy": "by {author}",
   "extCfgTitle": "Configure · {name}",
   "extCfgLoading": "Loading configuration…",
+  "extCfgConflict": "The configuration changed elsewhere. Nothing was saved. Reload to review the latest settings; this will replace your draft.",
   "extCfgSave": "Save",
   "extCfgSaving": "Saving…",
   "extCfgSaved": "Saved configuration for {name}.",

@@ -467,7 +467,17 @@ def _migrate(db):
 
 
 def _configure_search(db):
-    # Persist negative evidence with the index, independent of FTS availability and transport registries.
+    # Keep ownership and quarantine with the index, even on SQLite builds without FTS.
+    # Freeze only pre-binding indexes. An empty upgrade table is a permanent completion
+    # marker, including on fresh stores and stores that already have DB-bound owners.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ssh_search_upgrade'").fetchone():
+        db.execute("CREATE TABLE ssh_search_upgrade (node_id TEXT PRIMARY KEY NOT NULL)")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='ssh_search_owners'").fetchone():
+            db.execute("""INSERT INTO ssh_search_upgrade
+                          SELECT node_id FROM search_threads
+                          UNION SELECT node_id FROM search_workspaces WHERE node_id IS NOT NULL""")
+    db.execute("""CREATE TABLE IF NOT EXISTS ssh_search_owners (
+                  node_id TEXT PRIMARY KEY NOT NULL, registration_id TEXT NOT NULL, stamp TEXT NOT NULL)""")
     db.execute("CREATE TABLE IF NOT EXISTS search_quarantine (node_id TEXT PRIMARY KEY NOT NULL)")
     db.execute("""CREATE TABLE IF NOT EXISTS ssh_search_retirements (
                   node_id TEXT PRIMARY KEY NOT NULL REFERENCES search_quarantine(node_id) ON DELETE CASCADE)""")

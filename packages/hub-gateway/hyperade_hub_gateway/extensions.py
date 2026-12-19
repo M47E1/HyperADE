@@ -216,6 +216,16 @@ def _service_origins(manifest, normal):
     return origins
 
 
+def _config_revision(ext_id, manifest, normal, expected=None):
+    # The normal document includes the paired generation, even for secret-only changes.
+    # Include schema/defaults and legacy settings without reading or hashing credentials.
+    snapshot = [ext_id, manifest.get("version"), manifest.get("config_schema", []), normal]
+    revision = sha256(encode_json(snapshot)).hexdigest()
+    if expected is not None and expected != revision:
+        raise AdapterError(409, "config_changed", "Configuration changed. Reload and review before saving.")
+    return revision
+
+
 def _normal_patch(fields, previous, values, *, preflight=False):
     if not isinstance(values, dict) or values.keys() - fields.keys():
         raise ValueError("Unknown configuration key")
@@ -611,29 +621,39 @@ class ExtensionStateStore:
             return self._merged(manifest, *map(_read_private_object, self._config_paths(ext_id)))
 
     def public_config(self, ext_id, manifest):
-        values = self.get_config(ext_id, manifest)
+        with self._lock:
+            normal, secrets = map(_read_private_object, self._config_paths(ext_id))
+            values = self._merged(manifest, normal, secrets)
         schema = deepcopy(manifest.get("config_schema", []))
         for field in schema:
             if field["type"] == "secret":
                 key = field["key"]
                 values[key] = {"configured": bool(values.get(key))}
-        return {"values": values, "schema": schema}
+        return {"values": values, "schema": schema, "revision": _config_revision(ext_id, manifest, normal)}
 
-    def preflight_config(self, ext_id, manifest, values):
-        """Compare the actual save overlay without reading secrets or returning addresses or hashes."""
+    def preflight_config(self, ext_id, manifest, values, *, revision=None):
+        """Compare the actual save overlay without reading secrets or returning service addresses."""
         fields = {f["key"]: f for f in manifest.get("config_schema", [])}
         with self._lock:
             previous = _read_private_object(self._config_paths(ext_id)[0])
+        if revision is not None:
+            _config_revision(ext_id, manifest, previous, revision)
         normal, invalid = _normal_patch(fields, previous, values, preflight=True)
         origins = _service_origins(manifest, normal)
-        return {"origin_changed": not invalid and origins != _service_origins(manifest, previous),
-                "origin_status": {key: origin[0] for key, origin in origins.items()} | invalid}
+        result = {"origin_changed": not invalid and origins != _service_origins(manifest, previous),
+                  "origin_status": {key: origin[0] for key, origin in origins.items()} | invalid}
+        if revision is not None:
+            result["revision"] = revision
+        return result
 
-    def save_config(self, ext_id, manifest, values):
+    def save_config(self, ext_id, manifest, values, *, revision=None):
         fields = {f["key"]: f for f in manifest.get("config_schema", [])}
         with self.lock(), self._lock:
             config_path, secret_path = self._config_paths(ext_id)
-            old_normal, old_secrets = _read_private_object(config_path), _read_private_object(secret_path)
+            old_normal = _read_private_object(config_path)
+            if revision is not None:
+                _config_revision(ext_id, manifest, old_normal, revision)
+            old_secrets = _read_private_object(secret_path)
             normal, _ = _normal_patch(fields, old_normal, values)
             previous_origins = _service_origins(manifest, old_normal)
             matched = _secrets_match(manifest, old_normal, old_secrets, previous_origins)
@@ -949,9 +969,15 @@ class _LoadPolicy:
         if values is None:
             return self.store.public_config(ext_id, manifest)
         # Leading underscores are forbidden in manifest keys, so existing flat patches stay unambiguous.
+        revision = None
+        if isinstance(values, dict) and "_revision" in values:
+            values = values.copy()
+            revision = values.pop("_revision")
+            if not isinstance(revision, str) or not _SHA256_RE.fullmatch(revision):
+                raise ValueError("Invalid config revision")
         if isinstance(values, dict) and values.keys() == {"_preflight"}:
-            return self.store.preflight_config(ext_id, manifest, values["_preflight"])
-        return self.store.save_config(ext_id, manifest, values)
+            return self.store.preflight_config(ext_id, manifest, values["_preflight"], revision=revision)
+        return self.store.save_config(ext_id, manifest, values, revision=revision)
 
     def toggle(self, ext_id, payload, reload):
         path, _ = self.lookup(ext_id)

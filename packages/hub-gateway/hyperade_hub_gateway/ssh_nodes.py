@@ -12,7 +12,7 @@ import socket
 import sqlite3
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
@@ -585,6 +585,7 @@ class _Link:
     interpreter: _Interpreter | None = None
     failed_sha: str | None = None
     rollback_attempts: set[str] = field(default_factory=set)
+    reused_orphan: bool = False
 
 
 class SshNodeManager:
@@ -642,25 +643,20 @@ class SshNodeManager:
                     spec["host"], spec["port"], spec.get("user")]
         return hashlib.sha256(encode_json(identity)).hexdigest()
 
-    def _claim_search(self, spec):
-        if self.hub.store is None or spec.get("pending_removal"):
-            return False
+    def _claim_search(self, db, spec, owners):
         node_id, reg = spec["id"], spec["registration_id"]
+        if spec.get("pending_removal") or node_id in self.hub._unowned_search_ids:
+            return
         stamp = self._search_stamp(spec)
-        if not stamp or node_id in self.hub._unowned_search_ids or self._search_owners.get(node_id) == stamp:
-            return False
-        # Under the Hub lock, before publishing the connection. Never adopt existing projections.
-        with self.hub.store.transaction() as db:
-            if db.execute("""
-                    SELECT 1 FROM node_generations WHERE node_id=?1
-                    UNION ALL SELECT 1 FROM search_threads WHERE node_id=?1
-                    UNION ALL SELECT 1 FROM search_workspaces WHERE node_id=?1
-                    UNION ALL SELECT 1 FROM events WHERE node_id=?1 AND node_generation<>?2
-                    UNION ALL SELECT 1 FROM tasks WHERE node_id=?1 AND revoked=0 AND node_generation<>?2
-                    LIMIT 1""", (node_id, reg)).fetchone():
-                return False
-        self._search_owners[node_id] = stamp
-        return True
+        # Repair a missing stamp from the exact live binding, never a conflicting stamp.
+        if stamp and owners.get(node_id, stamp) == stamp and (
+                search.owns_ssh(db, node_id, reg, stamp) or search.claim_ssh(db, node_id, reg, stamp)):
+            owners[node_id] = stamp
+            return
+        # Refuse even the first write; only existing rows need durable quarantine.
+        self.hub._unowned_search_ids.add(node_id)
+        if search.has_index(db, node_id):
+            search.quarantine_nodes(db, (node_id,))
 
     def snapshot_ownership(self):
         """Snapshot SSH generations and independently verified, generation-less search owners."""
@@ -673,7 +669,7 @@ class SshNodeManager:
         if registry is None:
             registrations.update(dict.fromkeys(self._reserved_failed_ids))
             registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
-        verified, active_legacy = set(), set()
+        candidates, active_legacy = {}, set()
         try:
             nodes, owners = self._read_registry() if registry is None else registry
             invalid = self._load_error
@@ -689,19 +685,30 @@ class SshNodeManager:
                     invalid = True
                 seen.add(node_id)
                 registrations[node_id] = spec.get("registration_id")
-                if node_id not in owners and not spec.get("pending_removal"):
+                if node_id not in owners:
+                    if spec.get("pending_removal"):
+                        continue
                     active_legacy.add(node_id)
-                if node_id in owners and registrations[node_id] and self.hub.store is not None:
+                if registrations[node_id] and self.hub.store is not None:
                     stamp = self._search_stamp(spec)
-                    if stamp is None:
+                    if stamp is None and node_id in owners:
                         invalid = True
-                    elif owners[node_id] == stamp:
-                        verified.add(node_id)
+                    elif stamp and owners.get(node_id, stamp) == stamp:
+                        candidates[node_id] = stamp
         except FileNotFoundError:
             # No file is normal for Mesh-only hubs, but is not a verified empty owner list.
             return registrations, None, set(), self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
             return registrations, set(), set(), True
+        verified = set()
+        if not invalid and self.hub.store is not None:
+            mesh = {row["id"] for row in self.hub.registry["nodes"]}
+            with self.hub.store.transaction() as db:
+                # A missing file stamp may match an existing binding but cannot create one on upgrade.
+                stamped = (candidates.keys() & owners.keys()) - mesh - {self.hub.local_id}
+                search.migrate_ssh_owners(db, ((node, registrations[node], owners[node]) for node in stamped))
+                verified = {node for node, stamp in candidates.items()
+                            if search.owns_ssh(db, node, registrations[node], stamp)}
         return registrations, verified, active_legacy, invalid
 
     def __contains__(self, node_id):
@@ -709,7 +716,8 @@ class SshNodeManager:
 
     def generation(self, node_id):
         link = self._links.get(node_id)
-        if link is None or link.spec.get("pending_removal"):
+        stop = getattr(link, "stop", None)
+        if link is None or (stop is not None and stop.is_set()) or link.spec.get("pending_removal"):
             return None
         return link.spec.get("registration_id", "")
 
@@ -735,6 +743,10 @@ class SshNodeManager:
                 or self.hub.ephemeral.get(node_id) is not None):
             raise _error("node_id_already_registered", 409)
         link = self._links[node_id] = _Link(spec, saved)
+        # Only an explicit new connection while the registry was missing can retire
+        # its isolated orphan on removal. Never infer this intent from a restored row.
+        link.reused_orphan = (not saved and self.hub._ssh_snapshot_incomplete
+                              and node_id in self.hub._unowned_search_ids)
         return link
 
     def _reserve_restore(self, spec):
@@ -745,36 +757,53 @@ class SshNodeManager:
         finally:
             self._reserved_failed_ids = prior
 
+    def _foreign_owner(self, db, node_id, reg, link):
+        owner = search.ssh_owner(db, node_id)
+        if not owner or owner[0] != reg:
+            return owner
+        if link and (owner[1] != self._search_owners.get(node_id) or owner[1] != self._search_stamp(link.spec)):
+            return owner
+
     def _purge_revoked(self, node_id, reg):
         self._check_mesh_recovery(node_id)
-        self.hub.log.purge_node(node_id)
-        self.hub.log.purge_projections(node_id)
-        self.hub._drop_pending_reconciliation(node_id)
-        self.hub.purge_handoff_origins(node_id)
-        self.hub.purge_node_instance(node_id)
-        if self.hub.store is not None:
+        if self.hub.store is None:
+            self.hub._scrub_node_memory(node_id)
+            return
+        link = self._links.get(node_id)
+        scrub = False
+        try:
             with self.hub.store.transaction() as db:
+                other = self._foreign_owner(db, node_id, reg, link)
+                guarded = node_id in self.hub._unowned_search_ids
+                if link and link.saved and guarded and (not other or link.reused_orphan) and search.has_index(db, node_id):
+                    search.quarantine_nodes(db, (node_id,))
+                    db.execute("INSERT OR IGNORE INTO ssh_search_retirements(node_id) VALUES (?)", (node_id,))
+                if other:
+                    # A stale backup can remove its own registration, never node-wide state.
+                    if other[0] != reg:
+                        tasks.revoke_node(db, node_id, reg, include_legacy=False)
+                    return
+                scrub = True
+                search.purge_nodes(db, {node_id}, reg)
                 tasks.revoke_node(db, node_id, reg)
+                # A refused first write is guarded only for this registration, not the next one.
+                empty_guard = guarded and not search.has_index(db, node_id) and not db.execute(
+                    "SELECT 1 FROM search_quarantine WHERE node_id=?", (node_id,)).fetchone()
+                if empty_guard:
+                    db.execute("DELETE FROM ssh_search_owners WHERE node_id=? AND registration_id=?", (node_id, reg))
                 events.purge_node(db, node_id)
                 cancelled_room = rooms.revoke_node(db, node_id)
                 cancelled_inbox = inbox.cancel_node(db, node_id)
-                # The revocation and this marker commit together. It takes effect only once
-                # the SSH registry also drops the saved entry; it never grants index ownership.
-                link = self._links.get(node_id)
-                if link and link.saved and link.spec.get("pending_removal"):
-                    # An ID reused while the original registry was missing had only a memory
-                    # guard. Explicit removal now makes that isolation durable.
-                    if node_id in self.hub._unowned_search_ids:
-                        search.quarantine_nodes(db, (node_id,))
-                    db.execute("""INSERT OR IGNORE INTO ssh_search_retirements(node_id)
-                                  SELECT node_id FROM search_quarantine WHERE node_id=?""", (node_id,))
-            inbox_service.discard_decision_handlers(self.hub, cancelled_room)
-            self.hub.log.purge_node(node_id)
-            if node_id not in self.hub._unowned_search_ids:
-                search.update(self.hub.store, search.purge_nodes, {node_id})
-            self.hub.log.reset(self.hub.store)
-            if cancelled_inbox or cancelled_room:
-                inbox_service.broadcast_inbox_updated(self.hub)
+        finally:
+            # Never take the EventLog lock under the store lock, including on retry.
+            if scrub:
+                self.hub._scrub_node_memory(node_id)
+        if empty_guard:
+            self.hub._unowned_search_ids.discard(node_id)
+        inbox_service.discard_decision_handlers(self.hub, cancelled_room)
+        self.hub.log.reset(self.hub.store)
+        if cancelled_inbox or cancelled_room:
+            inbox_service.broadcast_inbox_updated(self.hub)
 
     def restore(self):
         with self.hub.lock, self.hub.ephemeral.cv:
@@ -806,8 +835,6 @@ class SshNodeManager:
                         spec["registration_id"] = secrets.token_hex(16)
                         backfilled = True
                     self._reserve_restore(spec)
-                    if self._claim_search(spec):
-                        backfilled = True
             except FileNotFoundError:
                 self._reserved_failed_ids.clear()
                 self._search_owners.clear()
@@ -818,30 +845,30 @@ class SshNodeManager:
                 self._links.clear()
                 self._load_error = True
                 return
-            if backfilled:
-                try:
-                    self._save()
-                except (OSError, AdapterError):
-                    # Never bind tasks or launch nodes with an unpersisted registration or ownership claim.
-                    self._reserved_failed_ids.update(seen_ids | set(self._links))
-                    self._links.clear()
-                    self._load_error = True
-                    return
-            # Always idempotently bind legacy empty-generation rows even if registration_id was saved earlier.
-            if self.hub.store is not None:
-                active = [(link.spec["id"], link.spec["registration_id"])
-                          for link in self._links.values() if not link.spec.get("pending_removal")]
-                if active:
-                    try:
-                        with self.hub.store.transaction() as db:
-                            for node_id, reg in active:
+            active = [link for link in self._links.values() if not link.spec.get("pending_removal")]
+            store = self.hub.store if active else None
+            try:
+                # Publish the whole registry before committing any new reservation. A failed
+                # write rolls back the batch; a file-only clean claim can be retried on boot.
+                with store.transaction() if store is not None else nullcontext() as db:
+                    owners = self._search_owners.copy()
+                    if db is not None:
+                        for link in active:
+                            self._claim_search(db, link.spec, owners)
+                    if backfilled or owners != self._search_owners:
+                        self._save(owners=owners)
+                    if db is not None:
+                        for link in active:
+                            node_id, reg = link.spec["id"], link.spec["registration_id"]
+                            if search.ssh_revoked(db, node_id, reg) or self._foreign_owner(db, node_id, reg, link):
+                                link.stop.set()  # Removable, but never launch it or bind legacy tasks.
+                            else:
                                 tasks.bind_node_generation(db, node_id, reg)
-                    except sqlite3.Error:
-                        # Fail closed so nodes cannot start while legacy rows remain unbound; retryable via restore().
-                        self._reserved_failed_ids.update(seen_ids | set(self._links))
-                        self._links.clear()
-                        self._load_error = True
-                        return
+            except (OSError, AdapterError, sqlite3.Error):
+                self._reserved_failed_ids.update(seen_ids | set(self._links))
+                self._links.clear()
+                self._load_error = True
+                return
             self._reserved_failed_ids.clear()
             for node_id, link in list(self._links.items()):
                 if link.spec.get("pending_removal"):
@@ -852,22 +879,26 @@ class SshNodeManager:
                         del self._links[node_id]
                     except (sqlite3.Error, OSError, AdapterError):
                         pass  # Keep reserved until remove() succeeds.
-                else:
+                elif not link.stop.is_set():
                     self._start(link)
 
-    def _save(self, *, adding=None, removing=None):
-        if adding is not None and not adding.saved:
-            self._claim_search(adding.spec)
+    def _save(self, *, adding=None, removing=None, owners=None):
         nodes = self._deferred + [link.spec for link in self._links.values()
                                   if link is not removing and (link.saved or link is adding)]
-        registry = {"schema": 1, "nodes": nodes}
-        owners = {row["id"]: self._search_owners[row["id"]] for row in nodes if row["id"] in self._search_owners}
-        if owners:
-            registry["search_owners"] = owners
-        data = encode_json(registry)
-        if len(data) > 1 << 20:
-            raise _error("ssh_registry_full", 409)
-        write_private(self.path, data)
+        source = self._search_owners if owners is None else owners
+        owners = {row["id"]: source[row["id"]] for row in nodes if row["id"] in source}
+        # Restore already holds the store transaction; only a new connection needs one here.
+        store = self.hub.store if adding is not None and not adding.saved else None
+        with store.transaction() if store is not None else nullcontext() as db:
+            if db is not None:
+                self._claim_search(db, adding.spec, owners)
+            registry = {"schema": 1, "nodes": nodes}
+            if owners:
+                registry["search_owners"] = owners
+            data = encode_json(registry)
+            if len(data) > 1 << 20:
+                raise _error("ssh_registry_full", 409)
+            write_private(self.path, data)
         self._search_owners = owners
 
     def rows(self):
@@ -1392,7 +1423,7 @@ class SshNodeManager:
                 old.agent.expires = monotonic() + _GRACE
             link = self._links[node_id] = _Link(
                 old.spec, True, agent=old.agent, interpreter=old.interpreter,
-                failed_sha=old.failed_sha, rollback_attempts=old.rollback_attempts)
+                failed_sha=old.failed_sha, rollback_attempts=old.rollback_attempts, reused_orphan=old.reused_orphan)
             self._start(link)
         return self._result(link)
 
@@ -1411,15 +1442,7 @@ class SshNodeManager:
                 link.spec["pending_removal"] = True
                 if was_saved:
                     self._save()
-                try:
-                    self._purge_revoked(node_id, reg)
-                except BaseException:
-                    self.hub.log.purge_node(node_id)
-                    self.hub.log.purge_projections(node_id)
-                    self.hub._drop_pending_reconciliation(node_id)
-                    self.hub.purge_handoff_origins(node_id)
-                    self.hub.purge_node_instance(node_id)
-                    raise
+                self._purge_revoked(node_id, reg)
                 if was_saved:
                     self._save(removing=link)
                     link.saved = False

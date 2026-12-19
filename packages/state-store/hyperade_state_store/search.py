@@ -81,18 +81,90 @@ def index_workspaces(db, node, adapter, workspaces, version=0):
                 _header(db, row["id"], row["title"], key[2], name, version)
 
 
+def has_index(db, node):
+    return db.execute("""SELECT 1 FROM search_threads WHERE node_id=?1
+                         UNION ALL SELECT 1 FROM search_workspaces WHERE node_id=?1 LIMIT 1""",
+                      (node,)).fetchone() is not None
+
+
+def ssh_owner(db, node):
+    """A live reservation protects the registration even before its first index write."""
+    row = db.execute("""SELECT registration_id, stamp FROM ssh_search_owners o WHERE node_id=?1
+                        AND NOT EXISTS (SELECT 1 FROM revoked_generations
+                                        WHERE node_id=?1 AND node_generation=o.registration_id)
+                        AND NOT EXISTS (SELECT 1 FROM ssh_search_retirements WHERE node_id=?1)""",
+                     (node,)).fetchone()
+    return tuple(row) if row else None
+
+
+def owns_ssh(db, node, registration, stamp):
+    return ssh_owner(db, node) == (registration, stamp)
+
+
+def ssh_revoked(db, node, registration):
+    return db.execute("SELECT 1 FROM revoked_generations WHERE node_id=? AND node_generation=?",
+                      (node, registration)).fetchone() is not None
+
+
+def _bind_ssh(db, node, registration, stamp):
+    cursor = db.execute("""
+        INSERT OR IGNORE INTO ssh_search_owners(node_id, registration_id, stamp)
+        SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+            SELECT 1 FROM search_quarantine WHERE node_id=?1
+            UNION ALL SELECT 1 FROM ssh_search_retirements WHERE node_id=?1
+            UNION ALL SELECT 1 FROM revoked_generations WHERE node_id=?1 AND node_generation=?2
+            UNION ALL SELECT 1 FROM node_generations WHERE node_id=?1)""", (node, registration, stamp))
+    return cursor.rowcount == 1
+
+
+def migrate_ssh_owners(db, candidates):
+    """Consume the pre-upgrade allowlist on the first complete registry, even if empty."""
+    pending = {row[0] for row in db.execute("SELECT node_id FROM ssh_search_upgrade")}
+    if not pending:
+        return
+    for node, registration, stamp in candidates:
+        if node in pending and has_index(db, node):
+            _bind_ssh(db, node, registration, stamp)
+    db.execute("DELETE FROM ssh_search_upgrade")
+
+
+def claim_ssh(db, node, registration, stamp):
+    """A new registration may bind only a clean, unreserved index."""
+    if has_index(db, node) or db.execute("""
+            SELECT 1 FROM events WHERE node_id=?1 AND node_generation<>?2
+            UNION ALL SELECT 1 FROM tasks WHERE node_id=?1 AND revoked=0 AND node_generation<>?2
+            LIMIT 1""", (node, registration)).fetchone():
+        return False
+    return _bind_ssh(db, node, registration, stamp)
+
+
+def recover_ssh(db, registrations, verified):
+    """Recheck the exact pair at release, even if revocation raced the file snapshot."""
+    active = {node for node in verified if (owner := ssh_owner(db, node)) and owner[0] == registrations[node]}
+    db.executemany("DELETE FROM search_quarantine WHERE node_id=?", ((node,) for node in active))
+    return active
+
+
 def quarantine_nodes(db, nodes):
     db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)", ((node,) for node in nodes))
 
 
-def purge_nodes(db, nodes):
+def purge_nodes(db, nodes, registration=None):
     for node in nodes:
-        # Neither SSH removal nor Mesh cleanup owns a previous, untagged index.
+        # Mesh cleanup has no SSH registration. Even a stale cleanup cannot purge a new owner.
         if db.execute("SELECT 1 FROM search_quarantine WHERE node_id=?", (node,)).fetchone():
+            continue
+        if registration is not None:
+            owner = ssh_owner(db, node)
+            if not owner or owner[0] != registration:
+                continue
+        elif db.execute("SELECT 1 FROM ssh_search_owners WHERE node_id=?", (node,)).fetchone():
             continue
         db.execute("DELETE FROM search_threads WHERE node_id=?", (node,))
         db.execute("DELETE FROM search_workspaces WHERE node_id=?", (node,))
         db.execute("DELETE FROM artifact_streams WHERE node_id=?", (node,))
+        db.execute("DELETE FROM ssh_search_owners WHERE node_id=?", (node,))
+        db.execute("DELETE FROM ssh_search_upgrade WHERE node_id=?", (node,))
 
 
 def _set_turn(db, row, turn):

@@ -99,7 +99,7 @@ const uiUrl = data('export const Modal = "dialog", Notice = "notice";');
 const extApiUrl = await moduleUrl('extensionsApi.ts', { './api': apiUrl });
 const extApi = await import(extApiUrl);
 const cfgUrl = await moduleUrl('views/ExtensionConfigForm.tsx', {
-  'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl, '../extensionsApi': extApiUrl, '../state': stateUrl, '../ui': uiUrl,
+  'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl, '../api': apiUrl, '../extensionsApi': extApiUrl, '../state': stateUrl, '../ui': uiUrl,
 });
 const { ExtensionConfigForm, buildConfigPayload } = await import(cfgUrl);
 const buildUrl = await moduleUrl('views/BuildWithAgentModal.tsx', {
@@ -803,13 +803,16 @@ test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or 
 function configEnv(ctx, handler, preview = () => ({ origin_changed: false, origin_status: {} })) {
   ctx.mock.timers.enable({ apis: ['setTimeout'] });
   const calls = [], previews = [];
-  setupEnv(ctx, entry => {
+  setupEnv(ctx, async entry => {
+    let result;
     if (entry.body && Object.hasOwn(entry.body, '_preflight')) {
       previews.push(entry);
-      return preview(entry.body._preflight);
+      result = await preview(entry.body._preflight, entry.body._revision);
+    } else {
+      calls.push(entry);
+      result = await handler(entry);
     }
-    calls.push(entry);
-    return handler(entry);
+    return result instanceof Response ? result : { revision: SHA_A, ...result };
   });
   return { calls, previews };
 }
@@ -832,7 +835,7 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
     { key: 'api_key', label: 'API Key', type: 'secret' },
     { key: 'req_key', label: 'Required Key', type: 'secret', required: true },
   ];
-  const { calls, previews } = configEnv(ctx, ({ url, method }) => {
+  const { calls, previews } = configEnv(ctx, ({ url, method, body }) => {
     if (url === '/api/extensions/rag/config' && method === 'GET') {
       return {
         schema,
@@ -847,8 +850,8 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
         },
       };
     }
-    return { schema, values: {} };
-  });
+    return { schema, values: { api_key: { configured: body.api_key !== null }, req_key: { configured: true } } };
+  }, () => ({ origin_changed: false, origin_status: { endpoint: 'https' } }));
   let savedCount = 0;
   let closed = 0;
   let props = {
@@ -872,6 +875,7 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   await setImmediate();
   assert.equal(savedCount, 1);
   assert.deepEqual(calls.at(-1).body, {
+    _revision: SHA_A,
     endpoint: 'https://example.invalid/api',
     label: 'Docs',
     top_k: 8,
@@ -880,7 +884,8 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   });
   assert.equal('api_key' in calls.at(-1).body, false);
   assert.equal('req_key' in calls.at(-1).body, false);
-  assert.deepEqual(previews[0].body, { _preflight: calls.at(-1).body });
+  const { _revision, ...patch } = calls.at(-1).body;
+  assert.deepEqual(previews[0].body, { _revision, _preflight: patch });
 
   // Clicking Clear on optional secret sends null; typing new value into required secret sends string.
   tree = await checkedForm(ctx, render);
@@ -957,7 +962,7 @@ test('T4: optional booleans stay mixed and absent until explicitly toggled; defa
   const first = () => walk(render()).find(n => n.type === 'input');
   first().ref(checkbox);
   assert.equal(checkbox.indeterminate, true);
-  assert.deepEqual(await submit(), { defaultOn: true, explicitOff: false, fallback: false });
+  assert.deepEqual(await submit(), { _revision: SHA_A, defaultOn: true, explicitOff: false, fallback: false });
   for (const checked of [true, false]) {
     first().props.onChange({ currentTarget: { checked } });
     first().ref(checkbox);
@@ -1007,7 +1012,7 @@ async function originEditor(ctx, { field, initial, probes }) {
     const last = previews.at(-1);
     assert.equal(last.url, '/api/extensions/rag/config');
     assert.equal(last.method, 'POST');
-    assert.deepEqual(last.body, { _preflight: expected === undefined ? {} : { [field.key]: expected } });
+    assert.deepEqual(last.body, { _revision: SHA_A, _preflight: expected === undefined ? {} : { [field.key]: expected } });
     check(warn, value);
     assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, false);
     if (status === 'invalid') {
@@ -1059,17 +1064,17 @@ test('T4: clearing optional URL and URL select keeps saved overrides and omits b
   assert.equal(warns(), false);
   setRegion('https://other.test');
   await checkedForm(ctx, render);
-  assert.deepEqual(previews.at(-1).body, { _preflight: { region: 'https://other.test' } });
+  assert.deepEqual(previews.at(-1).body, { _revision: SHA_A, _preflight: { region: 'https://other.test' } });
   assert.equal(warns(), true, 'other submitted changes still count');
   setRegion('');
   await checkedForm(ctx, render);
-  assert.deepEqual(previews.at(-1).body, { _preflight: {} });
+  assert.deepEqual(previews.at(-1).body, { _revision: SHA_A, _preflight: {} });
   assert.equal(warns(), false);
   assert.equal(input('password').placeholder, i18n.t('extCfgConfigured'));
   find(render(), 'form')[0].onSubmit({ preventDefault() {} });
   await setImmediate();
   assert.equal(calls.at(-1).method, 'POST');
-  assert.deepEqual(calls.at(-1).body, {});
+  assert.deepEqual(calls.at(-1).body, { _revision: SHA_A });
   assert.equal(input('url').value, values.endpoint);
   assert.equal(find(render(), 'select')[0].value, values.region);
   assert.equal(warns(), false);
@@ -1104,7 +1109,7 @@ test('T4: service origin change warns, then reconciles returned values and disti
   ];
   const initial = { endpoint: 'https://one.invalid/api', count: 1, stale: { configured: true },
     manual: { configured: true }, newKey: { configured: false } };
-  const saved = { schema, values: { endpoint: 'https://two.invalid/normalized', count: 9,
+  const saved = { revision: SHA_A, schema, values: { endpoint: 'https://two.invalid/normalized', count: 9,
     stale: { configured: false }, manual: { configured: false }, newKey: { configured: true } } };
   const invalid = ['not a url', 'ftp://two.invalid', '//one.invalid', 'http://@one.invalid'];
   const changed = ['http://one.invalid', 'https://one.invalid:444', 'https://two.invalid'];
@@ -1152,7 +1157,7 @@ test('T4: service origin change warns, then reconciles returned values and disti
   input('password', 2).onInput({ currentTarget: { value: 'synthetic-replacement' } });
   find(render(), 'form')[0].onSubmit({ preventDefault() {} });
   await setImmediate();
-  assert.deepEqual(calls.at(-1).body, { endpoint: 'https://two.invalid', count: 1, manual: null, newKey: 'synthetic-replacement' });
+  assert.deepEqual(calls.at(-1).body, { _revision: SHA_A, endpoint: 'https://two.invalid', count: 1, manual: null, newKey: 'synthetic-replacement' });
   assert.deepEqual(results, [{ saved, secretConfigured: { stale: false, manual: false, newKey: true }, clearedSecrets: ['stale'] }]);
   assert.equal(input('url').value, saved.values.endpoint);
   assert.equal(input('number').value, '9');
@@ -1203,7 +1208,7 @@ test('Only the latest backend verdict can warn or enable saving; failure, retry 
   input(0, 'ftp://other.test');
   await checkedForm(ctx, render);
   blocked();
-  assert.deepEqual(previews.at(-1).body, { _preflight: { service_endpoint: 'ftp://other.test' } });
+  assert.deepEqual(previews.at(-1).body, { _revision: SHA_A, _preflight: { service_endpoint: 'ftp://other.test' } });
   buttonText(render(), i18n.t('retry')).onClick();
   input(1, '');
   input(0, upper);
@@ -1212,6 +1217,232 @@ test('Only the latest backend verdict can warn or enable saving; failure, retry 
   assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, false);
   assert.deepEqual(previews[1].body, previews[3].body);
   assert.doesNotMatch(await read('views/ExtensionConfigForm.tsx'), /serviceUrl|serviceOrigins|addressKeys|new URL\(|IPvFuture/);
+});
+
+const ordinary = {
+  endpoint: 'http://api.test/v1', region: 'https://store.test/v2', label: 'See https://docs.test for help',
+};
+const validPreview = { origin_changed: false, origin_status: { endpoint: 'http', region: 'https' } };
+
+async function revisionEditor(ctx, preview, handler) {
+  mockState.resetState();
+  const schema = [
+    { key: 'endpoint', label: 'Service', type: 'url' },
+    { key: 'region', label: 'Region', type: 'select', options: [ordinary.region, 'https://other.test'] },
+    { key: 'label', label: 'Label', type: 'string' },
+    { key: 'token', label: 'Token', type: 'secret' },
+  ];
+  const initial = { schema, values: { ...ordinary, token: { configured: true } } };
+  const requests = configEnv(ctx, entry => handler?.(entry, initial) ?? initial, preview);
+  const saved = [];
+  const render = fixture(ctx, () => ExtensionConfigForm({
+    ext: { id: 'rag', name: 'RAG', config_schema: schema },
+    epoch: 1, localSetup: true, demo: false, onSaved: result => saved.push(result), close() {},
+  }));
+  render();
+  await setImmediate();
+  await checkedForm(ctx, render);
+  return { ...requests, render, saved, check: () => checkedForm(ctx, render),
+    input: (type, value) => find(render(), 'input').find(i => i.type === type).onInput({ currentTarget: { value } }),
+    submit: () => find(render(), 'form')[0].onSubmit({ preventDefault() {} }) };
+}
+
+const regionOptions = [{ value: ordinary.region, label: 'Store' }, ...Array.from({ length: 63 }, (_, i) => String(i))];
+const regionField = changes => ({ schema }) => ({
+  schema: schema.map(field => field.key === 'region' ? { ...field, ...changes } : field),
+});
+
+const malformedConfigs = [
+  ({ schema }) => ({ schema: [schema[0], { ...schema[1], options: {} }, ...schema.slice(2)] }),
+  regionField({ options: [] }),
+  regionField({ options: [...regionOptions, 'extra'] }),
+  regionField({ options: [ordinary.region, regionOptions[0]] }),
+  regionField({ options: regionOptions, default: 'Store' }),
+  ({ values }) => ({ values: { ...values, region: 'not-an-option' } }),
+  () => ({ schema: [null] }),
+  () => ({ schema: [{ key: 'region', label: 'Region', type: 'select', options: [null] }] }),
+  () => ({ schema: [{ key: 'unknown', label: 'Unknown', type: 'other' }] }),
+  () => ({ values: [] }),
+  () => ({ values: { ...ordinary, token: { configured: 'false' } } }),
+  () => ({ values: { ...ordinary, token: 'unexpected' } }),
+  () => ({ values: ordinary }),
+  ({ values }) => ({ values: { ...values, label: {} } }),
+];
+
+test('Select accepts 64 distinct values and compares object values, not labels', async ctx => {
+  const region = regionField({ options: regionOptions, default: ordinary.region });
+  const { submit, saved, calls } = await revisionEditor(ctx, () => validPreview,
+    (_, initial) => ({ ...initial, ...region(initial) }));
+  submit();
+  await setImmediate();
+  assert.equal(calls.at(-1).body.region, ordinary.region);
+  assert.equal(saved.length, 1);
+});
+
+test('Malformed config GET never renders fields or schedules preflight; a valid retry recovers', async ctx => {
+  const replies = [...malformedConfigs];
+  const { render, check, calls, previews } = await revisionEditor(ctx, () => validPreview,
+    (_, initial) => ({ ...initial, ...replies.shift()?.(initial) }));
+  for (const _ of malformedConfigs) {
+    assert.equal(find(render(), 'form').length, 0);
+    assert.ok(find(render(), 'notice')[0].error);
+    assert.equal(previews.length, 0);
+    buttonText(render(), i18n.t('retry')).onClick();
+    render();
+    await setImmediate();
+    await check();
+  }
+  assert.equal(find(render(), 'form').length, 1);
+  assert.equal(previews.length, 1);
+  assert.ok(calls.every(entry => entry.method === 'GET'));
+});
+
+test('Malformed config POST never reports success or discards an unsaved draft', async ctx => {
+  const invalid = [...malformedConfigs, ({ schema }) => ({ schema: schema.slice(0, -1), values: ordinary })];
+  const replies = [...invalid];
+  const { render, input, submit, calls, saved } = await revisionEditor(ctx, () => validPreview,
+    ({ method }, initial) => method === 'GET' ? initial : { ...initial, ...replies.shift()?.(initial) });
+  input('password', 'synthetic-draft');
+  for (const _ of invalid) {
+    submit();
+    await setImmediate();
+    assert.ok(find(render(), 'notice')[0].error);
+    assert.equal(find(render(), 'input').find(i => i.type === 'password').value, 'synthetic-draft');
+    assert.equal(saved.length, 0);
+  }
+  submit();
+  await setImmediate();
+  assert.equal(calls.length, invalid.length + 2);
+  assert.equal(saved.length, 1);
+});
+
+test('A 503 cannot save; submitting rechecks the same draft and commits a valid patch once', async ctx => {
+  const busy = { __status: 503, body: { error: 'state_lock_timeout' } };
+  const replies = [busy, busy, validPreview];
+  const { render, submit, check, input, calls, previews, saved } = await revisionEditor(ctx, () => replies.shift());
+  input('password', 'synthetic-replacement');
+  submit();
+  await check();
+  assert.equal(previews.length, 2);
+  assert.equal(calls.length, 1);
+  assert.ok(buttonText(render(), i18n.t('retry')));
+  submit();
+  submit();
+  await check();
+  await setImmediate();
+  assert.equal(previews.length, 3);
+  for (const { body } of previews) assert.deepEqual(body, { _revision: SHA_A, _preflight: ordinary });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].body, { ...ordinary, token: 'synthetic-replacement', _revision: SHA_A });
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].clearedSecrets, []);
+  assert.equal(textOf(render()).includes(i18n.t('extCfgOriginChanged')), false);
+});
+
+test('Pending submit follows only its own input; a late reply cannot replace the new verdict or save twice', async ctx => {
+  const slow = deferred(), latest = deferred();
+  const replies = [validPreview, slow.promise, latest.promise];
+  const { render, input, check, submit, calls, saved } = await revisionEditor(ctx, () => replies.shift());
+  input('url', 'http://old.test/');
+  await check();
+  submit();
+  input('url', 'http://api.test/v3');
+  await check();
+  submit();
+  latest.resolve(validPreview);
+  await setImmediate();
+  render();
+  await setImmediate();
+  assert.equal(saved.length, 1);
+  assert.deepEqual(calls.at(-1).body, { ...ordinary, endpoint: 'http://api.test/v3', _revision: SHA_A });
+  slow.resolve({ ...validPreview, origin_changed: true });
+  await setImmediate();
+  assert.equal(textOf(render()).includes(i18n.t('extCfgOriginChanged')), false);
+  assert.equal(calls.length, 2);
+});
+
+test('Submit during debounce waits for a new secret-loss warning; the next edit uses the saved revision', async ctx => {
+  const changed = { ...validPreview, origin_changed: true };
+  const { render, input, check, submit, calls, previews, saved } = await revisionEditor(ctx,
+    ({ endpoint }, revision) => endpoint === ordinary.endpoint || revision === SHA_B ? validPreview : changed,
+    ({ method }, initial) => method === 'GET' ? initial : { ...initial, revision: SHA_B,
+      values: { ...ordinary, endpoint: 'http://other.test/', token: { configured: false } } });
+  input('url', 'http://other.test/');
+  assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, false);
+  submit();
+  await check();
+  assert.equal(calls.length, 1);
+  assert.ok(textOf(render()).includes(i18n.t('extCfgOriginChanged')));
+  submit();
+  await setImmediate();
+  assert.deepEqual(saved[0].clearedSecrets, ['token']);
+  await check();
+  assert.equal(previews.at(-1).body._revision, SHA_B);
+  assert.equal(calls.length, 2);
+});
+
+test('Malformed preflight responses never permit writes, including a missing or unknown URL verdict', async ctx => {
+  const replies = [
+    Response.json(validPreview), { ...validPreview, revision: null },
+    { ...validPreview, origin_changed: 'false' }, { ...validPreview, origin_status: [] },
+    ...[{}, { endpoint: 'ok' }, { endpoint: 'opaque' }, { endpoint: 'http', token: 'https' },
+      { endpoint: 'http', region: 'invalid' }].map(origin_status => ({ ...validPreview, origin_status })),
+  ];
+  const { render, check, submit, calls } = await revisionEditor(ctx, () => replies.shift());
+  for (;;) {
+    assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, true);
+    submit();
+    assert.equal(calls.length, 1);
+    if (!replies.length) break;
+    buttonText(render(), i18n.t('retry')).onClick();
+    await check();
+  }
+});
+
+test('Conflicting revisions at preview or commit require reload and never replay a stale patch', async ctx => {
+  let revision = SHA_A;
+  const { render, submit, check, input, calls, previews, saved } = await revisionEditor(ctx,
+    () => ({ ...validPreview, revision }), ({ method }, initial) => {
+      if (method === 'GET') return { ...initial, revision };
+      return { __status: 409, body: { error: 'config_changed' } };
+    });
+  input('password', 'unsaved');
+  revision = SHA_B;
+  submit();
+  await setImmediate();
+  assert.equal(saved.length, 0);
+  assert.equal(calls[1].body._revision, SHA_A);
+  assert.equal(find(render(), 'input').find(i => i.type === 'password').value, 'unsaved');
+  submit();
+  assert.equal(calls.length, 2);
+  buttonText(render(), i18n.t('reload')).onClick();
+  render();
+  await setImmediate();
+  revision = SHA_C;
+  await check();
+  assert.deepEqual(previews.at(-1).body, { _revision: SHA_B, _preflight: ordinary });
+  assert.ok(buttonText(render(), i18n.t('reload')));
+  submit();
+  assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+  assert.equal(saved.length, 0);
+});
+
+test('Typed http://[V1.a]/ follows the running Hub verdict, never a client-side IPvFuture rule', async ctx => {
+  const upper = 'http://[V1.a]/';
+  const replies = [validPreview, { ...validPreview, origin_status: { endpoint: 'invalid' } }, validPreview, validPreview];
+  const { input, check, submit, calls, render } = await revisionEditor(ctx, () => replies.shift());
+  input('url', upper);
+  await check();
+  submit();
+  assert.ok(textOf(render()).includes(i18n.t('extCfgUrlInvalid')));
+  assert.equal(calls.length, 1);
+  input('url', 'http://[v1.a]/');
+  await check();
+  input('url', upper);
+  await check();
+  submit();
+  await setImmediate();
+  assert.equal(calls.at(-1).body.endpoint, upper);
 });
 
 test('T4: ExtensionsHub announces only automatic secret loss after a config save', async ctx => {

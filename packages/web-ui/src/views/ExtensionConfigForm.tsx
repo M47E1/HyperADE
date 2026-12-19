@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
+import { ApiError } from '../api';
 import {
   extErrorText, preflightExtensionConfig, readExtensionConfig, saveExtensionConfig,
   type ExtensionConfigPreflight, type ExtensionConfigResponse,
@@ -27,7 +28,7 @@ function optionLabel(opt: ExtensionConfigOption): string {
   return typeof opt === 'string' ? opt : opt.label;
 }
 
-type Check = { draft: string; result?: ExtensionConfigPreflight; error?: string };
+type Check = { draft: string; result?: ExtensionConfigPreflight; error?: unknown };
 
 function configuredFlag(value: unknown) {
   if (value && typeof value === 'object' && 'configured' in value && typeof value.configured === 'boolean') {
@@ -124,17 +125,21 @@ export function buildConfigPayload(
 }
 
 export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSaved }: ConfigFormProps) {
-  const [schema, setSchema] = useState<ExtensionConfigField[]>(() => ext.config_schema ?? []);
-  const [values, setValues] = useState<FormValues>(() =>
-    initialFormState(ext.config_schema ?? [], {}).values,
-  );
+  const [schema, setSchema] = useState<ExtensionConfigField[]>([]);
+  const [values, setValues] = useState<FormValues>({});
   const [secretConfigured, setSecretConfigured] = useState<Record<string, boolean>>({});
   const [secretClear, setSecretClear] = useState<Record<string, boolean>>({});
+  const [revision, setRevision] = useState('');
   const [checked, setChecked] = useState<Check>();
-  // Key the verdict by the submitted patch, never by password input or the order of replies.
+  const pendingSubmit = useRef<string>();
+  // Only the same non-secret patch against the same server snapshot can reuse a verdict.
   const normal = buildConfigPayload(schema.filter(f => f.type !== 'secret'), values, {}, {}).payload;
-  const draft = JSON.stringify(normal);
+  const draft = JSON.stringify([ext.id, revision, normal]);
   const check = checked?.draft === draft ? checked : undefined;
+  const conflict = checked?.error instanceof ApiError && checked.error.code === 'config_changed';
+  const retryable = check?.error instanceof ApiError && check.error.status === 503;
+  const canSubmit = check ? check.result || retryable : checked?.result;
+  const warns = (key: string) => secretConfigured[key] && check?.result?.origin_changed && !secretClear[key] && !values[key];
   const { payload, errors } = buildConfigPayload(schema, values, secretConfigured, secretClear, check?.result?.origin_status);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
@@ -167,6 +172,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
     const abort = new AbortController();
     const seq = ++readSeqRef.current;
     const startEpoch = epoch;
+    pendingSubmit.current = undefined;
     setLoading(true);
     setLoadError('');
     setSaveError('');
@@ -176,11 +182,10 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         const state = getState();
         if (abort.signal.aborted || !mountedRef.current || readSeqRef.current !== seq ||
           state.epoch !== startEpoch || state.demo || state.mesh?.local_setup !== true) return;
-        const nextSchema = Array.isArray(res?.schema) ? res.schema : (ext.config_schema ?? []);
-        const raw = res?.values && typeof res.values === 'object' ? res.values : {};
-        const init = initialFormState(nextSchema, raw);
+        const init = initialFormState(res.schema, res.values);
         setChecked(undefined);
-        setSchema(nextSchema);
+        setRevision(res.revision);
+        setSchema(res.schema);
         setValues(init.values);
         setSecretConfigured(init.secretConfigured);
         setSecretClear({});
@@ -196,12 +201,13 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
       });
     return () => {
       abort.abort();
+      saveAbortRef.current?.abort();
       readSeqRef.current++;
     };
   }, [ext.id, epoch, demo, localSetup, reloadTick]);
 
   useEffect(() => {
-    if (loading || loadError || saving || demo || !localSetup || check) return;
+    if (loading || loadError || saving || demo || !localSetup || check || conflict) return;
     const abort = new AbortController();
     function accept(next: Check) {
       const state = getState();
@@ -209,17 +215,26 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         !state.demo && state.mesh?.local_setup === true) setChecked(next);
     }
     const timer = setTimeout(() => {
-      void preflightExtensionConfig(ext.id, normal, abort.signal)
+      void preflightExtensionConfig(ext.id, normal, revision, schema, abort.signal)
         .then(result => accept({ draft, result }))
-        .catch(err => accept({ draft, error: extErrorText(err) }));
+        .catch(error => accept({ draft, error }));
     }, 150);
     return () => {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [draft, check, loading, loadError, saving, ext.id, epoch, demo, localSetup]);
+  }, [draft, check, conflict, loading, loadError, saving, ext.id, epoch, demo, localSetup]);
+
+  // Only a new verdict for this draft resumes a queued submit; edits cancel it in the input handlers.
+  useEffect(() => {
+    if (!check || pendingSubmit.current !== draft) return;
+    pendingSubmit.current = undefined;
+    // Never clear a credential on the strength of a warning the user hasn't seen yet.
+    if (check.result && !schema.some(f => warns(f.key))) void submit();
+  }, [check]);
 
   function setValue(key: string, next: string | boolean) {
+    pendingSubmit.current = undefined;
     setValues(prev => ({ ...prev, [key]: next }));
     setFieldErrors(prev => {
       if (!prev[key]) return prev;
@@ -230,21 +245,27 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
   }
 
   async function submit() {
-    if (saving || loading || demo || !localSetup || !check?.result) return;
+    if (saving || saveAbortRef.current || loading || demo || !localSetup || conflict) return;
+    if (!check?.result) {
+      if (!check || retryable) {
+        pendingSubmit.current = draft;
+        setChecked(undefined);
+      }
+      return;
+    }
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) return;
     const startEpoch = epoch;
     const abort = new AbortController();
-    saveAbortRef.current?.abort();
     saveAbortRef.current = abort;
     setSaving(true);
     setSaveError('');
     try {
-      const saved = await saveExtensionConfig(ext.id, payload, abort.signal);
+      const saved = await saveExtensionConfig(ext.id, payload, revision, schema, abort.signal);
       const state = getState();
       if (abort.signal.aborted || !mountedRef.current || state.epoch !== startEpoch ||
         state.demo || state.mesh?.local_setup !== true) return;
-      const returned = saved?.values ?? {};
+      const returned = saved.values;
       const nextValues = { ...values };
       const nextSecretConfigured = { ...secretConfigured };
       const nextClear = { ...secretClear };
@@ -264,6 +285,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         nextValues[key] = '';
       }
       setChecked(undefined);
+      setRevision(saved.revision);
       setValues(nextValues);
       setSecretConfigured(nextSecretConfigured);
       setSecretClear(nextClear);
@@ -271,7 +293,8 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
     } catch (err) {
       const state = getState();
       if (!abort.signal.aborted && mountedRef.current && state.epoch === startEpoch && !state.demo) {
-        setSaveError(extErrorText(err));
+        if (err instanceof ApiError && err.code === 'config_changed') setChecked({ draft, error: err });
+        else setSaveError(extErrorText(err));
       }
     } finally {
       if (saveAbortRef.current === abort) saveAbortRef.current = undefined;
@@ -288,8 +311,10 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
       </div>
     </div> : <form class="ext-config-form" noValidate onSubmit={event => { event.preventDefault(); void submit(); }}>
       {saveError && <Notice error>{saveError}</Notice>}
-      {check?.error !== undefined && <Notice error>
-        {check.error} <button type="button" onClick={() => setChecked(undefined)}>{t('retry')}</button>
+      {conflict ? <Notice error>
+        {t('extCfgConflict')} <button type="button" onClick={() => setReloadTick(n => n + 1)}>{t('reload')}</button>
+      </Notice> : check?.error !== undefined && <Notice error>
+        {extErrorText(check.error)} <button type="button" onClick={() => setChecked(undefined)}>{t('retry')}</button>
       </Notice>}
       {schema.map(field => {
         const err = fieldErrors[field.key];
@@ -311,7 +336,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         if (field.type === 'secret') {
           const configured = secretConfigured[field.key] === true;
           const clearing = secretClear[field.key] === true;
-          const warn = configured && check?.result?.origin_changed && !clearing && !values[field.key];
+          const warn = warns(field.key);
           const placeholder = clearing || warn ? t('extCfgWillClear') : configured ? t('extCfgConfigured') : '';
           return <div class="field" key={field.key}>
             <label class="field">
@@ -326,6 +351,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
                   }}/>
                 {configured && <button type="button" disabled={saving} onClick={() => {
                   const next = !clearing;
+                  pendingSubmit.current = undefined;
                   setSecretClear(prev => ({ ...prev, [field.key]: next }));
                   if (next) setValue(field.key, '');
                 }}>{clearing ? t('extCfgUndoClear') : t('clear')}</button>}
@@ -368,7 +394,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         </div>;
       })}
       <div class="row wrap">
-        <button type="submit" class="primary" disabled={saving || !localSetup || demo || !check?.result}>
+        <button type="submit" class="primary" disabled={saving || !localSetup || demo || conflict || !canSubmit}>
           {saving ? t('extCfgSaving') : t('extCfgSave')}
         </button>
         <button type="button" disabled={saving} onClick={close}>{t('cancel')}</button>

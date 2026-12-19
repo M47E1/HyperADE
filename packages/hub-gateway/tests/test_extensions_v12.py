@@ -302,6 +302,44 @@ def register_hub(ctx):
         changed = self.api("POST", path, {"region": "https://two.test"})
         self.assertEqual(changed["values"]["key"], {"configured": False})
 
+    def test_config_revision_guards_both_preview_and_commit(self):
+        self.start(fixture(self.root, "example", backend=BACKEND, config_schema=SCHEMA))
+        path = BASE + "/config"
+        first = self.api("GET", path)["revision"]
+        draft = {"host": "https://EXAMPLE.test:443/keep"}
+        checked = self.api("POST", path, {"_revision": first, "_preflight": draft})
+        self.assertEqual(checked, {"revision": first, "origin_changed": False, "origin_status": {"host": "https"}})
+        # Another editor saves after the preview, including a credential for a different service.
+        newer = self.api("POST", path, {"host": "https://second.test", "key": "bound"})
+        self.assertNotEqual(first, newer["revision"])
+        for body in ({"_preflight": draft}, draft, {"key": "stale"}):
+            with self.subTest(body=body):
+                error = self.api("POST", path, dict(body, _revision=first), 409)
+                self.assertEqual(error["error"], "config_changed")
+                self.assertEqual(self.api("GET", path), newer)
+        for invalid in (None, False, 1, "", []):
+            self.api("POST", path, {"_revision": invalid, "key": None}, 400)
+        self.assertEqual(self.api("GET", path), newer)
+        current = newer["revision"]
+        self.assertTrue(self.api("POST", path, {"_revision": current, "_preflight": draft})["origin_changed"])
+        saved = self.api("POST", path, dict(draft, _revision=current))
+        self.assertEqual(saved["values"]["key"], {"configured": False})
+        self.assertNotEqual(saved["revision"], current)
+        self.assertEqual(saved, self.api("GET", path))
+
+    def test_config_revision_covers_defaults_and_secret_only_saves(self):
+        store = ExtensionStateStore(self.data)
+        rev = store.save_config("example", MANIFEST, {"key": "one"})["revision"]
+        other = dict(MANIFEST, config_schema=[dict(SCHEMA[0], default="http://other.test"), *SCHEMA[1:]])
+        with self.assertRaises(AdapterError) as conflict:
+            store.preflight_config("example", other, {}, revision=rev)
+        self.assertEqual(conflict.exception.status, 409)
+        store.save_config("example", MANIFEST, {"key": "two"})
+        with self.assertRaises(AdapterError) as conflict:
+            store.save_config("example", MANIFEST, {"key": None}, revision=rev)
+        self.assertEqual(conflict.exception.status, 409)
+        self.assertEqual(store.get_config("example", MANIFEST)["key"], "two")
+
     def test_form_origin_fixtures_match_preflight_and_real_save(self):
         cases = Path(__file__).resolve().parents[2] / "web-ui/tests/extension-origin-cases.json"
         store = ExtensionStateStore(self.data)
@@ -370,6 +408,22 @@ def register_hub(ctx):
                 else:
                     updated = store.save_config("example", manifest, {"endpoint": upper})
                     self.assertEqual(updated["values"]["key"], {"configured": accepted})
+
+    def test_versioned_uppercase_ipvfuture_uses_the_same_url_validator_as_save(self):
+        store = ExtensionStateStore(self.data)
+        rev = store.public_config("example", MANIFEST)["revision"]
+        patch_value = {"host": "http://[V1.a]/"}
+        checked = store.preflight_config("example", MANIFEST, patch_value, revision=rev)
+        try:
+            hub_extensions.validate_config_value(SCHEMA[0], patch_value["host"])
+        except ValueError:
+            self.assertEqual(checked, {"revision": rev, "origin_changed": False, "origin_status": {"host": "invalid"}})
+            with self.assertRaises(ValueError):
+                store.save_config("example", MANIFEST, patch_value, revision=rev)
+        else:
+            self.assertEqual(checked, {"revision": rev, "origin_changed": True, "origin_status": {"host": "http"}})
+            saved = store.save_config("example", MANIFEST, patch_value, revision=rev)
+            self.assertEqual(saved["values"]["host"], patch_value["host"])
 
     def test_default_origin_drift_hides_secrets_and_never_rebinds_them(self):
         store = ExtensionStateStore(self.data)

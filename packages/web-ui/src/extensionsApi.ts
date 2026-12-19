@@ -65,11 +65,13 @@ export interface ScaffoldExtensionResponse {
 }
 
 export interface ExtensionConfigResponse {
+  revision: string;
   values: Record<string, unknown>;
   schema: ExtensionConfigField[];
 }
 
 export interface ExtensionConfigPreflight {
+  revision: string;
   origin_changed: boolean;
   origin_status: Record<string, 'http' | 'https' | '//' | 'opaque' | 'invalid'>;
 }
@@ -262,18 +264,78 @@ export function reloadExtensions(signal?: AbortSignal): Promise<ExtensionStateSn
   return apiFetch<ExtensionStateSnapshot>('/api/extensions/reload', { method: 'POST', signal });
 }
 
-export function readExtensionConfig(id: string, signal?: AbortSignal): Promise<ExtensionConfigResponse> {
-  return apiFetch<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, { signal });
+function configRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-export async function preflightExtensionConfig(id: string, normal: Record<string, unknown>, signal: AbortSignal) {
+function checkedConfig(result: ExtensionConfigResponse, expected?: ExtensionConfigField[]) {
+  const invalid = () => new ApiError(502, undefined, 'invalid_config');
+  if (!isValidSha256(result?.revision) || !Array.isArray(result.schema) || !configRecord(result.values) ||
+      (expected && result.schema.length !== expected.length)) throw invalid();
+  const keys = new Set<string>();
+  for (const [i, field] of result.schema.entries()) {
+    if (!configRecord(field) || typeof field.key !== 'string' || !/^[a-z]\w{0,31}$/.test(field.key) || keys.has(field.key) ||
+        typeof field.label !== 'string' || !field.label.trim() ||
+        (field.required !== undefined && typeof field.required !== 'boolean') ||
+        (field.description !== undefined && typeof field.description !== 'string')) throw invalid();
+    const { key, type, options } = field;
+    if (expected && (expected[i].key !== key || expected[i].type !== type)) throw invalid();
+    keys.add(key);
+    let choices: Set<string> | undefined;
+    if (type === 'select') {
+      if (!Array.isArray(options) || !options.length || options.length > 64) throw invalid();
+      choices = new Set();
+      for (const opt of options) {
+        const value = typeof opt === 'string' ? opt : opt?.value;
+        if (typeof value !== 'string' || choices.has(value) ||
+            (typeof opt !== 'string' && (typeof opt.label !== 'string' || Object.keys(opt).length !== 2))) throw invalid();
+        choices.add(value);
+      }
+    } else if (options !== undefined) throw invalid();
+    const value = result.values[key];
+    if (type === 'secret') {
+      if (field.default !== undefined || !configRecord(value) || typeof value.configured !== 'boolean' ||
+          Object.keys(value).length !== 1) throw invalid();
+      continue;
+    }
+    if (!['number', 'boolean', 'url', 'string', 'select'].includes(type)) throw invalid();
+    const valid = (v: unknown) => type === 'number' ? Number.isFinite(v)
+      : type === 'boolean' ? typeof v === 'boolean' : typeof v === 'string' && (!choices || choices.has(v));
+    if (field.default !== undefined && !valid(field.default)) throw invalid();
+    // Older boolean settings may need the declared default on read, never on save.
+    if (!expected && type === 'boolean' && typeof field.default === 'boolean' && typeof value === 'string') continue;
+    if (Object.hasOwn(result.values, key) && !valid(value)) throw invalid();
+  }
+  if (Object.keys(result.values).some(key => !keys.has(key))) throw invalid();
+  return result;
+}
+
+export function readExtensionConfig(id: string, signal?: AbortSignal) {
+  return apiFetch<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, { signal }).then(checkedConfig);
+}
+
+function validOriginStatus(status: ExtensionConfigPreflight['origin_status'], schema: ExtensionConfigField[],
+  normal: Record<string, unknown>) {
+  if (!configRecord(status)) return false;
+  if (schema.some(f => f.type === 'url' && Object.hasOwn(normal, f.key) && !Object.hasOwn(status, f.key))) return false;
+  return Object.entries(status).every(([key, value]) => {
+    const type = schema.find(f => f.key === key)?.type;
+    if (type === 'url') return ['http', 'https', Object.hasOwn(normal, key) ? 'invalid' : 'opaque'].includes(value);
+    return (type === 'string' || type === 'select') && ['http', 'https', '//', 'opaque'].includes(value);
+  });
+}
+
+export async function preflightExtensionConfig(
+  id: string, normal: Record<string, unknown>, revision: string, schema: ExtensionConfigField[], signal: AbortSignal,
+) {
   const result = await post<ExtensionConfigPreflight>(
-    `/api/extensions/${safeManagedExtId(id)}/config`, { _preflight: normal }, signal,
+    `/api/extensions/${safeManagedExtId(id)}/config`, { _preflight: normal, _revision: revision }, signal,
   );
-  if (typeof result?.origin_changed !== 'boolean' || !result.origin_status ||
-      typeof result.origin_status !== 'object' || Array.isArray(result.origin_status)) {
+  if (!isValidSha256(result?.revision) || typeof result.origin_changed !== 'boolean' ||
+      !validOriginStatus(result.origin_status, schema, normal)) {
     throw new ApiError(502, undefined, 'invalid_config_preflight');
   }
+  if (result.revision !== revision) throw new ApiError(409, undefined, 'config_changed');
   return result;
 }
 
@@ -284,9 +346,12 @@ export function scanExtension(id: string, signal?: AbortSignal): Promise<Extensi
 export function saveExtensionConfig(
   id: string,
   values: Record<string, unknown>,
+  revision: string,
+  schema: ExtensionConfigField[],
   signal?: AbortSignal,
 ): Promise<ExtensionConfigResponse> {
-  return post<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, values, signal);
+  return post<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`,
+    { ...values, _revision: revision }, signal).then(result => checkedConfig(result, schema));
 }
 
 export function toggleExtension(

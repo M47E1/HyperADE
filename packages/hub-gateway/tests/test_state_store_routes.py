@@ -1,6 +1,7 @@
 """Authenticated Hub HTTP, actual SQLite, and synthetic node/notification transports."""
 
 from contextlib import closing, contextmanager
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -19,7 +20,8 @@ from hyperade_hub_gateway.remote import CursorReset, PREFIX, RemoteNode, reply
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth.fs import write_private
 from hyperade_notify import normalize_agent_event
-from hyperade_state_store import StateStore, artifacts, db as store_db, events, search, tasks
+from hyperade_protocol import encode_json
+from hyperade_state_store import StateStore, artifacts, db as store_db, events, inbox, search, tasks
 from test_hub_gateway import TOKEN, read_events, request, running
 
 
@@ -378,6 +380,62 @@ class StateRoutes(unittest.TestCase):
                     patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
                 self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
 
+    def _v100_ssh_search(self):
+        # Build the shipped v15 schema directly, before any additive search tables exist.
+        database = self.root / "state.db"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
+            db.create_function("strip_event", 1, artifacts.strip_event)
+            db.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
+            for version, statements in enumerate(store_db._MIGRATIONS[:15], 1):
+                for sql in statements:
+                    db.execute(sql)
+                db.execute("INSERT INTO schema_version VALUES (?)", (version,))
+            search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Original"))
+            search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
+            self.assertFalse(db.execute("SELECT 1 FROM sqlite_master WHERE name='ssh_search_owners'").fetchone())
+        info = database.stat()
+        spec = dict(id="sshbox", name="SSH", host="example.test", port=22, registration_id="a" * 32)
+        identity = [info.st_dev, info.st_ino, "sshbox", spec["registration_id"], "example.test", 22, None]
+        path = self.root / "ssh-nodes.json"
+        write_private(path, encode_json(dict(schema=1, nodes=[spec],
+                                            search_owners={"sshbox": sha256(encode_json(identity)).hexdigest()})))
+        return path
+
+    def test_v100_ssh_only_upgrade_preserves_owner_search_and_removal(self):
+        path = self._v100_ssh_search()
+        original = path.read_bytes()
+        self.assertFalse((self.root / "nodes.json").exists())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_called_once()
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIsNone(hub.registry_warning)
+            self.assertNotIn("sshbox", hub._unowned_search_ids)
+            self.assertEqual(path.read_bytes(), original)
+            with hub.store.transaction() as db:
+                self.assertEqual(search.ssh_owner(db, "sshbox")[0], "a" * 32)
+                self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
+        self._assert_owned_ssh_search_and_removal()
+
+    def test_v100_upgrade_waits_for_a_complete_registry(self):
+        path = self._v100_ssh_search()
+        original = path.read_bytes()
+        write_private(self.root / "nodes.json", encode_json(dict(
+            schema=1, hub={"ingress_mode": "tailscale-direct"}, nodes=[])))
+        path.unlink()
+        for damaged in (False, True):
+            if damaged:
+                write_private(path, b"{")
+            with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+                self.assertIn("sshbox", hub._unowned_search_ids)
+                self.assertIsNone(search.ssh_owner(db, "sshbox"))
+                self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+        write_private(path, original)
+        self._assert_owned_ssh_search_and_removal()
+
     def _owned_ssh_search(self):
         path = self.root / "ssh-nodes.json"
         spec = dict(id="sshbox", name="SSH", host="example.test")
@@ -391,6 +449,64 @@ class StateRoutes(unittest.TestCase):
                 search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Original"))
                 search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
         return path
+
+    def test_first_ssh_claim_rolls_back_the_batch_on_registry_write_failure(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        original = encode_json(dict(schema=1, nodes=[spec, dict(id="new", name="New", host="new.test")]))
+        write_private(path, original)
+        with patch("hyperade_hub_gateway.ssh_nodes.write_private", side_effect=OSError("full")), \
+                patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_not_called()
+            self.assertTrue(hub.ssh_nodes.load_error)
+            self.assertEqual(path.read_bytes(), original)
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM ssh_search_owners").fetchone())
+        for _ in range(2):
+            with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start", side_effect=lambda link: link.ready.set()) as start, \
+                    closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+                self.assertEqual(start.call_count, 2)
+                self.assertEqual(hub.ssh_nodes.generation("sshbox"), spec["registration_id"])
+                self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], {"sshbox", "new"})
+                self.assertEqual(hub.ssh_nodes.reconnect("sshbox")["registration_id"], spec["registration_id"])
+
+    def test_db_bound_ssh_repairs_only_an_absent_stamp_for_the_exact_live_registration(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", port=22, registration_id="a" * 32)
+        original = encode_json(dict(schema=1, nodes=[spec]))
+        write_private(path, original)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            stamp = hub.ssh_nodes._search_stamp(spec)
+        for row, owners in ((dict(spec, host="other.test"), {}), (dict(spec, registration_id="b" * 32), {}),
+                            (spec, {"sshbox": "0" * 64})):
+            invalid = encode_json(dict(schema=1, nodes=[row], search_owners=owners))
+            write_private(path, invalid)
+            with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                    closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+                start.assert_not_called()
+                self.assertIsNone(hub.ssh_nodes.generation("sshbox"))
+                self.assertEqual(path.read_bytes(), invalid)
+        # Reproduce a prior release's DB-only commit, both before and after indexing.
+        for _ in range(2):
+            write_private(path, original)
+            with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                    closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+                start.assert_called_once()
+                self.assertEqual(json.loads(path.read_bytes())["search_owners"], {"sshbox": stamp})
+                self.assertEqual(hub.ssh_nodes.generation("sshbox"), spec["registration_id"])
+                self.assertNotIn("sshbox", hub._unowned_search_ids)
+                with hub.store.transaction() as db:
+                    search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Original"))
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            tasks.revoke_node(db, "sshbox", spec["registration_id"])
+        write_private(path, original)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_not_called()
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_ssh_search_recovers_after_damaged_registry_is_repaired(self):
         path = self._owned_ssh_search()
@@ -489,6 +605,153 @@ class StateRoutes(unittest.TestCase):
             with hub.store.transaction() as db:
                 self.assertTrue(db.execute("SELECT 1 FROM search_quarantine WHERE node_id='sshbox'").fetchone())
 
+    def test_revoked_backup_cannot_take_over_new_live_ssh_index(self):
+        path = self._owned_ssh_search()
+        backup = path.read_bytes()
+        old = json.loads(backup)["nodes"][0]["registration_id"]
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+        path = self._owned_ssh_search()
+        current = path.read_bytes()
+        self.assertNotEqual(json.loads(current)["nodes"][0]["registration_id"], old)
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM revoked_generations WHERE node_id=? AND node_generation=?",
+                                       ("sshbox", old)).fetchone())
+        write_private(path, backup)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub.ssh_nodes.snapshot_for_recovery()[1], set())
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            client = hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertFalse(hub.search({"q": "Original"})["results"])
+            client.request.side_effect = [reply({"threads": [dict(id="thread", title="Overwrite")]}),
+                                          reply([dict(id="w", name="Overwrite")])]
+            for resource in ("threads", "workspaces"):
+                hub.read_agent("sshbox", client, PREFIX + "/agents/codex/" + resource)
+            hub.log.add(dict(frame("thread.updated", title="Overwrite"), node_id="sshbox"), node_generation=old)
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT body FROM messages_index")], ["Original"])
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
+        write_private(path, current)
+        self._assert_owned_ssh_search_and_removal()
+
+    def test_revoked_backup_cannot_write_the_first_row_of_a_live_reservation(self):
+        path = self._owned_ssh_search()
+        backup = path.read_bytes()
+        old = json.loads(backup)["nodes"][0]["registration_id"]
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            hub.ssh_nodes.remove("sshbox")
+        write_private(path, encode_json(dict(schema=1, nodes=[dict(id="sshbox", name="B", host="b.test")])))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            current = path.read_bytes()
+            owner = search.ssh_owner(db, "sshbox")
+            self.assertNotEqual(owner[0], old)
+            self.assertFalse(search.has_index(db, "sshbox"))
+
+        write_private(path, backup)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_not_called()
+            self.assertIn("sshbox", hub.log._unowned_search_ids)
+            client = hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            client.request.side_effect = [reply({"threads": [dict(id="t", title="Unwanted")]}),
+                                          reply([dict(id="w", name="Unwanted")])]
+            for resource in ("threads", "workspaces"):
+                hub.read_agent("sshbox", client, PREFIX + "/agents/codex/" + resource)
+            hub.log.add(dict(frame("thread.updated", title="Unwanted"), node_id="sshbox"), node_generation=old)
+            self.assertFalse(hub.search({"q": "Unwanted"})["results"])
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                self.assertFalse(search.has_index(db, "sshbox"))
+                self.assertEqual(search.ssh_owner(db, "sshbox"), owner)
+        write_private(path, current)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            client = hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertFalse(hub.search({"q": "Unwanted"})["results"])
+            client.request.return_value = reply({"threads": [dict(id="t", title="Fresh")]})
+            hub.read_agent("sshbox", client, PREFIX + "/agents/codex/threads")
+            self.assertTrue(hub.search({"q": "Fresh"})["results"])
+
+    def test_removing_revoked_empty_ssh_allows_clean_same_boot_reuse(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        write_private(path, encode_json(dict(schema=1, nodes=[spec])))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            tasks.revoke_node(db, "sshbox", spec["registration_id"])
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            self.assertNotIn("sshbox", hub._unowned_search_ids)
+            write_private(path, encode_json(dict(schema=1, nodes=[dict(spec, registration_id="b" * 32)])))
+            hub.ssh_nodes.restore()
+            self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], {"sshbox"})
+
+    def test_removing_stale_ssh_preserves_other_owners_events_and_approvals(self):
+        path = self._owned_ssh_search()
+        current = path.read_bytes()
+        spec = dict(json.loads(current)["nodes"][0], registration_id="a" * 32, host="old.test")
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            owner = search.ssh_owner(db, "sshbox")
+            stamp = hub.ssh_nodes._search_stamp(spec)
+            tasks.revoke_node(db, "sshbox", spec["registration_id"])
+            events.append(db, dict(frame("thread.updated"), node_id="sshbox"), node_generation=owner[0])
+            inbox.upsert_pending(db, source="adapter", kind="approval", request_id="keep",
+                                 node_id="sshbox", adapter_id="codex", thread_id="thread")
+        for owners in ({"sshbox": stamp}, {}):
+            if not owners:
+                (self.root / "nodes.json").unlink()  # Pure SSH: B's events are not missing Mesh history.
+            write_private(path, encode_json(dict(schema=1, nodes=[spec], search_owners=owners)))
+            with self.subTest(stamped=bool(owners)), patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                    closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, \
+                    patch.object(hub, "_scrub_node_memory", wraps=hub._scrub_node_memory) as scrub:
+                self.assertFalse(hub._recovering_mesh_ids)
+                self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+                scrub.assert_not_called()
+                with hub.store.transaction() as db:
+                    self.assertTrue(db.execute("SELECT 1 FROM events WHERE node_id='sshbox' AND node_generation=?",
+                                               (owner[0],)).fetchone())
+                    self.assertEqual(inbox.pending_count(db), 1)
+                    self.assertFalse(db.execute("SELECT 1 FROM ssh_search_retirements").fetchone())
+                    self.assertEqual(search.ssh_owner(db, "sshbox"), owner)
+        write_private(path, current)
+        self._assert_owned_ssh_search_and_removal()
+
+    def test_recomputed_stamp_cannot_release_foreign_or_unbound_quarantine(self):
+        path = self._owned_ssh_search()
+        registry = json.loads(path.read_bytes())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            # One previously owned index and one pre-upgrade orphan; neither is retired.
+            registry["nodes"].append(dict(registry["nodes"][0], id="orphan"))
+            for row in registry["nodes"]:
+                row["registration_id"] = "f" * 32
+                registry["search_owners"][row["id"]] = hub.ssh_nodes._search_stamp(row)
+            with hub.store.transaction() as db:
+                search.index_thread(db, "orphan", "codex", dict(id="thread", title="Original"))
+                search.quarantine_nodes(db, ("orphan", "sshbox"))
+                self.assertFalse(db.execute("SELECT 1 FROM ssh_search_retirements").fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM revoked_generations").fetchone())
+        write_private(path, json.dumps(registry).encode())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], set())
+            for node in ("orphan", "sshbox"):
+                hub.remote[node] = Mock(allowlist={"codex"})
+            self.assertFalse(hub.search({"q": "Original"})["results"])
+            with hub.store.transaction() as db:
+                self.assertEqual({r[0] for r in db.execute("SELECT node_id FROM search_quarantine")},
+                                 {"orphan", "sshbox"})
+                self.assertEqual(len(search.query(db, "Original")), 2)
+
     def test_ssh_search_pending_removal_resumes_after_registry_missing_for_one_boot(self):
         path = self._owned_ssh_search()
         with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
@@ -505,6 +768,58 @@ class StateRoutes(unittest.TestCase):
             self.assertFalse(json.loads(path.read_bytes())["nodes"])
             for table in ("search_threads", "search_workspaces", "messages_index", "search_quarantine"):
                 self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+
+    def test_pure_ssh_committed_removal_retries_after_final_registry_write_fails(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        write_private(path, encode_json(dict(schema=1, nodes=[spec])))
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Preserved"))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            save = hub.ssh_nodes._save
+
+            def fail_final(**kwargs):
+                if kwargs.get("removing"):
+                    raise OSError("disk full")
+                save(**kwargs)
+
+            with patch.object(hub.ssh_nodes, "_save", side_effect=fail_final), self.assertRaises(OSError):
+                hub.ssh_nodes.remove("sshbox")
+            self.assertTrue(json.loads(path.read_bytes())["nodes"][0]["pending_removal"])
+            with hub.store.transaction() as db:
+                self.assertTrue(search.ssh_revoked(db, "sshbox", spec["registration_id"]))
+                self.assertTrue(db.execute("SELECT 1 FROM ssh_search_retirements").fetchone())
+        self.assertFalse((self.root / "nodes.json").exists())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._save", side_effect=OSError("still full")):
+            hub = Gateway(data_dir=self.root, local_node=UnavailableNode())
+        with closing(hub):
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIsNone(hub.registry_warning)
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            self.assertFalse(json.loads(path.read_bytes())["nodes"])
+            peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
+                        public_key="ed25519:" + "A" * 43)
+            with patch.object(hub, "discover_nodes", return_value={"self": {"tailscale_ip": "100.64.0.1"}}), \
+                    patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
+                self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
+            with hub.store.transaction() as db:
+                self.assertTrue(search.query(db, "Preserved"))
+
+    def test_v100_revoked_ssh_only_backup_is_removable_but_not_migrated(self):
+        self._v100_ssh_search()
+        with closing(sqlite3.connect(self.root / "state.db")) as db, db:
+            db.execute("INSERT INTO revoked_generations VALUES ('sshbox',?)", ("a" * 32,))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_not_called()
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            self.assertIsNone(hub.registry_warning)
+            self.assertFalse(db.execute("SELECT 1 FROM ssh_search_owners").fetchone())
+            self.assertTrue(search.query(db, "Original"))
 
     def test_ssh_search_rechecks_ownership_on_same_boot_after_first_read_fails(self):
         path = self._owned_ssh_search()
@@ -688,6 +1003,24 @@ class StateRoutes(unittest.TestCase):
             hub._remove_mesh_nodes({"old"})
             with hub.store.transaction() as db:
                 self.assertEqual(dict(db.execute("SELECT node_id, name FROM search_workspaces")), {"old": "Library"})
+
+    def test_empty_ssh_claim_cannot_follow_a_new_mesh_index(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test")
+        write_private(path, json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], {"sshbox"})
+        saved = path.rename(self.root / "ssh-nodes.saved")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            hub._ensure_mesh_generation("sshbox")
+            with hub.store.transaction() as db:
+                search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Mesh"))
+            saved.rename(path)
+            self.assertFalse(hub.ssh_nodes.snapshot_ownership()[1])
+            hub._purge_mesh_db({"sshbox"})
+            with hub.store.transaction() as db:
+                self.assertFalse(search.query(db, "Mesh"))
 
     def test_matching_ssh_event_does_not_authorize_purging_v7_search(self):
         self._v7_mesh_history()

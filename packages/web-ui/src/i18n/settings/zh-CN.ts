@@ -236,6 +236,7 @@ export default {
   "extCatBy": "作者：{author}",
   "extCfgTitle": "配置 · {name}",
   "extCfgLoading": "正在读取配置…",
+  "extCfgConflict": "配置已在别处更改，本次未保存。重新加载会用最新配置替换当前草稿，请先保留需要的内容。",
   "extCfgSave": "保存",
   "extCfgSaving": "保存中…",
   "extCfgSaved": "已保存 {name} 的配置。",

@@ -34,7 +34,7 @@ from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import ClientHandshake, SessionStore, format_public_key, generate_keypair, parse_public_key
 from hyperade_node_agent import NodeApp, NodeServer
-from hyperade_state_store import tasks
+from hyperade_state_store import search, tasks
 from test_hub_gateway import TOKEN, directory_link, request, running
 
 
@@ -1312,10 +1312,46 @@ class SshNodeTests(unittest.TestCase):
                      state="RUNNING", updated_at=0.0, node_generation=reg_a)))
         self.manager.remove("box")
 
+    def test_generation_accepts_a_projection_stub_but_not_stopped_or_pending_links(self):
+        link = SimpleNamespace(spec=dict(HOST, registration_id="a" * 32))
+        with patch.dict(self.manager._links, box=link):
+            self.assertEqual(self.manager.generation("box"), "a" * 32)
+            link.spec["pending_removal"] = True
+            self.assertIsNone(self.manager.generation("box"))
+            link.spec.pop("pending_removal")
+            link.stop = Event()
+            link.stop.set()
+            self.assertIsNone(self.manager.generation("box"))
+        self.assertIsNone(self.manager.generation("box"))
+
+    def test_revoke_without_link_only_scrubs_a_node_without_another_owner(self):
+        with self.hub.store.transaction() as db:
+            self.assertTrue(search.claim_ssh(db, "box", "current", "stamp"))
+            search.index_thread(db, "box", "codex", dict(id="t", title="Preserved"))
+        with self.hub.lock, patch.object(self.hub, "_scrub_node_memory", wraps=self.hub._scrub_node_memory) as scrub:
+            self.manager._purge_revoked("box", "old")
+            scrub.assert_not_called()
+            self.manager._purge_revoked("gone", "old")
+            scrub.assert_called_once_with("gone")
+        with self.hub.store.transaction() as db:
+            self.assertTrue(search.ssh_revoked(db, "gone", "old"))
+            self.assertTrue(search.ssh_revoked(db, "box", "old"))
+            self.assertTrue(search.owns_ssh(db, "box", "current", "stamp"))
+            self.assertTrue(search.query(db, "Preserved"))
+
+    def test_first_connection_write_failure_does_not_reserve_the_index(self):
+        link = self.manager._reserve(dict(HOST, registration_id="a" * 32), saved=False)
+        with patch.object(ssh, "write_private", side_effect=OSError("full")), self.assertRaises(OSError):
+            self.manager._save(adding=link)
+        self.assertNotIn("box", self.manager._search_owners)
+        with self.hub.store.transaction() as db:
+            self.assertIsNone(search.ssh_owner(db, "box"))
+        self.manager._save(adding=link)
+        self.assertEqual(self.manager.snapshot_ownership()[1], {"box"})
+
     def test_revb_restore_always_backfills_and_remove_failure_is_retryable(self):
         import sqlite3
         from hyperade_hub_gateway.remote import CursorReset
-        from hyperade_state_store import search
 
         # #2: restore() backfills legacy empty-gen tasks even when registration_id is already on disk.
         reg = "b" * 32

@@ -614,7 +614,10 @@ class Gateway(SetupOnboarding):
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             indexed = {row[0] for row in db.execute("""
                 SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
-            unowned = indexed - (search_owners or set()) - {None, self.local_id}
+            # A restored Mesh peer cannot inherit an SSH index, even when its ID is in both files.
+            bound = {row[0] for row in db.execute("SELECT node_id FROM ssh_search_owners")}
+            verified = search.recover_ssh(db, ssh_ids, search_owners - peer_ids) if complete else set()
+            unowned = indexed - verified - {None, self.local_id}
             if ssh_err:
                 # A partial snapshot cannot disprove ownership. Protect in memory only.
                 quarantine = unowned - peer_ids
@@ -625,27 +628,27 @@ class Gateway(SetupOnboarding):
                     # rows on first reuse, or interfere with normal generation-backed orphan cleanup.
                     quarantine.update(unowned - stored.keys())
                 quarantine.difference_update(peer_ids)
+            quarantine.update(unowned.intersection(bound))
             if complete:
                 search.quarantine_nodes(db, quarantine)
-                # Repair earlier false quarantines only with the original database-bound
-                # registration stamp. Neither a retired index nor a revoked generation can return.
-                db.executemany("""DELETE FROM search_quarantine WHERE node_id=?1
-                                  AND NOT EXISTS (SELECT 1 FROM ssh_search_retirements WHERE node_id=?1)
-                                  AND NOT EXISTS (SELECT 1 FROM revoked_generations
-                                                  WHERE node_id=?1 AND node_generation=?2)""",
-                               ((node, ssh_ids[node]) for node in search_owners - peer_ids))
             # Refresh the shared EventLog guard in place without dropping any durable quarantine.
             quarantine.update(row[0] for row in db.execute("SELECT node_id FROM search_quarantine"))
             self._unowned_search_ids.intersection_update(quarantine)
             self._unowned_search_ids.update(quarantine)
             if not self._registry_authoritative:
                 retired = set()
+                history_ids = dict(ssh_ids)
                 if not ssh_err:
-                    # Only a revoked SSH entry now absent from a complete registry explains an
-                    # isolated index. Never discount independent generations, events or tasks.
-                    retired = {r[0] for r in db.execute("SELECT node_id FROM ssh_search_retirements")
-                               if r[0] not in ssh_ids}
-                history = self._unregistered_mesh_history(db, stored, ssh_ids, unowned - active_legacy - retired)
+                    # DB revocation can commit before the final registry write. A pending
+                    # flag alone is not proof; still check all independent Mesh history.
+                    retired = {r[0] for r in db.execute("SELECT node_id FROM ssh_search_retirements")}
+                    for node, reg in ssh_ids.items():
+                        if search.ssh_revoked(db, node, reg):
+                            retired.add(node)
+                            # A stale backup doesn't turn the current SSH owner's events into Mesh history.
+                            if owner := search.ssh_owner(db, node):
+                                history_ids[node] = owner[0]
+                history = self._unregistered_mesh_history(db, stored, history_ids, unowned - active_legacy - retired)
                 if retry:
                     self._recovering_mesh_ids.difference_update((ssh_ids.keys() | retired) - history)
                 self._recovering_mesh_ids.update(history)
@@ -659,6 +662,9 @@ class Gateway(SetupOnboarding):
                 self._registry_authoritative = True
                 return
             for node_id in peer_ids:
+                if node_id in bound and node_id not in indexed:
+                    # An empty SSH reservation must not attach to a future Mesh projection.
+                    db.execute("DELETE FROM ssh_search_owners WHERE node_id=?", (node_id,))
                 gen = stored.get(node_id)
                 if not gen:
                     gen = secrets.token_hex(16)
@@ -705,6 +711,8 @@ class Gateway(SetupOnboarding):
                 # look like Mesh property on the next boot.
                 if node_id in self._unowned_search_ids:
                     search.quarantine_nodes(db, (node_id,))
+                elif not search.has_index(db, node_id):
+                    db.execute("DELETE FROM ssh_search_owners WHERE node_id=?", (node_id,))
                 db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
                            (node_id, gen))
         self._mesh_generations[node_id] = gen

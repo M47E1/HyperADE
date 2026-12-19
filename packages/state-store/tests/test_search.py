@@ -125,6 +125,72 @@ class SearchTests(unittest.TestCase):
             self.assertFalse(db.execute("SELECT 1 FROM node_generations").fetchone())
             self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 16)))
 
+    def test_ssh_index_binding_is_not_a_node_id_or_a_registry_stamp(self):
+        db = self.database(WithoutFts)
+        with db:
+            self.assertTrue(search.claim_ssh(db, "box", "a", "stamp-a"))
+            search.index_thread(db, "box", "codex", dict(id="t", title="Original"))
+            self.assertFalse(search.claim_ssh(db, "box", "b", "stamp-b"))
+            search.purge_nodes(db, {"box"})
+            search.purge_nodes(db, {"box"}, "b")
+            self.assertTrue(search.query(db, "Original"))
+            search.quarantine_nodes(db, {"box"})
+        with db:
+            _migrate(db)
+            self.assertTrue(search.owns_ssh(db, "box", "a", "stamp-a"))
+            self.assertFalse(search.owns_ssh(db, "box", "a", "different-host"))
+            self.assertFalse(search.owns_ssh(db, "box", "b", "stamp-b"))
+            self.assertEqual(search.recover_ssh(db, {"box": "b"}, {"box"}), set())
+            tasks.revoke_node(db, "box", "a")
+            self.assertFalse(search.owns_ssh(db, "box", "a", "stamp-a"))
+            self.assertEqual(search.recover_ssh(db, {"box": "a"}, {"box"}), set())
+            self.assertTrue(db.execute("SELECT 1 FROM search_quarantine WHERE node_id='box'").fetchone())
+            search.purge_nodes(db, {"box"}, "a")
+            self.assertTrue(search.query(db, "Original"))
+            tasks.revoke_node(db, "empty", "a")
+            self.assertFalse(search.claim_ssh(db, "empty", "a", "stamp-a"))
+            self.assertTrue(search.claim_ssh(db, "empty", "b", "stamp-b"))
+            self.assertFalse(search.claim_ssh(db, "empty", "c", "stamp-c"))
+            self.assertFalse(search.claim_ssh(db, "empty", "b", "different-host"))
+            self.assertEqual(search.ssh_owner(db, "empty"), ("b", "stamp-b"))
+
+    def test_ssh_upgrade_only_consumes_original_eligible_indexes_once(self):
+        db = self.legacy_store(15, WithoutFts)
+        nodes = ("threads", "workspaces", "revoked", "isolated", "retired", "mesh", "owned", "unsigned")
+        with db:
+            search.index_thread(db, "threads", "codex", dict(id="t", title="Original"))
+            for node in nodes[1:]:
+                search.index_workspaces(db, node, "codex", [dict(id="w", name="Library")])
+        with db:
+            _migrate(db)
+            # No complete registry on this boot. Later writes must not expand the upgrade set.
+            search.index_workspaces(db, "later", "codex", [dict(id="w", name="Later")])
+            tasks.revoke_node(db, "revoked", "a")
+            search.quarantine_nodes(db, ("isolated", "retired"))
+            db.execute("INSERT INTO ssh_search_retirements VALUES ('retired')")
+            db.execute("INSERT INTO node_generations VALUES ('mesh','peer')")
+            db.execute("INSERT INTO ssh_search_owners VALUES ('owned','b','original')")
+        with db:
+            _migrate(db)
+            search.migrate_ssh_owners(db, [(node, "a", "stamp") for node in (*nodes[:-1], "later")])
+            self.assertEqual(dict(db.execute("SELECT node_id,registration_id FROM ssh_search_owners")),
+                             {"threads": "a", "workspaces": "a", "owned": "b"})
+        with db:
+            _migrate(db)
+            search.migrate_ssh_owners(db, [("unsigned", "a", "stamp")])
+            self.assertIsNone(search.ssh_owner(db, "unsigned"))
+            self.assertFalse(db.execute("SELECT 1 FROM ssh_search_upgrade").fetchone())
+
+    def test_new_or_empty_store_never_imports_a_file_stamp_over_data(self):
+        for db in (self.database(), self.legacy_store(15, WithoutFts)):
+            with db:
+                _migrate(db)
+                search.index_thread(db, "later", "codex", dict(id="t", title="Original"))
+            with db:
+                _migrate(db)
+                search.migrate_ssh_owners(db, [("later", "a", "stamp")])
+                self.assertIsNone(search.ssh_owner(db, "later"))
+
     def test_existing_v3_store_migrates_in_place(self):
         db = self.legacy_store(3)
         with db:
