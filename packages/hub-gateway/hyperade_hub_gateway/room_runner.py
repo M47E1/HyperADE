@@ -333,13 +333,8 @@ class _Turn:
     def origin(self):
         return self.seat["node_id"], self.seat["adapter_id"]
 
-    @property
-    def prompt_overflow(self):
-        return self._fence == _FENCE_ALL
-
-    @property
-    def alias_overflow(self):
-        return self._fence == _FENCE_ALIAS
+    prompt_overflow = property(lambda self: self._fence == _FENCE_ALL)
+    alias_overflow = property(lambda self: self._fence == _FENCE_ALIAS)
 
     def is_filtered(self, req_id):
         return self._fence == _FENCE_ALL or req_id in self.filtered_prompts
@@ -351,29 +346,31 @@ class _Turn:
         if self.collection:
             self.collection.threads.add((*self.origin, thread_id))
 
+    def _matches_scope(self, data):
+        if (data.get("node_generation", self.generation) != self.generation
+                or self.receipt and data.get("node_instance_id") not in (None, self.receipt.get("node_instance_id"))):
+            return False
+        return all(type(data[k]) is int and data[k] == exp for k, exp in (
+            ("room_epoch", self.room["epoch"]), ("seat_epoch", self.seat["epoch"]),
+            ("turn_count", self.turn_count)) if exp is not None and k in data)
+
     def _matches_ev(self, ev, *, exact_turn=False, check_epoch=True):
-        """Match a validated evidence tuple against this turn's canonical (origin, epoch, receipt) vector."""
+        """Match validated approval evidence against this turn's (origin, epoch, receipt) vector."""
         if ev is None:
             return False
-        tid, seq, instance, epoch, count, room_ep, seat_ep, gen = ev
-        receipt = self.receipt
-        checks = [(gen, self.generation), (room_ep, self.room["epoch"]), (seat_ep, self.seat["epoch"])]
-        if self.turn_count is not None:
-            checks.append((count, self.turn_count))
-        if check_epoch and self.turn_count:
-            checks.append((epoch, self.turn_count))
-        if receipt:
-            checks.append((instance, receipt.get("node_instance_id")))
-            if exact_turn:
-                checks.extend(((tid, receipt["turn_id"]), (seq, receipt.get("turn_seq"))))
-        return not any(v is not _UNSET and v != exp for v, exp in checks)
+        tid, seq, inst, epoch, count, room_ep, seat_ep, gen = ev
+        r = self.receipt
+        checks = ((gen, self.generation, True), (room_ep, self.room["epoch"], True),
+                  (seat_ep, self.seat["epoch"], True), (count, self.turn_count, self.turn_count is not None),
+                  (epoch, self.turn_count, check_epoch and bool(self.turn_count)),
+                  (inst, r and r.get("node_instance_id"), bool(r)),
+                  (tid, r and r["turn_id"], exact_turn), (seq, r and r.get("turn_seq"), exact_turn))
+        return not any(on and v is not _UNSET and v != exp for v, exp, on in checks)
 
     def _matches_proof(self, proof, *, require_identity=True):
-        seq, instance = self.receipt.get("turn_seq"), self.receipt.get("node_instance_id")
-        return (all(self._matches_ev(ev, exact_turn=True) for ev in proof)
-                and (not require_identity or any(
-                    ev[0] is not _UNSET or bool(instance and ev[2] == instance and seq is not None and ev[1] == seq)
-                    for ev in proof)))
+        seq, inst = self.receipt.get("turn_seq"), self.receipt.get("node_instance_id")
+        return all(self._matches_ev(ev, exact_turn=True) for ev in proof) and (
+            not require_identity or any(ev[0] is not _UNSET or (inst and ev[2] == inst and seq is not None and ev[1] == seq) for ev in proof))
 
     def matches_receipt(self, *sources, require_identity=True):
         """Reject conflicting evidence; early detail also needs positive turn identity."""
@@ -1595,14 +1592,14 @@ class RoomRunner:
         elif len(candidates) >= 8 or (not candidates and len(self._early_prompts) >= 256):
             if filtered:
                 live = self._live_starts(bucket[:3])
-                covered = [(t, r) for t in live if (r := self._isolated[t.request_id]).covers(db, key, t.request_id, run)]
-                for turn, _ in covered:
-                    turn._fence = _FENCE_ALL
-                if not any(r.thread_id is not None for _, r in covered):
-                    # Only new starts covered this ID. A resumed thread may claim it on a later rename.
-                    for turn in live:
-                        if turn.seat["thread_id"] is not None:
-                            turn._fence = max(turn._fence, _FENCE_ALIAS)
+                covered = {t.request_id: self._isolated[t.request_id] for t in live
+                           if self._isolated[t.request_id].covers(db, key, t.request_id, run)}
+                unmapped = not any(r.thread_id is not None for r in covered.values())
+                for turn in live:
+                    if turn.request_id in covered:
+                        turn._fence = _FENCE_ALL
+                    elif unmapped and turn.seat["thread_id"] is not None:
+                        turn._fence = max(turn._fence, _FENCE_ALIAS)
             return
         candidates[proof] = callback, filtered, require_identity
         self._early_prompts[bucket] = candidates
@@ -1622,11 +1619,10 @@ class RoomRunner:
             tid, req_id = bucket[3:]
             if confirmed and tid in confirmed.aliases:
                 for proof, (callback, filtered, require_identity) in self._early_prompts.pop(bucket).items():
-                    if not confirmed._matches_proof(proof, require_identity=require_identity):
-                        continue
-                    if filtered:
-                        confirmed.filtered_prompts.add(req_id)
-                    replay.append((callback, req_id))
+                    if confirmed._matches_proof(proof, require_identity=require_identity):
+                        if filtered:
+                            confirmed.filtered_prompts.add(req_id)
+                        replay.append((callback, req_id))
             elif not pending:
                 del self._early_prompts[bucket]
         # Merge all matching aliases before even the first inbox write.
@@ -1667,16 +1663,15 @@ class RoomRunner:
             return False
         ids = [tid for tid in (event.get("thread_id"), payload.get("initial_thread_id"))
                if isinstance(tid, str) and tid.strip()]
-        if turn.aliases.isdisjoint(ids):
-            return False
-        ev = turn_evidence(payload)
-        if not turn._matches_ev(ev, check_epoch=event["type"] != "thread.updated"):
+        if turn.aliases.isdisjoint(ids) or not turn._matches_scope(payload):
             return False
         if event["type"] == "thread.updated":
+            if turn_evidence(payload) is None:
+                return False  # A malformed rename cannot activate a deferred approval fence.
             for tid in ids:
                 turn.remember(tid)
             return False
-        return ev[0] == turn.receipt["turn_id"]
+        return turn.receipt["turn_id"] == (payload.get("turn_id") or payload.get("turnId"))
 
     def renamed_prompt_ids(self, event, generation):
         """Under hub.lock, apply late alias fences in the inbox transaction preceding observe()."""

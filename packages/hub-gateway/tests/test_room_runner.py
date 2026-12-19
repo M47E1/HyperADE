@@ -2318,33 +2318,47 @@ class RoomRunnerTests(unittest.TestCase):
 
         a, b, x = "lat-a", "lat-b", "lat-x"
         prompt = dict(request_id="late", title="Edit", summary="Private", options=[{"name": "Choice"}])
+        mid_fences = {}
+        mapped_entries = [dict(request_id="mapped", title="Old", turn_seq=200 + i) for i in range(8)]
 
         def overflow(call):
+            a_detail = dict(call[1], id=a, messages=[], pending_approvals=mapped_entries)
+            self.app.get_thread.side_effect = lambda *_, d=a_detail: d
+            self.api("GET", "/api/nodes/local/agents/codex/threads/" + a)
+            self.publish((call[0], dict(call[1], thread_id=a)), "turn.approval_required",
+                         filtered=True, request_id="mapped", title="Edit")
+            mid_fences.update({(t.seat["thread_id"] or "new"): t._fence for t in self.runner._running.values()})
+            # Second real unmapped overflow on x hits the alias-fence branch while a is already _FENCE_ALL.
             self.publish(call, "turn.approval_required", filtered=True, **prompt)
 
-        first, _, _ = self._concurrent_at_capacity(8, a, b, x, overflow)
-        turn = next(t for t in self.runner._running.values() if a in t.aliases)
+        _, peer, _ = self._concurrent_at_capacity(8, a, b, x, overflow)
+        self.assertEqual(mid_fences, {a: _FENCE_ALL, b: _FENCE_NONE, "new": _FENCE_ALL})
+        turn_a = next(t for t in self.runner._running.values() if a in t.aliases)
+        turn = next(t for t in self.runner._running.values() if b in t.aliases)
+        turn_c = next(t for t in self.runner._running.values() if t not in (turn_a, turn))
+        self.assertEqual((turn_a._fence, turn_a.prompt_overflow, turn_a.alias_overflow), (_FENCE_ALL, True, False))
+        self.assertEqual((turn_c._fence, turn_c.prompt_overflow, turn_c.alias_overflow), (_FENCE_ALL, True, False))
         self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALIAS, False, True))
-        turn.remember(a)
+        turn.remember(b)
         self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALIAS, False, True))
         with self.hub.store.transaction() as db:
             run = db.execute(
                 """SELECT t.id AS task_id, c.turn_id, r.request_id AS dispatch_id FROM tasks t
                    JOIN task_runs c ON c.task_id=t.id LEFT JOIN task_receipts r ON r.task_id=t.id
-                   WHERE t.thread_id=?""", (a,),
+                   WHERE t.thread_id=?""", (b,),
             ).fetchone()
         with self.hub.lock:
             for invalid in ({"turn_id": None}, {"turn_id": ""}):
                 with self.assertRaises(rooms.StaleEpoch):
-                    self.runner.decision_turn(("local", "codex", a), "", run, invalid)
+                    self.runner.decision_turn(("local", "codex", b), "", run, invalid)
 
-        self.publish(first, "turn.approval_required", **prompt)
-        item, = (i for i in self.hub.list_inbox({})["items"] if i["thread_id"] == a)
+        self.publish(peer, "turn.approval_required", **prompt)
+        item, = (i for i in self.hub.list_inbox({})["items"] if i["thread_id"] == b)
         entered, release = Event(), Event()
-        native = ({}, dict(first[1], thread_id=x))
+        native = ({}, dict(peer[1], thread_id=x))
 
         def blocked_decline(*_):
-            self.publish(native, "thread.updated", initial_thread_id=a)
+            self.publish(native, "thread.updated", initial_thread_id=b)
             entered.set()
             self.assertTrue(release.wait(5))
             raise AdapterError(409, "thread_busy", "Retry later")
@@ -2363,10 +2377,7 @@ class RoomRunnerTests(unittest.TestCase):
             attempt.assert_called_once()
         self.assertEqual((retry["error"], retry["status"]), ("thread_busy", "pending"))
         self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALL, True, False))
-        # Monotonicity: once fenced at _FENCE_ALL, re-arming _FENCE_ALIAS never regresses.
-        self.assertEqual(max(turn._fence, _FENCE_ALIAS), _FENCE_ALL)
         self.assertNotEqual((turn.prompt_overflow, turn.alias_overflow), (True, True))
-        self.assertGreaterEqual(turn._fence, _FENCE_NONE)
         blocked = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"}, 403)
         self.assertEqual(blocked["error"], "filtered_decision_blocked")
         self.app.answer_approval.return_value = {"ok": True}
@@ -2374,7 +2385,57 @@ class RoomRunnerTests(unittest.TestCase):
             self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"})["status"],
             "declined",
         )
-        self.app.answer_approval.assert_called_once_with("codex", a, "late", "decline")
+        self.app.answer_approval.assert_called_once_with("codex", b, "late", "decline")
+
+    def test_turn_two_completed_with_stale_inbox_epoch_one_finishes_room(self):
+        self.room(READER)
+        self.send("First")
+        first = self.calls[-1]
+        self.finish(first, "done-1")
+        self.send("Second")
+        second = self.calls[-1]
+        self.assertEqual(second[1]["thread_id"], first[1]["thread_id"])
+        turn, = self.runner._running.values()
+        # Approval evidence on turn 2 must still reject mismatched inbox epoch=1.
+        self.assertFalse(turn.matches_receipt({"turn_id": second[1]["turn_id"], "epoch": 1}))
+        with self.hub.store.transaction() as db:
+            run = db.execute(
+                """SELECT t.id AS task_id, c.turn_id, r.request_id AS dispatch_id FROM tasks t
+                   JOIN task_runs c ON c.task_id=t.id LEFT JOIN task_receipts r ON r.task_id=t.id
+                   WHERE t.thread_id=?""", (second[1]["thread_id"],),
+            ).fetchone()
+        with self.hub.lock, self.assertRaises(rooms.StaleEpoch):
+            self.runner.decision_turn(("local", "codex", second[1]["thread_id"]), "", run, {"epoch": 1})
+        # Non-approval terminal event carrying legacy epoch=1 must still complete turn 2.
+        self.finish(second, "done-2", epoch=1, turn_seq=second[1]["turn_seq"],
+                    node_instance_id=second[1]["node_instance_id"])
+        state = self.state()
+        self.assertEqual((state["room"]["phase"], state["seats"][0]["status"]), ("idle", "idle"))
+        self.assertEqual(self.messages()[0]["body"], "done-2")
+        self.send("Third")
+        self.assertEqual(len(self.calls), 3)
+        # Live turn.approval_required carrying mismatched inbox epoch=1 is still dropped from inbox.
+        self.publish(self.calls[-1], "turn.approval_required", request_id="stale-ep", title="Edit", epoch=1)
+        self.assertFalse(self.hub.list_inbox({})["items"])
+
+    def test_turn_two_delta_with_stale_inbox_epoch_one_preserves_answer(self):
+        self.room(READER)
+        self.send("First")
+        first = self.calls[-1]
+        self.finish(first, "done-1")
+        self.send("Second")
+        second = self.calls[-1]
+        self.assertEqual(second[1]["thread_id"], first[1]["thread_id"])
+        self.publish(second, "turn.delta", delta="SecondTurnAnswer", epoch=1,
+                     turn_seq=second[1]["turn_seq"], node_instance_id=second[1]["node_instance_id"])
+        self.publish(second, "turn.completed", epoch=1,
+                     turn_seq=second[1]["turn_seq"], node_instance_id=second[1]["node_instance_id"])
+        self.drain()
+        state = self.state()
+        self.assertEqual((state["room"]["phase"], state["seats"][0]["status"]), ("idle", "idle"))
+        self.assertEqual(self.messages()[0]["body"], "SecondTurnAnswer")
+        self.send("Third")
+        self.assertEqual(len(self.calls), 3)
 
     def test_normal_prompt_and_alias_fidelity(self):
         self.room(READER)

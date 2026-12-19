@@ -149,25 +149,21 @@ def _task_run(db, key, generation):
     ).fetchone()
 
 
-_EVIDENCE_INTS = ("epoch", "turn_seq", "turn_count", "room_epoch", "seat_epoch")
-_EVIDENCE_IDS = ("turn_id", "turnId", "node_instance_id")
 _UNSET = object()
+_EVIDENCE_FIELDS = ("turn_seq", "node_instance_id", "epoch", "turn_count", "room_epoch", "seat_epoch", "node_generation")
 
 
 def turn_evidence(payload, turn_count=None):
     """Validate optional wire fields once; return a canonical hashable vector, or None."""
-    if (any(k in payload and type(payload[k]) is not int for k in _EVIDENCE_INTS)
+    if (any(k in payload and type(payload[k]) is not int for k in ("turn_seq", "epoch", "turn_count", "room_epoch", "seat_epoch"))
             or turn_count and payload.get("epoch", turn_count) != turn_count
-            or any(k in payload and (not isinstance(payload[k], str) or not payload[k].strip()) for k in _EVIDENCE_IDS)
-            or "turn_id" in payload and "turnId" in payload and payload["turn_id"] != payload["turnId"]):
-        return None
-    gen = payload.get("node_generation", _UNSET)
-    if gen is not _UNSET and not isinstance(gen, str):  # Local: "".
+            or any(k in payload and (not isinstance(payload[k], str) or not payload[k].strip())
+                   for k in ("turn_id", "turnId", "node_instance_id"))
+            or "turn_id" in payload and "turnId" in payload and payload["turn_id"] != payload["turnId"]
+            or "node_generation" in payload and not isinstance(payload["node_generation"], str)):
         return None
     tid = payload["turn_id"] if "turn_id" in payload else payload.get("turnId", _UNSET)
-    return (tid, payload.get("turn_seq", _UNSET), payload.get("node_instance_id", _UNSET),
-            payload.get("epoch", _UNSET), payload.get("turn_count", _UNSET),
-            payload.get("room_epoch", _UNSET), payload.get("seat_epoch", _UNSET), gen)
+    return (tid, *(payload.get(k, _UNSET) for k in _EVIDENCE_FIELDS))
 
 
 def valid_turn_evidence(payload, turn_count=None):
@@ -177,25 +173,19 @@ def valid_turn_evidence(payload, turn_count=None):
 
 def _matches_run(run, payload):
     ev = turn_evidence(payload, run["turn_count"] if run is not None else None)
-    if ev is None:
-        return False
-    if run is None:
-        return True
+    if ev is None or run is None:
+        return ev is not None
     tid, seq, instance = ev[:3]
     seq = run["turn_seq"] if seq is _UNSET else seq
-    return not (
-        (tid is not _UNSET and run["turn_id"] and tid != run["turn_id"])
-        or (instance is not _UNSET and run["node_instance_id"] and instance != run["node_instance_id"])
-        # Native steer advances the node sequence without starting a new turn.
-        or type(seq) is not int or seq < run["turn_seq"]
-    )
+    # Native steer advances the node sequence without starting a new turn.
+    return not (tid is not _UNSET and run["turn_id"] and tid != run["turn_id"]
+                or instance is not _UNSET and run["node_instance_id"] and instance != run["node_instance_id"]
+                or type(seq) is not int or seq < run["turn_seq"])
 
 
 def _current_epoch(run, payload):
-    if run:
-        return max(1, run["turn_count"])
-    epoch = payload.get("epoch")
-    return epoch if type(epoch) is int and epoch > 0 else 1
+    ep = payload.get("epoch")
+    return max(1, run["turn_count"]) if run else (ep if type(ep) is int and ep > 0 else 1)
 
 
 def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
