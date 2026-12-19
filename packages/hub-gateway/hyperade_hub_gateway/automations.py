@@ -166,6 +166,7 @@ class _Run:
     worktree_task_id: str
     deadline: float
     task: _Turn | None = None
+    projection: tuple[int, int, str] | None = None
 
 
 class Automations:
@@ -185,12 +186,16 @@ class Automations:
         self._running = {}
 
     def _secrets(self, db):
+        keys, unresolved = self._secret_state(db)
+        return {k: v for k, v in keys.items() if k not in unresolved}
+
+    def _secret_state(self, db):
         try:
             self.path.parent.lstat()
             with private_directory(self.path.parent):
                 raw = read_private(self.path, max_bytes=_SECRET_LIMIT)
         except FileNotFoundError:
-            return {}
+            return {}, {}
         keys = decode_json(raw, max_bytes=_SECRET_LIMIT)
         pending = {}
         # The normal format is still {id: secret} (including IDs "keys" and "pending").
@@ -200,28 +205,35 @@ class Automations:
                 raise ValueError("Invalid pending secrets")
         if not isinstance(keys, dict) or any(not re.fullmatch(_ID, k) or not _valid_secret(v) for k, v in keys.items()):
             raise ValueError("Invalid automation secrets")
+        unresolved = {}
         for auto_id, entry in pending.items():
             if (not re.fullmatch(_ID, auto_id) or not isinstance(entry, dict)
-                    or entry.keys() != {"prev", "expected_updated_at", "deleted"}):
+                    or entry.keys() - {"previous_updated_at"} != {"prev", "expected_updated_at", "deleted"}):
                 raise ValueError("Invalid pending secret")
             prev, expected, deleted = entry["prev"], entry["expected_updated_at"], entry["deleted"]
+            previous = entry.get("previous_updated_at")
             if (prev is not None and not _valid_secret(prev) or type(deleted) is not bool
+                    or previous is not None and type(previous) not in (int, float)
                     or deleted and (expected is not None or auto_id in keys)
                     or not deleted and type(expected) not in (int, float)):
                 raise ValueError("Invalid secret revision")
             row = db.execute("SELECT updated_at FROM automations WHERE id=?", (auto_id,)).fetchone()
-            committed = row is None if deleted else row is not None and row[0] == expected
-            if not committed:
-                if prev is None:
-                    keys.pop(auto_id, None)
-                else:
-                    keys[auto_id] = prev
-        if pending:
-            self._save(keys)  # No verification against an unresolved journal.
-        return keys
+            revision = row["updated_at"] if row else None
+            if revision == expected:  # Deletion expects an absent row.
+                continue
+            if "previous_updated_at" not in entry or revision != previous:
+                # Neither commit nor rollback is proven. Keep both values quarantined.
+                unresolved[auto_id] = entry
+            elif prev is None:
+                keys.pop(auto_id, None)
+            else:
+                keys[auto_id] = prev
+        if len(unresolved) != len(pending):
+            self._save(keys, unresolved)
+        return keys, unresolved
 
-    def _save(self, keys):
-        raw = encode_json(keys)
+    def _save(self, keys, pending=None):
+        raw = encode_json({"keys": keys, "pending": pending} if pending else keys)
         if len(raw) > _SECRET_LIMIT:
             raise ValueError("Automation secret storage full")
         with private_directory(self.path.parent, create=True):
@@ -290,16 +302,19 @@ class Automations:
                     current = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
                     if current != old:
                         raise _error(409, "automation_changed" if old else "automation_exists")
-                    before = self._secrets(db)
+                    before, pending = self._secret_state(db)
+                    if auto_id in pending and supplied == "":
+                        raise _error(409, "secret_revision_conflict")
                     keys = before.copy()
                     if supplied is None or not old and supplied == "":
                         keys.pop(auto_id, None)
                     elif supplied != "":
                         keys[auto_id] = supplied
-                    if keys != before:
-                        entry = dict(prev=before.get(auto_id), deleted=rule is None,
+                    if keys != before or auto_id in pending:
+                        entry = dict(prev=None if auto_id in pending else before.get(auto_id), deleted=rule is None,
+                                     previous_updated_at=old["updated_at"] if old else None,
                                      expected_updated_at=rule["updated_at"] if rule else None)
-                        self._save({"keys": keys, "pending": {auto_id: entry}})
+                        self._save(keys, pending | {auto_id: entry})
                         staged = True
                     if rule is None:
                         db.execute("DELETE FROM automations WHERE id=?", (auto_id,))
@@ -311,12 +326,13 @@ class Automations:
                         db.execute(f"INSERT INTO automations ({','.join(columns)}) VALUES (:{',:'.join(columns)})", rule)
             except BaseException:
                 if staged:
-                    self._save(before)
+                    self._save(before, pending)
                 raise
             if staged:
                 # Already committed. On an interrupted cleanup the next reader consults SQLite.
+                pending.pop(auto_id, None)
                 with suppress(OSError, ValueError):
-                    self._save(keys)
+                    self._save(keys, pending)
             return keys
 
     def _reserve(self, auto_id, headers, body, tunnel):
@@ -542,43 +558,87 @@ class Automations:
             db.execute("""UPDATE automation_runs SET status='failed', finished_at=?, summary='hub_restarted'
                           WHERE status='running'""", (self.clock(),))
 
+    def observe_turn(self, key, *, replacing=False):
+        """Gateway holds its publication lock. Snapshot the committed task, not the raw event."""
+        if not self._running or key[0] != self.hub.local_id:
+            return
+        with suppress(sqlite3.Error), self._lock, self.hub.store.transaction() as db:
+            row = db.execute("""SELECT t.id, t.turn_count, t.state, r.request_id FROM tasks t
+                                JOIN task_receipts r ON r.task_id=t.id AND r.turn_count=t.turn_count
+                                JOIN task_runs tr ON tr.task_id=t.id
+                                WHERE t.node_id=? AND t.adapter_id=? AND (t.thread_id=? OR tr.initial_thread_id=?)
+                                  AND t.revoked=0 AND r.request_id LIKE 'automation-%'""", (*key, key[2])).fetchone()
+            if row and (replacing or row["state"] in ("ABORTED", "DONE")):
+                run = self._running.get(row["request_id"].removeprefix("automation-"))
+                if run:
+                    run.projection = (row["id"], row["turn_count"], row["state"])
+
     @staticmethod
     def _turn_status(db, run):
         turn = run.task
         row = db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.state, t.turn_count,
-                                   r.turn_id, r.node_instance_id, tr.started_seq
+                                   r.turn_id, r.node_instance_id, r.turn_seq, r.request_id
                             FROM tasks t JOIN task_receipts r ON r.task_id=t.id
-                            JOIN task_runs tr ON tr.task_id=t.id
                             WHERE t.id=? AND r.turn_count=? AND t.revoked=0 AND r.request_id=?""",
                          (turn.task_id, turn.turn_count, "automation-" + run.run_id)).fetchone()
         if not row:
             return "failed"
         advanced = row["turn_count"] != turn.turn_count
-        turn_id = turn.turn_id or row["turn_id"]  # The first event can supply a missing ID.
-        if turn_id or advanced:
-            # tasks projects only the newest turn. The receipt pins the original task,
-            # including its thread.updated alias; an untagged turn ends at the next start.
-            events = db.execute("""SELECT seq, type, payload_json FROM events
-                                   WHERE node_id=? AND node_generation=? AND adapter_id=? AND thread_id IN (?,?) AND seq>?
-                                   AND type IN ('turn.completed','turn.failed','turn.stopped') ORDER BY seq""",
-                                (row["node_id"], row["node_generation"], row["adapter_id"],
-                                 turn.thread_id, row["thread_id"], turn.start_seq))
-            for event in events:
-                if not turn_id and row["started_seq"] is not None and event["seq"] > row["started_seq"]:
-                    break
-                payload = json.loads(event["payload_json"]).get("payload", {})
-                if turn_id and (payload.get("turn_id") or payload.get("turnId")) != turn_id:
-                    continue
-                if (row["node_instance_id"] and payload.get("node_instance_id")
-                        and row["node_instance_id"] != payload["node_instance_id"]):
-                    continue
-                failed = event["type"] != "turn.completed" or payload.get("status") in (
-                    "failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
-                if not advanced and not failed and row["state"] in ("ABORTED", "WAITING_APPROVAL"):
-                    break  # A completion cannot override a denied or still-pending approval.
-                return "failed" if failed else "ok"
+        if not advanced and row["state"] not in ("ABORTED", "DONE"):
+            return None
+        scope = row["node_id"], row["adapter_id"], turn.thread_id, row["thread_id"]
+        # Inbox cleanup cancels still-open items *because* of a turn end. That isn't an answer.
+        decisions = db.execute("""SELECT request_id, status, reason FROM decision_items WHERE source='adapter'
+                                  AND node_id=? AND adapter_id=? AND thread_id IN (?,?) AND epoch=?""",
+                               (*scope, turn.turn_count))
+        settled = set()
+        for request_id, status, reason in decisions:
+            if (status in ("pending", "resolving", "needs_reconcile")
+                    or status == "cancelled" and reason in ("turn.completed", "turn.failed", "turn.stopped")):
+                return "failed"
+            settled.add(request_id)
         if not advanced:
-            return {"ABORTED": "failed", "DONE": "ok"}.get(row["state"])
+            return "ok" if row["state"] == "DONE" else "failed"
+        if run.projection and run.projection[:2] == (turn.task_id, turn.turn_count):
+            # tasks.start aborts an unfinished predecessor before incrementing turn_count.
+            return "ok" if run.projection[2] == "DONE" else "failed"
+
+        # Missing snapshot: never use the newest task_runs.started_seq as the next turn's boundary.
+        turn_id = turn.turn_id or row["turn_id"]
+        events = db.execute("""SELECT type, payload_json FROM events
+                               WHERE node_id=? AND adapter_id=? AND thread_id IN (?,?) AND node_generation=? AND seq>?
+                               AND type IN ('turn.started','turn.approval_required','turn.question',
+                                            'turn.completed','turn.failed','turn.stopped') ORDER BY seq""",
+                            (*scope, row["node_generation"], turn.start_seq))
+        for event in events:
+            payload = json.loads(event["payload_json"]).get("payload", {})
+            if (row["node_instance_id"] and payload.get("node_instance_id")
+                    and row["node_instance_id"] != payload["node_instance_id"]):
+                continue
+            ev_turn = payload.get("turn_id") or payload.get("turnId")
+            if event["type"] == "turn.started":
+                if ev_turn and db.execute("""SELECT 1 FROM task_receipts WHERE task_id=? AND node_instance_id=?
+                                             AND turn_id=? AND turn_count<=?""",
+                                          (turn.task_id, row["node_instance_id"], ev_turn, turn.turn_count)).fetchone():
+                    continue
+                if not ev_turn and (payload.get("request_id") == row["request_id"]
+                                    or payload.get("epoch") == turn.turn_count
+                                    or row["turn_seq"] is not None and payload.get("turn_seq") == row["turn_seq"]):
+                    continue
+                break
+            if ev_turn and ev_turn != turn_id:
+                continue
+            if event["type"] in ("turn.approval_required", "turn.question"):
+                request_id = payload.get("request_id") or payload.get("approval_id")
+                if not isinstance(request_id, str) or request_id not in settled:
+                    return "failed"
+                continue
+            if turn.turn_id and not ev_turn:
+                continue
+            failed = event["type"] != "turn.completed" or payload.get("status") in (
+                "failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
+            return "failed" if failed else "ok"
+        return "failed"
 
     def tick(self, epoch=None):
         if epoch is None:

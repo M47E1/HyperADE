@@ -662,6 +662,8 @@ class Gateway(SetupOnboarding):
                     return
                 raise
             if added and not demo and getattr(self, "store", None) is not None:
+                if event["type"] in ("turn.completed", "turn.failed", "turn.stopped"):
+                    self.automations.observe_turn((event.get("node_id"), event.get("adapter_id"), event.get("thread_id")))
                 inbox_service.observe_published(self, event, gen, filtered=filtered)
                 self.room_runner.observe(event, gen)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
@@ -1076,6 +1078,7 @@ class Gateway(SetupOnboarding):
                             else:
                                 live_instance = self._track_instance(node_id, node_gen, node, seen_inst)
                             key = node_id, adapter, receipt.get("thread_id", thread)
+                            self.automations.observe_turn(key, replacing=True)
                             self._search_version += 1
                             version = self._search_version
 

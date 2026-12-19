@@ -91,12 +91,12 @@ class AutomationTests(unittest.TestCase):
         self.dispatch = Mock(return_value=None)
         self.start()
 
-    def start(self, node=None):
+    def start(self, node=None, *, demo=False):
         if hasattr(self, "session"):
             self.session.close()
         self.session = self.stack.enter_context(ExitStack())
         self.hub = Gateway(data_dir=self.root, clock=lambda: self.now, room_dispatch=self.dispatch,
-                           local_node=node or UnavailableNode())
+                           local_node=node or UnavailableNode(), demo=demo)
         self.session.callback(self.hub.close)
         self.primary = self.session.enter_context(running(GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN)))
 
@@ -196,7 +196,9 @@ class AutomationTests(unittest.TestCase):
         self.api("DELETE", ITEM, status=404)
 
     def test_secret_commit_failure_restores_update_and_delete(self):
-        created = self.create()
+        with patch.object(automations, "write_private", wraps=write_private) as save:
+            created = self.create()
+            self.assertIsNone(json.loads(save.call_args_list[0].args[1])["pending"][AUTO]["previous_updated_at"])
         path = self.hub.automations.path
         for method, body in (("POST", {"secret": KEY + "-new", "enabled": False}), ("DELETE", None)):
             with self.subTest(method=method), self.reject_commit(), \
@@ -204,6 +206,7 @@ class AutomationTests(unittest.TestCase):
                 self.api(method, ITEM, body, status=503)
                 pending = json.loads(save.call_args_list[0].args[1])["pending"][AUTO]
                 self.assertEqual(pending["prev"], KEY)
+                self.assertEqual(pending["previous_updated_at"], created["updated_at"])
                 self.assertEqual(pending["deleted"], method == "DELETE")
                 self.assertEqual(json.loads(read_private(path, max_bytes=4096)), {AUTO: KEY})
             self.assertEqual(self.api("GET", ROOT)["automations"], [created])
@@ -247,6 +250,30 @@ class AutomationTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.api("GET", ROOT)["automations"], [])
         self.assertEqual(saved(), {})
+
+    def test_conflicting_pending_secret_never_restores_or_authenticates_either_key(self):
+        self.now = 102
+        self.create()
+        path = self.hub.automations.path
+        candidate = KEY + "-staged"
+        entry = dict(prev=KEY, expected_updated_at=101, deleted=False)
+        for revision in ({"previous_updated_at": 100}, {}):  # Also fail closed on an ambiguous R1 journal.
+            with self.subTest(revision=revision):
+                journal = {"keys": {AUTO: candidate}, "pending": {AUTO: entry | revision}}
+                write_private(path, json.dumps(journal).encode())
+                with patch.object(automations, "_verify", wraps=automations._verify) as verify:
+                    self.hook(status=403)
+                    self.hook(custom(self.now, key=candidate), status=403)
+                    verify.assert_not_called()
+                rule = self.api("GET", ROOT)["automations"][0]
+                self.assertEqual((rule["updated_at"], rule["secret"]), (102, {"configured": False}))
+                self.assertEqual(json.loads(read_private(path, max_bytes=4096)), journal)
+        self.assertEqual((self.count(), self.count("automation_runs")), (0, 0))
+        self.create(id="other", secret=KEY + "-other")
+        self.assertEqual(json.loads(read_private(path, max_bytes=4096))["pending"], journal["pending"])
+        self.hook(status=403)
+        self.api("POST", ITEM, {"secret": None})
+        self.assertEqual(json.loads(read_private(path, max_bytes=4096)), {"other": KEY + "-other"})
 
     def test_running_map_changes_only_after_commit(self):
         service = self.hub.automations
@@ -543,6 +570,35 @@ class AutomationTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
         self.assertEqual(self.finished("failed")["summary"], "hub_restarted")
 
+    def test_first_live_recovery_failure_closes_store_and_retries_from_demo(self):
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None)
+        with self.hub.store.transaction() as db:
+            db.execute("INSERT INTO automation_runs(run_id,auto_id,started_at) VALUES ('stale',?,?)", (AUTO, self.now))
+        self.start(demo=True)
+        service = self.hub.automations
+        recover = service.reconcile_stale_runs
+        stores = []
+
+        def flaky_recovery():
+            stores.append(self.hub.store)
+            if len(stores) == 1:
+                raise sqlite3.OperationalError("first recovery failed")
+            recover()
+
+        with patch.object(service, "reconcile_stale_runs", side_effect=flaky_recovery):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "first recovery failed"):
+                self.hub.toggle_demo(False)
+            self.assertTrue(self.hub.demo_mode)
+            self.assertIsNone(self.hub.store)
+            with self.assertRaises(sqlite3.ProgrammingError), stores[0].transaction():
+                self.fail("failed boot leaked an open store")
+            self.hub.toggle_demo(False)
+            self.assertEqual(self.finished("failed")["summary"], "hub_restarted")
+            self.hub.toggle_demo(True)
+            self.hub.toggle_demo(False)
+            self.assertEqual(len(stores), 2)
+            self.assertIsNot(stores[0], stores[1])
+
     def test_remote_thread_rejected_on_create_update_and_legacy_dispatch(self):
         self.hub.automations.stop()
         target = dict(node_id="remote", workspace_id="original", adapter_id="codex")
@@ -631,6 +687,92 @@ class AutomationTests(unittest.TestCase):
                     self.assertEqual(tuple(task), (2 * (i + 1), "RUNNING"))
                 self.tick()
                 self.assertEqual(self.finished()["run_id"], run_id)
+
+    def start_untagged(self):
+        service = self.hub.automations
+        service.stop()
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None,
+                    target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        with patch.object(self.hub.local, "request", return_value=reply({"thread_id": "existing"})):
+            self.now += 60
+            self.tick()
+            run_id = self.runs()[0]["run_id"]
+            binding = self.wait_for(lambda: service._running[run_id].task)
+            self.assertIsNone(binding.turn_id)
+        return run_id
+
+    def manual_turn(self, turn_id):
+        data = json.dumps(dict(thread_id="existing", request_id="manual-" + turn_id, prompt="next")).encode()
+        with patch.object(self.hub.local, "request", return_value=reply(dict(thread_id="existing", turn_id=turn_id))):
+            self.hub.task_request("local", self.hub.local, "/node/v1/agents/codex/turns", {}, data)
+
+    def publish(self, kind, **payload):
+        self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id="existing",
+                               type=kind, payload=payload), demo=False)
+
+    def check_rollover(self, run_id, status):
+        # Exercise ledger fallback independently of the live projection, then tick with it intact.
+        service = self.hub.automations
+        run = service._running[run_id]
+        with patch.object(run, "projection", None), self.hub.store.transaction() as db:
+            self.assertEqual(service._turn_status(db, run), status)
+        self.tick()
+        self.assertEqual(self.finished(status)["run_id"], run_id)
+
+    def test_untagged_turn_ignores_old_failure_before_completion_and_rollover(self):
+        self.manual_turn("Z")
+        self.publish("turn.completed", turn_id="Z")
+        run_id = self.start_untagged()
+        self.publish("turn.started", request_id="automation-" + run_id)
+        self.publish("turn.failed", turnId="Z")
+        self.publish("turn.completed")
+        self.manual_turn("next")
+        self.check_rollover(run_id, "ok")
+
+    def test_untagged_replay_stops_at_first_new_start_not_latest_cursor(self):
+        run_id = self.start_untagged()
+        self.manual_turn("next")
+        self.publish("turn.started", turn_id="next")
+        self.publish("turn.completed")
+        self.manual_turn("later")
+        self.publish("turn.started", turn_id="later")
+        self.check_rollover(run_id, "failed")
+
+    def test_aborted_wait_cannot_be_reinterpreted_as_success_after_rollover(self):
+        run_id = self.start_untagged()
+        self.publish("turn.approval_required", request_id="pending")
+        self.publish("turn.completed")
+        with self.hub.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT state FROM tasks").fetchone()[0], "ABORTED")
+            self.assertEqual(db.execute("SELECT reason FROM decision_items").fetchone()[0], "turn.completed")
+        self.manual_turn("next")
+        self.check_rollover(run_id, "failed")
+
+    def test_projected_abort_without_inbox_item_beats_late_completion(self):
+        run_id = self.start_untagged()
+        self.publish("thread.updated", turn_id="current", status="failed")
+        self.publish("turn.completed", turn_id="current")
+        self.assertEqual(self.count("decision_items"), 0)
+        self.assertEqual(self.hub.automations._running[run_id].projection[2], "ABORTED")
+        self.manual_turn("next")
+        self.tick()
+        self.assertEqual(self.finished("failed")["run_id"], run_id)
+
+    def test_unnamed_approval_is_not_consent_even_without_a_decision_row(self):
+        run_id = self.start_untagged()
+        self.publish("turn.approval_required")
+        self.publish("turn.completed")
+        self.assertEqual(self.count("decision_items"), 0)
+        self.manual_turn("next")
+        self.check_rollover(run_id, "failed")
+
+    def test_resolved_approval_allows_untagged_completion_after_rollover(self):
+        run_id = self.start_untagged()
+        self.publish("turn.approval_required", request_id="resolved")
+        self.publish("thread.updated", resolved_approval_id="resolved")
+        self.publish("turn.completed")
+        self.manual_turn("next")
+        self.check_rollover(run_id, "ok")
 
     def test_interval_existing_thread_tracks_exact_turn_and_timeout(self):
         self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None, timeout_s=10,
