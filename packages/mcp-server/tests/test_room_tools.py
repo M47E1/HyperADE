@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mcp_server import HubClient, McpServer, ToolRegistry, serve_http
 from hyperade_mcp_server import __main__ as cli
+from hyperade_mcp_server.room_tools import load_room_token
 from hyperade_mcp_server.server import McpHttpServer
 from test_mcp_server import ServerCase, frame, sized, tool
 
@@ -151,8 +152,25 @@ class RoomToolsTests(ServerCase):
                 registry.call("hyperade_room_peers", {})
                 self.assertEqual(call.call_args.kwargs["room_token"], ROOM_TOKEN)
 
+    def test_agent_paths_rejected_before_reading_room_token(self):
+        error = "^Could not read private Room token file$"
+        with (TemporaryDirectory() as folder, patch.dict(os.environ, HYPERADE_ROOM_TOKEN=ROOM_TOKEN),
+              patch("hyperade_mcp_server.room_tools.read_private", return_value=ROOM_TOKEN.encode()) as read):
+            root = Path(folder)
+            for name in ("Auth.JSON", ".credentials.json", "credentials.json", "oauth_creds.json",
+                         *(f".{agent}{suffix}" for agent in ("codex", "claude") for suffix in (".JSON", "/a.token"))):
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
+                    load_room_token(root / name)
+            with patch.object(Path, "resolve", return_value=root / "auth.json"), self.assertRaisesRegex(ValueError, error):
+                load_room_token(root / "alias.token")
+            read.assert_not_called()
+            self.assertNotIn("HYPERADE_ROOM_TOKEN", os.environ)
+            self.assertEqual(load_room_token(root / ".hyperade-private" / "seat.token"), ROOM_TOKEN)
+
     def test_cli_room_credentials_forbid_http_before_startup(self):
-        for args in ([], ["--room-token-file", "seat.token"]):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for args in ([], ["--room-token-file", str(Path(tmp.name) / "seat.token")]):
             with (patch.dict(os.environ, {} if args else {"HYPERADE_ROOM_TOKEN": ROOM_TOKEN}, clear=True),
                   patch("hyperade_mcp_server.room_tools.read_private", return_value=ROOM_TOKEN.encode()),
                   patch.object(cli, "serve_http") as http, patch.object(cli, "serve_stdio") as stdio,

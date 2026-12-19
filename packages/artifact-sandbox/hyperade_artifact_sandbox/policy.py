@@ -24,7 +24,17 @@ TYPES = {
     },
 }
 
-_PRIVATE = frozenset({".git", "node_modules", ".ssh", ".gnupg", ".scratch", ".hyperade-private", "receipts"})
+# Mirror git-ops without coupling the two standalone packages.
+AGENT_DIRS = tuple(f".{agent}" for agent in ("codex", "claude"))
+AGENT_PRIVATE = frozenset({
+    *AGENT_DIRS, *(name + ".json" for name in AGENT_DIRS),
+    "auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+})
+_PRIVATE = AGENT_PRIVATE | {
+    ".git", "node_modules", ".ssh", ".gnupg", ".scratch", ".hyperade-private", "receipts",
+    ".env", "nodes.json", "ssh-nodes.json", "setup.json", "secrets.json", "stt.json",
+    "automations-secrets.json", "bridge.json", "tracker.json", "channels.json",
+}
 _SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f\ud800-\udfff]')
@@ -42,7 +52,7 @@ def plain_segment(name):
 def sensitive_segment(name):
     name = name.casefold()
     return (
-        name in _PRIVATE or name in (".env", "nodes.json", "ssh-nodes.json", "setup.json", "secrets.json", "stt.json", "automations-secrets.json")
+        name in _PRIVATE
         or name.startswith((".env.", "state.db"))
         or ".sqlite" in name or name.endswith(_SECRETS)
     )

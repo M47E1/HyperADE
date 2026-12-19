@@ -2,7 +2,6 @@
 
 import argparse
 from contextlib import suppress
-import fnmatch
 import gzip
 import hashlib
 import io
@@ -36,7 +35,7 @@ def _bootstrap_paths() -> None:
 
 _bootstrap_paths()
 
-from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment  # noqa: E402
+from hyperade_artifact_sandbox.policy import AGENT_DIRS, AGENT_PRIVATE, plain_segment, sensitive_segment  # noqa: E402
 from hyperade_drop.fs import Directory, is_plain_local  # noqa: E402
 from hyperade_hub_gateway.updater import RELEASES  # noqa: E402
 from hyperade_protocol.extensions import validate_extension_manifest  # noqa: E402
@@ -48,12 +47,9 @@ _MAX_MODULE_FILES = 512
 _MAX_MODULE_DIRS = 512
 _MAX_MODULE_DEPTH = 16
 _MAX_MODULE_BYTES = 16 << 20
-_DENY_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", "peers.json", "workspaces.json"})
-_SENSITIVE_TARGET_NAMES = frozenset({
-    ".env", "secrets.json", "auth.json", "ssh-nodes.json", "extensions.state.json",
-    "loopback.token", "notify.json", ".git" + "config",
-})
-_SENSITIVE_STATE_GLOB = "state" + "_*.sqlite*"
+_DENY_NAMES = frozenset({"notify.json", "peers.json", "workspaces.json"})
+_SENSITIVE_TARGET_NAMES = _DENY_NAMES | {"extensions.state.json", ".git" + "config"}
+_PROTECTED_SEGMENTS = AGENT_PRIVATE | {".git", ".ssh", ".gnupg", ".hyperade-private"}
 _TEXT_SUFFIXES = frozenset({".py", ".json", ".js", ".mjs", ".css", ".md", ".txt", ".svg"})
 _TAG_RE = re.compile(r"[A-Za-z0-9._+-]{1,128}", re.ASCII)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}", re.ASCII)
@@ -181,8 +177,7 @@ def _protected_agent_dirs() -> tuple[str, ...]:
             continue
         home_logical = _norm_logical(raw_home)
         home_canon = _canon_path(raw_home)
-        for agent in ("claude", "codex"):
-            dot = "." + agent
+        for dot in AGENT_DIRS:
             for entry in (
                 os.path.normcase(os.path.normpath(os.path.join(home_logical, dot))),
                 os.path.normcase(os.path.normpath(os.path.join(home_canon, dot))),
@@ -196,12 +191,16 @@ def _protected_agent_dirs() -> tuple[str, ...]:
 
 
 def _reject_protected_path(raw: str | os.PathLike[str], label: str) -> None:
+    def _check_segments(path: Path) -> None:
+        if any(part.rstrip(" .").casefold() in _PROTECTED_SEGMENTS for part in path.parts):
+            raise ValueError(f"{label} must not target a protected path")
+
+    _check_segments(Path(raw).absolute())
     roots = _protected_agent_dirs()
-    if not roots:
-        return
 
     def _check(candidate: str | os.PathLike[str]) -> None:
         for resolved in (_norm_logical(candidate), _canon_path(candidate)):
+            _check_segments(Path(resolved))
             for root in roots:
                 if resolved == root or resolved.startswith(root + os.sep):
                     raise ValueError(f"{label} must not target a protected agent directory")
@@ -218,13 +217,12 @@ def _reject_protected_path(raw: str | os.PathLike[str], label: str) -> None:
 
 
 def _reject_sensitive_filename(name: str, label: str) -> None:
-    folded = name.casefold()
+    folded = name.rstrip(" .").casefold()
     if (
-        folded in _SENSITIVE_TARGET_NAMES
-        or folded.startswith(".env.")
-        or folded.endswith((".pem", ".key"))
+        sensitive_segment(folded)
+        or folded in _SENSITIVE_TARGET_NAMES
+        or ".db" in folded
         or folded.startswith(("id_rsa", "id_ed25519"))
-        or fnmatch.fnmatchcase(folded, _SENSITIVE_STATE_GLOB)
     ):
         raise ValueError(f"{label} must not target a sensitive filename: {name!r}")
 
@@ -490,8 +488,8 @@ def _ensure_plain_dir(path: Path) -> Path:
 def _atomic_write(path: Path, data: bytes) -> None:
     if not plain_segment(path.name):
         raise ValueError(f"Invalid output filename: {path.name!r}")
-    _reject_sensitive_path(path, "output filename")
     _reject_protected_path(path, "output path")
+    _reject_sensitive_path(path, "output filename")
     parent = _ensure_plain_dir(path.parent)
     with Directory(parent) as folder:
         parent_stat = os.fstat(folder.fd) if folder.fd is not None else os.lstat(folder.scan_path)

@@ -908,8 +908,12 @@ class HubExtensionContext(ExtensionContext):
     def get_config(self) -> dict:
         return self._store.get_config(self._manifest["id"], self._manifest)
 
+    _OWNED_PRIVATE_FILES = frozenset({("model-gateway", "channels.json")})
+
     def _private_file(self, name: str, *, create: bool):
-        if not plain_segment(name) or sensitive_segment(name) or name.lower() == "config.json":
+        lowered = name.casefold() if isinstance(name, str) else ""
+        owned = (self._manifest["id"], lowered) in self._OWNED_PRIVATE_FILES
+        if not plain_segment(name) or (sensitive_segment(name) and not owned) or lowered == "config.json":
             raise ValueError("Invalid private storage filename")
         root = self._store._config_paths(self._manifest["id"])[0].parent / "data"
         if create:
@@ -960,7 +964,7 @@ class HubExtensions(ExtensionRegistry):
 
         def context(ext_id, root, data_dir):
             ctx = HubExtensionContext(ext_id, root, data_dir, hub, policy)
-            if policy.granted_capabilities.get(ext_id):
+            if policy.granted_capabilities.get(ext_id) or ext_id == "issue-tracker":
                 # List-valued settings cannot use v1's scalar config_schema.
                 private = policy.store._config_paths(ext_id)[0].parent
                 _ensure_lock_dir(private.parent)

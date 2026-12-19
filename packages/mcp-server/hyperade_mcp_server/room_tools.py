@@ -2,19 +2,33 @@
 
 import math
 import os
+from pathlib import Path
 import re
 
+from hyperade_artifact_sandbox.policy import AGENT_PRIVATE, plain_segment
 from hyperade_loopback_auth.fs import read_private
 
 ROOM_MCP = "/api/rooms/mcp/"
+
+
+def _check_token_path(path):
+    # Room tokens themselves may live under .hyperade-private and end in .token.
+    if path.drive.startswith("\\\\") or any(
+        not plain_segment(part) or part.casefold() in AGENT_PRIVATE or ".sqlite" in part.casefold()
+        for part in path.parts[1:]
+    ):
+        raise ValueError
 
 
 def load_room_token(path):
     token = os.environ.pop("HYPERADE_ROOM_TOKEN", None)
     if path is not None:
         try:
+            path = Path(path).absolute()
+            _check_token_path(path)
+            _check_token_path(path.resolve())
             token = read_private(path, max_bytes=128).decode("ascii").rstrip("\r\n")
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             raise ValueError("Could not read private Room token file") from None
     if token is not None and not re.fullmatch(r"rmtok-[0-9a-f]{64}", token):
         raise ValueError("Invalid Room token")

@@ -44,7 +44,6 @@ _APPROVAL_ID = re.compile(r"ext-[0-9a-f]{24}")
 _DROP_INIT_TIMEOUT = 10.0
 _DROP_RENEW_INTERVAL = 60.0
 _MAX_DROP_CHUNKS = 200_000
-_DENY_NAMES = frozenset(("auth.json", "notify.json", "ssh-nodes.json", "secrets.json"))
 _ADAPTER_FIELDS = ("id", "display_name", "online", "status", "version", "capabilities")
 _CAPABILITY_KEYS = ("steer", "approvals", "media", "models", "workspaces")
 _NODE_FIELDS = ("id", "name", "online", "rtt_ms", "transport")
@@ -362,9 +361,8 @@ def _sanitize_node(entry: dict) -> dict:
 
 
 def _check_safe_segment(segment: str) -> None:
-    low = segment.casefold()
     if (segment.startswith(".") or not plain_segment(segment)
-            or sensitive_segment(segment) or low in _DENY_NAMES):
+            or sensitive_segment(segment) or segment.casefold() == "notify.json"):
         raise ToolError(403, "unsafe_path", "Refusing sensitive or unsafe file path")
 
 
@@ -390,8 +388,6 @@ def _open_drop_file(raw):
         except OSError as exc:
             raise ToolError(403, "unsafe_path", "Path must be a plain local regular file") from exc
         name = path.name
-        if name.startswith("."):
-            raise ToolError(403, "unsafe_path", "Refusing hidden or unsafe file path")
         for segment in (*parent.path.parts[1:], name):
             _check_safe_segment(segment)
         try:

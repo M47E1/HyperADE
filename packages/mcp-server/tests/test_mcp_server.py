@@ -1317,6 +1317,17 @@ class DropTests(ServerCase):
                 self.send(hub, path)
         hub.request_json.assert_not_called()
 
+    def test_private_files_rejected_before_open_or_upload(self):
+        hub = Mock(spec=HubClient)
+        with patch.object(mcp_tools_mod, "Directory") as opened:
+            for name in ("BRIDGE.json", "tracker.json", "Channels.JSON", ".hyperade-private/report.txt",
+                         ".credentials.json", "credentials.json", "oauth_creds.json", "AUTH.JSON",
+                         *(f".{agent}{suffix}" for agent in ("codex", "claude") for suffix in (".json", "/a.txt"))):
+                with self.subTest(name=name), self.tool_error(403, "unsafe_path"):
+                    self.send(hub, self.root / name)
+            opened.assert_not_called()
+        self.assertEqual(hub.mock_calls, [])
+
     def check_link(self, link):
         alias = self.root / "alias.bin"
         try:

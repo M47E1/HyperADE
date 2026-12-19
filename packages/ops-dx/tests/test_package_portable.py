@@ -1,5 +1,7 @@
+from contextlib import redirect_stderr
 import hashlib
 import importlib.util
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -17,6 +19,10 @@ SPEC = importlib.util.spec_from_file_location("package_portable", ROOT / "script
 portable = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(portable)
 build_portable = portable.build_portable
+AGENT_DIRS = tuple(f".{agent}" for agent in ("claude", "codex"))
+PRIVATE_NAMES = ("BRIDGE.json", "Tracker.JSON", "channels.json", "auth.json", ".credentials.json",
+                 "Credentials.json", "oauth_creds.json", *(name + ".json" for name in AGENT_DIRS),
+                 *(f"state_{version}.sqlite-wal" for version in (5, 17)))
 
 
 class BundleBuilderTests(unittest.TestCase):
@@ -33,8 +39,13 @@ class BundleBuilderTests(unittest.TestCase):
         self.out = self.root / "output"
 
     def test_commercial_manifest_launchers_and_both_archives(self):
-        for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json", "state.db", "STATE.db-wal", "state.db.bak"):
+        for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json", "state.db", "STATE.db-wal",
+                     "state.db.bak", *PRIVATE_NAMES):
             (self.web / "assets" / name).write_bytes(b"runtime only")
+        for agent in AGENT_DIRS:
+            folder = self.web / "assets" / agent.upper()
+            folder.mkdir()
+            (folder / "example.txt").write_bytes(b"runtime only")
         manifest = build_portable(ROOT, self.out, web_dist=self.web, commercial=True, archive="both")
         self.assertTrue(manifest["commercial"])
         self.assertEqual(json.loads((self.out / "manifest.json").read_text(encoding="utf-8")), manifest)
@@ -86,6 +97,45 @@ class BundleBuilderTests(unittest.TestCase):
                 with bundle.extractfile(name) as stream:
                     self.assertEqual(stream.read(), (self.out / name).read_bytes())
         self.assertEqual({path.name for path in self.root.iterdir()}, {"output", "prebuilt"})
+
+    def test_audit_rejects_tracked_secrets_before_reading_bytes(self):
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import audit_compliance as audit
+        paths = {Path(name) for name in PRIVATE_NAMES} | {Path(name.upper()) / "example" for name in AGENT_DIRS}
+        for path in paths:
+            (self.root / path).parent.mkdir(exist_ok=True)
+            (self.root / path).touch()
+        with (patch.object(audit, "ROOT", self.root), patch.object(audit, "git_files", return_value=paths),
+              patch.object(sys, "argv", ["audit_compliance.py"]), patch.object(Path, "read_bytes") as read,
+              redirect_stderr(StringIO()) as err):
+            self.assertEqual(audit.main(), 1)
+            self.assertEqual(err.getvalue().count("tracked secret/runtime path"), len(paths))
+            read.assert_not_called()
+
+    def test_benchmark_and_module_outputs_protect_existing_private_files(self):
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import bench_baseline as bench
+            import build_modules as builder
+            from hyperade_git_ops.runner import AGENT_DIRS as git_dirs
+        self.assertEqual(set(git_dirs), set(AGENT_DIRS))
+        with (patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), HOMEPATH="", HOMEDRIVE=""),
+              patch.object(bench, "measure_hub") as measure, redirect_stderr(StringIO()) as err):
+            for name in (*PRIVATE_NAMES, "cache.DB.backup", *(agent.upper() + "/report" for agent in AGENT_DIRS)):
+                with self.subTest(name=name):
+                    target = self.root / name
+                    target.parent.mkdir(exist_ok=True)
+                    target.write_bytes(b"unchanged")
+                    self.assertEqual(bench.main(["--out", str(target)]), 2)
+                    with self.assertRaises(ValueError):
+                        builder._atomic_write(target, b"replacement")
+                    self.assertEqual(target.read_bytes(), b"unchanged")
+            self.assertIn("--out", err.getvalue())
+            measure.assert_not_called()
+            with (patch.object(builder, "_protected_agent_dirs", return_value=()),
+                  patch.object(builder, "_canon_path", return_value=str(self.root / "CREDENTIALS.JSON")),
+                  self.assertRaises(ValueError)):
+                bench._validate_out(self.root / "alias.json")
+            bench._validate_out(self.root / "report.json")
 
     def test_deterministic_manifest_and_standard_sprite_copy(self):
         first = build_portable(ROOT, self.out, web_dist=self.web)

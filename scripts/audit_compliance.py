@@ -24,7 +24,8 @@ PRIVATE = re.compile(
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(
-    r"(?:nodes|notify|setup|secrets|stt|automations-secrets)\.json|\.hyperade-private|\.env(?:\..*)?|state_5\.sqlite.*|state\.db.*"
+    r"(?:nodes|notify|setup|secrets|stt|automations-secrets|bridge|tracker|channels|auth|\.?credentials|oauth_creds)\.json"
+    r"|\.(?:claude|codex)(?:\.json)?|\.hyperade-private|\.env(?:\..*)?|state_.*\.sqlite.*|state\.db.*"
     r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
 )
 FORBIDDEN_WORD = re.compile(r"\bul" r"tra\b|rog" r"eyeicon", re.I)
@@ -466,7 +467,7 @@ def main():
         findings.extend(f"{p}: forbidden wallpaper/logo asset" for p in sorted(assets))
         metadata = Path("pyproject.toml")
         for path in sorted(paths | {metadata}):
-            if any(SECRET.fullmatch(part) for part in path.parts):
+            if any(SECRET.fullmatch(part.rstrip(" .")) for part in path.parts):
                 if path in tracked:
                     findings.append(f"{path}: tracked secret/runtime path")
                 continue
@@ -480,6 +481,14 @@ def main():
             except FileNotFoundError:
                 linked = True  # A tracked file may be deleted in the worktree.
             if not linked and disk.is_file():
+                # Git may name a Windows entry through a DOS alias. Check the
+                # expanded repository-relative spelling before opening its bytes.
+                if os.name == "nt" and any(
+                    SECRET.fullmatch(part) for part in disk.resolve(strict=True).relative_to(ROOT).parts
+                ):
+                    if path in tracked:
+                        findings.append(f"{path}: tracked secret/runtime path")
+                    continue
                 raw = disk.read_bytes()
                 encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
                 if encoding == "utf-16" or b"\0" not in raw:

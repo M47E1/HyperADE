@@ -15,8 +15,13 @@ import zipfile
 
 _ROOT = Path(__file__).resolve().parents[1]
 _ARCHIVES = {"none": (), "zip": ("zip",), "tar.gz": ("tar.gz",), "both": ("zip", "tar.gz")}
+_AGENT_DIRS = tuple(f".{agent}" for agent in ("codex", "claude"))
 _SKIP = {"tests", "__pycache__", "web-ui", "desktop-shell-win", "ts", "node_modules",
-         ".git", ".venv", ".ssh", ".gnupg", "data"}
+         ".git", ".venv", ".ssh", ".gnupg", "data", ".hyperade-private", ".env",
+         *_AGENT_DIRS, *(name + ".json" for name in _AGENT_DIRS),
+         "auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+         "bridge.json", "tracker.json", "channels.json", "secrets.json", "automations-secrets.json",
+         "stt.json", "ssh-nodes.json", "nodes.json", "notify.json", "setup.json", "peers.json", "workspaces.json"}
 
 _PYTHON_LAUNCHER = '''"""Run HyperADE from this portable folder (Python 3.10+)."""
 
@@ -114,8 +119,8 @@ def _web_root(repo, explicit):
 
 
 def _excluded(name):
-    name = name.casefold()
-    return (name in _SKIP or name in {".env", ".hyperade-private", "nodes.json", "notify.json", "setup.json", "peers.json", "workspaces.json"}
+    name = name.rstrip(" .").casefold()
+    return (name in _SKIP
             or name.startswith((".env.", "state.db")) or ".sqlite" in name
             or name.endswith((".pyc", ".pyo", ".token", ".key", ".pem", ".pfx", ".part", ".db", ".db-wal", ".db-shm")))
 

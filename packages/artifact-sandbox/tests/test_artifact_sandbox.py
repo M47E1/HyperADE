@@ -123,6 +123,18 @@ class ArtifactTests(unittest.TestCase):
                 with self.assertRaises(ArtifactMissing):
                     self.store.mint(self.write(name))
 
+    def test_agent_and_module_secrets_are_not_artifacts(self):
+        for name in (".codex", ".claude", ".codex.json", ".claude.json", "auth.json",
+                     ".credentials.json", "credentials.json", "oauth_creds.json",
+                     "bridge.json", "tracker.json", "channels.json"):
+            with self.subTest(name=name):
+                self.assertTrue(sensitive_segment(name.upper()))
+                path = name.upper() if name.endswith(".json") else name.upper() + "/result.txt"
+                with self.assertRaises(ArtifactMissing):
+                    self.store.mint(self.write(path))
+        for name in ("notify.json", "bridge-example.json", "channels.public.json"):
+            self.assertFalse(sensitive_segment(name))
+
     def test_temp_documents_denied_but_images_allowed(self):
         document = self.write("tmp/private.txt")
         image = self.write("tmp/photo.jpg")

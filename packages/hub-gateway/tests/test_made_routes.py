@@ -15,6 +15,7 @@ from hyperade_adapter_base import EventHub
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from hyperade_artifact_sandbox._fs import checked_read
 from hyperade_drop import is_plain_local
+from hyperade_hub_gateway import made_service
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode, create_local_node
 from hyperade_hub_gateway.remote import reply
@@ -24,6 +25,27 @@ from test_hub_gateway import TOKEN, directory_link, request, running
 
 DIGEST = "/api/tasks/digest"
 LIMIT = 2 * 1024 * 1024
+
+
+class MadePathTests(unittest.TestCase):
+    def test_private_paths_rejected_before_fingerprinting(self):
+        with (TemporaryDirectory() as folder, patch.object(made_service, "checked_read") as read,
+              patch.object(made_service, "is_plain_local", return_value=True) as plain):
+            root = Path(folder).resolve()
+            for name in (".credentials.json", "CREDENTIALS.JSON", "oauth_creds.json", "Auth.json",
+                         "bridge.json", "Tracker.json", "channels.json", "notify.json",
+                         *(f".{agent}{suffix}" for agent in ("codex", "claude") for suffix in (".json", "/a.txt"))):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    made_service._read(root, name)
+            plain.assert_not_called()
+            private = root / ".credentials.json"
+            private.touch()
+            with patch.object(made_service, "normalize_path", return_value=private), self.assertRaises(OSError):
+                made_service._read(root, "alias.json")
+            with (patch.object(made_service, "normalize_path", side_effect=lambda path, **kw: path),
+                  patch.object(Path, "resolve", return_value=private), self.assertRaises(OSError)):
+                made_service._read(root, "result.json")
+            read.assert_not_called()
 
 
 class TaskRoutes(unittest.TestCase):
@@ -117,14 +139,15 @@ class MadeRoutesTests(TaskRoutes):
         self.api("GET", url, status=409)
 
     def test_reject_invalid_paths_atomically(self):
-        for name in (".env", ".env.local", "auth.json", "a.pem"):
+        for name in (".env", ".env.local", "auth.json", ".credentials.json", "channels.json", "a.pem"):
             (self.project / name).write_bytes(b"private")
         (self.project / ".ssh").mkdir()
         (self.project / ".ssh" / "data").write_bytes(b"private")
         (self.project / "folder").mkdir()
         for name in ("", "..", ".", "folder//result.txt", "../result.txt", r"folder\..\result.txt",
                      str(self.file), "/result.txt", "Z:result.txt", "result.txt:stream", "folder", ".env",
-                     ".env.local", "auth.json", ".ssh/data", "a.pem", "missing.txt", "NUL.txt"):
+                     ".env.local", "auth.json", ".credentials.json", "channels.json", ".ssh/data",
+                     "a.pem", "missing.txt", "NUL.txt"):
             with self.subTest(path=name):
                 self.register("result.txt", name, status=400)
         self.assertEqual(self.api("GET", self.route)["items"], [])

@@ -17,7 +17,7 @@ from .local import EmbeddedNode, object_body
 from .remote import reply
 
 MADE_ROUTE = re.compile(r"/api/tasks/([^/]{1,128})/made(?:/(art-[0-9a-f]{32})/download)?")
-_PRIVATE = _SENSITIVE | {"auth.json", "notify.json", "credentials.json", "oauth_creds.json"}
+_PRIVATE = _SENSITIVE | {"notify.json"}
 
 
 def _safe(part):
@@ -45,13 +45,21 @@ def _paths(handler):
     return dict.fromkeys(map(_relative, paths))
 
 
-def _checked_root(root):
-    if not all(map(_safe, root.parts[1:])) or not is_plain_local(root):
-        raise made.BindingChanged()
-    canonical = normalize_path(root, directory=True)
-    if not all(map(_safe, canonical.parts[1:])):
-        raise made.BindingChanged()
+def _checked_path(path, *, directory=False):
+    if not all(map(_safe, path.parts[1:])) or not is_plain_local(path, file=not directory):
+        raise OSError("Unavailable artifact")
+    # Expand Windows names by handle; never follow a different real path to read it.
+    canonical = normalize_path(path, directory=directory)
+    if not all(map(_safe, canonical.parts[1:])) or canonical.resolve(strict=True) != canonical:
+        raise OSError("Unavailable artifact")
     return canonical
+
+
+def _checked_root(root):
+    try:
+        return _checked_path(root, directory=True)
+    except OSError:
+        raise made.BindingChanged() from None
 
 
 def _workspace(local, task):
@@ -89,12 +97,8 @@ def _workspace(local, task):
 
 
 def _read(root, rel_path):
-    path = root / _relative(rel_path)
-    if not is_plain_local(path, file=True):
-        raise OSError("Unavailable artifact")
-    path = normalize_path(path)
-    # Check expanded Windows names too, and persist only the canonical spelling.
-    relative = _relative(path.relative_to(root).as_posix())
+    path = _checked_path(root / _relative(rel_path))
+    relative = path.relative_to(root).as_posix()
     stamp = checked_read(path, made.MAX_BYTES)
     data = checked_read(path, made.MAX_BYTES, expected=stamp)
     return relative, data, (len(data), sha256(data).hexdigest())

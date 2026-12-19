@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from audit_compliance import EntryAssets
-from build_modules import _atomic_write, _canon_path, _reject_protected_path, _reject_sensitive_path
+from build_modules import _atomic_write, _reject_protected_path, _reject_sensitive_path
 from hyperade import add_package_paths
 from package_portable import _read as open_regular, build_portable
 
@@ -174,19 +174,8 @@ def measure_package(output, web_dist):
 
 
 def _validate_out(path: Path) -> None:
-    from hyperade_artifact_sandbox.policy import sensitive_segment
     _reject_protected_path(path, "--out")
     _reject_sensitive_path(path, "--out")
-    for candidate in (Path(os.path.abspath(os.fspath(path))), Path(_canon_path(path))):
-        for part in candidate.parts:
-            folded = part.casefold()
-            if folded in {".git", ".ssh", ".gnupg", ".hyperade-private"}:
-                raise ValueError(f"--out must not target protected directory segment: {part!r}")
-        name = candidate.name.casefold()
-        if (name in {"automations-secrets.json", "stt.json", "peers.json", "workspaces.json",
-                     "setup.json", "nodes.json"} or sensitive_segment(candidate.name)
-                or ".db" in name or ".sqlite" in name or name.endswith((".token", ".pfx"))):
-            raise ValueError(f"--out must not target a sensitive file: {candidate.name!r}")
 
 
 def main(argv=None):

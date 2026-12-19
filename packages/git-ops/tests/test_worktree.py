@@ -142,7 +142,8 @@ class WorktreeTests(unittest.TestCase):
 
     def test_includes_never_copy_private_directory_or_secret_files(self):
         denied = [".hyperade-private/automations-secrets.json", "local/.HyperADE-Private/config",
-                  "local/Automations-Secrets.JSON", "STT.json"]
+                  "local/Automations-Secrets.JSON", "STT.json", "bridge.json", "local/TRACKER.JSON",
+                  "local/nested/Channels.json"]
         for name in [*denied, "local/ok"]:
             path = self.repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
