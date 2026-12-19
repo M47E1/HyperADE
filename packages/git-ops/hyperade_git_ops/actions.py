@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -292,6 +292,29 @@ def _parse_receipt(raw):
         raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt") from None
 
 
+def _extra_matches_index(workspace, extra, after):
+    # Extra paths were absent from the pre-discard snapshot; unlink only if the
+    # current index entry still checks out to the recorded post-discard bytes.
+    worktree = _git(workspace)
+    probe = _probe(worktree)
+    _worktree_config(worktree, probe)
+    _check_filters(worktree, probe, extra)
+    mismatched = []
+    with TemporaryDirectory() as tmp:
+        prefix = Path(tmp).as_posix() + "/"
+        cp._feed(worktree, ("checkout-index", "-f", "-z", "--prefix=" + prefix, "--stdin"),
+                 b"".join(name.encode() + b"\0" for name in extra))
+        for name in extra:
+            staged = Path(tmp) / name
+            try:
+                info = staged.lstat()
+                if not stat.S_ISREG(info.st_mode) or _fingerprint(staged, info)[1] != after[name][1]:
+                    mismatched.append(name)
+            except (OSError, GitOpError):
+                mismatched.append(name)
+    return mismatched
+
+
 def undo_discard(workspace, checkpoint_id=None, *, check=None):
     if checkpoint_id is not None and (not isinstance(checkpoint_id, str) or not cp._OID.fullmatch(checkpoint_id)):
         _invalid("Invalid discard checkpoint")
@@ -344,6 +367,10 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
         saved[name] = cp._eligible(git.root, name) if info else None
         if _fingerprint(git.root / name, info) != expected:
             raise changed
+    if extra and (mismatched := _extra_matches_index(git.root, extra, after)):
+        raise GitOpError(409, "checkpoint_conflict",
+                         "Discarded files no longer match the index; protection checkpoint preserved",
+                         checkpoint_id=commit, unverified_paths=mismatched)
     # Use raw bytes and only restore paths actually changed by this discard.
     restore = before.keys() & after.keys()
     if restore:

@@ -382,6 +382,49 @@ class GitActions(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b"saved")
         self.assertFalse(extra.exists())
 
+    def test_undo_discard_preserves_unstaged_file_after_unstage(self):
+        self.save(b"version-a\n")
+        other = self.repo / "other"
+        other.write_bytes(b"other-base\n")
+        git(self.repo, "add", "--", "other")
+        git(self.repo, "commit", "-m", "add other")
+        self.file.write_bytes(b"version-b\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.unlink()
+        other.write_bytes(b"other-edit\n")
+        oid = ops.discard(self.repo, ["tracked", "other"])["checkpoint_id"]
+        self.assertEqual((self.file.read_bytes(), other.read_bytes()), (b"version-b\n", b"other-base\n"))
+        ops.unstage(self.repo, ["tracked"])
+        self.assertEqual(git(self.repo, "show", ":tracked"), "version-a")
+        self.assertEqual(self.file.read_bytes(), b"version-b\n")
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        before_refs = git(self.repo, "rev-parse", ref, receipt).splitlines()
+        index_bytes = (self.repo / ".git" / "index").read_bytes()
+        error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.details, dict(checkpoint_id=oid, unverified_paths=["tracked"]))
+        self.assertEqual((self.file.read_bytes(), other.read_bytes()), (b"version-b\n", b"other-base\n"))
+        self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), before_refs)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index_bytes)
+        # Re-staging version-b restores the matching index contract without losing edits.
+        ops.stage(self.repo, ["tracked"])
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertFalse(self.file.exists())
+        self.assertEqual(other.read_bytes(), b"other-edit\n")
+        self.assertEqual(git(self.repo, "show", ":tracked"), "version-b")
+
+    def test_undo_discard_deleted_file_with_autocrlf_true(self):
+        git(self.repo, "config", "core.autocrlf", "true")
+        self.save(b"line1\nline2\n")
+        self.file.write_bytes(b"staged1\r\nstaged2\r\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.unlink()
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        self.assertEqual(self.file.read_bytes(), b"staged1\r\nstaged2\r\n")
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertFalse(self.file.exists())
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/hyperade"), "")
+
     def test_checkout_fingerprint_failure_keeps_every_protected_file(self):
         second = self.repo / "second"
         second.write_bytes(b"base\n")

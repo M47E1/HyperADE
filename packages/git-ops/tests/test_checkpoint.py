@@ -285,6 +285,56 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotIn("private", result["diff"])
         self.assertNotIn("historical", result["diff"])
 
+    def test_checkpoint_diff_redacts_modified_restricted_renames(self):
+        package = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff"
+        spec = spec_from_file_location("fixture_git_diff_mod", package / "__init__.py")
+        diff = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: diff}):
+            spec.loader.exec_module(diff)
+        reader = diff.reader
+
+        secret_lines = "".join(f"private-entry-{i}\n" for i in range(10))
+        public_lines = "".join(f"public-entry-{i}\n" for i in range(10))
+        (self.repo / "secrets.json").write_bytes(secret_lines.encode())
+        (self.repo / "draft.part").write_bytes(b'{"secret_part": "token-value-123456"}\n')
+        (self.repo / "normal-old.txt").write_bytes((public_lines + "before\n").encode())
+        self.git("add", "-A")
+        base = self.git("write-tree")
+        (self.repo / "secrets.json").rename(self.repo / "ordinary.json")
+        (self.repo / "ordinary.json").write_bytes(
+            ("".join(f"private-entry-{i}\n" for i in range(9)) + "private-modified\n").encode()
+        )
+        (self.repo / "draft.part").rename(self.repo / "ordinary.txt")
+        (self.repo / "ordinary.txt").write_bytes(b'{"secret_part": "token-value-123456", "moved": 1}\n')
+        (self.repo / "normal-old.txt").rename(self.repo / "normal-new.txt")
+        (self.repo / "normal-new.txt").write_bytes((public_lines + "after\n").encode())
+        self.git("add", "-A")
+        row = create_checkpoint(self.repo, THREAD, base_tree=base, tree=self.git("write-tree"))
+        run = reader._Git.run
+
+        def checked(git, *args, **options):
+            if args[0] == "diff" and "--find-renames" in args:
+                paths = args[args.index("--") + 1:]
+                self.assertCountEqual(paths, ["normal-old.txt", "normal-new.txt"])
+            return run(git, *args, **options)
+
+        with patch.object(reader._Git, "run", checked):
+            result = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)
+        files = {entry["path"]: entry for entry in result["files"]}
+        self.assertEqual((files["ordinary.json"]["orig_path"], files["ordinary.json"]["redacted"],
+                          files["ordinary.json"]["diff"], files["ordinary.json"]["additions"],
+                          files["ordinary.json"]["deletions"]), ("secrets.json", True, "", 0, 0))
+        self.assertEqual((files["ordinary.txt"]["orig_path"], files["ordinary.txt"]["redacted"],
+                          files["ordinary.txt"]["diff"], files["ordinary.txt"]["additions"],
+                          files["ordinary.txt"]["deletions"]), ("draft.part", True, "", 0, 0))
+        self.assertEqual((files["normal-new.txt"]["orig_path"], files["normal-new.txt"]["redacted"],
+                          files["normal-new.txt"]["additions"], files["normal-new.txt"]["deletions"]),
+                         ("normal-old.txt", False, 1, 1))
+        self.assertIn("rename from normal-old.txt\nrename to normal-new.txt\n", result["diff"])
+        self.assertIn("-before\n+after\n", result["diff"])
+        self.assertNotIn("private-entry", result["diff"])
+        self.assertNotIn("token-value-123456", result["diff"])
+
     def test_restore_fails_closed_on_conflict_or_failed_protection(self):
         self.initial()
         name = self.repo / "plain"

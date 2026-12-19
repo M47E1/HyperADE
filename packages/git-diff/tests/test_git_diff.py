@@ -214,6 +214,161 @@ class GitDiffTests(unittest.TestCase):
                     self.assertEqual((item["redacted"], item["diff"], item["additions"], item["deletions"]),
                                      (True, "", 0, 0))
 
+    def test_rename_edit_stage_from_restricted_stays_redacted_across_scopes(self):
+        cases = {
+            "multiline": ("secrets.json", "ordinary.json",
+                          "".join(f"secret-line-{i}\n" for i in range(10)),
+                          "".join(f"secret-line-{i}\n" for i in range(9)) + "secret-edited\n",
+                          "totally rewritten public-looking text\n"),
+            "single_line": ("secrets.json", "ordinary.json",
+                            '{"api_key": "sk-1234567890abcdef"}\n',
+                            '{"api_key": "sk-1234567890abcdef", "moved": true}\n',
+                            "completely replaced working edit\n"),
+            "binary": ("secret.key", "ordinary.bin",
+                       b"\x00\x01binary-secret-" + bytes(range(128)),
+                       b"\x00\x01binary-secret-" + bytes(range(128)) + b"\x02",
+                       b"\x00\x02replaced-working"),
+        }
+        for label, (src, dst, initial, staged_edit, work_edit) in cases.items():
+            with self.subTest(case=label):
+                repo = self.root / label
+                repo.mkdir()
+                self.root, self.cwd = repo, repo
+                try:
+                    self.init()
+                    self.write(src, initial)
+                    self.write("public.txt", "before\n")
+                    self.snapshot()
+                    self.git("mv", "--", src, dst)
+                    self.write(dst, staged_edit)
+                    self.git("add", "--", dst)
+                    self.write("public.txt", "after\n")
+                    self.git("add", "--", "public.txt")
+
+                    run = _Git.run
+
+                    def checked(git, *args, **options):
+                        if "--find-renames" in args:
+                            paths = args[args.index("--") + 1:]
+                            self.assertNotIn(src, paths)
+                            self.assertNotIn(dst, paths)
+                        if "--numstat" in args or "--patch" in args:
+                            paths = args[args.index("--") + 1:]
+                            self.assertNotIn(dst, paths)
+                        return run(git, *args, **options)
+
+                    with patch.object(_Git, "run", checked):
+                        summary = {row["path"]: row for row in self.summary()["files"]}
+                        self.assertEqual((summary[dst]["orig_path"], summary[dst]["redacted"]), (src, True))
+                        for scope in ("all", "staged"):
+                            for selected in (None, dst, src):
+                                result = self.diff(selected, scope=scope)
+                                target = src if selected == src else dst
+                                row = next(f for f in result["files"] if f["path"] == target)
+                                expected_orig = None if selected == src else src
+                                self.assertEqual((row["orig_path"], row["redacted"], row["diff"],
+                                                  row["additions"], row["deletions"]), (expected_orig, True, "", 0, 0))
+                                self.assertTrue(result["redacted"])
+                                if selected is None:
+                                    self.assertIn("+after\n", result["diff"])
+                                    self.assertNotIn("secret", result["diff"])
+                                    self.assertNotIn("sk-123456", result["diff"])
+                                else:
+                                    self.assertEqual((result["diff"], result["additions"], result["deletions"]),
+                                                     ("", 0, 0))
+
+                        # Rewrite destination in working tree after staging the rename+edit.
+                        self.write(dst, work_edit)
+                        for scope in ("unstaged", "all"):
+                            for selected in (None, dst):
+                                result = self.diff(selected, scope=scope)
+                                row = next(f for f in result["files"] if f["path"] == dst)
+                                self.assertEqual((row["redacted"], row["diff"], row["additions"], row["deletions"]),
+                                                 (True, "", 0, 0))
+                                self.assertTrue(result["redacted"])
+                                if scope == "all":
+                                    self.assertEqual(row["orig_path"], src)
+                finally:
+                    self.root = repo.parent
+                    self.cwd = repo.parent
+
+    def test_rename_edit_stage_from_symlink_and_ambiguous_copies_stay_redacted(self):
+        self.init()
+        target = "private/target/credential/path"
+        blob = subprocess.check_output(
+            [_GIT, "hash-object", "-w", "--stdin"], cwd=self.root, env=self.env,
+            input=target.encode(), timeout=10).decode().strip()
+        self.git("update-index", "--add", "--cacheinfo", "120000", blob, "old-link")
+        self.write("secrets.json", "".join(f"line-{i}\n" for i in range(10)))
+        self.git("add", "--", "secrets.json")
+        self.git("update-ref", "HEAD", self.git("commit-tree", self.git("write-tree"), "-m", "symlink fixture"))
+        self.git("rm", "--cached", "--", "old-link")
+        self.write("link-copy.txt", target + "\nextra\n")
+        self.git("rm", "--", "secrets.json")
+        self.write("copy1.json", "".join(f"line-{i}\n" for i in range(9)) + "one\n")
+        self.write("copy2.json", "".join(f"line-{i}\n" for i in range(9)) + "two\n")
+        self.git("add", "--all", "--")
+
+        staged = {row["path"]: row for row in self.diff(scope="staged")["files"]}
+        self.assertEqual((staged["link-copy.txt"]["orig_path"], staged["link-copy.txt"]["redacted"],
+                          staged["link-copy.txt"]["diff"]), ("old-link", True, ""))
+        for name in ("copy1.json", "copy2.json"):
+            self.assertEqual((staged[name]["orig_path"], staged[name]["redacted"], staged[name]["diff"]),
+                             (None, True, ""))
+        self.write("link-copy.txt", "rewritten later\n")
+        for scope in ("unstaged", "all"):
+            result = self.diff("link-copy.txt", scope=scope)
+            self.assertEqual((result["redacted"], result["diff"]), (True, ""))
+
+    def test_collision_rename_binary_and_oversized_preserve_metadata_and_normal_fidelity(self):
+        self.init()
+        # Binary collision rename with mode change.
+        self.write("cfg/main.bin", b"hdr\x00payload")
+        self.write("cfg/secrets.json", "private sibling\n")
+        self.snapshot()
+        self.git("mv", "--", "cfg/main.bin", "moving")
+        (self.root / "cfg/secrets.json").unlink()
+        (self.root / "cfg").rmdir()
+        self.git("mv", "--", "moving", "cfg")
+        self.git("update-index", "--chmod=+x", "--", "cfg")
+        expected = ("diff --git a/cfg/main.bin b/cfg\n"
+                    "old mode 100644\nnew mode 100755\n"
+                    "rename from cfg/main.bin\nrename to cfg\n")
+        binary = self._diff_without_prefix_pathspec("cfg", scope="staged")
+        self.assertEqual((binary["binary"], binary["truncated"], binary["diff"],
+                          binary["additions"], binary["deletions"]), (True, False, expected, 0, 0))
+        empty = self._diff_without_prefix_pathspec("cfg", scope="staged", max_bytes=0)
+        self.assertEqual((empty["binary"], empty["truncated"], empty["diff"]), (True, True, ""))
+
+        # Oversized text collision rename with mode change.
+        self.write("dir/large.txt", "abcdef" * 20)
+        self.snapshot()
+        self.git("mv", "--", "dir/large.txt", "moving")
+        (self.root / "dir").rmdir()
+        self.git("mv", "--", "moving", "dir")
+        self.git("update-index", "--chmod=+x", "--", "dir")
+        with patch("hyperade_git_diff.reader._UNTRACKED_LIMIT", 32):
+            large = self.diff("dir", scope="staged")
+        self.assertEqual((large["binary"], large["truncated"], large["additions"], large["deletions"]),
+                         (False, True, 0, 0))
+        self.assertEqual(large["diff"], ("diff --git a/dir/large.txt b/dir\n"
+                                         "old mode 100644\nnew mode 100755\n"
+                                         "rename from dir/large.txt\nrename to dir\n"))
+
+        # Normal unrestricted rename + edit + stage retains expected metadata and diff.
+        body = "".join(f"public line {i}\n" for i in range(10))
+        self.write("before.txt", body + "old\n")
+        self.snapshot()
+        self.git("mv", "--", "before.txt", "after.txt")
+        self.write("after.txt", body + "new\n")
+        self.git("add", "--", "after.txt")
+        normal = self.diff("after.txt", scope="staged")
+        row, = normal["files"]
+        self.assertEqual((row["orig_path"], row["redacted"], row["additions"], row["deletions"]),
+                         ("before.txt", False, 1, 1))
+        self.assertIn("rename from before.txt\nrename to after.txt\n", row["diff"])
+        self.assertIn("-old\n+new\n", row["diff"])
+
     def test_unstaged_edits_inherit_indirect_origin_without_hiding_public_changes(self):
         self.init()
         self.write("ordinary.txt", "link target\n")

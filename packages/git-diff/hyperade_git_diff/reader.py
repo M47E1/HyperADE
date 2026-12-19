@@ -20,6 +20,9 @@ from .policy import is_sensitive_path, relative_path, target_info, workspace_pat
 
 _METADATA_LIMIT = 16 * 1024 * 1024
 _UNTRACKED_LIMIT = 1024 * 1024
+_GRAM = 8
+_GRAM_LIMIT = 16384
+_CHUNK = 64
 # Leave space below 1 MiB for the node's workspace fields, well below the Hub's 4 MiB.
 _JSON_LIMIT = (1 << 20) - (64 << 10)
 _CONFLICT = frozenset(("DD", "AU", "UD", "UA", "DU", "AA", "UU"))
@@ -328,12 +331,88 @@ def _similar_moves(git, rev, added, deleted):
     return moves
 
 
+def _similarity(first, second):
+    limit = max(len(first), len(second))
+    if not limit or min(len(first), len(second)) * 2 < limit:
+        return 0.0
+    left_lines = Counter(first.splitlines(keepends=True))
+    right_lines = Counter(second.splitlines(keepends=True))
+    ratio = sum(len(part) * n for part, n in (left_lines & right_lines).items()) / limit
+    if ratio >= 0.5 or min(len(first), len(second)) < _GRAM:
+        return ratio
+    if limit <= _GRAM_LIMIT:
+        left = Counter(first[i:i + _GRAM] for i in range(len(first) - _GRAM + 1))
+        right = Counter(second[i:i + _GRAM] for i in range(len(second) - _GRAM + 1))
+        return max(ratio, sum((left & right).values()) / (limit - _GRAM + 1))
+    left = Counter(first[i:i + _CHUNK] for i in range(0, len(first), _CHUNK))
+    right = Counter(second[i:i + _CHUNK] for i in range(0, len(second), _CHUNK))
+    return max(ratio, sum(len(part) * n for part, n in (left & right).items()) / limit)
+
+
+def _restricted_moves(git, rev, added, deleted, allowed):
+    """Match unmatched restricted deletions to public additions without passing private paths to Git diff."""
+    if not added or not deleted:
+        return {}, set()
+    blobs = {}
+
+    def read(oid, path=None):
+        key = (oid, path) if path is not None and not oid.strip(b"0") else oid
+        if key not in blobs:
+            blobs[key] = _blob(git, rev, oid, path)
+        return blobs[key]
+
+    sources = []
+    for old, change in deleted.items():
+        if change.old_mode not in (b"100644", b"100755", b"120000") or not change.old_oid.strip(b"0"):
+            continue
+        data = read(change.old_oid)
+        if data:
+            sources.append((old, data))
+    if not sources:
+        return {}, set()
+    dest_hits, src_hits = defaultdict(list), defaultdict(list)
+    blocked = set()
+    for path, change in added.items():
+        if not allowed(path):
+            continue
+        data = read(change.new_oid, path)
+        if data is None:
+            blocked.add(path)
+            continue
+        if not data:
+            continue
+        for old, src_data in sources:
+            if _similarity(src_data, data) >= 0.5:
+                dest_hits[path].append(old)
+                src_hits[old].append(path)
+    blocked.update(dest_hits)
+    moves = {path: olds[0] for path, olds in dest_hits.items()
+             if len(olds) == 1 and len(src_hits[olds[0]]) == 1}
+    return moves, blocked
+
+
 def _find_moves(git, rev, changes, unsafe, directories, allowed):
     added = {p: c for p, c in changes.items() if c.status == b"A"}
     deleted = {p: c for p, c in changes.items() if c.status == b"D"}
     if not added or not deleted:
         return {}
     moves = _exact_moves(git, rev, added, deleted, unsafe)
+    if unsafe and len(rev) == 1 and "--cached" not in rev:
+        working = {p for p in added.keys() - moves.keys() - unsafe if not added[p].new_oid.strip(b"0")}
+        if working:
+            staged_moves, staged_blocked = _staged_restricted_moves(git, working)
+            unsafe.update(staged_blocked)
+            used = set(moves.values())
+            for path, old in staged_moves.items():
+                if old in deleted and old not in used and path in added and path not in moves:
+                    moves[path] = old
+                    used.add(old)
+    restricted_d = {p: deleted[p] for p in deleted.keys() - set(moves.values()) if p in unsafe}
+    candidate_a = {p: added[p] for p in added.keys() - moves.keys() - unsafe}
+    if restricted_d and candidate_a:
+        restricted_moves, restricted_blocked = _restricted_moves(git, rev, candidate_a, restricted_d, allowed)
+        unsafe.update(restricted_blocked)
+        moves.update(restricted_moves)
     public_a = {p: added[p] for p in added.keys() - moves.keys() - unsafe}
     public_d = {p: deleted[p] for p in deleted.keys() - set(moves.values()) - unsafe}
     if not public_a or not public_d:
@@ -361,16 +440,33 @@ def _restricted(path, change):
             or any(mode in (b"120000", b"160000") for mode in (change.old_mode, change.new_mode)))
 
 
-def _staged_restricted_destinations(git, paths):
-    """An unstaged edit shows only the destination. Match staged blobs without similarity reads."""
-    sources, added = set(), {}
+def _staged_restricted_moves(git, paths):
+    """Match staged restricted deletions to added paths without similarity reads in Git."""
+    sources, added, restricted_d = defaultdict(list), {}, {}
     for path, _, change in _raw_changes(git, ("--cached",)):
         if change.status == b"D" and _restricted(path, change) and change.old_oid.strip(b"0"):
-            sources.add(change.old_oid)
+            sources[change.old_oid].append(path)
+            restricted_d[path] = change
         elif change.status == b"A" and path in paths:
-            added[path] = change.new_oid
+            added[path] = change
     # If several destinations share a restricted source blob, protect them all.
-    return {path for path, oid in added.items() if oid in sources}
+    blocked = {path for path, change in added.items() if change.new_oid in sources}
+    exact_targets = defaultdict(list)
+    for path in blocked:
+        exact_targets[added[path].new_oid].append(path)
+    moves, matched_d = {}, set()
+    for oid, names in exact_targets.items():
+        originals = sources[oid]
+        if len(originals) == len(names) == 1:
+            moves[names[0]] = originals[0]
+            matched_d.add(originals[0])
+    unmatched_a = {p: c for p, c in added.items() if p not in blocked and not _restricted(p, c)}
+    unmatched_d = {p: c for p, c in restricted_d.items() if p not in matched_d}
+    if unmatched_a and unmatched_d:
+        similar, extra = _restricted_moves(git, ("--cached",), unmatched_a, unmatched_d, lambda _: True)
+        blocked.update(extra)
+        moves.update(similar)
+    return moves, blocked
 
 
 def _candidates(git, rev, *, safe=None):
@@ -381,7 +477,7 @@ def _candidates(git, rev, *, safe=None):
         if _restricted(path, change) or safe is not None and not safe(path):
             unsafe.add(path)
     if rev == () and changes:
-        unsafe.update(_staged_restricted_destinations(git, changes))
+        unsafe.update(_staged_restricted_moves(git, changes)[1])
 
     # Even a literal pathspec includes descendants. Include private names here.
     names = sorted(changes)
@@ -618,18 +714,6 @@ def _lines(data):
 
 def _whole_file_patch(data, entry, context, budget, *, mode, deleted=False, old_data=None, old_mode=None):
     path = entry["path"]
-    if b"\0" in data or old_data is not None and b"\0" in old_data:
-        entry["binary"] = True
-        return
-    if len(data) > _UNTRACKED_LIMIT or old_data is not None and len(old_data) > _UNTRACKED_LIMIT:
-        entry["truncated"] = True
-        return
-    try:
-        lines = _lines(data)
-        original = _lines(old_data) if old_data is not None else []
-    except UnicodeDecodeError:
-        entry["binary"] = True
-        return
     header = b""
     if old_data is not None:
         old = entry["orig_path"]
@@ -637,6 +721,29 @@ def _whole_file_patch(data, entry, context, budget, *, mode, deleted=False, old_
         if old_mode is not None and old_mode != mode:
             header += b"old mode %s\nnew mode %s\n" % (old_mode, mode)
         header += f"rename from {old}\nrename to {path}\n".encode()
+    if b"\0" in data or old_data is not None and b"\0" in old_data:
+        entry["binary"] = True
+        if header:
+            diff, truncated = _clip(header, budget, len(header) > budget)
+            entry.update(diff=diff, truncated=truncated)
+        return
+    if len(data) > _UNTRACKED_LIMIT or old_data is not None and len(old_data) > _UNTRACKED_LIMIT:
+        entry["truncated"] = True
+        if header:
+            diff, _ = _clip(header, budget, True)
+            entry.update(diff=diff, truncated=True)
+        return
+    try:
+        lines = _lines(data)
+        original = _lines(old_data) if old_data is not None else []
+    except UnicodeDecodeError:
+        entry["binary"] = True
+        if header:
+            diff, truncated = _clip(header, budget, len(header) > budget)
+            entry.update(diff=diff, truncated=truncated)
+        return
+    if old_data is not None:
+        old = entry["orig_path"]
         patch = difflib.unified_diff(original, lines, f"a/{old}", f"b/{path}", n=context)
     else:
         if deleted:
