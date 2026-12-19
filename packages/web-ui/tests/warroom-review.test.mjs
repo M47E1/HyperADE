@@ -5,12 +5,12 @@ import { gzipSync } from 'node:zlib';
 import test from 'node:test';
 import ts from 'typescript';
 import postcss from 'postcss';
-import { h, render } from 'preact';
+import { h, options, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { apiUrl, i18n, kitUrl, moduleUrl, typesUrl } from './load.mjs';
 
 const { requestExtension, writeTheme } = await import(apiUrl);
-const { lazyView, useSyncExternalStore } = await import(kitUrl);
+const { lazy, lazyView, useSyncExternalStore } = await import(kitUrl);
 const preact = import.meta.resolve('preact');
 const hooks = import.meta.resolve('preact/hooks');
 const jsx = import.meta.resolve('preact/jsx-runtime');
@@ -83,6 +83,95 @@ test('a lazy view keeps the current fallback until it can render the latest prop
     await runEffect();
   });
   assert.deepEqual(seen, ['loading one', 'loading two', 'two']);
+});
+
+// Capture the real alert and button without requiring a DOM or a ViewBoundary.
+function retryButton(t) {
+  const previous = options.vnode;
+  let alert;
+  options.vnode = node => {
+    previous?.(node);
+    if (node.type === 'div' && node.props.role === 'alert') {
+      alert = node.props.children;
+      node.type = () => null;
+    }
+  };
+  t.after(() => { options.vnode = previous; });
+  return async () => {
+    assert.equal(alert?.[0], i18n.t('moduleError'));
+    const button = alert.find(node => node.type === 'button');
+    assert.equal(button.props.children, i18n.t('retry'));
+    alert = undefined;
+    act(() => button.props.onClick());
+    await act(runEffect);
+  };
+}
+
+test('a lazy view cannot cache JS when Vite skips a previously failed stylesheet on retry', async t => {
+  setLocation(t);
+  const mount = probeRoot(t), retry = retryButton(t), replacements = [];
+  const css = '/assets/MobileHome-test.css';
+  let capture, calls = 0, renders = 0;
+  document.addEventListener = (type, handle, useCapture) => {
+    if (type === 'error' && useCapture) capture = handle;
+  };
+  globalThis.HTMLLinkElement = class {
+    constructor(rel, path) { this.rel = rel; this.href = new URL(path, location.origin).href; }
+    cloneNode() { return new HTMLLinkElement(this.rel, this.href); }
+    replaceWith(link) { replacements.push(link); }
+    fail() {
+      const event = { target: this };
+      capture(event);
+      this.onerror?.(event);
+    }
+  };
+  t.after(() => { delete globalThis.HTMLLinkElement; });
+  const kit = await import(kitUrl + '#stylesheet-retry');
+  new HTMLLinkElement('modulepreload', '/assets/other.js').fail();
+  new HTMLLinkElement('stylesheet', '/api/ext-assets/demo/ui/a.css').fail();
+  const View = () => { renders++; return null; };
+  const Lazy = kit.lazyView(async () => {
+    if (++calls === 1) {
+      new HTMLLinkElement('stylesheet', css).fail();
+      throw new Error('Unable to preload CSS for ' + css);
+    }
+    return View; // Vite's seen cache skips the CSS request.
+  });
+  mount(h(Lazy));
+  await act(runEffect);
+  await retry();
+  assert.equal(calls, 2);
+  assert.equal(renders, 0);
+  assert.deepEqual(replacements.map(link => link.href), [location.origin + css]);
+  await act(async () => { replacements[0].fail(); await runEffect(); });
+  assert.equal(renders, 0);
+  await retry();
+  assert.equal(replacements.length, 2);
+  mount(null);
+  mount(h(Lazy));
+  await act(runEffect);
+  assert.equal(renders, 0);
+  await act(async () => { replacements[1].onload(); await runEffect(); });
+  assert.equal(renders, 1);
+  mount(null);
+  mount(h(Lazy));
+  assert.equal(renders, 2);
+  assert.equal(calls, 3);
+});
+
+test('a lazy modal outside a view boundary can still retry an ordinary JS failure in place', async t => {
+  const mount = probeRoot(t), retry = retryButton(t);
+  let calls = 0, renders = 0;
+  const Modal = lazy(async () => {
+    if (++calls === 1) throw new TypeError('Failed to fetch dynamically imported module');
+    return { default: () => { renders++; return null; } };
+  });
+  mount(h(Modal));
+  await act(runEffect);
+  assert.equal(renders, 0);
+  await retry();
+  assert.equal(calls, 2);
+  assert.equal(renders, 1);
 });
 
 test('node presence ignores cached adapter health; Drop defaults to a remote and preserves an explicit local choice', async t => {
