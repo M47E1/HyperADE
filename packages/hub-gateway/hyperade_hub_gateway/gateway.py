@@ -1667,6 +1667,7 @@ class Gateway(SetupOnboarding):
             self._mode_switching = True
             self._switching_thread = tid
         committed = False
+        local_terminals = None
         cancelled_setup = None
         try:
             if enabled:
@@ -1711,6 +1712,8 @@ class Gateway(SetupOnboarding):
                         self._stop_host()
                         self.ephemeral.enter_demo()
                         self._reload_extensions()
+                        if isinstance(self.local, EmbeddedNode):
+                            local_terminals = self.local.app.terminals
                     else:
                         self._recovery_pending = True
                         self._agent_setup_cancel = Event()
@@ -1763,6 +1766,8 @@ class Gateway(SetupOnboarding):
                         self.approvals.set_paused(False)
             if enabled:
                 self.ssh_nodes.pause(demo=True)
+                if local_terminals is not None:
+                    local_terminals.close(permanent=False)
                 self.ephemeral.stop_quick_tunnel(demo=True)
         finally:
             if enabled and not committed and cancelled_setup is not None and not (self._closing or self.closed.is_set()):

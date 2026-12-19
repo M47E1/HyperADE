@@ -188,18 +188,25 @@ class TerminalManager:
                     self._cv.notify_all()
             raise
 
-    def close(self):
+    def close(self, *, permanent=True):
         with self._cv:
-            self._closed = True
-            sessions = tuple(self._sessions.values())
-        for session in sessions:
+            if permanent:
+                self._closed = True
+            sessions = tuple(self._sessions.items())
+        for _, session in sessions:
             session.stop.set()
-        for session in sessions:
+        for _, session in sessions:
             with suppress(AdapterError):  # A failed DELETE must not interrupt node shutdown.
                 session.close()
         with self._cv:
-            self._cv.wait_for(lambda: not self._starting)
-            self._sessions.clear()
+            if permanent:
+                self._cv.wait_for(lambda: not self._starting)
+                self._sessions.clear()
+            else:
+                for tid, session in sessions:
+                    if self._sessions.get(tid) is session:
+                        self._sessions.pop(tid, None)
+                self._cv.notify_all()
 
 
 def _frame(kind, **fields):

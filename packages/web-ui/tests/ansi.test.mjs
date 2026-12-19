@@ -116,13 +116,14 @@ test('terminal is a local desktop action only, with no eager import, markup sink
     if (/position:\s*(absolute|fixed)/.test(rule)) assert.doesNotMatch(rule, /(?:width|inline-size):\s*[1-8]px/);
   }
   const { allowed } = await import(await moduleUrl('views/CommanderView.tsx', {}, src =>
-    'export function allowed({mesh, node, demo, switching, mobile, activeWorkspaceId, tab}) {' +
+    'export function allowed({mesh, node, demo, switching, mobile, activeWorkspace, tab}) {' +
     src.slice(src.indexOf('const localDesktop ='), src.indexOf('const terminalTarget =')) + 'return canOpenTerminal; }'));
   const mesh = { can_check_update: true, can_open_workspace: true, local_setup: true, self: { id: 'self' } };
   const node = { id: 'self', transport: 'loopback' };
-  const desktop = { mesh, node, tab: 'commander', activeWorkspaceId: 'repo' };
+  const desktop = { mesh, node, tab: 'commander', activeWorkspace: { id: 'repo' } };
   assert.equal(allowed(desktop), true);
-  for (const patch of [{ demo: true }, { mobile: true }, { switching: true }, { activeWorkspaceId: '' },
+  for (const patch of [{ demo: true }, { mobile: true }, { switching: true }, { activeWorkspace: undefined },
+    { activeWorkspace: { id: '' } },
     { mesh: { ...mesh, local_setup: false } }, { mesh: { ...mesh, can_check_update: false } },
     { mesh: { ...mesh, can_open_workspace: false } }, { node: { ...node, id: 'remote' } },
     { node: { ...node, transport: 'ssh' } }]) assert.equal(allowed({ ...desktop, ...patch }), false);
@@ -160,7 +161,7 @@ const { default: Drawer } = await import(await moduleUrl('views/TerminalDrawer.t
 }, source => source.replace("import './terminal.css';", '')));
 const base = '/api/nodes/desk%201/terminals';
 const path = base + '/t%2F1';
-const created = () => Response.json({ terminal_id: 't/1', cwd_name: 'repo', cols: 100, rows: 24, created_at: 0 }, { status: 201 });
+const created = () => Response.json({ terminal_id: 't/1', cwd_name: 'repo', cols: 100, rows: 24, created_at: '2026-01-01T00:00:00Z' }, { status: 201 });
 
 function mount(ctx, { create = created, input } = {}) {
   ctx.mock.timers.enable({ apis: ['setTimeout'] });

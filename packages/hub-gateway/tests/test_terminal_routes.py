@@ -243,3 +243,14 @@ class TerminalRouteTests(unittest.TestCase):
         with patch.object(Handler, "_body", change_mode), patch.object(terminal, "_spawn") as spawn:
             self.call("POST", BASE, 403, CREATE)
             spawn.assert_not_called()
+
+    def test_toggle_demo_closes_live_terminals_and_allows_recreate(self):
+        self.app.extensions = None
+        first = self.call("POST", BASE, 201, CREATE)
+        session = self.app.terminals.get(first["terminal_id"])
+        self.hub.toggle_demo(True)
+        self.assertTrue(session.done.is_set())
+        self.hub.toggle_demo(False)
+        self.call("DELETE", BASE + "/" + first["terminal_id"], 404)
+        for _ in range(terminal.MAX_TERMINALS):
+            self.call("POST", BASE, 201, CREATE)

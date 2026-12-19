@@ -1192,9 +1192,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
   // The Hub excludes tunnel listeners and mobile clients from local workspace access.
   const localDesktop = !mobile && mesh?.can_check_update === true && mesh.can_open_workspace === true && mesh.local_setup === true;
+  const terminalWorkspaceId = activeWorkspace?.id ?? '';
   const canOpenTerminal = localDesktop && !demo && !switching && tab === 'commander' && node.id === mesh.self?.id
-    && node.transport === 'loopback' && !!activeWorkspaceId;
-  const terminalTarget = canOpenTerminal ? JSON.stringify([node.id, activeWorkspaceId]) : '';
+    && node.transport === 'loopback' && !!terminalWorkspaceId;
+  const terminalTarget = canOpenTerminal ? JSON.stringify([node.id, terminalWorkspaceId]) : '';
   useEffect(() => {
     if (terminalScope && terminalScope !== terminalTarget) setTerminalScope('');
   }, [terminalScope, terminalTarget]);
@@ -1711,7 +1712,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     </dialog>
     {globalSearch && <Suspense fallback={null}><GlobalSearchModal close={() => setGlobalSearch(false)}/></Suspense>}
     {canOpenTerminal && terminalScope === terminalTarget && <Suspense fallback={null}>
-      <TerminalDrawer key={terminalTarget} node={node.id} workspace={activeWorkspaceId}
+      <TerminalDrawer key={terminalTarget} node={node.id} workspace={terminalWorkspaceId}
         close={() => setTerminalScope('')} onNotice={onNotice}/>
     </Suspense>}
     {exportOpen && <Modal title={t('exportThread')} close={() => setExportOpen(false)}>

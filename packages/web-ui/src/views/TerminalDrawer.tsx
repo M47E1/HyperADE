@@ -204,7 +204,10 @@ export default function TerminalDrawer({ node, workspace, close, onNotice }: {
       frame ??= requestAnimationFrame(() => { frame = undefined; setLines(output.snapshot()); });
     };
     const remove = (target: Session) => {
-      void target.close().catch(() => onNotice(t('terminalCloseFailed')));
+      void target.close().catch((err: unknown) => {
+        const status = (err as { status?: number } | null)?.status;
+        if (status !== 403 && status !== 404) onNotice(t('terminalCloseFailed'));
+      });
     };
 
     // Let a pending create return its ID so even a drawer closed mid-request can delete it.
