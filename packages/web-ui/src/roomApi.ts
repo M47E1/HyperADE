@@ -1,0 +1,202 @@
+import { ApiError, apiFetch, post, segment } from './api';
+import { t } from './i18n';
+
+export interface Room {
+  id: string;
+  title: string;
+  mode: 'divide' | 'independent';
+  status: 'active' | 'paused' | 'archived' | 'deleted';
+  lead_seat_id: string | null;
+  phase: 'idle' | 'running' | 'blind_collect' | 'synthesizing';
+  epoch: number;
+  unassisted_turns: number;
+  max_turns: number;
+  created_at: number;
+  updated_at: number;
+  deleted_at: number | null;
+}
+
+export const tiers = ['read_only', 'plan', 'ask', 'auto_edit', 'full_access'] as const;
+export type Tier = typeof tiers[number];
+export interface SeatInput {
+  node_id: string;
+  adapter_id: string;
+  workspace_id: string;
+  permission_tier?: Tier;
+  is_starter?: boolean;
+  nickname?: string;
+}
+export interface RoomSeat extends Required<SeatInput> {
+  id: string;
+  room_id: string;
+  status: 'idle' | 'busy' | 'waiting' | 'dormant' | 'removed';
+  worktree_branch: string | null;
+  worktree_task_id: string | null;
+  thread_id: string | null;
+  epoch: number;
+  last_activity_at: number | null;
+}
+export interface RoomSnapshot {
+  room_id: string;
+  seat_id: string;
+  stream_key: string;
+  last_seq: number;
+  text_buf: string;
+  truncated?: boolean;
+  meta?: { truncated?: boolean };
+  updated_at: number;
+}
+export interface RoomTask {
+  id: string;
+  room_id: string;
+  title: string;
+  description: string;
+  kind: 'work' | 'review';
+  status: 'open' | 'doing' | 'need' | 'done' | 'cancelled';
+  owner_seat_id: string | null;
+  needs: string[];
+  result_summary: string | null;
+  epoch: number;
+  updated_at: number;
+}
+export interface RoomMessage {
+  id: number;
+  room_id: string;
+  root_id: string;
+  from_seat_id: string | null;
+  to_seat_id: string | null;
+  reply_to_msg_id: number | null;
+  room_epoch: number;
+  kind: 'user' | 'peer' | 'question' | 'answer' | 'review' | 'system';
+  head_line: string;
+  body: string;
+  char_len: number;
+  created_at: number;
+}
+export interface RoomDetail {
+  room: Room;
+  seats: RoomSeat[];
+  tasks: RoomTask[];
+  active_snapshots: RoomSnapshot[];
+}
+export type RoomFilter = 'active' | 'archived' | 'all';
+export type RoomInput = Pick<Room, 'title' | 'mode'> & { max_turns?: number; seats?: SeatInput[] };
+type SeatUpdate = Partial<Omit<SeatInput, 'is_starter' | 'nickname'>> & {
+  action?: 'dormant' | 'wake' | 'rebind' | 'afresh' | 'stop';
+  pause_room?: boolean;
+  expected_seat_epoch?: number;
+};
+type TaskInput = { title: string } & Partial<Pick<RoomTask, 'description' | 'kind' | 'needs'>>;
+export type MessagePage = { messages: RoomMessage[]; has_more?: boolean };
+export const pageSize = 50;
+
+const rooms = '/api/rooms';
+const roomPath = (id: string) => `${rooms}/${segment(id)}`;
+const seatPath = (id: string, sid: string) => `${roomPath(id)}/seats/${segment(sid)}`;
+
+export const listRooms = (status: RoomFilter = 'active', signal?: AbortSignal) =>
+  apiFetch<{ rooms: Room[] }>(`${rooms}?status=${status}&limit=${pageSize}`, { signal });
+export const createRoom = (input: RoomInput) => post<{ room: Room }>(rooms, input);
+export const readRoom = (id: string, signal?: AbortSignal) => apiFetch<RoomDetail>(roomPath(id), { signal });
+export const archiveRoom = (id: string) => post<{ room: Room }>(roomPath(id) + '/archive', {});
+export const deleteRoom = (id: string) =>
+  apiFetch<{ ok: true; room?: Room }>(roomPath(id), { method: 'DELETE' });
+export const pauseRoom = (id: string, expected_room_epoch?: number) =>
+  post<{ room: Room }>(roomPath(id) + '/pause', { expected_room_epoch });
+export const resumeRoom = (id: string, expected_room_epoch?: number, reset_turns?: boolean) =>
+  post<{ room: Room }>(roomPath(id) + '/resume', { expected_room_epoch, reset_turns });
+export const addSeat = (id: string, input: SeatInput) =>
+  post<{ seat: RoomSeat }>(roomPath(id) + '/seats', input);
+export const updateSeat = (id: string, sid: string, input: SeatUpdate) =>
+  post<{ seat: RoomSeat }>(seatPath(id, sid), input);
+export const removeSeat = (id: string, sid: string) =>
+  apiFetch<{ ok: true; seat?: RoomSeat }>(seatPath(id, sid), { method: 'DELETE' });
+export const listTasks = (id: string, signal?: AbortSignal) =>
+  apiFetch<{ tasks: RoomTask[] }>(roomPath(id) + '/tasks', { signal });
+export const createTask = (id: string, input: TaskInput) =>
+  post<{ task: RoomTask }>(roomPath(id) + '/tasks', input);
+export const sendMessage = (id: string, body: string, expected_room_epoch?: number) =>
+  post<{ message: RoomMessage; room: Room }>(roomPath(id) + '/message', { body, expected_room_epoch });
+
+export function listMessages(id: string, beforeId?: number, signal?: AbortSignal) {
+  const query = new URLSearchParams();
+  if (beforeId !== undefined) {
+    if (!Number.isSafeInteger(beforeId) || beforeId < 1) throw new Error(t('badId'));
+    query.set('before_id', String(beforeId));
+  }
+  query.set('limit', String(pageSize));
+  return apiFetch<MessagePage>(`${roomPath(id)}/messages?${query}`, { signal });
+}
+
+export interface Automation {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger_kind: 'interval' | 'webhook';
+  interval_s: number | null;
+  webhook_mode: 'custom_v2' | 'github' | null;
+  allow_tunnel: boolean;
+  target_kind: 'thread' | 'room';
+  target: Record<string, unknown>;
+  prompt_template: string;
+  cooldown_s: number;
+  max_concurrent: number;
+  max_runs_per_hour: number;
+  timeout_s: number;
+  last_triggered_at: number | null;
+  created_at: number;
+  updated_at: number;
+  secret: { configured: boolean };
+}
+export interface AutomationRun {
+  run_id: string;
+  auto_id: string;
+  status: 'running' | 'ok' | 'failed' | 'timeout';
+  worktree_task_id: string | null;
+  dedupe_key: string | null;
+  started_at: number;
+  finished_at: number | null;
+  summary: string | null;
+}
+export type AutomationInput = Omit<Automation, 'id' | 'secret' | 'last_triggered_at' | 'created_at' | 'updated_at'>
+  & { secret?: string | null };
+
+const automations = '/api/automations';
+const rulePath = (id: string) => `${automations}/${segment(id)}`;
+export const webhookPath = (id: string) => '/api/webhooks/' + segment(id);
+
+export function parseTarget(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return; }
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+}
+
+function publicRule({ target, target_json, secret, ...rule }: Automation & { target_json?: unknown }): Automation {
+  const parsed = parseTarget(target ?? target_json);
+  if (!parsed) throw new Error(t('autoInvalidTarget'));
+  return { ...rule, target: parsed, secret: { configured: secret?.configured === true } };
+}
+
+export async function listAutomations(signal?: AbortSignal) {
+  const result = await apiFetch<{ automations: Automation[] }>(automations, { signal });
+  return { automations: result.automations.map(publicRule) };
+}
+
+async function saveRule(path: string, { secret, ...fields }: Partial<AutomationInput>) {
+  // Never echo the read-side configuration marker, a blank input, or a server error containing the submitted key.
+  const body = secret === null || (typeof secret === 'string' && secret.trim()) ? { ...fields, secret } : fields;
+  try {
+    const raw = await post<Automation | { automation: Automation }>(path, body);
+    const automation = 'automation' in raw && raw.automation ? raw.automation : raw as Automation;
+    return { automation: publicRule(automation) };
+  } catch (error) {
+    if (error instanceof ApiError) throw new ApiError(error.status, undefined);
+    throw new Error(t('requestFailed'));
+  }
+}
+export const createAutomation = (input: AutomationInput) => saveRule(automations, input);
+export const updateAutomation = (id: string, input: Partial<AutomationInput>) => saveRule(rulePath(id), input);
+export const deleteAutomation = (id: string) => apiFetch<{ ok: true }>(rulePath(id), { method: 'DELETE' });
+export const listRuns = (id: string, signal?: AbortSignal) =>
+  apiFetch<{ runs: AutomationRun[] }>(`${rulePath(id)}/runs?limit=${pageSize}`, { signal });

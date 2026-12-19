@@ -1,0 +1,147 @@
+import { useEffect, useState } from 'preact/hooks';
+import { errorText } from '../api';
+import { t } from '../i18n';
+import { tiers, type RoomInput, type SeatInput, type Tier } from '../roomApi';
+import { readWorkspaces } from '../routeApi';
+import { useStore } from '../state';
+import { agentDisplay, type Workspace } from '../types';
+import { Modal, Notice } from '../ui';
+
+export function clampTurns(raw: string) {
+  const value = Number(raw);
+  return raw.trim() && Number.isFinite(value) ? Math.max(1, Math.min(200, Math.trunc(value))) : 60;
+}
+
+const blankSeat = (): SeatInput => ({ node_id: '', adapter_id: '', workspace_id: '', permission_tier: 'ask' });
+
+function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInput) => void }) {
+  const nodes = useStore(s => s.nodes).filter(node => node.adapters.length);
+  const mesh = useStore(s => s.mesh);
+  const { node_id: node, adapter_id: adapter, workspace_id } = seat;
+  const agents = nodes.find(item => item.id === node)?.adapters ?? [];
+  const local = mesh?.local_setup === true && node === mesh.self?.id;
+  const [workspaces, setWorkspaces] = useState<Workspace[]>();
+  const [error, setError] = useState('');
+  const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    if (!node || !adapter) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError('');
+    void readWorkspaces({ node, adapter }, signal).then(rows => {
+      if (!signal.aborted) setWorkspaces(rows);
+    }).catch(err => { if (!signal.aborted) setError(errorText(err)); });
+    return () => controller.abort();
+  }, [node, adapter, retry]);
+
+  return <div class="stack">
+    <div class="room-fields">
+      <label class="field"><span>{t('roomNode')}</span>
+        <select required value={node} onChange={e => {
+          setWorkspaces(undefined);
+          change({ ...seat, node_id: e.currentTarget.value, adapter_id: '', workspace_id: '', permission_tier: 'ask' });
+        }}>
+          <option value="">{t('select')}</option>
+          {nodes.map(item => <option key={item.id} value={item.id} disabled={item.online === false}>{item.name} · {item.id}</option>)}
+        </select>
+      </label>
+      <label class="field"><span>{t('roomAdapter')}</span>
+        <select required value={adapter} onChange={e => {
+          setWorkspaces(undefined);
+          change({ ...seat, adapter_id: e.currentTarget.value, workspace_id: '' });
+        }}>
+          <option value="">{t('select')}</option>
+          {agents.map(agent => <option key={agent.id} value={agent.id} disabled={agent.online === false}>
+            {agentDisplay(agent.id, agent.display_name)}
+          </option>)}
+        </select>
+      </label>
+      <label class="field"><span>{t('roomWorkspace')}</span>
+        <select required value={workspace_id} onChange={e => change({ ...seat, workspace_id: e.currentTarget.value })}>
+          <option value="">{t(!adapter || error ? 'select' : !workspaces ? 'readingData' : workspaces.length ? 'select' : 'roomNoWorkspaces')}</option>
+          {workspaces?.map(w => <option key={w.id} value={w.id}>{w.name} · {w.id}</option>)}
+        </select>
+      </label>
+      <label class="field"><span>{t('roomTier')}</span>
+        <select value={seat.permission_tier} onChange={e => change({ ...seat, permission_tier: e.currentTarget.value as Tier })}>
+          {tiers.map(tier => <option key={tier} value={tier} disabled={tier === 'full_access' && !local}>
+            {t(`roomTier_${tier}`)}
+          </option>)}
+        </select>
+      </label>
+      <label class="field"><span>{t('roomNickname')}</span>
+        <input value={seat.nickname ?? ''} maxLength={32} pattern="[a-z0-9][a-z0-9\x2d]{0,31}" title={t('roomNicknameHint')}
+          onInput={e => change({ ...seat, nickname: e.currentTarget.value || undefined })}/>
+      </label>
+      <label class="row"><input type="checkbox" checked={!!seat.is_starter}
+        onChange={e => change({ ...seat, is_starter: e.currentTarget.checked })}/>{t('roomStarter')}</label>
+    </div>
+    {!nodes.length && <Notice>{t('noAgents')}</Notice>}
+    {adapter && error && <Notice error>{error} <button type="button" onClick={() => setRetry(x => x + 1)}>{t('retry')}</button></Notice>}
+    {(seat.permission_tier === 'full_access' || !local) && <small class="muted">{t('roomFullLocal')}</small>}
+  </div>;
+}
+
+type FormProps<T> = { disabled: boolean; submit: (value: T) => void; close: () => void };
+
+export function AddSeatForm({ disabled, submit, close }: FormProps<SeatInput>) {
+  const [seat, change] = useState(blankSeat);
+  return <form onSubmit={e => { e.preventDefault(); if (!disabled && seat.workspace_id) submit(seat); }}>
+    <fieldset class="room-form stack" disabled={disabled}>
+      <SeatFields seat={seat} change={change}/>
+      <div class="row wrap">
+        <button type="submit" class="primary" disabled={!seat.workspace_id}>{t('roomAddSeat')}</button>
+        <button type="button" onClick={close}>{t('cancel')}</button>
+      </div>
+    </fieldset>
+  </form>;
+}
+
+export default function RoomCreateModal({ disabled, submit, close, error }: FormProps<RoomInput> & { error: string }) {
+  const [title, setTitle] = useState('');
+  const [mode, setMode] = useState<RoomInput['mode']>('divide');
+  const [max, setMax] = useState('60');
+  const [rows, setRows] = useState<{ key: number; seat: SeatInput }[]>([]);
+  const valid = title.trim() && rows.every(row => row.seat.workspace_id);
+
+  return <Modal title={t('roomCreate')} close={close} busy={disabled}>
+    <form class="room-ui" onSubmit={e => {
+      e.preventDefault();
+      if (valid && !disabled) submit({ title: title.trim(), mode, max_turns: clampTurns(max), seats: rows.map(row => row.seat) });
+    }}>
+      <fieldset class="room-form stack" disabled={disabled}>
+        <label class="field"><span>{t('roomTitle')}</span>
+          <input required maxLength={200} value={title} onInput={e => setTitle(e.currentTarget.value)}/>
+        </label>
+        <div class="room-fields">
+          <label class="field"><span>{t('roomMode')}</span>
+            <select value={mode} onChange={e => setMode(e.currentTarget.value as RoomInput['mode'])}>
+              <option value="divide">{t('roomMode_divide')}</option>
+              <option value="independent">{t('roomMode_independent')}</option>
+            </select>
+          </label>
+          <label class="field"><span>{t('roomMaxTurns')}</span>
+            <input type="number" step="any" value={max} onInput={e => setMax(e.currentTarget.value)}
+              onBlur={() => setMax(String(clampTurns(max)))}/>
+          </label>
+        </div>
+        {rows.map(({ key, seat }, index) => <section class="room-tile stack" key={key}>
+          <div class="row spread">
+            <strong>{t('roomInitialSeat', { number: index + 1 })}</strong>
+            <button type="button" onClick={() => setRows(rows.filter(r => r.key !== key))}>{t('remove')}</button>
+          </div>
+          <SeatFields seat={seat} change={next => setRows(rows.map(r => r.key === key ? { key, seat: next } : r))}/>
+        </section>)}
+        <button type="button" onClick={() => setRows([...rows, { key: (rows.at(-1)?.key ?? 0) + 1, seat: blankSeat() }])}>
+          {t('roomAddSeat')}
+        </button>
+        {error && <Notice error>{error}</Notice>}
+        <div class="row wrap">
+          <button class="primary" type="submit" disabled={!valid}>{t('roomCreate')}</button>
+          <button type="button" onClick={close}>{t('cancel')}</button>
+        </div>
+      </fieldset>
+    </form>
+  </Modal>;
+}

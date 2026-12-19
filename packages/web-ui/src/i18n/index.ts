@@ -12,6 +12,7 @@ const scopes = {
   shared: { en: () => import('./shared/en'), 'zh-CN': () => import('./shared/zh-CN') },
   commander: { en: () => import('./commander/en'), 'zh-CN': () => import('./commander/zh-CN') },
   drop: { en: () => import('./drop/en'), 'zh-CN': () => import('./drop/zh-CN') },
+  room: { en: () => import('./room/en'), 'zh-CN': () => import('./room/zh-CN') },
   settings: { en: () => import('./settings/en'), 'zh-CN': () => import('./settings/zh-CN') },
   modals: { en: () => import('./modals/en'), 'zh-CN': () => import('./modals/zh-CN') },
 };

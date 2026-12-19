@@ -12,7 +12,7 @@ import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
-import type { CoreTab, Tab, ThemeConfig } from './types';
+import type { Tab, ThemeConfig } from './types';
 import { Notice, themeAsset } from './uiCore';
 import { hasCompletedOnboarding, markOnboardingCompleted } from './onboarding';
 import './shellActions.css';
@@ -21,9 +21,12 @@ import './controls.css';
 import TopbarTools from './views/TopbarTools';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
+type RoomTab = 'rooms' | 'automations';
 const routes = {
   topology: { label: 'topology', short: 'map', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
   commander: { label: 'commander', short: 'commander', icon: CmdIcon, view: lazy(() => withScope('commander', import('./views/CommanderView'))) },
+  rooms: { label: 'rooms', short: 'rooms', icon: ChatIcon, view: lazy(() => withScope('room', import('./views/RoomView'))) },
+  automations: { label: 'automations', short: 'autoShort', icon: Activity, view: lazy(() => withScope('room', import('./views/AutomationsView'))) },
   drop: { label: 'drop', short: 'files', icon: Send, view: lazy(() => withScope('drop', import('./views/DropView'))) },
   theme: { label: 'settings', short: 'settings', icon: Emblem, view: lazy(() => withScope('settings', import('./views/ThemeView'))) },
 } as const;
@@ -66,7 +69,11 @@ class ViewBoundary extends Component<{ children: ComponentChildren }, { failed?:
   }
 }
 
-export function shellMode(tab: Tab) {
+export function viewTab(tab: Tab, hash: string): Tab | RoomTab {
+  return hash === '#rooms' ? 'rooms' : hash === '#automations' ? 'automations' : tab;
+}
+
+export function shellMode(tab: Tab | RoomTab) {
   if (tab === 'topology') return ' is-topology';
   if (tab === 'commander') return ' is-commander is-ops';
   return tab === 'drop' ? ' is-ops' : '';
@@ -102,7 +109,7 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
   return count > 0 ? <b class="nav-count" aria-label={t('unread', { count })}>{count}</b> : null;
 }
 
-export function navLayout(slots: readonly NavSlot[], compact: boolean) {
+export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: boolean) {
   return compact
     ? ['topology', ...slots.slice(0, 1), 'commander', ...slots.slice(1, 2), 'drop', ...slots.slice(2)] as const
     : ['topology', 'commander', ...slots, 'drop'] as const;
@@ -116,7 +123,7 @@ export function homeHash(hash: string, start: ThemeConfig['start_tab'], nodeCoun
 export default function App() {
   const mobile = useMedia('(max-width:890px)');
   const showShortcut = useMedia(native ? '(min-width:1240px)' : '(min-width:1120px)');
-  const tab = useStore(state => state.tab);
+  const tab = useStore(state => viewTab(state.tab, location.hash));
   const theme = useStore(state => state.theme);
   const [locale, setLanguage] = useState(language);
   useEffect(() => {
@@ -164,7 +171,7 @@ export default function App() {
   const closeDialog = () => setDialog(undefined);
   const preset = Object.hasOwn(presets, theme.preset) ? theme.preset : 'dark';
   const wallpaper = themeAsset(wallpaperFor(theme, preset));
-  const Active = Object.hasOwn(routes, tab) ? routes[tab as CoreTab].view : undefined;
+  const Active = Object.hasOwn(routes, tab) ? routes[tab as keyof typeof routes].view : undefined;
   const navSlots = !demo && !switching && extensions.length ? extensionSlots(extensions, { kind: 'nav_tab' }) : [];
 
   useEffect(() => {
@@ -303,7 +310,7 @@ export default function App() {
   }, [mobile]);
 
   const nav = (compact = false) => {
-    const items = navLayout(navSlots, compact);
+    const items = navLayout(['rooms', 'automations', ...navSlots], compact);
     return <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label={t('mainNav')}>
       {items.map(item => {
@@ -367,7 +374,7 @@ export default function App() {
         {notice && !demo && <Notice>{notice}</Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
         {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
-          {Active ? <Suspense fallback={<Notice>{t('loading', { page: t(routes[tab as CoreTab].label) })}</Notice>}><Active {...setupActions}/></Suspense>
+          {Active ? <Suspense fallback={<Notice>{t('loading', { page: t(routes[tab as keyof typeof routes].label) })}</Notice>}><Active {...setupActions}/></Suspense>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
             : <Notice>{t('tabUnavailable')}<a href="#topology">{t('backMap')}</a></Notice>}
         </ViewBoundary>}
