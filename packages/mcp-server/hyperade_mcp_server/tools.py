@@ -139,6 +139,12 @@ def _hub_error(status: int, data) -> ToolError:
     return ToolError(status, code, f"Hub rejected request: {code}")
 
 
+def _check_epochs(seat_epoch: int | None, room_epoch: int | None) -> None:
+    for flag, epoch in (("--seat-epoch", seat_epoch), ("--room-epoch", room_epoch)):
+        if epoch is not None and (type(epoch) is not int or epoch < 1):
+            raise ValueError(f"{flag} must be a positive integer")
+
+
 class HubClient:
     """Loopback HTTP/1.1 client that proves the Hub peer before sending the token."""
 
@@ -170,7 +176,14 @@ class HubClient:
         return conn, token
 
     def request_json(self, method: str, path: str, *, body=None, max_bytes: int = DEFAULT_MAX_JSON_BYTES,
-                     timeout: float | None = None, cancel_event: Event | None = None, room_token: str | None = None):
+                     timeout: float | None = None, cancel_event: Event | None = None, room_token: str | None = None,
+                     seat_epoch: int | None = None, room_epoch: int | None = None):
+        room_request = (isinstance(room_token, str) and method == "POST" and path.startswith(room_tools.ROOM_MCP)
+                        and re.fullmatch(r"[!-~]{1,128}", room_token) is not None)
+        if seat_epoch is not None or room_epoch is not None:
+            if not room_request:
+                raise ValueError("Epochs require a Room MCP request with a Room token")
+            _check_epochs(seat_epoch, room_epoch)
         if cancel_event is not None and cancel_event.is_set():
             raise _Cancelled()
         payload = encode_json(body) if body is not None else None
@@ -183,10 +196,13 @@ class HubClient:
             fd = sock.fileno() if sock is not None else -1
             headers = {"Host": self.authority, HEADER_TOKEN: token, "Connection": "close"}
             if room_token is not None:
-                if (method != "POST" or not path.startswith(room_tools.ROOM_MCP)
-                        or not re.fullmatch(r"[!-~]{1,128}", room_token)):
+                if not room_request:
                     raise ToolError(400, "invalid_request", "Invalid Room request")
                 headers["X-HyperADE-Room-Token"] = room_token
+                if seat_epoch is not None:
+                    headers["X-HyperADE-Seat-Epoch"] = str(seat_epoch)
+                if room_epoch is not None:
+                    headers["X-HyperADE-Room-Epoch"] = str(room_epoch)
             if payload is not None:
                 headers["Content-Type"] = "application/json"
                 headers["Content-Length"] = str(len(payload))
@@ -518,15 +534,27 @@ class ToolRegistry:
     """Dispatch baseline tools and optional seat-bound Room tools via a verified HubClient."""
 
     def __init__(self, hub: HubClient, *, allow_spawn: bool = False, approval_timeout: float | None = None,
-                 room_token: str | None = None):
+                 room_token: str | None = None, room_only: bool = False, seat_epoch: int | None = None,
+                 room_epoch: int | None = None):
+        if room_only:
+            room_tools.validate_room_token(room_token)
+            if allow_spawn:
+                raise ValueError("--room-only cannot be used with --allow-spawn")
+            _check_epochs(seat_epoch, room_epoch)
+        elif seat_epoch is not None or room_epoch is not None:
+            raise ValueError("--seat-epoch and --room-epoch require --room-only")
         self.hub = hub
         self._room_token = room_token
+        self._room_only = room_only
+        self._room_epochs = {"seat_epoch": seat_epoch, "room_epoch": room_epoch} if room_only else {}
         self.allow_spawn = bool(allow_spawn)
         self.approval_timeout = approval_timeout
         self._lock = Lock()
         self._active_approvals: set[str] = set()
 
     def list_tools(self) -> list[dict]:
+        if self._room_only:
+            return list(room_tools.TOOLS.values())
         tools = list(_TOOL_SCHEMAS)
         if self.allow_spawn:
             tools.append(_SPAWN_SCHEMA)
@@ -552,6 +580,8 @@ class ToolRegistry:
             self._cancel_on_hub(aid)
 
     def call(self, name: str, arguments: dict, *, cancel_event: Event | None = None) -> dict:
+        if self._room_only and name not in room_tools.TOOLS:
+            raise ToolError(403, "forbidden", "Tool is disabled in --room-only mode")
         if self._room_token and name in room_tools.TOOLS:
             schema = room_tools.TOOLS[name]["inputSchema"]
             _check_keys(arguments, schema["required"], schema["properties"])
@@ -559,7 +589,7 @@ class ToolRegistry:
             try:
                 status, data = self.hub.request_json(
                     "POST", path, body=arguments, room_token=self._room_token, cancel_event=cancel_event,
-                    **room_tools.request_options(name, arguments))
+                    **self._room_epochs, **room_tools.request_options(name, arguments))
             except ValueError as exc:
                 raise ToolError(400, "invalid_arguments", "Invalid Room arguments; check types and required epochs") from exc
             except _Cancelled:

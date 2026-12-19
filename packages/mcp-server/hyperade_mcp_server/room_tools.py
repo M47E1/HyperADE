@@ -13,26 +13,36 @@ ROOM_MCP = "/api/rooms/mcp/"
 
 def _check_token_path(path):
     # Room tokens themselves may live under .hyperade-private and end in .token.
-    if path.drive.startswith("\\\\") or any(
+    if path.drive.startswith("\\\\") or path.anchor == "//" or any(
         not plain_segment(part) or part.casefold() in AGENT_PRIVATE or ".sqlite" in part.casefold()
         for part in path.parts[1:]
     ):
         raise ValueError
 
 
-def load_room_token(path):
-    token = os.environ.pop("HYPERADE_ROOM_TOKEN", None)
+def validate_room_token(token):
+    if not isinstance(token, str) or not re.fullmatch(r"rmtok-[0-9a-f]{64}", token):
+        raise ValueError("Invalid Room token")
+    return token
+
+
+def load_room_token(path, *, fallback=None):
+    # The CLI consumes the environment before parsing; direct callers must also clear it.
+    token = os.environ.pop("HYPERADE_ROOM_TOKEN", fallback)
     if path is not None:
         try:
-            path = Path(path).absolute()
+            path = Path(path)
+            if not path.name:
+                raise ValueError
+            path = path.absolute()
             _check_token_path(path)
+            if path.is_symlink():
+                raise ValueError
             _check_token_path(path.resolve())
             token = read_private(path, max_bytes=128).decode("ascii").rstrip("\r\n")
         except (ValueError, OSError, RuntimeError):
             raise ValueError("Could not read private Room token file") from None
-    if token is not None and not re.fullmatch(r"rmtok-[0-9a-f]{64}", token):
-        raise ValueError("Invalid Room token")
-    return token
+    return validate_room_token(token) if token is not None else None
 
 
 def _tool(operation, description, properties, *required):
