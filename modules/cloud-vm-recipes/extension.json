@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "cloud-vm-recipes",
+  "name": "Cloud VM Recipes",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Local RunPod, Vast.ai and Lambda setup cards with a single-line worker.py command and invitation placeholders.",
+  "permissions_note": "Renders text only. Never contacts a provider, provisions resources, downloads a worker, executes commands or saves invitation data.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "recipes-tab", "label": "Cloud VM Recipes", "short_label": "VM Recipes", "icon": "ops"}
+    ]
+  }
+}

@@ -26,12 +26,48 @@
       ]
     },
     {
+      "id": "cloud-vm-recipes",
+      "name": "Cloud VM Recipes",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-cloud-vm-recipes-0.1.0.tar.gz",
+      "sha256": "30a214319088b33b05d6821ce76a150f8acfe84248994ee52d61f69354a536c5",
+      "description": "Local RunPod, Vast.ai and Lambda setup cards with a single-line worker.py command and invitation placeholders.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
+      "id": "design-picker",
+      "name": "Design Picker",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-design-picker-0.1.0.tar.gz",
+      "sha256": "3fec0e6ab23051aebc1c2b3d378c75817a9b74ca784261a9bd26b24d972f3d95",
+      "description": "Inspect one element with a browser bookmarklet and turn reviewed DOM and CSS captures into Commander prompts.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
       "id": "info-feed",
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
       "sha256": "a46c0b95a1ac10eaa86e5788331cbbda6f20d48a68a26fd690eb4e6be2b3d4c4",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
+      "id": "issue-tracker",
+      "name": "Issue Tracker",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-issue-tracker-0.1.0.tar.gz",
+      "sha256": "1a01ed55f5ee2c14555dba01b44499f30eb768c9ac36edf929acc341815a3ac7",
+      "description": "Pull issues from GitHub CLI, Linear, Jira or GitLab on demand and copy a suggested worktree plan to Commander.",
       "author": "HyperADE",
       "slots": [
         "nav_tab"

@@ -1,0 +1,45 @@
+.hm-issues {
+  max-width: 920px;
+  margin: auto;
+  padding: 16px;
+  color: var(--ink);
+  font: 14px/1.5 var(--ui, sans-serif);
+  overflow-wrap: anywhere;
+}
+.hm-issues, .hm-issues-list, .hm-issues :is(article, label, fieldset) {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+.hm-issues :is(h2, h3, p, fieldset) { margin: 0; }
+.hm-issues :is(article, fieldset) { padding: 16px; border-radius: 12px; background: var(--panel); }
+.hm-issues fieldset {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  border: 0;
+}
+.hm-issues-remote:not([hidden]) { display: contents; }
+.hm-issues fieldset :is(p, footer) { grid-column: 1 / -1; }
+.hm-issues article { background: var(--card, var(--panel)); }
+.hm-issues :is(header, footer, label:has(input[type="checkbox"])) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.hm-issues :is(p, label) { font-size: 13px; color: var(--muted); }
+.hm-issues label { gap: 4px; }
+.hm-issues :is(code, pre) { font: 13px/1.5 var(--mono, monospace); white-space: pre-wrap; }
+.hm-issues :is(code, header span) { color: var(--mint-ink, var(--accent)); }
+.hm-issues :is(button, input, select) {
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  padding: 8px 12px;
+  min-width: 0;
+}
+.hm-issues :is(button, summary) { cursor: pointer; }
+.hm-issues button[type="button"] { color: var(--bg); background: var(--accent); font-weight: 600; }
+.hm-issues button:disabled { opacity: 0.55; cursor: default; }

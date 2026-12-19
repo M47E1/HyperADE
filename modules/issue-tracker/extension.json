@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "issue-tracker",
+  "name": "Issue Tracker",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Pull issues from GitHub CLI, Linear, Jira or GitLab on demand and copy a suggested worktree plan to Commander.",
+  "permissions_note": "Saves settings including an optional API key in private extension data. Only on pull, runs local gh issue list or queries the configured HTTPS service. No Git changes, background polling or provider writes.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "issues-tab", "label": "Issue Tracker", "short_label": "Issues", "icon": "ops"}
+    ]
+  }
+}

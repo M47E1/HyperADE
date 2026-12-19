@@ -1,0 +1,45 @@
+.hm-picker {
+  max-width: 980px;
+  margin: auto;
+  padding: 16px;
+  color: var(--ink);
+  font: 14px/1.5 var(--ui, sans-serif);
+  overflow-wrap: anywhere;
+}
+.hm-picker, .hm-picker-guide, .hm-picker-list, .hm-picker :is(article, form, dl) {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+}
+.hm-picker :is(h2, h3, p, pre, dl, dd) { margin: 0; }
+.hm-picker :is(header, .hm-picker-actions) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.hm-picker-guide { grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+.hm-picker :is(article, form) {
+  align-content: start;
+  padding: 16px;
+  background: var(--panel);
+  border-radius: 12px;
+}
+.hm-picker-list article { background: var(--card, var(--panel)); }
+.hm-picker dl { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); }
+.hm-picker :is(dt, p) { font-size: 13px; color: var(--muted); }
+.hm-picker :is(code, dd, span, pre, textarea) { font: 12px/1.6 var(--mono, monospace); }
+.hm-picker :is(code, span, summary) { color: var(--mint-ink, var(--accent)); }
+.hm-picker pre { max-height: 144px; overflow: auto; white-space: pre-wrap; }
+.hm-picker :is(button, textarea) {
+  padding: 8px 12px;
+  border: 1px solid var(--hair);
+  border-radius: 8px;
+  color: var(--ink);
+  background: var(--bg);
+}
+.hm-picker textarea { min-width: 0; resize: vertical; }
+.hm-picker :is(button, summary) { cursor: pointer; }
+.hm-picker button:disabled { cursor: wait; opacity: 0.6; }
+.hm-picker button[type="submit"] { justify-self: start; font-weight: 600; color: var(--bg); background: var(--accent); }

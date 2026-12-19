@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "id": "design-picker",
+  "name": "Design Picker",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Inspect one element with a browser bookmarklet and turn reviewed DOM and CSS captures into Commander prompts.",
+  "permissions_note": "Provides a local-only bookmarklet. Only JSON pasted into the authenticated tab reaches the Hub. Keeps up to 50 reviewed captures in memory; no page requests or browser automation.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "design-tab", "label": "Design Picker", "short_label": "Design", "icon": "ops"}
+    ]
+  }
+}
