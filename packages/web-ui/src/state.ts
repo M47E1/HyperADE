@@ -463,9 +463,33 @@ function observeTurn({ type, payload: p, ts, seq }: AgentEvent, key: string, pre
   return usage;
 }
 
+function turnIdOf(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const row = value as Record<string, unknown>;
+  return isText(row.turn_id) && row.turn_id ? row.turn_id : isText(row.turnId) && row.turnId ? row.turnId : undefined;
+}
+
+function inferredTurn(detail: ThreadDetail | undefined, approvals: readonly Approval[]): string | undefined {
+  const fromDetail = detail?.running ? turnIdOf(detail) : undefined;
+  if (fromDetail) return fromDetail;
+  const ids = new Set(approvals.map(turnIdOf).filter((id): id is string => Boolean(id)));
+  return ids.size === 1 ? [...ids][0] : undefined;
+}
+
+function staleTerminal(next: LiveThread, p: Record<string, unknown>, turn?: string): 'inst' | 'turn' | 'seq' | false {
+  const inst = isText(p.node_instance_id) && p.node_instance_id ? p.node_instance_id : undefined;
+  if (inst && next.inst && inst !== next.inst) return 'inst';
+  if (turn) {
+    const active = next.turn ?? inferredTurn(next.detail, next.approvals);
+    if (active && turn !== active) return 'turn';
+  }
+  if (Number.isSafeInteger(p.turn_seq) && typeof next.turnSeq === 'number' && (p.turn_seq as number) < next.turnSeq) return 'seq';
+  return false;
+}
+
 function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id: string, key: string) {
   const { type, payload: p } = event;
-  const turn = isText(p.turn_id) ? p.turn_id : undefined;
+  const turn = turnIdOf(p);
   if (frameEvents.includes(type)) {
     const row = getThreadState(current, key);
     const buffer: PendingFrame = pending.get(key) ?? { chunks: new Map(), patch: {} };
@@ -551,9 +575,10 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
     case 'turn.stopped':
     case 'turn.failed':
     case 'turn.completed':
-      // A late terminal event closes its usage entry, not a newer live turn.
-      usage = trackTurn();
-      if (turn && next.turn && turn !== next.turn) break;
+      const stale = staleTerminal(next, p, turn);
+      // A late terminal event with a distinct turn ID closes only its own usage entry, not a newer live turn.
+      if (!stale || stale === 'turn') usage = trackTurn();
+      if (stale) break;
       if (turn) next.turn = turn;
       setRunning(next, false);
       next.approvals = [];
@@ -691,6 +716,7 @@ export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt
     if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
       // Even a continuous replay can start behind the newly read snapshot.
       if (snapshotFloor && old.version === snapshotFloor && old.turnSeq !== next.turnSeq) Object.assign(next, resetTurn);
+      if (detail.running && !next.turn) next.turn = inferredTurn(detail, next.approvals);
       setRunning(next, detail.running, readAt);
     }
   }

@@ -515,6 +515,42 @@ test('turn.stopped closes only the matching turn, clears approvals and never rec
   }
 });
 
+test('stale camelCase turnId and detail-restored turns ignore late turn.stopped events', async ctx => {
+  const { getState, applyEvent, saveDetail, eventVersion, threadKey } = await loadState(ctx);
+  const key = threadKey(selection, selection.thread);
+  const live = () => getState().threads.get(key);
+  let seq = 0;
+  const emit = (type, payload) => applyEvent({
+    type, seq: ++seq, ts: new Date().toISOString(), payload,
+  }, false, selection, selection.thread, key);
+
+  emit('turn.started', { turn_id: 'B' });
+  emit('turn.approval_required', { request_id: 'req-b', turn_id: 'B' });
+  emit('turn.stopped', { turnId: 'A', message: 'Old stop', text: 'old partial' });
+  assert.deepEqual([live().running, live().approvals.length, live().revision, live().error, live().messages],
+    [true, 1, 0, '', []]);
+  assert.equal([...getState().usage.entries()].filter(([id, r]) => id.includes('"B"') && r.openThread === key).length, 1);
+  assert.equal([...getState().usage.entries()].filter(([id, r]) => id.includes('"A"') && r.openThread === undefined).length, 1);
+
+  const key2 = threadKey(selection, 'restored');
+  saveDetail(key2, {
+    id: 'restored', title: 'Restored', updated_at: new Date().toISOString(), running: true,
+    turn_seq: 5, node_instance_id: 'inst-2', messages: [],
+    pending_approvals: [{ request_id: 'req-c', turnId: 'C' }],
+  }, eventVersion(), getState().epoch);
+  const live2 = () => getState().threads.get(key2);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'A', message: 'Old' } },
+    false, selection, 'restored', key2);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_seq: 4 } },
+    false, selection, 'restored', key2);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { node_instance_id: 'inst-1' } },
+    false, selection, 'restored', key2);
+  assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [true, 1, 0, '']);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'C', message: 'Stopped C' } },
+    false, selection, 'restored', key2);
+  assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [false, 0, 1, 'Stopped C']);
+});
+
 test('turn-less failures only finish in-flight turns; replays never clobber completed metrics', async ctx => {
   const { getState, applyEvent } = await loadState(ctx);
   const ts = new Date().toISOString();
