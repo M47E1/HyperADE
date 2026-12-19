@@ -165,6 +165,7 @@ class InboxRoutesTests(unittest.TestCase):
             self.assertEqual(dict(out)[409], {"ok": False, "error": "approval_in_progress",
                                              "already_settled": False, "in_progress": True, "status": "resolving"})
             self.assertEqual(dict(out)[200]["status"], "accepted")
+            self.assertFalse(dict(out)[200]["already_settled"])
             retry = self.api("POST", f"/api/inbox/{item_id}/resolve", {"decision": "decline"})
             self.assertTrue(retry["already_settled"])
             self.assertEqual(retry["status"], "accepted")
@@ -182,23 +183,34 @@ class InboxRoutesTests(unittest.TestCase):
             release.wait(timeout=5)
             return reply({"ok": True})
 
-        with self.hub(slow_node) as hub:
-            hub._publish(approval_event("race-2", title="Edit", summary="file.py"), demo=False)
-            item_id = self.api("GET", "/api/inbox")["items"][0]["id"]
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                first = pool.submit(self.api, "POST", f"/api/inbox/{item_id}/resolve", {"decision": "accept"})
+        with self.hub(slow_node) as hub, ThreadPoolExecutor(max_workers=1) as pool:
+            for legacy_first in (False, True):
+                entered.clear()
+                release.clear()
+                tid = "t2" if legacy_first else "t1"
+                hub._publish(approval_event("race-2", thread_id=tid, title="Edit", summary="file.py"), demo=False)
+                item_id = self.api("GET", "/api/inbox")["items"][0]["id"]
+                routes = [(f"/api/inbox/{item_id}/resolve", {"decision": "accept"}),
+                          (AGENT + f"/threads/{tid}/approve", {"request_id": "race-2", "decision": "accept"})]
+                if legacy_first:
+                    routes.reverse()
+                first = pool.submit(self.api, "POST", *routes[0])
                 try:
                     self.assertTrue(entered.wait(timeout=3))
-                    other = self.api("POST", AGENT + "/threads/t1/approve",
-                                     {"request_id": "race-2", "decision": "accept"}, 409)
+                    other = self.api("POST", *routes[1], status=409)
                     self.assertTrue(other["in_progress"])
-                    self.assertFalse(other["already_settled"])
+                    self.assertFalse(other["ok"] or other["already_settled"])
                 finally:
                     release.set()
-                self.assertEqual(first.result(timeout=3)["status"], "accepted")
-            self.assertEqual(calls, 1)
-            with hub.store.transaction() as db:
-                self.assertEqual(inbox.get_item(db, item_id)["status"], "accepted")
+                winner = first.result(timeout=3)
+                if legacy_first:
+                    self.assertEqual(winner, {"ok": True})  # Native receipt is passed through.
+                else:
+                    self.assertEqual(winner["status"], "accepted")
+                    self.assertFalse(winner["already_settled"])
+                with hub.store.transaction() as db:
+                    self.assertEqual(inbox.get_item(db, item_id)["status"], "accepted")
+            self.assertEqual(calls, 2)
 
     def test_external_approval_is_in_progress_until_the_mirror_commits(self):
         with self.hub() as hub, ThreadPoolExecutor(1) as pool:
@@ -218,8 +230,10 @@ class InboxRoutesTests(unittest.TestCase):
                 first = pool.submit(self.api, "POST", path, {"decision": "deny"})
                 try:
                     self.assertTrue(entered.wait(2))
-                    other = self.api("POST", path, {"decision": "approve"}, 409)
-                    self.assertEqual(other["error"], "approval_in_progress")
+                    for url, body in ((path, {"decision": "approve"}), (f"{EXTERNAL}/{aid}/cancel", {})):
+                        other = self.api("POST", url, body, 409)
+                        self.assertEqual(other, {"error": "approval_in_progress", "status": "resolving",
+                                                 "ok": False, "in_progress": True, "already_settled": False})
                     other = self.api("POST", f"/api/inbox/{item['id']}/resolve", {"decision": "accept"}, 409)
                     self.assertTrue(other["in_progress"])
                     self.assertFalse(other["ok"] or other["already_settled"])
@@ -229,6 +243,41 @@ class InboxRoutesTests(unittest.TestCase):
                 self.assertEqual(self.api("POST", path, {"decision": "approve"}, 409)["error"],
                                  "approval_already_resolved")
                 action.assert_called_once()
+
+    def test_external_respond_preserves_unconfirmed_action_receipt(self):
+        with self.hub() as hub:
+            aid = hub.approvals.create({"title": "Review", "summary": "Change", "risk_level": "high"})["id"]
+            path = f"{EXTERNAL}/{aid}"
+            finalize = inbox.finalize
+
+            def fail(db, item_id, status, **kwargs):
+                if status == "declined":
+                    raise sqlite3.OperationalError("busy")
+                return finalize(db, item_id, status, **kwargs)
+
+            with (patch.object(inbox, "finalize", fail),
+                  patch.object(hub.approvals, "respond", wraps=hub.approvals.respond) as action):
+                result = self.api("POST", path + "/respond", {"decision": "deny"}, 503)
+                self.assertEqual((result["error"], result["status"]), ("needs_reconcile", "needs_reconcile"))
+                self.assertTrue(result["action_completed"])
+                self.assertFalse(result["ok"] or result["projection_confirmed"] or result["already_settled"])
+                self.assertEqual(hub.approvals.get(aid)["status"], "denied")
+                for route, body in (("/respond", {"decision": "approve"}), ("/cancel", {})):
+                    self.assertEqual(self.api("POST", path + route, body, 503)["error"], "needs_reconcile")
+                action.assert_called_once()
+
+    def test_mirror_read_error_cannot_prevent_revocation_or_confirm_terminal_state(self):
+        with self.hub() as hub:
+            cid = "ext-" + "b" * 24
+            aid = hub.approvals.create(dict(title="Check", summary="Test", risk_level="low", client_id=cid))["id"]
+            with patch.object(inbox, "get_by_request", side_effect=sqlite3.OperationalError("busy")):
+                for route, body in ((f"{cid}/cancel", {}), (f"{aid}/respond", {"decision": "approve"})):
+                    result = self.api("POST", f"{EXTERNAL}/{route}", body, 503)
+                    self.assertEqual(result["error"], "needs_reconcile")
+                    self.assertFalse(result["projection_confirmed"] or result["already_settled"])
+                    self.assertTrue(result["action_completed"])
+                    self.assertEqual(hub.approvals.get(aid)["status"], "cancelled")
+            self.assertEqual(self.api("POST", f"{EXTERNAL}/{cid}/cancel", {})["status"], "cancelled")
 
     def test_unconfirmed_finalization_never_acknowledges_or_repeats_the_action(self):
         node = Mock(return_value=reply({"ok": True}))
@@ -261,6 +310,57 @@ class InboxRoutesTests(unittest.TestCase):
                     self.assertTrue(self.api("POST", path, {"decision": "accept"}, 409)["in_progress"])
             node.assert_called_once()
             handler.assert_called_once()
+
+    def test_adapter_projection_exception_never_reopens_a_successful_action(self):
+        node = Mock(return_value=reply({"ok": True}))
+        with self.hub(node) as hub:
+            hub._publish(approval_event("projection", title="Change"), demo=False)
+            item, = hub.list_inbox({})["items"]
+            path = AGENT + "/threads/t1/approve"
+            body = {"request_id": "projection", "decision": "accept"}
+            with patch.object(hub.log, "project", side_effect=sqlite3.OperationalError("busy")):
+                result = self.api("POST", path, body, 503)
+            self.assertTrue(result["action_completed"])
+            self.assertFalse(result["projection_confirmed"])
+            self.assertEqual(result["status"], "needs_reconcile")
+            self.assertTrue(self.api("POST", path, body, 503)["already_settled"])
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, item["id"])["status"], "needs_reconcile")
+            node.assert_called_once()
+
+    def test_negative_receipts_cannot_approve_or_implicitly_replay(self):
+        node, handler = Mock(), Mock()
+        with self.hub(node) as hub:
+            for i, receipt in enumerate((False, {"ok": False, "error": "unknown"})):
+                tid = f"t{i}"
+                node.return_value = reply(receipt)
+                hub._publish(approval_event("negative", thread_id=tid, title="Edit"), demo=False)
+                adapter, = hub.list_inbox({})["items"]
+                handler.return_value = receipt
+                room = hub.record_decision(source="room", kind="approval", node_id="local", adapter_id="room",
+                                           thread_id=tid, request_id="negative", handler=handler)
+                for item in (adapter, room):
+                    path = f"/api/inbox/{item['id']}/resolve"
+                    result = self.api("POST", path, {"decision": "accept"}, 503)
+                    self.assertEqual(result["status"], "needs_reconcile")
+                    self.assertIsNone(result["action_completed"])
+                    self.assertTrue(self.api("POST", path, {"decision": "accept"})["already_settled"])
+                retry = self.api("POST", AGENT + f"/threads/{tid}/approve",
+                                 {"request_id": "negative", "decision": "accept"}, 503)
+                self.assertEqual(retry["error"], "needs_reconcile")
+                self.assertTrue(retry["already_settled"])
+                self.assertFalse(retry["ok"])
+            self.assertEqual((node.call_count, handler.call_count), (2, 2))
+
+    def test_only_explicit_non_execution_can_restore_a_negative_handler(self):
+        handler = Mock(side_effect=[{"ok": False, "executed": False}, {"ok": True}])
+        with self.hub() as hub:
+            item = hub.record_decision(source="room", kind="approval", node_id="local", adapter_id="room",
+                                       thread_id="t", request_id="r", handler=handler)
+            path = f"/api/inbox/{item['id']}/resolve"
+            self.assertEqual(self.api("POST", path, {"decision": "accept"}, 409)["status"], "pending")
+            self.assertEqual(self.api("POST", path, {"decision": "decline"})["status"], "declined")
+            self.assertEqual(handler.call_count, 2)
 
     def test_node_disconnect_timeout_and_5xx_mark_needs_reconcile(self):
         outcomes = [

@@ -26,6 +26,23 @@ _TURN_ENDS = frozenset({"turn.completed", "turn.failed", "turn.stopped"})
 _FINISHED = ("DONE", "ABORTED")
 
 
+class ApprovalSettlementError(AdapterError):
+    """Carry the inbox receipt through the external approval HTTP boundary."""
+
+    def __init__(self, status, payload):
+        super().__init__(status, payload["error"], payload["error"])
+        self.payload = payload
+
+
+class _ProjectionFailed(Exception):
+    """Dispatch succeeded. A local error must never reopen the claim."""
+
+
+def _in_progress(status):
+    return {"ok": False, "error": "approval_in_progress", "status": status,
+            "in_progress": True, "already_settled": False}
+
+
 def _native_prompt(payload):
     # Distinguish actual prompts from legacy ID-only references and POST receipts.
     return bool(payload.get("filtered") or payload.get("truncated") or payload.get("has_secret")
@@ -242,17 +259,23 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
         target = "threads/" + quote(live_key[2], safe="") + "/approve"
         # Do not recurse through task_request: the Room item already owns the claim.
         with hub.log.command((live_key, req_id)) as since:
-            hub.room_runner._request(turn.seat, "POST", target, {"request_id": req_id, "decision": wire},
-                                     node=turn.node, before_send=check_filter)
+            receipt = hub.room_runner._request(turn.seat, "POST", target, {"request_id": req_id, "decision": wire},
+                                               node=turn.node, before_send=check_filter)
+            if _negative_receipt(receipt):
+                return receipt
 
             def project(db):
                 run = _task_run(db, live_key, turn.generation)
                 if run and run["dispatch_id"] == turn.request_id:
                     tasks.answer(db, live_key, req_id, since=since, node_generation=turn.generation)
 
-            with hub.lock:
-                hub.log.project(project, node_id=live_key[0], node_generation=turn.generation)
-                hub.room_runner._submit(turn)
+            try:
+                with hub.lock:
+                    hub.log.project(project, node_id=live_key[0], node_generation=turn.generation)
+                    hub.room_runner._submit(turn)
+            except Exception as exc:
+                logger.warning("Room approval succeeded but its projection failed")
+                raise _ProjectionFailed from exc
         return {"terminal": terminal}
 
     item = hub.request_room_tool_decision(
@@ -625,6 +648,20 @@ def _unconfirmed(hub, item_id, *, completed=True):
                   "projection_confirmed": False, "already_settled": False}, 503)
 
 
+def _negative_receipt(receipt):
+    return receipt is False or isinstance(receipt, dict) and receipt.get("ok") is False
+
+
+def _reject_receipt(hub, item, receipt, handler=None):
+    # A negative acknowledgement alone does not prove that nothing ran.
+    if isinstance(receipt, dict):
+        if receipt.get("action_completed") is True:
+            return _unconfirmed(hub, item["id"])
+        if receipt.get("executed") is False:
+            return _dispatch_error(hub, item, 409, "decision_rejected", "", handler)
+    return _unconfirmed(hub, item["id"], completed=None)
+
+
 def _dispatch_error(hub, item, status, code, reason, handler=None):
     blocked = item["source"] == "room" and code == "filtered_decision_blocked"
     if status in (400, 403, 409, 422) and _release(hub, item, handler, redact_room=blocked):
@@ -875,13 +912,15 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
             if item is None:
                 return reply({"error": "not_found"}, 404)
             if item["status"] not in inbox.TERMINAL_STATUSES:
-                return reply({"ok": False, "error": "approval_in_progress", "status": item["status"],
-                              "in_progress": True, "already_settled": False}, 409)
+                return reply(_in_progress(item["status"]), 409)
             if item["source"] == "room" and item["status"] == "cancelled":
                 discard_decision_handlers(hub, [item_id])
                 return _missing_room_handler()
-            return reply({"ok": item["status"] != "needs_reconcile", "already_settled": True,
-                          "status": item["status"]}, 200)
+            if item["status"] == "needs_reconcile":
+                return reply({"ok": False, "error": "needs_reconcile", "status": "needs_reconcile",
+                              "already_settled": True, "projection_confirmed": False},
+                             503 if allow_legacy_response else 200)
+            return reply({"ok": True, "already_settled": True, "status": item["status"]}, 200)
 
         # Phase 2 & 3: strictly outside DB lock and Hub lock during dispatch.
         try:
@@ -895,6 +934,8 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                 item["_structured_decision"] = True  # Preserve only the wire shape across the handler guard.
             return _settle_local_source(hub, item, decision, terminal, reason, answer,
                                         owner_on_loopback=owner_on_loopback)
+        except _ProjectionFailed:
+            return _unconfirmed(hub, item_id, completed=True)
         except Exception as exc:
             timeout = isinstance(exc, TimeoutError)
             return _dispatch_error(hub, item, 504 if timeout else 502,
@@ -940,7 +981,9 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
 
         status = result[0]
         if 200 <= status < 300:
-            projected = False
+            receipt = decode_json(result[2], max_bytes=JSON_LIMIT)
+            if _negative_receipt(receipt):
+                return _reject_receipt(hub, item, receipt)
             projected_status = None
             with hub.lock:
                 same_node = (
@@ -956,12 +999,12 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
 
                     try:
                         hub.log.project(project, node_id=node_id, node_generation=node_gen)
-                        # Only trust the callback's row after the transaction committed.
-                        projected = True
-                    except sqlite3.Error:
-                        gateway_logger.warning("Node command succeeded; retrying its task projection")
-                        hub._wake_reconciler()
-            if projected:
+                    except Exception as exc:
+                        if isinstance(exc, sqlite3.Error):
+                            gateway_logger.warning("Node command succeeded; retrying its task projection")
+                            hub._wake_reconciler()
+                        raise _ProjectionFailed from exc
+            if same_node:
                 settled = projected_status
                 broadcast_inbox_updated(hub)
             else:
@@ -978,7 +1021,7 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
 
 def _missing_room_handler():
     return reply({"ok": False, "error": "decision_handler_missing", "status": "cancelled",
-                  "reason_forwarded": False}, 409)
+                  "already_settled": True, "reason_forwarded": False}, 409)
 
 
 def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner_on_loopback=False):
@@ -1004,9 +1047,13 @@ def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner
         return reply({"ok": False, "error": exc.code, "status": state, "reason_forwarded": False}, exc.status)
     except AdapterError as exc:
         return _dispatch_error(hub, item, exc.status, exc.code, reason, handler)
+    if _negative_receipt(outcome):
+        return _reject_receipt(hub, item, outcome, handler)
     outcome = outcome if isinstance(outcome, dict) else {}
     reason_forwarded = bool(outcome.get("reason_forwarded", False))
     final_status = outcome.get("terminal", terminal)
+    if final_status == "needs_reconcile":
+        return _unconfirmed(hub, item_id, completed=outcome.get("action_completed"))
     settled = _finish(hub, item_id, final_status, reason)
     if settled != final_status:
         return _unconfirmed(hub, item_id, completed=not outcome.get("already_settled"))
@@ -1082,44 +1129,67 @@ def sync_external_approval(hub, item):
     return clean, filtered
 
 
-def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None):
-    """Route POST /api/approvals/external/{id}/respond through unified settlement."""
-    def mirror():
+def _external_mirror(hub, snap):
+    """Check the canonical server ID, also when cancellation used a client ID."""
+    def read():
         with hub.store.transaction() as db:
             return inbox.get_by_request(db, source="mcp", node_id="hub", adapter_id="mcp",
-                                        thread_id="mcp", request_id=approval_id)
+                                        thread_id="mcp", request_id=snap["id"])
 
+    expected = _EXT_TERMINAL.get(snap["status"], "pending")
+    row = None
+    if hub.store is not None:
+        try:
+            row = read()
+            if (row is None and expected == "pending"
+                    or row and row["status"] == "pending" and expected != "pending"):
+                sync_external_approval(hub, snap)
+                row = read()
+        except sqlite3.Error:
+            logger.warning("Could not read external approval mirror")
+            row = None
+    if row is None and expected == "pending":
+        raise ApprovalSettlementError(503, {
+            "ok": False, "error": "inbox_unavailable", "status": "pending",
+            "action_completed": False, "projection_confirmed": False, "already_settled": False,
+        })
+    if row and row["status"] == "resolving":
+        raise ApprovalSettlementError(409, _in_progress("resolving"))
+    if not row or row["status"] != expected:
+        raise ApprovalSettlementError(503, {
+            "ok": False, "error": "needs_reconcile", "status": "needs_reconcile",
+            "action_completed": expected != "pending", "projection_confirmed": False,
+            "already_settled": bool(row and row["status"] == "needs_reconcile"),
+        })
+    return row
+
+
+def cancel_external_approval(hub, approval_id):
+    # A lost client must revoke a pending grant before any wait on the mirror.
+    snap = hub.approvals.cancel(approval_id)
+    with hub.lock:
+        _external_mirror(hub, snap)
+    return snap
+
+
+def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None):
+    """Route POST /api/approvals/external/{id}/respond through unified settlement."""
     with hub.lock:
         snap = hub.approvals.get(approval_id)
-        row = None
-        if hub.store is not None:
-            try:
-                row = mirror()
-                if row is None and snap["status"] == "pending":
-                    sync_external_approval(hub, snap)
-                    row = mirror()
-            except sqlite3.Error:
-                logger.warning("Could not read external approval mirror")
-        if row and row["status"] == "resolving":
-            raise AdapterError(409, "approval_in_progress", "Approval is being resolved")
-        if row and row["status"] == "needs_reconcile":
-            raise AdapterError(503, "needs_reconcile", "Approval projection unconfirmed")
+        row = _external_mirror(hub, snap)
         if snap["status"] != "pending":
-            sync_external_approval(hub, snap)
-            raise AdapterError(409, "approval_already_resolved", "Approval is already resolved")
+            raise ApprovalSettlementError(409, {"ok": False, "error": "approval_already_resolved",
+                                                 "status": row["status"], "already_settled": True})
         if decision not in ("approve", "deny"):
             raise ValueError("Expected decision 'approve' or 'deny'")
-        if row is None:
-            raise AdapterError(503, "inbox_unavailable", "Decision inbox unavailable")
 
     canonical = "accept" if decision == "approve" else "decline"
     status, _, raw = resolve_decision(hub, row["id"], canonical, expected_epoch=expected_epoch)
-    if status != 200:
-        code = _error_code(raw, "forbidden")
-        raise AdapterError(status, code, code)
     result = decode_json(raw)
+    if status != 200:
+        raise ApprovalSettlementError(status, result)
     if result["status"] == "needs_reconcile":
-        raise AdapterError(503, "needs_reconcile", "Approval projection unconfirmed")
+        raise ApprovalSettlementError(503, result)
     if result.get("already_settled"):
-        raise AdapterError(409, "approval_already_resolved", "Approval is already resolved")
+        raise ApprovalSettlementError(409, dict(result, ok=False, error="approval_already_resolved"))
     return hub.approvals.get(approval_id)

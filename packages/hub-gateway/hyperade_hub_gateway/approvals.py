@@ -10,7 +10,7 @@ from unicodedata import category
 
 from hyperade_adapter_base import AdapterError, utc_now
 
-from .inbox_service import sanitize_approval_payload
+from .inbox_service import ApprovalSettlementError, cancel_external_approval, sanitize_approval_payload
 from .local import object_body
 from .remote import reply
 
@@ -97,7 +97,8 @@ class ExternalApprovalStore:
                 self._emit(snapshot, notify=notify, epoch=epoch)
             except BaseException as exc:
                 # Concurrent and reentrant producers already handed us their events.
-                failure = failure or exc
+                if failure is None:
+                    failure = exc
         if failure is not None:
             raise failure
 
@@ -283,6 +284,8 @@ def _run_write(handler, hub, epoch, fn, status=200):
     try:
         with hub.write_scope(expected_epoch=epoch, allow_demo=False, demo_error=_DEMO_ERROR):
             return reply(sanitize_approval_payload(fn())[0], status)
+    except ApprovalSettlementError as exc:
+        return reply(exc.payload, exc.status)
     except AdapterError as exc:
         if exc.code == "demo_mode_changed" and hub.demo_mode:
             return _err(handler, "GET", 409, "approvals_disabled_in_demo")
@@ -338,7 +341,7 @@ def handle_approval_route(handler, hub, method, path, url, *, owner_on_loopback,
                 handler._require_json()
                 if object_body(handler._body(1024)):
                     return _err(handler, "GET", 400, "invalid_request")
-            return _run_write(handler, hub, epoch, lambda: hub.approvals.cancel(aid))
+            return _run_write(handler, hub, epoch, lambda: cancel_external_approval(hub, aid))
         handler._require_json()
         data = object_body(handler._body(APPROVAL_LIMIT))
         if data.keys() != {"decision"}:

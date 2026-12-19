@@ -1102,10 +1102,30 @@ class RoomRunnerTests(unittest.TestCase):
         pending, = self.hub.list_inbox({})["items"]
         self.assertEqual(pending["source"], "room")
         self.api("POST", self.path + "/pause", {})
-        self.api("POST", resolve(pending), {"decision": "accept"}, 409)
+        cancelled = self.api("POST", resolve(pending), {"decision": "accept"}, 409)
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertTrue(cancelled["already_settled"])
         self.api("POST", path + "/approve", {"request_id": "other", "decision": "accept"}, 409)
         self.api("GET", path)
         self.assertFalse(self.hub.list_inbox({})["items"])
+        self.assertEqual(self.app.answer_approval.call_count, 2)
+
+    def test_room_approval_receipt_distinguishes_negative_from_failed_local_projection(self):
+        self.room(READER)
+        self.send()
+        call = self.calls[-1]
+        for rid, ok in (("negative", False), ("applied", True)):
+            self.publish(call, "turn.approval_required", request_id=rid, title="ExitPlanMode")
+            item, = self.hub.list_inbox({})["items"]
+            path = f"/api/inbox/{item['id']}/resolve"
+            self.app.answer_approval.return_value = {"ok": ok}
+            with patch.object(self.hub.log, "project", side_effect=sqlite3.OperationalError("busy")) as project:
+                result = self.api("POST", path, {"decision": "accept"}, 503)
+                self.assertEqual(project.call_count, int(ok))
+            self.assertEqual((result["error"], result["status"]), ("needs_reconcile", "needs_reconcile"))
+            self.assertIs(result["action_completed"], True if ok else None)
+            self.assertFalse(result["ok"] or result["projection_confirmed"])
+            self.assertTrue(self.api("POST", path, {"decision": "accept"})["already_settled"])
         self.assertEqual(self.app.answer_approval.call_count, 2)
 
     def test_early_detail_replays_only_positive_matches_of_the_confirmed_turn(self):

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import logging
 import math
 import os
 import re
@@ -33,6 +34,7 @@ from hyperade_protocol.listeners import start_listener, stop_listener
 from .cloudflare_tunnel import QuickTunnel
 from .remote import PREFIX, drop_media_name, reply, snapshot_compute, valid_media_mime
 
+logger = logging.getLogger(__name__)
 INVITE = "/api/mesh/ephemeral-invite"
 WORKER = API + "worker.py"
 QUICK_TUNNEL = API + "quick-tunnel"
@@ -244,52 +246,54 @@ class EphemeralManager:
         self.thread = None
 
     def _start(self):
-        if self.thread is None:
+        if not self.stopped.is_set() and (self.thread is None or not self.thread.is_alive()):
             self.thread = Thread(target=self._monitor, name="ephemeral-lifecycle", daemon=True)
             self.thread.start()
 
     def _monitor(self):
-        while not self.stopped.wait(1):
+        while True:
+            with self.cv:
+                self.cv.wait_for(lambda: self.stopped.is_set() or (self._notices and not self._notifying), 1)
+                if self.stopped.is_set():
+                    return
             self.tick()
 
     def _queue_notice(self, node, kind, now):
         snapshot = _Notice(node.node_id, node.session_id, node.name, node.expires_at, node.retired)
         self._notices.append((snapshot, kind, now))
+        # Never make a request (especially an already committed poll) wait on delivery.
+        self.cv.notify_all()
 
     def _drain_notices(self):
-        # Pairing calls get() under an outer cv. Leave delivery to the next
-        # lifecycle tick rather than dispatching under that outer lock.
-        if not self._notices or self.cv._is_owned():
-            return
         with self.cv:
             if self._notifying or not self._notices:
                 return
             self._notifying = True
-        while True:
-            with self.cv:
-                if not self._notices:
-                    self._notifying = False
-                    return
-                snapshot, kind, now = self._notices.popleft()
-                node = self.nodes.get(snapshot.node_id)
-                if node is None or node.session_id != snapshot.session_id:
-                    continue
-            try:
-                self._notify(snapshot, kind, now)
-            except BaseException:
+        try:
+            while True:
                 with self.cv:
-                    self._notifying = False
-                raise
+                    if not self._notices:
+                        return
+                    snapshot, kind, now = self._notices.popleft()
+                    node = self.nodes.get(snapshot.node_id)
+                    if node is None or node.session_id != snapshot.session_id:
+                        continue
+                try:
+                    self._notify(snapshot, kind, now)
+                except Exception:
+                    logger.warning("Could not dispatch ephemeral lifecycle notice: %s", kind)
+        finally:
+            with self.cv:
+                self._notifying = False
+                if self._notices:
+                    self.cv.notify_all()
 
     @contextmanager
     def _lifecycle(self):
-        try:
-            with self.cv:
-                now = self.clock()
-                self._expire(now)
-                yield now
-        finally:
-            self._drain_notices()
+        with self.cv:
+            now = self.clock()
+            self._expire(now)
+            yield now
 
     def _notify(self, node, kind, now):
         retired = getattr(node, "retired", None)
@@ -671,21 +675,23 @@ class EphemeralManager:
                     self._expire(now)
                     self._check_session(node, sid)
 
-            # polling reserves the head, but timeout/disconnect can still retire it.
-            response = reply(dict(ok=True, task=task.wire if task else None,
-                                  server_ts=_utc(now), expires_at=_utc(node.expires_at)))
-            with self._lifecycle() as now:
-                self._check_session(node, sid)
-                task_now = self.task_clock()
-                self._discard_timed_out(node, task_now)
-                if task is not None:
-                    if node.inflight is not None or not node.queue or node.queue[0] is not task:
-                        _error(404, "unknown_task")
-                    node.inflight = node.queue.popleft()
-                    node.inflight.execution_deadline = task_now + node.inflight.execution_timeout
-                    self.cv.notify_all()
-                self._touch(node, now)
-            return response
+            while True:
+                response = reply(dict(ok=True, task=task.wire if task else None,
+                                      server_ts=_utc(now), expires_at=_utc(node.expires_at)))
+                with self._lifecycle() as now:
+                    self._check_session(node, sid)
+                    task_now = self.task_clock()
+                    self._discard_timed_out(node, task_now)
+                    if task is not None:
+                        if node.inflight is not None or not node.queue or node.queue[0] is not task:
+                            # A stale pickup is an empty poll, not a permanent worker disconnect.
+                            task = None
+                            continue
+                        node.inflight = node.queue.popleft()
+                        node.inflight.execution_deadline = task_now + node.inflight.execution_timeout
+                        self.cv.notify_all()
+                    self._touch(node, now)
+                    return response
         finally:
             with self.cv:
                 node.polling = False
@@ -780,7 +786,6 @@ class EphemeralManager:
                 _error(504, "ephemeral_task_timeout")
             node.queue.append(task)
             self.cv.notify_all()
-        with self.cv:
             while task.result is None:
                 if self.nodes.get(node.node_id) is not node:
                     _error(503, "ephemeral_offline")

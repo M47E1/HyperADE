@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -15,9 +15,9 @@ from unittest.mock import Mock, patch
 from hyperade_adapter_base import AdapterError
 from hyperade_hub_gateway import automations, ephemeral, notify
 from hyperade_hub_gateway.approvals import ExternalApprovalStore
-from hyperade_hub_gateway.remote import PREFIX, _Connection
+from hyperade_hub_gateway.remote import PREFIX, CursorReset, _Connection
 from hyperade_loopback_auth.fs import read_private
-from hyperade_mesh_auth import HEADER_SESSION_ID
+from hyperade_mesh_auth import HEADER_NONCE, HEADER_SESSION_ID, aead, sign_session_request
 from hyperade_state_store import StateStore
 from test_aead_transport import TransportFixture
 from test_automations import AUTO, ITEM, KEY, ROOT, RULE, BODY, custom
@@ -157,9 +157,14 @@ class EphemeralTests(unittest.TestCase):
             self.assertTrue(entered.wait(2))
             self.pool.submit(manager.snapshot).result(2)
             manager.task_clock.advance(23)
-        with self.assertRaises(AdapterError):
-            poll.result(2)
+        status, _, raw = poll.result(2)
+        self.assertEqual(status, 200)
+        self.assertIsNone(json.loads(raw)["task"])
         self.assertIsNone(self.node.inflight)
+        self.assertEqual(self.reverse("poll")[0], 200)
+        with self.assertRaises(AdapterError) as late:
+            self.reverse("reply", task)
+        self.assertEqual(late.exception.status, 404)
         manager._start()
         with blocked(manager.thread, "join") as joining:
             closing = self.pool.submit(manager.close)
@@ -167,6 +172,50 @@ class EphemeralTests(unittest.TestCase):
             self.pool.submit(manager.snapshot).result(2)
         closing.result(2)
         self.assertFalse(manager.thread.is_alive())
+
+    def test_notice_generated_at_poll_commit_does_not_consume_execution_deadline(self):
+        manager = self.manager
+        other = self.add_node("other", "second")
+        manager._start()
+        waiting = self.pool.submit(manager.submit, self.node, "drop_recent", {}, b"", execution_timeout=1)
+        with manager.cv:
+            self.assertTrue(manager.cv.wait_for(lambda: self.node.queue, 2))
+        with blocked(manager, "_notify") as notifying:
+            with blocked(ephemeral, "reply") as encoding:
+                poll = self.pool.submit(self.reverse, "poll")
+                self.assertTrue(encoding.wait(2))
+                with manager.cv:
+                    other.last_seen -= manager.heartbeat + 1
+            self.assertTrue(notifying.wait(2))
+            payload = json.loads(poll.result(2)[2])
+            task = self.node.inflight
+            self.assertEqual(payload["task"], task.wire)
+            self.assertEqual(self.reverse("reply", task)[0], 200)
+            self.assertEqual(waiting.result(2)[0], 200)
+            manager.task_clock.advance(2)  # Delivery is still blocked after the deadline.
+
+    def test_monitor_continues_fifo_after_a_notice_raises(self):
+        manager = self.manager
+        delivered, seen = Event(), []
+
+        def notify_one(node, kind, now):
+            seen.append(kind)
+            if len(seen) == 1:
+                raise RuntimeError("observer failed")
+            delivered.set()
+
+        with patch.object(manager, "_notify", notify_one), self.assertLogs(ephemeral.logger, "WARNING"):
+            with manager.cv:
+                manager._queue_notice(self.node, "node.online", self.clock())
+                manager._queue_notice(self.node, "ephemeral.expiring", self.clock())
+                manager._start()
+            self.assertTrue(delivered.wait(2))
+            self.assertTrue(manager.thread.is_alive())
+            delivered.clear()
+            with manager.cv:
+                manager._queue_notice(self.node, "node.offline", self.clock())
+            self.assertTrue(delivered.wait(2))
+        self.assertEqual(seen, ["node.online", "ephemeral.expiring", "node.offline"])
 
 
 class ApprovalTests(unittest.TestCase):
@@ -283,29 +332,88 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((saved["enabled"], saved["min_interval"]), (True, 8))
         self.check_queue(kind)
 
-    def test_failed_notify_commit_restores_file_worker_and_pending_delivery(self):
-        service = self.notifications()
-        kind = self.queue(service)
-        path = self.root / "notify.json"
-        before, state = path.read_bytes(), service._state
-
+    @contextmanager
+    def reject_commit(self, before=None):
         def deny(action, arg, *_):
             if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+                if before:
+                    before()
                 return sqlite3.SQLITE_DENY
             return sqlite3.SQLITE_OK
 
         with self.store.transaction() as db:
             db.set_authorizer(deny)
         try:
-            with self.assertRaises(AdapterError) as error:
-                service.update({"enabled": False})
-            self.assertEqual(error.exception.status, 503)
+            yield
         finally:
             with self.store.transaction() as db:
                 db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+
+    def test_failed_notify_commit_restores_file_worker_and_pending_delivery(self):
+        service = self.notifications()
+        kind = self.queue(service)
+        path = self.root / "notify.json"
+        before, state = path.read_bytes(), service._state
+        with self.reject_commit(), self.assertRaises(AdapterError) as error:
+            service.update({"enabled": False})
+        self.assertEqual(error.exception.status, 503)
         self.assertIs(service._state, state)
         self.assertEqual(path.read_bytes(), before)
         self.check_queue(kind)
+
+    def test_failed_first_commit_only_removes_our_new_file(self):
+        service = notify.NotifyStore(self.root)
+        self.addCleanup(service.close)
+        service.bind_store(self.store)
+        with self.reject_commit(), self.assertRaises(AdapterError) as error:
+            service.update({"events": []})
+        self.assertEqual(error.exception.code, "notify_unavailable")
+        self.assertFalse((self.root / "notify.json").exists())
+        self.assertFalse(list(self.root.glob(".notify-*")))
+
+    def test_post_rename_stat_error_restores_config_without_outbox(self):
+        service = notify.NotifyStore(self.root)
+        self.addCleanup(service.close)
+        service.update({"min_interval": 3})
+        path = self.root / "notify.json"
+        before, version, revision = path.read_bytes(), service._revision, notify._revision
+        failed = False
+
+        def fail_once(target):
+            nonlocal failed
+            current = revision(target)
+            if target == path and current != version and not failed:
+                failed = True
+                raise OSError("post-rename read failed")
+            return current
+
+        with patch.object(notify, "_revision", fail_once), self.assertRaisesRegex(OSError, "post-rename"):
+            service.update({"min_interval": 4})
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(service._revision, revision(path))
+        self.assertFalse(list(self.root.glob(".notify-*")))
+
+    def test_failed_commit_does_not_overwrite_a_newer_file_and_preserves_backup(self):
+        service = self.notifications()
+        kind = self.queue(service)
+        path = self.root / "notify.json"
+        before, state = path.read_bytes(), service._state
+        newer = self.root / "other.token"
+        newer.write_bytes(b'{"enabled":false,"min_interval":7}')
+        with self.reject_commit(lambda: newer.replace(path)), self.assertRaises(AdapterError) as error:
+            service.update({"enabled": False})
+        self.assertEqual(error.exception.code, "notify_recovery_required")
+        self.assertEqual(json.loads(path.read_bytes())["min_interval"], 7)
+        self.assertIs(service._state, state)
+        backup, = self.root.glob(".notify-recovery-*.token")
+        self.assertEqual(backup.read_bytes(), before)
+        with self.store.transaction() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT kind FROM outbox")], [kind])
+
+    def test_mesh_event_skips_subscription_lock(self):
+        service = self.notifications()
+        with service._lock:
+            self.pool.submit(service.dispatch_event, {"type": "mesh.updated"}).result(2)
 
     def test_retired_generation_waiting_for_sqlite_does_not_reach_outbox(self):
         service = self.notifications()
@@ -359,6 +467,58 @@ class ConfigTests(unittest.TestCase):
 
 
 class RemoteTests(TransportFixture):
+    def test_handshake_failure_is_shared_then_retried(self):
+        client = self.client()
+        with ThreadPoolExecutor(2) as pool:
+            with (patch.object(client, "_handshake", side_effect=ConnectionError("failed")) as attempt,
+                  blocked(client, "_handshake") as entered):
+                leader = pool.submit(client._session)
+                self.assertTrue(entered.wait(2))
+                with blocked(client._flight, "result") as joined:
+                    follower = pool.submit(client._session)
+                    self.assertTrue(joined.wait(2))
+            self.assertIsInstance(leader.exception(2), ConnectionError)
+            self.assertIs(follower.exception(2), leader.exception())
+            attempt.assert_called_once()
+        self.assertIs(client._session(), client.store.get(client.sid))
+        self.assertEqual(len(self.paths()), 1)
+
+    def test_cursor_reset_invalidates_a_concurrent_handshake(self):
+        client = self.client()
+        previous = client._session()
+        with ThreadPoolExecutor(2) as pool:
+            with blocked(client, "_handshake", after=True) as offered:
+                with blocked(_Connection, "getresponse", after=True) as reading:
+                    reset = pool.submit(next, client.events(100))
+                    self.assertTrue(reading.wait(2))
+                    stale = pool.submit(client._session, previous.session_id)
+                    self.assertTrue(offered.wait(3))
+                with self.assertRaises(CursorReset):
+                    reset.result(2)
+                current = client._session()
+            with self.assertRaises(ConnectionError):
+                stale.result(2)
+        self.assertIs(client.store.get(client.sid), current)
+
+    def test_concurrent_requests_use_distinct_signed_streams(self):
+        client = self.client()
+        gate, signed = Barrier(4), []
+
+        def sign(*args, **kwargs):
+            gate.wait(3)
+            headers = sign_session_request(*args, **kwargs)
+            signed.append(headers)
+            return headers
+
+        with ThreadPoolExecutor(4) as pool, patch("hyperade_hub_gateway.remote.sign_session_request", sign):
+            requests = [pool.submit(client.request, "GET", PREFIX + "/status", {}, None) for _ in range(4)]
+            self.assertEqual([req.result(5)[0] for req in requests], [200] * 4)
+        self.assertEqual({headers[HEADER_SESSION_ID] for headers in signed}, {client.sid})
+        self.assertEqual(len({headers[HEADER_NONCE] for headers in signed}), 4)
+        if aead.is_available():
+            streams = [int(value) for path, value in self.server.seen if path == PREFIX + "/status"]
+            self.assertEqual(sorted(streams), [1, 2, 3, 4])
+
     def test_slow_exchange_shares_one_session_and_does_not_block_inspection(self):
         client = self.client()
         with ThreadPoolExecutor(6) as pool:

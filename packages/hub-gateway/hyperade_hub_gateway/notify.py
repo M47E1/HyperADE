@@ -8,7 +8,7 @@ import secrets
 import sqlite3
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 from unicodedata import category
@@ -121,33 +121,49 @@ def _revision(path):
     return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
+@dataclass
+class _Staged:
+    name: str
+    version: tuple | None = None
+    published: bool = False
+    retain: bool = False
+
+
 @contextmanager
-def _stage(directory, data):
+def _stage(directory, data, *, backup=False):
     if len(data) > NOTIFY_LIMIT:
         raise ValueError("Notification preferences exceed size limit")
-    temp = ".notify-" + secrets.token_hex(12) + ".token"
+    prefix = ".notify-recovery-" if backup else ".notify-"
+    temp = _Staged(prefix + secrets.token_hex(12) + ".token")
     if os.name != "nt":
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory.fd)
+        fd = os.open(temp.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory.fd)
     try:
         if os.name == "nt":
-            write_private(directory.path / temp, data)
+            write_private(directory.path / temp.name, data)
         else:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
+        temp.version = _revision(directory.path / temp.name)
+        if temp.version is None:
+            raise FileNotFoundError("Missing staged notification preferences")
         yield temp
     finally:
-        with suppress(FileNotFoundError):
-            directory.unlink(temp)
+        if not temp.published and not temp.retain:
+            with suppress(FileNotFoundError):
+                directory.unlink(temp.name)
 
 
 def _save(directory, temp):
     directory.same_location()
     if os.name == "nt":
-        os.replace(directory.path / temp, directory.path / _FILENAME)
+        os.replace(directory.path / temp.name, directory.path / _FILENAME)
     else:
-        os.replace(temp, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+        os.replace(temp.name, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+    temp.published = True
+    if _revision(directory.path / _FILENAME) != temp.version:
+        raise OSError("Notification preferences changed during publication")
 
 
 class NotifyStore:
@@ -347,12 +363,12 @@ class NotifyStore:
         if updated == cfg:
             return self._public(cfg, old)
         removed_events = set(cfg["events"]).difference(updated["events"]) if store else set()
-        durable = outbox or removed_events
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.root / _FILENAME
         with Directory(self.root) as directory, _stage(directory, encode_json(updated)) as temp:
-            # Pre-stage rollback too: SQLite can reject COMMIT after the rename.
-            backup = _stage(directory, safe_read(path, NOTIFY_LIMIT)) if durable and version else nullcontext()
+            # Even without SQLite, verification can fail after the rename.
+            backup = (_stage(directory, safe_read(path, NOTIFY_LIMIT), backup=True)
+                      if version is not None else nullcontext())
             with backup as previous, self._lock:
                 if self._closed:
                     raise AdapterError(503, "closing", "Notification store is closing")
@@ -369,7 +385,6 @@ class NotifyStore:
 
     def _commit(self, directory, temp, previous, version, updated, outbox, removed_events):
         path = directory.path / _FILENAME
-        replaced = False
         active = self._dispatcher(updated)
         try:
             with (self._store.transaction() if outbox or removed_events else nullcontext()) as db:
@@ -382,20 +397,29 @@ class NotifyStore:
                 if removed_events:
                     push.discard_events(db, removed_events)
                 _save(directory, temp)
-                replaced = True
-                self._revision = _revision(path)
         except BaseException as exc:
             if active is not None:
                 active.close(drop_pending=True)
-            if replaced:
-                if previous is None:
-                    directory.unlink(_FILENAME)
-                else:
-                    _save(directory, previous)
-                self._revision = _revision(path)
+            if temp.published:
+                try:
+                    directory.same_location()
+                    if _revision(path) != temp.version:
+                        raise OSError("Notification preferences no longer owned by this writer")
+                    if version is None:
+                        directory.unlink(_FILENAME)
+                    else:
+                        _save(directory, previous)
+                        self._revision = previous.version
+                except OSError as recovery:
+                    if previous is not None:
+                        previous.retain = True
+                    raise AdapterError(503, "notify_recovery_required",
+                                       "Could not safely restore notification preferences") from recovery
             if isinstance(exc, sqlite3.Error):
                 raise AdapterError(503, "notify_unavailable", "Notification queue unavailable") from exc
             raise
+        if temp.published:
+            self._revision = temp.version
         return active
 
     def test_send(self, channel_id=None):
@@ -436,10 +460,14 @@ class NotifyStore:
 
     @contextmanager
     def subscription(self, event):
+        kind = event.get("type")
+        if not isinstance(kind, str) or kind not in _EVENTS:
+            yield None
+            return
         # Select and commit against the same subscription generation as update().
         with self._lock:
             cfg, active = self._state
-            subscriber = active if event.get("type") in cfg["events"] else None
+            subscriber = active if kind in cfg["events"] else None
             yield subscriber
             if subscriber and subscriber.outbox:
                 subscriber.wake()
