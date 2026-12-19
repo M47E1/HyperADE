@@ -606,6 +606,10 @@ class Automations:
             drain = late and not status and not self.hub.closed.is_set() and (task is not None or room is not None)
             if drain:
                 self._enqueue_drain(run)
+            elif late and status:
+                if self._draining.get(run.run_id) is run:
+                    del self._draining[run.run_id]
+                return
         if status:
             self._finish(run, status)
         elif drain:

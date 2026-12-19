@@ -1024,6 +1024,26 @@ class AutomationTests(unittest.TestCase):
             self.tick()
             self.assertNotIn(run_id, service._draining)
 
+    def test_early_room_callback_plus_inflight_timeout_releases_slot_on_receipt(self):
+        self.async_room()
+        service = self.hub.automations
+        service.room_cancel = Mock()
+
+        def dispatch(room_id, prompt, run_id, *, mentions):
+            service.finish_room_run(run_id, "ok")
+            self.now += 10
+            self.tick()
+            return self.dispatch.return_value
+
+        service.room_dispatch = dispatch
+        with patch.object(self.hub.notify_store, "dispatch_event") as notify:
+            run_id = self.next_run()
+            self.finished("timeout")
+            self.wait_for(lambda: run_id not in service._draining)
+            self.assertFalse(service._running or service._draining)
+            service.room_cancel.assert_not_called()
+            self.assertEqual(notify.call_count, 1)
+
     def test_room_timeout_cancels_once_and_drains_until_callback_or_idle(self):
         self.async_room()
         service = self.hub.automations
