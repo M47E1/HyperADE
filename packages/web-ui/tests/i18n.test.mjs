@@ -21,6 +21,17 @@ test('auto follows zh* only, explicit choices override it and scopes can load be
   assert.deepEqual([t('desktop'), t('invalidSession'), t('welcome')], ['Desktop app', 'Invalid transfer session.', 'Welcome to HyperADE']);
 });
 
+test('mesh counts and global search labels survive either scope order', async () => {
+  for (const order of [['mesh', 'commander'], ['commander', 'mesh']]) {
+    const { setLocale, t, withScope } = await import(i18nUrl + '#search-' + order[0]);
+    for (const [lang, label, count] of [['en', 'All nodes', 'All (3)'], ['zh-CN', '所有节点', '全部 (3)']]) {
+      await setLocale(lang);
+      for (const scope of order) await withScope(scope, Promise.resolve());
+      assert.deepEqual([t('searchAllNodes'), t('allNodes', { count: 3 })], [label, count]);
+    }
+  }
+});
+
 test('a missing sub-dictionary falls back to English; view errors propagate and the last choice wins', async () => {
   const rt = await import(await localeUrl(source => source.replace("import('./commander/zh-CN')", "Promise.reject(Error('missing'))")));
   await rt.withScope('commander', Promise.resolve());

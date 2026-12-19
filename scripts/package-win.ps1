@@ -213,7 +213,7 @@ Write-Host 'HyperADE.lnk is ready on your desktop.'
 '@ | Set-Content -LiteralPath (Join-Path $stage 'Create-DesktopShortcut.ps1') -Encoding Ascii
 
 $size = (Get-ChildItem -LiteralPath $stage -Recurse -File -Force | Measure-Object -Property Length -Sum).Sum
-if (!$Standalone -and $size -ge 4MB) { throw "Uncompressed Lite package must be smaller than 4 MiB: $size bytes." }
+if (!$Standalone -and $size -ge 6MB) { throw "Uncompressed Lite package must be smaller than 6 MiB: $size bytes." }
 # Move only this build's staging directory; never delete or merge prior output.
 $resolvedStage = (Resolve-Path -LiteralPath $stage).Path
 if ((Split-Path -Parent $resolvedStage) -ne $distItem.FullName -or

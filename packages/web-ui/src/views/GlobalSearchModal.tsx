@@ -78,7 +78,7 @@ export default function GlobalSearchModal({ close }: { close: () => void }) {
         }}/>
       <div class="row">
         <select aria-label={t('machine')} value={node} onChange={e => { setNode(e.currentTarget.value); setAdapter(''); }}>
-          <option value="">{t('allNodes')}</option>
+          <option value="">{t('searchAllNodes')}</option>
           {nodes.filter(n => n.adapters.length).map(n => <option key={n.id} value={n.id}>{n.name}</option>)}
         </select>
         <select aria-label={t('engine')} value={adapter} onChange={e => setAdapter(e.currentTarget.value)}>

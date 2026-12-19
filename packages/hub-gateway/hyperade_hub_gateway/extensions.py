@@ -48,6 +48,7 @@ EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
+_INVALID_SNAPSHOT = MappingProxyType({})  # Unlike missing state, never grants implicit CLI consent.
 _GENERATION = "_generation"  # Manifest field keys must start with a letter.
 _ORIGINS = "_origins"
 _UNBOUND = "_unbound_secrets"
@@ -439,7 +440,11 @@ class ExtensionStateStore:
         return self._read_raw_state()[1]
 
     def read_snapshot(self):
-        raw, state = self._read_raw_state()
+        try:
+            raw, state = self._read_raw_state()
+        except ValueError:
+            logging.getLogger(__name__).warning("Invalid extensions.state.json; all extensions disabled until repaired")
+            return _INVALID_SNAPSHOT, self.fingerprint()
         frozen = MappingProxyType({k: MappingProxyType(dict(v)) for k, v in state.items()})
         return frozen, ("missing" if raw is None else sha256(raw).hexdigest())
 
@@ -816,9 +821,10 @@ class _LoadPolicy:
         fingerprints = {}
         snapshot = self._snapshot
         record = snapshot.get(ext_id) if snapshot is not None else None
+        allow_implicit = snapshot is not _INVALID_SNAPSHOT and (explicit or declaration_only)
         allowed, meta = trust_check(
             ext_id, path, manifest, self.store,
-            explicit=explicit or declaration_only,
+            explicit=allow_implicit,
             fingerprints=fingerprints,
             state_snapshot=snapshot,
         )
@@ -850,7 +856,7 @@ class _LoadPolicy:
                         meta["needs_warning_confirmation"] = True
                         if report is not None:
                             meta["findings"] = report["findings"]
-        elif explicit and not declaration_only and not meta["managed"]:
+        elif allow_implicit and not declaration_only and not meta["managed"]:
             current = meta["sha256"]
             recorded = self._implicit_digests.get(norm_key)
             if not current:

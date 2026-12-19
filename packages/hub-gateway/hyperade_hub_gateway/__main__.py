@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import sqlite3
 import sys
 from threading import Thread
 
@@ -28,6 +29,12 @@ def main():
             _run(args, requested)
     except (InstanceBusy, PermissionError) as exc:
         parser.exit(2, f"hyperade hub: {exc}\n")
+    except sqlite3.DatabaseError:
+        parser.exit(2, "hyperade hub: cannot open Hub database; check state.db.\n")
+    except ValueError:
+        parser.exit(2, "hyperade hub: invalid configuration; check nodes.json, --config and --listen.\n")
+    except OSError:
+        parser.exit(2, "hyperade hub: startup I/O error; check the data directory and listen address.\n")
 
 
 def _run(args, requested):

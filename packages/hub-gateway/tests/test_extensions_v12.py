@@ -24,7 +24,7 @@ from hyperade_hub_gateway.local import UnavailableNode, create_local_node
 from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_node_agent import NodeApp
-from hyperade_ops_dx.ext_cli import safe_extract
+from hyperade_ops_dx.ext_cli import ExtCliError, list_extensions, safe_extract
 from hyperade_protocol import (
     CONFIG_FIELD_TYPES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     encode_json, validate_extension_manifest,
@@ -1168,6 +1168,32 @@ def register_hub(ctx):
         self.assertEqual(swapped_while_locked, [False, True])
         self.assertEqual(close_lock_states, [False])
         self.assertTrue(active_node.closed.is_set())
+
+    def test_corrupt_state_disables_extensions_without_overwrite(self):
+        ext = fixture(self.root, "example", target="both", backend=BACKEND)
+        bare = fixture(self.root, "bare", target="both")
+        fixture(self.managed, "managed", target="both")
+        path = self.data / "extensions.state.json"
+        for raw in (b'{"secret":', b'[]', b'\xff', b'{"example":{"enabled":true}}'):
+            with self.subTest(raw=raw), self.assertLogs(hub_extensions.__name__, "WARNING") as log:
+                write_private(path, raw)
+                node = create_local_node(self.data, adapters={})
+                with closing(Gateway(data_dir=self.data, ext_dirs=(ext, bare), local_node=node)) as hub:
+                    state = hub._extension_state()
+                    self.assertEqual(hub.reload_extensions(), state)
+                    for rows in state.values():
+                        self.assertEqual({r["id"] for r in rows}, {"example", "bare", "managed"})
+                        self.assertTrue(all(r["enabled"] is False and r["status"] == "disabled" for r in rows))
+                    with self.assertRaises(ExtCliError) as cli_err:
+                        list_extensions(self.data)
+                    self.assertEqual(cli_err.exception.code, "invalid_state")
+                    self.assertNotIn(str(self.data), str(cli_err.exception))
+                    with self.assertRaises(ValueError):
+                        hub.toggle_extension("example", {"enabled": False})
+                self.assertIn("extensions.state.json", log.output[0])
+                self.assertNotIn(str(self.data), log.output[0])
+                self.assertNotIn("secret", log.output[0])
+                self.assertEqual(path.read_bytes(), raw)
 
     def test_implicit_cli_forbids_unhashable_and_carries_pins_across_initial_retry(self):
         # Unhashable explicit CLI extension (contains .env) must not be implicitly loaded.

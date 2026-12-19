@@ -66,6 +66,7 @@ p.add_argument("--web-dist", required=True)
 p.add_argument("--port", type=int, required=True)
 p.add_argument("--isolated-token", action="store_true", required=True)
 p.add_argument("--catalog", action="store_true")
+p.add_argument("--commander-hero", type=json.loads)
 args = p.parse_args()
 sys.path.insert(0, str(args.root / "scripts"))
 from hyperade import add_package_paths
@@ -100,6 +101,41 @@ def shell(*args):
 
 terminal._spawn = shell
 demo = DemoNode(local.node_id, "Workstation", lambda event: hub._publish(event, demo=False))
+scene = args.commander_hero or {}
+if scene:
+    from datetime import datetime, timedelta, timezone
+    from hyperade_hub_gateway.demo import DemoAdapter
+
+    approval = dict(method="item/commandExecution/requestApproval",
+                    command=scene["command"], reason=scene["reason"])
+
+    class HeroCodex(DemoAdapter):
+        # Keep the real demo approval lifecycle, without preview deltas or artifacts.
+        def _run(self, thread, active, prompt):
+            with self.lock:
+                if self.active.get(thread) is active:
+                    active["approval"] = active["turn"]
+                    self._emit(thread, "turn.approval_required", request_id=active["approval"], **approval)
+
+        def get_thread(self, thread):
+            detail = super().get_thread(thread)
+            for pending in detail["pending_approvals"]:
+                pending.update(approval)
+            return detail
+
+    local.name = local.app.name = scene["node"]
+    codex = demo.adapters["codex"] = HeroCodex(local.node_id, "codex", demo.adapters["codex"].publish)
+    codex.workspaces["sample-project"]["name"] = scene["workspace"]
+    now = datetime.now(timezone.utc)
+    # DemoAdapter lists threads in reverse insertion order.
+    codex.threads = {
+        key: dict(id=key, title=title, preview=preview, workspace_id="sample-project",
+                  updated_at=(now - timedelta(minutes=minutes)).isoformat(), messages=[])
+        for key, title, preview, minutes in reversed(scene["threads"])
+    }
+    codex.threads["release-notes"]["messages"] = [
+        dict(role="user", text=scene["question"]), dict(role="assistant", text=scene["answer"])]
+
 # Only this in-memory reviewer advertises hard read-only. Neither it nor the
 # prompt-only control has an OS tool or a real workspace writer.
 demo.adapters["agy-acp"].capabilities["read_only_enforced"] = True
@@ -125,7 +161,7 @@ local.app.health = health
 local.request = request
 with closing(Gateway(data_dir=data, web_dist=args.web_dist, local_node=local)) as hub:
     if not args.port:
-        hub.theme_store.preferences({"locale": "en", "start_tab": "topology"})
+        hub.theme_store.preferences({"locale": scene.get("lang", "en"), "start_tab": "topology"})
     with GatewayServer(("127.0.0.1", args.port), hub, isolated_token=args.isolated_token) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -247,7 +283,8 @@ async function until(ctx, label, probe, limit = timeout) {
 async function startHub(ctx, port = 0) {
   const script = win ? WINDOWS_JOB + HUB : HUB;
   ctx.hub = launch(ctx, 'hub', args.python, [...pythonFlags, script, root, '--data-dir', join(ctx.dir, 'data'),
-    '--web-dist', dist, '--port', String(port), '--isolated-token', ...(ctx.name.startsWith('s5-') ? ['--catalog'] : [])]);
+    '--web-dist', dist, '--port', String(port), '--isolated-token', ...(ctx.name.startsWith('s5-') ? ['--catalog'] : []),
+    ...(ctx.hero ? ['--commander-hero', JSON.stringify(ctx.hero)] : [])]);
   await until(ctx, 'waiting for Hub browser ticket', () => ctx.hub.output.includes('\n'));
   const ready = JSON.parse(ctx.hub.output);
   ctx.hub.output = '';
@@ -261,6 +298,7 @@ async function startBrowser(ctx, browsers) {
   for (const [index, browser] of browsers.entries()) {
     const profile = join(ctx.dir, 'browser-' + index);
     const proc = launch(ctx, 'browser', browser, [...(args.headed ? [] : ['--headless=new']),
+      ...(win && !args.headed && ctx.hero ? ['--window-position=-10000,-10000'] : []),
       '--user-data-dir=' + profile, '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
       '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking',
       '--disable-sync', '--disable-component-update', '--disable-breakpad', '--no-proxy-server',
@@ -923,21 +961,94 @@ async function recovery(c) {
   await c.shot();
 }
 
+// Each locale gets a fresh Hub and browser profile, including its own pending decision.
+const commanderScenes = {
+  'commander-hero': {
+    lang: 'en', node: 'Workstation', workspace: 'hyperade-demo',
+    threads: [
+      ['release-notes', 'Verify the v1.0.0 release checklist', 'Run the full test suite', 0],
+      ['bundle', 'Audit the bundle size budget', 'Compare compressed sizes', 14],
+      ['inbox', 'Review the approval inbox', 'Check keyboard navigation', 48],
+      ['reconnect', 'Test offline recovery', 'Resume a conversation after reconnecting', 180],
+      ['docs', 'Update the quickstart guide', 'Walk through the first session', 1440],
+    ],
+    question: 'What’s left before we can tag v1.0.0? Check the versions, bundle size, and tests.',
+    answer: '**One check left** before we tag `v1.0.0`.\n' +
+      '| Check | Status | Details |\n| --- | --- | --- |\n' +
+      '| Versions | Passed | The Hub, Node Agent, and desktop shell all report 1.0.0. |\n' +
+      '| Web bundle | Passed | The initial JS and CSS fit the 60 KiB gzip budget. |\n' +
+      '| Regression tests | Pending | The full suite hasn’t run on this revision yet. |',
+    followUp: 'Run the tests locally and summarize any failures. Don’t create a tag yet.',
+    reason: 'Allow Codex to run the full test suite in hyperade-demo?',
+  },
+  'commander-hero.zh-CN': {
+    lang: 'zh-CN', node: '本机', workspace: '示例项目',
+    threads: [
+      ['release-notes', '核查 v1.0.0 发版清单', '运行全量测试', 0],
+      ['bundle', '优化首屏打包体积', '对比压缩前后的大小', 14],
+      ['inbox', '检查审批收件箱', '确认能否用键盘完成审批', 48],
+      ['reconnect', '测试断线重连', '重连后继续上次的对话', 180],
+      ['docs', '更新快速入门指南', '补充首次对话的操作步骤', 1440],
+    ],
+    question: '打 v1.0.0 标签前还差哪些检查？帮我核对一下版本号、首屏包体积和测试结果。',
+    answer: '打 `v1.0.0` 标签前，**只剩一项检查**。\n' +
+      '| 检查项 | 状态 | 核查结果 |\n| --- | --- | --- |\n' +
+      '| 版本号 | 通过 | 网关、节点服务和桌面端的版本号均为 1.0.0。 |\n' +
+      '| 首屏资源 | 通过 | 首屏脚本和样式压缩后合计不到 60 KiB。 |\n' +
+      '| 回归测试 | 待运行 | 当前提交还没有跑过全量测试。 |',
+    followUp: '在本机跑一遍全量测试，列出失败的用例。先别打标签。',
+    reason: '允许 Codex 在示例项目中运行全量测试吗？',
+  },
+};
+
+async function checkHeroFrame() {
+  await document.fonts.ready;
+  const nav = document.querySelector('.top nav');
+  const feed = document.querySelector('.cmd-turns');
+  const card = feed.querySelector('form.approval');
+  for (const el of [document.documentElement, nav, feed, card, card.querySelector('pre')]) {
+    if (el.scrollWidth > el.clientWidth) throw Error(el.tagName + ' overflows: ' + el.scrollWidth + '/' + el.clientWidth);
+  }
+  const bounds = feed.getBoundingClientRect();
+  if (bounds.top < 0 || bounds.bottom > innerHeight || feed.scrollHeight > feed.clientHeight)
+    throw Error('Conversation clipped: ' + feed.scrollHeight + '/' + feed.clientHeight);
+  if (feed.querySelector('.artifact-image, .reply-asset-card, iframe')) throw Error('Unexpected demo preview');
+  for (const button of document.querySelectorAll('.top nav button, .cmd-turns .war-mini-btn, form.approval button')) {
+    const r = button.getBoundingClientRect();
+    if (button.disabled || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight ||
+        !button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)))
+      throw Error('Unreachable: ' + button.textContent);
+  }
+}
+
 async function commanderHero(c) {
-  await chat(c);
-  await send(c, 'Prepare the release summary and request approval before publishing.');
-  await c.see('.cmd-turns form.approval .primary:enabled');
-  for (const lang of ['en', 'zh-CN']) {
-    if (lang === 'zh-CN') await c.click('.top-right button[aria-label="Switch to Chinese"]');
-    await c.see('html[lang="' + lang + '"] nav [aria-current=page]', lang === 'en' ? 'Commander' : '总指挥');
-    await c.see('.cmd-turns form.approval button.primary:enabled', lang === 'en' ? 'Approve once' : '仅批准本次');
-    for (const preset of ['light', 'dark']) {
-      await c.click('.theme-dot.' + preset);
-      await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
-      await c.see('.cmd-turns .approval button.primary:enabled');
-      await c.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
-      await c.shot('hero-commander-' + preset + (lang === 'en' ? '' : '.zh-CN') + '.png', hero);
-    }
+  const { lang, threads, workspace, question, followUp, reason, command } = c.hero;
+  const [thread, title] = threads[0];
+  const en = lang === 'en';
+  await c.click('html[lang="' + lang + '"] nav button', en ? 'Commander' : '总指挥');
+  await c.see('.cmd-row', title);
+  // Start the pending turn before opening the feed so TurnDiff reads one stable snapshot.
+  await c.api('/api/nodes/local/agents/codex/turns', { thread_id: thread, prompt: followUp });
+  await c.see('.top nav .nav-count', '1');
+  await settled(c);
+  await c.click('.cmd-row', title);
+  await c.see('.cmd-chat-title', workspace);
+  await c.see('.cmd-turns [data-role="user"]', question);
+  await c.see('.cmd-turns [data-role="user"]', followUp);
+  await c.see('.cmd-turns .reply-table', en ? 'Regression tests' : '回归测试');
+  await c.see('.cmd-turns form.approval code', command);
+  await c.see('.cmd-turns form.approval p', reason);
+  await c.see('.cmd-turns form.approval button.primary:enabled', en ? 'Approve once' : '仅批准本次');
+  await c.see('.cmd-turns form.approval button:not(.primary):enabled', en ? 'Decline' : '拒绝');
+  await c.see('.cmd-turns [data-role="assistant"] .war-mini-btn', en ? 'Second Look' : '叫别的 Agent 看看');
+  await settled(c);
+  for (const preset of ['light', 'dark']) {
+    await c.click('.theme-dot.' + preset);
+    await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
+    await c.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+    await settled(c);
+    await c.eval(checkHeroFrame);
+    await c.shot('hero-commander-' + preset + (en ? '' : '.zh-CN') + '.png', hero);
   }
 }
 
@@ -954,6 +1065,7 @@ async function run(name, test, browser) {
   const started = Date.now();
   const c = { name, children: new Set(), requests: new Map(), documents: 0, streams: 0,
     screenshots: [], notes: [], errors: [], expected: [] };
+  if (test === commanderHero) c.hero = { ...commanderScenes[name], command: 'python -B -S -X utf8 scripts/run_all_tests.py' };
   let bodyCompleted = false;
   const record = err => {
     const message = safe(err.message);
@@ -963,7 +1075,8 @@ async function run(name, test, browser) {
     c.dir = await mkdtemp(join(await realpath(tmpdir()), 'hyperade-e2e-'));
     c.env = await environment(c.dir);
     await connect(c, await startBrowser(c, browser));
-    await viewport(c, test === diff ? 1152 : 1440, 900, test === commanderHero ? 2 : 1);
+    if (c.hero) await viewport(c, 1600, 900, 2);
+    else await viewport(c, test === diff ? 1152 : 1440, 900);
     const url = await startHub(c);
     const before = c.documents;
     const navigation = await c.call('Page.navigate', { url });
@@ -1042,7 +1155,8 @@ async function main() {
     }))];
     assert(existsSync(join(dist, 'index.html')), 'Missing built Web UI: supply --web-dist (no automatic install)');
     const browser = findBrowsers();
-    const queue = hero ? [['commander-hero', commanderHero]] : selected.map(key => [key, scenarios[key]]);
+    const queue = hero ? Object.keys(commanderScenes).map(key => [key, commanderHero])
+      : selected.map(key => [key, scenarios[key]]);
     async function worker() {
       while (queue.length && !signal.aborted) {
         const [name, test] = queue.shift();

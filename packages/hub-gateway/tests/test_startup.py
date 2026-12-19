@@ -294,6 +294,29 @@ class InstanceTests(unittest.TestCase):
                 operation.assert_not_called()
             self.assertFalse(self.data.exists())
 
+    def test_corrupt_startup_files_exit_two_without_overwrite(self):
+        script = Path(__file__).resolve().parents[3] / "scripts/hyperade.py"
+        cases = (("state.db", b"SQLite format 3\0"), ("state.db", b"not a database"),
+                 ("nodes.json", b'{"secret":'), ("nodes.json", b'[]'), ("nodes.json", b'\xff'))
+        for command in ("hub", "up"):
+            for i, (name, raw) in enumerate(cases):
+                with self.subTest(command=command, name=name, raw=raw):
+                    data = fs.ensure_state_dir(self.data / command / str(i))
+                    (data / name).write_bytes(raw)
+                    result = subprocess.run([sys.executable, "-B", "-S", "-X", "utf8", script, command,
+                                             "--isolated-token", "--parent-stdin", "--data-dir", data,
+                                             "--listen", "127.0.0.1:0"], stdin=subprocess.DEVNULL,
+                                            timeout=10, capture_output=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+                    if command == "hub" or name == "state.db":
+                        self.assertIn(name.encode(), result.stderr)
+                    else:
+                        self.assertRegex(result.stderr, b"nodes.json|registry|Expecting value|utf-8")
+                    self.assertNotIn(b"Traceback", result.stderr)
+                    self.assertNotIn(b"secret", result.stderr)
+                    self.assertEqual((data / name).read_bytes(), raw)
+
     def test_excludes_other_process_even_in_demo_and_releases_on_close(self):
         with closing(gateway.Gateway(data_dir=self.data, demo=True)):
             script = Path(__file__).resolve().parents[3] / "scripts/hyperade.py"

@@ -6,6 +6,7 @@ import ipaddress
 import os
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import webbrowser
@@ -413,6 +414,9 @@ def main(argv=None) -> int:
         run_up(args)
     except KeyboardInterrupt:
         pass
+    except sqlite3.DatabaseError:
+        print("hyperade up: cannot open Hub database; check state.db.", file=sys.stderr)
+        return 2
     except (OSError, RuntimeError, ValueError, http.client.HTTPException) as exc:
         print(f"hyperade up: {exc}", file=sys.stderr)
         return 2
