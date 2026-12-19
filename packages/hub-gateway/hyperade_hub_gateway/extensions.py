@@ -50,6 +50,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
 _GENERATION = "_generation"  # Manifest field keys must start with a letter.
 _ORIGINS = "_origins"
+_UNBOUND = "_unbound_secrets"
 _DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", ".git" + "config"})
 
 
@@ -138,9 +139,17 @@ def _private_bytes(value):
     return raw
 
 
+def _legacy_pair(normal, secrets):
+    return _GENERATION not in normal and _GENERATION not in secrets and _ORIGINS not in secrets
+
+
 def _secrets_match(manifest, normal, secrets, origins):
-    if _GENERATION not in normal and _GENERATION not in secrets and _ORIGINS not in secrets:
-        return True  # Legacy pair.
+    if _legacy_pair(normal, secrets):
+        # Legacy saves could write only secrets.json. Today's defaults are not evidence of the old target.
+        if not secrets or (_UNBOUND not in normal and origins.keys() <= normal.keys()):
+            return True
+        logging.getLogger(__name__).warning("Unbound legacy secrets for %s; re-entry required", manifest.get("id"))
+        return False
     generation = normal.get(_GENERATION)
     if not isinstance(generation, str) or not generation or generation != secrets.get(_GENERATION):
         logging.getLogger(__name__).warning("Config generation mismatch for %s; ignoring secrets", manifest.get("id"))
@@ -151,26 +160,43 @@ def _secrets_match(manifest, normal, secrets, origins):
     return True
 
 
+def _service_field(field, value):
+    if field["type"] == "url":
+        return True
+    if field["type"] not in ("select", "string"):
+        return False
+    options = [opt if isinstance(opt, str) else opt["value"] for opt in field.get("options", ())]
+    return any(isinstance(v, str) and re.search(r"https?://|(?:^|[\s,;=])//[^/\s]", v, re.I)
+               for v in (value, field.get("default"), *options))
+
+
+def _service_origin(value):
+    relative = isinstance(value, str) and value.startswith("//")
+    address = "http:" + value if relative else value
+    try:
+        validate_config_value({"type": "url"}, address)
+    except ValueError:
+        # Mixed selectors and malformed endpoints have no reliable origin. Require exact equality.
+        return ["opaque", sha256(encode_json(value)).hexdigest()]
+    url = urlsplit(address)
+    host = url.hostname
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass  # DNS name.
+    if relative:
+        return ["//", host, url.port]  # No implied scheme or default port.
+    return [url.scheme, host, url.port or (443 if url.scheme == "https" else 80)]
+
+
 def _service_origins(manifest, normal):
     # Bind by field, including defaults: swapping endpoints or upgrading a manifest can redirect a secret.
     origins = {}
     for field in manifest.get("config_schema", []):
         key = field["key"]
-        if field["type"] != "url" and not (
-                field["type"] == "string" and key.rsplit("_", 1)[-1] in ("url", "endpoint", "origin")):
-            continue
         value = normal.get(key, field.get("default"))
-        try:
-            validate_config_value({"type": "url"}, value)
-        except ValueError:
-            continue  # Unset URL or ordinary string, not a service address.
-        url = urlsplit(value)
-        host = url.hostname
-        try:
-            host = str(ipaddress.ip_address(host))
-        except ValueError:
-            pass  # DNS name.
-        origins[key] = [url.scheme, host, url.port or (443 if url.scheme == "https" else 80)]
+        if _service_field(field, value):
+            origins[key] = _service_origin(value)
     return origins
 
 
@@ -566,6 +592,13 @@ class ExtensionStateStore:
                     secrets.pop(key, None)
                 elif value != "":
                     secrets[key] = validate_config_value(field, value)
+            if not matched and not secrets and _legacy_pair(old_normal, old_secrets):
+                # Preserve the original bytes. Pinning a URL later cannot establish past ownership.
+                normal[_UNBOUND] = True
+                self._merged(manifest, normal, {})
+                write_private(config_path, _private_bytes(normal))
+                return self.public_config(ext_id, manifest)
+            normal.pop(_UNBOUND, None)
             if secrets.keys() - {_GENERATION, _ORIGINS}:
                 secrets[_ORIGINS] = origins
             else:

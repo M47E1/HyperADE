@@ -554,13 +554,15 @@ class SshNodeManager:
         self._closed = False
         self._load_error = False
         self._reserved_failed_ids = set()
+        self._deferred = []
 
     @property
     def load_error(self):
-        return self._load_error
+        return self._load_error or bool(self._deferred)
 
     def is_blocked(self, node_id):
-        return self._load_error or node_id in self._reserved_failed_ids or node_id in self._links
+        return (self._load_error or node_id in self._reserved_failed_ids or node_id in self._links
+                or node_id in getattr(self.hub, "_recovering_mesh_ids", ()))
 
     def snapshot_ids(self):
         """Return (known_ssh_node_ids, registry_unreadable) including entries not yet restored into _links."""
@@ -577,14 +579,24 @@ class SshNodeManager:
                     or type(registry["schema"]) is not int or registry["schema"] != 1
                     or not isinstance(registry["nodes"], list)):
                 return registrations, True
+            invalid = self._load_error
+            seen = set()
             for row in registry["nodes"]:
-                spec = _spec(row, require_name=True, stored=True)
-                registrations[spec["id"]] = spec.get("registration_id")
+                try:
+                    spec = _spec(row, require_name=True, stored=True)
+                    node_id = spec["id"]
+                except (KeyError, ValueError, TypeError, AdapterError):
+                    invalid = True
+                    continue
+                if node_id in seen:
+                    invalid = True
+                seen.add(node_id)
+                registrations[node_id] = spec.get("registration_id")
         except FileNotFoundError:
             return registrations, self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
             return registrations, True
-        return registrations, self._load_error
+        return registrations, invalid
 
     def __contains__(self, node_id):
         return node_id in self._links
@@ -652,6 +664,7 @@ class SshNodeManager:
             if self._closed or self.hub.closed.is_set() or self.hub.demo_mode or self._links:
                 return
             self._load_error = False
+            self._deferred.clear()
             backfilled = False
             seen_ids = set()
             try:
@@ -666,6 +679,10 @@ class SshNodeManager:
                         seen_ids.add(row["id"])
                 for row in registry["nodes"]:
                     spec = _spec(row, require_name=True, stored=True)
+                    if spec["id"] in getattr(self.hub, "_recovering_mesh_ids", ()):
+                        # Keep the private row, but never bind, launch or purge this ID during recovery.
+                        self._deferred.append(row)
+                        continue
                     if "registration_id" not in spec:
                         spec["registration_id"] = secrets.token_hex(16)
                         backfilled = True
@@ -717,8 +734,8 @@ class SshNodeManager:
                     self._start(link)
 
     def _save(self, *, adding=None, removing=None):
-        data = encode_json({"schema": 1, "nodes": [link.spec for link in self._links.values()
-                                                  if link is not removing and (link.saved or link is adding)]})
+        nodes = [link.spec for link in self._links.values() if link is not removing and (link.saved or link is adding)]
+        data = encode_json({"schema": 1, "nodes": self._deferred + nodes})
         if len(data) > 1 << 20:
             raise _error("ssh_registry_full", 409)
         write_private(self.path, data)

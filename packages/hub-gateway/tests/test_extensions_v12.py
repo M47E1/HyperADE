@@ -267,6 +267,59 @@ def register_hub(ctx):
         with self.assertRaises(ValueError):
             store.save_config("example", changed, {"_origins": {}})
 
+    def test_legacy_secret_only_cannot_follow_or_be_rebound_to_a_new_default(self):
+        store = ExtensionStateStore(self.data)
+        normal, private = store._config_paths("example")
+        original = b'{ "key": "unbound-legacy", "other": "old-other" }'
+        write_private(private, original)
+        self.assertFalse(normal.exists())
+        changed = dict(MANIFEST, config_schema=[dict(SCHEMA[0], default="https://new.test"),
+                                               *SCHEMA[1:], dict(SCHEMA[-1], key="other")])
+        with self.assertLogs(hub_extensions.__name__, "WARNING") as logs:
+            self.assertNotIn("key", store.get_config("example", MANIFEST))
+            self.assertFalse(normal.exists())
+            for patch_values in ({"count": 5, "key": ""}, {"host": "https://new.test"}, {"count": 6}):
+                config = store.get_config("example", changed)
+                self.assertEqual(config["host"], "https://new.test")
+                self.assertNotIn("key", config)
+                self.assertNotIn("other", config)
+                saved = store.save_config("example", changed, patch_values)["values"]
+                self.assertEqual(saved["key"], {"configured": False})
+                self.assertEqual(saved["other"], {"configured": False})
+                self.assertNotIn("_unbound_secrets", saved)
+                self.assertEqual(private.read_bytes(), original)
+                store = ExtensionStateStore(self.data)
+                self.assertNotIn("key", store.get_config("example", changed))
+            self.assertEqual(store.get_config("example", changed)["count"], 6)
+            with self.assertRaises(ValueError):
+                store.save_config("example", changed, {"_unbound_secrets": False})
+            store.save_config("example", changed, {"key": "fresh"})
+        self.assertNotIn("unbound-legacy", str(logs.output))
+        self.assertEqual(store.get_config("example", changed)["key"], "fresh")
+        self.assertNotIn("other", store.get_config("example", changed))
+        stored = json.loads(private.read_bytes())
+        self.assertEqual(stored["_origins"], {"host": ["https", "new.test", 443]})
+        self.assertNotIn("_unbound_secrets", json.loads(normal.read_bytes()))
+        self.assertEqual(stored["_generation"], json.loads(normal.read_bytes())["_generation"])
+
+    def test_legacy_requires_all_service_fields_pinned_including_select_and_network_path(self):
+        store = ExtensionStateStore(self.data)
+        normal, private = store._config_paths("example")
+        manifest = dict(MANIFEST, config_schema=[
+            SCHEMA[0], dict(SCHEMA[1], key="backend", default="//first.test"),
+            dict(SCHEMA[4], default="local", options=["local", {"value": "https://second.test", "label": "Remote"}]),
+            SCHEMA[-1]])
+        pinned = dict(host="https://pinned.test", backend="//first.test", plan="https://second.test")
+        write_private(private, b'{"key":"legacy"}')
+        for omitted in pinned:
+            with self.subTest(omitted=omitted), self.assertLogs(hub_extensions.__name__, "WARNING"):
+                write_private(normal, encode_json({k: v for k, v in pinned.items() if k != omitted}))
+                self.assertNotIn("key", store.get_config("example", manifest))
+        write_private(normal, encode_json(pinned))
+        self.assertEqual(store.get_config("example", manifest)["key"], "legacy")
+        store.save_config("example", manifest, {})
+        self.assertEqual(set(json.loads(private.read_bytes())["_origins"]), set(pinned))
+
     def test_legacy_url_binding_and_explicit_override_of_new_default(self):
         store = ExtensionStateStore(self.data)
         normal, private = store._config_paths("example")
@@ -290,6 +343,33 @@ def register_hub(ctx):
         store.save_config("example", manifest, {"key": "keep"})
         store.save_config("example", manifest, {"data_origin": "basic", "log_endpoint": "local", "max_url": 9})
         self.assertEqual(store.get_config("example", manifest)["key"], "keep")
+
+    def test_service_select_and_network_path_origins_use_values_not_key_suffixes(self):
+        store = ExtensionStateStore(self.data)
+        selector = dict(SCHEMA[4], default="https://first.test/v1",
+                        options=["https://first.test/v1", "https://FIRST.test:443/v2",
+                                 {"value": "https://second.test", "label": "Second"}])
+        manifest = dict(MANIFEST, config_schema=[
+            selector, dict(SCHEMA[1], key="backend", default="//a.test"),
+            dict(SCHEMA[4], key="data_origin", default="manual", options=["manual", "imported"]), SCHEMA[-1]])
+
+        def save(**values):
+            store.save_config("example", manifest, values)
+            return store.get_config("example", manifest).get("key")
+
+        self.assertEqual(save(key="one"), "one")
+        self.assertEqual(save(data_origin="imported"), "one")
+        self.assertEqual(save(plan="https://FIRST.test:443/v2", backend="//A.test/path"), "one")
+        self.assertIsNone(save(plan="https://second.test"))
+        self.assertEqual(save(key="two"), "two")
+        self.assertIsNone(save(backend="//b.test"))
+        self.assertEqual(save(key="three", backend="//[0:0:0:0:0:0:0:1]:8080"), "three")
+        self.assertEqual(save(backend="//[::1]:8080/path"), "three")
+        self.assertIsNone(save(backend="//[::1]:9090/path"))
+        self.assertEqual(save(key="four", backend="//b.test"), "four")
+        self.assertIsNone(save(backend="https://b.test"))
+        self.assertEqual(save(key="five", backend="https://b.test:invalid"), "five")
+        self.assertIsNone(save(backend="https://other.test:invalid"))
 
     def test_multiple_origins_normalize_ipv6_without_losing_scope_or_field_identity(self):
         store = ExtensionStateStore(self.data)
@@ -330,6 +410,7 @@ def register_hub(ctx):
                 self.assertEqual(public["host"], "https://new.test")
                 store.save_config("example", MANIFEST, {"count": 9})
                 self.assertNotIn("key", store.get_config("example", MANIFEST))
+                self.assertEqual(json.loads(private.read_bytes()), {"_generation": json.loads(normal.read_bytes())["_generation"]})
                 self.assertNotIn("stale", str(logs.output))
         store.save_config("example", MANIFEST, {"key": "reentered"})
         write_private(normal, b'{"host":"https://legacy.test"}')

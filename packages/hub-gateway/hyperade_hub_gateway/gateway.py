@@ -531,6 +531,7 @@ class Gateway(SetupOnboarding):
         if isinstance(self.local, EmbeddedNode):
             self.local.app._read_setup_conflicts = lambda: self.setup_store.custom_acp_conflicts
             self.local.app._resolve_setup_conflict = self._resolve_acp_conflict
+            self.local.app._local_acp_edit = self._local_acp_edit
             self.local.app.set_mesh_callbacks(on_mutual_pair=self.on_mutual_pair, on_peer_revoked=self.on_peer_revoked,
                                               on_pair_confirmed=self.on_pair_confirmed,
                                               transaction_lock=self.pair_lock)
@@ -574,6 +575,28 @@ class Gateway(SetupOnboarding):
         except (ValueError, TypeError):
             return False
 
+    def _unregistered_mesh_history(self, db, stored, ssh_ids):
+        # A name is not proof of ownership: v7 and early v8 have untagged remote history.
+        history, confirmed_ssh = set(stored), set()
+        for node_id, gen in db.execute("""
+                SELECT node_id, node_generation FROM events
+                WHERE NOT (node_generation='' AND origin IS NULL AND (
+                    (node_id IN ('hub','system') AND adapter_id IS 'system' AND type='mesh.updated')
+                    OR (node_id='hub' AND adapter_id IS 'system' AND type IN (
+                        'mesh.peer_paired','system.update_available','system.update_progress',
+                        'drop.clip_added','extensions.updated','inbox.updated','room.updated','room.paused'))
+                    OR (node_id='hub' AND adapter_id IS 'mcp' AND type='approval.external')))
+                UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0"""):
+            if gen and gen == ssh_ids.get(node_id):
+                confirmed_ssh.add(node_id)
+            else:
+                history.add(node_id)
+        # Search projections have no generation column. A search-only ID is not confirmed SSH.
+        indexed = {row[0] for row in db.execute("""
+            SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
+        history.update(indexed - confirmed_ssh)
+        return history - {None, "", self.local_id}
+
     def _load_mesh_generations(self):
         if self.store is None:
             return
@@ -583,15 +606,7 @@ class Gateway(SetupOnboarding):
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             if not self._registry_authoritative:
-                # v7/early v8 can have remote history but no generation rows yet.
-                history = set(stored)  # Explicit Mesh generations take precedence over SSH claims.
-                for node_id, gen in db.execute("""
-                        SELECT node_id, node_generation FROM events
-                        UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0
-                        UNION SELECT node_id, '' FROM search_threads"""):
-                    if ssh_err or node_id not in ssh_ids or (gen and gen != ssh_ids[node_id]):
-                        history.add(node_id)
-                history.difference_update((None, "", self.local_id, "hub", "system"))
+                history = self._unregistered_mesh_history(db, stored, {} if ssh_err else ssh_ids)
                 self._recovering_mesh_ids.update(history)
                 if self._recovering_mesh_ids:
                     self.registry_warning = (f"nodes.json missing at startup; preserved history for "
@@ -612,8 +627,12 @@ class Gateway(SetupOnboarding):
                 self._mesh_generations[node_id] = gen
             orphans = [(nid, gen) for nid, gen in stored.items() if nid not in peer_ids and nid != self.local_id]
         for node_id, old_gen in orphans:
+            if ssh_err:
+                # Keep the durable generation as retry evidence until SSH ownership is known.
+                self._pending_mesh_cleanup.add(node_id)
+                continue
             try:
-                ssh_owned = ssh_err or node_id in ssh_ids
+                ssh_owned = node_id in ssh_ids
                 with self.store.transaction() as db:
                     if old_gen:
                         tasks.revoke_node(db, node_id, old_gen, include_legacy=not ssh_owned)
@@ -1785,6 +1804,8 @@ class Gateway(SetupOnboarding):
                     client = self.remote.get(node_id)
                     if client is None:
                         if node_id in self._pending_mesh_cleanup or node_id in self._pending_reverse_revokes:
+                            if self.ssh_nodes.load_error:
+                                return reply({"error": "ssh_registry_unavailable"}, 503)
                             self._collect_reverse_peers(node_id)
                             had_reverse = self._flush_reverse_revokes(node_id)
                             self._remove_mesh_nodes({node_id})

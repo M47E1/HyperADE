@@ -311,6 +311,81 @@ class SetupOnboardingTests(unittest.TestCase):
                 self.assertEqual(hub._setup["custom_acp"], [CUSTOM])
                 self.assertEqual(hub.local.app._custom_acp, [node_custom])
 
+    def test_acp_display_ids_support_existing_remove_buttons_without_source(self):
+        setup, node = "/api/setup", "/api/nodes/local/agents"
+        store = SetupStore(self.data)
+        path = self.data / "local-node" / "agent-config.json"
+        legacy = dict(CUSTOM, id="goose")
+        other = dict(legacy, args=["--node-secret"])
+        write_private(store.legacy_path, json.dumps(dict(custom_acp=[legacy])).encode())
+        write_private(path, json.dumps(dict(adapter_paths={}, custom_acp=[other])).encode())
+
+        def api(root, body=None, status=200):
+            suffix = "/custom-acp" if body else ("/state" if root == setup else "/setup")
+            code, _, raw = request(srv.server_port, "POST" if body else "GET", root + suffix, body)
+            self.assertEqual(code, status, raw)
+            self.assertNotIn(b"node-secret", raw)
+            self.assertNotIn(b"fixture", raw)
+            return json.loads(raw)
+
+        with patch.object(NodeApp, "_discover_adapters"), patch.object(NodeApp, "_schedule_probes"), \
+                patch("hyperade_node_agent.discovery._locate", return_value=(False, "not_in_path")), \
+                patch("hyperade_hub_gateway.onboarding.running_wsl_distros", return_value=[]), \
+                running(GatewayServer(("127.0.0.1", 0), Gateway(data_dir=self.data), token=TOKEN)) as srv:
+            displayed = {r["source"]: r["id"] for r in api(setup)["custom_acp"]}
+            self.assertEqual(displayed, {"node": "goose#node", "setup": "goose#setup"})
+            self.assertEqual({r["source"]: r["id"] for r in api(node)["custom_acp"]}, displayed)
+            for root in (setup, node):
+                api(root, dict(CUSTOM, action="add", id=displayed["setup"]), 400)
+                api(root, dict(action="remove", id="extra#node"), 400)
+                api(root, dict(action="remove", id="goose#setup", source="node"), 400)
+                self.assertEqual(api(root, dict(action="remove", id="goose"), 409)["error"], "ambiguous_acp_conflict")
+            result = api(setup, dict(action="remove", id=displayed["node"]))
+            self.assertEqual([(r["id"], r["source"]) for r in result["custom_acp"]], [("goose", "setup")])
+            self.assertNotIn("custom_acp_conflicts", json.loads(path.read_bytes()))
+            store.load()
+            self.assertEqual(store.custom_acp_conflicts, [legacy])
+            api(node, dict(action="remove", id=displayed["node"]), 409)
+            self.assertEqual(api(node, dict(action="remove", id=displayed["setup"]))["custom_acp_conflicts"], [])
+            self.assertEqual(api(setup)["custom_acp"], [])
+            store.load()
+            self.assertFalse(store.custom_acp_conflicts)
+
+    def test_renamed_acp_edits_only_the_target_in_each_private_config(self):
+        store = SetupStore(self.data)
+        path = self.data / "local-node" / "agent-config.json"
+        legacy = dict(CUSTOM, id="goose")
+        renamed = dict(legacy, id="my-goose")
+        node_only = dict(CUSTOM, id="node-extra")
+        different = dict(CUSTOM, id="shared", command="setup-cli")
+        setup_rows = [CUSTOM, different]
+        node_rows = [node_only, dict(different, command="node-cli")]
+        write_private(store.legacy_path, json.dumps(dict(custom_acp=[*setup_rows, legacy])).encode())
+        write_private(path, json.dumps(dict(adapter_paths={}, custom_acp=node_rows)).encode())
+        with patch.object(NodeApp, "_discover_adapters"), patch.object(NodeApp, "_schedule_probes"), \
+                patch("hyperade_node_agent.discovery._locate", return_value=(False, "not_in_path")), \
+                closing(Gateway(data_dir=self.data)) as hub:
+            original = path.read_bytes()
+            for request_body in (dict(CUSTOM, action="add", args=["--different"]),
+                                 dict(action="remove", id="shared")):
+                with self.assertRaises(AdapterError) as conflict:
+                    hub.setup_custom_acp(request_body)
+                self.assertEqual(conflict.exception.status, 409)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertFalse(store.path.exists())
+            with patch("hyperade_hub_gateway.setup.write_private", side_effect=OSError), self.assertRaises(AdapterError):
+                hub.setup_custom_acp(dict(renamed, action="add"))
+            self.assertEqual(hub.local.app._custom_acp, node_rows)
+            self.assertEqual(json.loads(path.read_bytes())["custom_acp"], node_rows)
+            hub.setup_custom_acp(dict(renamed, action="add"))
+            self.assertEqual(store.load()["custom_acp"], [*setup_rows, renamed])
+            self.assertEqual(store.custom_acp_conflicts, [legacy])
+            self.assertEqual(json.loads(path.read_bytes())["custom_acp"], [*node_rows, renamed])
+            hub.local.app.update_custom_acp(dict(action="remove", id="my-goose"))
+            self.assertEqual(store.load()["custom_acp"], setup_rows)
+            self.assertEqual(json.loads(path.read_bytes())["custom_acp"], node_rows)
+            self.assertEqual(store.custom_acp_conflicts, [legacy])
+
     def test_setup_conflict_fallback_without_embedded_node_never_exposes_args(self):
         write_private(SetupStore(self.data).legacy_path, json.dumps(dict(custom_acp=[dict(CUSTOM, id="goose")])).encode())
         conflicts = self.hub(app=False)._setup_snapshot()["custom_acp_conflicts"]

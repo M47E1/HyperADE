@@ -12,7 +12,6 @@ from hyperade_adapter_base import AdapterError
 from hyperade_adapter_base.discovery import running_wsl_distros
 from hyperade_mesh_auth import parse_public_key
 from hyperade_ops_dx.firewall import probe_firewall
-from hyperade_protocol import ADAPTER_IDS
 from hyperade_protocol._extension_runtime import resolve_ext_dirs
 from hyperade_protocol.acp import acp_conflict_views
 from hyperade_protocol.listeners import start_listener, stop_listener, tailnet_ipv4
@@ -264,6 +263,32 @@ class SetupOnboarding:
                         app._save_agents(app._adapter_paths, app._custom_acp, conflicts=original)
                     raise
 
+    @contextmanager
+    def _local_acp_edit(self):
+        with self._setup_lock:
+            self._live_setup(write=True)
+            yield self._save_local_acp
+
+    def _save_local_acp(self, aid, rows):
+        """Apply only the requested preset under both setup and discovery locks."""
+        app = self.local.app
+        original, setup = app._custom_acp, self._setup["custom_acp"]
+        existing = next((r for r in setup if r["id"] == aid), None)
+        current = next((r for r in original if r["id"] == aid), None)
+        target = next((r for r in rows if r["id"] == aid), None)
+        if existing and any(r and r != existing for r in (current, target)):
+            raise AdapterError(409, "acp_preset_conflict", "本机与节点的同名 ACP 配置不同，请换一个 ID")
+        app._save_agents(app._adapter_paths, rows)
+        if existing != target:
+            updated = [r for r in setup if r["id"] != aid]
+            if target:
+                updated.append(target)
+            try:
+                self._save_setup(custom_acp=updated)
+            except AdapterError:
+                app._save_agents(app._adapter_paths, original)
+                raise
+
     def setup_custom_acp(self, payload):
         with self.agent_setup_scope(write=True) as cancel:
             if not isinstance(self.local, EmbeddedNode):
@@ -274,9 +299,6 @@ class SetupOnboarding:
             self._live_setup(write=True)
             if cancel.is_set():
                 raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
-            if not (payload["action"] == "remove" and payload["id"] in ADAPTER_IDS):
-                with app._discovery_lock:
-                    self._save_setup(custom_acp=app._custom_acp)
         result = self.setup_rescan()
         with self._setup_lock:
             self._live_setup()

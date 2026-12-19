@@ -1,5 +1,6 @@
 """Private node-owned executable preferences and bounded probe scheduling."""
 
+from contextlib import nullcontext
 from threading import Lock, Thread
 from time import monotonic
 
@@ -40,7 +41,7 @@ def read_agent_config(path, initial=()):
 
 class AgentManagement:
     _custom_acp_conflicts = ()
-    _read_setup_conflicts = _resolve_setup_conflict = None
+    _read_setup_conflicts = _resolve_setup_conflict = _local_acp_edit = None
 
     def _require_agent_setup(self):
         if self._closed.is_set():
@@ -79,9 +80,13 @@ class AgentManagement:
             conflicts = acp_conflict_views(self._custom_acp_conflicts, setup)
             custom = [{k: row[k] for k in ("id", "display_name", "command")} for row in self._custom_acp]
             # Existing setup clients render the removal action from this display list only.
+            ids = [row["id"] for row in conflicts]
             for row in conflicts:
+                aid = row["id"]
+                if ids.count(aid) > 1:
+                    aid += "#" + row["source"]  # Not a legal adapter ID. Removal only.
                 label = f'{row["display_name"]}（{row["source"]} · 内置 ID 冲突，已停用）'
-                custom.append(dict(row, display_name=label, conflict=True))
+                custom.append(dict(row, id=aid, display_name=label, conflict=True))
             return {"diagnostics": self.diagnose_adapters(), "adapter_paths": self._adapter_paths.copy(),
                     "custom_acp": custom, "custom_acp_conflicts": conflicts}
 
@@ -224,6 +229,12 @@ class AgentManagement:
     def update_custom_acp(self, payload, *, legacy=False, remote=False):
         args = dict(payload)
         action = args.pop("action", None)
+        if action == "remove" and isinstance(args.get("id"), str) and "#" in args["id"]:
+            aid, _, source = args["id"].partition("#")
+            if (not self._resolve_setup_conflict or aid not in ADAPTER_IDS
+                    or source not in ("node", "setup") or "source" in args):
+                raise ValueError("Invalid ACP removal ID")
+            args.update(id=aid, source=source)
         aid = validate_adapter_id(args.get("id"))
         if action == "remove" and aid in ADAPTER_IDS:
             if args.keys() - {"id", "source"}:
@@ -258,7 +269,9 @@ class AgentManagement:
                     self._require_agent_setup()
                     if result["probe_status"] != "ready":
                         raise AdapterError(400, "acp_probe_failed", result["message"])
-            with self._discovery_lock:
+            # Only local owner edits span both stores. Take the Hub lock first, after any probe.
+            edit = self._local_acp_edit() if not remote and self._local_acp_edit else nullcontext()
+            with edit as save_local, self._discovery_lock:
                 self._require_agent_setup()
                 if action == "add":
                     rows = self._custom_add_rows(aid, args, legacy)
@@ -267,7 +280,10 @@ class AgentManagement:
                 else:
                     raise ValueError("Invalid ACP action")
                 self._require_agent_setup()
-                self._save_agents(self._adapter_paths, rows)
+                if save_local:
+                    save_local(aid, rows)
+                else:
+                    self._save_agents(self._adapter_paths, rows)
                 self._discover_adapters(self._skip_agy_permissions, rows)
                 if result is not None and (adapter := self._adapters.get(aid)) is not None:
                     self._record_probe(aid, adapter, result)
