@@ -28,8 +28,11 @@ function Copy-CleanTree($Source, $Destination) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked build input: $Source" }
     $null = New-Item -ItemType Directory -Path $Destination -Force
     foreach ($child in Get-ChildItem -LiteralPath $Source -Force) {
-        if ($child.Name -match '^(tests|__pycache__|node_modules|data|\.git|\.venv|\.hyperade-private)$' -or
-            $child.Name -match '^((nodes|notify|peers|workspaces|setup)\.json|\.env(\..*)?|.*\.sqlite.*|state\.db.*)$|\.(py[co]|token|key|pem|pfx|part)$') { continue }
+        $name = $child.Name.TrimEnd(' .')
+        if ($name -match '^(tests|__pycache__|node_modules|data|web-ui|desktop-shell-win|ts|\.git|\.venv|\.ssh|\.gnupg|\.hyperade-private)$' -or
+            $name -match '^(nodes|ssh-nodes|notify|peers|workspaces|setup|bridge|tracker|channels|secrets|automations-secrets|stt|auth|\.?credentials|oauth_creds)\.json$' -or
+            $name -match '^(\.(claude|codex)(\.json)?|\.env(\..*)?|\.hyperade-drop-.*\.(part\.meta|tmp)|hyperade-node\.pyz(\.sha256)?)$' -or
+            $name -match '^state\.db|\.sqlite|\.(py[co]|token|key|pem|pfx|part|db(-wal|-shm)?)$') { continue }
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked build input: $($child.FullName)" }
         $out = Join-Path $Destination $child.Name
         if ($child.PSIsContainer) { Copy-CleanTree $child.FullName $out }
@@ -152,6 +155,14 @@ foreach ($entry in 'hyperade_hub_gateway/__main__.py', 'hyperade_ops_dx/launcher
                     'hyperade_state_store/__init__.py',
                     'hyperade_mcp_server/__main__.py', 'hyperade_mcp_server/server.py', 'hyperade_mcp_server/tools.py') {
     if (!(Test-Path -LiteralPath "$stage/hub/$entry" -PathType Leaf)) { throw "Missing bundled entry: $entry" }
+}
+$pyz = Join-Path $stage 'hub/hyperade_hub_gateway/hyperade-node.pyz'
+& python -B -S -X utf8 (Join-Path $PSScriptRoot 'build_node_pyz.py') --output $pyz
+if ($LASTEXITCODE) { throw 'SSH node archive build failed.' }
+$digest = [IO.File]::ReadAllText("$pyz.sha256")
+if ($digest -cnotmatch '\A[0-9a-f]{64}\n\z' -or
+    (Get-FileHash -LiteralPath $pyz -Algorithm SHA256).Hash -ne $digest.TrimEnd()) {
+    throw 'SSH node archive SHA-256 mismatch.'
 }
 Copy-CleanTree (Join-Path $web 'dist') (Join-Path $stage 'web-dist')
 $sprites = Join-Path $stage 'web-dist/theme/sprites'

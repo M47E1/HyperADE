@@ -299,10 +299,10 @@ def _read_bounded(stream, limit: int, expected_name: str) -> bytes:
             raise ValueError(f"Module exceeds maximum total size ({_MAX_MODULE_BYTES} bytes): {expected_name}")
 
 
-def _collect_module_tree(mod_dir: Path, expected_name: str) -> tuple[list[str], dict[str, bytes]]:
+def _collect_module_tree(mod_dir: Path, expected_name: str, license_bytes: bytes) -> tuple[list[str], dict[str, bytes]]:
     dirs: list[str] = []
-    files: dict[str, bytes] = {}
-    total_bytes = 0
+    files = {"LICENSE": license_bytes}
+    total_bytes = len(license_bytes)
 
     def walk(current: Path, dir_name: str, prefix: str, depth: int) -> None:
         nonlocal total_bytes
@@ -315,7 +315,7 @@ def _collect_module_tree(mod_dir: Path, expected_name: str) -> tuple[list[str], 
                 raise ValueError(f"Directory alias or case mismatch: {current}")
             with os.scandir(folder.scan_path) as it:
                 names = sorted(entry.name for entry in it)
-            seen: dict[str, str] = {}
+            seen = {} if prefix else {"license": "LICENSE"}
             for name in names:
                 rel = f"{prefix}/{name}" if prefix else name
                 _check_entry_name(name, rel)
@@ -546,6 +546,11 @@ def build_modules(
     resolved_base = _validate_base_url(base_url, tag)
     src_dir = _no_parent_parts(modules_dir, "modules_dir")
     canonical_src, discovered = _discover_module_dirs(src_dir)
+    # Include the repository license under each module's single archive root.
+    with Directory(_REPO_ROOT) as root, root.open_read("LICENSE") as stream:
+        license_bytes = _read_bounded(stream, _MAX_MODULE_BYTES, "LICENSE").replace(b"\r\n", b"\n")
+    if not license_bytes.strip():
+        raise ValueError("Empty repository LICENSE")
 
     seen_ids: set[str] = set()
     seen_archives: dict[str, str] = {}
@@ -553,7 +558,7 @@ def build_modules(
     entries: list[dict] = []
 
     for name, mod_dir in discovered:
-        dirs, files = _collect_module_tree(mod_dir, name)
+        dirs, files = _collect_module_tree(mod_dir, name, license_bytes)
         manifest, archive_name = _validate_module(name, files)
         ext_id = manifest["id"]
         if ext_id in seen_ids:

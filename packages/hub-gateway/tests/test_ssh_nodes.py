@@ -146,6 +146,78 @@ def wait_until(predicate, timeout=8):
     return False
 
 
+class PrebuiltNodeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.package = self.root / "hub/hyperade_hub_gateway"
+        self.package.mkdir(parents=True)
+        self.archive = self.package / "hyperade-node.pyz"
+        self.checksum = self.package / "hyperade-node.pyz.sha256"
+        self.data = b"packaged node"
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        self.archive.write_bytes(self.data)
+        self.checksum.write_bytes((self.digest + "\n").encode("ascii"))
+
+    def test_installed_and_portable_layouts(self):
+        with patch.object(ssh, "__file__", str(self.package / "ssh_nodes.py")):
+            self.assertEqual(ssh._build(), (self.data, self.digest))
+        portable = self.root / "packages/hub-gateway/hyperade_hub_gateway"
+        portable.parent.mkdir(parents=True)
+        self.package.rename(portable)
+        with patch.object(ssh, "__file__", str(portable / "ssh_nodes.py")):
+            self.assertEqual(ssh._build(), (self.data, self.digest))
+
+    def test_mismatch_malformed_and_missing_checksum_fail_closed(self):
+        for bad in (b"0" * 64, b"z" * 64, self.digest.encode() + b"\n\n"):
+            self.checksum.write_bytes(bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(AdapterError, "SHA-256"):
+                ssh._load_prebuilt(self.package)
+        self.checksum.unlink()
+        with self.assertRaisesRegex(AdapterError, "Missing or unsafe"):
+            ssh._load_prebuilt(self.package)
+
+    def test_oversized_or_non_regular_files(self):
+        for path, limit in ((self.archive, ssh._MAX_PYZ_BYTES), (self.checksum, 66)):
+            original = path.read_bytes()
+            with path.open("wb") as stream:
+                stream.truncate(limit + 1)
+            with self.subTest(path=path), self.assertRaisesRegex(AdapterError, "unsafe"):
+                ssh._load_prebuilt(self.package)
+            path.unlink()
+            path.mkdir()
+            with self.subTest(directory=path), self.assertRaisesRegex(AdapterError, "unsafe"):
+                ssh._load_prebuilt(self.package)
+            path.rmdir()
+            path.write_bytes(original)
+
+    def test_symlinks_rejected_even_with_valid_digest(self):
+        for path in (self.archive, self.checksum):
+            target = path.rename(self.root / path.name)
+            try:
+                path.symlink_to(target)
+            except (OSError, NotImplementedError):
+                self.skipTest("Symlinks unavailable")
+            with self.subTest(path=path), self.assertRaisesRegex(AdapterError, "unsafe"):
+                ssh._load_prebuilt(self.package)
+            path.unlink()
+            target.rename(path)
+
+    def test_hardlinks_rejected_even_with_valid_digest(self):
+        for path in (self.archive, self.checksum):
+            alias = self.root / path.name
+            alias.hardlink_to(path)
+            with self.subTest(path=path), self.assertRaisesRegex(AdapterError, "unsafe"):
+                ssh._load_prebuilt(self.package)
+            alias.unlink()
+
+    def test_source_checkout_takes_precedence(self):
+        with patch.object(ssh, "_load_prebuilt", return_value=(self.data, self.digest)) as prebuilt:
+            self.assertEqual(ssh._build(), runpy.run_path(str(BUILDER))["build_node_pyz_bytes"]())
+            prebuilt.assert_not_called()
+
+
 class NodeArchiveTests(unittest.TestCase):
     def test_remote_programs_compile_and_reject_unlisted_commands(self):
         python = ssh._Interpreter("/usr/bin/python3", "f" * 64)

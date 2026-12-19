@@ -12,6 +12,8 @@ HyperADE 会异步预取 Access 公钥。**仅在网络传输出错时**，才�
 
 ## 五步设置
 
+在本机桌面 Hub 的**设置 → 常规与系统**（`#settings/general`）点**手机扫码接入**。两种接入方式都在这个面板里。
+
 1. **在 Hub 电脑安装 `cloudflared`**（至少 2025.4.0，支持令牌文件）。Windows：`winget install --id Cloudflare.cloudflared -e`；macOS：`brew install cloudflared`；Linux 参阅 [Cloudflare 下载页](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/)。然后打开**手机扫码接入 → Cloudflare 公网入口 → 配置教程**，点**重新检测 cloudflared**。应用内教程可以离线阅读；安装和 Cloudflare 配置需要联网。
 2. **创建托管 Tunnel。** 在 Zero Trust 的 **Networks → Tunnels**（也可能显示为 **Networking → Tunnels**）创建 Tunnel，从连接器指引复制 Token。添加 **Public Hostname / Published application route**，例如 `mobile.example.com`，服务指向 `http://127.0.0.1:18091`。Cloudflare 和 HyperADE 填同一个隔离端口；保留原公网 Host，不要改成 localhost。无需执行控制台的连接器安装命令，HyperADE 会启动并管理自己的连接器。
 3. **用 Access 保护域名。** 在 **Access → Applications** 为同一个域名建 **Self-hosted** 应用，登录方式启用 **One-Time PIN**，在 **Allow** 策略里只允许自己的邮箱，不设 Bypass。复制 Team 域名（例如 `team.cloudflareaccess.com`）和应用的 **AUD** 标签。可参考 [Cloudflare 自托管应用指南](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/)。

@@ -74,7 +74,7 @@ try {
     if (!$PSBoundParameters.ContainsKey('Version')) {
         $Version = (Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/M47E1/HyperADE/releases/latest').tag_name
     }
-    if ($Version -cnotmatch '\Av[A-Za-z0-9._+-]+\z' -or $Version.EndsWith('.')) { throw 'Expected a tag such as v0.5.0.' }
+    if ($Version -cnotmatch '\Av[A-Za-z0-9._+-]+\z' -or $Version.EndsWith('.')) { throw 'Expected a tag such as v1.0.0.' }
     $kind = $Edition.ToLowerInvariant()
     if ($Commercial) { $kind = "commercial-$kind" }
     $name = "HyperADE-$Version-win-x64-$kind.zip"

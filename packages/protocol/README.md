@@ -56,7 +56,7 @@ from the repository root. Types are not runtime validators.
   Tool output is redacted and limited to 64 KiB UTF-8. Do not concatenate
   `turn.delta` and text blocks: they describe the same reply. `turn.metrics`
   and `turn.checkpoint` are registered thread events.
-  Hubs opt in to all five Wave 1B events with `X-HyperADE-Event-Version: 1b`
+  Hubs opt in to all five extended events with `X-HyperADE-Event-Version: 1b`
   on the node SSE request. Missing or unknown versions receive only legacy
   events, keeping the original replay sequence numbers (gaps are valid).
 - **Drop v2:** Use the operation-specific `$defs` in `schemas/drop.schema.json`

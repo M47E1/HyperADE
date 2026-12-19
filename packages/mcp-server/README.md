@@ -1,6 +1,6 @@
 # hyperade-mcp-server
 
-Built-in, zero-dependency Model Context Protocol (MCP) server for the local HyperADE Hub.
+Built-in, zero-dependency Model Context Protocol (MCP) server for the local HyperADE Hub. Server version `1.0.0` is independent of the negotiated MCP protocol version.
 
 ## Transports
 
@@ -30,6 +30,18 @@ Built-in, zero-dependency Model Context Protocol (MCP) server for the local Hype
 5. `hyperade_request_approval` — creates a Hub external approval and blocks until a human approves or denies it.
 6. `hyperade_drop_send` — validates a plain, non-sensitive local file and streams it via Drop v2 (`init` -> `chunk` -> `finish`, or `cancel` on error).
 7. `hyperade_spawn_worker` — (`--allow-spawn` only) optionally creates an isolated worktree and starts a turn on a target node/adapter.
+
+## Room tools (stdio only)
+
+Run `hyperade mcp --room-token-file <file>` with a private token file or supply
+`HYPERADE_ROOM_TOKEN` to the stdio server. Do not combine a Room token with
+`--http`. The Hub binds the token to a room, seat and their epochs. HyperADE
+does **not** inject per-turn Room MCP tokens into third-party CLI subprocesses.
+
+`hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`,
+`hyperade_room_read` and `hyperade_room_work` all return JSON **objects** in
+`structuredContent`. In particular, `hyperade_room_peers` returns
+`{"peers": [...]}`, not a bare array. See [Room MCP](../../docs/architecture.md#room-mcp).
 
 ## Approval Invariant
 

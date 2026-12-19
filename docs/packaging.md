@@ -1,8 +1,8 @@
 # HyperADE packages
 
 For the one-line commands see the [quickstart](../README.md#30-second-quickstart).
-Each [release](https://github.com/M47E1/HyperADE/releases/latest) has eight packages and
-`SHA256SUMS.txt`. For tag `vX.Y.Z`:
+The v1.0.0 build prepares eight application packages. Check the actual tag on
+[Releases](https://github.com/M47E1/HyperADE/releases/latest) before downloading. For tag `vX.Y.Z`:
 
 | Package | Standard | Commercial |
 | --- | --- | --- |
@@ -13,7 +13,15 @@ Each [release](https://github.com/M47E1/HyperADE/releases/latest) has eight pack
 HyperADE source is MIT-licensed. Standard includes 28 non-commercial sprites.
 `-commercial` builds disable sprite loading and exclude those sprites. Keep the
 [third-party notices](../THIRD_PARTY_NOTICES.md) and bundled runtime licenses intact.
-The **Lite ZIP target is < 2.5 MiB**; it does not include Python or .NET.
+The **Lite ZIP must be < 2.5 MiB** (2,621,440 bytes); the extracted Lite folder
+has a separate **< 4 MiB** check. Lite does not include Python or .NET.
+macOS and Linux ship the CLI + PWA, not native desktop shells. Native shells
+are deferred to v1.1; community contributions are welcome. The maintained UI
+languages are Simplified Chinese (`zh-CN`) and English (`en`) only.
+
+The draft also includes 11 [module archives](../modules/README.md), each with
+`<id>/LICENSE`, a tag-pinned `registry.json` and `hyperade.rb`. The single
+`SHA256SUMS.txt` lists all 21 payloads, not itself.
 
 ## Check the download before extracting or running it
 
@@ -23,6 +31,20 @@ entry or a mismatch. Use `Get-FileHash -Algorithm SHA256 -LiteralPath <file>` on
 `shasum -a 256 <file>` on macOS or `sha256sum -- <file>` on Linux. A checksum is not a signature.
 
 ## Install or upgrade
+
+1. Stop the Hub and Nodes, then back up **each entire data directory**, including
+   keys, extension data, the database and any sidecar files. Keep backups private.
+   The default Hub directory is `%LOCALAPPDATA%\HyperADE\hub-data` on Windows or
+   `$XDG_STATE_HOME/hyperade/hub-data` (normally `~/.local/state/hyperade/hub-data`)
+   elsewhere. Include any custom `--data-dir` and separate receive directories.
+2. Rename [conflicting custom ACP IDs](#cli-name-conflicts) before upgrading.
+   In mixed deployments, **upgrade Nodes first, then the Hub**. Older Nodes may
+   block [v2 negotiation](architecture.md#aead-v2-message-body-encryption).
+3. **Never downgrade in place on a shared or migrated data directory.** For
+   rollback, restore the pre-upgrade backup to a separate directory and run the
+   matching old version there. A saved application folder is not a data backup.
+
+### Platform options
 
 - **macOS:** prefer Homebrew (`brew install <tap>/hyperade` once the
   [tap formula](#homebrew) is published) or use `sh scripts/install.sh` now.
@@ -44,6 +66,20 @@ entry or a mismatch. Use `Get-FileHash -Algorithm SHA256 -LiteralPath <file>` on
   edition. Only an explicit `--standard` or `-Commercial:$false` opts back into sprites.
   Windows in-app updates never change edition or runtime. If `manifest.json` is missing
   or disagrees with the files, install a verified package in a fresh folder rather than guessing.
+
+## CLI name conflicts
+
+The built-in IDs `goose`, `auggie`, `cline` and `copilot` are reserved. Give any
+custom ACP entries using those IDs distinct names, including entries in
+`HYPERADE_ACP_CUSTOM`. This does not mean renaming the executable.
+
+On each Node, check `Get-Command -All <name>` (PowerShell) or `command -v <name>`
+before enabling an experimental preset. Verify the path and publisher: a
+same-named binary need not be the intended agent. The presets expect Goose
+(`goose acp`), Augment Code (`auggie --acp`), Cline (`cline --acp`) and GitHub
+Copilot (`copilot --acp --stdio`). If names collide, configure the trusted
+absolute executable path and rescan before starting a turn. Windows discovery
+skips the VS Code Copilot shim; the preset needs a standalone Copilot CLI.
 
 ## Desktop entry and optional user service
 
@@ -72,6 +108,7 @@ entries are refused. Hub data is not removed.
 
 ## Build
 
+The Windows build host needs Python 3.10+ (`python`), .NET 8 SDK and Node.js.
 Run `npm ci` in `packages/web-ui` on the **build host only**. From the repository root:
 
 ```powershell
@@ -88,6 +125,16 @@ uses the matching prebuilt UI for each tarball. For example:
 python3 scripts/package_portable.py dist/portable --archive tar.gz --web-dist dist/HyperADE-win-x64/web-dist
 python3 scripts/package_portable.py dist/commercial-portable --commercial --archive tar.gz --web-dist dist/HyperADE-win-x64-commercial-lite/web-dist
 ```
+
+Both packagers build `hyperade-node.pyz` and its `.sha256` sidecar inside
+`hub/hyperade_hub_gateway/` (Windows) or `packages/hub-gateway/hyperade_hub_gateway/`
+(portable). A source checkout uses its own builder first. A packaged Hub rejects
+missing, linked, oversized or mismatched files. The sidecar checks integrity, not origin.
+
+For an annotated `vX.Y.Z` tag, the workflow checks the tag against the checkout,
+builds the tag-specific module catalog, verifies the packages and checks the tag
+again before creating a **draft**. Review the artifacts and checksums before
+publishing manually. A manual rebuild must select the same tag, not a branch.
 
 ## Submission templates
 
@@ -129,9 +176,8 @@ Installers:
 
 ### Homebrew
 
-Render the [formula template](../packaging/homebrew/hyperade.rb.tmpl) as
-`Formula/hyperade.rb` in the tap. Replace `{{VERSION}}` with `X.Y.Z` (no leading
-`v`) and `{{SHA256}}` with the exact digest for
-`HyperADE-vX.Y.Z-commercial-portable.tar.gz` from that release, not the Standard
-archive. Run `brew test hyperade` before publishing the tap. A template is not a
-published formula.
+The workflow renders the [formula template](../packaging/homebrew/hyperade.rb.tmpl)
+as `hyperade.rb` using `X.Y.Z` (no leading `v`) and the SHA-256 of
+`HyperADE-vX.Y.Z-commercial-portable.tar.gz`, not the Standard archive.
+Publishing a tap is separate: review the generated formula, place it at
+`Formula/hyperade.rb` and run `brew test hyperade` before publication.

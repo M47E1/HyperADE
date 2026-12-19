@@ -41,7 +41,8 @@
   </picture>
 </p>
 <p align="center">
-  <sub><strong>Commander Workbench</strong> — Review unified or split Git diffs, leave inline comments and stage changes from the local desktop. Per-thread write leases guard against conflicting turns.</sub>
+  <sub><strong>Commander Workbench</strong> — Review Git diffs, leave inline comments and stage changes on the local desktop.<br/>
+  <strong>Simulated capability preview.</strong> This image will be replaced with a screenshot from a live end-to-end run.</sub>
 </p>
 
 ---
@@ -72,9 +73,9 @@
 - **No HyperADE cloud relay or retention.** The Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over your Tailscale network using a 1-RTT Ed25519 + X25519 handshake and directional HMAC-SHA256. Drop v2 streams between your devices without cloud storage. Pairing keys, configuration, and received files stay on your devices (`--data-dir` by default). The Hub stores tasks, quick clips and bounded SSE replay in [local state.db](packages/state-store/README.md).
 - **Your CLI, your provider.** HyperADE does not collect, retain, or upload product telemetry. Model calls go from your local CLI to your chosen provider under your account and that provider's ZDR policy. Optional integrations are separate: BYO STT sends audio to your chosen endpoint and Web Push uses your browser's push service.
 
-## v0.6.1 → v1.0.0 capability matrix
+## v1.0.0 capability matrix
 
-The table starts with v0.6.0 and groups features by development milestone, not release tag. The v0.8.0 and v0.9.0 features, including SQLite schema v15, are merged into `main` and listed under [Unreleased](CHANGELOG.md#unreleased). `v1.0.0` awaits final release approval.
+The table groups features by development milestone, not release tag. The [v1.0.0 candidate](CHANGELOG.md#unreleased) uses SQLite schema v15 and awaits manual publication. Only English (`en`) and Simplified Chinese (`zh-CN`) are maintained.
 
 | Version | Workflow | What you can do and where it stops |
 | --- | --- | --- |
@@ -93,13 +94,13 @@ The table starts with v0.6.0 and groups features by development milestone, not r
 | v0.7.0 | Desktop entry & modules | Windows Full/Lite installers; macOS and Linux desktop shortcuts open the browser. `quota-panel` and `bot-bridge` join the five original optional modules. |
 | v0.8.0 | Multi-agent rooms | A separate ledger tracks seats, tasks, messages and live output. Permission checks and a turn limit keep unattended work bounded. |
 | v0.8.0 | Room workflows | Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Use `divide` for implementation and review. In `independent`, ask without an `@` mention to collect blind answers before synthesis. |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | Five tools for questions and task updates, with a question budget and multi-hop wait-cycle detection. Connect over stdio with `hyperade mcp --room-token-file <file>` or `HYPERADE_ROOM_TOKEN`; this release candidate does not automatically inject per-turn tokens into third-party CLI subprocesses. |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | Five stdio-only tools with a question budget and wait-cycle detection. Use `hyperade mcp --room-token-file <file>` or `HYPERADE_ROOM_TOKEN`. HyperADE does not inject per-turn tokens into third-party CLI subprocesses. All five return objects in `structuredContent`; peers returns `{"peers": [...]}`. |
 | v0.8.0 | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
 | v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups loaded milestones into 5m windows and folds windows that ended more than 30m ago. |
 | v0.9.0 | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
 | v0.9.0 | LAN AEAD v2 | Direct LAN connections require AEAD v2 and `hyperade[crypto]` on both ends. RFC 8439 ChaCha20-Poly1305 encrypts Mesh request and response bodies. There is no fallback to v1 on LAN. |
 
-**Mixed versions: upgrade Node first, then Hub** when enabling `hyperade[crypto]`. An older Node may reject `/handshake/v2` with a status other than `404` or `405`, blocking the handshake. Even those two responses allow fallback only on a protected transport without mandatory encryption. See [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption).
+**Upgrading?** Stop the services and back up each **entire data directory** first. Never downgrade in place against a shared or migrated directory. Restore the matching backup to a separate location for rollback. [Upgrade Nodes before the Hub](docs/packaging.md#install-or-upgrade) in mixed deployments: older Nodes can block [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption) by rejecting `/handshake/v2` with a status other than `404` or `405`.
 
 **One-click Minimal mode:** In the standard build, switch from portraits to geometric badges in the top bar, next to EN/ZH. This changes the display, not which files ship.
 
@@ -136,7 +137,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 *Flags: `--standard`, `--commercial`, `--version <tag>`.*
 
-With Python 3.10+, run `hyperade desktop install` for a Linux menu entry or macOS `.command` script. `hyperade up --app` uses an app window when available, otherwise the browser. [User services are optional](docs/packaging.md#desktop-entry-and-optional-user-service). Native macOS/Linux shells and UI languages 3–6 are deferred; the UI supports English and Simplified Chinese.
+macOS and Linux ship the **CLI + PWA**. Use `hyperade desktop install` for a Linux menu entry or macOS `.command` launcher. `hyperade up --app` opens a browser app window when available. [User services are optional](docs/packaging.md#desktop-entry-and-optional-user-service). Native desktop shells are deferred to v1.1; community contributions are welcome.
 
 ### Option 2 — Windows one-line install or manual download
 
@@ -152,7 +153,7 @@ Install via PowerShell to `%LOCALAPPDATA%\HyperADE\app` (a fresh install default
 
 *Flags: `-Edition full|lite`, `-Commercial`, `-Commercial:$false`, `-Version <tag>`, `-InstallDir <path>`, `-SkipShortcut`.*
 
-Prefer manual download? [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) lists eight packages:
+For manual downloads, check the tag on [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest). The v1.0.0 build produces eight application packages, separate from the [module archives and catalog](modules/README.md):
 
 - **Windows Full and Lite Setup EXE (2):** Standard only. Run the installer directly; there is no `-commercial` Setup EXE.
 - **Windows Full and Lite portable ZIP (4):** Both come in standard and `-commercial` editions. Unzip the archive and run `HyperADEShell.exe`.
@@ -160,7 +161,7 @@ Prefer manual download? [GitHub Releases](https://github.com/M47E1/HyperADE/rele
 
 - **Auto-detect local CLIs:** HyperADE scans `PATH` and common install locations and probes real protocol handshakes; rescan anytime without restarting the Hub.
 - **Pair two computers without a terminal:** Connect both to the same tailnet and use the 6-digit pairing dialog in **Topology** (one code pairs both ways between compatible Hubs).
-- **Connect your phone:** Open **Local Setup** (`#theme`) → **Mobile QR Onboarding** (Cloudflare Tunnel + Access recommended for Wi-Fi/5G without replacing your phone's VPN, or Tailscale-only).
+- **Connect your phone:** On the local Hub, open **Settings → General & system** (`#settings/general`) → **Connect by QR code**. Choose Cloudflare Tunnel + Access or Tailscale-only.
 
 ### Option 3 — From source (Windows, macOS, Linux)
 
@@ -238,6 +239,8 @@ See [docs/packaging.md](docs/packaging.md) for all eight release packages, SHA-2
 
 Only the first tier reflects live CLI tests. Even there, capabilities vary: [Claude Code](packages/adapters/claude-code/README.md) does not expose interactive approval replies here. Verify custom ACP (`HYPERADE_ACP_CUSTOM`) separately.
 
+**CLI name conflicts:** `goose`, `auggie`, `cline` and `copilot` are now reserved built-in IDs. Rename any custom ACP entries using them **before upgrading**. Check the resolved executable and publisher on each Node. If another program uses the same name, select the intended CLI by absolute path and rescan. See the [expected commands](docs/packaging.md#cli-name-conflicts).
+
 | Second Look mode | What protects the workspace? |
 | --- | --- |
 | `enforced` | The target adapter explicitly enforces read-only execution, with permission bypass off. |
@@ -249,7 +252,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 ## Verification and measurements
 
-Run the [v0.6.1 smoke checklist](docs/smoke-checklist.md) on the candidate build. It does not verify the entire v1.0.0 scope. The initial Web UI gzip budget is warning-only before v1.0.0. Historical test and bundle results (`01f76bc`) and Mesh/Drop microbenchmarks (`184a09c`) are not measurements of this candidate. For fresh results, run `scripts/bench_baseline.py` on the final candidate from `main` and record the commit and environment.
+The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.0.0. The Web UI audit reports the initial gzip budget as a warning, not a release gate. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
 
 ## License & artwork notice
 

@@ -1911,7 +1911,7 @@ def main(argv=None) -> int:
     p_list.add_argument("--registry-url", default=None)
     p_ins = sub.add_parser("install", parents=[common])
     p_ins.add_argument("id")
-    p_ins.add_argument("--version", default=None, metavar="TAG", help="Release tag (e.g. v0.6.0; default: latest)")
+    p_ins.add_argument("--version", default=None, metavar="TAG", help="Release tag (e.g. v1.0.0; default: latest)")
     p_ins.add_argument("--module-version", default=None, metavar="VER", help="Expected module version")
     p_ins.add_argument("--trust", action="store_true")
     p_ins.add_argument("--accept-warnings", action="store_true")

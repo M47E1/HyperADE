@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import sys
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -39,13 +40,18 @@ class ReleaseMetadataTests(unittest.TestCase):
     def test_product_versions_match_without_changing_wire_versions(self):
         from hyperade_hub_gateway import __version__ as hub_version
         from hyperade_node_agent import __version__ as node_version
+        with patch.object(sys, "path", [str(ROOT / "packages/mcp-server"), *sys.path]):
+            import hyperade_mcp_server
+            from hyperade_mcp_server.server import SERVER_VERSION
 
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         version = re.search(r'^version = "([^"]+)"$', project, re.M)[1]
         shell = ROOT / "packages/desktop-shell-win"
         shell_version = ElementTree.parse(shell / "HyperADEShell.csproj").findtext("PropertyGroup/Version")
         identity = ElementTree.parse(shell / "app.manifest").find("{*}assemblyIdentity")
-        self.assertEqual({version, hub_version, node_version, shell_version}, {"0.5.0"})
+        self.assertEqual({version, hub_version, node_version, shell_version}, {"1.0.0"})
+        self.assertEqual(hyperade_mcp_server.__version__, "1.0.0")
+        self.assertEqual(SERVER_VERSION, "1.0.0")
         self.assertEqual(identity.get("version"), version + ".0")
 
     def test_windows_release_verifies_all_source_modules_and_notices(self):

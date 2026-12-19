@@ -6,7 +6,7 @@
       "name": "API Connector",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
-      "sha256": "059067be2cb5286f6856023b00051835289cdd789982a8f6d1616c5b2486800b",
+      "sha256": "c41c2942035cdaf5d0836cc35e643b29cf08f98bcd228b6e067b771b165bf686",
       "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
       "author": "HyperADE",
       "slots": [
@@ -18,7 +18,7 @@
       "name": "Bot Bridge",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-bot-bridge-0.1.0.tar.gz",
-      "sha256": "3af6e129c899cf1afccf9653875baf872a2764c3063bc4d80d0c4bea784a3e33",
+      "sha256": "d3f55cdd020fa273a699f7e5840df9666d34d84df959626ba384931eb178c11e",
       "description": "Opt-in Telegram and Feishu webhook bridge for status, pending decision metadata and one-time responses.",
       "author": "HyperADE",
       "slots": [
@@ -30,7 +30,7 @@
       "name": "Cloud VM Recipes",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-cloud-vm-recipes-0.1.0.tar.gz",
-      "sha256": "ca4170d20c8f07efa02c75991b77c3d9023eafb89863864109b980815fe59f31",
+      "sha256": "39f4b366ba6504c1d43e303d5dee7b82a927ed048651e9914a2c849447ccf68f",
       "description": "Local RunPod, Vast.ai and Lambda setup cards with a single-line worker.py command and invitation placeholders.",
       "author": "HyperADE",
       "slots": [
@@ -42,7 +42,7 @@
       "name": "Design Picker",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-design-picker-0.1.0.tar.gz",
-      "sha256": "3fec0e6ab23051aebc1c2b3d378c75817a9b74ca784261a9bd26b24d972f3d95",
+      "sha256": "e2399146b1b523097c5aa806f2c735d31126ff139d203384a06380f793b80787",
       "description": "Inspect one element with a browser bookmarklet and turn reviewed DOM and CSS captures into Commander prompts.",
       "author": "HyperADE",
       "slots": [
@@ -54,7 +54,7 @@
       "name": "Info Feed",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-info-feed-0.1.0.tar.gz",
-      "sha256": "a46c0b95a1ac10eaa86e5788331cbbda6f20d48a68a26fd690eb4e6be2b3d4c4",
+      "sha256": "54c96951b67aec4eae542206248e27765ce3950e4aba4d632fc0402cd04ac91a",
       "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
       "author": "HyperADE",
       "slots": [
@@ -66,7 +66,7 @@
       "name": "Issue Tracker",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-issue-tracker-0.1.0.tar.gz",
-      "sha256": "1a01ed55f5ee2c14555dba01b44499f30eb768c9ac36edf929acc341815a3ac7",
+      "sha256": "244f5dfe0f15edeaf4310b8b41fd83275cd2b525c24ba1636a8642819417452b",
       "description": "Pull issues from GitHub CLI, Linear, Jira or GitLab on demand and copy a suggested worktree plan to Commander.",
       "author": "HyperADE",
       "slots": [
@@ -78,7 +78,7 @@
       "name": "Local RAG",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-local-rag-0.1.0.tar.gz",
-      "sha256": "09108d961dfcfe28c1f1920039fa71d4006430a7287157a8bfb6ed1c288ab4b8",
+      "sha256": "709bb255afdeeba961b921329bdfd16c608d11a7561c9777b2003ad40d8f76f5",
       "description": "Search a local or self-hosted retrieval endpoint and expose @rag context snippets.",
       "author": "HyperADE",
       "slots": [
@@ -90,7 +90,7 @@
       "name": "Model Gateway",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-model-gateway-0.1.0.tar.gz",
-      "sha256": "67b7007cff773a0fef8a5aec9c3acbf90687d03e9faea5adc8e15d8abb334aec",
+      "sha256": "547c1f4d002491d5cb83b78bb0c6e6be850e2d49cd2b0f499880a469c6660777",
       "description": "Switch between your own public HTTPS providers for OpenAI-compatible models and chat, with per-channel keys and model aliases.",
       "author": "HyperADE",
       "slots": [
@@ -102,7 +102,7 @@
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
-      "sha256": "0e74686481669b6421737281102b25eda78636257c2a977126853bc7a31e8572",
+      "sha256": "837c0c6e7f92844dacf43713eb79ea53ef0754670255d5f71369eb31eea56a47",
       "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
       "author": "HyperADE",
       "slots": [
@@ -115,7 +115,7 @@
       "name": "Quota Panel",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-quota-panel-0.1.0.tar.gz",
-      "sha256": "f81db25264fe2809736da6bd9e9d8991b571c43c44dac6c37609af1c2bc08cfb",
+      "sha256": "16b13386f2047061bf2373f86d0878c62ec110af88938c266be6f1dfaded8289",
       "description": "Observed HyperADE turn counts, durations and success rates by engine and node, with manual reset reminders.",
       "author": "HyperADE",
       "slots": [
@@ -127,7 +127,7 @@
       "name": "Webhook Inbox",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-webhook-inbox-0.1.0.tar.gz",
-      "sha256": "89c1c06e6006bd9bac421d88bd2731abe58f6a62e1b1183918ab390eab70c386",
+      "sha256": "4ae332d5e04a53f04db59700e08e3334539442ec0659e1accb1d915050992cba",
       "description": "Inbound webhook inbox with HMAC-SHA256 verification, bounded in-memory ring buffer, and unread badges.",
       "author": "HyperADE",
       "slots": [

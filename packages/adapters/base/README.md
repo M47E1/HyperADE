@@ -1,4 +1,4 @@
-# HyperADE adapter base (Wave 2A)
+# HyperADE adapter base
 
 Python 3.10+ standard library only. Put this directory on `PYTHONPATH`; no
 installation or other repository packages are needed. This package supplies an

@@ -3,7 +3,7 @@ name: Release
 on:
   push:
     tags: ['v*']
-  # Recover the original v0.5.0 build without moving its annotated tag.
+  # For a manual rebuild select the annotated tag, not a branch.
   workflow_dispatch:
 
 permissions:
@@ -11,15 +11,28 @@ permissions:
 
 jobs:
   windows-portable:
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
     runs-on: windows-latest
     env:
-      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.5.0' || github.ref_name }}
+      RELEASE_TAG: ${{ github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'c09e590de8e90a038fce751a277fdc2c87009089' || '' }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Verify annotated tag, event and checkout identity
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($env:GITHUB_REF -cne "refs/tags/$tag" -or $tag -cnotmatch '\Av(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}\z') {
+            throw 'Select an annotated vX.Y.Z tag.'
+          }
+          $head = git rev-parse HEAD
+          $identity = git for-each-ref '--format=%(objecttype) %(tag) %(objectname) %(*objecttype) %(*objectname)' $env:GITHUB_REF
+          if ($LASTEXITCODE -or !$head -or !$identity -or $identity -cnotmatch "\Atag $([regex]::Escape($tag)) ([0-9a-f]{40}) commit $head\z") {
+            throw 'Expected an annotated tag with the same name pointing directly to HEAD.'
+          }
+          $tagObject = $Matches[1]
+          if ($env:GITHUB_SHA -cnotin @($head, $tagObject)) { throw 'Release event does not match checkout.' }
+          "TAG_OBJECT=$tagObject" >> $env:GITHUB_ENV
       - uses: actions/setup-python@v5
         with:
           python-version: '3.10'
@@ -31,6 +44,11 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Test Python suites and compliance
         run: python -B -X utf8 -S scripts/run_all_tests.py
+      - name: Validate and build the tag-pinned module catalog
+        run: |
+          python -B -S -X utf8 scripts/build_modules.py --check
+          if ($LASTEXITCODE) { throw 'Module validation failed.' }
+          python -B -S -X utf8 scripts/build_modules.py --tag $env:RELEASE_TAG
       - run: npm ci
         working-directory: packages/web-ui
       - name: Test Web UI and Drop client
@@ -70,7 +88,10 @@ jobs:
           )
           $lite = @('dist/HyperADE-win-x64', 'dist/HyperADE-win-x64-commercial-lite')
           $full = @('dist/HyperADE-win-x64-full', 'dist/HyperADE-win-x64-commercial-full')
-          $excluded = '^((nodes|notify|peers|workspaces|setup)\.json|\.hyperade-private|\.env(\..*)?|.*\.sqlite.*|state\.db.*)$|\.(token|key|pem|pfx|part)$'
+          $excluded = '^(tests|__pycache__|node_modules|data|web-ui|desktop-shell-win|ts|\.git|\.venv|\.ssh|\.gnupg|\.hyperade-private)$' +
+                      '|^(nodes|ssh-nodes|notify|peers|workspaces|setup|bridge|tracker|channels|secrets|automations-secrets|stt|auth|\.?credentials|oauth_creds)\.json$' +
+                      '|^(\.(claude|codex)(\.json)?|\.env(\..*)?|\.hyperade-drop-.*\.(part\.meta|tmp))$' +
+                      '|^state\.db|\.sqlite|\.(py[co]|token|key|pem|pfx|part|db(-wal|-shm)?)$'
           foreach ($package in $lite + $full) {
             $isLite = $package -in $lite
             if ($isLite) {
@@ -106,23 +127,41 @@ jobs:
               throw "Runtime data in Windows package: $package"
             }
             $hub = (Resolve-Path -LiteralPath "$package/hub").Path
+            $shell = (Resolve-Path -LiteralPath "$package/HyperADEShell.dll").Path
+            if ([Reflection.AssemblyName]::GetAssemblyName($shell).Version.ToString(3) -cne $env:RELEASE_TAG.Substring(1)) {
+              throw "Shell version mismatch: $package"
+            }
             if ($isLite) {
               if ((Test-Path "$package/python") -or (Test-Path "$package/coreclr.dll")) { throw 'Unexpected Lite runtime.' }
-              python -I -S -B -c 'import sys; sys.path[:0] = sys.argv[1:]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_mcp_server, hyperade_adapter_codex' $hub (Join-Path $hub 'adapters.zip')
+              $python = 'python'
+              $paths = @($hub, (Join-Path $hub 'adapters.zip'))
             } else {
               if (!(Test-Path "$package/coreclr.dll" -PathType Leaf) -or
                   !(Test-Path "$package/python/LICENSE.txt" -PathType Leaf)) { throw 'Missing Full runtime or Python license.' }
-              & "$package/python/python.exe" -I -S -B -c 'import sys; assert sys.version_info[:3] == (3,12,10); sys.path[:0] = [sys.argv[1]]; import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater, hyperade_ephemeral_worker, hyperade_mcp_server' $hub
+              $python = "$package/python/python.exe"
+              $paths = @($hub)
             }
+            $smoke = @'
+          import sys
+          version, *paths = sys.argv[1:]
+          if len(paths) == 1:
+              assert sys.version_info[:3] == (3, 12, 10)
+          sys.path[:0] = paths
+          import hyperade_hub_gateway.__main__, hyperade_ops_dx.launcher, hyperade_ops_dx.updater
+          import hyperade_ephemeral_worker, hyperade_adapter_codex, hyperade_node_agent, hyperade_mcp_server
+          from hyperade_hub_gateway import ssh_nodes
+          assert hyperade_hub_gateway.__version__ == hyperade_node_agent.__version__ == version
+          assert hyperade_mcp_server.__version__ == hyperade_mcp_server.server.SERVER_VERSION == version
+          ssh_nodes._build()
+          '@
+            & $python -I -S -B -c $smoke $env:RELEASE_TAG.Substring(1) @paths
             if ($LASTEXITCODE) { throw "Backend import smoke failed: $package" }
           }
       - name: Build Windows installers and verify release assets
         shell: pwsh
         run: |
           $tag = $env:RELEASE_TAG
-          if ($tag -cnotmatch '\Av[A-Za-z0-9._+-]+\z' -or $tag.EndsWith('.')) { throw 'Invalid release tag.' }
           $version = $tag.Substring(1)
-          $stable = [regex]::Match($version, '\A(?<core>(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z')
           $iscc = (Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
           if (!$iscc) {
             $iscc = @(
@@ -133,17 +172,6 @@ jobs:
           if (!$iscc) { throw 'Inno Setup ISCC.exe is missing from the runner.' }
 
           $installers = foreach ($variant in 'Full', 'Lite') {
-            $package = if ($variant -eq 'Full') { 'dist/HyperADE-win-x64-full' } else { 'dist/HyperADE-win-x64' }
-            if ($stable.Success) {
-              # An updater-visible release must not install binaries that still report the previous version.
-              $shell = (Resolve-Path -LiteralPath "$package/HyperADEShell.dll").Path
-              $hub = (Resolve-Path -LiteralPath "$package/hub").Path
-              $shellVersion = [Reflection.AssemblyName]::GetAssemblyName($shell).Version.ToString(3)
-              $hubVersion = python -I -S -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import hyperade_hub_gateway as hub; print(hub.__version__)' $hub
-              if ($LASTEXITCODE -ne 0 -or $shellVersion -cne $stable.Groups['core'].Value -or $hubVersion -cne $version) {
-                throw "$variant package versions do not match ${tag}: shell=$shellVersion hub=$hubVersion"
-              }
-            }
             & $iscc "/DVariant=$variant" "/DAppVersion=$version" scripts/installer.iss | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "$variant installer compilation failed." }
             $name = "HyperADE-$version-win-x64-$variant-Setup.exe"
@@ -163,7 +191,7 @@ jobs:
             $name = "HyperADE-$tag-win-x64-$kind.zip"
             $folder = if ($kind -eq 'lite') { 'dist/HyperADE-win-x64' } else { "dist/HyperADE-win-x64-$kind" }
             Compress-Archive -LiteralPath $folder -DestinationPath $name -CompressionLevel Optimal
-            if ($kind -like '*lite' -and (Get-Item -LiteralPath $name).Length -ge 2MB) { throw "Oversized Lite ZIP: $name" }
+            if ($kind -like '*lite' -and (Get-Item -LiteralPath $name).Length -ge 2621440) { throw "Oversized Lite ZIP: $name" }
             $name
           }
           foreach ($kind in 'portable', 'commercial-portable') {
@@ -171,20 +199,28 @@ jobs:
             Copy-Item -LiteralPath "dist/$kind/HyperADE-portable.tar.gz" -Destination $name
             $archives += $name
           }
-          foreach ($name in $archives) {
-            $entries = tar -tf $name
-            if ($LASTEXITCODE -or !($entries -match '(^|[\\/])web-dist[\\/]index\.html$')) { throw "Invalid archive: $name" }
-            $sprites = @($entries -match '(^|[\\/])theme[\\/]sprites[\\/].*\.webp$')
-            $count = if ($name -like "HyperADE-$tag-*commercial-*") { 0 } else { 28 }
-            if ($sprites.Count -ne $count) { throw "Expected $count sprites in $name" }
+          # Verify all six bundles (including hyperade-node.pyz + .sha256 and
+          # Hub/Node/MCP versions), 11 module archives, licenses and registry.json.
+          python -B -S -X utf8 scripts/verify_release.py $tag @archives
+          if ($LASTEXITCODE) { throw 'Release archive verification failed.' }
+          $catalog = Get-ChildItem -LiteralPath dist/modules -File | Sort-Object Name
+          $catalog | Copy-Item -Destination .
+          $portable = "HyperADE-$tag-commercial-portable.tar.gz"
+          $sha = (Get-FileHash -LiteralPath $portable -Algorithm SHA256).Hash.ToLowerInvariant()
+          $template = Get-Content -LiteralPath packaging/homebrew/hyperade.rb.tmpl -Raw
+          $formula = $template.Replace('{{VERSION}}', $version).Replace('{{SHA256}}', $sha)
+          if ($formula.Contains('{{') -or !$formula.Contains("/download/$tag/$portable") -or !$formula.Contains($sha)) {
+            throw 'Invalid Commercial Homebrew formula.'
           }
-          $assets = $archives + $installers
+          [IO.File]::WriteAllText((Join-Path $PWD 'hyperade.rb'), $formula)
+          $assets = $archives + $installers + $catalog.Name + 'hyperade.rb'
+          if ($assets.Count -ne 21) { throw 'Unexpected release asset count.' }
           $sums = foreach ($asset in $assets) {
             $hash = (Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $asset"
           }
           $sums | Set-Content -LiteralPath SHA256SUMS.txt -Encoding ascii
-      - name: Verify all eight checksums and publish
+      - name: Verify checksums and tag again, then create a draft for manual publication
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -200,6 +236,8 @@ jobs:
             "HyperADE-$tag-commercial-portable.tar.gz"
             "HyperADE-$version-win-x64-Full-Setup.exe"
             "HyperADE-$version-win-x64-Lite-Setup.exe"
+            (Get-ChildItem -LiteralPath dist/modules -File | Sort-Object Name).Name
+            'hyperade.rb'
           )
           $expected = foreach ($asset in $assets) {
             "$((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash.ToLowerInvariant())  $asset"
@@ -207,11 +245,9 @@ jobs:
           if (((Get-Content -LiteralPath SHA256SUMS.txt) -join "`n") -cne ($expected -join "`n")) {
             throw 'Release assets no longer match SHA256SUMS.txt.'
           }
-          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
-            $tagObject = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha
-            if ($LASTEXITCODE -ne 0 -or $tagObject -cne 'a3532af39df3b96be82db313ebf6d1b6388ebd5c') {
-              throw 'Original v0.5.0 tag missing or changed.'
-            }
+          $tagObject = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha
+          if ($LASTEXITCODE -ne 0 -or !$tagObject -or $tagObject -cne $env:TAG_OBJECT) {
+            throw 'Annotated tag missing or changed during build.'
           }
-          gh release create $tag --verify-tag --generate-notes @assets SHA256SUMS.txt
+          gh release create $tag --draft --verify-tag --generate-notes @assets SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw 'GitHub Release upload failed.' }

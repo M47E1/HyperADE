@@ -161,8 +161,12 @@ class DemoModulesCatalogTests(unittest.TestCase):
                 archive_name = f"hyperade-mod-{entry['id']}-{entry['version']}.tar.gz"
                 dest = extract_root / entry["id"]
                 dest.mkdir()
-                safe_extract((out1 / archive_name).read_bytes(), archive_name, dest, ext_id=entry["id"])
+                payload = (out1 / archive_name).read_bytes()
+                self.assertEqual(hashlib.sha256(payload).hexdigest(), entry["sha256"])
+                self.assertEqual(entry["url"], f"{RELEASES}/latest/download/{archive_name}")
+                safe_extract(payload, archive_name, dest, ext_id=entry["id"])
                 self.assertTrue((dest / "extension.json").is_file())
+                self.assertEqual((dest / "LICENSE").read_bytes(), (ROOT / "LICENSE").read_bytes().replace(b"\r\n", b"\n"))
 
     def test_package_portable_excludes_modules(self):
         packager = _load_script("_test_package_portable", ROOT / "scripts/package_portable.py")
@@ -546,7 +550,7 @@ class DemoModulesCatalogTests(unittest.TestCase):
             )
             return d
 
-        for bad_name in ("peers.json", "workspaces.json", "partial.part"):
+        for bad_name in ("peers.json", "workspaces.json", "partial.part", "License"):
             with TemporaryDirectory() as tmp:
                 mods = Path(tmp) / "modules"
                 d = _make_base(mods)

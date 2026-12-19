@@ -1,4 +1,4 @@
-# HyperADE Node Agent v0.5.0
+# HyperADE Node Agent v1.0.0
 
 Python 3.10+, no install step. From the repository root, use the shared
 launcher and test runner; neither needs a manual `PYTHONPATH`:
@@ -36,7 +36,14 @@ python -B scripts/hyperade.py node --node-id desk --host 192.168.1.25 --allow-ci
 ```
 
 The Hub must separately opt in with `hub.lan_pair_cidrs`. Direct HTTP does not
-provide transport encryption.
+provide transport encryption. Direct LAN sessions require Mesh AEAD v2 with
+`hyperade[crypto]` on both ends; they cannot fall back to v1.
+
+Before upgrading, stop the services and back up the full Node and Hub data
+directories. In mixed deployments **upgrade Nodes before the Hub**. Never
+downgrade in place on a shared or migrated directory. For rollback, restore
+the matching backup separately. Check [CLI name conflicts](../../docs/packaging.md#cli-name-conflicts)
+on each Node before enabling `goose`, `auggie`, `cline` or `copilot`.
 
 Use a private, trusted local state directory (`--data-dir`) per process/node.
 Incoming files go to `<data-dir>/drop` (created if missing when Drop is enabled).
@@ -66,8 +73,8 @@ All endpoints are under `/node/v1`. Within the allowlist, public `GET /health`
 returns only `ok`, `node_id`, `name`, `protocol_version` and `version`.
 POST `/pair` takes `{"code":"123456","peer":{"id":...,"name":...,
 "public_key":...,"tailscale_ip":...,"port":...}}`. Outside loopback, the
-descriptor address must match the socket peer. Wave 1 requires a Tailscale
-address in the descriptor even when testing over loopback. POST
+descriptor address must match the socket peer. Use a Tailscale address
+unless both sides explicitly opt into LAN pairing. POST
 `/handshake` takes `asdict(ClientHandshake.hello)` and returns the fields
 of `ServerHello`. For bidirectional access, pair both nodes.
 

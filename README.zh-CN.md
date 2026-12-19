@@ -41,7 +41,8 @@
   </picture>
 </p>
 <p align="center">
-  <sub><strong>Commander 指挥台</strong> — 在统一或并排视图审阅 Git 差异、添加行内评论，在本机桌面暂存改动。每个会话用独立写租约防止并发冲突。</sub>
+  <sub><strong>Commander 指挥台</strong> — 在本机桌面审阅 Git 差异、添加行内评论并暂存改动。<br/>
+  <strong>当前图片为模拟能力预览</strong>，待真实端到端（E2E）运行后替换为实测截图。</sub>
 </p>
 
 ---
@@ -72,9 +73,9 @@
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）。Hub 将任务、快捷剪贴和有界 SSE 回放保存在[本机 state.db](packages/state-store/README.md)。
 - **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成另计：BYO STT 将音频发往你指定的服务，Web Push 经浏览器的推送服务送达。
 
-## v0.6.1 → v1.0.0 能力矩阵
+## v1.0.0 能力矩阵
 
-下表从 v0.6.0 基础能力列起，版本号表示开发里程碑，不代表已发布标签。v0.8.0 和 v0.9.0 的功能及本机 SQLite 数据库的 v15 迁移已合入 `main`，列于 [Unreleased](CHANGELOG.md#unreleased)。`v1.0.0` 仍待最终审批发布。
+下表按开发里程碑分组，版本号不代表已发布标签。[v1.0.0 候选版](CHANGELOG.md#unreleased) 使用 SQLite 架构 v15，仍待人工确认发布。界面仅维护简体中文（`zh-CN`）和英语（`en`）。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
@@ -93,13 +94,13 @@
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
 | v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。 |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具支持席位互问和任务回写，限制提问次数并检测多跳循环等待。当前需通过 `hyperade mcp --room-token-file <file>` 或 `HYPERADE_ROOM_TOKEN` 经 stdio 接入，尚未向第三方 CLI 子进程自动注入每轮令牌。 |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。通过 `hyperade mcp --room-token-file <file>` 或 `HYPERADE_ROOM_TOKEN` 接入，不会向第三方 CLI 子进程自动注入每轮令牌。5 个工具的 `structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。 |
 | v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
 | v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
 | v0.9.0 | LAN AEAD v2 | 局域网直连必须使用 AEAD v2，两端都需启用 `hyperade[crypto]`。Mesh 请求和响应的消息体使用 RFC 8439 ChaCha20-Poly1305 加密，局域网直连不允许回退到 v1。 |
 
-**混部升级：启用 `hyperade[crypto]` 时请先升级 Node，再升级 Hub。** 旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。即便收到这两种状态，也仅在传输受保护且未强制加密时允许回退。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
+**升级前请停服，完整备份每个数据目录。** 禁止在共用或已迁移的数据目录上原地降级；回滚时将对应旧版本的备份恢复到独立目录。混部时[先升级 Node，再升级 Hub](docs/packaging.md#install-or-upgrade)。旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
 
 **一键极简模式：** 标准版顶栏的 EN/ZH 开关旁可将立绘切换为几何纹章。此操作只改变显示，不会从安装包移除立绘。
 
@@ -136,7 +137,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 *支持参数：`--standard`、`--commercial`、`--version <tag>`。*
 
-有 Python 3.10+ 即可用 `hyperade desktop install` 创建 Linux 菜单入口或 macOS `.command` 脚本。`hyperade up --app` 优先使用应用窗口，不可用时回退到浏览器。[用户服务可选](docs/packaging.md#desktop-entry-and-optional-user-service)。macOS / Linux 原生壳与第 3–6 种界面语言暂缓至后续版本；目前界面支持英语和简体中文。
+macOS 和 Linux 当前提供 **CLI + PWA**。用 `hyperade desktop install` 创建 Linux 菜单入口或 macOS `.command` 启动脚本。`hyperade up --app` 优先使用浏览器应用窗口。[用户服务可选](docs/packaging.md#desktop-entry-and-optional-user-service)。这两个平台的原生桌面壳推迟到 v1.1，欢迎社区贡献。
 
 ### 方式二：Windows 一键安装或手动下载
 
@@ -152,7 +153,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 *支持参数：`-Edition full|lite`、`-Commercial`、`-Commercial:$false`、`-Version <tag>`、`-InstallDir <目录>`、`-SkipShortcut`。*
 
-也可从 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 手动下载，官方共提供 8 份安装产物：
+手动下载时请核对 [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest) 的版本标签。v1.0.0 构建生成 8 份应用安装包，另有[独立模块归档和目录](modules/README.md)：
 
 - **Windows Full / Lite Setup EXE（2 份）：** 仅提供标准版。直接运行安装程序，没有 `-commercial` Setup EXE。
 - **Windows Full / Lite 便携 ZIP（4 份）：** Full 和 Lite 均提供标准版及 `-commercial` 版。解压后运行 `HyperADEShell.exe`。
@@ -160,7 +161,7 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 
 - **自动探测本地 CLI：** 启动后自动扫描 `PATH` 及常见目录并做真实协议握手；安装或登录新 CLI 后无需重启即可重新检测。
 - **两台电脑零命令行配对：** 接入同一 Tailscale 私网，在**多机拓扑图**用 6 位单次配对码即可双向互通。
-- **手机扫码接入：** 在**本机接入与系统配置**（`#theme`）点**手机扫码接入**（推荐 Cloudflare Tunnel + Access，手机 5G/Wi-Fi 免切 VPN 直连；也支持 Tailscale 纯内网）。
+- **手机扫码接入：** 在本机 Hub 的**设置 → 常规与系统**（`#settings/general`）点**手机扫码接入**，选择 Cloudflare Tunnel + Access 或 Tailscale 纯内网。
 
 ### 方式三：从源码启动（Windows、macOS、Linux）
 
@@ -235,6 +236,8 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 只有第一档代表真实 CLI 联调，不等于全部能力可用。例如 [Claude Code](packages/adapters/claude-code/README.md) 当前不支持在此逐条答复交互审批。自定义 ACP（`HYPERADE_ACP_CUSTOM`）需单独验证。
 
+**注意 CLI 同名冲突：** `goose`、`auggie`、`cline` 和 `copilot` 已是内置保留 ID，**升级前**请先给同名的自定义 ACP 项改名。启用预设前，在每台 Node 上核对可执行文件路径和发布方；遇到重名时，指定目标 CLI 的绝对路径并重新检测。详见[预设命令](docs/packaging.md#cli-name-conflicts)。
+
 | Second Look 模式 | 工作区受到什么保护？ |
 | --- | --- |
 | `enforced` | 目标适配器明确强制只读，且未启用跳过权限检查。 |
@@ -246,7 +249,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-候选构建需按 [v0.6.1 真机烟雾清单](docs/smoke-checklist.md)逐项验证，该清单不覆盖 v1.0.0 的全部范围。Web UI 首屏 gzip 预算在 v1.0.0 前仅告警。历史测试与体积记录（`01f76bc`）及 Mesh / Drop 微基准（`184a09c`）不是本次候选构建的实测值。如需新数据，请在 `main` 的最终候选构建上运行 `scripts/bench_baseline.py` 实测，并记录提交和环境。
+[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.0 的部分能力。Web UI 审计对首屏 gzip 预算仅告警，不作为发布门槛。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
 
 ## 开源许可与可选立绘说明
 

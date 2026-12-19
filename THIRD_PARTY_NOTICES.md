@@ -2,14 +2,47 @@
 
 HyperADE source code is licensed under the [project MIT license](LICENSE). Third-party components and optional artwork below retain their own terms. When redistributing a build, keep the notices for the dependency versions and assets actually shipped, including applicable transitive notices.
 
+Windows Setup installs `THIRD_PARTY_NOTICES.md` and `LICENSE` next to `HyperADEShell.exe` in the application directory. Windows ZIPs include them in the top-level application folder. In macOS/Linux portable archives they sit at the archive root next to `hyperade.py`. These paths apply to both Standard and Commercial builds where available.
+
 | Component | Where it is used | License / terms |
 | --- | --- | --- |
-| Preact | Web UI runtime | [MIT — Preact contributors](https://github.com/preactjs/preact/blob/main/LICENSE) |
+| Preact 10.29.8 | Web UI runtime, [locked version](packages/web-ui/package-lock.json) | [MIT — Jason Miller](#preact-10298) |
+| `cryptography` (optional) | `hyperade[crypto]`: accelerated Ed25519, Mesh AEAD v2 and Web Push | [Apache-2.0 OR BSD-3-Clause](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE) |
 | Vite | Web UI development and build | [MIT — Vite contributors](https://github.com/vitejs/vite/blob/main/LICENSE) |
 | TypeScript | Web UI type-checking | [Apache-2.0 — Microsoft Corporation](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) |
 | `Microsoft.Web.WebView2` SDK 1.0.4258.31 | Windows desktop shell | [Microsoft WebView2 SDK License — Microsoft Corporation](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4258.31/License) |
 | Simple Icons-style / custom geometric inline SVGs | [Web UI icons](packages/web-ui/src/icons.tsx) | [Project MIT](LICENSE); the style description does not imply a Simple Icons package dependency or grant trademark rights. |
 | Optional AI-chan sprite pack (28 `.webp` files) | [`packages/web-ui/public/theme/sprites/`](packages/web-ui/public/theme/sprites/LICENSE.md) | **Excluded from MIT — Non-commercial only.** Sheet completions by [`lmy414/ai-chan-sheets`](https://github.com/lmy414/ai-chan-sheets) under [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/); original character art by **ZipZipPipe（胖次狐）** and **上善无形** (DeepSeek base character). |
+
+## Preact 10.29.8
+
+```text
+MIT License
+
+Copyright (c) 2015-present Jason Miller
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## Optional Python dependency: cryptography
+
+The core and bundled SSH Node Agent do not include `cryptography`. The optional extra installs `cryptography>=42,<45` separately. Copyright (c) Individual contributors. The project offers a choice of the [Apache License 2.0](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.APACHE) or the [3-clause BSD license](https://github.com/pyca/cryptography/blob/44.0.3/LICENSE.BSD). If redistributing a wheel, retain the notices for that exact version and any bundled libraries, including OpenSSL where applicable.
 
 ## Optional sprite pack — non-commercial artwork exclusion
 

@@ -1,6 +1,7 @@
 """Owner-managed SSH hosts. OpenSSH owns credentials; the Hub owns both SSH processes."""
 
 import hashlib
+import hmac
 import http.client
 import importlib.util
 import os
@@ -21,6 +22,7 @@ from time import monotonic
 from hyperade_adapter_base import AdapterError
 from hyperade_adapter_base.discovery import find_cli
 from hyperade_adapter_base.process import start_process_group, terminate_process
+from hyperade_drop.fs import Directory
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_mesh_auth import format_public_key, parse_public_key
 from hyperade_ops_dx.export_thread import _redact
@@ -37,6 +39,8 @@ _HOST = re.compile(r"[A-Za-z0-9._:@\[\]-]{1,253}")
 _USER = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _REG_ID = re.compile(r"[0-9a-f]{16,64}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_PYZ_NAME = "hyperade-node.pyz"
+_MAX_PYZ_BYTES = 8 << 20
 _INPUT_FIELDS = {"id", "host", "port", "user", "name"}
 _STORED_FIELDS = _INPUT_FIELDS | {"registration_id", "pending_removal", "last_good_pyz_sha256"}
 _LOOPBACK = "127.0.0.1"
@@ -358,20 +362,48 @@ finally:
 """
 
 
+def _load_prebuilt(package):
+    def read(folder, name, limit):
+        # Directory.open_read pins a single-link regular file without following links.
+        with folder.open_read(name) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= limit:
+                raise ValueError
+            data = stream.read(size + 1)
+            if len(data) != size:
+                raise ValueError
+            return data
+
+    try:
+        with Directory(package) as folder:
+            checksum = read(folder, _PYZ_NAME + ".sha256", 66)
+            data = read(folder, _PYZ_NAME, _MAX_PYZ_BYTES)
+    except (OSError, ValueError):
+        raise AdapterError(503, "ssh_builder_unavailable",
+                           "Missing or unsafe prebuilt SSH node archive or checksum") from None
+    digest = hashlib.sha256(data).hexdigest()
+    if (not re.fullmatch(rb"[0-9a-f]{64}(?:\r?\n)?", checksum)
+            or not hmac.compare_digest(checksum[:64], digest.encode("ascii"))):
+        raise AdapterError(503, "ssh_checksum_mismatch", "Invalid SHA-256 for prebuilt SSH node archive")
+    return data, digest
+
+
 @cache
-def _build():
-    # Source checkout only: do not search the working directory or import a
-    # similarly named script from PATH in a packaged Hub.
-    package = Path(__file__).resolve().parent
-    if package.parent.name != "hub-gateway" or package.parents[1].name != "packages":
-        raise _error("ssh_builder_unavailable", 503)
-    script = package.parents[2] / "scripts" / "build_node_pyz.py"
-    if not script.is_file() or script.resolve() != script:
-        raise _error("ssh_builder_unavailable", 503)
+def _build_source(script):
     spec = importlib.util.spec_from_file_location("build_node_pyz", script)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.build_node_pyz_bytes()
+
+
+def _build():
+    # Never look up a builder via the working directory or PATH.
+    package = Path(__file__).resolve().parent
+    if package.parent.name == "hub-gateway" and package.parents[1].name == "packages":
+        script = package.parents[2] / "scripts" / "build_node_pyz.py"
+        if script.is_file() and script.resolve() == script:
+            return _build_source(script)
+    return _load_prebuilt(package)
 
 
 def _valid_user(value):

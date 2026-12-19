@@ -65,7 +65,7 @@ def install(root, wrapper):
     if tag is None:
         tag = json.loads(download("https://api.github.com/repos/M47E1/HyperADE/releases/latest"))["tag_name"]
     if not re.fullmatch(r"v[A-Za-z0-9._+-]+", tag) or tag.endswith("."):
-        sys.exit("Expected a release tag such as v0.5.0.")
+        sys.exit("Expected a release tag such as v1.0.0.")
     name = f"HyperADE-{tag}-{'commercial-' if commercial else ''}portable.tar.gz"
     base = f"https://github.com/M47E1/HyperADE/releases/download/{tag}/"
 

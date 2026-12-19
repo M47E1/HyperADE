@@ -1,8 +1,10 @@
-# HyperADE
+# HyperADE 1.0.0
 
 > Local-first war room and multi-device command deck for existing AI coding CLIs (Codex, Claude Code, `agy-acp`, Universal ACP, Pi RPC, DSH). Pure Python 3.10+ stdlib (`dependencies = []`), zero telemetry, zero Docker, zero Electron, and Extension API v1.2.
 
 Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over Tailscale via 1-RTT Ed25519/X25519 and directional HMAC-SHA256. Official demo modules live under `modules/`, are not bundled into the core portable archive or installer, and are installed on demand with SHA-256 verification and explicit owner trust.
+
+Windows has a native shell. macOS/Linux ship the CLI + PWA; native shells are deferred to v1.1 and open to community contributions. Only `zh-CN` and `en` are maintained. Before upgrading, stop services, back up complete data directories and upgrade Nodes before the Hub. Never downgrade in place on a shared data directory.
 
 ## Core Docs
 
@@ -15,13 +17,19 @@ Hub binds to `127.0.0.1:18089` by default. Paired nodes communicate over Tailsca
 
 ## Extensions & Modules
 
-- [Official Modules Overview](modules/README.md): Zero-dep/zero-build on-demand modules (`local-rag`, `info-feed`, `openai-compute`, `webhook-inbox`, `api-connector`) and packaging workflow.
+- [Official Modules Overview](modules/README.md): 11 zero-dependency, zero-build modules, their grants and packaging workflow.
 - [Official Modules Registry](modules/registry.json): Machine-readable `schema: 1` module catalog with SHA-256 digests (`hyperade ext install <id>`).
   - [`local-rag`](modules/local-rag/AGENT_SETUP.md): `nav_tab`, trigger `@rag` (local retrieval search).
   - [`info-feed`](modules/info-feed/AGENT_SETUP.md): `nav_tab` with unread `badge` (RSS/Atom/JSON Feed).
   - [`openai-compute`](modules/openai-compute/AGENT_SETUP.md): `fleet_compute_card`, `topology_node_card` (OpenAI-compatible `/models` probe).
   - [`webhook-inbox`](modules/webhook-inbox/AGENT_SETUP.md): `nav_tab` with unread `badge`, `topology_header_widget` (HMAC-SHA256 webhook inbox).
   - [`api-connector`](modules/api-connector/AGENT_SETUP.md): `nav_tab` (safe GET/POST REST starter).
+  - [`quota-panel`](modules/quota-panel/AGENT_SETUP.md): observed usage and reminders.
+  - [`bot-bridge`](modules/bot-bridge/AGENT_SETUP.md): opt-in Telegram and Feishu bridge.
+  - [`design-picker`](modules/design-picker/AGENT_SETUP.md): reviewed DOM/CSS captures.
+  - [`issue-tracker`](modules/issue-tracker/AGENT_SETUP.md): manual issue pulls and task previews.
+  - [`cloud-vm-recipes`](modules/cloud-vm-recipes/AGENT_SETUP.md): offline worker setup cards.
+  - [`model-gateway`](modules/model-gateway/README.md): opt-in forwarding with plaintext provider keys in private extension data.
 - [Deterministic Module Packager](scripts/build_modules.py): Stdlib packager generating deterministic `hyperade-mod-<id>-<version>.tar.gz` archives and `registry.json` (`--check` supported).
 - [Sample Extension](examples/sample-extension/README.md): Minimal reference extension (`examples/sample-extension/hello-warroom/`).
 - [Extension Protocol](packages/protocol/hyperade_protocol/extensions.py): Manifest, slot, `config_schema`, `context_provider`, and telemetry validators.
@@ -46,7 +54,8 @@ Run from a source checkout via [scripts/hyperade.py](scripts/hyperade.py) (or th
 - `demo`: Launch the Hub in simulated demo mode (extensions disabled).
 - `doctor`: Run environment and preflight diagnostics.
 - `ext`: Extension CLI for listing, installing, scaffolding, checking, and managing modules (`list`, `install <id>`, `init <id> --template {rag,feed,compute,api}`, `check <dir>`, `enable`, `disable`, `remove`).
-- `mcp`: v0.6.0 MCP server entrypoint (routed through `scripts/hyperade.py` once wired).
+- `mcp`: [MCP server](packages/mcp-server/README.md), stdio by default. Room tools require stdio and a seat token, not automatically injected into third-party CLIs. All five return objects in `structuredContent`; peers returns `{"peers": [...]}`.
+- `desktop`: install or remove a Linux or macOS launcher and optional user service.
 
 ## Key Scripts & Verification
 

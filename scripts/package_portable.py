@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import stat
 import sys
@@ -122,12 +123,15 @@ def _excluded(name):
     name = name.rstrip(" .").casefold()
     return (name in _SKIP
             or name.startswith((".env.", "state.db")) or ".sqlite" in name
+            or (name.startswith(".hyperade-drop-") and name.endswith((".part.meta", ".tmp")))
             or name.endswith((".pyc", ".pyo", ".token", ".key", ".pem", ".pfx", ".part", ".db", ".db-wal", ".db-shm")))
 
 
 def _tree(root, *, commercial=False, prefix=Path()):
     for child in sorted((root / prefix).iterdir()):
         relative = prefix / child.name
+        if child.name.casefold() in {"hyperade-node.pyz", "hyperade-node.pyz.sha256"}:
+            continue  # Never copy a stale build into the bundle.
         if _excluded(child.name) or (commercial and tuple(p.casefold() for p in relative.parts[-2:]) == ("theme", "sprites")):
             continue
         info = _entry(child)
@@ -247,13 +251,15 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
             files[rel] = repo / rel
     if dist is not None:
         files.update((Path("web-dist") / rel, src) for rel, src in _tree(dist, commercial=commercial))
+    hub = Path("packages/hub-gateway/hyperade_hub_gateway")
+    needs_node = (hub / "ssh_nodes.py") in files
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         source = repo / name
         try:
             info = _entry(source)
         except FileNotFoundError:
-            if name == "LICENSE":
-                raise ValueError("The repository LICENSE is required for a portable bundle") from None
+            if name == "LICENSE" or needs_node:
+                raise ValueError(f"The repository {name} is required for a portable bundle") from None
             continue
         if not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Expected a regular distribution file: {source}")
@@ -263,6 +269,11 @@ def build_portable(repo_root, output_dir, *, web_dist=None, commercial=False,
         Path("hyperade.cmd"): _CMD.replace("\n", "\r\n").encode("ascii"),
         Path("hyperade"): _SH.encode("ascii"),
     }
+    if needs_node:
+        builder = runpy.run_path(str(_ROOT / "scripts/build_node_pyz.py"))
+        data, digest = builder["build_node_pyz_bytes"](repo)
+        builtins[hub / "hyperade-node.pyz"] = data
+        builtins[hub / "hyperade-node.pyz.sha256"] = (digest + "\n").encode("ascii")
     if output_info is None:
         output.mkdir(mode=0o700)
     rows = []

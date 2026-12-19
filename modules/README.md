@@ -24,6 +24,8 @@ See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the co
 
 Each module ships `extension.json`, `backend.py`, `ui/index.js`, `ui/style.css`, `README.md`, and `AGENT_SETUP.md`. None of the modules make outbound network requests on import or startup.
 
+Release archives also include the repository's MIT license as `<id>/LICENSE`. The extracted directory hash includes that file, so it differs from the source directory hash. In particular, the source pins for `quota-panel` and `bot-bridge` do not grant privileges to these packaged trees. An ordinary trust confirmation does not grant those capabilities either.
+
 Quota Panel and Bot Bridge require a Hub with the matching capability grants. Schema 1 uses a bracketed declaration at the start of `permissions_note`; the Hub also checks the module ID, target and active registration. Their tabs manage list-valued settings under their own private `ext-data/<id>` directories, not the generic scalar settings form. Only Bot Bridge has a provider-authenticated inbound route. Webhook Inbox still requires Hub authentication.
 
 Model Gateway needs no capability grant. It requires a Hub that supplies the trusted `direct_loopback_owner` request flag; older hosts fail closed. Configure channels and keys in its tab, not in the scalar settings form.
@@ -37,7 +39,7 @@ Use `scripts/build_modules.py` to validate every module subdirectory and build d
 python -B -S -X utf8 scripts/build_modules.py --check
 
 # Build archives and registry.json for a release tag (defaults to latest release URL)
-python -B -S -X utf8 scripts/build_modules.py --tag v0.6.0 --out-dir dist/modules --registry-out dist/modules/registry.json
+python -B -S -X utf8 scripts/build_modules.py --tag v1.0.0 --out-dir dist/modules --registry-out dist/modules/registry.json
 ```
 
 Pass `--base-url <https-url>` instead of `--tag` to target a custom HTTPS mirror (no credentials, query string, or fragment). Text files (`.py`, `.json`, `.js`, `.mjs`, `.css`, `.md`, `.txt`, `.svg`) are normalized from `\r\n` to `\n`, and archive headers use fixed metadata (`mtime=0`, `uid=0`, `gid=0`, empty owner/group, `0644` files, `0755` dirs) with gzip `mtime=0`.

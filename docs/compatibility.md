@@ -46,6 +46,9 @@ The core keeps `dependencies = []`. Lite runs on Python 3.10+ with `python -S`;
 the [Lite ZIP](packaging.md) must be **< 2.5 MiB** (2,621,440 bytes), excluding
 system runtimes. `hyperade[crypto]` (`cryptography>=42,<45`) is optional. For a
 mixed deployment, upgrade Nodes first, then the Hub, before enabling enhanced features.
+Stop the services and back up the complete data directories before upgrading.
+Never downgrade in place against a shared or migrated directory. Restore the
+matching backup separately for rollback. See [installation and CLI name conflicts](packaging.md#install-or-upgrade).
 
 Drop's **64 KiB** is the engine's read/write buffer, not a chunk size or an
 end-to-end memory bound. Handoff `patch_sha256` checks patch integrity; it is not

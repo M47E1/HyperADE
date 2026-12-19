@@ -41,7 +41,7 @@ class BundleBuilderTests(unittest.TestCase):
 
     def test_commercial_manifest_launchers_and_both_archives(self):
         for name in ("notify.json", "NODES.JSON", "Peers.json", "workspaces.json", "state.db", "STATE.db-wal",
-                     "state.db.bak", *PRIVATE_NAMES):
+                     "state.db.bak", ".hyperade-drop-1.part.meta", ".hyperade-drop-1.tmp", *PRIVATE_NAMES):
             (self.web / "assets" / name).write_bytes(b"runtime only")
         for agent in AGENT_DIRS:
             folder = self.web / "assets" / agent.upper()
@@ -56,6 +56,14 @@ class BundleBuilderTests(unittest.TestCase):
         rows = manifest["files"]
         names = [row["path"] for row in rows]
         self.assertEqual([name for name in names if name.startswith("web-dist/assets/")], ["web-dist/assets/main.js"])
+        node = "packages/hub-gateway/hyperade_hub_gateway/hyperade-node.pyz"
+        self.assertTrue({node, node + ".sha256"} <= set(names))
+        data = (self.out / node).read_bytes()
+        self.assertEqual((self.out / (node + ".sha256")).read_bytes(),
+                         (hashlib.sha256(data).hexdigest() + "\n").encode("ascii"))
+        with zipfile.ZipFile(self.out / node) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn("hyperade_node_agent/__main__.py", archive.namelist())
         for legal in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             self.assertIn(legal, names)
             self.assertEqual((self.out / legal).read_bytes(), (ROOT / legal).read_bytes())
@@ -98,6 +106,18 @@ class BundleBuilderTests(unittest.TestCase):
                 with bundle.extractfile(name) as stream:
                     self.assertEqual(stream.read(), (self.out / name).read_bytes())
         self.assertEqual({path.name for path in self.root.iterdir()}, {"output", "prebuilt"})
+
+        from hyperade_node_agent import __version__
+        with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
+            import verify_release
+        release = self.out / f"HyperADE-v{__version__}-commercial-portable.tar.gz"
+        (self.out / "HyperADE-portable.tar.gz").rename(release)
+        expected = verify_release.build_node_pyz_bytes()
+        verify_release.check_bundle(release, __version__, expected)
+        with self.assertRaisesRegex(ValueError, "Version mismatch"):
+            verify_release.check_bundle(release, "wrong", expected)
+        with self.assertRaisesRegex(ValueError, "SSH node archive"):
+            verify_release.check_bundle(release, __version__, (b"tampered", expected[1]))
 
     def test_audit_rejects_tracked_secrets_before_reading_bytes(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):
@@ -270,6 +290,17 @@ class BundleBuilderTests(unittest.TestCase):
         manifest = build_portable(repo, self.out, web_dist=self.web)
         self.assertIn("LICENSE", {item["path"] for item in manifest["files"]})
         self.assertFalse((self.out / "THIRD_PARTY_NOTICES.md").exists())
+        self.assertFalse(any("hyperade-node.pyz" in item["path"] for item in manifest["files"]))
+
+    def test_bundle_with_ssh_requires_notices(self):
+        repo = self.root / "incomplete"
+        hub = repo / "packages/hub-gateway/hyperade_hub_gateway"
+        hub.mkdir(parents=True)
+        (hub / "ssh_nodes.py").touch()
+        (repo / "LICENSE").write_bytes(b"test license")
+        with self.assertRaisesRegex(ValueError, "THIRD_PARTY_NOTICES.md is required"):
+            build_portable(repo, self.out, web_dist=self.web)
+        self.assertFalse(self.out.exists())
 
     def test_symlinked_source_or_output_is_rejected(self):
         link = self.web / "assets/link.js"

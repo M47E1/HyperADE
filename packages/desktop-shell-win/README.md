@@ -1,4 +1,4 @@
-# HyperADE Windows Desktop Shell — Wave 3D
+# HyperADE Windows Desktop Shell
 
 独立的 Windows x64 WPF + WebView2 桌面壳，不含 Electron。构建机需要 .NET 8 SDK。Full 发行包自带 Python 3.12 和 .NET 8 Desktop Runtime；Lite 使用本机的 Python 3.10+ 和 .NET 8 Desktop Runtime x64。两者都使用 Windows 的 WebView2 Evergreen Runtime。
 
@@ -13,9 +13,13 @@ dotnet build packages/desktop-shell-win/HyperADEShell.csproj -c Release -o $out
 
 ```text
 HyperADEShell.exe
+LICENSE
+THIRD_PARTY_NOTICES.md
 …其他构建输出…
 hub/
   hyperade_hub_gateway/
+    hyperade-node.pyz
+    hyperade-node.pyz.sha256
   hyperade_loopback_auth/
   …Hub 的其他 Python 依赖…
 web-dist/
