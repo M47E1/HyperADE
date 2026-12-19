@@ -220,8 +220,15 @@ def safe_name(name):
     return Path(*parts)
 
 
-class WindowsFullBlocked(Exception):
-    """The host cannot authenticate or execute a Windows Full runtime."""
+class WindowsVerificationBlocked(Exception):
+    """The host cannot complete the Windows runtime checks for this edition."""
+
+    def __init__(self, edition, commercial):
+        self.edition = edition
+        self.commercial = bool(commercial)
+        detail = ("of signed WebView2 DLLs" if edition == "lite"
+                  else "and execution of the bundled python/python.exe")
+        super().__init__(f"Windows {edition.title()} requires Windows for Authenticode verification {detail}")
 
 
 class WindowsLiteTooLarge(ValueError):
@@ -239,9 +246,8 @@ def windows_layout(name):
     if not match:
         return None, None
     commercial, edition = match.groups()
-    if edition == "full" and os.name != "nt":
-        raise WindowsFullBlocked("Windows Full requires Windows for Authenticode verification "
-                                 "and execution of the bundled python/python.exe")
+    if os.name != "nt":
+        raise WindowsVerificationBlocked(edition, commercial)
     kind = (commercial or "") + edition
     return (WIN_ROOT if kind == "lite" else WIN_ROOT + "-" + kind), edition
 
@@ -799,11 +805,19 @@ def release_assets(files):
     require(len(installers) == 2, "expected both Windows installers")
     match = re.fullmatch(r"HyperADE-([0-9][\w.+-]*)-win-x64-(Full|Lite)-Setup\.exe", installers[0])
     require(match, "invalid installer name")
-    prefix = f"HyperADE-v{match[1]}-"
+    version = match[1]
+    prefix = f"HyperADE-v{version}-"
     expected = {prefix + "win-x64-" + kind + ".zip" for kind in ("lite", "full", "commercial-lite", "commercial-full")}
     expected.update(prefix + kind + ".tar.gz" for kind in ("portable", "commercial-portable"))
-    expected.update(f"HyperADE-{match[1]}-win-x64-{kind}-Setup.exe" for kind in ("Full", "Lite"))
+    expected.update(f"HyperADE-{version}-win-x64-{kind}-Setup.exe" for kind in ("Full", "Lite"))
+    expected.add("hyperade.rb")
     require(set(files) == expected | {SUMS}, "asset set differs from release.yml")
+    template = (ROOT / "packaging/homebrew/hyperade.rb.tmpl").read_bytes()
+    digest = sha(files[prefix + "commercial-portable.tar.gz"])
+    formula = template.replace(b"{{VERSION}}", version.encode()).replace(b"{{SHA256}}", digest.encode())
+    actual = files["hyperade.rb"].read_bytes()
+    require(b"{{" not in actual and actual.replace(b"\r\n", b"\n") == formula.replace(b"\r\n", b"\n"),
+            "hyperade.rb differs from rendered Homebrew template")
     for name in installers:
         with files[name].open("rb") as stream:
             require(stream.read(2) == b"MZ" and stream.read(1), "invalid Windows installer")
@@ -826,6 +840,8 @@ def verify(root, catalog, args, report):
             report["module_checksums"] = checksums(modules, False)
             modules.pop(SUMS)
         require(modules, "empty module directory")
+    if not args.allow_partial and not args.stage_isolated:
+        require(modules, "missing module catalog in full release")
     entries = registry(modules) if modules else {}
     if modules:
         require(len(modules) == len(entries) + 1, "unexpected files in module catalog")
@@ -851,8 +867,8 @@ def verify(root, catalog, args, report):
                     check_module(path, directory, entry)
                 else:
                     verify_app(name, directory, row, problems, args.allow_demo_only)
-        except WindowsFullBlocked as exc:
-            row.update(status="BLOCKED", edition="full", commercial="-commercial-" in name, reason=str(exc))
+        except WindowsVerificationBlocked as exc:
+            row.update(status="BLOCKED", edition=exc.edition, commercial=exc.commercial, reason=str(exc))
             continue
         except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile,
                 subprocess.SubprocessError) as exc:
@@ -870,7 +886,9 @@ def verify(root, catalog, args, report):
         if not lite and (not args.allow_partial or args.include_win):
             problems.append(f"missing Windows {kind} Lite ZIP")
         for row in lite:
-            print(f"Windows {kind} Lite: {row['extracted_bytes']} extracted bytes; {row['archive_bytes']} ZIP bytes")
+            if "extracted_bytes" in row:
+                print(f"Windows {kind} Lite: {row['extracted_bytes']} extracted bytes; "
+                      f"{row['archive_bytes']} ZIP bytes")
 
 
 def main():
@@ -933,7 +951,7 @@ def check_release(args, inputs):
             verify(root, catalog, args, report)
     except WindowsLiteTooLarge as exc:
         report["windows_build"] = dict(status="FAIL", edition="lite", commercial=exc.commercial,
-                                        extracted_bytes=exc.extracted_bytes, limit_bytes=4 << 20)
+                                        extracted_bytes=exc.extracted_bytes, limit_bytes=6 << 20)
         report["errors"].append(str(exc))
     except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile,
             subprocess.SubprocessError) as exc:

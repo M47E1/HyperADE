@@ -51,7 +51,8 @@
 - **Zero product telemetry, no HyperADE cloud:** Run locally and pair your own devices over Tailscale. No analytics SDK, cloud relay, or cloud retention.
 - **One control plane for desktop and phone:** Follow sessions, review changes and handle approvals that the CLI exposes. High-risk requests never pass on timeout. Git write actions require the local desktop owner.
 - **Private mesh and 100 GiB Drop v2:** 1-RTT Ed25519 + X25519 pairing over Tailscale; chunked streaming transfers with resume, atomic non-overwriting writes, sandboxed HTML/image previews, and Drop → Commander media handoff.
-- **Lightweight runtime:** Python 3.10+ core (`dependencies = []`) and a Windows WPF/WebView2 shell. The Lite ZIP target is `< 2.5 MiB`, excluding system runtimes. Lite runs with `python -S` and no third-party Python packages. Web Push and LAN AEAD v2 need the optional `hyperade[crypto]` extra (`cryptography>=42,<45`).
+- **Lightweight runtime:** Python 3.10+ core (`dependencies = []`) and a Windows WPF/WebView2 shell. The Lite ZIP target is `< 2.5 MiB`, excluding system runtimes. Lite runs with `python -S` and no third-party Python packages.
+- **[Optional crypto](docs/packaging.md#optional-crypto) in v1.0.0:** The official standalone launchers (`HyperADEShell.exe`, `install.sh`, Homebrew and `hyperade desktop`) start Python with `-I -S -B`. For Web Push or LAN AEAD v2, install `hyperade[crypto]` (`cryptography>=42,<45`) with `pip install '.[crypto]'` from the source checkout, then start the Hub with that environment's standard Python interpreter.
 
 ### How HyperADE compares
 
@@ -89,15 +90,15 @@ The table groups features by development milestone, not release tag. The [v1.0.0
 | v0.6.1 | Three-part task digest & `made` | See progress, stalled tasks and pending decisions. The local `made` API lists only allowlisted outputs (up to 12 per task, 2 MiB each). Downloads recheck SHA-256. |
 | v0.6.1 | Setup & SSH/WSL hardening | Distinguish a missing CLI from a timeout or nonzero exit. The read-only Windows firewall probe needs no elevation and does not prove reachability. SSH pins the remote interpreter and restricts `.pyz` rollback. WSL discovery lists running distributions without starting stopped VMs. |
 | v0.7.0 | Commander input | `CommanderView` already supports drag-and-drop uploads and pasting images. Use `@file` for workspace path suggestions, expand slash templates such as `/review`, or dictate with your own speech-to-text endpoint (BYO STT). |
-| v0.7.0 | PWA & local terminal | Opt into RFC 8291 Web Push with `hyperade[crypto]` and browser permission in a secure context. The terminal loads on demand: Windows ConPTY or POSIX PTY, primary loopback desktop owner only, never from the phone or a tunnel. |
+| v0.7.0 | PWA & local terminal | RFC 8291 Web Push requires a Hub running under standard Python with `hyperade[crypto]` and browser permission in a secure context. The terminal loads on demand: Windows ConPTY or POSIX PTY, primary loopback desktop owner only, never from the phone or a tunnel. |
 | v0.7.0 | Desktop entry & modules | Windows Full/Lite installers; macOS and Linux desktop shortcuts open the browser. `quota-panel` and `bot-bridge` join the five original optional modules. |
 | v0.8.0 | Multi-agent rooms | A separate ledger tracks seats, tasks, messages and live output. Permission checks and a turn limit keep unattended work bounded. |
 | v0.8.0 | Room workflows | Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Use `divide` for implementation and review. In `independent`, ask without an `@` mention to collect blind answers before synthesis. |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | Five stdio-only tools with a question budget and wait-cycle detection. Use `hyperade mcp --room-token-file <file>` or `HYPERADE_ROOM_TOKEN`. HyperADE does not inject per-turn tokens into third-party CLI subprocesses. All five return objects in `structuredContent`; peers returns `{"peers": [...]}`. |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | The Hub limits questions and detects wait cycles. All five stdio-only tools return objects in `structuredContent`; peers returns `{"peers": [...]}`. In v1.0.0, users cannot attach a client to a running room via the CLI or UI. Per-turn token injection and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`. |
 | v0.8.0 | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
 | v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups loaded milestones into 5m windows and folds windows that ended more than 30m ago. |
 | v0.9.0 | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
-| v0.9.0 | LAN AEAD v2 | Direct LAN connections require AEAD v2 and `hyperade[crypto]` on both ends. RFC 8439 ChaCha20-Poly1305 encrypts Mesh request and response bodies. There is no fallback to v1 on LAN. |
+| v0.9.0 | LAN AEAD v2 | Pair only on a trusted LAN: the initial HTTP exchange is unencrypted. Subsequent Mesh sessions require standard Python with `hyperade[crypto]` on both ends. AEAD v2 (RFC 8439 ChaCha20-Poly1305) encrypts request and response bodies with no fallback to v1. |
 
 **Upgrading?** Stop the services and back up each **entire data directory** first. Never downgrade in place against a shared or migrated directory. Restore the matching backup to a separate location for rollback. [Upgrade Nodes before the Hub](docs/packaging.md#install-or-upgrade) in mixed deployments: older Nodes can block [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption) by rejecting `/handshake/v2` with a status other than `404` or `405`.
 
@@ -202,15 +203,15 @@ what you actually verified and anything I still need to do.
 ## Tailscale auto-discovery + one-code mutual pairing
 
 1. Sign both machines in to the same Tailscale tailnet and restrict TCP `18090` to **trusted operators and devices**. HyperADE's [discovery](packages/hub-gateway/hyperade_hub_gateway/tailscale.py) reads `tailscale status --json` to list tailnet peers without port-scanning.
-2. On the remote machine, open the pairing dialog, select **被连接 · 生成配对码**, and enable Node sharing. For a headless installation, run `tailscale ip -4` and use the reported address instead of the example `100.64.0.2`:
+2. On the remote machine, open **Discover & pair nodes**, select **Accept connections · Generate code**, then click **Allow pairing & generate code**. For a headless installation, run `tailscale ip -4` and use the reported address instead of the example `100.64.0.2`:
 
    ```sh
    python -B scripts/hyperade.py node --host 100.64.0.2 --node-id workbench --name Workbench --data-dir ./data-node --drop-dir ./received --print-pair-code
    ```
 
-3. In the Hub's **Topology** view (`多机拓扑图`), open **Tailscale 发现与配对** from the center Patch Bay, pick the peer, click **输入配对码**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`). Leave **双向互控** checked to pair in both directions with one code when supported. For a headless node without a peer Hub, use one-way pairing.
+3. In the desktop Hub's top bar, choose **+ Add → Pair computers** to open **Discover & pair nodes**. In the **Cloud** view, you can also click **Discover & pair**. Pick the peer, click **Enter code**, and enter the 6-digit code (including any leading zero) within **60 seconds** (single-use, locks out after 5 failures, defaults to port `18090`). Leave **Two-way control** checked to pair in both directions with one code when supported. For a headless node without a peer Hub, use one-way pairing.
 4. Confirm the peer's Ed25519 public key out of band. Both Hub (`identity/`) and Node Agent (`node.key`, protected by Windows DACL or POSIX `0600`) persist their identities across restarts automatically.
-5. To end a pairing, use **Revoke & Unpair** (`解除配对`). The Hub always removes its local pairing on success; if the peer is unreachable, remote revocation is not confirmed.
+5. To end a pairing, use **Unpair**. The Hub always removes its local pairing on success; if the peer is unreachable, remote revocation is not confirmed.
 
 From the desktop Hub, **Agent Management** can inspect real handshake status, rescan CLIs, and configure Agent paths and custom ACP on a paired node. It uses the paired mesh; it is not exposed through the mobile ingress. See [Mobile Setup](docs/mobile-guide.md) for phone access.
 
@@ -251,7 +252,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 ## Verification and measurements
 
-The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.0.0. The Web UI audit reports the initial gzip budget as a warning, not a release gate. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
+The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.0.0. `scripts/audit_compliance.py --check-bundle` enforces a hard release gate for the initial Web UI JS + CSS: `< 61,440 B` (`< 60 KiB`) after gzip compression. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
 
 ## License & artwork notice
 

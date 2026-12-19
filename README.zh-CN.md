@@ -51,7 +51,8 @@
 - **零产品遥测，不依赖 HyperADE 云端：** 本机运行、通过你的 Tailscale 私网配对设备，无统计埋点、无云端中转与留存。
 - **桌面与手机共用一套指挥台：** 跟进多机会话、审阅改动、处理 CLI 提供的审批。高危请求绝不因超时放行。Git 写操作仅向本机桌面的所有者开放。
 - **私有组网与 100 GiB Drop v2：** Tailscale 上 1-RTT Ed25519 + X25519 互认；分块流式互传支持断点续传、原子不覆盖落盘、HTML/图片沙箱预览及 Drop → Commander 媒体交接。
-- **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Lite ZIP 体积目标为 `< 2.5 MiB`，不含系统运行时。Lite 可用 `python -S` 运行，零第三方 Python 依赖。Web Push 和 LAN AEAD v2 需可选增强依赖 `hyperade[crypto]`（`cryptography>=42,<45`）。
+- **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Lite ZIP 体积目标为 `< 2.5 MiB`，不含系统运行时。Lite 可用 `python -S` 运行，零第三方 Python 依赖。
+- **v1.0.0 [可选加密功能](docs/packaging.md#optional-crypto)：** 官方独立启动器（Windows 桌面壳 `HyperADEShell.exe`、`install.sh`、Homebrew、`hyperade desktop`）默认以 `-I -S -B` 隔离启动 Python。要使用 Web Push 或 LAN AEAD v2 加密，请在源码根目录执行 `pip install '.[crypto]'` 安装 `hyperade[crypto]`（`cryptography>=42,<45`），再用该环境的标准 Python 解释器启动 Hub。
 
 ### 主流方案客观对照
 
@@ -89,15 +90,15 @@
 | v0.6.1 | 任务三段摘要与 `made` 产出物白名单 | 摘要分列进展、卡住的任务和待决事项。本机 `made` 接口只列出明确登记的产出物，每个任务最多 12 条、每项最多 2 MiB；下载时复核 SHA-256。 |
 | v0.6.1 | 环境诊断与 SSH/WSL 加固 | CLI 探测区分未找到程序、超时、非零退出等原因。Windows 防火墙探测免提权、只读，不代表端口一定可达。SSH 固定远端解释器并限制 `.pyz` 回滚；WSL 仅列出运行中的发行版，不冷启动已停止的虚拟机。 |
 | v0.7.0 | Commander 输入 | `CommanderView` 已内置拖拽上传和图片粘贴。用 `@file` 补全工作区路径，用 `/review` 等斜杠模板展开提示词，也可接入自选语音转写服务（BYO STT）。 |
-| v0.7.0 | PWA 与本机终端 | 安装 `hyperade[crypto]` 后，可在安全上下文中授权浏览器订阅 RFC 8291 Web Push。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
+| v0.7.0 | PWA 与本机终端 | RFC 8291 Web Push 要求用已安装 `hyperade[crypto]` 的普通 Python 环境启动 Hub，并在安全上下文中授权浏览器订阅。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
 | v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。 |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。通过 `hyperade mcp --room-token-file <file>` 或 `HYPERADE_ROOM_TOKEN` 接入，不会向第三方 CLI 子进程自动注入每轮令牌。5 个工具的 `structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。 |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具仅支持 stdio，限制提问次数并检测循环等待。`structuredContent` 均为对象，席位列表返回 `{"peers": [...]}`。v1.0.0 不支持用户通过 CLI 或 UI 直接接入运行中的房间。每轮令牌自动注入和完整的 CLI/UI 令牌接入流程已排入 `v1.0.1`。 |
 | v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
 | v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
-| v0.9.0 | LAN AEAD v2 | 局域网直连必须使用 AEAD v2，两端都需启用 `hyperade[crypto]`。Mesh 请求和响应的消息体使用 RFC 8439 ChaCha20-Poly1305 加密，局域网直连不允许回退到 v1。 |
+| v0.9.0 | LAN AEAD v2 | 首次配对经 HTTP 明文交换配对码与节点身份信息，仅限可信私网。两端须在普通 Python 环境中启用 `hyperade[crypto]`。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，不允许回退到 v1。 |
 
 **升级前请停服，完整备份每个数据目录。** 禁止在共用或已迁移的数据目录上原地降级；回滚时将对应旧版本的备份恢复到独立目录。混部时[先升级 Node，再升级 Hub](docs/packaging.md#install-or-upgrade)。旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
 
@@ -248,7 +249,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.0 的部分能力。Web UI 审计对首屏 gzip 预算仅告警，不作为发布门槛。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
+[v0.6.1 真机烟雾清单](docs/smoke-checklist.md)只覆盖 v1.0.0 的部分能力。Web UI 首屏 JS + CSS 的 gzip 体积是发布硬门槛，必须 `< 61,440 B`（`< 60 KiB`），由 `scripts/audit_compliance.py --check-bundle` 强制校验。请在候选构建上运行 `scripts/bench_baseline.py`，记录提交和环境，不要把历史基准当作本次实测。
 
 ## 开源许可与可选立绘说明
 

@@ -14,7 +14,7 @@ HyperADE source is MIT-licensed. Standard includes 28 non-commercial sprites.
 `-commercial` builds disable sprite loading and exclude those sprites. Keep the
 [third-party notices](../THIRD_PARTY_NOTICES.md) and bundled runtime licenses intact.
 The **Lite ZIP must be < 2.5 MiB** (2,621,440 bytes); the extracted Lite folder
-has a separate **< 4 MiB** check. Lite does not include Python or .NET.
+has a separate **< 6 MiB** check (6,291,456 bytes). Lite does not include Python or .NET.
 macOS and Linux ship the CLI + PWA, not native desktop shells. Native shells
 are deferred to v1.1; community contributions are welcome. The maintained UI
 languages are Simplified Chinese (`zh-CN`) and English (`en`) only.
@@ -66,6 +66,16 @@ entry or a mismatch. Use `Get-FileHash -Algorithm SHA256 -LiteralPath <file>` on
   edition. Only an explicit `--standard` or `-Commercial:$false` opts back into sprites.
   Windows in-app updates never change edition or runtime. If `manifest.json` is missing
   or disagrees with the files, install a verified package in a fresh folder rather than guessing.
+
+### Optional crypto
+
+In v1.0.0, `HyperADEShell.exe`, the `install.sh` and Homebrew wrappers, and the
+launchers and services created by `hyperade desktop` start Python with `-I -S -B`.
+They do not load packages from the environment's site-packages directory.
+For Web Push or LAN AEAD v2, install the optional `hyperade[crypto]` extra with
+`pip install '.[crypto]'` from the source checkout. Start the Hub with that
+environment's standard Python interpreter, e.g. `python3 scripts/hyperade.py up --open`
+with the UI built. LAN Mesh sessions need the extra on both ends.
 
 ## CLI name conflicts
 

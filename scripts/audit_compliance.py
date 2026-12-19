@@ -160,7 +160,7 @@ def check_text(path, text, findings):
 
 def check_dictionaries(sources, findings):
     # Dictionaries are flat JSON objects exported as TypeScript modules.
-    names = ("shell", "board", "mesh", "shared", "commander", "drop", "settings", "modals")
+    names = ("shell", "board", "mesh", "shared", "commander", "drop", "settings", "modals", "room")
     scopes = {I18N, *(I18N / name for name in names)}
     for scope in sorted(scopes | {path.parent for path in sources}):
         pair = []

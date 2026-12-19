@@ -30,7 +30,8 @@ flowchart LR
 
 ## Roles and wire boundaries
 
-- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor|ext|mcp|desktop` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name. The core keeps `dependencies = []`; Lite can run with `python -S`. Web Push and Mesh AEAD v2 use the optional `hyperade[crypto]` extra (`cryptography>=42,<45`).
+- **Source launcher:** `python3 scripts/hyperade.py hub|node|demo|up|doctor|ext|mcp|desktop` dispatches to the CLIs without a dependency install or manual `PYTHONPATH`; use `python` where that is the Windows executable name. The core keeps `dependencies = []`; Lite can run with `python -S`.
+- **[Optional crypto](packaging.md#optional-crypto):** In v1.0.0, `HyperADEShell.exe`, the `install.sh` and Homebrew wrappers, and `hyperade desktop` launchers and services start Python with `-I -S -B`. For Web Push or Mesh AEAD v2, install `hyperade[crypto]` (`cryptography>=42,<45`) with `pip install '.[crypto]'` from the source checkout and run the Hub with that environment's standard Python interpreter.
 - [**`node-agent`**](../packages/node-agent/README.md) owns adapter calls, node-wide events, incoming Drop files, and artifact grants. Run it as an HTTP service (default `127.0.0.1:18090`) or embed `NodeApp` with no listener. Its CLI runs a node, not a browser-facing Hub.
 - [**`hub-gateway`**](../packages/hub-gateway/README.md) serves the UI and API on one origin (default `127.0.0.1:18089`). It can embed the local `NodeApp`, fall back to a lightweight host, and proxy authenticated requests to other machines' Node Agents. The roles are symmetric across machines: either can run its own Hub and serve its own Node Agent. There is no automatic Hub election, Hub-to-Hub replication, or reverse grant from a one-way pairing.
 - **Events:** The Node Agent streams `GET /node/v1/events?since=N`. The Hub collects local and remote events and gives them a single sequence for `GET /api/events?since=N`. The local [state store](../packages/state-store/README.md) retains replay across Hub restarts (50,000 events or seven days, whichever comes first). On foreground or network recovery the UI reconnects immediately, refreshes the mesh and known active threads, and replays retained events when possible. An out-of-window cursor gets `409`; recovery then reconnects without that cursor. LIVE DEMO uses simulated nodes and resets the Hub event stream on mode switches.
@@ -119,9 +120,9 @@ The SVG map hides peer links during blind collection. The map and Chronicle proj
 
 ### Room MCP
 
-Run `hyperade mcp --room-token-file <file>` or set `HYPERADE_ROOM_TOKEN` for `hyperade mcp`. The five Room MCP tools are available **only over stdio**, never on the general MCP server's optional HTTP listener: `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`, `hyperade_room_read` and `hyperade_room_work`. All five return JSON objects in `structuredContent`; `hyperade_room_peers` returns `{"peers": [...]}`.
+The five Room MCP tools are **stdio-only**, never exposed on the general MCP server's optional HTTP listener: `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`, `hyperade_room_read` and `hyperade_room_work`. All five return JSON objects in `structuredContent`; `hyperade_room_peers` returns `{"peers": [...]}`.
 
-The Hub binds a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Tool arguments cannot choose a new identity. The Hub rejects stale bindings. **This release candidate does not automatically inject per-turn Room MCP tokens into third-party CLI subprocesses.** That requires runtime support: `TurnRequest` has no fields for per-turn environment variables or MCP launch settings.
+The Hub binds a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Tool arguments cannot choose a new identity. The Hub rejects stale bindings. In v1.0.0, the CLI and UI do not provide a way to attach a client to a running room. `TurnRequest` has no fields for per-turn environment variables or MCP launch settings. Per-turn Room MCP token injection into third-party CLIs and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`.
 
 SQLite schema v14 adds `room_budgets` and `room_wait_edges`. All seats share a budget of 20 questions requiring replies per root user message. This is separate from the room's turn limit. Before blocking, the broker runs DFS over live wait edges to detect multi-hop cycles such as A → B → C → A. It returns the cycle instead of waiting indefinitely. A timeout is never approval.
 
@@ -157,11 +158,12 @@ Adapters supervise their owned CLI processes using Windows Job Objects or POSIX 
 
 With `PREFIX = /node/v1`, the Node supports both v1 `POST {PREFIX}/handshake` and v2 `POST {PREFIX}/handshake/v2`. The latter negotiates [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html) ChaCha20-Poly1305 for request and response **bodies**. It does not hide the URL or HTTP headers, replace pairing, or change the public Node protocol prefix.
 
+For direct LAN connections, pair only on a trusted private network. `POST {PREFIX}/pair` exchanges the code and node identities over HTTP before an encrypted session exists. Subsequent LAN Mesh sessions require [`hyperade[crypto]`](packaging.md#optional-crypto) on both ends. Run the Hub and Node with standard Python, not the isolated standalone launchers.
+
 | Condition | Hub / Node behavior |
 | --- | --- |
-| `cryptography` available | Try v2 first. Only a `404` or `405` permits a v1 retry, and only on a protected transport (`loopback`, `tailscale`, `ssh` or `reverse_tunnel`) with `require_encryption` unset or false. Authentication failures and other errors never trigger fallback. |
-| `lan` or `require_encryption=true` | Require v2. A missing v2 route (`404`/`405`) fails with `502 encryption_required`, never a silent downgrade. |
-| `cryptography` unavailable | A Hub may start directly with v1 only on a protected transport without required encryption. For `lan` or mandatory encryption it fails with `501 optional_crypto_required`. A Node without the backend returns the same `501` for a v2 handshake; the Hub must not retry v1. |
+| `lan` | Require AEAD v2 with no v1 fallback. A missing v2 route (`404`/`405`) fails with `502 encryption_required`. If either end lacks the crypto backend, the handshake fails with `501 optional_crypto_required`. |
+| Protected transport (`loopback`, `tailscale`, `ssh` or `reverse_tunnel`) | A Hub without `cryptography` may start with v1. Otherwise it tries v2 first. Only a `404` or `405` from the v2 route permits a v1 retry. Authentication failures, a Node's `501 optional_crypto_required` and other errors never trigger fallback. |
 
 Frames authenticate the session, direction, method, raw target, status, stream ID and frame order. For bodyless `204`, `205` and `304` responses the Node sends outer HTTP `200`, carries the real status in `X-HyperADE-Inner-Status` and authenticates it with an empty `FINAL` frame. The Hub restores the inner status only after verification; the header alone is not trusted.
 

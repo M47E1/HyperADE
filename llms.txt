@@ -48,13 +48,13 @@ Windows has a native shell. macOS/Linux ship the CLI + PWA; native shells are de
 
 Run from a source checkout via [scripts/hyperade.py](scripts/hyperade.py) (or the `hyperade` wrapper in portable builds):
 
-- `up`: Launch the local Hub and embedded Node Agent (`--open`, `--build-ui`, `--ext-dir`).
+- `up`: Launch the local Hub and embedded Node Agent (`--open`, `--app`, `--ext-dir`). In a source checkout, put the top-level `--build-ui` flag before the subcommand: `python3 scripts/hyperade.py --build-ui up --open`.
 - `hub`: Run the Hub gateway directly.
 - `node`: Run a standalone remote Node Agent.
 - `demo`: Launch the Hub in simulated demo mode (extensions disabled).
 - `doctor`: Run environment and preflight diagnostics.
 - `ext`: Extension CLI for listing, installing, scaffolding, checking, and managing modules (`list`, `install <id>`, `init <id> --template {rag,feed,compute,api}`, `check <dir>`, `enable`, `disable`, `remove`).
-- `mcp`: [MCP server](packages/mcp-server/README.md), stdio by default. Room tools require stdio and a seat token, not automatically injected into third-party CLIs. All five return objects in `structuredContent`; peers returns `{"peers": [...]}`.
+- `mcp`: [MCP server](packages/mcp-server/README.md), stdio by default. Room tools require stdio and a seat token. In v1.0.0, users cannot attach a client to a running room via the CLI or UI. Per-turn Room MCP token injection and the full CLI/UI token attachment workflow are scheduled for `v1.0.1`. All five tools return objects in `structuredContent`; peers returns `{"peers": [...]}`.
 - `desktop`: install or remove a Linux or macOS launcher and optional user service.
 
 ## Key Scripts & Verification
