@@ -127,12 +127,19 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, status, value):
         self._send(*json_reply(status, value))
 
+    def _allows_v1_source(self):
+        ip = ip_address(self.client_address[0])
+        ip = getattr(ip, "ipv4_mapped", None) or ip
+        return ip.is_loopback or is_allowed_ip(str(ip), TAILNET_CIDRS)
+
     def _open_body(self, length, limit):
         sid = self.headers.get(HEADER_SESSION_ID)
         session = self.server.app._sessions.get(sid) if sid else None
         if session is None or session.version == 1:
             if aead.HEADER_STREAM_ID in self.headers or self.headers.get("Content-Type") == aead.CONTENT_TYPE:
                 raise _TransportAuthError()
+            if session is not None and not self._allows_v1_source():
+                raise AdapterError(403, "encryption_required", "Mesh encryption is required on LAN")
             return self.rfile
         try:
             self._stream_id = aead.parse_stream_id(self.headers.get(aead.HEADER_STREAM_ID))
@@ -288,9 +295,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if accept is None:
                     return self._json(404, {"error": "not_found"})
             else:
-                ip = ip_address(self.client_address[0])
-                ip = getattr(ip, "ipv4_mapped", None) or ip
-                if not ip.is_loopback and not is_allowed_ip(str(ip), TAILNET_CIDRS):
+                if not self._allows_v1_source():
                     return self._json(403, {"error": "encryption_required"})
                 accept = app.accept_handshake
             payload = json_body(body)

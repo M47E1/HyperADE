@@ -1509,6 +1509,7 @@ class Gateway(SetupOnboarding):
         return existing
 
     def _registry_with_peer(self, row):
+        validate_nodes_registry(dict(self.registry, nodes=[row]), strict_transport=True)
         nodes = [n for n in self.registry["nodes"] if n["id"] != row["id"]]
         return validate_nodes_registry(dict(self.registry, nodes=[*nodes, row]))
 

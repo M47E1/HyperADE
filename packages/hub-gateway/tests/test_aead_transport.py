@@ -18,6 +18,7 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode, _Connection
 from hyperade_mesh_auth import (
     ClientHandshake,
+    ServerHello,
     SessionStore,
     StreamExhausted,
     aead,
@@ -210,6 +211,29 @@ class NegotiationTests(TransportFixture):
                 self.assertEqual(handshake(ip)[0], 200)
         self.assertEqual(handshake("192.168.1.2", version=2)[0], 200 if HAS_CRYPTO else 501)
 
+    def test_node_rejects_existing_v1_session_over_lan(self):
+        self.app.allowed_cidrs = ("127.0.0.1", "192.168.1.2", "::ffff:10.0.0.1")
+        hello = ClientHandshake("client", "desk", self.seed, self.key, SessionStore(), version=1)
+        status, _, body = self.raw("POST", HANDSHAKE, encode_json(asdict(hello.hello)), JSON)
+        self.assertEqual(status, 200)
+        session = hello.finish(ServerHello(**decode_json(body)))
+        for ip, expected in (("192.168.1.2", 403), ("::ffff:10.0.0.1", 403), ("127.0.0.1", 200)):
+            def finish(sock, address, src=ip):
+                RecordingHandler(sock, (src, address[1]), self.server)
+
+            headers = sign_session_request(session, "GET", STATUS, b"") | {"X-Forwarded-For": "127.0.0.1"}
+            with patch.object(self.server, "finish_request", finish):
+                code, _, reply = self.raw("GET", STATUS, b"", headers)
+            self.assertEqual(code, expected)
+            if expected == 403:
+                self.assertEqual(decode_json(reply)["error"], "encryption_required")
+        # An unread POST body from LAN is also rejected before body consumption.
+        post_headers = sign_session_request(session, "POST", PREFIX + "/pair/confirm", b"{}") | JSON
+        with patch.object(self.server, "finish_request",
+                          lambda s, a: RecordingHandler(s, ("192.168.1.2", a[1]), self.server)):
+            code, _, reply = self.raw("POST", PREFIX + "/pair/confirm", b"{}", post_headers)
+        self.assertEqual((code, decode_json(reply)["error"]), (403, "encryption_required"))
+
     def test_pinned_write_stops_after_stream_exhaustion_rekeys(self):
         client = self.client()
         pinned = client._session().session_id
@@ -220,6 +244,7 @@ class NegotiationTests(TransportFixture):
         self.assertNotEqual(client.sid, pinned)
         self.assertEqual((error.exception.status, error.exception.code), (409, "node_changed"))
         sign.assert_called_once()
+        self.assertNotIn(PREFIX + "/pair/confirm", self.paths())
 
     def test_distinct_strict_handshake_endpoints_and_replay(self):
         def hello(version):

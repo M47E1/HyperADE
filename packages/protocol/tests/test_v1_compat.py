@@ -105,8 +105,7 @@ FULL_HUB = dict(ingress_mode="cloudflare-access", listen="127.0.0.1:18089", allo
 NODE = dict(PEER, adapters=[], drop_enabled=False)
 CAPS = dict(agents=True, compute=False, telemetry=True, drop=True)
 FULL_NODE = dict(REMOTE, adapters=["sample"], drop_enabled=True, icon="chip", kind="host",
-                 tailscale_ip="fd7a:115c:a1e0::2", transport="tailscale", hub_id="hub-a",
-                 reverse_peer_id="node-b", capabilities=CAPS)
+                 transport="tailscale", hub_id="hub-a", reverse_peer_id="node-b", capabilities=CAPS)
 STAMP = "2024-02-29T12:34:56Z"
 HANDOFF = dict(schema_version=1, handoff_id="h", created_at=STAMP,
                repo_ref=dict(remote="", branch="main", base_commit="a" * 40),

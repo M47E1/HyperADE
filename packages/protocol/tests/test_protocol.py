@@ -345,7 +345,7 @@ class ValidationTests(unittest.TestCase):
             ):
                 node.update(kind=kind, transport=transport, tailscale_ip=ip,
                             capabilities={"compute": True, "agents": False})
-                self.assertEqual(p.validate_nodes_registry(value), value)
+                self.assertEqual(p.validate_nodes_registry(value, strict_transport=True), value)
         node["capabilities"] = {}
         self.assertEqual(p.validate_nodes_registry(value), value)
         node["hub_id"] = "hub-" + "a" * 24
@@ -359,8 +359,10 @@ class ValidationTests(unittest.TestCase):
         ):
             for ip in ips:
                 value["nodes"][0].update(transport=transport, tailscale_ip=ip)
-                with self.subTest(transport=transport, ip=ip), self.assertRaises(ValueError):
-                    p.validate_nodes_registry(value)
+                with self.subTest(transport=transport, ip=ip):
+                    self.assertEqual(p.validate_nodes_registry(value), value)
+                    with self.assertRaises(ValueError):
+                        p.validate_nodes_registry(value, strict_transport=True)
 
     def test_lan_pair_cidrs_is_independent_and_strict(self):
         value = registry()

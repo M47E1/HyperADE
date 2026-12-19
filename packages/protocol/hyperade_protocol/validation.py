@@ -179,7 +179,7 @@ def classify_peer_address(value: object) -> str:
     return "tailscale" if any(address in network for network in _TAILNET_PREFIXES) else "lan"
 
 
-def validate_nodes_registry(value: object) -> NodesRegistry:
+def validate_nodes_registry(value: object, *, strict_transport: bool = False) -> NodesRegistry:
     registry = _record(value, "registry", "schema hub nodes")
     if type(registry["schema"]) is not int or registry["schema"] != 1:
         raise ValueError("schema must be integer 1")
@@ -235,8 +235,10 @@ def validate_nodes_registry(value: object) -> NodesRegistry:
             raise ValueError("drop_enabled must be boolean")
         if "kind" in node and node["kind"] not in ("host", "endpoint"):
             raise ValueError("invalid persistent node kind")
-        # An explicit LAN policy can require encryption even on a protected address.
-        if "transport" in node and node["transport"] not in ("lan", actual):
+        # Preserve v1 read compatibility for legacy registries; RemoteNode._allow_v1()
+        # still classifies the literal dial address and never permits v1 on LAN.
+        allowed_transports = ("lan", actual) if strict_transport else ("loopback", "lan", "tailscale")
+        if "transport" in node and node["transport"] not in allowed_transports:
             raise ValueError("invalid persistent node transport")
         if "capabilities" in node:
             caps = _record(node["capabilities"], "capabilities", "", "compute agents drop telemetry")
