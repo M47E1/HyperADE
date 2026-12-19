@@ -37,6 +37,9 @@ class StartupTests(unittest.TestCase):
                                      "XDG_STATE_HOME": str(self.root), "HYPERADE_EXT_DIRS": ""})
         env.start()
         self.addCleanup(env.stop)
+        web = patch.object(launcher, "resolve_web_dist", return_value=None)
+        web.start()
+        self.addCleanup(web.stop)
 
     def invoke(self, *options, status=0):
         output = io.StringIO()
