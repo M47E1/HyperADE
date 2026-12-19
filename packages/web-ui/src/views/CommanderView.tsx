@@ -41,6 +41,7 @@ const PairModal = lazy(() => withScope('modals', import('./PairModal')));
 const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
+const TerminalDrawer = lazy(() => import('./TerminalDrawer'));
 const ComposerSuggest = lazy(() => import('./ComposerSuggest'));
 const VoiceButton = lazy(() => import('../voice'));
 const HandoffModal = lazy(() => import('./HandoffModal'));
@@ -302,6 +303,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [globalSearch, setGlobalSearch] = useState(false);
+  const [terminalScope, setTerminalScope] = useState('');
+  const switching = useStore(state => state.switching);
   const [exportOpen, setExportOpen] = useState(false);
   const [redact, setRedact] = useState(true);
   useEffect(() => { if (selection.thread) setShowChat(true); }, [selection.thread]);
@@ -1187,6 +1190,15 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     choose(next, ws);
   };
 
+  // The Hub excludes tunnel listeners and mobile clients from local workspace access.
+  const localDesktop = !mobile && mesh?.can_check_update === true && mesh.can_open_workspace === true && mesh.local_setup === true;
+  const canOpenTerminal = localDesktop && !demo && !switching && tab === 'commander' && node.id === mesh.self?.id
+    && node.transport === 'loopback' && !!activeWorkspaceId;
+  const terminalTarget = canOpenTerminal ? JSON.stringify([node.id, activeWorkspaceId]) : '';
+  useEffect(() => {
+    if (terminalScope && terminalScope !== terminalTarget) setTerminalScope('');
+  }, [terminalScope, terminalTarget]);
+
   return <>
     <div class={(showChat ? 'commander war-deck chat-open' : 'commander war-deck')
       + (isSplit ? ' is-split' : '') + (!mobile && indexCollapsed ? ' is-index-collapsed' : '')}
@@ -1330,7 +1342,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
           event.preventDefault();
           void addFiles(files);
         }}>
-        <header class="conversation-header">
+        <header class={canOpenTerminal ? 'conversation-header row wrap' : 'conversation-header'}>
           <button class="cmd-back" type="button" aria-label={t('backThreads')} onClick={() => setShowChat(false)}><ArrowLeft size={17}/></button>
           {!mobile && <button class="cmd-icon-btn cmd-index-toggle" type="button" aria-label={t('splitToggleIndex')}
             aria-expanded={!indexCollapsed} title={t('splitToggleIndex')} onClick={onToggleIndex}>
@@ -1366,6 +1378,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               <option value="terminal">{t('openTerminal')}</option>
               <option value="explorer">{t('openExplorer')}</option>
             </select>}
+          {canOpenTerminal && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
+            title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('openTerminal')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
           {thread && <button type="button" class="cmd-icon-btn" title={t('exportThread')} aria-label={t('exportThread')}
@@ -1696,6 +1710,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       </form>
     </dialog>
     {globalSearch && <Suspense fallback={null}><GlobalSearchModal close={() => setGlobalSearch(false)}/></Suspense>}
+    {canOpenTerminal && terminalScope === terminalTarget && <Suspense fallback={null}>
+      <TerminalDrawer key={terminalTarget} node={node.id} workspace={activeWorkspaceId}
+        close={() => setTerminalScope('')} onNotice={onNotice}/>
+    </Suspense>}
     {exportOpen && <Modal title={t('exportThread')} close={() => setExportOpen(false)}>
       <div class="stack">
         <label class="row toggle-label"><input type="checkbox" checked={redact}

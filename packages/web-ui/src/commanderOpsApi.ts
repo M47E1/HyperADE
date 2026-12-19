@@ -85,3 +85,30 @@ export function requestSecondLook(target: AgentTarget, thread: string, req: Seco
     focus: req.focus?.trim() || undefined,
   }, signal);
 }
+
+export type TerminalSize = { cols: number; rows: number };
+type TerminalInfo = TerminalSize & { terminal_id: string; cwd_name: string; created_at: string };
+const terminals = (node: string) => `/api/nodes/${segment(node)}/terminals`;
+
+// Terminal POSTs are single-shot, including on an authentication failure.
+async function terminalPost<T>(path: string, data: object, signal?: AbortSignal): Promise<T> {
+  const timeout = AbortSignal.timeout(15_000);
+  const response = await fetchApiResponse(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  }, 'application/json', false);
+  return response.json();
+}
+
+export const createTerminal = (node: string, workspace_id: string, { cols, rows }: TerminalSize) =>
+  terminalPost<TerminalInfo>(terminals(node), { workspace_id, cols, rows });
+
+export function terminalSession(node: string, id: string) {
+  const path = `${terminals(node)}/${segment(id)}`;
+  return {
+    stream: (since: number) => `${path}/stream?since=${since}`,
+    input: (data_b64: string, signal: AbortSignal) => terminalPost(path + '/input', { data_b64 }, signal),
+    resize: ({ cols, rows }: TerminalSize, signal: AbortSignal) => terminalPost(path + '/resize', { cols, rows }, signal),
+    close: () => apiFetch<{ ok: true }>(path, { method: 'DELETE', signal: AbortSignal.timeout(10_000) }),
+  };
+}
