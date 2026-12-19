@@ -472,6 +472,44 @@ class DemoModulesCatalogTests(unittest.TestCase):
             finally:
                 ctx._close()
 
+    def test_api_connector_default_path_round_trip(self):
+        routes = {
+            "/v1/latest": "test",
+            "/v1/devices": "dev",
+            "/v1/check?q=demo+key&v=1": "demo key",
+            "/v1/status": "/v1",
+        }
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_response(200 if self.path in routes else 404)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        with _local_server(Handler) as base:
+            ctx = _mount_backend("api-connector", config={"base_url": base})
+            self.addCleanup(ctx._close)
+            for path, secret in routes.items():
+                with self.subTest(path=path):
+                    ctx.config.update(default_path=path, api_key=secret)
+                    st, _, info, raw = _call(ctx, "GET", "info")
+                    self.assertEqual(st, 200)
+                    self.assertNotIn(secret.encode(), raw)
+                    self.assertNotIn(urlparse.quote_plus(secret).encode(), raw)
+                    prefill = info["default_path"].strip()
+                    self.assertTrue(prefill.startswith("/") and not prefill.startswith("//"))
+                    st, _, data, _ = _call(ctx, "POST", "request", body={"method": "GET", "path": prefill})
+                    self.assertEqual((st, data["status"], seen[-1]), (200, 200, path))
+
+            # A caller-edited path must never expand a marker into the configured secret.
+            edited = "/manual/[REDACTED]"
+            _call(ctx, "POST", "request", body={"method": "GET", "path": edited})
+            self.assertEqual(seen[-1], edited)
+
     def test_build_modules_rejects_archive_filename_collision(self):
         builder = _load_script("_test_build_modules_b1", ROOT / "scripts/build_modules.py")
 

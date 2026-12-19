@@ -317,6 +317,13 @@ def _preview(raw, secret, was_truncated):
     return clipped, was_truncated or clipped_trunc
 
 
+def _default_paths(cfg):
+    path = _validate_path(cfg.get("default_path")) or _DEFAULT_PATH
+    prefill = _redact_text(path, cfg.get("api_key"))
+    # The UI submits the prefill as a path. Masking can consume "/" or exceed the length limit.
+    return path, _validate_path("/" + prefill.lstrip("/")) or "/[REDACTED]"
+
+
 def register_hub(ctx):
     closed = False
     opener = urlrequest.build_opener(urlrequest.ProxyHandler({}), _NoRedirect())
@@ -329,11 +336,11 @@ def register_hub(ctx):
         cfg = ctx.get_config() or {}
         valid = _validate_base_url(cfg.get("base_url"))
         secret = cfg.get("api_key")
-        default_path = _validate_path(cfg.get("default_path")) or _DEFAULT_PATH
+        _, prefill = _default_paths(cfg)
         return {
             "configured": valid is not None,
             "base_url": _redact_text(_format_host(valid[1]), secret) if valid else "",
-            "default_path": _redact_text(default_path, secret),
+            "default_path": prefill,
         }
 
     def proxy_request(req):
@@ -370,6 +377,11 @@ def register_hub(ctx):
         if valid is None:
             return 503, {"error": "base_url_not_configured", "message": "Configure base_url in extension settings."}
         base_url, parts = valid
+        # Resolve only the exact current prefill, never expand markers in edited paths.
+        if "[REDACTED]" in path:
+            default_path, prefill = _default_paths(cfg)
+            if path == prefill:
+                path = default_path
         target = base_url + path
         target_parts = urlparse.urlsplit(target)
         if target_parts.scheme != parts.scheme or target_parts.netloc != parts.netloc or target_parts.fragment or "#" in target:
