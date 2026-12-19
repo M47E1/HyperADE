@@ -385,6 +385,8 @@ class RoomGuards(unittest.TestCase):
 
     def test_revoke_node_invalidates_only_its_live_seats_and_doing_work(self):
         with self.store.transaction() as db:
+            rooms.seat_touch_activity(db, ROOM, self.sid, worktree_task_id="rm-test-e1",
+                                      worktree_branch="hyperade/rm-test-e1")
             peer = rooms.add_seat(db, ROOM, **(TARGET | {"node_id": "peer"}))
             removed = rooms.seat_remove(db, ROOM, rooms.add_seat(db, ROOM, **TARGET)["id"])
             task = rooms.create_task(db, ROOM, title="In flight")
@@ -399,6 +401,13 @@ class RoomGuards(unittest.TestCase):
             self.assertEqual(inbox.get_item(db, entry["id"])["status"], "cancelled")
             seat = rooms.get_seat(db, ROOM, self.sid)
             self.assertEqual((seat["status"], seat["thread_id"], seat["epoch"]), ("dormant", None, 2))
+            self.assertIsNone(seat["worktree_task_id"])
+            self.assertIsNone(seat["worktree_branch"])
+            self.assertNotIn("worktree_workspace_id", seat)
+            note, = rooms.list_messages(db, ROOM)
+            self.assertEqual(note["kind"], "system")
+            self.assertIn("hyperade/rm-test-e1", note["body"])
+            self.assertNotIn(seat["workspace_id"], note["body"])
             self.assertEqual(rooms.get_seat(db, ROOM, removed["id"]), removed)
             self.assertEqual(rooms.get_seat(db, ROOM, peer["id"]), peer)
             task = rooms.get_task(db, ROOM, task["id"])

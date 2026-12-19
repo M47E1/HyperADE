@@ -407,6 +407,9 @@ class Gateway(SetupOnboarding):
         self.room_runner = RoomRunner(self)
         if self.automations.room_dispatch is None:
             self.automations.room_dispatch = self.room_runner.dispatch
+            if self.automations.room_cancel is None:
+                self.automations.room_cancel = self.room_runner.cancel_run
+            self.room_runner.on_run_finished = self.automations.finish_room_run
         self._init_setup()
         try:
             if not demo:
@@ -532,6 +535,7 @@ class Gateway(SetupOnboarding):
                 self._mesh_generations.pop(node_id, None)
                 if not ssh_owned:
                     inbox_service.discard_decision_handlers(self, cancelled_room)
+                    self.room_runner.node_revoked(node_id)
                     self.log.purge_node(node_id)
                     self._removed_mesh_nodes.add(node_id)
                     search.update(self.store, search.purge_nodes, {node_id})
@@ -595,6 +599,7 @@ class Gateway(SetupOnboarding):
 
     def purge_node_instance(self, node_id):
         with self.lock:
+            self.room_runner.node_revoked(node_id)
             for slot in [k for k in self._node_instances if k[0] == node_id]:
                 del self._node_instances[slot]
             for slot in [k for k in self._probe_locks if k[0] == node_id]:
@@ -634,6 +639,7 @@ class Gateway(SetupOnboarding):
                 db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
         inbox_service.discard_decision_handlers(self, cancelled_room)
         for node_id in node_ids:
+            self.room_runner.node_revoked(node_id)
             self.log.purge_node(node_id)
             self._mesh_generations.pop(node_id, None)
             self._removed_mesh_nodes.add(node_id)
@@ -796,7 +802,7 @@ class Gateway(SetupOnboarding):
             return {"is_local_embedded": embedded, "is_loopback_owner": owner_on_loopback is True}
 
     def request_room_tool_decision(self, room_id, seat_id, tool_name, *, expected_room_epoch, expected_seat_epoch,
-                                   handler=None, **request):
+                                   handler=None, turn=None, **request):
         """Room coordinator gate, before any automatic tier policy. Only human settlement runs the handler."""
         epochs = dict(expected_room_epoch=expected_room_epoch, expected_seat_epoch=expected_seat_epoch)
 
@@ -808,12 +814,20 @@ class Gateway(SetupOnboarding):
                 current = inbox.get_item(db, item["id"])
                 if current is None or current["status"] != "resolving":
                     raise rooms.StaleEpoch()
+                if turn is not None and self.room_runner._live(db, turn) not in ("RUNNING", "WAITING_APPROVAL"):
+                    raise rooms.StaleEpoch()
             return handler(item, decision, reason, answer)
 
-        with self.write_scope(), self.lock:
+        # Event/detail projection already holds the registry lock; never wait there for a mode switch.
+        with (self.write_scope() if turn is None else nullcontext()), self.lock:
             # A claimant must not see a committed item before its callback is installed.
             with self._decision_handlers_lock:
                 with self.store.transaction() as db:
+                    if turn is not None:
+                        if turn.key != (room_id, seat_id) or self.room_runner._live(db, turn) not in (
+                                "RUNNING", "WAITING_APPROVAL"):
+                            raise rooms.StaleEpoch()
+                        request["turn_request_id"] = turn.request_id
                     item, created = rooms.record_tool_decision(db, room_id, seat_id, tool_name,
                                                                extra_redact=redact, **epochs, **request)
                 if handler is not None and item["status"] == "pending":
@@ -844,18 +858,28 @@ class Gateway(SetupOnboarding):
                                                        expected_seat_epoch=expected_seat_epoch, **context)
                 result = rooms.reserve_unassisted_turn(db, room_id, expected_room_epoch=expected_room_epoch,
                                                        cancelled_decision_ids=cancelled)
+                if result["paused_now"]:
+                    self.room_runner._release(db, room_id)
             if result["paused_now"]:
+                retired, runs = self.room_runner._interrupt(room_id)
                 self._publish_room_event(result["event"])
-            return result
+        if result["paused_now"]:
+            self.room_runner._stop(retired)
+            self.room_runner.notify_runs(runs)
+        return result
 
     def stop_seat(self, room_id, seat_id, *, pause_room=True, expected_room_epoch=None):
         with self.write_scope(), self.lock:
             with self._room_transaction() as (db, cancelled):
+                self.room_runner._release(db, room_id, None if pause_room else seat_id)
                 result = rooms.stop_seat(db, room_id, seat_id, pause_room=pause_room,
                                          expected_room_epoch=expected_room_epoch, cancelled_decision_ids=cancelled)
+            retired, runs = self.room_runner._interrupt(room_id, None if pause_room else seat_id)
             for event in result["events"]:
                 self._publish_room_event(event)
-            return result
+        self.room_runner._stop(retired)
+        self.room_runner.notify_runs(runs)
+        return result
 
     def _publish_room_event(self, event):
         self._publish(dict(event, node_id="hub", adapter_id="system", ts=utc_now()), demo=False)
@@ -998,7 +1022,7 @@ class Gateway(SetupOnboarding):
         return current_id
 
     def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None,
-                     validate_receipt=None):
+                     validate_receipt=None, owner_on_loopback=False):
         """Only successful user commands can reopen a finished turn or answer a wait."""
         _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
         request = object_body(body)
@@ -1010,6 +1034,7 @@ class Gateway(SetupOnboarding):
                 if approval and not isinstance(node, DemoNode):
                     settled = inbox_service.resolve_approve_route(
                         self, node_id, node, target, headers, body, request, expected_epoch=expected_epoch,
+                        owner_on_loopback=owner_on_loopback,
                     )
                     if settled is not None:
                         return settled
@@ -1793,6 +1818,7 @@ class Gateway(SetupOnboarding):
             self._mode_switching = True
             self._switching_thread = tid
         committed = False
+        failed_runs = []
         local_terminals = None
         cancelled_setup = None
         try:
@@ -1833,7 +1859,7 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
-                        self.room_runner.clear_runs()
+                        failed_runs = self.room_runner.clear_runs()
                         self.room_broker.enter_demo()
                         self.automations.stop()
                         if isinstance(self.local, EmbeddedNode):
@@ -1918,6 +1944,7 @@ class Gateway(SetupOnboarding):
                 self._mode_switching = False
                 self._switching_thread = None
                 self._mode_cv.notify_all()
+            self.room_runner.notify_runs(failed_runs)
 
     def second_look(self, node_id, adapter_id, raw_tid, body, *, expected_epoch=None):
         return run_second_look(self, node_id, adapter_id, raw_tid, body, expected_epoch=expected_epoch)

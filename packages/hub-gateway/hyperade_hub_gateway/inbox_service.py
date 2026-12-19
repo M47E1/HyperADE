@@ -140,7 +140,9 @@ def broadcast_inbox_updated(hub, count=None):
 def _task_run(db, key, generation):
     return db.execute(
         """SELECT task_id, state, turn_count, turn_id, turn_seq, node_instance_id, updated_at,
-                  approval_ids, resolved_ids, started_seq
+                  approval_ids, resolved_ids, started_seq,
+                  (SELECT request_id FROM task_receipts WHERE task_id=tasks.id
+                   AND turn_count=tasks.turn_count) AS dispatch_id
            FROM tasks JOIN task_runs ON task_id=id
            WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=? AND revoked=0""",
         (*key, generation),
@@ -178,16 +180,61 @@ def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
     )
 
 
+def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
+    """Register after the ingestion transaction closes. Keep native IDs off the Room ledger."""
+    kind, title, summary, options, _ = _extract_fields(payload)
+    tool = payload.get("tool_call")
+    name = (payload.get("tool_name") or payload.get("tool") or
+            (tool.get("name") if isinstance(tool, dict) else None) or title)
+    if name == "AskUserQuestion":
+        kind = "question"
+    if not isinstance(name, str) or not name.strip():
+        name = "Question" if kind == "question" else "Tool approval"
+    filtered = filtered or blocked_prompt(payload)
+
+    def forward(item, decision, reason, answer):
+        wire = _map_adapter_decision(item, decision, answer)
+        terminal = _adapter_terminal(item, wire, decision)
+        target = "threads/" + quote(key[2], safe="") + "/approve"
+        # Do not recurse through task_request: the Room item already owns the claim.
+        with hub.log.command((key, req_id)) as since:
+            hub.room_runner._request(turn.seat, "POST", target, {"request_id": req_id, "decision": wire},
+                                     node=turn.node)
+
+            def project(db):
+                run = _task_run(db, key, turn.generation)
+                if run and run["dispatch_id"] == turn.request_id:
+                    tasks.answer(db, key, req_id, since=since, node_generation=turn.generation)
+
+            with hub.lock:
+                hub.log.project(project, node_id=key[0], node_generation=turn.generation)
+                hub.room_runner._submit(turn)
+        return {"terminal": terminal}
+
+    item = hub.request_room_tool_decision(
+        *turn.key, name if not filtered or name in rooms.ALWAYS_ASK_TOOLS else "Filtered approval",
+        **turn.guards, turn=turn, request_id=req_id, kind=kind, summary=summary,
+        options=options, filtered=filtered, handler=forward)
+    turn.decisions[req_id] = item["id"]
+    return item
+
+
 def sync_thread_detail(hub, key, generation, detail, read_started):
     """Project only a sanitized, explicit list from the same live thread and turn."""
     pending = detail.get("pending_approvals")
     if not isinstance(pending, list) or detail.get("id", key[2]) != key[2]:
         return
+    prompts, cancelled_room = [], []
     try:
         with hub.store.transaction() as db:
             run = _task_run(db, key, generation)
             if run and run["updated_at"] > read_started:
                 return
+            if starting := hub.room_runner.starting_turn(key, generation, run):
+                meta = {k: v for k, v in detail.items() if k != "messages"}
+                starting.early_prompts[key] = lambda: sync_thread_detail(hub, key, generation, meta, read_started)
+                return
+            turn = hub.room_runner.decision_turn(key, generation, run, detail)
             epoch = _current_epoch(run, detail)
             known = {}
             if run and run["state"] in _FINISHED:
@@ -217,16 +264,28 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
                 if req_id not in resolved:
                     ids.add(req_id)
                     # An ID-only reference must not replace a known turn's original prompt.
-                    if not run or _native_prompt(entry) or has_prompt_content(entry):
+                    if not run or _native_prompt(entry) or has_prompt_content(entry) or (
+                            turn and (entry.get("tool_name") or entry.get("tool"))):
+                        if turn:
+                            hub.room_runner.decision_turn(key, generation, run, entry)
+                            prompts.append((req_id, entry))
+                            continue
                         _, created = _upsert_adapter(db, key, known.get(req_id, epoch), req_id, entry)
                         changed |= created
+            if complete and turn:
+                cancelled_room = turn.cancel_prompts(db, turn.decisions.keys() - ids, "resolved_upstream", read_started)
             cancelled = complete and inbox.cancel_missing_adapter(
                 db, *key, epoch, "resolved_upstream", ids, before=read_started,
             )
+        discard_decision_handlers(hub, cancelled_room)
+        for req_id, entry in prompts:
+            _room_prompt(hub, turn, key, req_id, entry)
+    except (rooms.RoomError, AdapterError):
+        return
     except sqlite3.Error:
         logger.warning("Could not reconcile decision inbox from thread detail")
         return
-    if changed or cancelled:
+    if changed or cancelled or cancelled_room:
         broadcast_inbox_updated(hub)
 
 
@@ -243,24 +302,32 @@ def observe_published(hub, event, node_generation, *, filtered=False):
         return
     key = node_id, adapter_id, thread_id
     count = None
+    room_turn, cancelled_room = None, []
     try:
         with hub.store.transaction() as db:
             run = _task_run(db, key, node_generation or "")
-            if not _matches_run(run, payload):
+            if kind in _APPROVAL_EVENTS:
+                if starting := hub.room_runner.starting_turn(key, node_generation, run):
+                    req_id = payload.get("request_id") or payload.get("approval_id")
+                    if isinstance(req_id, str):
+                        starting.early_prompts[key, req_id] = lambda: observe_published(
+                            hub, event, node_generation, filtered=filtered)
+                    return
+            if event.get("node_generation", node_generation) != node_generation or not _matches_run(run, payload):
                 return
             epoch = _current_epoch(run, payload)
             if kind in _APPROVAL_EVENTS:
                 req_id = payload.get("request_id") or payload.get("approval_id")
                 if not isinstance(req_id, str) or not req_id:
                     return
+                room_turn = hub.room_runner.decision_turn(key, node_generation, run, payload)
                 if kind == "turn.approval_required":
                     if not run or run["state"] != "WAITING_APPROVAL" or req_id not in json.loads(run["approval_ids"]):
                         return
-                    if (payload.keys() <= {"request_id", "turn_id"}
+                    if (not room_turn and payload.keys() <= {"request_id", "turn_id"}
                             and _legacy_stub(db, hub._node(node_id, False), run, None)):
                         return  # Leave a proven legacy acknowledgement to the early-receipt path.
-                _, created = _upsert_adapter(db, key, epoch, req_id, payload, filtered=filtered)
-                if created:
+                if not room_turn and _upsert_adapter(db, key, epoch, req_id, payload, filtered=filtered)[1]:
                     count = inbox.pending_count(db)
             elif kind in _TURN_ENDS:
                 turn = payload.get("turn_id") or payload.get("turnId")
@@ -271,11 +338,19 @@ def observe_published(hub, event, node_generation, *, filtered=False):
             else:
                 resolved = payload.get("resolved_approval_id")
                 if isinstance(resolved, str) and resolved:
+                    bound = hub.room_runner.decision_turn(key, node_generation, run, payload)
+                    if bound:
+                        cancelled_room = bound.cancel_prompts(db, [resolved], "resolved_upstream")
                     if inbox.cancel_by_request(
                         db, "adapter", node_id, adapter_id, thread_id, resolved,
                         reason="resolved_upstream", epoch=epoch, include_resolving=False,
-                    ):
+                    ) or cancelled_room:
                         count = inbox.pending_count(db)
+        discard_decision_handlers(hub, cancelled_room)
+        if room_turn:
+            _room_prompt(hub, room_turn, key, req_id, payload, filtered=filtered)
+    except (rooms.RoomError, AdapterError):
+        return
     except sqlite3.Error:
         logger.warning("Could not update decision inbox from event")
         return
@@ -566,7 +641,8 @@ def _legacy_stub(db, node, run, detail):
     ).fetchone() is not None
 
 
-def resolve_approve_route(hub, node_id, node, target, headers, body, request, *, expected_epoch=None):
+def resolve_approve_route(hub, node_id, node, target, headers, body, request, *, expected_epoch=None,
+                          owner_on_loopback=False):
     """Only a legacy node without a pending-list contract may take an early receipt."""
     if hub.store is None:
         return reply({"error": "inbox_unavailable"}, 503)
@@ -586,6 +662,18 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
                 raise AdapterError(409, "node_changed", "Target node is no longer active")
             with hub.store.transaction() as db:
                 run = _task_run(db, key, generation)
+                try:
+                    turn = hub.room_runner.decision_turn(key, generation, run, {})
+                except rooms.RoomError:
+                    raise AdapterError(409, "stale_epoch", "Room turn is no longer active") from None
+                if turn:
+                    if req_id in turn.decisions:
+                        return inbox.get_item(db, turn.decisions[req_id]), False
+                    if detail is None:
+                        return None, False  # Live detail must also enter through the Room gate.
+                    raise AdapterError(404, "not_found", "No pending Room approval")
+                if hub.room_runner.starting_turn(key, generation, run):
+                    raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
                 row = inbox.find_adapter_item(db, *key, req_id)
                 if not run or (row and row["epoch"] == run["turn_count"]):
                     return row, False
@@ -652,6 +740,7 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
     return resolve_decision(
         hub, row["id"], canonical, expected_epoch=expected_epoch, raw_decision=raw_decision,
         raw_body=body, node=node, target=target, headers=headers, allow_legacy_response=True,
+        owner_on_loopback=owner_on_loopback, answer=raw_decision if canonical == "answer" else None,
     )
 
 

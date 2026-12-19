@@ -4,6 +4,7 @@ Node requests (including embedded worktree registration) and waits for receipts
 always run outside it. A receipt identifies one turn, not just a reusable thread.
 """
 
+from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
@@ -15,7 +16,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from secrets import token_hex
 import sqlite3
-from time import time
+from time import monotonic, time
 from urllib.parse import quote, urlencode
 
 from hyperade_adapter_base import AdapterError
@@ -37,8 +38,9 @@ _ROUTE = re.compile(r"/api/rooms(?:/([a-z0-9_-]+)(?:/(archive|messages|message|t
 _TARGET = "node_id adapter_id workspace_id"
 _END = ("turn.completed", "turn.failed", "turn.stopped")
 _INACTIVE = ("removed", "dormant")
+_NON_SESSION_404 = ("Unknown route", "Unknown adapter", "Workspace not found")
 _RULES = ("Never push or merge. Never share raw directories, credentials, logs or environment. "
-          "For cross-node handoff use B2-08 (verify patch_sha256) and Drop v2. "
+          "For cross-node handoff use Task Handoff (verify patch_sha256) and Drop v2. "
           "Ask the operator for approval when required; silence is not consent.")
 _TIERS = {"read_only": "Read only. Do not write any files or run mutating commands.",
           "plan": "Plan only. Do not edit.", "ask": "Ask before editing.",
@@ -72,6 +74,31 @@ def _valid_receipt(data):
         return False
     return all(v is None or type(v) is int and 0 <= v < 2**63
                for v in (data.get("turn_seq"), data.get("epoch")))
+
+
+def _instance(node):
+    # SSH authenticates /status before installing a new forwarding client.
+    if isinstance(node, EmbeddedNode):
+        return node.app.instance_id
+    for name in ("snapshot_instance_id", "instance_id", "node_instance_id"):
+        value = getattr(node, name, None)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _same_node(turn, node):
+    if node is None:
+        return False
+    peer = getattr(node, "peer", None)
+    if isinstance(peer, dict) and (peer.get("id") != turn.origin[0]
+                                   or peer.get("registration_id", turn.generation) != turn.generation):
+        return False
+    instance = turn.receipt.get("node_instance_id")
+    live = _instance(node)
+    if node is not turn.node:
+        return bool(instance and live == instance)
+    return not (instance and live and live != instance)
 
 
 def _safe(text):
@@ -170,10 +197,14 @@ def handle_rooms(handler, hub, path, url, *, epoch, owner_on_loopback):
         with hub.write_scope(expected_epoch=epoch):
             if method == "GET":
                 with hub.store.transaction() as db:
-                    return reply(_read(db, rid, resource, extension_query(url.query)))
+                    view = _read(db, rid, resource, extension_query(url.query))
+                if "seats" in view:
+                    view["seats"] = [runner.seat_view(seat) for seat in view["seats"]]
+                return reply(view)
             if method == "DELETE":
                 if sid:
-                    return reply({"ok": True, "seat": runner.change_seat(rid, sid, {}, owner_on_loopback, remove=True)})
+                    seat = runner.change_seat(rid, sid, {}, owner_on_loopback, remove=True)
+                    return reply({"ok": True, "seat": runner.seat_view(seat)})
                 return reply({"ok": True, "room": runner.retire(rid, delete=True)})
             if method != "POST":
                 raise AdapterError(405, "method_not_allowed", "Invalid Room method")
@@ -184,8 +215,8 @@ def handle_rooms(handler, hub, path, url, *, epoch, owner_on_loopback):
                 return reply({"room": runner.retire(rid)})
             if resource == "seats":
                 if sid:
-                    return reply({"seat": runner.change_seat(rid, sid, body, owner_on_loopback)})
-                return reply({"seat": runner.add_seat(rid, body, owner_on_loopback)}, 201)
+                    return reply({"seat": runner.seat_view(runner.change_seat(rid, sid, body, owner_on_loopback))})
+                return reply({"seat": runner.seat_view(runner.add_seat(rid, body, owner_on_loopback))}, 201)
             if resource == "message":
                 _fields(body, "body", "expected_room_epoch")
                 return reply(runner.message(rid, owner=owner_on_loopback, **body))
@@ -231,6 +262,11 @@ class _Turn:
     owner: bool
     task: dict | None = None
     token: str | None = field(default=None, repr=False)
+    request_id: str = field(default_factory=lambda: "room-" + token_hex(16))
+    turn_count: int | None = None
+    unconfirmed: bool = False
+    decisions: dict = field(default_factory=dict)
+    early_prompts: dict = field(default_factory=dict, repr=False)
     receipt: dict | None = None
     node: object = None
     generation: str | None = None
@@ -258,10 +294,26 @@ class _Turn:
         if self.collection:
             self.collection.threads.add((*self.origin, thread_id))
 
+    def cancel_prompts(self, db, requests, reason, before=None):
+        """Only unclaimed decisions of this dispatch; never race a resolving /approve."""
+        cancelled = []
+        for request in requests:
+            item_id = self.decisions.get(request)
+            if item_id and db.execute("""UPDATE decision_items SET status='cancelled', reason=?, settled_at=?
+                                         WHERE id=? AND status='pending' AND (? IS NULL OR created_at<=?)""",
+                                      (reason, time(), item_id, before, before)).rowcount:
+                cancelled.append(item_id)
+        return cancelled
+
 
 class RoomRunner:
     def __init__(self, hub):
         self.hub = hub
+        self.on_run_finished = None
+        self._runs = {}  # (room, root) -> epoch, including gaps between successive batches
+        self._tree_claims = set()
+        self._checkouts = {}
+        self._refreshing = set()
         self._running = {}  # (room, seat) -> _Turn; protected by hub.lock
         self._blind = {}
         self._retiring = set()
@@ -359,6 +411,8 @@ class RoomRunner:
         value = decode_json(raw, max_bytes=JSON_LIMIT)
         if not 200 <= status < 300:
             code = value.get("error") if isinstance(value, dict) else None
+            if status == 404 and code == "not_found" and value.get("message") in _NON_SESSION_404:
+                code = "route_not_found"
             raise AdapterError(status, code or "node_request_failed", "Room node request failed")
         if not isinstance(value, (dict, list)):
             raise AdapterError(502, "invalid_node_response", "Invalid Room node response")
@@ -373,11 +427,100 @@ class RoomRunner:
 
     def _tree(self, seat, *, node=None):
         rows = self._request(seat, "GET", "worktrees", node=node, workspace_id=seat["workspace_id"])
-        for row in rows:
-            if (isinstance(row, dict) and row.get("is_hyperade") is True and row.get("task_id") == seat["worktree_task_id"]
-                    and row.get("branch") == seat["worktree_branch"] == "hyperade/" + row["task_id"]):
-                return row
+        matches = [row for row in rows if isinstance(row, dict) and row.get("is_hyperade") is True
+                   and row.get("task_id") == seat["worktree_task_id"]
+                   and row.get("branch") == seat["worktree_branch"] == "hyperade/" + row["task_id"]]
+        if len(matches) == 1:
+            return matches[0]
         raise AdapterError(409, "unmanaged_worktree", "Room worktree unavailable")
+
+    @contextmanager
+    def worktree_claim(self, node_id, task, *, deleting=False):
+        """Cover creation through ledger commit, including the gap before a seat owns the tree."""
+        key = node_id, task
+        with self.hub.lock:
+            busy = key in self._tree_claims
+            if deleting and not busy:
+                with self.hub.store.transaction() as db:
+                    busy = db.execute("""SELECT 1 FROM room_seats s JOIN rooms r ON r.id=s.room_id
+                                         WHERE s.node_id=? AND s.worktree_task_id=?
+                                         AND s.status!='removed' AND r.status!='deleted' LIMIT 1""", key).fetchone()
+            if busy:
+                raise AdapterError(409, "worktree_in_use_by_room", "Checkout reserved by a Room")
+            self._tree_claims.add(key)
+        try:
+            yield
+        finally:
+            with self.hub.lock:
+                self._tree_claims.discard(key)
+
+    @staticmethod
+    def _checkout_id(seat, catalog, path):
+        if not isinstance(path, str) or not path or not isinstance(catalog, list):
+            return None
+        matches = [w.get("id") for w in catalog if isinstance(w, dict) and w.get("path") == path]
+        if len(matches) == 1 and isinstance(wid := matches[0], str) and wid.strip() and wid != seat["workspace_id"]:
+            if sum(isinstance(w, dict) and w.get("id") == wid for w in catalog) == 1:
+                return wid
+        return None
+
+    def _cache_checkout(self, key, path, wid):
+        self._checkouts[key] = path, wid, monotonic()
+        if len(self._checkouts) > 256:
+            del self._checkouts[next(iter(self._checkouts))]
+
+    def _refresh_checkout(self, seat, node, key, path=None, expected=None):
+        wid = None
+        try:
+            if path is None:
+                path = self._tree(seat, node=node).get("path")
+            catalog = self._request(seat, "GET", "workspaces", node=node)
+            wid = self._checkout_id(seat, catalog, path)
+            if expected is not None and expected != wid:
+                wid = None
+        except (AdapterError, rooms.RoomError, OSError, HTTPException, ValueError, TypeError):
+            pass  # Offline is not permission to show the source diff.
+        with self.hub.lock:
+            self._refreshing.discard(key)
+            if (self.hub.closed.is_set() or self.hub.demo_mode
+                    or node is not self.hub._node(seat["node_id"], False)):
+                return
+            with self.hub.store.transaction() as db:
+                room = rooms.get_room(db, seat["room_id"])
+                current = rooms.get_seat(db, seat["room_id"], seat["id"])
+            if (room["status"] != "deleted" and current["status"] != "removed"
+                    and current["epoch"] == seat["epoch"] and current["worktree_task_id"] == key[-1]):
+                self._cache_checkout(key, path, wid)
+                if wid:
+                    self.hub._publish_room_event(_event(room))
+
+    def _queue_checkout(self, seat, node, key, path=None, expected=None):
+        if key not in self._refreshing and len(self._refreshing) < 2:
+            self._refreshing.add(key)
+            self._workers.submit(self._refresh_checkout, seat, node, key, path, expected)
+
+    def seat_view(self, seat):
+        """HTTP-only projection. Never make a polling request wait for a remote Git operation."""
+        view = dict(seat, worktree_workspace_id=None)
+        task = seat["worktree_task_id"]
+        if not task or seat["status"] == "removed" or seat["worktree_branch"] != "hyperade/" + task:
+            return view
+        with self.hub.lock:
+            node = self.hub._node(seat["node_id"], False)
+            if node is None or self.hub.closed.is_set():
+                return view
+            key = node, seat["adapter_id"], seat["workspace_id"], task
+            path, wid, checked = self._checkouts.get(key, (None, None, 0))
+            if not checked or monotonic() - checked > 30:
+                self._queue_checkout(seat, node, key)
+                return view
+        if isinstance(node, EmbeddedNode) and path:
+            try:
+                wid = self._checkout_id(seat, node.app.list_workspaces(seat["adapter_id"]), path)
+            except (AdapterError, OSError, ValueError):
+                wid = None
+        view["worktree_workspace_id"] = wid
+        return view
 
     def _preflight(self, seats):
         # Check the entire set before retiring even the first binding.
@@ -399,7 +542,7 @@ class RoomRunner:
             self._request(seat, "DELETE", "worktrees/" + task, node=node,
                           workspace_id=seat["workspace_id"], force=0, delete_branch=int(rollback))
 
-    def _workspace(self, turn):
+    def _workspace(self, turn, claims):
         seat, node = turn.seat, turn.node
         source = seat["workspace_id"]
         if seat["permission_tier"] == "read_only":
@@ -407,18 +550,17 @@ class RoomRunner:
         if seat["worktree_task_id"]:
             tree = self._tree(seat, node=node)
             catalog = self._request(seat, "GET", "workspaces", node=node)
-            matches = [w["id"] for w in catalog if isinstance(w, dict) and w.get("path")
-                       and w.get("path") == tree.get("path") and isinstance(w.get("id"), str)
-                       and w["id"].strip() and w["id"] != source]
-            if len(matches) != 1:
+            wid = self._checkout_id(seat, catalog, tree.get("path"))
+            if not wid:
                 raise AdapterError(409, "worktree_isolation_required", "Checkout not registered")
-            return matches[0], None, tree["path"]
+            return wid, None, tree["path"]
         # Local and remote use the same node-owned create_worktree + registration.
         # Never adopt an existing branch just because a truncated slug matches.
         for attempt in range(_MAX_BRANCH_RETRIES + 1):
             task = worktree_task_id(seat["room_id"], seat["nickname"], seat["epoch"],
                                     seat_id=seat["id"], attempt=attempt)
             try:
+                claims.enter_context(self.worktree_claim(seat["node_id"], task))
                 tree = self._request(seat, "POST", "worktrees", {"workspace_id": source, "task_id": task}, node=node)
                 break
             except AdapterError as exc:
@@ -431,7 +573,7 @@ class RoomRunner:
                         return source, None, str(root)
                 # An existing branch without a checkout also rejects 'worktree add -b'.
                 if (attempt == _MAX_BRANCH_RETRIES or exc.status != 409
-                        or exc.code not in ("worktree_exists", "git_failed")):
+                        or exc.code not in ("worktree_exists", "git_failed", "worktree_in_use_by_room")):
                     raise
         wid = tree.get("workspace_id") if isinstance(tree, dict) else None
         if (not isinstance(wid, str) or not wid.strip() or wid == source
@@ -461,7 +603,7 @@ class RoomRunner:
         busy = [s for s in rooms.list_seats(db, rid) if s["status"] == "busy" and s["id"] not in live]
         return list(live.values()), busy
 
-    def _prepare_batch(self, turns, cleanup, roots, busy):
+    def _prepare_batch(self, turns, cleanup, roots, busy, claims):
         # Resolve ledger-only busy seats without creating or changing any checkout.
         for seat in busy:
             node, _ = self._route(seat, "GET", "workspaces")
@@ -472,7 +614,7 @@ class RoomRunner:
                     raise _workspace_conflict()  # Never substitute the source for a busy checkout.
             roots.append((seat["node_id"], self._workspace_root(seat, node, seat["workspace_id"], path)))
         for turn in turns:
-            turn.workspace_id, turn.created, path = self._workspace(turn)
+            turn.workspace_id, turn.created, path = self._workspace(turn, claims)
             if turn.created:
                 cleanup.callback(self._delete_tree, turn.seat | turn.created, node=turn.node, rollback=True)
             turn.root_path = self._workspace_root(turn.seat, turn.node, turn.workspace_id, path)
@@ -509,15 +651,46 @@ class RoomRunner:
                 turn.token = None
         return retired
 
+    def _take_runs(self, rid=None, *, root=None, epoch=None):
+        """Claim terminal callbacks once under hub.lock, only after the ledger commits."""
+        keys = [key for key, value in self._runs.items() if (rid is None or key[0] == rid)
+                and (root is None or key[1] == root) and (epoch is None or value == epoch)]
+        for key in keys:
+            del self._runs[key]
+        return [key[1].removeprefix("run-") for key in keys]
+
+    def notify_runs(self, runs, status="failed"):
+        if self.on_run_finished is not None:
+            for run_id in runs:
+                try:
+                    self.on_run_finished(run_id, status, None)
+                except Exception:
+                    _LOG.warning("Room completion callback failed")
+
+    def _interrupt(self, rid, sid=None):
+        retired = self._forget(rid, sid)
+        runs = self._take_runs(rid) if sid is None else []
+        for turn in retired:
+            runs.extend(self._take_runs(rid, root=turn.root, epoch=turn.room["epoch"]))
+        return retired, runs
+
     def _stop(self, turns):
         for turn in turns:
             receipt = turn.receipt
-            if receipt and type(receipt.get("turn_seq")) is int:
+            if not receipt or turn.unconfirmed or type(receipt.get("turn_seq")) is not int:
+                continue
+            with suppress(AdapterError, rooms.RoomError, OSError, HTTPException, ValueError, RuntimeError, sqlite3.Error):
+                with self.hub.lock:
+                    node = self.hub._node(turn.origin[0], False)
+                    if self.hub._node_generation(turn.origin[0]) != turn.generation or not _same_node(turn, node):
+                        continue
+                    if node is not turn.node:
+                        with self.hub.store.transaction() as db:
+                            self._verify_receipt(db, turn)
                 # Do not stop a later user turn on a recycled thread.
                 tid = quote(receipt["thread_id"], safe="")
-                with suppress(AdapterError, rooms.RoomError, OSError, HTTPException, ValueError):
-                    self._request(turn.seat, "POST", f"threads/{tid}/stop",
-                                  {"expected_turn_seq": receipt["turn_seq"]}, node=turn.node)
+                self._request(turn.seat, "POST", f"threads/{tid}/stop",
+                              {"expected_turn_seq": receipt["turn_seq"]}, node=node)
 
     def _release(self, db, rid, sid=None):
         blind = rooms.get_room(db, rid)["phase"] == "blind_collect"
@@ -544,7 +717,7 @@ class RoomRunner:
                     if not seats:
                         raise rooms.SeatNotFound()
                     _check(seats[0], data.get("expected_seat_epoch"))
-                if action in ("rebind", "afresh"):
+                if action == "rebind":
                     # Reject an invalid destination before removing a perfectly good checkout.
                     target = {k: data.get(k, seats[0][k]) for k in _TARGET.split()}
                     for key, value in target.items():
@@ -552,7 +725,7 @@ class RoomRunner:
                     for tier in (seats[0]["permission_tier"], data.get("permission_tier")):
                         if tier is not None:
                             rooms.require_permission_allowed(tier, **self._context(target, owner))
-            if action not in ("delete", "remove", "rebind", "afresh"):
+            if action not in ("delete", "remove", "rebind"):
                 yield room, seats
                 return
             self._retiring.add(rid)
@@ -592,13 +765,24 @@ class RoomRunner:
                     self._release(db, rid)
                 action = rooms.room_delete if delete else rooms.room_archive
                 room = action(db, rid, **options)
-            retired = self._forget(rid)
+            retired, runs = self._interrupt(rid)
         self._stop(retired)
+        self.notify_runs(runs)
         return room
 
-    def pause_or_resume(self, rid, action, data, owner):
+    def cancel_run(self, room_id: str, run_id: str, room_epoch: int) -> None:
+        try:
+            with self.hub.write_scope():
+                self.pause_or_resume(room_id, "pause", {"expected_room_epoch": room_epoch}, False,
+                                     cancel_root="run-" + run_id)
+        except Exception:
+            return  # An expired receipt never authorizes a retry against another room epoch.
+
+    def pause_or_resume(self, rid, action, data, owner, *, cancel_root=None):
         with self.hub.lock:
-            with self._tx(rid) as (db, options):
+            if cancel_root is not None and self._runs.get((rid, cancel_root)) != data["expected_room_epoch"]:
+                return
+            with self._tx(rid if cancel_root is None else None) as (db, options):
                 _room(db, rid, active=action == "pause", write=True, expected=data.get("expected_room_epoch"))
                 if action == "resume":
                     privileged = next((s for s in rooms.list_seats(db, rid)
@@ -610,10 +794,11 @@ class RoomRunner:
                     self._release(db, rid)
                     # The ledger's pause primitive also clears live stream snapshots.
                     room = rooms._pause(db, rid, time(), **options)
-                    event = _event(room, "owner")
-            retired = self._forget(rid)
+                    event = _event(room, "timeout" if cancel_root else "owner")
+            retired, runs = self._interrupt(rid)
             self.hub._publish_room_event(event)
-        self._stop(retired)
+        self._stop(t for t in retired if cancel_root is None or t.root == cancel_root)
+        self.notify_runs(runs)
         return room
 
     def change_seat(self, rid, sid, data, owner, *, remove=False):
@@ -624,7 +809,7 @@ class RoomRunner:
             raise rooms.InvalidRoomInput()
         _fields(data, "permission_tier" if action == "permission" else "",
                 "expected_room_epoch expected_seat_epoch " + extra[action] + ("" if action == "permission" else " action"))
-        replace = action in ("remove", "rebind", "afresh")
+        replace = action in ("remove", "rebind")
         events, pause = [], False
         with self._retirement(rid, action, sid, data, owner) as (room, seats):
             before, = seats
@@ -641,17 +826,17 @@ class RoomRunner:
                     if room["lead_seat_id"] == sid:
                         _lead(db, rid, next((s["id"] for s in rooms.list_seats(db, rid)
                                             if s["status"] != "removed"), None))
-                elif action in ("rebind", "afresh"):
+                elif action == "afresh":
+                    if before["status"] in ("busy", "waiting"):
+                        raise AdapterError(409, "thread_busy", "Stop before clearing a session")
+                    seat = rooms.seat_afresh(*args, expected_seat_epoch=before["epoch"], **context)
+                elif action == "rebind":
                     target = {k: data.get(k, before[k]) for k in _TARGET.split()}
-                    if action == "afresh":
-                        rooms.seat_afresh(*args, **context)
                     seat = rooms.seat_rebind(*args, **target, permission_tier=data.get("permission_tier"),
                                              **self._context(target, owner), **options)
-                    # Rebind never inherits privilege. An afresh turn keeps the same target and tier.
-                    if action == "afresh":
-                        seat = rooms.seat_set_permission(*args, before["permission_tier"], **context)
                 elif action == "dormant":
                     self._release(db, rid, sid)
+                    rooms._cancel_decisions(db, rid, options["cancelled_decision_ids"], seat_id=sid)
                     seat = rooms.seat_dormant(*args)
                 elif action == "wake":
                     seat = rooms.seat_wake(*args, **context)
@@ -671,11 +856,12 @@ class RoomRunner:
                         seat = rooms.seat_afresh(*args, **context)
             if action == "stop" and rid in self._blind:
                 self._blind[rid].stopped_seats.add(sid)
-            retired = self._forget(rid, None if pause else sid)
+            retired, runs = self._interrupt(rid, None if pause else sid)
             deferred = rid in self._pending_advance
             for event in events:
                 self.hub._publish_room_event(event)
         self._stop(retired)
+        self.notify_runs(runs)
         if not deferred and room["phase"] != "idle" and (
                 replace or action == "dormant" or action == "stop" and not pause and room["mode"] == "independent"):
             self.task_updated(rid, self.hub.mode_epoch())
@@ -718,6 +904,14 @@ class RoomRunner:
                 turn.collection = group
                 group.workspaces.update((*turn.origin, wid) for wid in (turn.seat["workspace_id"], turn.workspace_id))
         self._running.update((turn.key, turn) for turn in turns)
+        for turn in turns:
+            task = turn.seat["worktree_task_id"]
+            if task and turn.workspace_id != turn.seat["workspace_id"]:
+                key = turn.node, turn.origin[1], turn.seat["workspace_id"], task
+                if turn.created and not isinstance(turn.node, EmbeddedNode):
+                    self._queue_checkout(turn.seat, turn.node, key, str(turn.root_path), turn.workspace_id)
+                else:
+                    self._cache_checkout(key, str(turn.root_path), turn.workspace_id)
         if not msg:
             self.hub._publish_room_event(_event(room))
         return []
@@ -725,7 +919,7 @@ class RoomRunner:
     def _schedule(self, rid, plan, *, run_id=None, advance=None):
         """For a fan-out, preview the plan, resolve checkouts unlocked, then replan and CAS before charging."""
         prepared = None
-        with ExitStack() as cleanup:
+        with ExitStack() as claims, ExitStack() as cleanup:
             while True:
                 with self.hub.lock:
                     if advance and rid in self._retiring:
@@ -734,7 +928,7 @@ class RoomRunner:
                         with self.hub.store.transaction() as db:
                             current = _room(db, rid, active=True, expected=expected)
                         self._pending_advance[rid] = current["epoch"], owner, root
-                        return current, None
+                        return current, None, []
                     with self._tx(rid) as (db, options):
                         room, turns, msg = plan(db)
                         for turn in turns:
@@ -758,31 +952,43 @@ class RoomRunner:
                     if not preview:
                         if turns:
                             cleanup.pop_all()  # The ledger now owns every newly created checkout.
+                        if run_id is not None:
+                            self._runs[rid, msg["root_id"]] = room["epoch"]
                         retired = self._register(current, turns, msg, brake)
+                        finished = []
+                        if brake:
+                            finished = self._take_runs(rid)
+                        elif current["phase"] == "idle" and not any(r == rid for r, _ in self._running):
+                            finished = self._take_runs(rid, epoch=current["epoch"])
                         break
                 prepared = turns
-                self._prepare_batch(prepared, cleanup, roots, busy)
+                self._prepare_batch(prepared, cleanup, roots, busy, claims)
         self._stop(retired)
+        self.notify_runs(finished, "failed" if brake else "ok")
         if brake and run_id is not None:
             raise rooms.RoomPaused()
         self._launch(turns)
-        return current, msg
+        return current, msg, turns
 
-    def dispatch(self, room_id: str, prompt: str, run_id: str):
+    def dispatch(self, room_id: str, prompt: str, run_id: str, *, mentions=None) -> dict:
         """Automation acknowledges real receipts only. It is neither human input nor a loopback owner."""
         if not isinstance(run_id, str) or not run_id.strip():
             raise rooms.InvalidRoomInput()
         with self.hub.write_scope():
-            self.message(room_id, prompt, run_id=run_id)
+            result = self.message(room_id, prompt, run_id=run_id, mentions=mentions)
+        return {"async": True, "room_id": room_id, "room_epoch": result["room"]["epoch"],
+                "root_id": "run-" + run_id, "worktree_task_ids": result["worktree_task_ids"]}
 
-    def message(self, rid, body, *, owner=False, expected_room_epoch=None, run_id=None):
+    def message(self, rid, body, *, owner=False, expected_room_epoch=None, run_id=None,
+                mentions: Collection[str] | None = None):
         if not isinstance(body, str) or not body.strip():
             raise rooms.InvalidRoomInput()
+        names = (frozenset(m.lower() for m in mentions) if mentions is not None else
+                 frozenset(re.findall(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])", body.lower())))
 
         def plan(db):
             room = _room(db, rid, active=True, expected=expected_room_epoch)
             seats = [s for s in rooms.list_seats(db, rid) if s["status"] not in _INACTIVE]
-            names = set(re.findall(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])", body.lower()))
             targets = [s for s in seats if s["nickname"] in names]
             blind = room["mode"] == "independent" and not names
             if names and len(targets) != len(names):
@@ -814,8 +1020,12 @@ class RoomRunner:
             turns = [_Turn(room, seat, root, msg["body"], owner) for seat in targets]
             return room, turns, msg
 
-        current, msg = self._schedule(rid, plan, run_id=run_id)
-        return {"message": msg, "room": current}
+        current, msg, turns = self._schedule(rid, plan, run_id=run_id)
+        result = {"message": msg, "room": current}
+        if run_id is not None:
+            result["worktree_task_ids"] = sorted({t.seat["worktree_task_id"] for t in turns
+                                                  if t.seat["worktree_task_id"]})
+        return result
 
     def _divide(self, db, room, seats, root, owner):
         rid = room["id"]
@@ -914,7 +1124,9 @@ class RoomRunner:
             room = _room(db, rid, active=True, expected=expected_room_epoch)
             seats = [s for s in rooms.list_seats(db, rid) if s["status"] not in _INACTIVE]
             if room["mode"] == "divide":
-                turns = self._divide(db, room, seats, root, owner)
+                # Task updates may arrive before the original turn ends (including MCP).
+                chain = root or next((key for r, key in self._runs if r == rid), None)
+                turns = self._divide(db, room, seats, chain, owner)
             elif room["phase"] == "blind_collect":
                 turns = self._synthesize(db, room, seats)
             else:
@@ -930,13 +1142,38 @@ class RoomRunner:
         if (self._running.get(turn.key) is not turn or self.hub.closed.is_set()
                 or self.hub._node_generation(turn.seat["node_id"]) != turn.generation):
             raise rooms.StaleEpoch()
-        self.hub._ensure_node(turn.seat["node_id"], turn.node)
         seat = rooms.assert_seat_dispatch_allowed(db, *turn.key, **turn.guards, **self._context(turn.seat, turn.owner))
         if (seat["status"] != "busy" or any(seat[k] != turn.seat[k] for k in (
                 "node_id", "adapter_id", "workspace_id", "worktree_task_id", "worktree_branch",
                 "permission_tier", "thread_id"))
                 or rooms.get_room(db, turn.room["id"])["phase"] != turn.room["phase"]):
             raise rooms.StaleEpoch()
+        node = self.hub._node(turn.origin[0], False)
+        if not turn.receipt:
+            self.hub._ensure_node(turn.origin[0], turn.node)
+            return
+        if not _same_node(turn, node):
+            raise rooms.StaleEpoch()
+        state = self._verify_receipt(db, turn)
+        turn.node = node
+        return state
+
+    @staticmethod
+    def _verify_receipt(db, turn):
+        # Neither a recycled thread nor a cached instance from an earlier client is proof.
+        receipt = turn.receipt
+        row = db.execute("""SELECT t.thread_id, t.turn_count, t.state FROM tasks t
+                            JOIN task_receipts r ON r.task_id=t.id AND r.turn_count=t.turn_count
+                            JOIN task_runs c ON c.task_id=t.id AND c.turn_id=r.turn_id
+                            WHERE t.node_id=? AND t.adapter_id=? AND t.node_generation=? AND NOT t.revoked
+                              AND COALESCE(t.node_instance_id,'')=r.node_instance_id
+                              AND r.request_id=? AND r.turn_id=? AND r.node_instance_id=? AND r.turn_seq IS ?""",
+                         (*turn.origin, turn.generation, turn.request_id, receipt["turn_id"],
+                          receipt.get("node_instance_id") or "", receipt.get("turn_seq"))).fetchone()
+        if not row or row["thread_id"] not in turn.aliases or turn.turn_count not in (None, row["turn_count"]):
+            raise AdapterError(502, "unconfirmed_receipt", "Room turn no longer confirmed")
+        turn.turn_count = row["turn_count"]
+        return row["state"]
 
     def _start(self, turn):
         with self.hub.write_scope():
@@ -954,13 +1191,27 @@ class RoomRunner:
             prompt = f"{_RULES}\n{tier}\n\n{turn.prompt}"
             if turn.collection:
                 prompt = "Answer independently. Do not access peer messages, search or artifacts.\n" + prompt
-            body = {"workspace_id": turn.workspace_id, "request_id": token_hex(16), "prompt": prompt}
+            body = {"workspace_id": turn.workspace_id, "request_id": turn.request_id, "prompt": prompt}
             if turn.seat["thread_id"]:
                 body["thread_id"] = turn.seat["thread_id"]
             raw = encode_json(body)
+
+            def validate(data):
+                # Preserve a definite refusal even when task_request wraps it as a 502.
+                if isinstance(data, dict) and (data.get("accepted") is False or data.get("status") in (
+                        "aborted", "cancelled", "canceled", "failed", "stopped")):
+                    turn.unconfirmed = False
+                    return False
+                return (_valid_receipt(data) and data.get("status") not in ("timeout", "unconfirmed_receipt")
+                        and data.get("error") != "unconfirmed_receipt"
+                        and data.get("request_id", turn.request_id) == turn.request_id)
+
+            turn.unconfirmed = True
             response = self.hub.task_request(turn.seat["node_id"], turn.node, target,
                                              {"Content-Type": JSON, "Content-Length": str(len(raw))}, raw,
-                                             validate_receipt=_valid_receipt)
+                                             validate_receipt=validate)
+            if 400 <= response[0] < 500 and response[0] != 408:
+                turn.unconfirmed = False
             receipt = self._result(response)
             try:
                 with self.hub.lock:
@@ -972,15 +1223,21 @@ class RoomRunner:
                         if early:
                             for event in self._frames(db, turn, aliases_only=True):
                                 self._matches(turn, event)
-                        if turn.collection:
-                            turn.collection.pending.discard((*turn.origin, turn.workspace_id))
                         self._live(db, turn)
                         turn.seat = rooms.seat_touch_activity(
                             db, *turn.key, thread_id=receipt["thread_id"], **turn.guards,
                             **self._context(turn.seat, turn.owner))
+                    turn.unconfirmed = False
+                    if turn.collection:
+                        turn.collection.pending.discard((*turn.origin, turn.workspace_id))
+                    self._replay_prompts(turn)
                     if early:
                         self._submit(turn)
             except Exception:
+                # A late valid receipt still pins aliases for a seat stopped or rebound in flight.
+                with self.hub.lock:
+                    if self._running.get(turn.key) is not turn:
+                        turn.unconfirmed = False
                 self._stop([turn])
                 raise
 
@@ -996,13 +1253,21 @@ class RoomRunner:
                 else:
                     self._start(turn)
             except Exception as exc:
-                self._failed_start(turn)
+                self._failed_start(turn, exc)
                 failure = failure or exc
         if failure:
             raise failure
 
-    def _failed_start(self, turn):
+    def _failed_start(self, turn, exc):
         rid, sid = turn.key
+        if isinstance(exc, AdapterError):
+            if exc.code == "unconfirmed_receipt":
+                turn.unconfirmed = True
+            elif 400 <= exc.status < 500 and exc.status != 408:
+                turn.unconfirmed = False
+        if turn.unconfirmed and (turn.collection or turn.receipt):
+            self._abort(turn, quarantine=bool(turn.collection))
+            return
         with self.hub.lock:
             if turn.collection and self._blind.get(rid) is turn.collection:
                 turn.collection.failed_start_seats.add(sid)
@@ -1017,6 +1282,13 @@ class RoomRunner:
                     _room(db, rid, active=True, expected=turn.room["epoch"])
                     seat = rooms.get_seat(db, rid, sid)
                     if seat["epoch"] == turn.seat["epoch"] and seat["status"] == "busy":
+                        if (isinstance(exc, AdapterError) and exc.status == 404 and exc.code in (
+                                "not_found", "session_not_found", "thread_not_found")
+                                and exc.message not in _NON_SESSION_404
+                                and seat["thread_id"] and seat["thread_id"] == turn.seat["thread_id"]
+                                and self.hub._node_generation(turn.origin[0]) == turn.generation):
+                            rooms.seat_afresh(db, rid, sid, expected_seat_epoch=seat["epoch"],
+                                              **self._context(seat, turn.owner))
                         rooms.seat_set_status(db, rid, sid, "idle", **turn.guards)
                         if turn.task:
                             with suppress(rooms.StaleEpoch):
@@ -1034,8 +1306,84 @@ class RoomRunner:
                 pass  # A retired binding must never be reactivated by a failed request.
             finally:
                 self._forget(rid, sid)
+            self._replay_prompts(turn)
+            runs = self._take_runs(rid, root=turn.root, epoch=turn.room["epoch"])
             if advance:
                 self.task_updated(rid, self.hub.mode_epoch())
+        self.notify_runs(runs)
+
+    def _abort(self, turn, *, quarantine=False):
+        """Fail closed on a lost binding. Never pause a successor or stop an unverified node."""
+        rid, sid = turn.key
+        epoch = turn.room["epoch"]
+        with self.hub.lock:
+            if quarantine:
+                if self._blind.get(rid) is not turn.collection:
+                    return
+            elif self._running.get(turn.key) is not turn and self._runs.get((rid, turn.root)) != epoch:
+                return
+            with self._tx() as (db, options):
+                room = rooms.get_room(db, rid)
+                active = room["epoch"] == epoch and room["status"] == "active"
+                if active:
+                    self._release(db, rid)
+                    room = rooms._pause(db, rid, time(), **options)
+                    reason = "unconfirmed_receipt" if quarantine else "room_turn_lost"
+                    rooms.append_message(db, rid, root_id=turn.root, kind="system", body=f"Auto-paused: {reason}.")
+            if active:
+                retired, runs = self._interrupt(rid)
+                if quarantine:
+                    # Keep the wildcard as well as the exact participants until explicit
+                    # resume/retirement. An SSE thread may be indexed long after a timeout.
+                    self._blind[rid] = turn.collection
+                    for pending in retired:
+                        if pending.unconfirmed:
+                            self._running[pending.key] = pending
+                self.hub._publish_room_event(_event(room, reason))
+            elif quarantine:
+                return
+            else:
+                retired = []
+                for old in list(self._running.values()):
+                    if old.key[0] == rid and old.room["epoch"] == epoch:
+                        self._forget(*old.key)
+                runs = self._take_runs(rid, epoch=epoch)
+        self._stop(t for t in retired if t is not turn)
+        self.notify_runs(runs)
+
+    def starting_turn(self, key, generation, run):
+        """SSE can precede even the first receipt that identifies a newly created thread."""
+        dispatch = run and run["state"] in ("RUNNING", "WAITING_APPROVAL") and run["dispatch_id"]
+        for turn in self._running.values():
+            if (turn.origin == key[:2] and turn.generation == generation and turn.token and not turn.receipt
+                    and (not dispatch or turn.request_id == dispatch)
+                    and turn.seat["thread_id"] in (None, key[2])):
+                return turn
+        return None
+
+    @staticmethod
+    def _replay_prompts(turn):
+        callbacks, turn.early_prompts = turn.early_prompts, {}
+        for callback in callbacks.values():
+            callback()
+
+    def decision_turn(self, key, generation, run, payload):
+        """Under hub.lock. A retired Room receipt must never fall back to adapter approval."""
+        dispatch = run and run["dispatch_id"]
+        if not dispatch or not re.fullmatch(r"room-[0-9a-f]{32}", dispatch):
+            if any(t.origin == key[:2] and key[2] in t.aliases for t in self._running.values()):
+                raise rooms.StaleEpoch()
+            return None
+        for turn in self._running.values():
+            if turn.request_id == dispatch and turn.receipt and turn.generation == generation:
+                data = dict(payload)
+                if not (data.get("turn_id") or data.get("turnId")):
+                    data["turn_id"] = run["turn_id"]
+                if key[2] in turn.aliases and self._matches(turn, dict(
+                        type="turn.approval_required", node_id=key[0], adapter_id=key[1],
+                        thread_id=key[2], payload=data)):
+                    return turn
+        raise rooms.StaleEpoch()
 
     def mcp_env(self, room_id, seat_id, seat_epoch):
         """For a local stdio MCP launcher only. Never mutate os.environ or put a token in /turns."""
@@ -1054,9 +1402,13 @@ class RoomRunner:
                 or event.get("node_generation", turn.generation) != turn.generation
                 or payload.get("node_generation", turn.generation) != turn.generation):
             return False
-        for name, expected in (("room_epoch", turn.room["epoch"]), ("seat_epoch", turn.seat["epoch"])):
-            if name in payload and (type(payload[name]) is not int or payload[name] != expected):
+        for name, expected in (("room_epoch", turn.room["epoch"]), ("seat_epoch", turn.seat["epoch"]),
+                               ("turn_count", turn.turn_count)):
+            if expected is not None and name in payload and (type(payload[name]) is not int or payload[name] != expected):
                 return False
+        if (payload.get("node_instance_id") and payload["node_instance_id"] != turn.receipt.get("node_instance_id")
+                or event["type"] in _END and payload.get("request_id", turn.request_id) != turn.request_id):
+            return False
         ids = [tid for tid in (event.get("thread_id"), payload.get("initial_thread_id"))
                if isinstance(tid, str) and tid.strip()]
         if turn.aliases.isdisjoint(ids):
@@ -1069,11 +1421,17 @@ class RoomRunner:
 
     def observe(self, event, generation=None):
         """Called only for newly committed frames under hub.lock. Never block the node pump."""
-        if event["type"] == "thread.updated" or event["type"] in _END:
+        if event["type"] in ("thread.updated", "mesh.updated", *_END):
             if generation is None:
                 generation = self.hub._node_generation(event.get("node_id"))
             for turn in self._running.values():
-                if turn.generation == generation and self._matches(turn, event):
+                if not turn.receipt or not turn.token:
+                    continue
+                node = self.hub._node(turn.origin[0], False)
+                # Remember a rename even if this is the first frame on a replacement tunnel.
+                matched = turn.generation == generation and self._matches(turn, event)
+                if (matched or self.hub._node_generation(turn.origin[0]) != turn.generation
+                        or node is not None and (node is not turn.node or not _same_node(turn, node))):
                     self._submit(turn)
             if event["type"] == "thread.updated":
                 # A stopped or rebound participant can still be renamed by a late node frame.
@@ -1081,6 +1439,13 @@ class RoomRunner:
                     for turn in group.participants:
                         if turn.generation == generation and self._running.get(turn.key) is not turn:
                             self._matches(turn, event)
+
+    def node_revoked(self, node_id):
+        """Formal revocation, not tunnel loss. The worker rechecks after the registry lock releases."""
+        with self.hub.lock:
+            for turn in self._running.values():
+                if turn.origin[0] == node_id:
+                    self._submit(turn)
 
     @staticmethod
     def _frames(db, turn, *, aliases_only=False):
@@ -1122,12 +1487,18 @@ class RoomRunner:
         with self.hub.lock:
             if self._running.get(turn.key) is not turn:
                 return
-            with self._tx() as (db, _):
-                self._live(db, turn)
+            with self._tx() as (db, options):
+                state = self._live(db, turn)
                 result = self._result_text(db, turn)
                 if result is None:
                     return
                 success, text, thread, stopped = result
+                if state == "ABORTED":
+                    success, text = False, "[turn failed or stopped]"
+                if turn.decisions:
+                    if state == "WAITING_APPROVAL":
+                        return  # Synchronous completion during /approve: wait for its confirmed answer.
+                    options["cancelled_decision_ids"].extend(turn.cancel_prompts(db, turn.decisions, "turn_ended"))
                 review = turn.task and turn.task["kind"] == "review"
                 message = rooms.append_message(db, rid, root_id=turn.root, from_seat_id=sid,
                                                kind="review" if review else "answer", body=text, **turn.guards)
@@ -1147,6 +1518,8 @@ class RoomRunner:
                 if stopped:
                     turn.collection.stopped_seats.add(sid)
             self._forget(rid, sid)
+            failed = [] if success else self._take_runs(rid, root=turn.root, epoch=turn.room["epoch"])
+        self.notify_runs(failed)
         self.advance_room(rid, root=turn.root, owner=turn.owner, expected_room_epoch=turn.room["epoch"])
 
     def _submit(self, turn):
@@ -1163,14 +1536,15 @@ class RoomRunner:
         try:
             with self.hub.write_scope(expected_epoch=epoch):
                 if turn:
-                    self._complete(turn)
+                    try:
+                        self._complete(turn)
+                    except (AdapterError, rooms.RoomError, ValueError, OSError, HTTPException, sqlite3.Error):
+                        self._abort(turn)
                 else:
                     with self.hub.store.transaction() as db:
                         room = _room(db, rid, active=True, expected=expected_room_epoch)
                     if room["phase"] != "idle":
                         self.advance_room(rid, expected_room_epoch=room["epoch"], owner=owner, root=root)
-        except (rooms.StaleEpoch, rooms.RoomPaused, rooms.RoomArchived, rooms.RoomDeleted):
-            pass
         except (AdapterError, rooms.RoomError, ValueError, OSError, HTTPException, sqlite3.Error):
             if not self.hub.closed.is_set():
                 _LOG.warning("Room advancement interrupted")
@@ -1192,6 +1566,8 @@ class RoomRunner:
         self._running.clear()
         self._blind.clear()
         self._pending_advance.clear()
+        self._checkouts.clear()
+        return self._take_runs()
 
     def finalize_close(self):
         if self.hub.store is not None and not self.hub.demo_mode:

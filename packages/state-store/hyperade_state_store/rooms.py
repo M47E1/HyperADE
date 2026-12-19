@@ -363,11 +363,23 @@ def revoke_node(db, node_id) -> list[str]:
                   (SELECT id FROM room_seats WHERE node_id=?)""", (node_id,))
     now = time()
     cancelled = []
-    for room_id, seat_id in db.execute("SELECT room_id, id FROM room_seats WHERE node_id=? AND status!='removed'",
-                                       (node_id,)):
+    for room_id, seat_id, task, branch in db.execute(
+            """SELECT room_id, id, worktree_task_id, worktree_branch FROM room_seats
+               WHERE node_id=? AND status!='removed'""", (node_id,)):
         _release_work(db, room_id, seat_id, now)
         _cancel_decisions(db, room_id, cancelled, seat_id=seat_id, reason="node_removed")
-    db.execute("""UPDATE room_seats SET thread_id=NULL, status='dormant', epoch=epoch+1, last_activity_at=?
+        if task or branch:
+            # Never copy a remote path or arbitrary branch text into the ledger. Include archives
+            # without changing their retention clock; tombstones remain closed.
+            label = task if task and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", task) else "N/A"
+            ref = branch if branch == "hyperade/" + label else "N/A"
+            note = f"Node revoked. Manual worktree cleanup required: task {label}, branch {ref}."
+            db.execute("""INSERT INTO room_messages(room_id, root_id, room_epoch, kind, head_line, body,
+                                                     char_len, created_at)
+                          SELECT id, ?, epoch, 'system', ?, ?, ?, ? FROM rooms WHERE id=? AND status!='deleted'""",
+                       ("revoke:" + seat_id, note, note, len(note), now, room_id))
+    db.execute("""UPDATE room_seats SET thread_id=NULL, status='dormant', epoch=epoch+1, last_activity_at=?,
+                  worktree_task_id=NULL, worktree_branch=NULL
                   WHERE node_id=? AND status!='removed'""", (now, node_id))
     return cancelled
 
@@ -472,16 +484,24 @@ def assert_seat_dispatch_allowed(db, room_id, seat_id, *, expected_room_epoch, e
 
 
 def record_tool_decision(db, room_id, seat_id, tool_name, *, request_id, expected_room_epoch,
-                         expected_seat_epoch, summary=None, options=None, filtered=False, extra_redact=None):
+                         expected_seat_epoch, summary=None, options=None, filtered=False, extra_redact=None,
+                         turn_request_id=None, kind=None):
     """Gate ALWAYS_ASK_TOOLS before any tier policy. A decision row is not permission to run."""
     room, seat = _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
-    if not isinstance(tool_name, str) or tool_name not in ALWAYS_ASK_TOOLS:
+    if turn_request_id is None:
+        if not isinstance(tool_name, str) or tool_name not in ALWAYS_ASK_TOOLS:
+            raise InvalidRoomInput("Not a mandatory human decision")
+        kind = "question" if tool_name == "AskUserQuestion" else "approval"
+    elif kind not in ("question", "approval"):
         raise InvalidRoomInput("Not a mandatory human decision")
-    digest = sha256(json.dumps([tool_name, _identity(request_id)], separators=(",", ":")).encode("utf-8")).hexdigest()
+    # Native SSE and detail can describe the same prompt differently. Scope it to the
+    # original dispatch, not a mutable display title or a reusable adapter request ID.
+    scope = tool_name if turn_request_id is None else _identity(turn_request_id)
+    digest = sha256(json.dumps([scope, _identity(request_id)], separators=(",", ":")).encode("utf-8")).hexdigest()
     if filtered:
         summary, options = "[redacted]", None
     row, created = inbox.upsert_pending(
-        db, source="room", kind="question" if tool_name == "AskUserQuestion" else "approval",
+        db, source="room", kind=kind,
         node_id=seat["node_id"], adapter_id=seat["adapter_id"],
         thread_id=seat["thread_id"] or f"room:{room_id}:{seat_id}", epoch=room["epoch"],
         request_id=f"rm:{room_id}:{seat_id}:{expected_seat_epoch}:{digest}",

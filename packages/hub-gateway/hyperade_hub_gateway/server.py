@@ -1249,7 +1249,7 @@ class Handler(BaseHTTPRequestHandler):
             if export:
                 return self._export(parts[3], node, target, **export)
             result = self._forward(parts[3], node, method, target, local_desktop=local_desktop,
-                                   git_body=git_body, epoch=epoch)
+                                   git_body=git_body, epoch=epoch, owner_on_loopback=owner_on_loopback)
         except (OSError, http.client.HTTPException):
             return self._deny(502, "node_transport_failed")
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
@@ -1273,7 +1273,8 @@ class Handler(BaseHTTPRequestHandler):
                           "Content-Disposition": f'attachment; filename="thread.{suffix}"',
                           "X-Content-Type-Options": "nosniff"}, content))
 
-    def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None, epoch=None):
+    def _forward(self, node_id, node, method, target, *, local_desktop=False, git_body=None, epoch=None,
+                 owner_on_loopback=False):
         hub = self.server.gateway
         is_write = method != "GET"
         allow_demo = isinstance(node, DemoNode)
@@ -1342,10 +1343,17 @@ class Handler(BaseHTTPRequestHandler):
                 limit = MEDIA_LIMIT
             body = self._body(limit) if method == "POST" else None
             if method == "POST" and re.fullmatch(PREFIX + r"/agents/[^/]+/(turns|threads/[^/]+/(approve|steer))", target):
-                return hub.task_request(node_id, node, target, headers, body, expected_epoch=epoch)
+                return hub.task_request(node_id, node, target, headers, body, expected_epoch=epoch,
+                                        owner_on_loopback=owner_on_loopback)
             if is_write:
                 with hub.write_scope(expected_epoch=epoch, allow_demo=allow_demo):
                     hub._ensure_node(node_id, node)
+                    if method == "DELETE" and path.startswith(PREFIX + "/agents/") and "/worktrees/" in path:
+                        try:
+                            with hub.room_runner.worktree_claim(node_id, path.rsplit("/", 1)[1], deleting=True):
+                                return node.request(method, target, headers, body)
+                        except AdapterError as exc:
+                            return reply({"error": exc.code}, exc.status)
                     return node.request(method, target, headers, body)
             return node.request(method, target, headers, body)
         if separator:

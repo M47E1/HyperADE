@@ -943,6 +943,61 @@ class AutomationTests(unittest.TestCase):
         self.tick()
         self.assertEqual(self.finished("failed")["run_id"], run_id)
 
+    def test_signed_webhook_real_room_runner_waits_for_chain_and_cancels_exact_turn(self):
+        self.dispatch = None  # Use Gateway's production dispatch, completion and timeout wiring.
+        self.start()
+        service = self.hub.automations
+        service.stop()
+        seat = dict(node_id="local", adapter_id="codex", permission_tier="read_only")
+        with self.hub.store.transaction() as db:
+            rooms.create_room(db, "Review", "divide", room_id="r-1")
+            for name in ("atlas", "beacon"):
+                rooms.add_seat(db, "r-1", **seat, nickname=name, workspace_id=name)
+            rooms.create_task(db, "r-1", title="Check changes")
+        self.create(secret=None, prompt_template="Inspect {{body_preview}}", timeout_s=10)
+        calls, stops = [], []
+
+        def node(method, target, headers, raw):
+            self.assertFalse(self.hub.lock._is_owned())
+            if target.endswith("/workspaces"):
+                return reply([{"id": n, "path": str(self.root / n)} for n in ("atlas", "beacon")])
+            if target.endswith("/stop"):
+                stops.append((target, json.loads(raw)))
+                return reply({"ok": True})
+            self.assertTrue(target.endswith("/turns"))
+            calls.append(json.loads(raw))
+            return reply(dict(thread_id=calls[-1]["workspace_id"], turn_id=str(len(calls)), turn_seq=len(calls)))
+
+        def trigger(nonce):
+            body = b"@beacon"
+            rid = self.hook(custom(self.now, nonce=nonce, body=body), body=body)["run_id"]
+            receipt = self.wait_for(lambda: service._running[rid].room)
+            self.assertEqual(receipt.root_id, "run-" + rid)
+            self.assertIn("@beacon", calls[-1]["prompt"])
+            self.assertEqual(calls[-1]["workspace_id"], "atlas")
+            self.assertIsNone(self.runs()[0]["worktree_task_id"])
+            return rid
+
+        with (patch.object(service, "_secrets", return_value={AUTO: KEY}),
+              patch.object(self.hub.local, "request", side_effect=node)):
+            first = trigger(NONCE)
+            for i in range(1, 4):  # starter, work, independent review
+                self.assertEqual(self.runs()[0]["status"], "running")
+                self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id=calls[-1]["workspace_id"],
+                                       type="turn.completed", payload={"turn_id": str(i), "text": "private output"}),
+                                  demo=False)
+                self.hub.room_runner._callbacks.submit(lambda: None).result(timeout=5)
+            self.assertEqual(self.finished()["run_id"], first)
+            self.assertNotIn("private output", self.runs()[0]["summary"])
+            second = trigger(NONCE + "2")
+            self.now += 10
+            self.tick()
+            self.assertEqual(self.finished("timeout")["run_id"], second)
+            self.assertEqual(stops, [("/node/v1/agents/codex/threads/atlas/stop", {"expected_turn_seq": 4})])
+            self.assertFalse(service._running or service._draining)
+            with self.hub.store.transaction() as db:
+                self.assertEqual(rooms.get_room(db, "r-1")["status"], "paused")
+
     def test_early_room_result_waits_for_valid_receipt_and_never_retries_dispatch(self):
         self.async_room()
         service = self.hub.automations

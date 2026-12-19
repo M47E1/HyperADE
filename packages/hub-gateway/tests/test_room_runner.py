@@ -181,6 +181,262 @@ class RoomRunnerTests(unittest.TestCase):
             self.assertRegex(retry, r"^[a-z0-9][a-z0-9_-]{0,47}$")
             self.assertRegex(retry, r"-[0-9a-f]{6}$")
 
+    def test_room_callbacks_outside_locks_and_epoch_scoped_cancellation(self):
+        results = []
+
+        def finished(*args):
+            unlocked = self.hub.store._lock.acquire(timeout=1)
+            if unlocked:
+                self.hub.store._lock.release()
+            results.append((args, unlocked, self.hub.lock._is_owned()))
+
+        self.runner.on_run_finished = finished
+        self.room(READER, SECOND, mode="independent")
+        receipt = self.runner.dispatch(self.rid, "@nobody", "blind", mentions=frozenset())
+        self.assertEqual(receipt, {"async": True, "room_id": self.rid, "root_id": "run-blind",
+                                   "room_epoch": 1, "worktree_task_ids": []})
+        self.assertEqual(len(self.calls), 2)
+        for call in self.calls[:]:
+            self.finish(call)
+        self.assertFalse(results)
+        self.finish(self.calls[-1])
+        self.finish(self.calls[-1])
+        self.runner.dispatch(self.rid, "@atlas", "timed", mentions={"BEACON"})
+        self.assertEqual(self.calls[-1][0]["workspace_id"], "second")
+        self.runner.cancel_run(self.rid, "blind", 1)
+        self.assertEqual(self.state()["room"]["status"], "active")
+        self.runner.cancel_run(self.rid, "timed", 1)
+        self.app.steer_or_stop.assert_called_once()
+        self.api("POST", self.path + "/resume", {})
+        self.runner.dispatch(self.rid, "@atlas", "next")
+        self.runner.cancel_run(self.rid, "timed", 1)
+        self.app.steer_or_stop.assert_called_once()
+        self.finish(self.calls[-1], "private", kind="turn.failed")
+        self.runner.dispatch(self.rid, "@atlas", "demo")
+        self.hub.toggle_demo(True)
+        self.assertEqual(results, [((rid, status, None), True, False) for rid, status in
+                                   (("blind", "ok"), ("timed", "failed"), ("next", "failed"), ("demo", "failed"))])
+
+    def test_blind_uncertain_delivery_keeps_late_sse_isolated_until_owner_resume(self):
+        for status in (408, 500, 504, None, "unconfirmed_receipt", 409):
+            with self.subTest(status=status):
+                (seat,) = self.room(READER, mode="independent")
+                done = self.runner.on_run_finished = Mock()
+
+                def lost(*args):
+                    self.start(*args)
+                    if status is None:
+                        raise TimeoutError
+                    if status == 409:
+                        raise AdapterError(status, "unconfirmed_receipt", "No confirmation")
+                    if isinstance(status, int):
+                        raise AdapterError(status, "node_error", "Lost receipt")
+                    return {"status": status}
+
+                self.app.start_turn.side_effect = lost
+                with self.assertRaises((AdapterError, TimeoutError)):
+                    self.runner.dispatch(self.rid, "Blind", "lost")
+                done.assert_called_once_with("lost", "failed", None)
+                self.assertIn((self.rid, seat["id"]), self.runner._running)
+                self.assertIn(("local", "codex", "source"), self.runner._blind[self.rid].pending)
+                self.assertEqual(self.state()["room"]["status"], "paused")
+                canary = "LateBlind" + str(len(self.calls))
+                self.publish(self.calls[-1], "turn.delta", delta=canary)
+                with self.hub.store.transaction() as db:
+                    self.assertTrue(search.query(db, canary))
+                self.assertFalse(self.api("GET", "/api/search?q=" + canary)["results"])
+                self.api("POST", self.path + "/resume", {})
+                self.assertTrue(self.api("GET", "/api/search?q=" + canary)["results"])
+
+    def test_blind_explicit_refusal_is_not_ambiguous_delivery(self):
+        for result in ({"accepted": False}, {"status": "cancelled"}, AdapterError(403, "denied", "Rejected")):
+            with self.subTest(result=result):
+                self.room(READER, mode="independent")
+                self.app.start_turn.side_effect = [result]
+                done = self.runner.on_run_finished = Mock()
+                with self.assertRaises(AdapterError):
+                    self.runner.dispatch(self.rid, "Blind", "refused")
+                self.drain()
+                self.assertNotIn(self.rid, self.runner._blind)
+                self.assertEqual(self.state()["room"]["status"], "active")
+                done.assert_called_once_with("refused", "failed", None)
+
+    def test_reconnected_client_must_match_authenticated_instance_generation_and_receipt(self):
+        for i, change in enumerate(("same", "instance", "generation", "receipt", "revoke")):
+            with self.subTest(change=change):
+                peer = "ssh-" + str(i)
+                client = Mock(snapshot_instance_id="pinned", allowlist=None)
+                self.hub.remote[peer] = client
+                self.addCleanup(self.hub.remote.pop, peer, None)
+                self.hub._mesh_generations[peer] = "registered"
+                client.request.side_effect = [reply([{"id": "source", "path": "/work"}]),
+                                              reply(dict(thread_id="t", turn_id="turn", turn_seq=7,
+                                                         node_instance_id="pinned"))]
+                self.room(dict(READER, node_id=peer))
+                done = self.runner.on_run_finished = Mock()
+                self.runner.dispatch(self.rid, "Task", change)
+                self.hub.remote.pop(peer)
+                self.hub._mesh_changed()
+                self.drain()
+                self.assertEqual(self.state()["seats"][0]["status"], "busy")
+                if change == "revoke":
+                    with self.hub.lock:
+                        self.hub.ssh_nodes._purge_revoked(peer, "registered")
+                else:
+                    if change == "receipt":
+                        with self.hub.store.transaction() as db:
+                            db.execute("UPDATE task_receipts SET request_id='other'")
+                    if change == "generation":
+                        self.hub._mesh_generations[peer] = "replacement"
+                    fresh = Mock(peer={"id": peer, "registration_id": "registered"},
+                                 snapshot_instance_id="different" if change == "instance" else "pinned")
+                    self.hub.remote[peer] = fresh
+                    if change == "same":
+                        thread = dict(node_id=peer, adapter_id="codex", thread_id="native")
+                        self.hub._publish(dict(thread, type="thread.updated",
+                                               payload=dict(turn_id="turn", initial_thread_id="t")), demo=False)
+                        self.hub._publish(dict(thread, type="turn.completed",
+                                               payload=dict(turn_id="turn", text="after reconnect")), demo=False)
+                    else:
+                        self.hub._mesh_changed()
+                    fresh.request.assert_not_called()
+                self.drain()
+                room = self.state()
+                self.assertEqual(room["room"]["status"], "active" if change == "same" else "paused")
+                self.assertNotEqual(room["seats"][0]["status"], "busy")
+                done.assert_called_once_with(change, "ok" if change == "same" else "failed", None)
+
+    @unittest.skipUnless(shutil.which("git"), "Git required")
+    def test_checkout_http_only_projection_delete_guard_and_afresh_keep_dirty_tree(self):
+        repository(self.repo)
+        (seat,) = self.room(LOCAL)
+        result = self.runner.dispatch(self.rid, "Start", "git")
+        payload = self.calls[-1][0]
+        self.assertIn("Task Handoff (verify patch_sha256) and Drop v2", payload["prompt"])
+        self.assertNotIn("B2-08", payload["prompt"])
+        self.finish(self.calls[-1])
+        bound, = self.state()["seats"]
+        task = bound["worktree_task_id"]
+        self.assertEqual(result["worktree_task_ids"], [task])
+        wid = payload["workspace_id"]
+        self.assertEqual(bound["worktree_workspace_id"], wid)
+        with self.hub.store.transaction() as db:
+            self.assertNotIn("worktree_workspace_id", rooms.get_seat(db, self.rid, seat["id"]))
+        route = "/api/nodes/local/agents/codex/worktrees/" + task + "?workspace_id=source&force=1"
+        self.assertEqual(self.api("DELETE", route, status=409), {"error": "worktree_in_use_by_room"})
+        self.catalog["ambiguous"] = self.catalog[wid]
+        self.assertIsNone(self.state()["seats"][0]["worktree_workspace_id"])
+        del self.catalog["ambiguous"]
+        dirty = Path(self.catalog[wid]) / "file.txt"
+        dirty.write_bytes(b"keep")
+        for code, message in (("route_not_found", "not found"), ("not_found", "Unknown route"),
+                              ("not_found", "Unknown ACP session")):
+            self.app.start_turn.side_effect = AdapterError(404, code, message)
+            self.send(status=404)
+            current, = self.state()["seats"]
+            self.assertEqual(current["thread_id"], None if message == "Unknown ACP session" else bound["thread_id"])
+            self.assertEqual((current["epoch"], current["worktree_task_id"]), (1, task))
+        self.app.start_turn.side_effect = self.start
+        self.send()
+        self.assertNotIn("thread_id", self.calls[-1][0])
+        self.finish(self.calls[-1])
+        fresh = self.seat(seat, action="afresh")
+        self.assertEqual((fresh["thread_id"], fresh["epoch"], fresh["worktree_workspace_id"]), (None, 1, wid))
+        self.assertEqual(dirty.read_bytes(), b"keep")
+
+    def test_remote_projection_is_nonblocking_and_revoke_releases_tree_without_deleting_it(self):
+        node = self.hub.remote["peer"] = Mock(allowlist=None)
+        self.addCleanup(self.hub.remote.pop, "peer", None)
+        (seat,) = self.room(dict(LOCAL, node_id="peer"))
+        with self.hub.store.transaction() as db:
+            rooms.seat_touch_activity(db, self.rid, seat["id"], worktree_task_id="rm-x",
+                                      worktree_branch="hyperade/rm-x")
+        started, resume, refreshed = Event(), Event(), Event()
+        self.addCleanup(resume.set)
+
+        def lookup(method, target, *_):
+            self.assertEqual(method, "GET")
+            self.assertFalse(self.hub.lock._is_owned())
+            if "/worktrees?" in target:
+                started.set()
+                self.assertTrue(resume.wait(5))
+                return reply([dict(is_hyperade=True, task_id="rm-x", branch="hyperade/rm-x", path="/checkout")])
+            return reply([dict(id="checkout", path="/checkout")])
+
+        node.request.side_effect = lookup
+        with patch.object(self.hub, "_publish_room_event", side_effect=lambda _: refreshed.set()):
+            self.assertIsNone(self.state()["seats"][0]["worktree_workspace_id"])
+            self.assertTrue(started.wait(2))
+            self.assertIsNone(self.state()["seats"][0]["worktree_workspace_id"])
+            resume.set()
+            self.assertTrue(refreshed.wait(3))
+        self.assertEqual(self.state()["seats"][0]["worktree_workspace_id"], "checkout")
+        with self.hub.lock:
+            self.hub.remote.pop("peer")
+            self.hub._purge_mesh_db(["peer"])
+        self.assertIsNone(self.state()["seats"][0]["worktree_task_id"])
+        self.assertTrue(self.api("DELETE", self.path)["ok"])
+        self.assertEqual(node.request.call_count, 2)
+
+    def test_room_prompt_event_detail_and_both_settlement_routes_share_one_claim(self):
+        self.room(READER)
+        self.send()
+        call = self.calls[-1]
+        tid = call[1]["thread_id"]
+        path = "/api/nodes/local/agents/codex/threads/" + tid
+        self.app.answer_approval.return_value = {"ok": True}
+        plan = dict(request_id="plan", tool_name="ExitPlanMode", summary="Review plan")
+        question = dict(request_id="ask", tool_call={"title": "AskUserQuestion"},
+                        questions=[{"id": "q", "question": "Which?"}])
+        self.publish(call, "turn.approval_required", **plan)
+        self.publish(call, "turn.approval_required", request_id="bad", title="Old", seat_epoch=0)
+        self.app.get_thread.side_effect = lambda *_: dict(id=tid, turn_id=call[1]["turn_id"], messages=[],
+                                                         pending_approvals=[plan, question])
+        self.api("GET", path)
+        self.api("GET", path)
+        items = self.hub.list_inbox({"status": "all"})["items"]
+        self.assertEqual(len(items), 2)
+        self.assertEqual({row["source"] for row in items}, {"room"})
+        by_name = {row["title"]: row for row in items}
+        self.app.answer_approval.assert_not_called()
+        self.api("POST", path + "/approve", {"request_id": "plan", "decision": "accept"})
+        self.app.answer_approval.assert_called_once_with("codex", tid, "plan", "accept")
+
+        def resolve(item):
+            return "/api/inbox/" + item["id"] + "/resolve"
+
+        self.assertTrue(self.api("POST", resolve(by_name["ExitPlanMode"]), {"decision": "decline"})["already_settled"])
+        self.api("POST", resolve(by_name["AskUserQuestion"]), {"decision": "answer", "answer": "yes"})
+        self.app.answer_approval.assert_called_with("codex", tid, "ask", {"q": {"answers": ["yes"]}})
+        self.publish(call, "turn.approval_required", request_id="other", title="Other tool")
+        pending, = self.hub.list_inbox({})["items"]
+        self.assertEqual(pending["source"], "room")
+        self.api("POST", self.path + "/pause", {})
+        self.api("POST", resolve(pending), {"decision": "accept"}, 409)
+        self.api("POST", path + "/approve", {"request_id": "other", "decision": "accept"}, 409)
+        self.api("GET", path)
+        self.assertFalse(self.hub.list_inbox({})["items"])
+        self.assertEqual(self.app.answer_approval.call_count, 2)
+
+    def test_early_approval_waits_for_verified_room_receipt(self):
+        self.room(READER)
+        self.app.answer_approval.return_value = {"ok": True}
+
+        def early(*args):
+            receipt = self.start(*args)
+            self.publish(self.calls[-1], "turn.approval_required", request_id="early", title="ExitPlanMode")
+            self.assertFalse(self.hub.list_inbox({})["items"])
+            return receipt
+
+        self.app.start_turn.side_effect = early
+        for _ in range(2):  # A new thread, then a new turn reusing its native request ID.
+            self.send()
+            item, = self.hub.list_inbox({})["items"]
+            self.assertEqual((item["source"], item["title"]), ("room", "ExitPlanMode"))
+            self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"})
+            self.finish(self.calls[-1])
+        self.assertEqual(self.app.answer_approval.call_count, 2)
+
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_colliding_nicknames_and_room_prefixes_get_distinct_branches(self):
         repository(self.repo)
@@ -956,9 +1212,12 @@ class RoomRunnerTests(unittest.TestCase):
 
     def test_automation_brake_while_busy_and_native_thread_alias(self):
         self.room(READER, max_turns=1)
+        done = self.runner.on_run_finished = Mock()
         self.runner.dispatch(self.rid, "Tick", "first")
         with self.assertRaises(rooms.RoomPaused):
             self.runner.dispatch(self.rid, "Tick", "second")
+        self.assertCountEqual([c.args for c in done.call_args_list], [("first", "failed", None),
+                                                                      ("second", "failed", None)])
         self.assertEqual(self.state()["room"]["status"], "paused")
         self.app.steer_or_stop.assert_called_once()
         self.api("POST", self.path + "/resume", {})
