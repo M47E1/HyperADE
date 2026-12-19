@@ -10,7 +10,7 @@ import { act } from 'preact/test-utils';
 import { apiUrl, i18n, kitUrl, moduleUrl, typesUrl } from './load.mjs';
 
 const { requestExtension, writeTheme } = await import(apiUrl);
-const { lazy, lazyView, useSyncExternalStore } = await import(kitUrl);
+const { lazyView, useSyncExternalStore } = await import(kitUrl);
 const preact = import.meta.resolve('preact');
 const hooks = import.meta.resolve('preact/hooks');
 const jsx = import.meta.resolve('preact/jsx-runtime');
@@ -107,51 +107,104 @@ function retryButton(t) {
   };
 }
 
-test('a lazy view cannot cache JS when Vite skips a previously failed stylesheet on retry', async t => {
+// Exercise the actual minified helper exported by the same build as the budget
+// test. A fresh shell per probe gives each scenario its own Vite URL cache.
+async function preloadProbe(t) {
+  const { output, manifest } = await builtUI();
   setLocation(t);
-  const mount = probeRoot(t), retry = retryButton(t), replacements = [];
-  const css = '/assets/MobileHome-test.css';
-  let capture, calls = 0, renders = 0;
-  document.addEventListener = (type, handle, useCapture) => {
-    if (type === 'error' && useCapture) capture = handle;
-  };
-  globalThis.HTMLLinkElement = class {
-    constructor(rel, path) { this.rel = rel; this.href = new URL(path, location.origin).href; }
-    cloneNode() { return new HTMLLinkElement(this.rel, this.href); }
-    replaceWith(link) { replacements.push(link); }
-    fail() {
-      const event = { target: this };
-      capture(event);
-      this.onerror?.(event);
+  const mount = probeRoot(t), retry = retryButton(t);
+  const links = [], replacements = [], capture = [];
+  globalThis.window = new EventTarget();
+  globalThis.HTMLLinkElement = class extends EventTarget {
+    constructor(rel, path) { super(); this.rel = rel; this.path = path; }
+    get href() { return new URL(this.path, location.origin).href; }
+    set href(path) { this.path = path; }
+    setAttribute(name, value) { this[name] = value; }
+    cloneNode() { return Object.assign(new HTMLLinkElement(), this); }
+    replaceWith(link) {
+      const index = links.indexOf(this);
+      assert.notEqual(index, -1);
+      links[index] = link;
+      replacements.push(link);
     }
   };
-  t.after(() => { delete globalThis.HTMLLinkElement; });
-  const kit = await import(kitUrl + '#stylesheet-retry');
-  new HTMLLinkElement('modulepreload', '/assets/other.js').fail();
-  new HTMLLinkElement('stylesheet', '/api/ext-assets/demo/ui/a.css').fail();
+  t.after(() => { delete globalThis.HTMLLinkElement; delete globalThis.window; });
+  Object.assign(document, {
+    head: { appendChild: link => links.push(link) },
+    createElement: () => new HTMLLinkElement(),
+    getElementsByTagName: () => links,
+    querySelector(selector) {
+      if (selector === 'meta[property=csp-nonce]') return { nonce: 'unit-nonce' };
+      return links.find(link => selector === `link[href="${link.path}"]` + (link.rel === 'stylesheet' ? '[rel="stylesheet"]' : ''));
+    },
+    addEventListener(type, handle, useCapture) {
+      if (type === 'error' && useCapture) capture.push(handle);
+    },
+  });
+  const signal = (link, type) => act(async () => {
+    if (type === 'error') capture.forEach(handle => handle({ target: link }));
+    link.dispatchEvent(new Event(type));
+    await runEffect();
+  });
+  const id = '#' + encodeURIComponent(t.name);
+  const kit = await import(kitUrl + id);
+  const shell = [...output.keys()].find(file => /^assets\/shell-.*\.js$/.test(file));
+  const exports = await import('data:text/javascript;base64,' + Buffer.from(output.get(shell)).toString('base64') + id);
+  const preload = Object.values(exports).find(fn => typeof fn === 'function' && fn.toString().includes('vite:preloadError'));
+  assert.ok(preload, 'the deployed shell must export the Vite preload helper');
+  // room and replyReader are CSS dependencies of shared chunks, not the view itself.
+  const css = view => {
+    const chunk = manifest['src/' + view + '.tsx'];
+    const styles = [chunk, ...chunk.imports.map(key => manifest[key])]
+      .filter(dep => dep.file !== shell).flatMap(dep => dep.css ?? []);
+    assert.equal(styles.length, 1, view);
+    return styles[0];
+  };
+  return { kit, preload, css, links, replacements, signal, mount, retry };
+}
+
+test('a lazy view cannot cache JS until a repeatedly failed stylesheet reloads in place', async t => {
+  const { kit, preload, css, links, replacements, signal, mount, retry } = await preloadProbe(t);
+  const mobile = css('MobileHome');
+  const foreign = new HTMLLinkElement('stylesheet', 'https://other.test/' + mobile);
+  const ext = new HTMLLinkElement('stylesheet', '/api/ext-assets/demo/ui/a.css');
+  const js = new HTMLLinkElement('modulepreload', '/assets/other.js');
+  links.push(foreign, js);
+  await signal(foreign, 'error');
+  await signal(js, 'error');
+  let calls = 0, renders = 0;
   const View = () => { renders++; return null; };
-  const Lazy = kit.lazyView(async () => {
-    if (++calls === 1) {
-      new HTMLLinkElement('stylesheet', css).fail();
-      throw new Error('Unable to preload CSS for ' + css);
-    }
-    return View; // Vite's seen cache skips the CSS request.
+  const Lazy = kit.lazyView(() => {
+    calls++;
+    return preload(() => Promise.resolve(View), [mobile]);
   });
   mount(h(Lazy));
-  await act(runEffect);
+  const first = links[2];
+  first.media = 'screen';
+  links.push(ext);
+  await signal(ext, 'error');
+  await signal(first, 'error');
   await retry();
   assert.equal(calls, 2);
   assert.equal(renders, 0);
-  assert.deepEqual(replacements.map(link => link.href), [location.origin + css]);
-  await act(async () => { replacements[0].fail(); await runEffect(); });
+  assert.deepEqual(replacements.map(link => link.href), [location.origin + '/' + mobile]);
+  await signal(replacements[0], 'error');
   assert.equal(renders, 0);
   await retry();
   assert.equal(replacements.length, 2);
+  for (const link of replacements) {
+    assert.equal(link.href, first.href);
+    assert.equal(link.rel, 'stylesheet');
+    assert.equal(link.crossOrigin, '');
+    assert.equal(link.nonce, 'unit-nonce');
+    assert.equal(link.media, 'screen');
+  }
+  assert.deepEqual(links, [foreign, js, replacements[1], ext]);
   mount(null);
   mount(h(Lazy));
   await act(runEffect);
   assert.equal(renders, 0);
-  await act(async () => { replacements[1].onload(); await runEffect(); });
+  await signal(replacements[1], 'load');
   assert.equal(renders, 1);
   mount(null);
   mount(h(Lazy));
@@ -159,19 +212,90 @@ test('a lazy view cannot cache JS when Vite skips a previously failed stylesheet
   assert.equal(calls, 3);
 });
 
+test('persistent DesktopCloud CSS failure cannot block or be retried by DecisionInbox', async t => {
+  const { kit, preload, css, links, replacements, signal, mount, retry } = await preloadProbe(t);
+  const Cloud = kit.lazyView(() => preload(async () => () => null, [css('DesktopCloud')]));
+  mount(h(Cloud));
+  await signal(links[0], 'error');
+  await retry();
+  await signal(links[0], 'error');
+  const failed = links[0];
+  let renders = 0;
+  const Inbox = kit.lazy(() => preload(async () => ({ default: () => { renders++; return null; } }),
+    [css('views/DecisionInbox')]));
+  mount(h(Inbox));
+  assert.equal(links[1].path, '/' + css('views/DecisionInbox'));
+  await signal(links[1], 'load');
+  assert.equal(renders, 1);
+  assert.equal(links[0], failed);
+  assert.equal(links.length, 2);
+  assert.equal(replacements.length, 1);
+});
+
+for (const [a, b] of [
+  ['DesktopCloud', 'DesktopCloud'],
+  ['views/ColabModal', 'views/ComputeModal'],
+  ['views/ComputeModal', 'views/SshModal'],
+  ['views/CommandPalette', 'views/GlobalSearchModal'],
+  ['views/RoomView', 'views/AutomationsView'],
+  ['views/DropView', 'views/HandoffModal'],
+]) {
+  test(`a pending ${a} preload gates ${b} even when its JS arrives first, including on retry`, async t => {
+    const { kit, preload, css, links, replacements, signal, mount, retry } = await preloadProbe(t);
+    assert.equal(css(a), css(b));
+    const first = assert.rejects(preload(async () => null, [css(a)]), /Unable to preload CSS/);
+    const js = deferred();
+    let renders = 0, calls = 0;
+    const Lazy = kit.lazyView(() => {
+      calls++;
+      return preload(() => js.promise, [css(b)]);
+    });
+    mount(h(Lazy));
+    js.resolve(() => { renders++; return null; });
+    await act(runEffect);
+    assert.equal(links.length, 1);
+    assert.equal(renders, 0);
+    await signal(links[0], 'error');
+    await first;
+    assert.equal(renders, 0);
+    await retry();
+    let sharedReady = false;
+    const shared = preload(async () => { sharedReady = true; }, [css(a)]);
+    await act(runEffect);
+    assert.equal(sharedReady, false);
+    assert.equal(replacements.length, 1);
+    assert.equal(calls, 2);
+    assert.equal(renders, 0);
+    await signal(links[0], 'load');
+    await shared;
+    assert.equal(sharedReady, true);
+    assert.equal(renders, 1);
+    mount(null);
+    mount(h(Lazy));
+    assert.equal(renders, 2);
+    assert.equal(calls, 2);
+  });
+}
+
 test('a lazy modal outside a view boundary can still retry an ordinary JS failure in place', async t => {
-  const mount = probeRoot(t), retry = retryButton(t);
+  const { kit, preload, css, links, replacements, signal, mount, retry } = await preloadProbe(t);
+  const cloud = assert.rejects(preload(async () => null, [css('DesktopCloud')]), /Unable to preload CSS/);
+  const failed = links[0];
+  await signal(failed, 'error');
+  await cloud;
   let calls = 0, renders = 0;
-  const Modal = lazy(async () => {
+  const Modal = kit.lazy(() => preload(async () => {
     if (++calls === 1) throw new TypeError('Failed to fetch dynamically imported module');
     return { default: () => { renders++; return null; } };
-  });
+  }, ['assets/modal.js']));
   mount(h(Modal));
   await act(runEffect);
   assert.equal(renders, 0);
   await retry();
   assert.equal(calls, 2);
   assert.equal(renders, 1);
+  assert.equal(links[0], failed);
+  assert.equal(replacements.length, 0);
 });
 
 test('node presence ignores cached adapter health; Drop defaults to a remote and preserves an explicit local choice', async t => {
@@ -379,6 +503,7 @@ test('ported PCB paths land on card and orb edges with 45-degree miters', async 
   // The mobile route mounts its separate constellation, never the PCB renderer.
   const topology = await readFile(new URL('../src/views/TopologyView.tsx', import.meta.url), 'utf8');
   assert.match(topology, /mobile \? <MobileHome [^>]+\/> : <div class="view-deck"/);
+  assert.equal(topology.match(/import\(['"]\.\.\/DesktopCloud['"]\)/g)?.length, 1, 'no independent hover import');
 });
 
 test('ported CSS keeps sprite breakouts, bounded editor, center navigation and no accent borders', async () => {
@@ -705,16 +830,22 @@ test('only operational routes lock the shell; Commander and its mobile alerts st
   assert.match(drop, /class="dash-cut" viewBox="0 0 100 100" preserveAspectRatio="none"/);
 });
 
-test('desktop and mobile landing module graphs stay under the gzip budget without loading portrait ripples', async t => {
+let productionBuild;
+async function builtUI() {
   const { build } = await import('vite');
-  const result = await build({
+  const result = await (productionBuild ??= build({
     root: fileURLToPath(new URL('..', import.meta.url)),
     configLoader: 'runner',
     logLevel: 'silent',
     build: { write: false },
-  });
+  }));
   const output = new Map(result.output.map(asset => [asset.fileName, asset.type === 'chunk' ? asset.code : asset.source]));
   const manifest = JSON.parse(output.get('.vite/manifest.json'));
+  return { result, output, manifest };
+}
+
+test('desktop and mobile landing module graphs stay under the gzip budget without loading portrait ripples', async t => {
+  const { result, output, manifest } = await builtUI();
   const entry = [...output.get('index.html').matchAll(/(?:src|href)="\/([^"]+\.(?:js|css))"/g)].map(match => match[1]);
   assert.ok(entry.some(file => file.endsWith('.js')) && entry.some(file => file.endsWith('.css')));
   const topology = 'src/views/TopologyView.tsx', board = 'src/DesktopBoard.tsx', cloud = 'src/DesktopCloud.tsx', mobileHome = 'src/MobileHome.tsx';

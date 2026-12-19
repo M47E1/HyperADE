@@ -80,8 +80,7 @@ export default function TopologyView() {
           onManage={setAgentNode} pairOpen={discovering}/>}
       <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label={t('topologyMode')}>
         <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>{t('board')}</button>
-        <button type="button" aria-pressed={view === 'cloud'} onPointerEnter={() => void import('../DesktopCloud').catch(() => {})}
-          onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
+        <button type="button" aria-pressed={view === 'cloud'} onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
       </div><i class="rail-cap"/></div>
     </div>}
     {!mobile && <footer class="page-foot">

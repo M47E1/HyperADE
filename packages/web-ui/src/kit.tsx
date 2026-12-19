@@ -59,27 +59,6 @@ export function useSyncExternalStore<T>(subscribe:(notify:()=>void)=>()=>void,ge
 
 type Fallback<P>=(props:P)=>ComponentChildren
 
-// Vite remembers stylesheet URLs even after an error, including prefetches and
-// dependencies shared by different views. Only retry failed app stylesheets.
-const failedStyles=new Map<HTMLLinkElement,Promise<void>|null>()
-globalThis.document?.addEventListener('error',({target})=>{
- if(target instanceof HTMLLinkElement&&target.rel==='stylesheet'&&target.href.startsWith(location.origin+'/assets/')){
-  failedStyles.set(target,null)
- }
-},true)
-
-function retryStyle(link:HTMLLinkElement){
- const next=link.cloneNode() as HTMLLinkElement
- const ready=new Promise<void>((resolve,reject)=>{
-  next.onload=()=>{failedStyles.delete(next);resolve()}
-  next.onerror=reject
- })
- failedStyles.delete(link)
- failedStyles.set(next,ready)
- link.replaceWith(next)
- return ready
-}
-
 export function lazy<P extends object>(loader:()=>Promise<{default:ComponentType<P>}>,fallback?:Fallback<P>){
  return lazyView(()=>loader().then(m=>m.default),fallback)
 }
@@ -95,11 +74,7 @@ export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>,
    if(loaded){if(Comp!==loaded)setComp(()=>loaded);return}
    let alive=true
    setFailed(false)
-   if(!pending)pending=loader().then(async c=>{
-    if(failedStyles.size)await Promise.all([...failedStyles].map(([link,ready])=>ready??retryStyle(link)))
-    loaded=c
-    return c
-   }).catch(err=>{pending=null;throw err})
+   if(!pending)pending=loader().then(c=>{loaded=c;return c},err=>{pending=null;throw err})
    void pending.then(c=>{if(alive){setFailed(false);setComp(()=>c)}},()=>{if(alive)setFailed(true)})
    return()=>{alive=false}
   },[attempt])
