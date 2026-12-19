@@ -39,7 +39,7 @@ const view = async (file, expose = '') => import(await moduleUrl('views/' + file
   '../App': shellUrl, '../state': stateUrl, '../ui': ui, '../uiCore': ui,
 }, src => src.replace("import './room.css';", '') + '\n' + expose));
 const rooms = await view('RoomView', 'export { RoomHeader, MessageFeed, SeatCard };');
-const modal = await view('RoomCreateModal');
+const modal = await view('RoomCreateModal', 'export { SeatFields };');
 const autos = await view('AutomationsView', 'export { RuleEditor, Receiver };');
 const { render, reset } = await import(hooks);
 await i18n.withScope('room', Promise.resolve());
@@ -163,6 +163,63 @@ test('room, task and seat routes encode each segment and preserve epochs, POST a
   ]);
 });
 
+for (const creating of [false, true]) {
+  test((creating ? 'RoomCreateModal' : 'AddSeatForm') + ' rechecks local ownership and confirms all full-access grants before POST', async ctx => {
+    const { state } = await import(stateUrl);
+    const original = state.mesh;
+    const local = { local_setup: true, self: { id: 'local' } };
+    state.mesh = local;
+    const prompts = [];
+    let approved = false;
+    globalThis.window = { confirm(message) { prompts.push(message); return approved; } };
+    ctx.after(() => { state.mesh = original; delete globalThis.window; });
+    const calls = mockApi(ctx);
+    reset();
+    const form = () => render(() => creating
+      ? modal.default({ disabled: false, submit: api.createRoom })
+      : modal.AddSeatForm({ disabled: false, submit: seat => api.addSeat('r', seat) }));
+    const grant = { node_id: 'local', adapter_id: 'codex', workspace_id: 'w', permission_tier: 'full_access', nickname: 'dev' };
+    const seats = [grant];
+    if (creating) {
+      const title = props(form(), 'input')[0];
+      (title.oninput ?? title.onInput)({ currentTarget: { value: 'Team' } });
+      seats.push({ ...grant, node_id: 'peer', nickname: 'reader', permission_tier: 'read_only' },
+        { node_id: 'local', adapter_id: 'review', workspace_id: 'w', permission_tier: 'full_access' });
+    }
+    for (const seat of seats) {
+      if (creating) props(form(), 'button').find(p => p.children === i18n.t('roomAddSeat')).onClick();
+      props(form(), modal.SeatFields).at(-1).change(seat);
+    }
+    const event = { preventDefault() {} };
+    const submit = props(form(), 'form')[0].onSubmit;
+    // Change the mesh after rendering, without handing the form a fresh closure.
+    state.mesh = { ...local, local_setup: false };
+    submit(event);
+    state.mesh = { ...local, self: { id: 'peer' } };
+    submit(event);
+    state.mesh = local;
+    if (creating) {
+      props(form(), modal.SeatFields).at(-1).change({ ...seats.at(-1), node_id: 'peer' });
+      props(form(), 'form')[0].onSubmit(event);
+      props(form(), modal.SeatFields).at(-1).change(seats.at(-1));
+    }
+    assert.deepEqual(prompts, []);
+    assert.deepEqual(calls, []);
+    submit(event);
+    assert.deepEqual(calls, [], 'cancel must not submit');
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0], /@dev/);
+    if (creating) assert.match(prompts[0], /review\/local/);
+    assert.doesNotMatch(prompts[0], /reader/);
+    approved = true;
+    submit(event);
+    assert.equal(prompts.length, 2);
+    assert.deepEqual(calls, [creating
+      ? ['POST', '/api/rooms', { title: 'Team', mode: 'divide', max_turns: 60, seats }]
+      : ['POST', '/api/rooms/r/seats', grant]]);
+  });
+}
+
 test('messages page from the minimum ID, deduplicate in ascending order and keep history on head refresh', async ctx => {
   const messages = (...ids) => ids.map(id => ({ id, body: String(id) }));
   const calls = mockApi(ctx, url => Response.json(url.includes('before_id=')
@@ -215,14 +272,32 @@ test('automation routes only accept write-only secrets, explicit null clears and
   for (const invalid of ['null', '[]', 'false', 'not json']) assert.equal(api.parseTarget(invalid), undefined);
 });
 
-test('a reflected automation write error never exposes the submitted secret or raw error body', async ctx => {
+test('automation create and update also accept bare rules from B5-06', async ctx => {
+  mockApi(ctx, () => Response.json(rule));
+  assert.deepEqual(await api.createAutomation({ name: rule.name }), { automation: rule });
+  assert.deepEqual(await api.updateAutomation(rule.id, { enabled: true }), { automation: rule });
+});
+
+test('automation POST and DELETE errors retain only HTTP status, never a reflected secret or raw body', async ctx => {
+  const { ApiError } = await import(apiUrl);
   const secret = 'fixture-only-value';
-  mockApi(ctx, () => Response.json({ error: secret, message: secret }, { status: 400 }));
-  await assert.rejects(api.updateAutomation('example', { secret }), err => {
+  mockApi(ctx, () => Response.json({ error: secret, message: secret, secret }, { status: 400 }));
+  const sanitized = err => {
+    assert.ok(err instanceof ApiError);
     assert.equal(err.status, 400);
+    assert.equal(err.message, i18n.t('httpError', { status: 400 }));
+    assert.deepEqual([err.detail, err.code, err.data], [undefined, undefined, undefined]);
     assert.ok(!String(err).includes(secret) && !JSON.stringify(err).includes(secret));
     return true;
-  });
+  };
+  await assert.rejects(api.createAutomation({ name: rule.name, secret }), sanitized);
+  await assert.rejects(api.updateAutomation('example', { secret }), sanitized);
+  await assert.rejects(api.deleteAutomation('example'), sanitized);
+});
+
+test('automation DELETE hides non-HTTP error details', async ctx => {
+  mockApi(ctx, () => { throw new Error('fixture-only-value'); });
+  await assert.rejects(api.deleteAutomation(rule.id), { message: i18n.t('requestFailed') });
 });
 
 test('editor does not prefill secrets, clearing is explicit, and webhook headers and tunnel warning follow mode', () => {
@@ -311,6 +386,18 @@ test('message composer inserts the selected seat at the caret and sends only to 
   await props(editor(), 'form')[0].onSubmit({ preventDefault() {} });
   assert.deepEqual(calls, [['POST', '/api/rooms/r/message', { body: 'Ask @dev-2 about tests', expected_room_epoch: 7 }]]);
   assert.equal(props(editor(), 'textarea')[0].value, '');
+
+  for (const [before, after, expected] of [
+    ['Check @', '--dry-run', 'Check @dev --dry-run'],
+    ['Ask @', 'README.md', 'Ask @dev README.md'],
+    ['Ask @de', '  README.md', 'Ask @dev  README.md'],
+  ]) {
+    field.ref.current.value = before + after;
+    field.ref.current.selectionStart = before.length;
+    (field.props.oninput ?? field.props.onInput)({ currentTarget: field.ref.current });
+    props(editor(), 'button').find(p => Array.isArray(p.children) && p.children.join('') === '@dev').onClick();
+    assert.equal(props(editor(), 'textarea')[0].value, expected);
+  }
 });
 
 test('SSE coalesces matching room frames, ignores other IDs and cancels pending refresh on unmount', async ctx => {

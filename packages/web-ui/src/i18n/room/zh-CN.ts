@@ -46,6 +46,7 @@ export default {
   "roomTier_full_access": "完全访问",
   "roomFullLocal": "完全访问仅限本机所有者在本机内嵌节点上使用。",
   "roomFullConfirm": "允许 @{name} 完全访问？此权限仅限本机所有者在本机内嵌节点上授予。",
+  "roomFullSeatsConfirm": "确定授予以下本机席位完全访问权限？\n{targets}",
   "roomSeat_idle": "空闲",
   "roomSeat_busy": "执行中",
   "roomSeat_waiting": "等待中",

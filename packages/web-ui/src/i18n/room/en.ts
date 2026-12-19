@@ -46,6 +46,7 @@ export default {
   "roomTier_full_access": "Full access",
   "roomFullLocal": "Full access is only available to the local owner on the embedded node.",
   "roomFullConfirm": "Grant @{name} full access? Only the local owner can grant this on the embedded node.",
+  "roomFullSeatsConfirm": "Grant full access to the following seats on this device?\n{targets}",
   "roomSeat_idle": "Idle",
   "roomSeat_busy": "Busy",
   "roomSeat_waiting": "Waiting",

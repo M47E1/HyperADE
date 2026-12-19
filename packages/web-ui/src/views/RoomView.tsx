@@ -271,8 +271,8 @@ function MessageFeed({ detail, feed, older, paging, disabled, write }: Actions &
   function mention(name: string) {
     const field = input.current;
     if (!field || !canSend) return;
-    const prefix = body.slice(0, body.lastIndexOf('@', caret - 1)) + '@' + name + ' ';
-    const next = prefix + body.slice(caret).replace(/^[a-z0-9-]* ?/i, '');
+    const prefix = body.slice(0, body.lastIndexOf('@', caret - 1)) + '@' + name + (/\s/.test(body.charAt(caret)) ? '' : ' ');
+    const next = prefix + body.slice(caret);
     setBody(next);
     setCaret(prefix.length);
     field.value = next;

@@ -3,8 +3,8 @@ import { errorText } from '../api';
 import { t } from '../i18n';
 import { tiers, type RoomInput, type SeatInput, type Tier } from '../roomApi';
 import { readWorkspaces } from '../routeApi';
-import { useStore } from '../state';
-import { agentDisplay, type Workspace } from '../types';
+import { getState, useStore } from '../state';
+import { agentDisplay, type MeshState, type Workspace } from '../types';
 import { Modal, Notice } from '../ui';
 
 export function clampTurns(raw: string) {
@@ -13,13 +13,24 @@ export function clampTurns(raw: string) {
 }
 
 const blankSeat = (): SeatInput => ({ node_id: '', adapter_id: '', workspace_id: '', permission_tier: 'ask' });
+const isLocalSeat = (mesh: MeshState | undefined, seat: SeatInput) =>
+  mesh?.local_setup === true && seat.node_id === mesh.self?.id;
+
+function confirmFullAccess(seats: SeatInput[]) {
+  const grants = seats.filter(seat => seat.permission_tier === 'full_access');
+  if (!grants.length) return true;
+  const { mesh } = getState();
+  if (!grants.every(seat => isLocalSeat(mesh, seat))) return false;
+  const targets = grants.map(seat => seat.nickname ? '@' + seat.nickname : seat.adapter_id + '/' + seat.node_id);
+  return window.confirm(t('roomFullSeatsConfirm', { targets: targets.join('\n') }));
+}
 
 function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInput) => void }) {
   const nodes = useStore(s => s.nodes).filter(node => node.adapters.length);
   const mesh = useStore(s => s.mesh);
   const { node_id: node, adapter_id: adapter, workspace_id } = seat;
   const agents = nodes.find(item => item.id === node)?.adapters ?? [];
-  const local = mesh?.local_setup === true && node === mesh.self?.id;
+  const local = isLocalSeat(mesh, seat);
   const [workspaces, setWorkspaces] = useState<Workspace[]>();
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
@@ -87,7 +98,10 @@ type FormProps<T> = { disabled: boolean; submit: (value: T) => void; close: () =
 
 export function AddSeatForm({ disabled, submit, close }: FormProps<SeatInput>) {
   const [seat, change] = useState(blankSeat);
-  return <form onSubmit={e => { e.preventDefault(); if (!disabled && seat.workspace_id) submit(seat); }}>
+  return <form onSubmit={e => {
+    e.preventDefault();
+    if (!disabled && seat.workspace_id && confirmFullAccess([seat])) submit(seat);
+  }}>
     <fieldset class="room-form stack" disabled={disabled}>
       <SeatFields seat={seat} change={change}/>
       <div class="row wrap">
@@ -108,7 +122,9 @@ export default function RoomCreateModal({ disabled, submit, close, error }: Form
   return <Modal title={t('roomCreate')} close={close} busy={disabled}>
     <form class="room-ui" onSubmit={e => {
       e.preventDefault();
-      if (valid && !disabled) submit({ title: title.trim(), mode, max_turns: clampTurns(max), seats: rows.map(row => row.seat) });
+      if (!valid || disabled) return;
+      const seats = rows.map(row => row.seat);
+      if (confirmFullAccess(seats)) submit({ title: title.trim(), mode, max_turns: clampTurns(max), seats });
     }}>
       <fieldset class="room-form stack" disabled={disabled}>
         <label class="field"><span>{t('roomTitle')}</span>

@@ -184,19 +184,25 @@ export async function listAutomations(signal?: AbortSignal) {
 }
 
 async function saveRule(path: string, { secret, ...fields }: Partial<AutomationInput>) {
-  // Never echo the read-side configuration marker, a blank input, or a server error containing the submitted key.
+  // Never echo the read-side configuration marker or a blank input.
   const body = secret === null || (typeof secret === 'string' && secret.trim()) ? { ...fields, secret } : fields;
+  const raw = await post<Automation | { automation: Automation }>(path, body);
+  const automation = 'automation' in raw && raw.automation ? raw.automation : raw as Automation;
+  return { automation: publicRule(automation) };
+}
+
+async function safeAutomationWrite<T>(write: () => Promise<T>) {
   try {
-    const raw = await post<Automation | { automation: Automation }>(path, body);
-    const automation = 'automation' in raw && raw.automation ? raw.automation : raw as Automation;
-    return { automation: publicRule(automation) };
+    return await write();
   } catch (error) {
     if (error instanceof ApiError) throw new ApiError(error.status, undefined);
     throw new Error(t('requestFailed'));
   }
 }
-export const createAutomation = (input: AutomationInput) => saveRule(automations, input);
-export const updateAutomation = (id: string, input: Partial<AutomationInput>) => saveRule(rulePath(id), input);
-export const deleteAutomation = (id: string) => apiFetch<{ ok: true }>(rulePath(id), { method: 'DELETE' });
+export const createAutomation = (input: AutomationInput) => safeAutomationWrite(() => saveRule(automations, input));
+export const updateAutomation = (id: string, input: Partial<AutomationInput>) =>
+  safeAutomationWrite(() => saveRule(rulePath(id), input));
+export const deleteAutomation = (id: string) =>
+  safeAutomationWrite(() => apiFetch<{ ok: true }>(rulePath(id), { method: 'DELETE' }));
 export const listRuns = (id: string, signal?: AbortSignal) =>
   apiFetch<{ runs: AutomationRun[] }>(`${rulePath(id)}/runs?limit=${pageSize}`, { signal });
