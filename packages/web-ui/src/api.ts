@@ -111,8 +111,8 @@ export const controlTurn = (target: AgentTarget, id: string, action: 'steer' | '
 export const frameEvents: readonly AgentEventType[] = ['turn.delta', 'turn.block', 'turn.metrics', 'turn.checkpoint'];
 const eventTypes = [
   'drop.clip_added', 'drop.outbox_updated', 'approval.external', 'inbox.updated', 'mesh.updated', 'mesh.peer_paired', 'system.update_available', 'system.update_progress',
-  'thread.updated', 'turn.started', ...frameEvents,
-  'turn.approval_required', 'turn.artifact', 'turn.completed', 'turn.failed',
+  'room.updated', 'room.paused', 'thread.updated', 'turn.started', ...frameEvents,
+  'turn.approval_required', 'turn.artifact', 'turn.completed', 'turn.failed', 'turn.stopped',
 ] as const satisfies readonly AgentEventType[];
 const cursorOf = (n?: number | void) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
 

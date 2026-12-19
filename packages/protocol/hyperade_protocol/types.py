@@ -22,10 +22,12 @@ ThreadEventType = Literal[
     "turn.artifact",
     "turn.completed",
     "turn.failed",
+    "turn.stopped",
 ]
 ThreadOptionalEventType = Literal[
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
     "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated",
+    "room.updated", "room.paused",
 ]
 EventType = ThreadEventType | ThreadOptionalEventType
 

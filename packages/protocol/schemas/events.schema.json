@@ -35,7 +35,10 @@
         "drop.outbox_updated",
         "extensions.updated",
         "approval.external",
-        "inbox.updated"
+        "inbox.updated",
+        "room.updated",
+        "room.paused",
+        "turn.stopped"
       ]
     },
     "thread_id": {"type": "string", "minLength": 1},
@@ -43,7 +46,7 @@
   },
   "if": {
     "properties": {
-      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated"]}
+      "type": {"enum": ["heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress", "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated", "room.updated", "room.paused"]}
     }
   },
   "else": {"required": ["thread_id"]},
@@ -62,6 +65,13 @@
     "if": {"properties": {"type": {"const": "inbox.updated"}}},
     "then": {"properties": {"payload": {"properties": {
       "pending_count": {"$ref": "#/$defs/count"}
+    }}}}
+  }, {
+    "if": {"properties": {"type": {"enum": ["room.updated", "room.paused"]}}},
+    "then": {"properties": {"payload": {"properties": {
+      "room_id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+      "seat_id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+      "epoch": {"type": "integer", "minimum": 1}
     }}}}
   }],
   "$defs": {

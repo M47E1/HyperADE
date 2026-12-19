@@ -415,6 +415,13 @@ def validate_agent_event(value: object) -> AgentEvent:
         payload = event["payload"]
         if "pending_count" in payload and (type(payload["pending_count"]) is not int or payload["pending_count"] < 0):
             raise ValueError("invalid inbox pending_count")
+    elif event["type"] in ("room.updated", "room.paused"):
+        payload = event["payload"]
+        for key in ("room_id", "seat_id"):
+            if key in payload:
+                _text(payload[key], key, _ROOM_ID)
+        if "epoch" in payload and (type(payload["epoch"]) is not int or payload["epoch"] < 1):
+            raise ValueError("invalid room epoch")
     return cast(AgentEvent, event)
 
 

@@ -20,6 +20,7 @@ from hyperade_protocol.listeners import BorrowedListener
 THREAD_OPTIONAL_EVENTS = (
     "heartbeat", "mesh.updated", "mesh.peer_paired", "system.update_available", "system.update_progress",
     "drop.clip_added", "drop.outbox_updated", "extensions.updated", "approval.external", "inbox.updated",
+    "room.updated", "room.paused",
 )
 
 
@@ -399,6 +400,20 @@ class ValidationTests(unittest.TestCase):
             for thread_id in (None, ""):
                 with self.subTest(event_type=event_type, thread_id=thread_id), self.assertRaises(ValueError):
                     p.validate_agent_event(dict(value, thread_id=thread_id))
+
+    def test_room_events_and_stopped_turn(self):
+        frame = event()
+        del frame["thread_id"]
+        for kind in ("room.updated", "room.paused"):
+            value = dict(frame, type=kind, payload={"room_id": "r-1", "seat_id": "a", "epoch": 2})
+            self.assertEqual(p.validate_agent_event(value), value)
+            for invalid in ({"room_id": ""}, {"seat_id": "a/b"}, {"epoch": 0}, {"epoch": True}):
+                with self.subTest(kind=kind, invalid=invalid), self.assertRaises(ValueError):
+                    p.validate_agent_event(dict(value, payload=invalid))
+        stopped = dict(frame, type="turn.stopped", payload={"turn_id": "t"})
+        with self.assertRaises(ValueError):
+            p.validate_agent_event(stopped)
+        self.assertEqual(p.validate_agent_event(dict(stopped, thread_id="th"))["type"], "turn.stopped")
 
     def test_wave_1b_blocks_and_optional_meta(self):
         self.assertTrue({"turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added", "drop.outbox_updated"}

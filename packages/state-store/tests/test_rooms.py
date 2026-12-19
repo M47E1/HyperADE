@@ -18,6 +18,7 @@ from hyperade_state_store import StateStore, db as store_db, push, rooms
 ROOM = "r-1"
 BINDING = dict(node_id="node-a", adapter_id="codex", workspace_id="ws")
 EPOCHS = dict(expected_room_epoch=1, expected_seat_epoch=1)
+LOCAL_OWNER = dict(is_local_embedded=True, is_loopback_owner=True)
 MESSAGE = dict(root_id="root", kind="user", body="Hello")
 PEER_MESSAGE = dict(MESSAGE, kind="peer")
 
@@ -35,7 +36,7 @@ class MigrationTests(unittest.TestCase):
                 for first in (True, False):
                     with closing(StateStore(folder)) as store, store.transaction() as db:
                         versions = [r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")]
-                        self.assertEqual(versions, list(range(1, 13)))
+                        self.assertEqual(versions, list(range(1, 14)))
                         self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
                         indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'idx_room_%'")}
@@ -154,11 +155,11 @@ class RoomTests(unittest.TestCase):
                             {"is_starter": 1}, {"permission_tier": "admin"}, {"thread_id": 1}):
                 with self.subTest(changes=changes), self.assertRaises(rooms.InvalidRoomInput):
                     rooms.add_seat(db, ROOM, **(BINDING | changes))
-            seat = rooms.add_seat(db, ROOM, thread_id="old", permission_tier="full_access", **BINDING)
+            seat = rooms.add_seat(db, ROOM, thread_id="old", permission_tier="full_access", **BINDING, **LOCAL_OWNER)
             sid = seat["id"]
-            rooms.seat_touch_activity(db, ROOM, sid, worktree_branch="hyperade/old", worktree_task_id="old")
+            rooms.seat_touch_activity(db, ROOM, sid, worktree_branch="hyperade/old", worktree_task_id="old", **LOCAL_OWNER)
             rooms.seat_dormant(db, ROOM, sid)
-            rebound = rooms.seat_rebind(db, ROOM, sid, **BINDING)
+            rebound = rooms.seat_rebind(db, ROOM, sid, **BINDING, **LOCAL_OWNER)
             self.assertEqual((rebound["permission_tier"], rebound["status"], rebound["epoch"]), ("ask", "dormant", 2))
             self.assertEqual((rebound["thread_id"], rebound["worktree_branch"], rebound["worktree_task_id"]),
                              (None, None, None))
@@ -196,11 +197,11 @@ class RoomTests(unittest.TestCase):
     def test_rebind_discards_privileges_history_survives_and_rollback_is_atomic(self):
         with self.store.transaction() as db:
             sid = rooms.add_seat(db, ROOM, thread_id="old", **BINDING)["id"]
-            rooms.seat_set_permission(db, ROOM, sid, "full_access")
-            seat = rooms.seat_set_status(db, ROOM, sid, "busy")
+            rooms.seat_set_permission(db, ROOM, sid, "full_access", **LOCAL_OWNER)
+            seat = rooms.seat_set_status(db, ROOM, sid, "busy", **LOCAL_OWNER)
             msg = rooms.append_message(db, ROOM, root_id="root", kind="peer", body="Hi", from_seat_id=sid, **EPOCHS)
             task = rooms.create_task(db, ROOM, title="Task")
-            claimed = rooms.claim_task(db, ROOM, task["id"], sid, **EPOCHS)
+            claimed = rooms.claim_task(db, ROOM, task["id"], sid, **EPOCHS, **LOCAL_OWNER)
         with self.assertRaisesRegex(RuntimeError, "abort"), self.store.transaction() as db:
             rooms.seat_remove(db, ROOM, sid)
             raise RuntimeError("abort")
@@ -210,7 +211,8 @@ class RoomTests(unittest.TestCase):
             self.assertEqual(rooms.get_room(db, ROOM)["lead_seat_id"], sid)
             new = dict(node_id="node-b", adapter_id="agy-acp", workspace_id="ws2", thread_id="new",
                        worktree_branch="hyperade/new", worktree_task_id="wt")
-            rebound = rooms.seat_rebind(db, ROOM, sid, expected_seat_epoch=1, permission_tier="full_access", **new)
+            rebound = rooms.seat_rebind(db, ROOM, sid, expected_seat_epoch=1, permission_tier="full_access",
+                                        **new, **LOCAL_OWNER)
             self.assertEqual({k: rebound[k] for k in new}, new)
             self.assertEqual((rebound["nickname"], rebound["permission_tier"], rebound["epoch"], rebound["status"]),
                              (seat["nickname"], "ask", 2, "idle"))

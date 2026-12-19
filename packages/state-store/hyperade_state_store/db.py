@@ -242,6 +242,18 @@ _MIGRATIONS = (
         """CREATE UNIQUE INDEX idx_room_review_once ON room_tasks(room_id)
            WHERE kind='review' AND status IN ('open','doing','need')""",
     ),
+    (
+        """CREATE TABLE room_stream_snapshots (
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            seat_id TEXT NOT NULL REFERENCES room_seats(id) ON DELETE CASCADE,
+            stream_key TEXT NOT NULL,
+            last_seq INTEGER NOT NULL,
+            text_buf TEXT NOT NULL DEFAULT '',
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            updated_at REAL NOT NULL,
+            PRIMARY KEY(room_id, seat_id, stream_key)
+        )""",
+    ),
 )
 
 

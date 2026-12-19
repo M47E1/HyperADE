@@ -13,6 +13,7 @@ import sqlite3
 from sys import float_info
 from time import time
 
+from . import inbox
 from .artifacts import strip_artifacts
 
 NICKNAMES = (
@@ -21,6 +22,9 @@ NICKNAMES = (
     "slate", "tide", "umber", "vale", "wren", "xenon", "yarrow", "zephyr",
 )
 PERMISSION_TIERS = ("read_only", "plan", "ask", "auto_edit", "full_access")
+ALWAYS_ASK_TOOLS = frozenset({"ExitPlanMode", "AskUserQuestion"})
+MAX_SNAPSHOT_BYTES = 256 * 1024
+_STREAM_EVENTS = ("turn.delta", "turn.completed", "turn.failed", "turn.stopped")
 TASK_STATUSES = ("open", "doing", "need", "done", "cancelled")
 SEAT_MESSAGE_KINDS = frozenset({"peer", "question", "answer", "review"})
 HOST_MESSAGE_KINDS = frozenset({"user", "system"})
@@ -68,6 +72,10 @@ class RoomPaused(RoomError):
     status, code = 409, "room_paused"
 
 
+class FullAccessLocalOnly(RoomError):
+    status, code = 403, "full_access_local_only"
+
+
 class StaleEpoch(RoomError):
     status, code = 409, "stale_epoch"
 
@@ -86,6 +94,29 @@ class UnmetDependencies(RoomError):
 
 class InvalidRoomInput(RoomError):
     status, code = 400, "invalid_request"
+
+
+def require_permission_allowed(tier, *, is_local_embedded=False, is_loopback_owner=False):
+    """Facts must be supplied by the Hub for the current target and request, never by a client."""
+    if tier not in PERMISSION_TIERS:
+        raise InvalidRoomInput("Invalid permission tier")
+    if tier == "full_access" and not (is_local_embedded is True and is_loopback_owner is True):
+        raise FullAccessLocalOnly()
+
+
+def permission_enforcement(adapter_capabilities_or_id, tier):
+    """Only verified local, tier-specific enforcement counts. IDs and approvals alone prove nothing."""
+    meta = adapter_capabilities_or_id
+    if not isinstance(meta, dict) or tier not in PERMISSION_TIERS:
+        return "prompt_only"
+    caps = meta.get("capabilities", meta)
+    if (not isinstance(caps, dict) or meta.get("skip_permissions") or caps.get("skip_permissions")
+            or meta.get("is_remote") or meta.get("is_local_embedded") is False
+            or (meta.get("id", meta.get("adapter_id")) == "agy-acp" and caps.get("approvals") is False)):
+        return "prompt_only"
+    if meta.get(f"{tier}_mode") == "enforced" or caps.get(f"{tier}_enforced") is True:
+        return "enforced"
+    return "prompt_only"
 
 
 def _now(value):
@@ -243,10 +274,11 @@ def list_seats(db, room_id):
 
 
 def add_seat(db, room_id, *, node_id, adapter_id, workspace_id, nickname=None, permission_tier="ask",
-             is_starter=False, thread_id=None, now=None):
+             is_starter=False, thread_id=None, now=None, is_local_embedded=False, is_loopback_owner=False):
     _write_room(db, room_id)
-    if permission_tier not in PERMISSION_TIERS or type(is_starter) is not bool:
-        raise InvalidRoomInput("Invalid permission tier or starter flag")
+    require_permission_allowed(permission_tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
+    if type(is_starter) is not bool:
+        raise InvalidRoomInput("Invalid starter flag")
     now = _now(now)
     seat_id = secrets.token_hex(12)
     db.execute("""INSERT INTO room_seats(id, room_id, nickname, node_id, adapter_id, workspace_id,
@@ -260,12 +292,15 @@ def add_seat(db, room_id, *, node_id, adapter_id, workspace_id, nickname=None, p
     return get_seat(db, room_id, seat_id)
 
 
-def _write_seat(db, room_id, seat_id, expected_seat_epoch):
-    _write_room(db, room_id)
+def _write_seat(db, room_id, seat_id, expected_seat_epoch, *, expected_room_epoch=None, starting=False):
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch)
     seat = get_seat(db, room_id, seat_id)
     _check_epoch(seat, expected_seat_epoch)
     if seat["status"] == "removed":
         raise SeatNotFound()
+    if starting and room["status"] == "paused":
+        raise RoomPaused()
     return seat
 
 
@@ -276,6 +311,9 @@ def _change_seat(db, seat, now, **fields):
     fields["last_activity_at"] = now
     columns = ", ".join(f"{key}=?" for key in fields)
     db.execute(f"UPDATE room_seats SET {columns} WHERE room_id=? AND id=?", (*fields.values(), room_id, seat_id))
+    if ("epoch" in fields or fields.get("status") == "dormant"
+            or fields.get("thread_id", seat["thread_id"]) != seat["thread_id"]):
+        db.execute("DELETE FROM room_stream_snapshots WHERE room_id=? AND seat_id=?", (room_id, seat_id))
     _touch_room(db, room_id, now)
     return get_seat(db, room_id, seat_id)
 
@@ -285,8 +323,10 @@ def seat_dormant(db, room_id, seat_id, *, expected_seat_epoch=None, now=None):
     return _change_seat(db, seat, now, status="dormant")
 
 
-def seat_wake(db, room_id, seat_id, *, now=None):
+def seat_wake(db, room_id, seat_id, *, now=None, is_local_embedded=False, is_loopback_owner=False):
     seat = _write_seat(db, room_id, seat_id, None)
+    require_permission_allowed(seat["permission_tier"], is_local_embedded=is_local_embedded,
+                               is_loopback_owner=is_loopback_owner)
     if seat["status"] != "dormant":
         raise InvalidRoomInput("Seat is not dormant")
     return _change_seat(db, seat, now, status="idle")
@@ -313,9 +353,12 @@ def seat_remove(db, room_id, seat_id, *, expected_seat_epoch=None, now=None):
 
 def seat_rebind(db, room_id, seat_id, *, node_id, adapter_id, workspace_id, thread_id=None,
                 worktree_branch=None, worktree_task_id=None, expected_seat_epoch=None, now=None,
-                permission_tier=None):
-    """A replacement binding always starts at ask, ignoring even an explicit tier."""
+                permission_tier=None, is_local_embedded=False, is_loopback_owner=False):
+    """Check both the old privilege and the requested tier against the destination; never inherit either."""
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
+    for tier in (seat["permission_tier"], permission_tier):
+        if tier is not None:
+            require_permission_allowed(tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
     return _retire_binding(
         db, seat, now, node_id=_identity(node_id, _NODE_ID), adapter_id=_identity(adapter_id, _NODE_ID),
         workspace_id=_identity(workspace_id), thread_id=_optional_id(thread_id),
@@ -324,23 +367,28 @@ def seat_rebind(db, room_id, seat_id, *, node_id, adapter_id, workspace_id, thre
     )
 
 
-def seat_afresh(db, room_id, seat_id, *, expected_seat_epoch=None, now=None):
+def seat_afresh(db, room_id, seat_id, *, expected_seat_epoch=None, now=None,
+                is_local_embedded=False, is_loopback_owner=False):
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
+    require_permission_allowed(seat["permission_tier"], is_local_embedded=is_local_embedded,
+                               is_loopback_owner=is_loopback_owner)
     return _change_seat(db, seat, now, thread_id=None)
 
 
-def seat_set_permission(db, room_id, seat_id, permission_tier, *, expected_seat_epoch=None, now=None):
+def seat_set_permission(db, room_id, seat_id, permission_tier, *, expected_seat_epoch=None, now=None,
+                        is_local_embedded=False, is_loopback_owner=False):
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
-    if permission_tier not in PERMISSION_TIERS:
-        raise InvalidRoomInput("Invalid permission tier")
+    require_permission_allowed(permission_tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
     return _change_seat(db, seat, now, permission_tier=permission_tier)
 
 
 def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_UNCHANGED,
                         worktree_branch=_UNCHANGED, worktree_task_id=_UNCHANGED,
-                        expected_seat_epoch=None, now=None):
+                        expected_seat_epoch=None, now=None, expected_room_epoch=None,
+                        is_local_embedded=False, is_loopback_owner=False):
     """Omitted binding fields survive a heartbeat; explicit None clears them."""
-    seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
+    seat = _write_seat(db, room_id, seat_id, expected_seat_epoch, expected_room_epoch=expected_room_epoch,
+                       starting=status == "busy")
     if seat["status"] == "dormant":
         raise StaleEpoch()
     fields = {}
@@ -352,26 +400,136 @@ def seat_touch_activity(db, room_id, seat_id, *, status=_UNCHANGED, thread_id=_U
                          ("worktree_task_id", worktree_task_id)):
         if value is not _UNCHANGED:
             fields[field] = _optional_id(value)
+    if status == "busy" or any(fields[k] != seat[k] for k in fields if k != "status"):
+        require_permission_allowed(seat["permission_tier"], is_local_embedded=is_local_embedded,
+                                   is_loopback_owner=is_loopback_owner)
     return _change_seat(db, seat, now, **fields)
 
 
 def seat_set_status(db, room_id, seat_id, status, *, thread_id=_UNCHANGED, worktree_branch=_UNCHANGED,
-                    worktree_task_id=_UNCHANGED, expected_seat_epoch=None, now=None):
+                    worktree_task_id=_UNCHANGED, expected_seat_epoch=None, now=None, expected_room_epoch=None,
+                    is_local_embedded=False, is_loopback_owner=False):
     return seat_touch_activity(db, room_id, seat_id, status=status, thread_id=thread_id, worktree_branch=worktree_branch,
-                               worktree_task_id=worktree_task_id, expected_seat_epoch=expected_seat_epoch, now=now)
+                               worktree_task_id=worktree_task_id, expected_seat_epoch=expected_seat_epoch, now=now,
+                               expected_room_epoch=expected_room_epoch, is_local_embedded=is_local_embedded,
+                               is_loopback_owner=is_loopback_owner)
 
 
-def _work_room(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch):
+def _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch):
     """A worker must present the full room and seat binding, not a partial guard."""
-    room = _write_room(db, room_id, active=True)
-    _check_epoch(room, expected_room_epoch, required=True)
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch, required=room["status"] == "active")
+    if room["status"] == "paused":
+        raise RoomPaused()
     if seat_id is None:
         raise InvalidRoomInput("Missing seat ID")
     seat = get_seat(db, room_id, seat_id)
     _check_epoch(seat, expected_seat_epoch, required=True)
     if seat["status"] in ("removed", "dormant"):
         raise StaleEpoch()
-    return room
+    return room, seat
+
+
+def assert_seat_dispatch_allowed(db, room_id, seat_id, *, expected_room_epoch, expected_seat_epoch,
+                                 is_local_embedded=False, is_loopback_owner=False):
+    """Read the live binding under the writer lock on every dispatch, including recovery."""
+    _, seat = _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+    require_permission_allowed(seat["permission_tier"], is_local_embedded=is_local_embedded,
+                               is_loopback_owner=is_loopback_owner)
+    return seat
+
+
+def record_tool_decision(db, room_id, seat_id, tool_name, *, request_id, expected_room_epoch,
+                         expected_seat_epoch, summary=None, options=None, filtered=False, extra_redact=None):
+    """Gate ALWAYS_ASK_TOOLS before any tier policy. A decision row is not permission to run."""
+    room, seat = _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+    if not isinstance(tool_name, str) or tool_name not in ALWAYS_ASK_TOOLS:
+        raise InvalidRoomInput("Not a mandatory human decision")
+    return inbox.upsert_pending(
+        db, source="room", kind="question" if tool_name == "AskUserQuestion" else "approval",
+        node_id=seat["node_id"], adapter_id=seat["adapter_id"],
+        thread_id=seat["thread_id"] or f"room:{room_id}:{seat_id}", epoch=room["epoch"],
+        request_id=_identity(request_id), title=tool_name, summary=_text(summary) if summary is not None else None,
+        options=options, filtered=filtered, extra_redact=extra_redact,
+    )
+
+
+def _room_event(room, kind, **fields):
+    return {"type": kind, "payload": {"room_id": room["id"], "epoch": room["epoch"], **fields}}
+
+
+def _pause(db, room_id, now):
+    db.execute("UPDATE rooms SET status='paused', epoch=epoch+1, updated_at=? WHERE id=?", (now, room_id))
+    # The old epoch's terminal callbacks may never arrive after a stop.
+    db.execute("DELETE FROM room_stream_snapshots WHERE room_id=?", (room_id,))
+    return get_room(db, room_id)
+
+
+def reserve_unassisted_turn(db, room_id, *, expected_room_epoch):
+    """Consume a slot before dispatch. Only the first over-budget caller pauses the room."""
+    _begin_write(db)
+    epoch = expected_room_epoch
+    if type(epoch) is not int or not 1 <= epoch < 2**63:
+        epoch = None  # Never let SQLite coerce True or a numeric string to a matching epoch.
+    changed = db.execute("""UPDATE rooms SET unassisted_turns=unassisted_turns+1
+                            WHERE id=? AND status='active' AND epoch=? AND unassisted_turns<max_turns""",
+                         (_identity(room_id, _ID), epoch))
+    if changed.rowcount == 1:
+        return {"reserved": True, "paused_now": False, "room": get_room(db, room_id)}
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch, required=True)
+    if room["status"] == "paused":
+        return {"reserved": False, "paused_now": False, "room": room, "event": None}
+    now = time()
+    room = _pause(db, room_id, now)
+    msg = append_message(db, room_id, root_id=f"pause:{room['epoch']}", kind="system",
+                         body=f"Auto-paused: reached max_turns ({room['max_turns']}) without user input.",
+                         expected_room_epoch=room["epoch"], now=now)
+    return {"reserved": False, "paused_now": True, "room": room, "system_message": msg,
+            "event": _room_event(room, "room.paused", reason="max_turns")}
+
+
+def reset_unassisted_turns(db, room_id, *, expected_room_epoch=None, now=None):
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch)
+    db.execute("UPDATE rooms SET unassisted_turns=0, updated_at=? WHERE id=?", (_now(now), room_id))
+    return get_room(db, room_id)
+
+
+def resume_room(db, room_id, *, reset_turns=True, expected_room_epoch=None, now=None,
+                is_local_embedded=False, is_loopback_owner=False):
+    """The Hub must attest to the full-access target again; two distinct nodes cannot both be local."""
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch)
+    if room["status"] != "paused" or type(reset_turns) is not bool:
+        raise InvalidRoomInput("Expected a paused room and boolean reset_turns")
+    nodes = db.execute("""SELECT DISTINCT node_id FROM room_seats WHERE room_id=?
+                          AND status!='removed' AND permission_tier='full_access'""", (room_id,)).fetchall()
+    if nodes:
+        require_permission_allowed("full_access", is_local_embedded=len(nodes) == 1 and is_local_embedded,
+                                   is_loopback_owner=is_loopback_owner)
+    db.execute("""UPDATE rooms SET status='active', epoch=epoch+1, unassisted_turns=?, updated_at=?
+                  WHERE id=?""", (0 if reset_turns else room["unassisted_turns"], _now(now), room_id))
+    return get_room(db, room_id)
+
+
+def stop_seat(db, room_id, seat_id, *, pause_room=True, expected_room_epoch=None, now=None):
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch)
+    if type(pause_room) is not bool:
+        raise InvalidRoomInput("Invalid pause flag")
+    seat = _write_seat(db, room_id, seat_id, None)
+    now = _now(now)
+    seat = _change_seat(db, seat, now, epoch=seat["epoch"] + 1,
+                        status="idle" if seat["status"] == "busy" else seat["status"])
+    events = []
+    if pause_room:
+        room = _pause(db, room_id, now)
+        events.append(_room_event(room, "room.paused", reason="seat_stopped", seat_id=seat_id))
+    else:
+        room = get_room(db, room_id)
+    events.append(_room_event(room, "room.updated", seat_id=seat_id))
+    return {"room": room, "seat": seat, "events": events}
 
 
 def _task(row):
@@ -441,8 +599,10 @@ def create_task(db, room_id, *, title, description="", kind="work", needs=(), no
 
 
 def claim_task(db, room_id, task_id, seat_id, *, expected_room_epoch, expected_seat_epoch,
-               expected_task_epoch=None, now=None):
-    _work_room(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+               expected_task_epoch=None, now=None, is_local_embedded=False, is_loopback_owner=False):
+    assert_seat_dispatch_allowed(db, room_id, seat_id, expected_room_epoch=expected_room_epoch,
+                                 expected_seat_epoch=expected_seat_epoch, is_local_embedded=is_local_embedded,
+                                 is_loopback_owner=is_loopback_owner)
     task = get_task(db, room_id, task_id)
     _check_epoch(task, expected_task_epoch)
     if task["status"] != "open":
@@ -464,7 +624,7 @@ def claim_task(db, room_id, task_id, seat_id, *, expected_room_epoch, expected_s
 def update_task(db, room_id, task_id, *, status=None, result_summary=None, needs=None, seat_id=None,
                 expected_room_epoch=None, expected_seat_epoch=None, expected_task_epoch=None, now=None):
     """Only the owning seat may write back against its current task generation."""
-    _work_room(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+    _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
     task = get_task(db, room_id, task_id)
     _check_epoch(task, expected_task_epoch, required=True)
     if task["owner_seat_id"] != seat_id:
@@ -530,7 +690,7 @@ def list_messages(db, room_id, *, before_id=None, limit=50):
 def append_message(db, room_id, *, root_id, kind, body, from_seat_id=None, to_seat_id=None,
                    reply_to_msg_id=None, expected_room_epoch=None, expected_seat_epoch=None, now=None):
     if isinstance(kind, str) and kind in SEAT_MESSAGE_KINDS and from_seat_id is not None:
-        room = _work_room(db, room_id, from_seat_id, expected_room_epoch, expected_seat_epoch)
+        room, _ = _work_binding(db, room_id, from_seat_id, expected_room_epoch, expected_seat_epoch)
     else:
         room = _write_room(db, room_id)
         if not isinstance(kind, str) or kind not in HOST_MESSAGE_KINDS:
@@ -551,5 +711,94 @@ def append_message(db, room_id, *, root_id, kind, body, from_seat_id=None, to_se
                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         (room_id, _identity(root_id), from_seat_id, to_seat_id, reply_to_msg_id,
                          room["epoch"], kind, head_line, body, len(body), now))
-    _touch_room(db, room_id, now)
+    if kind == "user":
+        db.execute("UPDATE rooms SET unassisted_turns=0, updated_at=? WHERE id=?", (now, room_id))
+    else:
+        _touch_room(db, room_id, now)
     return get_message(db, room_id, cursor.lastrowid)
+
+
+def observe_logged_event(db, event, seq):
+    """Project only a newly accepted Hub sequence, using its already grant-scrubbed payload."""
+    if event["type"] not in _STREAM_EVENTS or not event.get("thread_id"):
+        return
+    seats = db.execute("""SELECT id, room_id FROM room_seats
+                          WHERE node_id=? AND adapter_id=? AND thread_id=? AND status NOT IN ('removed','dormant')""",
+                       (event.get("node_id"), event.get("adapter_id"), event["thread_id"])).fetchall()
+    if seats:
+        raw = db.execute("SELECT payload_json FROM events WHERE seq=?", (seq,)).fetchone()[0]
+        stored = json.loads(raw)
+        for seat in seats:
+            observe_event(db, dict(seat), stored, seq)
+
+
+def observe_event(db, seat, event, seq):
+    """Compact one live stream, never the replay log. Ignore stale bindings and malformed frames."""
+    if not isinstance(seat, dict) or not isinstance(event, dict) or type(seq) is not int or not 0 <= seq < 2**63:
+        return
+    kind, payload = event.get("type"), event.get("payload")
+    if kind not in _STREAM_EVENTS or not isinstance(payload, dict):
+        return
+    try:
+        room_id, seat_id = _identity(seat.get("room_id"), _ID), _identity(seat.get("id"), _ID)
+        turn = _identity(payload.get("turn_id") or payload.get("turnId"))
+    except InvalidRoomInput:
+        return
+    _begin_write(db)
+    current = db.execute("""SELECT s.* FROM room_seats s JOIN rooms r ON r.id=s.room_id
+                            WHERE s.room_id=? AND s.id=? AND r.status='active'
+                              AND s.status NOT IN ('removed','dormant')""", (room_id, seat_id)).fetchone()
+    if not current or seat.get("epoch", current["epoch"]) != current["epoch"]:
+        return
+    for key in ("node_id", "adapter_id", "thread_id"):
+        if key in seat and seat[key] != current[key]:
+            return
+        if key in event and current[key] is not None and event[key] != current[key]:
+            return
+    prefix = f"turn:{turn}:"
+    if kind != "turn.delta":
+        # Bound the LIKE pattern for long IDs; instr checks the entire case-sensitive prefix.
+        pattern = prefix[:1024].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        db.execute(r"""DELETE FROM room_stream_snapshots WHERE room_id=? AND seat_id=?
+                       AND stream_key LIKE ? ESCAPE '\' AND instr(stream_key, ?)=1 AND last_seq<=?""",
+                   (room_id, seat_id, pattern, prefix, seq))
+        return
+    item = payload.get("item_id") or payload.get("itemId") or ""
+    delta = payload.get("delta") or payload.get("text") or ""
+    if (not isinstance(item, str) or _SURROGATE.search(item) or _CONTROL.search(item)
+            or not isinstance(delta, str) or _SURROGATE.search(delta)):
+        return
+    key = (room_id, seat_id, prefix + item)
+    row = db.execute("""SELECT last_seq, length(CAST(text_buf AS BLOB)) AS size, meta_json FROM room_stream_snapshots
+                        WHERE room_id=? AND seat_id=? AND stream_key=?""", key).fetchone()
+    if row and row["last_seq"] >= seq:
+        return
+    if row and json.loads(row["meta_json"]).get("truncated"):
+        db.execute("""UPDATE room_stream_snapshots SET last_seq=?, updated_at=?
+                      WHERE room_id=? AND seat_id=? AND stream_key=?""", (seq, time(), *key))
+        return
+    remaining = MAX_SNAPSHOT_BYTES - (row["size"] if row else 0)
+    data = strip_artifacts(delta).encode("utf-8")
+    truncated = len(data) > remaining
+    # The input is valid UTF-8, so only a partial trailing scalar can be ignored.
+    text = data[:remaining].decode("utf-8", errors="ignore")
+    db.execute("""INSERT INTO room_stream_snapshots(room_id, seat_id, stream_key, last_seq, text_buf, meta_json, updated_at)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)
+                  ON CONFLICT(room_id, seat_id, stream_key) DO UPDATE SET
+                    last_seq=excluded.last_seq, text_buf=text_buf || excluded.text_buf,
+                    meta_json=excluded.meta_json, updated_at=excluded.updated_at
+                  WHERE last_seq<excluded.last_seq""",
+               (*key, seq, text, '{"truncated":true}' if truncated else '{}', time()))
+
+
+def list_active_snapshots(db, room_id):
+    if get_room(db, room_id)["status"] != "active":
+        return []
+    rows = db.execute("""SELECT * FROM room_stream_snapshots WHERE room_id=? ORDER BY seat_id, stream_key""",
+                      (room_id,))
+    snapshots = []
+    for row in rows:
+        snapshot = dict(row)
+        snapshot["meta"] = json.loads(snapshot.pop("meta_json"))
+        snapshots.append(snapshot)
+    return snapshots

@@ -58,6 +58,9 @@ EVENT_TYPES = LEGACY_EVENT_TYPES + (
     "extensions.updated",
     "approval.external",
     "inbox.updated",
+    "room.updated",
+    "room.paused",
+    "turn.stopped",
 )
 THREAD_OPTIONAL_EVENTS = get_args(ThreadOptionalEventType)
 

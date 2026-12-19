@@ -21,6 +21,7 @@ from time import monotonic, time
 from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_adapter_base.blocks import redact
 from hyperade_adapter_base.probe import stop_probe_on
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
@@ -49,7 +50,7 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.extensions import extension_query, extension_subpath
 from hyperade_protocol.listeners import stop_listener, tailnet_ipv4
 from hyperade_qr import build_mobile_connect_url, mobile_connect_qr
-from hyperade_state_store import StateStore, events, inbox, search, summary, tasks
+from hyperade_state_store import StateStore, events, inbox, rooms, search, summary, tasks
 from hyperade_state_store.artifacts import strip_artifacts
 from hyperade_state_store.db import add_clip, delete_clip, list_clips
 
@@ -239,6 +240,13 @@ class EventLog:
                                         approving=self.approving, **extra)
                     if seq is None:
                         return
+                    if not local_only:
+                        try:
+                            rooms.observe_logged_event(db, event, seq)
+                        except (sqlite3.Error, ValueError):
+                            if not db.in_transaction:
+                                raise  # Never publish a sequence SQLite rolled back.
+                            logger.warning("Could not project Room stream snapshot")
             while len(self.rows) == self.rows.maxlen or self.bytes + size > 16 << 20:
                 self.bytes -= self.rows.popleft()[3]
             self.seq = seq
@@ -748,6 +756,53 @@ class Gateway(SetupOnboarding):
 
     def list_inbox(self, filters):
         return inbox_service.list_inbox(self, filters)
+
+    def room_permission_context(self, node_id, *, owner_on_loopback=False):
+        """Use the live target and authenticated request context, never a transport label or body flags."""
+        with self.lock:
+            embedded = (not self.demo_mode and node_id == self.local_id and isinstance(self.local, EmbeddedNode)
+                        and self._node(node_id, False) is self.local)
+            return {"is_local_embedded": embedded, "is_loopback_owner": owner_on_loopback is True}
+
+    def request_room_tool_decision(self, room_id, seat_id, tool_name, *, handler=None, **request):
+        """Room coordinator gate, before any automatic tier policy. Only human settlement runs the handler."""
+        with self.write_scope(), self.lock:
+            with self.store.transaction() as db:
+                item, created = rooms.record_tool_decision(db, room_id, seat_id, tool_name,
+                                                           extra_redact=redact, **request)
+            if handler is not None and item["status"] == "pending":
+                with self._decision_handlers_lock:
+                    self._decision_handlers.setdefault(item["id"], handler)
+            if created:
+                inbox_service.broadcast_inbox_updated(self)
+            return item
+
+    def reserve_unassisted_turn(self, room_id, *, expected_room_epoch, seat_id=None, expected_seat_epoch=None,
+                                owner_on_loopback=False):
+        """Pass the seat and its epoch for dispatch: authenticate the live binding before charging the room."""
+        with self.write_scope(), self.lock:
+            with self.store.transaction() as db:
+                if seat_id is not None:
+                    seat = rooms.get_seat(db, room_id, seat_id)
+                    context = self.room_permission_context(seat["node_id"], owner_on_loopback=owner_on_loopback)
+                    rooms.assert_seat_dispatch_allowed(db, room_id, seat_id, expected_room_epoch=expected_room_epoch,
+                                                       expected_seat_epoch=expected_seat_epoch, **context)
+                result = rooms.reserve_unassisted_turn(db, room_id, expected_room_epoch=expected_room_epoch)
+            if result["paused_now"]:
+                self._publish_room_event(result["event"])
+            return result
+
+    def stop_seat(self, room_id, seat_id, *, pause_room=True, expected_room_epoch=None):
+        with self.write_scope(), self.lock:
+            with self.store.transaction() as db:
+                result = rooms.stop_seat(db, room_id, seat_id, pause_room=pause_room,
+                                         expected_room_epoch=expected_room_epoch)
+            for event in result["events"]:
+                self._publish_room_event(event)
+            return result
+
+    def _publish_room_event(self, event):
+        self._publish(dict(event, node_id="hub", adapter_id="system", ts=utc_now()), demo=False)
 
     def record_decision(self, **kwargs):
         return inbox_service.record_decision(self, **kwargs)
