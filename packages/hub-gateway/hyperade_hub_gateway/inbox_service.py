@@ -1,7 +1,6 @@
 """Hub-side decision inbox filtering, ingestion, and two-phase settlement."""
 
 from contextlib import nullcontext
-from copy import deepcopy
 import json
 import logging
 import sqlite3
@@ -9,6 +8,7 @@ from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
+from hyperade_adapter_codex.approvals import blocked_prompt, has_prompt_content
 from hyperade_protocol import decode_json, encode_json
 from hyperade_state_store import inbox, rooms, tasks
 
@@ -26,17 +26,20 @@ _TURN_ENDS = frozenset({"turn.completed", "turn.failed", "turn.stopped"})
 _FINISHED = ("DONE", "ABORTED")
 
 
+def _native_prompt(payload):
+    # Distinguish actual prompts from legacy ID-only references and POST receipts.
+    return bool(payload.get("filtered") or payload.get("truncated") or payload.get("has_secret")
+                or "method" in payload or "itemId" in payload or "questions" in payload or "command" in payload)
+
+
 def sanitize_approval_payload(payload):
     """Sanitize an approval/question payload dict; return (payload, filtered)."""
     if not isinstance(payload, dict):
         return payload, False
     cleaned, hit = inbox.sanitize_value(payload, extra_redact=redact)
-    if hit:
-        if cleaned is payload:
-            cleaned = deepcopy(payload)
-        cleaned["filtered"] = True
-        return cleaned, True
-    return payload, bool(payload.get("filtered"))
+    if hit or (_native_prompt(payload) and blocked_prompt(payload)):
+        return dict(cleaned, filtered=True), True
+    return payload, False
 
 
 def sanitize_event(event):
@@ -94,7 +97,7 @@ def _extract_fields(payload):
         or payload.get("method")
     )
     summary = None
-    for key in ("summary", "message", "reason", "text", "body"):
+    for key in ("summary", "message", "reason", "text", "body", "grantRoot"):
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             summary = val
@@ -166,21 +169,12 @@ def _current_epoch(run, payload):
     return epoch if type(epoch) is int and epoch > 0 else 1
 
 
-def _has_prompt_content(payload):
-    # IDs, turn metadata and a method name alone cannot establish what is being approved.
-    _, _, summary, options, _ = _extract_fields(payload)
-    title = payload.get("title")
-    return bool(payload.get("filtered") or (summary and summary.strip()) or any(options)
-                or (isinstance(title, str) and title.strip())
-                or (isinstance(payload.get("tool_call"), dict) and payload["tool_call"]))
-
-
 def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
     item_kind, title, summary, options, risk = _extract_fields(payload)
     return inbox.upsert_pending(
         db, source="adapter", kind=item_kind, node_id=key[0], adapter_id=key[1],
         thread_id=key[2], epoch=epoch, request_id=req_id, title=title, summary=summary,
-        options=options, risk_level=risk, filtered=bool(filtered or payload.get("filtered")), extra_redact=redact,
+        options=options, risk_level=risk, filtered=filtered or blocked_prompt(payload), extra_redact=redact,
     )
 
 
@@ -222,7 +216,8 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
                     continue
                 if req_id not in resolved:
                     ids.add(req_id)
-                    if _has_prompt_content(entry):
+                    # An ID-only reference must not replace a known turn's original prompt.
+                    if not run or _native_prompt(entry) or has_prompt_content(entry):
                         _, created = _upsert_adapter(db, key, known.get(req_id, epoch), req_id, entry)
                         changed |= created
             cancelled = complete and inbox.cancel_missing_adapter(
@@ -261,6 +256,9 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                 if kind == "turn.approval_required":
                     if not run or run["state"] != "WAITING_APPROVAL" or req_id not in json.loads(run["approval_ids"]):
                         return
+                    if (payload.keys() <= {"request_id", "turn_id"}
+                            and _legacy_stub(db, hub._node(node_id, False), run, None)):
+                        return  # Leave a proven legacy acknowledgement to the early-receipt path.
                 _, created = _upsert_adapter(db, key, epoch, req_id, payload, filtered=filtered)
                 if created:
                     count = inbox.pending_count(db)
@@ -408,10 +406,9 @@ def _map_adapter_decision(item, decision, answer):
                 return {"optionId": answer}
             return {"answers": [answer]}
         raise AdapterError(400, "invalid_request", "Expected non-empty answer string or object")
-    if adapter == "codex" and item["kind"] == "question" and decision in ("decline", "cancel"):
-        return {o["id"]: {"answers": []} for o in options if isinstance(o, dict) and isinstance(o.get("id"), str) and o["id"]}
     if decision == "accept" and isinstance(answer, dict) and "optionId" in answer:
         return {"optionId": answer["optionId"]}
+    # Only the native adapter can safely turn an explicit denial into empty Codex answers.
     return decision
 
 
@@ -541,7 +538,7 @@ def _recover_adapter_prompt(db, key, generation, run, req_id):
             if (isinstance(entry, dict) and (entry.get("request_id") or entry.get("approval_id")) == req_id
                     and _matches_run(run, entry)):
                 clean, filtered = sanitize_approval_payload(entry)
-                if not _has_prompt_content(clean):
+                if not filtered and not has_prompt_content(clean):
                     if kind == "turn.approval_required" and entry.keys() <= {"request_id", "turn_id"}:
                         bare_event = True
                     continue
@@ -596,7 +593,11 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
                     if (row and row["epoch"] > run["turn_count"]) or (not row and detail is None):
                         return row, False
                 elif run["state"] == "RUNNING" and not row:
-                    return None, False
+                    # tasks.answer can itself create an unbound run for a legacy receipt.
+                    if detail is None or (run["started_seq"] is None and not run["turn_id"]
+                                          and not run["node_instance_id"] and not run["turn_seq"]
+                                          and req_id in json.loads(run["resolved_ids"])):
+                        return None, False
                 elif run["state"] == "WAITING_APPROVAL" and req_id in json.loads(run["approval_ids"]):
                     prompt, bare = _recover_adapter_prompt(db, key, generation, run, req_id)
                     if prompt is not None:
@@ -630,6 +631,9 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
         row, _ = lookup(detail)
         if row is None and ("pending_approvals" in detail or detail.get("id", key[2]) != key[2]):
             return reply({"error": "not_found"}, 404)
+        if (row is None and raw_decision not in ("decline", "cancel")
+                and _native_prompt(detail) and blocked_prompt(detail)):
+            return reply({"error": "filtered_decision_blocked"}, 403)
     if row is None:
         if isinstance(raw_decision, dict) and "optionId" in raw_decision:
             return reply({"error": "not_found"}, 404)
@@ -681,7 +685,7 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                         return reply({"error": "local_approvals_only"}, 403)
                 if existing["filtered"]:
                     has_answer = answer is not None and answer != "" and answer != {}
-                    if (decision in ("accept", "answer") or has_answer
+                    if (decision in ("accept", "answer") or isinstance(raw_decision, dict) or has_answer
                             or (reason and inbox.contains_sensitive(reason, extra_redact=redact))):
                         return reply({"error": "filtered_decision_blocked"}, 403)
                 if existing["source"] == "adapter":

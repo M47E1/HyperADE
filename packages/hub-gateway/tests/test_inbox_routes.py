@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event, Lock, Thread
+from time import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -246,7 +247,7 @@ class InboxRoutesTests(unittest.TestCase):
             for code in (400, 403, 409, 422, 404, 408, 429):
                 for raises in (False, True):
                     rid = f"p-{code}-{raises}"
-                    hub._publish(approval_event(rid), demo=False)
+                    hub._publish(approval_event(rid, title="Run tests"), demo=False)
                     item = self.api("GET", "/api/inbox")["items"][0]
                     path = f"/api/inbox/{item['id']}/resolve"
                     node.side_effect = AdapterError(code, "rejected", "test") if raises else None
@@ -300,6 +301,68 @@ class InboxRoutesTests(unittest.TestCase):
             rows = {r["request_id"]: r for r in hub.list_inbox({"status": "all"})["items"]}
             self.assertTrue(rows["s"]["filtered"])
             self.assertEqual((rows["plain"]["kind"], rows["plain"]["status"]), ("question", "accepted"))
+
+    def test_incomplete_approvals_are_deny_only_on_live_and_detail_paths(self):
+        sent = []
+        prompts = [
+            {"request_id": "cut", "method": "item/tool/requestUserInput", "truncated": True},
+            {"request_id": "partial", "command": "preview", "truncated": True},
+            {"request_id": "empty", "method": "item/commandExecution/requestApproval"},
+            {"request_id": "metadata", "itemId": "item"},
+            {"request_id": "secret", "method": "item/tool/requestUserInput", "has_secret": True,
+             "questions": [{"id": "q", "question": "Value?"}]},
+        ]
+
+        def node(method, target, headers, body):
+            if method == "GET":
+                return reply({"pending_approvals": prompts})
+            sent.append(json.loads(body))
+            return reply({"ok": True})
+
+        with self.hub(node) as hub:
+            for prompt in prompts:
+                hub._publish(approval_event(thread_id="live", **prompt), demo=False)
+            detail = self.api("GET", AGENT + "/threads/detail")
+            self.assertTrue(all(p["filtered"] for p in detail["pending_approvals"]))
+            items = hub.list_inbox({})["items"]
+            self.assertEqual(len(items), 2 * len(prompts))
+            for item in items:
+                self.assertTrue(item["filtered"])
+                path = f"/api/inbox/{item['id']}/resolve"
+                url = AGENT + f"/threads/{item['thread_id']}/approve"
+                rid = item["request_id"]
+                for route, payload in ((path, {"decision": "accept"}),
+                                       (path, {"decision": "answer", "answer": "yes"}),
+                                       (url, {"request_id": rid, "decision": "accept"}),
+                                       (url, {"request_id": rid, "decision": {"approved": False, "answers": {}}})):
+                    self.assertEqual(self.api("POST", route, payload, 403)["error"], "filtered_decision_blocked")
+                deny = "decline" if item["thread_id"] == "live" else "cancel"
+                self.api("POST", path, {"decision": deny})
+                self.assertEqual(sent[-1], {"request_id": rid, "decision": deny})
+            self.assertEqual(len(sent), len(items))
+
+    def test_truncated_event_without_mirror_cannot_fall_back_to_a_bare_receipt(self):
+        node = Mock(return_value=reply({"ok": True}))
+        with self.hub(node) as hub:
+            hub.log.add(approval_event("cut", method="item/tool/requestUserInput", truncated=True))
+            body = {"request_id": "cut", "decision": {"q": {"answers": ["yes"]}}}
+            blocked = self.api("POST", AGENT + "/threads/t1/approve", body, 403)
+            self.assertEqual(blocked["error"], "filtered_decision_blocked")
+            node.assert_not_called()
+
+    def test_legacy_stub_without_a_list_or_run_does_not_exempt_live_bare_prompts(self):
+        node = Mock(return_value=reply({"ok": True}))
+        with self.hub(node) as hub:
+            path = AGENT + "/threads/t1/approve"
+            for decision in ("accept", "decline"):
+                self.api("POST", path, {"request_id": "legacy", "decision": decision})
+            self.assertEqual([c.args[0] for c in node.call_args_list], ["GET", "POST"] * 2)
+            node.reset_mock()
+            hub._publish(approval_event("bare"), demo=False)
+            item, = hub.list_inbox({})["items"]
+            self.assertTrue(item["filtered"])
+            self.api("POST", path, {"request_id": "bare", "decision": "accept"}, 403)
+            node.assert_not_called()
 
     def test_missing_or_id_only_prompt_requires_authoritative_content(self):
         node = Mock()
@@ -390,7 +453,8 @@ class InboxRoutesTests(unittest.TestCase):
         node = Mock()
         with self.hub(node) as hub:
             turn = {"turn_id": "T", "node_instance_id": "node", "turn_seq": 5}
-            with hub.store.transaction() as db:
+            # A logical updated_at tick (+1 us) can exceed a same-tick Windows wall clock read.
+            with hub.store.transaction() as db, patch.object(tasks, "time", return_value=time() - 1):
                 tasks.start(db, ("local", "codex", "t1"), turn, explicit=True)
             path = AGENT + "/threads/t1"
             detail = dict(turn, turn_seq=6, pending_approvals=[{"request_id": "r", "title": "Check"}])

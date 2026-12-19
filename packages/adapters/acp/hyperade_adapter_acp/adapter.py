@@ -507,9 +507,8 @@ class AcpAdapter:
                 raise AdapterError(400, "invalid_request", "Unknown ACP permission option")
             if action in ("accept", "decline"):
                 prefix = "allow_" if action == "accept" else "reject_"
-                # Never choose a persistent grant when a one-time grant was not offered.
-                kinds = (prefix + "once",) if action == "accept" else (prefix + "once", prefix + "always")
-                choice = next((o["optionId"] for kind in kinds for o in options if o.get("kind") == kind), None)
+                # A plain decision never changes future permissions. None cancels this prompt.
+                choice = next((o["optionId"] for o in options if o.get("kind") == prefix + "once"), None)
             conn.reply_permission(peer, choice)
             del self.permissions[request_id]
             self.events.publish("thread.updated", {"resolved_approval_id": request_id}, thread_id=thread_id)

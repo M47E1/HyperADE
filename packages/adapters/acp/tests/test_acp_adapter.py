@@ -16,7 +16,7 @@ from hyperade_protocol import ADAPTER_IDS, validate_adapter_id, validate_agent_e
 class Peer:
     def __init__(self):
         self.args, self.inbox, self.hold, self.ask = [], [], False, False
-        self.reject, self.serial, self.image = True, 0, None
+        self.reject, self.serial, self.image = "reject_once", 0, None
         self.updates = []
         self.reply = "Reply"
 
@@ -58,7 +58,7 @@ class Peer:
                 if self.ask:
                     options = [{"kind": "allow_once", "optionId": "yes", "name": "Yes"}]
                     if self.reject:
-                        options.append({"kind": "reject_once", "optionId": "no", "name": "No"})
+                        options.append({"kind": self.reject, "optionId": "no", "name": "No"})
                     send(id="permission", method="session/request_permission", params={
                         "sessionId": tid, "toolCall": {"title": "Confirm fixture", "toolCallId": "tool"},
                         "options": options})
@@ -123,12 +123,15 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
 
     def test_approvals(self):
         cases = [("accept", "yes"), ({"approved": True}, "yes"), ({"optionId": "no"}, "no"),
-                 ("decline", "no"), ("cancel", None), ("stop", None), ("close", None), ("no_reject", None)]
+                 ("decline", "no"), ("cancel", None), ("stop", None), ("close", None),
+                 ("no_reject", None), ("reject_always", None)]
         for action, selected in cases:
             with self.subTest(action=action):
                 adapter = self._wire_adapter()
                 self.peer.hold = self.peer.ask = True
-                self.peer.reject = action != "no_reject"
+                if action in ("no_reject", "reject_always"):
+                    self.peer.reject = None if action == "no_reject" else action
+                    action = "decline"
                 tid = adapter.start_turn(TurnRequest("Fixture"))["thread_id"]
                 evt, = self._contract_events(adapter, 0, 1, lambda e: e.type == "turn.approval_required")
                 rid = evt.payload["request_id"]
@@ -144,7 +147,7 @@ class AcpTests(AdapterContractMixin, unittest.TestCase):
                         adapter.close()
                     publish.assert_any_call("thread.updated", {"resolved_approval_id": rid}, thread_id=tid)
                 else:
-                    adapter.answer_approval(tid, rid, "decline" if action == "no_reject" else action)
+                    adapter.answer_approval(tid, rid, action)
                 until(lambda: any(m.get("id") == "permission" for m in self.peer.inbox))
                 answer = next(m for m in self.peer.inbox if m.get("id") == "permission")
                 outcome = {"outcome": "selected", "optionId": selected} if selected else {"outcome": "cancelled"}

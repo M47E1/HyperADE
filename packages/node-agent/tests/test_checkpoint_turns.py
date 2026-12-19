@@ -7,7 +7,7 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
 import hyperade_git_ops as ops
 import test_agent_turn_routes as turns
 
@@ -69,6 +69,22 @@ class CheckpointTurns(unittest.TestCase):
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, first["thread_id"], "stop")
         self.check_after(aid, first["thread_id"], first["turn_id"])
+
+    def test_stopped_event_finishes_checkpoint_without_reporting_success(self):
+        aid = "codex"
+        self.fx.codex_peer.hold = True
+        first = self.app.start_turn(aid, {"prompt": "start", "workspace_id": str(self.repo)})
+        tid, turn = first["thread_id"], first["turn_id"]
+        self.file.write_bytes(b"final\n")
+        # Script a stopped event directly: Codex interrupt normally emits turn.failed.
+        adapter = self.app._adapter(aid)
+        stopped = AgentEvent(1, utc_now(), self.app.node_id, aid, "turn.stopped", {"turn_id": turn}, tid)
+        with patch.object(adapter, "stream_events", return_value=[stopped]):
+            self.app._relay(aid, adapter)
+        self.check_after(aid, tid, turn)
+        events = self.app.stream_events(heartbeat_seconds=0.05)
+        terminal = next(e for e in events if e and e.type in ("turn.stopped", "turn.completed", "turn.checkpoint"))
+        self.assertEqual(terminal.type, "turn.stopped")
 
     def test_codex_project_path_and_id_share_one_lease_and_failed_start_has_no_ref(self):
         aid = "codex"

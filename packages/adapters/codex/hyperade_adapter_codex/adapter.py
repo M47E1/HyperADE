@@ -30,6 +30,7 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 
 from ._projection import Items, messages
+from .approvals import blocked_prompt, has_secret, require_reviewable
 from .rpc import MAX_LINE, RpcConnection
 
 APPROVALS = {
@@ -66,6 +67,17 @@ def _bounded_payload(payload):
     if _json_size(payload) <= MAX_STRUCTURED_EVENT - _SSE_OVERHEAD:
         return payload
     return dict(_summary_fields(payload), truncated=True)
+
+
+def _approval_payload(payload):
+    # The SSE budget can remove the entire question list, including isSecret.
+    sensitive = has_secret(payload)
+    if sensitive or blocked_prompt(payload):
+        payload["filtered"] = True
+    bounded = _bounded_payload(payload)
+    if bounded is not payload:
+        bounded.update(filtered=True, has_secret=sensitive)
+    return bounded
 
 
 def _delta_payloads(params):
@@ -417,14 +429,30 @@ class CodexAdapter:
         return conn.call("turn/steer", {"threadId": thread_id, "expectedTurnId": turn,
                                        "input": [{"type": "text", "text": text}]})
 
+    def _pending_approval(self, thread_id, request_id):
+        entry = self.approvals.get(str(request_id))
+        if not entry or entry[1] != thread_id or not entry[0].alive:
+            raise AdapterError(404, "not_found", "No pending approval on this connection")
+        return entry
+
+    def get_pending_approval(self, thread_id, request_id):
+        """Let the node check a prompt without an RPC or loading the thread history."""
+        with self.state_lock:
+            return deepcopy(self._pending_approval(thread_id, request_id)[3])
+
     def answer_approval(self, thread_id, request_id, decision):
         with self.state_lock:
-            key = str(request_id)
-            entry = self.approvals.get(key)
-            if not entry or entry[1] != thread_id or not entry[0].alive:
-                raise AdapterError(404, "not_found", "No pending approval on this connection")
-            conn, _, wire_id, payload = entry
+            conn, _, wire_id, payload = self._pending_approval(thread_id, request_id)
+            deny = decision in ("decline", "cancel")
+            if not deny:
+                require_reviewable(payload)
             if payload["method"] == "item/tool/requestUserInput":
+                if deny:
+                    questions = payload.get("questions")
+                    if not isinstance(questions, list):
+                        questions = []
+                    decision = {q["id"]: {"answers": []} for q in questions
+                                if isinstance(q, dict) and _wire_text(q.get("id"))}
                 if not isinstance(decision, dict) or not all(
                     isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("answers"), list)
                     and all(isinstance(a, str) for a in v["answers"]) for k, v in decision.items()
@@ -435,7 +463,7 @@ class CodexAdapter:
                 if not isinstance(decision, str) or decision not in ("accept", "decline", "cancel"):
                     raise AdapterError(400, "invalid_request", "Expected accept, decline or cancel")
                 result = {"decision": decision}
-            del self.approvals[key]
+            del self.approvals[str(request_id)]
             self._invalidate()
         conn.send({"id": wire_id, "result": result})
 
@@ -504,7 +532,7 @@ class CodexAdapter:
                 return
             if "id" in msg:
                 key = uuid4().hex
-                payload = _bounded_payload(dict(p, request_id=key, method=method))
+                payload = _approval_payload(dict(p, request_id=key, method=method))
                 self.approvals[key] = (conn, tid, msg["id"], payload)
                 self.events.publish("turn.approval_required", payload, thread_id=tid)
                 self._updated(tid)

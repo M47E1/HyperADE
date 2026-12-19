@@ -64,6 +64,27 @@ def _checkpoint_id(key):
     return "\0".join(key)
 
 
+def _check_approval(adapter, thread_id, request_id):
+    from hyperade_adapter_codex.approvals import require_reviewable
+
+    # Consult the adapter, never the caller or a size-limited HTTP projection.
+    if hasattr(type(adapter), "get_pending_approval"):
+        return require_reviewable(adapter.get_pending_approval(thread_id, request_id))
+    detail = adapter.get_thread(thread_id)
+    if not isinstance(detail, dict) or detail.get("id", thread_id) != thread_id:
+        raise AdapterError(404, "not_found", "Unknown approval thread")
+    if "pending_approvals" not in detail and not any(detail.get(k) for k in ("filtered", "truncated", "has_secret")):
+        return  # Legacy adapters without a pending-list contract own the lookup.
+    pending = detail.get("pending_approvals")
+    if not isinstance(pending, list):
+        raise AdapterError(403, "filtered_decision_blocked", "Missing approval details")
+    matches = [p for p in pending if isinstance(p, dict)
+               and (p.get("request_id") or p.get("approval_id")) == request_id]
+    if not matches:
+        raise AdapterError(404, "not_found", "No pending approval")
+    require_reviewable(matches[0] if len(matches) == 1 else None)
+
+
 def _git_file(root, name):
     policy = git_diff.policy
     if (policy.relative_path(name) != name or policy.is_sensitive_path(name)
@@ -474,7 +495,7 @@ class NodeApp(AgentManagement):
             for event in adapter.stream_events(since_seq=0):
                 if self._is_closing():
                     break
-                if event.type in ("turn.completed", "turn.failed") and event.thread_id:
+                if event.type in ("turn.completed", "turn.failed", "turn.stopped") and event.thread_id:
                     key = self._turn_key(adapter, event.thread_id)
                     with self._checkpoint_lock:
                         self.events.publish(aid, event)
@@ -1204,7 +1225,10 @@ class NodeApp(AgentManagement):
         return self._write_turn(adapter, thread_id, expected_turn_seq, write)
 
     def answer_approval(self, adapter_id, thread_id, request_id, decision):
-        return self._adapter(adapter_id).answer_approval(thread_id, request_id, decision)
+        adapter = self._adapter(adapter_id)
+        if decision not in ("decline", "cancel"):
+            _check_approval(adapter, thread_id, request_id)
+        return adapter.answer_approval(thread_id, request_id, decision)
 
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)

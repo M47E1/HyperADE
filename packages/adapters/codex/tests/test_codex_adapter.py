@@ -130,10 +130,13 @@ class FakeCodex:
                     send(method="item/agentMessage/delta",
                          params={"threadId": tid, "turnId": turn["id"], "delta": self.delta})
                     for i, (approval, wire_id) in enumerate(zip(self.approvals, (17, "18", 19))):
-                        send(id=wire_id, method=approval, params={
-                            "threadId": tid, "turnId": turn["id"], "itemId": str(i),
-                            **({"questions": [{"id": "answer"}]} if i == 2 else {}),
-                        })
+                        prompt = {
+                            "item/commandExecution/requestApproval": {"command": "run tests"},
+                            "item/fileChange/requestApproval": {"reason": "Update file"},
+                            "item/tool/requestUserInput": {"questions": [{"id": "answer", "question": "Continue?"}]},
+                        }[approval]
+                        send(id=wire_id, method=approval,
+                             params=dict(prompt, threadId=tid, turnId=turn["id"], itemId=str(i)))
                     if not self.hold:
                         send(method="turn/completed", params={
                             "threadId": tid, "turn": dict(turn, status="completed", items=self.history),
@@ -224,6 +227,43 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
         self.assertEqual(sum(e.type == "turn.started" for e in events), 1)
         self.assertEqual(sum(e.type == "turn.approval_required" for e in events), 3)
+
+    def test_filtered_approvals_are_deny_only_even_after_event_truncation(self):
+        adapter = self.make_adapter()
+        conn, tid = adapter._connection(), "saved-1"
+        ask, run = "item/tool/requestUserInput", "item/commandExecution/requestApproval"
+        question = {"id": "q", "question": "Enter value", "isSecret": True}
+        large = "x" * (252 << 10)
+        for wire_id, (method, fields, deny, expected) in enumerate((
+            (ask, {"questions": [question]}, "decline", {"answers": {"q": {"answers": []}}}),
+            (ask, {"padding": large, "questions": [question]}, "cancel", {"answers": {}}),
+            (ask, {"questions": [{"id": "q"}]}, "cancel", {"answers": {"q": {"answers": []}}}),
+            (run, {"command": large}, "decline", {"decision": "decline"}),
+            (run, {"command": ["tool", "--token", "fixture"]}, "cancel", {"decision": "cancel"}),
+            (run, {}, "decline", {"decision": "decline"}),
+        )):
+            with self.subTest(wire_id=wire_id), patch.object(conn, "send") as send:
+                since = adapter.events.latest_seq()
+                adapter._message(conn, dict(id=wire_id, method=method, params=dict(fields, threadId=tid)))
+                event, = self._contract_events(adapter, since, 1, lambda e: e.type == "turn.approval_required")
+                prompt = event.payload
+                self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [prompt])
+                self.assertTrue(prompt["filtered"])
+                if large in fields.values():
+                    self.assertTrue(prompt["truncated"])
+                    self.assertNotIn(large, json.dumps(prompt))
+                    if method == ask:
+                        self.assertTrue(prompt["has_secret"])
+                        self.assertNotIn("questions", prompt)
+                for decision in ("accept", {"q": {"answers": ["yes"]}}, {}):
+                    with self.assertRaises(AdapterError) as error:
+                        adapter.answer_approval(tid, prompt["request_id"], decision)
+                    self.assertEqual((error.exception.status, error.exception.code),
+                                     (403, "filtered_decision_blocked"))
+                send.assert_not_called()
+                adapter.answer_approval(tid, prompt["request_id"], deny)
+                send.assert_called_once_with({"id": wire_id, "result": expected})
+                self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
 
     def test_model_catalog_returns_fallback_without_launch_then_uses_cache(self):
         adapter = self.make_adapter()

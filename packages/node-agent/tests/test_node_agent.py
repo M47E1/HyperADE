@@ -454,6 +454,38 @@ class NodeAgentTest(unittest.TestCase):
             self.assertEqual(exit_error.exception.code, 2)
             self.assertIn("--allow-cidr", stderr.getvalue())
 
+    def test_paired_approval_rechecks_the_pending_prompt_before_dispatch(self):
+        # Use a disposable identity and isolate the platform-specific directory check.
+        with patch("hyperade_node_agent.app.is_plain_local", lambda p: self.root in p.parents and p.is_dir()):
+            app = self.start_server(private_seed=b"x" * 32, drop_enabled=False)
+        self.pair(app)
+        session = self.handshake(app)
+        path = BASE + "/agents/codex/threads/t/approve"
+
+        def approve(rid, decision):
+            return self.json("POST", path, {"request_id": rid, "decision": decision}, session=session)
+
+        prompts = [
+            {"request_id": "secret", "questions": [{"id": "q", "question": "Value?", "isSecret": True}]},
+            {"request_id": "cut", "truncated": True, "summary": "Partial"},
+            {"request_id": "empty", "method": "item/fileChange/requestApproval"},
+            {"request_id": "login", "summary": "Enter your password"},
+            {"request_id": "nested", "title": "Run", "tool_call": {"input": {"token": "fixture"}}},
+            {"request_id": "filtered", "title": "Run", "filtered": True},
+        ]
+        safe = {"request_id": "safe", "command": "run tests"}
+        with patch.object(self.adapter, "get_thread", return_value={"id": "t", "pending_approvals": [safe, *prompts]}):
+            for prompt in prompts:
+                for decision in ("accept", {"q": {"answers": ["yes"]}}, {"approved": False, "optionId": "yes"}):
+                    with self.subTest(prompt=prompt["request_id"], decision=decision):
+                        status, result = approve(prompt["request_id"], decision)
+                        self.assertEqual((status, result.get("error")), (403, "filtered_decision_blocked"))
+            self.assertEqual(approve("unknown", "accept")[0], 404)
+            self.assertEqual(self.adapter.calls, [])
+            for rid, decision in (("secret", "decline"), ("cut", "cancel"), ("safe", "accept")):
+                self.assertEqual(approve(rid, decision), (200, {"ok": True}))
+                self.assertEqual(self.adapter.calls[-1], ("t", rid, decision))
+
     def test_loopback_lifecycle_and_replay(self):
         app = self.start_server()
         status, health = self.json("GET", BASE + "/health")
