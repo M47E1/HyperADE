@@ -21,7 +21,8 @@ SPEC.loader.exec_module(portable)
 build_portable = portable.build_portable
 AGENT_DIRS = tuple(f".{agent}" for agent in ("claude", "codex"))
 PRIVATE_NAMES = ("BRIDGE.json", "Tracker.JSON", "channels.json", "auth.json", ".credentials.json",
-                 "Credentials.json", "oauth_creds.json", *(name + ".json" for name in AGENT_DIRS),
+                 "Credentials.json", "oauth_creds.json", "stt.json", "automations-secrets.json",
+                 "secrets.json", "ssh-nodes.json", *(name + ".json" for name in AGENT_DIRS),
                  *(f"state_{version}.sqlite-wal" for version in (5, 17)))
 
 
@@ -111,6 +112,64 @@ class BundleBuilderTests(unittest.TestCase):
             self.assertEqual(audit.main(), 1)
             self.assertEqual(err.getvalue().count("tracked secret/runtime path"), len(paths))
             read.assert_not_called()
+        # check_bundle must also reject secret files before read_text().
+        dist = self.root / "packages/web-ui/dist"
+        (dist / ".vite").mkdir(parents=True)
+        (dist / "a.js").write_text("console.log(1);", encoding="utf-8")
+        (dist / "a.css").write_text("body{}", encoding="utf-8")
+        (dist / "index.html").write_text('<script src="/a.js"></script><link rel="stylesheet" href="/a.css">', encoding="utf-8")
+        keys = ("index.html", "src/views/TopologyView.tsx", "src/views/meshGraph.ts",
+                "src/views/DesktopBoard.tsx", "src/views/MobileHome.tsx", "src/views/DesktopCloud.tsx",
+                "src/i18n/zh-CN.ts",
+                *(f"src/i18n/{d}/{loc}.ts" for d in ("shell", "mesh", "board") for loc in ("en", "zh-CN")))
+        for k in keys:
+            (dist / f"{Path(k).stem}.js").write_text("console.log(1);", encoding="utf-8")
+        (dist / ".vite/manifest.json").write_text(json.dumps({k: {"file": f"{Path(k).stem}.js", "isEntry": k == "index.html"} for k in keys}), encoding="utf-8")
+        secret_file = dist / "auth.json"
+        secret_file.write_text('{"token":"secret"}', encoding="utf-8")
+        orig_read_text = Path.read_text
+
+        def guarded_read_text(path_self, *args, **kwargs):
+            if path_self.name.lower() == "auth.json":
+                raise AssertionError("check_bundle read auth.json")
+            return orig_read_text(path_self, *args, **kwargs)
+
+        findings = []
+        with patch.object(audit, "ROOT", self.root), patch.object(Path, "read_text", guarded_read_text):
+            audit.check_bundle(findings)
+        self.assertTrue(any("forbidden secret/runtime file in bundle" in item and "auth.json" in item for item in findings), findings)
+
+    def test_owned_private_files_and_legacy_issue_tracker_migration(self):
+        from types import SimpleNamespace
+        from hyperade_hub_gateway.extensions import HubExtensionContext, _migrate_legacy_private
+        from hyperade_loopback_auth.fs import private_directory, read_private, write_private
+        store = SimpleNamespace(_config_paths=lambda eid: (self.root / eid / "config.json",))
+        policy = SimpleNamespace(store=store, lookup=lambda eid: (None, {"id": eid}))
+        mg = HubExtensionContext("model-gateway", self.root, self.root, None, policy)
+        other = HubExtensionContext("other-ext", self.root, self.root, None, policy)
+        mg._store = other._store = store
+        self.assertEqual(mg._private_file("channels.json", create=False)[1].name, "channels.json")
+        for ctx, name in ((other, "channels.json"), (mg, "config.json"), (mg, "auth.json"), (mg, "tracker.json")):
+            with self.assertRaises(ValueError):
+                ctx._private_file(name, create=False)
+        priv, leg_priv = self.root / "priv", self.root / "leg_priv"
+        with private_directory(priv, create=True):
+            _migrate_legacy_private(leg_priv, priv, "tracker.json")
+            self.assertFalse((priv / "tracker.json").exists())
+            with private_directory(leg_priv, create=True):
+                write_private(leg_priv / "tracker.json", b'{"ok":1}')
+            _migrate_legacy_private(leg_priv, priv, "tracker.json")
+            self.assertEqual(read_private(priv / "tracker.json", max_bytes=64), b'{"ok":1}')
+            self.assertTrue((leg_priv / "tracker.json").exists())
+        # Unsafe legacy file fails closed without silent fallback or deleting legacy file.
+        priv2, leg_bad = self.root / "priv2", self.root / "leg_bad"
+        with private_directory(priv2, create=True), private_directory(leg_bad, create=True):
+            (leg_bad / "tracker.json").write_bytes(b"x" * 70000)
+            with self.assertRaises(RuntimeError) as exc:
+                _migrate_legacy_private(leg_bad, priv2, "tracker.json")
+            self.assertIn("manual migration", str(exc.exception))
+            self.assertFalse((priv2 / "tracker.json").exists())
+            self.assertTrue((leg_bad / "tracker.json").exists())
 
     def test_benchmark_and_module_outputs_protect_existing_private_files(self):
         with patch.object(sys, "path", [str(ROOT / "scripts"), *sys.path]):

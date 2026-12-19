@@ -24,7 +24,7 @@ PRIVATE = re.compile(
     r"|\.gemini[/\\]+antigravity[/\\]+scratch[/\\]+", re.IGNORECASE
 )
 SECRET = re.compile(
-    r"(?:nodes|notify|setup|secrets|stt|automations-secrets|bridge|tracker|channels|auth|\.?credentials|oauth_creds)\.json"
+    r"(?:nodes|ssh-nodes|notify|setup|secrets|stt|automations-secrets|bridge|tracker|channels|auth|\.?credentials|oauth_creds)\.json"
     r"|\.(?:claude|codex)(?:\.json)?|\.hyperade-private|\.env(?:\..*)?|state_.*\.sqlite.*|state\.db.*"
     r"|.*\.(?:token|key|pem|pfx|part)|\.hyperade-drop-.*\.(?:part\.meta|tmp)", re.I
 )
@@ -442,8 +442,17 @@ def check_bundle(findings):
             (f"{locale} DesktopCloud + meshGraph", mesh | assets_for(route_key("DesktopCloud"))),
         ])
     for disk in sorted(dist.rglob("*")):
-        if disk.is_file() and disk.suffix in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
-            check_text(disk.relative_to(ROOT), disk.read_text(encoding="utf-8-sig"), findings)
+        rel = disk.relative_to(ROOT)
+        if _is_secret_parts(rel.parts):
+            findings.append(f"{rel}: forbidden secret/runtime file in bundle")
+            continue
+        if _is_linked(disk, len(rel.parts)) or not disk.is_file():
+            continue
+        if _is_secret_disk(disk):
+            findings.append(f"{rel}: forbidden secret/runtime file in bundle")
+            continue
+        if disk.suffix.lower() in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
+            check_text(rel, disk.read_text(encoding="utf-8-sig"), findings)
     sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0))
              for p in set().union(*(assets for _, assets in layouts))}
     for label, assets in layouts:
@@ -452,6 +461,23 @@ def check_bundle(findings):
         print("  " + ", ".join(f"{p.name}: {sizes[p]:,}" for p in sorted(assets)))
         if size >= 60 * 1024:
             print(f"WARNING: packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes) exceeds 61,440-byte soft gzip budget")
+
+
+def _is_secret_parts(parts):
+    return any(SECRET.fullmatch(part.rstrip(" .")) for part in parts)
+
+
+def _is_linked(disk, depth):
+    try:
+        return any(indirect(p) for p in reversed([disk, *disk.parents[:max(depth - 1, 0)]]))
+    except FileNotFoundError:
+        return True  # A tracked file may be deleted in the worktree.
+
+
+def _is_secret_disk(disk):
+    # Git or directory walks may name a Windows entry through a DOS alias. Check the
+    # expanded repository-relative spelling before opening its bytes.
+    return os.name == "nt" and _is_secret_parts(disk.resolve(strict=True).relative_to(ROOT).parts)
 
 
 def main():
@@ -467,7 +493,7 @@ def main():
         findings.extend(f"{p}: forbidden wallpaper/logo asset" for p in sorted(assets))
         metadata = Path("pyproject.toml")
         for path in sorted(paths | {metadata}):
-            if any(SECRET.fullmatch(part.rstrip(" .")) for part in path.parts):
+            if _is_secret_parts(path.parts):
                 if path in tracked:
                     findings.append(f"{path}: tracked secret/runtime path")
                 continue
@@ -476,16 +502,8 @@ def main():
             if PRIVATE.search(path.as_posix()):
                 findings.append(f"{path}: forbidden legacy/private filename")
             disk = ROOT / path
-            try:
-                linked = any(indirect(p) for p in reversed([disk, *disk.parents[:len(path.parts) - 1]]))
-            except FileNotFoundError:
-                linked = True  # A tracked file may be deleted in the worktree.
-            if not linked and disk.is_file():
-                # Git may name a Windows entry through a DOS alias. Check the
-                # expanded repository-relative spelling before opening its bytes.
-                if os.name == "nt" and any(
-                    SECRET.fullmatch(part) for part in disk.resolve(strict=True).relative_to(ROOT).parts
-                ):
+            if not _is_linked(disk, len(path.parts)) and disk.is_file():
+                if _is_secret_disk(disk):
                     if path in tracked:
                         findings.append(f"{path}: tracked secret/runtime path")
                     continue

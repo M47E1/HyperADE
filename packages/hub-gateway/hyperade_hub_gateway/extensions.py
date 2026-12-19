@@ -956,6 +956,28 @@ class HubExtensionContext(ExtensionContext):
             return reply({"error": "not_found"}, 404) if node is None else node.request(method, target, headers, body)
 
 
+def _migrate_legacy_private(legacy_dir: Path, private_dir: Path, filename: str) -> None:
+    if legacy_dir == private_dir:
+        return
+    dest = private_dir / filename
+    try:
+        dest.lstat()
+        return
+    except FileNotFoundError:
+        pass
+    legacy = legacy_dir / filename
+    try:
+        legacy.lstat()
+    except FileNotFoundError:
+        return
+    try:
+        with private_directory(legacy_dir, create=False):
+            raw = read_private(legacy, max_bytes=65536)
+        write_private(dest, raw)
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"Legacy {filename} requires manual migration to private storage") from exc
+
+
 class HubExtensions(ExtensionRegistry):
     def __init__(self, hub, paths, *, policy):
         super().__init__()
@@ -969,6 +991,8 @@ class HubExtensions(ExtensionRegistry):
                 private = policy.store._config_paths(ext_id)[0].parent
                 _ensure_lock_dir(private.parent)
                 with private_directory(private, create=True):
+                    if ext_id == "issue-tracker" and data_dir is not None:
+                        _migrate_legacy_private(Path(data_dir), private, "tracker.json")
                     ctx.data_dir = private
             return ctx
 
