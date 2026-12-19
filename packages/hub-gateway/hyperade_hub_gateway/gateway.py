@@ -405,6 +405,8 @@ class Gateway(SetupOnboarding):
         self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
         self.room_broker = RoomBroker(self)
         self.room_runner = RoomRunner(self)
+        if self.automations.room_dispatch is None:
+            self.automations.room_dispatch = self.room_runner.dispatch
         self._init_setup()
         try:
             if not demo:
