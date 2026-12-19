@@ -23,6 +23,7 @@ SERVER_NAME = "hyperade"
 SERVER_VERSION = "0.6.0"
 MAX_LINE_BYTES = MAX_HANDOFF_BYTES
 MAX_DEFAULT_BYTES = DEFAULT_MAX_JSON_BYTES
+MAX_ROOM_SEND_BYTES = 2 << 20  # Outer JSON may escape every byte of the 256 KiB message.
 _CONTENT_LENGTH = re.compile(r"[0-9]{1,10}")
 _HOST = re.compile(r"[A-Za-z0-9.\-\[\]:]+")
 _VERSION = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
@@ -116,8 +117,9 @@ class McpServer:
             return None, _rpc_error(None, -32600, "Invalid Request")
         if len(raw) > MAX_DEFAULT_BYTES:
             params = msg.get("params")
-            if not (msg["method"] == "tools/call" and isinstance(params, dict)
-                    and params.get("name") == "hyperade_apply_handoff"):
+            name = params.get("name") if msg["method"] == "tools/call" and isinstance(params, dict) else None
+            if name != "hyperade_apply_handoff" and not (
+                    name == "hyperade_room_send" and self.registry._room_token and len(raw) <= MAX_ROOM_SEND_BYTES):
                 return None, _rpc_error(msg["id"] if "id" in msg else None, -32600, "Request exceeds size limit")
         return msg, None
 

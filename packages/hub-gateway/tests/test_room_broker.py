@@ -14,6 +14,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyperade_adapter_base import AdapterError
+from hyperade_git_ops import worktree
+from hyperade_hub_gateway import made_service
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
 from hyperade_hub_gateway.server import GatewayServer
@@ -91,6 +93,8 @@ class RoomBrokerTests(unittest.TestCase):
         with running(self.server.tunnel_listener(0, "example.test", Mock())) as tunnel:
             headers = {"Host": "example.test", HEADER: token}
             self.assertEqual(request(tunnel.server_port, "POST", route, {}, headers)[0], 403)
+        with patch.object(self.hub, "_primary", object()):
+            self.api(0, "peers", 403)
         self.assertEqual(request(self.port, "GET", route, headers={HEADER: token})[0], 405)
         self.assertEqual(request(self.port, "POST", route + "?seat_id=b", {}, {HEADER: token})[0], 400)
         for key in ("room_id", "seat_id", "seat_epoch", "root_id", "room_epoch", "kind"):
@@ -250,6 +254,40 @@ class RoomBrokerTests(unittest.TestCase):
                 self.assertEqual(result["question"]["msg_id"], mids[i - 1])
         self.assertEqual(self.edges(), [])
 
+    def test_only_a_direct_answer_settles_both_sides(self):
+        first = self.ask(0, 1)
+        followup = self.ask(1, 0, reply_to_msg_id=first)
+        self.answer(1, 2, first)
+        self.answer(2, 0, first)
+        with self.hub.store.transaction() as db:
+            rooms.append_message(db, ROOM, root_id="root", kind="answer", body="Broadcast",
+                                 from_seat_id=self.seats[1], reply_to_msg_id=first,
+                                 expected_room_epoch=1, expected_seat_epoch=1)
+        for i, mid, incoming in ((0, first, followup), (1, followup, first)):
+            result = self.api(i, "wait", msg_ids=[mid], timeout_s=1)
+            self.assertEqual(result["kind"], "incoming_question")
+            self.assertEqual(result["question"]["msg_id"], incoming)
+        answer = self.answer(1, 0, first)
+        self.assertEqual(self.api(0, "wait", msg_ids=[first], timeout_s=1)["answers"][0]["msg_id"], answer["msg_id"])
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.api, 1, "wait", msg_ids=[followup], timeout_s=3)
+            self.await_edges(followup)
+            self.answer(0, 1, followup)
+            self.assertEqual(future.result(timeout=1)["kind"], "replied")
+
+    def test_removed_senders_do_not_interrupt_wait_or_lose_history(self):
+        obsolete = self.ask(2, 0)
+        mid = self.ask(0, 1)
+        with self.hub.store.transaction() as db:
+            rooms.seat_remove(db, ROOM, self.seats[2])
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.api, 0, "wait", msg_ids=[mid], timeout_s=3)
+            self.await_edges(mid)
+            self.answer(1, 0, mid)
+            self.assertEqual(future.result(timeout=1)["kind"], "replied")
+        self.assertEqual(self.api(0, "read", msg_id=obsolete)["text"], "Question")
+        self.assertEqual(self.edges(), [])
+
     def test_multi_hop_dfs_and_expired_edges(self):
         # Normal questions interrupt even before DFS. Exercise the separate graph fallback
         # with two other live leases and no outstanding incoming message.
@@ -349,14 +387,22 @@ class RoomBrokerTests(unittest.TestCase):
 
     def test_room_epoch_change_and_dormant_seat(self):
         mid = self.ask(0, 1)
+        claimed = self.work("claim")["task"]
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(self.post, 0, "wait", msg_ids=[mid])
             self.await_edges(mid)
             with self.hub.store.transaction() as db:
                 rooms.stop_seat(db, ROOM, self.seats[1])
-                rooms.resume_room(db, ROOM)
+                resumed = rooms.resume_room(db, ROOM)
             self.assertEqual(future.result(timeout=1), (409, {"error": "stale_epoch"}))
         self.assertEqual(self.edges(), [])
+        self.assertEqual(self.work("done", 409, expected_task_epoch=claimed["epoch"])["error"], "stale_epoch")
+        self.assertEqual(self.api(0, "send", 409, message="Late", to_seat_id=self.seats[1])["error"], "stale_epoch")
+        self.assertEqual(self.api(0, "wait", 409, msg_ids=[mid], timeout_s=1)["error"], "stale_epoch")
+        with self.assertRaises(rooms.StaleEpoch):
+            self.broker.issue_seat_scope(ROOM, self.seats[0], 1, room_epoch=1)
+        self.tokens[0] = self.broker.issue_seat_scope(ROOM, self.seats[0], 1, 60, room_epoch=resumed["epoch"])
+        self.assertEqual(self.work("done", expected_task_epoch=claimed["epoch"])["task"]["status"], "done")
         with self.hub.store.transaction() as db:
             rooms.seat_dormant(db, ROOM, self.seats[0])
         self.api(0, "peers", 409)
@@ -372,6 +418,8 @@ class RoomBrokerTests(unittest.TestCase):
         with self.hub.store.transaction() as db:
             rooms.seat_set_permission(db, ROOM, self.seats[0], "full_access", **owner)
         self.assertEqual(self.work("claim", 403)["error"], "full_access_local_only")
+        self.assertEqual(self.work("claim", 403, made_paths=["missing"])["error"], "full_access_local_only")
+        self.app.list_workspaces.assert_not_called()
         args = {"task_id": self.task_id, "action": "claim"}
         self.assertEqual(request(self.port, "POST", BASE + "work", args)[0], 401)
         status, _, raw = request(self.port, "POST", BASE + "work", args, {HEADER: self.tokens[0]})
@@ -393,11 +441,48 @@ class RoomBrokerTests(unittest.TestCase):
         updated = self.work("update", expected_task_epoch=claimed["epoch"], summary="Progress")["task"]
         self.assertEqual(updated["result_summary"], "Progress")
         for action in ("update", "need", "done"):
-            self.work(action, 400)
             self.assertEqual(self.work(action, 409, expected_task_epoch=claimed["epoch"])["error"], "stale_epoch")
         need = self.work("need", expected_task_epoch=updated["epoch"])["task"]
         self.assertEqual(need["status"], "need")
         self.assertEqual(self.work("done", expected_task_epoch=need["epoch"])["task"]["status"], "done")
+
+    def test_scope_local_leases_never_refresh_from_the_store(self):
+        self.assertEqual(self.api(0, "work", 400, action="done")["error"], "task_id_required")
+        claimed = self.api(0, "work", action="claim")["task"]
+        self.assertEqual(claimed["id"], self.task_id)
+        self.tokens.append(self.broker.issue_seat_scope(ROOM, self.seats[0], 1))
+        for action in ("update", "need", "done"):
+            self.assertEqual(self.work(action, 409, i=3)["error"], "task_epoch_required")
+        updated = self.work("update", i=3, expected_task_epoch=claimed["epoch"])["task"]
+        self.assertEqual(self.work("done", 409)["error"], "stale_epoch")
+        self.assertEqual(self.api(3, "work", action="need")["task"]["epoch"], updated["epoch"] + 1)
+        self.assertEqual(self.api(3, "work", action="done")["task"]["status"], "done")
+        self.assertEqual(self.work("update", 409, i=3)["error"], "task_epoch_required")
+        self.assertEqual(self.api(3, "work", 400, action="update")["error"], "task_id_required")
+
+    def test_auto_claim_skips_blocked_tasks_and_requires_unambiguous_writeback(self):
+        with self.hub.store.transaction() as db:
+            blocked = rooms.create_task(db, ROOM, title="Blocked", needs=[self.task_id])["id"]
+            other = rooms.create_task(db, ROOM, title="Ready")["id"]
+            rooms.admin_update_task(db, ROOM, self.task_id, result_summary="Edited later")
+        self.assertEqual(self.api(0, "work", action="claim")["task"]["id"], self.task_id)
+        self.assertEqual(self.api(0, "work", action="claim")["task"]["id"], other)
+        self.assertEqual(self.api(1, "work", 404, action="claim")["error"], "no_open_task")
+        self.assertEqual(self.api(0, "work", 400, action="update")["error"], "task_id_required")
+        self.work("done")
+        self.assertEqual(self.api(0, "work", action="done")["task"]["id"], other)
+        self.assertEqual(self.api(1, "work", action="claim")["task"]["id"], blocked)
+        self.assertEqual(self.api(1, "work", action="done")["task"]["status"], "done")
+
+    def test_room_token_redacted_before_persistence(self):
+        text = "Do not store " + self.tokens[0]
+        sent = self.api(0, "send", to_seat_id=self.seats[1], message=text)
+        self.assertEqual(sent["delivered_text"], "Do not store [redacted]")
+        self.work("claim")
+        self.work("update", summary=text)
+        with self.hub.store.transaction() as db:
+            self.assertEqual(rooms.get_message(db, ROOM, sent["msg_id"])["body"], sent["delivered_text"])
+            self.assertEqual(rooms.get_task(db, ROOM, self.task_id)["result_summary"], sent["delivered_text"])
 
     def test_room_artifacts_verified_and_committed_with_task(self):
         data = b"room result"
@@ -416,22 +501,101 @@ class RoomBrokerTests(unittest.TestCase):
             self.assertEqual(row["artifact_id"], item["artifact_id"])
             self.assertEqual(row["scope"], "room_task")
 
-    def test_managed_worktree_only_no_fallback_and_remote_rejected(self):
-        tree = self.project.parent / "tree"
-        tree.mkdir()
+    def test_claim_pins_epoch_across_unlocked_hash_and_reopen(self):
+        (self.project / "output").write_bytes(b"original")
+        fingerprint = made_service._fingerprints
+
+        def race(root, paths):
+            files = fingerprint(root, paths)
+            self.assertEqual(self.hub._active_writes, 0)
+            with self.hub.store.transaction() as db:
+                rooms.claim_task(db, ROOM, self.task_id, self.seats[1], expected_room_epoch=1, expected_seat_epoch=1)
+                rooms.seat_remove(db, ROOM, self.seats[1])
+            return files
+
+        with patch.object(made_service, "_fingerprints", side_effect=race):
+            result = self.api(0, "work", 409, action="claim", made_paths=["output"])
+        self.assertEqual(result["error"], "stale_epoch")
+        self.assertEqual(self.work("update", 409)["error"], "task_epoch_required")
+        with self.hub.store.transaction() as db:
+            task = rooms.get_task(db, ROOM, self.task_id)
+            self.assertEqual((task["status"], task["epoch"]), ("open", 3))
+            self.assertIsNone(db.execute("SELECT 1 FROM task_artifacts").fetchone())
+
+    def test_reclaim_replaces_only_incompatible_artifact_metadata(self):
+        other = self.project.parent / "other"
+        other.mkdir()
+        (self.project / "old").write_bytes(b"previous")
+        (other / "new").write_bytes(b"current")
+        self.app.list_workspaces.return_value.append({"id": "other", "path": str(other)})
+        self.work("claim", made_paths=["old"])
+        with self.hub.store.transaction() as db:
+            rooms.seat_remove(db, ROOM, self.seats[0])
+            seat = rooms.seat_rebind(db, ROOM, self.seats[1], **(LOCAL | {"workspace_id": "other"}))
+        self.tokens[1] = self.broker.issue_seat_scope(ROOM, self.seats[1], seat["epoch"])
+        result = self.work("claim", i=1, made_paths=["new"])
+        self.assertEqual(result["artifacts"][0]["sha256"], sha256(b"current").hexdigest())
+        self.assertEqual((self.project / "old").read_bytes(), b"previous")
+        with self.hub.store.transaction() as db:
+            row, = db.execute("SELECT * FROM task_artifacts WHERE scope='room_task' AND task_id=?", (self.task_id,))
+            self.assertEqual((row["rel_path"], Path(row["workspace_root_real"])), ("new", other))
+            rooms.admin_update_task(db, ROOM, self.task_id, status="open")
+        self.work("claim", i=1)  # No new paths: keep compatible metadata.
+        self.app.list_workspaces.return_value = [{"id": "other", "path": str(self.project)}]
+        self.work("update", 403, i=1, made_paths=["old"])  # Ordinary updates cannot replace a binding.
+        with self.hub.store.transaction() as db:
+            self.assertEqual(db.execute("SELECT rel_path FROM task_artifacts").fetchone()[0], "new")
+            rooms.seat_remove(db, ROOM, self.seats[1])
+        self.app.list_workspaces.return_value = [{"id": "ws", "path": str(self.project)}]
+        self.work("claim", i=2)
+        self.work("done", i=2, made_paths=["old"])
+
+    def test_incomplete_worktree_and_remote_artifacts_fail_before_reading(self):
+        (self.project / "file").write_bytes(b"base")
+        with self.hub.store.transaction() as db:
+            remote = rooms.add_seat(db, ROOM, **(LOCAL | {"node_id": "peer"}))
+        self.tokens.append(self.broker.issue_seat_scope(ROOM, remote["id"], 1))
+        self.assertEqual(self.work("claim", 501, i=3, made_paths=["file"])["error"], "use_drop_v2_or_handoff")
+        for job, branch in (("job", None), (None, "hyperade/job")):
+            with self.hub.store.transaction() as db:
+                rooms.seat_touch_activity(db, ROOM, self.seats[0], worktree_task_id=job, worktree_branch=branch)
+            self.assertEqual(self.work("claim", 409, made_paths=["file"])["error"], "invalid_worktree_binding")
+        self.app.list_workspaces.assert_not_called()
+
+    def test_managed_worktree_only_checks_target_registration_and_identity(self):
+        self.app.data_dir = self.project.parent / "node"
+        tree = self.app.data_dir / "worktrees" / worktree._repo_hash(str(self.project)) / "job"
+        tree.mkdir(parents=True)
+        common = self.project / ".git"
+        common.mkdir()
+        (tree / ".git").write_bytes(b"gitdir: linked")
         (self.project / "file").write_bytes(b"base")
         (tree / "file").write_bytes(b"checkout")
         with self.hub.store.transaction() as db:
             rooms.seat_touch_activity(db, ROOM, self.seats[0], worktree_task_id="job", worktree_branch="hyperade/job")
-            remote = rooms.add_seat(db, ROOM, **(LOCAL | {"node_id": "peer"}))
-        self.tokens.append(self.broker.issue_seat_scope(ROOM, remote["id"], 1))
-        self.assertEqual(self.work("claim", 501, i=3, made_paths=["file"])["error"], "use_drop_v2_or_handoff")
-        self.app.worktrees.return_value = []
-        self.work("claim", 403, made_paths=["file"])
-        self.app.worktrees.return_value = [dict(is_hyperade=True, task_id="job", path=str(tree), branch="hyperade/job")]
-        result = self.work("claim", made_paths=["file"])
+
+        # Only Git's process output is synthetic. Exercise registration, identity and file checks.
+        listing = (f"worktree {self.project}\0branch refs/heads/main\0\0"
+                   f"worktree {tree.parent / 'sibling'}\0branch refs/heads/hyperade/sibling\0\0"
+                   f"worktree {tree}\0branch refs/heads/hyperade/job\0\0").encode()
+        with (patch.object(worktree, "Git") as run_git, patch.object(worktree, "_dirty") as dirty,
+              patch.object(worktree, "_changed_includes") as includes):
+            git = run_git.return_value
+            git.run.side_effect = lambda command, *args: listing if command == "worktree" else str(common).encode()
+            target = git.at.return_value
+            target.run.return_value = f"{common}\n{tree}\nrefs/heads/hyperade/other".encode()
+            self.work("claim", 403, made_paths=["file"])
+            target.run.return_value = f"{common}\n{tree}\nrefs/heads/hyperade/job".encode()
+            listing = listing.replace(b"hyperade/job", b"hyperade/wrong")
+            self.work("claim", 403, made_paths=["file"])
+            listing = listing.replace(b"hyperade/wrong", b"hyperade/job")
+            result = self.work("claim", made_paths=["file"])
+            self.assertTrue(git.at.called)
+            self.assertTrue(all(call.args == (tree,) for call in git.at.call_args_list))
+            dirty.assert_not_called()
+            includes.assert_not_called()
         self.assertEqual(result["artifacts"][0]["sha256"], sha256(b"checkout").hexdigest())
-        self.app.worktrees.assert_called_with("codex", "ws", "list")
+        self.app.worktrees.assert_not_called()
 
     def test_recheck_binding_after_hashing_and_rollback_on_artifact_limit(self):
         names = [f"out-{n}" for n in range(13)]

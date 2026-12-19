@@ -45,38 +45,47 @@ def _paths(handler):
     return dict.fromkeys(map(_relative, paths))
 
 
-def _workspace(local, task):
-    aid, wid = task["adapter_id"], task["workspace_id"]
-    if not wid or aid not in local.adapters:
-        raise made.BindingChanged()
-    if task.get("worktree_task_id") is not None:
-        # Never fall back to the main workspace if the managed checkout disappeared.
-        try:
-            from hyperade_git_ops import GitOpError
-        except ModuleNotFoundError:
-            raise AdapterError(503, "git_ops_unavailable", "Git operations are unavailable") from None
-        try:
-            rows = local.app.worktrees(aid, wid, "list")
-        except (GitOpError, AdapterError):
-            raise made.BindingChanged() from None
-        roots = {row["path"] for row in rows if row.get("is_hyperade") is True
-                 and row.get("task_id") == task["worktree_task_id"]
-                 and (not task["worktree_branch"] or row.get("branch") == task["worktree_branch"])}
-    else:
-        # Workspace IDs are adapter-scoped. Codex also accepts a path as the ID,
-        # but only when that path is present in this adapter's current catalog.
-        roots = {row["path"] for row in local.app.list_workspaces(aid)
-                 if isinstance(row.get("path"), str) and row["path"]
-                 and (row.get("id") == wid or aid == "codex" and Path(row["path"]) == Path(wid))}
-    if len(roots) != 1:
-        raise made.BindingChanged()
-    root = Path(roots.pop())
+def _checked_root(root):
     if not all(map(_safe, root.parts[1:])) or not is_plain_local(root):
         raise made.BindingChanged()
     canonical = normalize_path(root, directory=True)
     if not all(map(_safe, canonical.parts[1:])):
         raise made.BindingChanged()
     return canonical
+
+
+def _workspace(local, task):
+    job, branch = task.get("worktree_task_id"), task.get("worktree_branch")
+    if bool(job) != bool(branch):
+        raise AdapterError(409, "invalid_worktree_binding", "Incomplete worktree binding")
+    aid, wid = task["adapter_id"], task["workspace_id"]
+    if task["node_id"] != local.node_id or not wid or aid not in local.adapters:
+        raise made.BindingChanged()
+    # Resolve only a registered workspace in this adapter's current catalog.
+    roots = {row["path"] for row in local.app.list_workspaces(aid)
+             if isinstance(row.get("path"), str) and row["path"]
+             and (row.get("id") == wid or aid == "codex" and Path(row["path"]) == Path(wid))}
+    if len(roots) != 1:
+        raise made.BindingChanged()
+    root = _checked_root(Path(roots.pop()))
+    if not job:
+        return root
+
+    # Read Git's registration metadata only; list_worktrees also scans sibling files.
+    try:
+        from hyperade_git_ops import GitOpError, worktree
+    except ModuleNotFoundError:
+        raise AdapterError(503, "git_ops_unavailable", "Git operations are unavailable") from None
+    try:
+        git, rows, directory = worktree._repository(root, local.app.data_dir)
+        dest = worktree._destination(directory, job)
+        if (not any(Path(row["path"]) == dest and row["branch"] == branch and worktree._managed(row, directory)
+                    for row in rows[1:]) or not worktree._plain(dest / ".git").is_file()
+                or not worktree._verify_identity(git, git.at(dest), dest, branch)):
+            raise made.BindingChanged()
+        return _checked_root(dest)
+    except (GitOpError, OSError):
+        raise made.BindingChanged() from None
 
 
 def _read(root, rel_path):
@@ -100,17 +109,19 @@ def _fingerprints(root, paths):
 
 
 def prepare_room_artifacts(local, seat, task_id, paths):
-    """Check files outside DB/Hub locks; the caller rechecks the seat at commit."""
-    if not isinstance(paths, list) or not 1 <= len(paths) <= made.MAX_ITEMS:
+    """Check files outside DB/Hub locks. A reclaim without files needs just the binding."""
+    if paths is not None and (not isinstance(paths, list) or not 1 <= len(paths) <= made.MAX_ITEMS):
         raise ValueError("Expected a bounded artifact list")
-    paths = dict.fromkeys(map(_relative, paths))
+    paths = dict.fromkeys(map(_relative, paths or ()))
     try:
         root = _workspace(local, seat)
-        with Directory(root) as directory:
-            files = _fingerprints(root, paths)
-            if _workspace(local, seat) != root:
-                raise made.BindingChanged()
-            directory.same_location()
+        files = {}
+        if paths:
+            with Directory(root) as directory:
+                files = _fingerprints(root, paths)
+                if _workspace(local, seat) != root:
+                    raise made.BindingChanged()
+                directory.same_location()
     except OSError as exc:
         if exc.errno == errno.EFBIG:
             raise AdapterError(413, "artifact_too_large", "Artifact too large") from None

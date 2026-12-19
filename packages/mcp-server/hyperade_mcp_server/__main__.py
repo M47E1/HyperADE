@@ -35,8 +35,11 @@ def main(argv=None) -> int:
         if not 1 <= args.hub_port <= 65535:
             raise ValueError("--hub-port must be in 1..65535")
         bind = parse_http_bind(args.http) if args.http is not None else None
+        room_token = load_room_token(args.room_token_file)
+        if bind is not None and room_token:
+            raise ValueError("Room tokens are stdio-only and cannot be used with --http")
         hub = HubClient(host=hub_host, port=args.hub_port, token_file=args.token_file)
-        mcp = McpServer(ToolRegistry(hub, allow_spawn=args.allow_spawn, room_token=load_room_token(args.room_token_file)))
+        mcp = McpServer(ToolRegistry(hub, allow_spawn=args.allow_spawn, room_token=room_token))
         if bind is None:
             serve_stdio(mcp)
             return 0

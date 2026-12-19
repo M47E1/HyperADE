@@ -1,7 +1,7 @@
 """Hub-only Room MCP capabilities, message budgets and interruptible waits."""
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import secrets
 import select
@@ -14,7 +14,6 @@ from hyperade_adapter_base import AdapterError
 from hyperade_protocol import decode_json
 from hyperade_state_store import made, rooms
 
-from .local import EmbeddedNode
 from .made_service import prepare_room_artifacts
 from .remote import reply
 
@@ -24,9 +23,11 @@ _FIELDS = {
     "send": ({"to_seat_id", "message"}, {"expect_reply", "reply_to_msg_id"}),
     "wait": ({"msg_ids"}, {"timeout_s"}),
     "read": ({"msg_id"}, {"offset", "limit"}),
-    "work": ({"action", "task_id"}, {"summary", "made_paths", "expected_task_epoch"}),
+    "work": ({"action"}, {"task_id", "summary", "made_paths", "expected_task_epoch"}),
 }
 _DEMO = ("room_disabled_in_demo", 409, "Room MCP is disabled in demo mode")
+_ANSWER = """r.room_id=q.room_id AND r.reply_to_msg_id=q.id AND r.kind='answer'
+             AND r.from_seat_id=q.to_seat_id AND r.to_seat_id=q.from_seat_id"""
 
 
 @dataclass(frozen=True)
@@ -34,17 +35,20 @@ class _Scope:
     room_id: str
     seat_id: str
     seat_epoch: int
+    room_epoch: int
     expires: float
+    task_epochs: dict[str, int] = field(default_factory=dict, compare=False, repr=False)
 
 
-def _live(db, scope):
+def _live(db, room_id, seat_id, seat_epoch, room_epoch):
     try:
-        room = rooms.get_room(db, scope.room_id)
-        seat = rooms.get_seat(db, scope.room_id, scope.seat_id)
+        room = rooms.get_room(db, room_id)
+        seat = rooms.get_seat(db, room_id, seat_id)
     except (rooms.RoomNotFound, rooms.SeatNotFound):
         raise rooms.StaleEpoch() from None
     if (room["status"] != "active" or seat["status"] in ("removed", "dormant")
-            or type(scope.seat_epoch) is not int or seat["epoch"] != scope.seat_epoch):
+            or type(seat_epoch) is not int or seat["epoch"] != seat_epoch
+            or room_epoch is not None and (type(room_epoch) is not int or room["epoch"] != room_epoch)):
         raise rooms.StaleEpoch()
     return room, seat
 
@@ -83,7 +87,7 @@ def _received(msg):
                 char_len=msg["char_len"])
 
 
-def _send(db, room, scope, to_seat_id, message, expect_reply=True, reply_to_msg_id=None):
+def _send(db, room, scope, token, to_seat_id, message, expect_reply=True, reply_to_msg_id=None):
     rid = scope.room_id
     if not isinstance(message, str) or type(expect_reply) is not bool or to_seat_id == scope.seat_id:
         raise rooms.InvalidRoomInput()
@@ -111,9 +115,10 @@ def _send(db, room, scope, to_seat_id, message, expect_reply=True, reply_to_msg_
                                 WHERE root_id=? AND room_id=? AND used_count<max_count""", (now, root, rid))
         if not charged.rowcount:
             raise AdapterError(429, "question_budget_exhausted", "Question budget exhausted")
-    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=message, from_seat_id=scope.seat_id,
+    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=message.replace(token, "[redacted]"),
+                                 from_seat_id=scope.seat_id,
                                  to_seat_id=to_seat_id, reply_to_msg_id=reply_to_msg_id,
-                                 expected_room_epoch=room["epoch"], expected_seat_epoch=scope.seat_epoch)
+                                 expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
     return _delivery(saved)
 
 
@@ -147,9 +152,7 @@ def _poll(db, scope, ids):
     # Select IDs, not potentially large message bodies, until the whole batch is ready.
     marks = ",".join("?" for _ in ids)
     rows = db.execute(f"""SELECT q.id, q.to_seat_id, max(r.id) FROM room_messages q
-                          LEFT JOIN room_messages r ON r.room_id=q.room_id AND r.reply_to_msg_id=q.id
-                            AND r.id>q.id AND r.from_seat_id=q.to_seat_id
-                            AND (r.to_seat_id=q.from_seat_id OR r.to_seat_id IS NULL)
+                          LEFT JOIN room_messages r ON {_ANSWER}
                           WHERE q.room_id=? AND q.from_seat_id=? AND q.kind='question'
                             AND q.to_seat_id IS NOT NULL AND q.id IN ({marks}) GROUP BY q.id""",
                       (scope.room_id, scope.seat_id, *ids))
@@ -160,12 +163,12 @@ def _poll(db, scope, ids):
     if not pending:
         answers = [_received(rooms.get_message(db, scope.room_id, found[mid][1])) for mid in ids]
         return pending, {"kind": "replied", "answers": answers}
-    incoming = db.execute("""SELECT m.* FROM room_messages m
-                             WHERE m.room_id=? AND m.to_seat_id=? AND m.kind='question'
-                               AND NOT EXISTS (SELECT 1 FROM room_messages r WHERE r.room_id=m.room_id
-                                 AND r.id>m.id AND r.reply_to_msg_id=m.id AND r.from_seat_id=?)
-                             ORDER BY m.id DESC LIMIT 1""",
-                          (scope.room_id, scope.seat_id, scope.seat_id)).fetchone()
+    incoming = db.execute(f"""SELECT q.* FROM room_messages q
+                              JOIN room_seats s ON s.id=q.from_seat_id AND s.room_id=q.room_id AND s.status!='removed'
+                              WHERE q.room_id=? AND q.to_seat_id=? AND q.kind='question'
+                                AND NOT EXISTS (SELECT 1 FROM room_messages r WHERE {_ANSWER})
+                              ORDER BY q.id DESC LIMIT 1""",
+                          (scope.room_id, scope.seat_id)).fetchone()
     if incoming:
         return pending, {"kind": "incoming_question", "question": _received(incoming)}
     return pending, None
@@ -193,6 +196,55 @@ def _cycle(db, scope, targets, now):
                 stack.append(dst)
 
 
+def _work_target(db, scope, args):
+    task_id, expected = args.get("task_id"), args.get("expected_task_epoch")
+    if task_id is not None and not isinstance(task_id, str):
+        raise rooms.InvalidRoomInput()
+    if args["action"] == "claim":
+        if task_id is None:
+            # v14 room_tasks has no created_at. list_tasks uses insertion order, not mutable updated_at.
+            done = {row[0] for row in db.execute("SELECT id FROM room_tasks WHERE room_id=? AND status='done'",
+                                                (scope.room_id,))}
+            for task in rooms.list_tasks(db, scope.room_id, status="open"):
+                if done.issuperset(task["needs"]):
+                    return task["id"], expected
+            raise AdapterError(404, "no_open_task", "No ready room task")
+        return task_id, expected
+    if task_id is None:
+        live = db.execute("SELECT id FROM room_tasks WHERE room_id=? AND status NOT IN ('done','cancelled')",
+                          (scope.room_id,))
+        leased = [tid for tid, in live if tid in scope.task_epochs]
+        if len(leased) != 1:
+            raise AdapterError(400, "task_id_required", "Specify the task to update")
+        task_id, = leased
+    if expected is None:
+        expected = scope.task_epochs.get(task_id)
+        if expected is None:
+            raise AdapterError(409, "task_epoch_required", "Claim first or pass the latest task.epoch")
+    return task_id, expected
+
+
+def _has_prior_binding(db, task_id, seat):
+    # For a different node or adapter the old row is already known to be incompatible.
+    return db.execute("""SELECT 1 FROM task_artifacts WHERE scope='room_task' AND task_id=?
+                         AND node_id=? AND adapter_id=? LIMIT 1""",
+                      (task_id, seat["node_id"], seat["adapter_id"])).fetchone() is not None
+
+
+def _pin_artifact_epoch(db, scope, task_id, expected, claim):
+    task = rooms.get_task(db, scope.room_id, task_id)
+    if claim:
+        if task["status"] != "open":
+            raise rooms.StaleEpoch()
+        if expected is None:
+            return task["epoch"]  # Detect a claim/reopen while the files are being hashed.
+    elif task["owner_seat_id"] != scope.seat_id:
+        raise rooms.StaleEpoch()
+    if type(expected) is not int or task["epoch"] != expected:
+        raise rooms.StaleEpoch()
+    return expected
+
+
 class RoomBroker:
     """One per Gateway. Lock order: optional write scope / Hub lock -> CV -> short DB transaction."""
 
@@ -214,17 +266,17 @@ class RoomBroker:
             raise AdapterError(401, "invalid_room_token", "Missing, expired or revoked Room token")
         return scope
 
-    def issue_seat_scope(self, room_id, seat_id, seat_epoch, *, ttl_s=86400):
+    def issue_seat_scope(self, room_id, seat_id, seat_epoch, ttl_s=86400, *, room_epoch=None):
         if type(ttl_s) not in (float, int) or not 0 < ttl_s <= float_info.max:
             raise ValueError("Invalid Room token lifetime")
         with self._hub.write_scope(demo_error=_DEMO), self._cv:
             if self._closed:
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
             now = monotonic()
-            scope = _Scope(room_id, seat_id, seat_epoch, now + ttl_s)
             with self._hub.store.transaction() as db:
                 db.execute("BEGIN")
-                _live(db, scope)
+                room, _ = _live(db, room_id, seat_id, seat_epoch, room_epoch)
+                scope = _Scope(room_id, seat_id, seat_epoch, room["epoch"], now + ttl_s)
             self._tokens = {key: value for key, value in self._tokens.items() if value.expires > now}
             token = "rmtok-" + secrets.token_hex(32)
             self._tokens[token] = scope
@@ -263,7 +315,7 @@ class RoomBroker:
         with self._hub.store.transaction() as db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             scope = self._scope(token)  # A busy writer may have outlived the token.
-            room, seat = _live(db, scope)
+            room, seat = _live(db, scope.room_id, scope.seat_id, scope.seat_epoch, scope.room_epoch)
             yield db, scope, room, seat
 
     def call(self, token, operation, args, *, expected_epoch=None, owner_on_loopback=False, cancel_event=None):
@@ -284,7 +336,7 @@ class RoomBroker:
                         return _peers(db, scope.room_id)
                     if operation == "read":
                         return _read(db, room, scope, **args)
-                    result = _send(db, room, scope, **args)
+                    result = _send(db, room, scope, token, **args)
                 self._cv.notify_all()  # Commit before notifying. No lost wakeup between poll and wait.
                 return result
         except rooms.RoomError as exc:
@@ -299,45 +351,54 @@ class RoomBroker:
             raise AdapterError(400, "invalid_request", "Invalid Room tool arguments") from None
 
     def _work(self, token, args, epoch, owner):
-        action, task_id = args["action"], args["task_id"]
+        action, paths, summary = args["action"], args.get("made_paths"), args.get("summary")
         if action not in ("claim", "update", "done", "need") or not isinstance(args.get("summary", ""), str):
             raise rooms.InvalidRoomInput()
-        task_epoch = args.get("expected_task_epoch")
-        if action != "claim" and task_epoch is None:
-            raise rooms.InvalidRoomInput("Pass the latest task.epoch as expected_task_epoch")
+        if summary is not None:
+            summary = summary.replace(token, "[redacted]")
+        claim = action == "claim"
         prepared = None
-        if "made_paths" in args:
-            with self._cv, self._bound(token) as (db, scope, before, original):
-                task = rooms.get_task(db, scope.room_id, task_id)
-                local = self._hub.local
-                if (not isinstance(local, EmbeddedNode) or original["node_id"] != self._hub.local_id
-                        or local.node_id != self._hub.local_id):
-                    raise AdapterError(501, "use_drop_v2_or_handoff", "Remote artifacts require Drop v2 or handoff")
-                if (action != "claim" and task["owner_seat_id"] != scope.seat_id
-                        or action == "claim" and task["status"] != "open"
-                        or task_epoch is not None and (type(task_epoch) is not int or task["epoch"] != task_epoch)):
-                    raise rooms.StaleEpoch()
-            prepared = prepare_room_artifacts(local, original, task_id, args["made_paths"])
-
-        with self._hub.write_scope(expected_epoch=epoch, demo_error=_DEMO), self._hub.lock, self._cv:
-            with self._bound(token, write=True) as (db, scope, room, seat):
-                if prepared and room["epoch"] != before["epoch"]:
-                    raise rooms.StaleEpoch()
-                if prepared and (local is not self._hub.local or any(
-                        seat[k] != original[k] for k in ("node_id", "adapter_id", "workspace_id",
-                                                         "worktree_task_id", "worktree_branch"))):
-                    raise made.BindingChanged()
-                guards = dict(expected_room_epoch=room["epoch"], expected_seat_epoch=scope.seat_epoch,
-                              expected_task_epoch=task_epoch)
-                if action == "claim":
+        # Usually one transaction. Only file/binding checks require a second pass.
+        while True:
+            with self._hub.write_scope(expected_epoch=epoch, demo_error=_DEMO), self._hub.lock, self._cv:
+                with self._bound(token, write=True) as (db, scope, _, seat):
+                    guards = dict(expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
                     context = self._hub.room_permission_context(seat["node_id"], owner_on_loopback=owner)
-                    task = rooms.claim_task(db, scope.room_id, task_id, scope.seat_id, **guards, **context)
-                else:
-                    task = rooms.update_task(db, scope.room_id, task_id, seat_id=scope.seat_id,
-                                             status=None if action == "update" else action,
-                                             result_summary=args.get("summary"), **guards)
-                artifacts = made.register(db, *prepared) if prepared else []
-                return {"task": task, "artifacts": artifacts}
+                    if prepared is None:
+                        task_id, task_epoch = _work_target(db, scope, args)
+                    elif local is not self._hub.local or any(seat[k] != original[k] for k in (
+                            "node_id", "adapter_id", "workspace_id", "worktree_task_id", "worktree_branch")):
+                        raise made.BindingChanged()
+                    check_files = prepared is None and (paths is not None or (
+                        claim and context["is_local_embedded"] and _has_prior_binding(db, task_id, seat)))
+                    if check_files:
+                        local, original = self._hub.local, seat
+                        if not context["is_local_embedded"] or local.node_id != seat["node_id"]:
+                            raise AdapterError(501, "use_drop_v2_or_handoff", "Remote artifacts require Drop v2 or handoff")
+                        if claim:
+                            rooms.assert_seat_dispatch_allowed(db, scope.room_id, scope.seat_id, **guards, **context)
+                        task_epoch = _pin_artifact_epoch(db, scope, task_id, task_epoch, claim)
+                    else:
+                        guards["expected_task_epoch"] = task_epoch
+                        if claim:
+                            task = rooms.claim_task(db, scope.room_id, task_id, scope.seat_id, **guards, **context)
+                            root = prepared[0].workspace_root_real if prepared else None
+                            db.execute("""DELETE FROM task_artifacts WHERE scope='room_task' AND task_id=?
+                                          AND (node_id!=? OR adapter_id!=? OR workspace_root_real!=?)""",
+                                       (task_id, seat["node_id"], seat["adapter_id"], root))
+                        else:
+                            task = rooms.update_task(db, scope.room_id, task_id, seat_id=scope.seat_id,
+                                                     status=None if action == "update" else action,
+                                                     result_summary=summary, **guards)
+                        artifacts = made.register(db, *prepared) if paths is not None else []
+                if not check_files:
+                    # Publish a lease only after both task and artifacts have committed, still under the CV.
+                    if action == "done":
+                        scope.task_epochs.pop(task_id, None)
+                    else:
+                        scope.task_epochs[task_id] = task["epoch"]
+                    return {"task": task, "artifacts": artifacts}
+            prepared = prepare_room_artifacts(local, original, task_id, paths)
 
     def _edges(self, db, ticket, scope, ids, pending, expires):
         # The DDL shares an edge across concurrent calls waiting for the same message.
@@ -361,7 +422,6 @@ class RoomBroker:
     def _wait(self, token, ids, timeout, cancel_event):
         ticket = object()
         deadline, expires = monotonic() + timeout, time() + timeout
-        room_epoch = None
         with self._cv:
             scope = self._scope(token)
             try:
@@ -369,9 +429,6 @@ class RoomBroker:
                     if cancel_event is not None and cancel_event.is_set():
                         raise AdapterError(499, "cancelled", "Room wait cancelled")
                     with self._bound(token, write=True) as (db, _, room, _):
-                        if room_epoch is not None and room["epoch"] != room_epoch:
-                            raise rooms.StaleEpoch()
-                        room_epoch = room["epoch"]
                         _require_visible(room)
                         now = time()
                         db.execute("DELETE FROM room_wait_edges WHERE expires_at<=?", (now,))

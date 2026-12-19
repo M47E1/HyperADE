@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from hyperade_loopback_auth.fs import write_private
 from hyperade_mcp_server import HubClient, McpServer, ToolRegistry
 from hyperade_mcp_server import __main__ as cli
-from test_mcp_server import ServerCase, frame, tool
+from test_mcp_server import ServerCase, frame, sized, tool
 
 ROOM_TOKEN = "rmtok-" + "e" * 64
 HEADER = "X-HyperADE-Room-Token"
@@ -66,7 +66,23 @@ class RoomToolsTests(ServerCase):
             registry.call("hyperade_room_peers", {})
         self.assertEqual(hub.reply.call_count, 6)
 
-    def test_wait_timeouts_and_required_epoch(self):
+    def test_only_bound_send_allows_two_mib_escaped_envelope(self):
+        hub = self.listener()
+        mcp = McpServer(ToolRegistry(hub.client, room_token=ROOM_TOKEN))
+        line = tool("room_send", to_seat_id="b", message="payload").replace(b"payload", b"\\u0061" * (256 << 10))
+        self.assertGreater(len(line), 1 << 20)
+        raw = sized(line, 2 << 20).rstrip(b"\n")
+        self.assertFalse(json.loads(mcp.handle_raw(raw))["result"]["isError"])
+        method, path, headers, body = hub.reply.call_args.args
+        self.assertEqual((method, path, headers[HEADER]), ("POST", "/api/rooms/mcp/send", ROOM_TOKEN))
+        self.assertEqual(json.loads(body)["message"], "a" * (256 << 10))
+        plain = McpServer(ToolRegistry(hub.client))
+        for server, request in ((plain, line), (mcp, raw + b" "), (mcp, sized(tool("list_tasks"), (1 << 20) + 1)),
+                                (mcp, sized(tool("room_work", action="claim"), (1 << 20) + 1))):
+            self.assertEqual(json.loads(server.handle_raw(request))["error"]["code"], -32600)
+        hub.reply.assert_called_once()
+
+    def test_wait_timeouts(self):
         hub = Mock(spec=HubClient)
         hub.request_json.return_value = 200, {"kind": "timeout", "pending": [1]}
         registry = ToolRegistry(hub, room_token=ROOM_TOKEN)
@@ -80,13 +96,23 @@ class RoomToolsTests(ServerCase):
         for bad in (True, "150", float("nan")):
             with self.tool_error(400, "invalid_arguments"):
                 registry.call("hyperade_room_wait", {"msg_ids": [1], "timeout_s": bad})
-        for action in ("update", "need", "done"):
-            with self.tool_error(400, "invalid_arguments"):
-                registry.call("hyperade_room_work", {"action": action, "task_id": "t"})
         self.assertEqual(hub.request_json.call_count, 4)
         event.set()
         with self.tool_error(499, "cancelled"):
             ToolRegistry(HubClient(), room_token=ROOM_TOKEN).call("hyperade_room_wait", ARGS["wait"], cancel_event=event)
+
+    def test_work_leases_stay_on_the_hub(self):
+        hub = self.listener()
+        registry = ToolRegistry(hub.client, room_token=ROOM_TOKEN)
+        schema = next(t["inputSchema"] for t in registry.list_tools() if t["name"] == "hyperade_room_work")
+        self.assertEqual(schema["required"], ["action"])
+        for action in ("claim", "update", "need", "done"):
+            registry.call("hyperade_room_work", {"action": action})
+            self.assertEqual(json.loads(hub.reply.call_args.args[3]), {"action": action})
+        for code in ("task_epoch_required", "stale_epoch"):
+            hub.reply.return_value = 409, {"error": code}
+            with self.tool_error(409, code):
+                registry.call("hyperade_room_work", {"action": "done", "task_id": "t"})
 
     def test_structured_errors_do_not_disclose_hub_payloads(self):
         hub = self.listener()
@@ -123,3 +149,16 @@ class RoomToolsTests(ServerCase):
             with patch.object(registry.hub, "request_json", return_value=(200, {})) as call:
                 registry.call("hyperade_room_peers", {})
                 self.assertEqual(call.call_args.kwargs["room_token"], ROOM_TOKEN)
+
+    def test_cli_room_credentials_forbid_http_before_startup(self):
+        for args in ([], ["--room-token-file", "seat.token"]):
+            with (patch.dict(os.environ, {} if args else {"HYPERADE_ROOM_TOKEN": ROOM_TOKEN}, clear=True),
+                  patch("hyperade_mcp_server.room_tools.read_private", return_value=ROOM_TOKEN.encode()),
+                  patch.object(cli, "serve_http") as http, patch.object(cli, "serve_stdio") as stdio,
+                  redirect_stderr(StringIO()) as err):
+                self.assertNotEqual(cli.main(["--http", "127.0.0.1:0", *args]), 0)
+                self.assertIn("stdio", err.getvalue())
+                self.assertIn("--http", err.getvalue())
+                self.assertNotIn(ROOM_TOKEN, err.getvalue())
+                http.assert_not_called()
+                stdio.assert_not_called()

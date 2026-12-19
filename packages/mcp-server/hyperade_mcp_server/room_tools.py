@@ -40,13 +40,15 @@ _SCHEMAS = (
     _tool("read", "Read a room message by Unicode code point, up to 16000 per page.",
           {"msg_id": {"type": "integer", "minimum": 1}, "offset": {"type": "integer", "minimum": 0, "default": 0},
            "limit": {"type": "integer", "default": 16000}}, "msg_id"),
-    _tool("work", "Claim a task or write back with the latest task.epoch. Remote files require Drop v2 or handoff.",
+    _tool("work", "Claim a ready task or update leased work. Remote files require Drop v2 or handoff.",
           {"action": {"type": "string", "enum": ["claim", "update", "done", "need"]},
-           "task_id": {"type": "string"}, "summary": {"type": "string"},
+           "task_id": {"type": "string", "description": "Defaults to the first ready task for claim, "
+                                                      "otherwise the only task leased by this scope."},
+           "summary": {"type": "string"},
            "made_paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 12},
            "expected_task_epoch": {"type": "integer", "minimum": 1,
-                                   "description": "Required for update, done and need; use the latest task.epoch."}},
-          "action", "task_id"),
+                                   "description": "For writeback, pass task.epoch or use this scope's last lease."}},
+          "action"),
 )
 TOOLS = {schema["name"]: schema for schema in _SCHEMAS}
 
@@ -59,7 +61,5 @@ def request_options(name, args):
         # 64 previews of 4000 code points, including JSON escapes and metadata.
         return {"timeout": max(1, min(150, timeout)) + 10, "max_bytes": 2 << 20}
     if name == "hyperade_room_work":
-        if args["action"] != "claim" and "expected_task_epoch" not in args:
-            raise ValueError("Pass the latest task.epoch as expected_task_epoch")
         return {"timeout": 60.0, "max_bytes": 2 << 20}
     return {}

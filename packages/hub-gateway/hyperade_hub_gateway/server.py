@@ -583,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise AdapterError(403, "forbidden", "Room MCP requires local loopback")
                 if hub.demo_mode:
                     raise AdapterError(409, "room_disabled_in_demo", "Room MCP is disabled in demo mode")
-                if not self._primary_local(peer):
+                if srv is not hub._primary or not self._primary_local(peer):
                     raise AdapterError(403, "forbidden", "Room MCP requires the primary local listener")
                 if self.command != "POST":
                     raise AdapterError(405, "method_not_allowed", "Expected POST")
