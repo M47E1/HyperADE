@@ -75,8 +75,9 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
 
 def missing_session_message(message):
     """Exact adapter diagnostics only. A missing route, adapter or workspace is not a lost session."""
-    return message in ("Unknown ACP session", "Unknown thread", "Claude Code session not found",
-                       "Pi session file is unavailable", "Thread not found", "Session not found")
+    return isinstance(message, str) and message.strip().casefold() in (
+        "unknown acp session", "unknown thread", "claude code session not found",
+        "pi session file is unavailable", "thread not found", "session not found")
 
 
 def reply(data, status=200):
