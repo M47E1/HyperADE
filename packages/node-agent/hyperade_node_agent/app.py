@@ -617,6 +617,11 @@ class NodeApp(AgentManagement):
             reply, _ = self._acceptor.accept(mesh.ClientHello(**payload))
             return asdict(reply)
 
+    def accept_handshake_v2(self, payload):
+        with self._peer_lock:
+            reply, _ = self._acceptor.accept(mesh.ClientHelloV2(**payload))
+            return asdict(reply)
+
     def revoke_peer(self, peer_id: str, *, session_id=None, notify=True) -> dict:
         peer_id = wire.validate_node_id(peer_id)
         with self._mesh_lock:

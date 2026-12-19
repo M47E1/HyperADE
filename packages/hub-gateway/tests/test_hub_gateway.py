@@ -677,6 +677,8 @@ class MockNode(BaseHTTPRequestHandler):
             response, session = srv.acceptor.accept(ClientHello(**json.loads(raw)))
             srv.handshakes.append((session.session_id, self.client_address[1]))
             return self.send(reply(asdict(response)))
+        if self.path == PREFIX + "/handshake/v2":
+            return self.send(reply({"error": "not_found"}, 404))
         if self.path == PREFIX + "/drop/chunk":
             digest = hashlib.sha256(raw).hexdigest()
             assert digest == self.headers["X-HyperADE-Content-SHA256"]

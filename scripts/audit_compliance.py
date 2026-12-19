@@ -48,6 +48,7 @@ WAVE1 = {
 OPTIONAL_LOCAL_IMPORTS = {
     Path("packages/mesh-auth/hyperade_mesh_auth/ed25519.py"): {"cryptography"},
     Path("packages/notify/hyperade_notify/webpush.py"): {"cryptography"},
+    Path("packages/mesh-auth/hyperade_mesh_auth/aead.py"): {"cryptography"},
 }
 
 RE_SENSITIVE_AGENT_STATE = re.compile(

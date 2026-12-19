@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import re
 import socket
+from contextlib import nullcontext
 from http.client import LineTooLong
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
@@ -13,7 +14,8 @@ from time import monotonic
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_drop import ChunkInput, DropError
 from hyperade_drop.outbox import Download
-from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, is_allowed_ip
+from hyperade_drop.protocol import BUFFER_SIZE, MAX_CHUNK
+from hyperade_mesh_auth import HEADER_MAC, HEADER_SESSION_ID, aead, is_allowed_ip
 from hyperade_ops_dx.task_handoff import HANDOFF_LIMITS
 from hyperade_protocol import (
     DEFAULT_MAX_JSON_BYTES, EVENT_TYPES, EVENT_VERSION, HEADERS, HEARTBEAT_INTERVAL, LEGACY_EVENT_TYPES, encode_json,
@@ -22,7 +24,7 @@ from hyperade_protocol.constants import OUTBOX_DELETE_PATH, WORKTREE_DELETE_PATH
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 
 from .app import MAX_MEDIA
-from .routes import chunk_args, dispatch, json_body, json_reply, number, split_target
+from .routes import chunk_args, dispatch, json_body, json_reply, number, public_route, split_target
 
 
 class _TransportAuthError(AdapterError):
@@ -61,6 +63,8 @@ class _CheckedChunk(ChunkInput):
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout, disable_nagle_algorithm = 15, True
+    _request_session = _reply_session = None
+    _sending = False
 
     def log_message(self, *_args):
         pass  # Never log signed targets or request credentials.
@@ -94,6 +98,22 @@ class _Handler(BaseHTTPRequestHandler):
     def _send(self, status, headers, data):
         if self.close_connection:
             headers = dict(headers, Connection="close")
+        if self._reply_session is not None:
+            download = isinstance(data, Download)
+            with data.stack if download else nullcontext():
+                length = data.length if download else len(data)
+                block_size = BUFFER_SIZE if download else aead.MAX_PLAINTEXT
+                headers = aead.outer_headers(headers, length, block_size=block_size)
+                cipher = self._reply_session.frames(self.command, self.path, self._stream_id, status=status)
+                self._sending = True
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+                for frame in cipher.encode(data.stream if download else data, length, block_size=block_size,
+                                           verify=data.verify if download else None):
+                    self.wfile.write(frame)
+            return
         if isinstance(data, Download):
             return data.send(self, status, headers)
         self.send_response(status)
@@ -106,6 +126,25 @@ class _Handler(BaseHTTPRequestHandler):
     def _json(self, status, value):
         self._send(*json_reply(status, value))
 
+    def _open_body(self, length, limit):
+        sid = self.headers.get(HEADER_SESSION_ID)
+        session = self.server.app._sessions.get(sid) if sid else None
+        if session is None or session.version == 1:
+            if aead.HEADER_STREAM_ID in self.headers or self.headers.get("Content-Type") == aead.CONTENT_TYPE:
+                raise _TransportAuthError()
+            return self.rfile
+        try:
+            self._stream_id = aead.parse_stream_id(self.headers.get(aead.HEADER_STREAM_ID))
+            self.headers = aead.inner_headers(self.headers)
+        except ValueError:
+            raise _TransportAuthError() from None
+        inner = number(self.headers["Content-Length"]) if "Content-Length" in self.headers else None
+        if length > limit + (1 << 20) or inner is not None and inner > limit:
+            raise DropError(413, "Body exceeds size limit")
+        self._request_session = session
+        cipher = session.frames(self.command, self.path, self._stream_id)
+        return cipher.reader(self.rfile, wire_length=length, length=inner)
+
     def _authorize(self, body=b"", *, legacy_diagnostics=False, **binding):
         app = self.server.app
         if legacy_diagnostics and HEADER_MAC not in self.headers and HEADER_SESSION_ID not in self.headers:
@@ -114,9 +153,11 @@ class _Handler(BaseHTTPRequestHandler):
             result = app.mac_verifier.verify(self.headers, self.command, self.path, body, **binding)
         if not result.ok:
             raise _TransportAuthError()
+        # Never encrypt a rejection for an unverified or replayed stream ID.
+        self._reply_session = self._request_session
         return result.node_id
 
-    def _chunk(self, query):
+    def _chunk(self, query, source):
         headers = self.headers
         sid, offset, size = chunk_args(headers)
         digest = headers.get("X-HyperADE-Content-SHA256", "")
@@ -130,7 +171,7 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             metadata = encode_json(dict(fields, content_sha256=digest))
             self._authorize(metadata_sha256=hashlib.sha256(metadata).hexdigest())
-        return self.server.app.drop_chunk(sid, offset, size, _CheckedChunk(self.rfile, self.connection, size, digest))
+        return self.server.app.drop_chunk(sid, offset, size, _CheckedChunk(source, self.connection, size, digest))
 
     def _stream(self, since, session_id, peer):
         app = self.server.app
@@ -146,14 +187,27 @@ class _Handler(BaseHTTPRequestHandler):
         except AdapterError as exc:
             self.close_connection = True
             return self._json(exc.status, {"error": exc.code})
+        headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-store",
+                   "X-Accel-Buffering": "no", "Transfer-Encoding": "chunked"}
+        cipher = None
+        if self._reply_session is not None:
+            cipher = self._reply_session.frames(self.command, self.path, self._stream_id, status=200)
+            headers = aead.outer_headers(headers, None)
+        self._sending = True
         self.send_response(200)
-        for key, value in (("Content-Type", "text/event-stream"), ("Cache-Control", "no-store"),
-                           ("X-Accel-Buffering", "no"), ("Transfer-Encoding", "chunked")):
+        for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
+
+        def send_chunk(data):
+            self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+
         if parent:
             self.server.last_parent_frame = monotonic()
         try:
+            if cipher:
+                # Authenticate the subscription immediately, even on an idle event bus.
+                send_chunk(cipher.seal(b""))
             for frame in frames:
                 if revoked():
                     break
@@ -161,39 +215,55 @@ class _Handler(BaseHTTPRequestHandler):
                     frame = b"event: heartbeat\ndata: " + encode_json(
                         {"type": "heartbeat", "seq": 0, "ts": utc_now(), "node_id": _node_id(app),
                          "adapter_id": "codex", "payload": {}}) + b"\n\n"
-                self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n")
+                if cipher:
+                    for offset in range(0, len(frame), aead.MAX_PLAINTEXT):
+                        send_chunk(cipher.seal(frame[offset:offset + aead.MAX_PLAINTEXT]))
+                else:
+                    send_chunk(frame)
                 if parent:
                     self.server.last_parent_frame = monotonic()
             if revoked():
                 self.close_connection = True
+            if cipher:
+                send_chunk(cipher.seal(b"", final=True))
             self.wfile.write(b"0\r\n\r\n")
         except (OSError, ValueError):
             self.close_connection = True
 
     def _route(self):
         app = self.server.app
-        if self.command == "DELETE" and not (
+        invalid_delete = self.command == "DELETE" and not (
             re.fullmatch("/node/v1" + WORKTREE_DELETE_PATH, self.path.partition("?")[0])
             or re.fullmatch("/node/v1" + OUTBOX_DELETE_PATH, self.path)
-        ):
+        )
+        if invalid_delete and aead.HEADER_STREAM_ID not in self.headers:
             raise AdapterError(405, "method_not_allowed", "Unsupported deletion")
         parts, query = split_target(self.path)
         post = self.command == "POST"
         length = number(self.headers.get("Content-Length", "0"))
-        if not post and length:
-            raise ValueError("Unexpected body")
-        if post and parts == ["drop", "chunk"]:
-            return self._json(*self._chunk(query))
+        chunk = post and parts == ["drop", "chunk"]
         media = post and parts == ["media"] and not query
-        public = not query and (parts == ["health"] if not post else parts in (["pair"], ["handshake"]))
-        limit = MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES
+        public = public_route(self.command, parts, query)
+        limit = MAX_CHUNK if chunk else MAX_MEDIA if media else DEFAULT_MAX_JSON_BYTES
         if post and not query and len(parts) == 2 and parts[0] == "handoff":
             limit = HANDOFF_LIMITS.get(parts[1], limit)
-        if length > limit:
-            raise DropError(413, "Body exceeds size limit")
-        body = self.rfile.read(length) if length else b""
-        if len(body) != length:
-            raise ValueError("Incomplete body")
+        source = self.rfile if public else self._open_body(length, limit)
+        if chunk:
+            return self._json(*self._chunk(query, source))
+        if self._request_session is not None:
+            body = source.read((min(length, limit) if post else 0) + 1)
+            if len(body) > limit:
+                raise DropError(413, "Body exceeds size limit")
+            if not post and body:
+                raise ValueError("Unexpected body")
+        else:
+            if not post and length:
+                raise ValueError("Unexpected body")
+            if length > limit:
+                raise DropError(413, "Body exceeds size limit")
+            body = source.read(length) if length else b""
+            if len(body) != length:
+                raise ValueError("Incomplete body")
         if public and not post:
             return self._json(200, dict(app.public_health(), node_id=_node_id(app)))
         if public and parts == ["pair"]:
@@ -209,15 +279,25 @@ class _Handler(BaseHTTPRequestHandler):
             options = {"mutual_node": mutual} if "mutual_node" in payload else {}
             reply = app.redeem_pairing_code(payload["code"], peer, **options)
             return self._json(200 if reply["paired"] else 403, reply)
-        if public and parts == ["handshake"]:
+        if public and parts[0] == "handshake":
+            if parts == ["handshake", "v2"]:
+                if not aead.is_available():
+                    return self._json(501, {"error": "optional_crypto_required"})
+                accept = getattr(app, "accept_handshake_v2", None)
+                if accept is None:
+                    return self._json(404, {"error": "not_found"})
+            else:
+                accept = app.accept_handshake
             payload = json_body(body)
             try:
-                return self._json(200, app.accept_handshake(payload))
+                return self._json(200, accept(payload))
             except (ValueError, TypeError):
                 raise _TransportAuthError() from None
         diagnostics = not post and not query and len(parts) == 3 and parts[0] == "agents" and parts[2] == "health"
         # Only the existing adapter health diagnostic can use legacy signatures.
         peer = self._authorize(body, legacy_diagnostics=True) if diagnostics else self._authorize(body)
+        if invalid_delete:
+            raise AdapterError(405, "method_not_allowed", "Unsupported deletion")
         if post and parts == ["pair", "confirm"] and not query:
             payload = json_body(body)
             challenge_id = payload.get("challenge_id")
@@ -234,6 +314,9 @@ class _Handler(BaseHTTPRequestHandler):
                                     remote_peer=peer, remote_session=session_id, borrowed=self.server.borrowed))
 
     def do_GET(self):
+        # One handler can serve multiple requests, including handshakes, on a pooled connection.
+        self._request_session = self._reply_session = None
+        self._sending = False
         try:
             self._route()
         except AdapterError as exc:
@@ -253,6 +336,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _reject(self, status, code, message, *, transport_auth=False):
         self.close_connection = True
+        if self._sending:
+            # Headers (and potentially a frame nonce) have already been used.
+            return
         status, headers, body = json_reply(status, {"error": code, "message": message})
         if transport_auth:
             headers["X-HyperADE-Auth-Failed"] = "1"

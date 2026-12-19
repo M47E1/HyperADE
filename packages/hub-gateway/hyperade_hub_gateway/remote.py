@@ -18,7 +18,10 @@ from hyperade_drop.outbox import Download, download_headers
 from hyperade_mesh_auth import (
     ClientHandshake,
     ServerHello,
+    ServerHelloV2,
     SessionStore,
+    StreamExhausted,
+    aead,
     is_allowed_ip,
     parse_public_key,
     sign_session_request,
@@ -177,8 +180,10 @@ class _Connection(http.client.HTTPConnection):
 
 
 class RemoteNode:
-    def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4, on_connection_change=None):
+    def __init__(self, peer, node_id, seed, *, timeout=25, max_idle=4, on_connection_change=None,
+                 require_encryption=False):
         self.peer, self.node_id, self.seed = peer.copy(), node_id, seed
+        self.require_encryption = require_encryption
         # Registry adapter IDs are a routing policy, not installation evidence.
         self.adapters = {}
         self.snapshot_instance_id = None
@@ -225,7 +230,7 @@ class RemoteNode:
             timer.start()
         reused = False
         try:
-            if body is not None and not isinstance(body, bytes):
+            if hasattr(body, "seek"):
                 body.seek(0)
             conn.request(method, target, body, headers or {})
             with conn.getresponse() as response:
@@ -241,34 +246,91 @@ class RemoteNode:
                 else:
                     conn.close()
 
+    def _allow_v1(self):
+        if self.require_encryption or self.peer.get("require_encryption"):
+            return False
+        if "transport" in self.peer:
+            return self.peer["transport"] in ("loopback", "tailscale", "reverse_tunnel", "ssh")
+        # Legacy registries omit transport. Mirror gateway.classify_transport without a circular import.
+        ip = self.peer.get("tailscale_ip")
+        return isinstance(ip, str) and (ipaddress.ip_address(ip).is_loopback or is_allowed_ip(ip, TAILNET))
+
+    def _handshake(self):
+        available = aead.is_available()
+        if not available and not self._allow_v1():
+            raise AdapterError(501, "optional_crypto_required", "Mesh encryption requires cryptography")
+        for version in ((2, 1) if available else (1,)):
+            hello = ClientHandshake(self.node_id, self.peer["id"], self.seed, self.key, self.store, version=version)
+            path = PREFIX + ("/handshake/v2" if version == 2 else "/handshake")
+            with self._exchange("POST", path, encode_json(asdict(hello.hello)), {"Content-Type": JSON}) as response:
+                if version == 2 and response.status in (404, 405):
+                    if not self._allow_v1():
+                        raise AdapterError(502, "encryption_required", "Node does not support mesh encryption")
+                    continue
+                if version == 2 and response.status == 501:
+                    raise AdapterError(501, "optional_crypto_required", "Node encryption requires cryptography")
+                if response.status != 200 or _media(response) != JSON:
+                    raise ValueError("Handshake rejected")
+                reply_type = ServerHelloV2 if version == 2 else ServerHello
+                return hello.finish(reply_type(**decode_json(_bounded(response, 4096))))
+
+    def _live_session(self):
+        session = self.store.get(self.sid)
+        if session and (session.version == 2 or self._allow_v1()):
+            return session
+
     def _session(self, rejected=None):
         with self._session_lock:
             if rejected is not None and rejected == self.sid:
                 self.store.revoke(self.sid)
-            session = self.store.get(self.sid)
+            session = self._live_session()
             if session is None:
-                hello = ClientHandshake(self.node_id, self.peer["id"], self.seed, self.key, self.store)
-                with self._exchange("POST", PREFIX + "/handshake", encode_json(asdict(hello.hello)),
-                                    {"Content-Type": JSON}) as response:
-                    if response.status != 200 or _media(response) != JSON:
-                        raise ValueError("Handshake rejected")
-                    session = hello.finish(ServerHello(**decode_json(_bounded(response, 4096))))
+                session = self._handshake()
                 self.sid = session.session_id
             return session
 
     @contextmanager
-    def _signed(self, method, target, headers, body, *, binding=None, pool=True, expected_session=None):
-        session = self._session()
+    def _signed(self, method, target, headers, body, *, binding=None, pool=True, expected_session=None, metadata=False):
+        # Metadata reuses the SSE session but must never keep the pump waiting on a handshake.
+        session = self._live_session() if metadata else self._session()
+        if session is None:
+            raise ValueError("Metadata requires a live session")
         if expected_session is not None and session.session_id != expected_session:
             raise AdapterError(409, "node_changed", "Target session changed")
         chunk = method == "POST" and target.partition("?")[0] == PREFIX + "/drop/chunk"
+        timeout = 3 if metadata else 90 if chunk else None
         for attempt in range(2):
-            auth = (sign_session_request(session, method, target, **binding) if binding else
-                    sign_session_request(session, method, target, body or b""))
+            try:
+                auth = sign_session_request(session, method, target, **(binding or {"body": body or b""}))
+            except StreamExhausted:
+                if metadata or attempt:
+                    raise
+                session = self._session(session.session_id)
+                continue
+            outgoing, data = headers | auth, body
+            if session.version == 2:
+                stream_id = int(auth[aead.HEADER_STREAM_ID])
+                if hasattr(body, "seek"):
+                    body.seek(0)
+                    length = int(headers["Content-Length"])
+                else:
+                    length = len(body or b"")
+                outgoing = aead.outer_headers(outgoing, length)
+                data = session.frames(method, target, stream_id).encode(body or b"", length)
             # A pooled control socket would retain its shorter timeout.
-            with self._exchange(method, target, body, headers | auth, pool=pool and not chunk,
-                                timeout=90 if chunk else None) as response:
-                if attempt or response.status != 401 or response.headers.get("X-HyperADE-Auth-Failed") != "1":
+            with self._exchange(method, target, data, outgoing, pool=pool and timeout is None, timeout=timeout) as response:
+                failed = response.status == 401 and response.headers.get("X-HyperADE-Auth-Failed") == "1"
+                if session.version == 2:
+                    if _media(response) == aead.CONTENT_TYPE:
+                        cipher = session.frames(method, target, stream_id, status=response.status)
+                        yield aead.Response(response, cipher)
+                        return
+                    # A plaintext error can invalidate a session, never authenticate a result or replay a write.
+                    if failed:
+                        self.store.revoke(session.session_id)
+                    if not failed or method != "GET" or attempt or metadata:
+                        raise ValueError("Expected encrypted mesh response")
+                elif attempt or metadata or not failed:
                     yield response
                     return
                 _bounded(response, 4096)
@@ -281,6 +343,8 @@ class RemoteNode:
         with ExitStack() as stack:
             response = stack.enter_context(self._signed("GET", target, headers, None, pool=False))
             if response.status not in (200, 206, 416):
+                if isinstance(response, aead.Response):
+                    _bounded(response, JSON_LIMIT)
                 status = response.status if 400 <= response.status <= 599 else 502
                 return reply({"error": "not_found" if status == 404 else "node_request_failed"}, status)
             incoming = response.headers
@@ -306,16 +370,7 @@ class RemoteNode:
             validate_adapter_id(health[1])
             target = PREFIX + "/status"
         kind = target.split("?")[0].split("/")[4] if target.startswith(PREFIX + "/artifacts/") else None
-        if metadata:
-            # Reuse the SSE session, but never make SSE wait on a metadata handshake or socket.
-            session = self.store.get(self.sid)
-            if session is None:
-                raise ValueError("Metadata requires a live session")
-            auth = sign_session_request(session, method, target, b"")
-            exchange = self._exchange(method, target, headers=headers | auth, pool=False, timeout=3)
-        else:
-            exchange = self._signed(method, target, headers, body, binding=binding, expected_session=expected_session)
-        with exchange as response:
+        with self._signed(method, target, headers, body, binding=binding, expected_session=expected_session, metadata=metadata) as response:
             if method == "POST" and target == PREFIX + "/drop/read" and response.status == 200:
                 incoming = response.headers
                 names = incoming.get_all("X-HyperADE-Media-Name", [])
@@ -463,7 +518,7 @@ class RemoteNode:
                     self.refresh_adapters(metadata=True)
                     if callback is not None:
                         callback()
-                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException):
+                except (OSError, ValueError, TypeError, KeyError, http.client.HTTPException, AdapterError):
                     pass
                 with self._refresh_lock:
                     callback, self._refresh_requested = self._refresh_requested, None
@@ -497,6 +552,8 @@ class RemoteNode:
             headers = {"Accept": SSE, HEADERS["event_version"]: EVENT_VERSION}
             with self._signed("GET", target, headers, None, pool=False) as response:
                 if response.status == 409:
+                    if isinstance(response, aead.Response):
+                        _bounded(response, JSON_LIMIT)
                     raise CursorReset()
                 if response.status != 200 or _media(response) != SSE:
                     raise ValueError("Expected node SSE")
@@ -531,7 +588,7 @@ class RemoteNode:
                         value = decode_json(_bounded(response, 4096))
                         if isinstance(value, dict) and value.get("revoked") is True:
                             succeeded.set()
-            except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError):
+            except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AdapterError):
                 pass
 
         worker = Thread(target=notify, daemon=True)

@@ -7,7 +7,9 @@
     {"$ref": "#/$defs/pairRequest"},
     {"$ref": "#/$defs/pairResponse"},
     {"$ref": "#/$defs/handshakeRequest"},
-    {"$ref": "#/$defs/handshakeResponse"}
+    {"$ref": "#/$defs/handshakeResponse"},
+    {"$ref": "#/$defs/handshakeV2Request"},
+    {"$ref": "#/$defs/handshakeV2Response"}
   ],
   "$defs": {
     "peer": {
@@ -85,6 +87,33 @@
       "properties": {
         "ephemeral": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
         "ttl_seconds": {"type": "integer", "minimum": 1},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+      }
+    },
+    "handshakeV2Request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "initiator", "responder", "timestamp", "nonce", "ephemeral", "ciphers", "signature"],
+      "properties": {
+        "version": {"type": "integer", "const": 2},
+        "initiator": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "responder": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "timestamp": {"type": "string", "pattern": "^[0-9]+$"},
+        "nonce": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
+        "ephemeral": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "ciphers": {"type": "array", "const": ["chacha20-poly1305"]},
+        "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
+      }
+    },
+    "handshakeV2Response": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "ephemeral", "ttl_seconds", "cipher", "signature"],
+      "properties": {
+        "version": {"type": "integer", "const": 2},
+        "ephemeral": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "ttl_seconds": {"type": "integer", "minimum": 1},
+        "cipher": {"type": "string", "const": "chacha20-poly1305"},
         "signature": {"type": "string", "pattern": "^[0-9a-f]{128}$"}
       }
     }

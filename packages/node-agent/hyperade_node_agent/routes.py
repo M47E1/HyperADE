@@ -19,6 +19,14 @@ PREFIX = "/node/v1/"
 JSON_HEADERS = {"Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
+def public_route(method, parts, query):
+    if query:
+        return False
+    if method == "POST":
+        return parts in (["pair"], ["handshake"], ["handshake", "v2"])
+    return method == "GET" and parts == ["health"]
+
+
 def number(value, digits=10):
     if not re.fullmatch(rf"[0-9]{{1,{digits}}}", value):
         raise ValueError("Invalid decimal field")

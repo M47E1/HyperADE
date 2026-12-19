@@ -1,5 +1,6 @@
 """Standalone standard-library mesh authentication."""
 
+from . import aead
 from .ed25519 import backend_name, format_public_key, generate_keypair, parse_public_key, public_key_from_seed, sign, verify
 from .pairing import (
     TAILNET_CIDRS, PairingChallenge, PairingCodeManager, is_private_lan_network, node_pairing_cidrs,
@@ -7,7 +8,8 @@ from .pairing import (
 )
 from .session import (
     DEFAULT_TTL_SECONDS, HEADER_MAC, HEADER_SESSION_ID, ClientHandshake, ClientHello,
-    ServerHello, Session, SessionAcceptor, SessionMacVerifier, SessionStore, hkdf_sha256, sign_session_request,
+    ClientHelloV2, ServerHello, ServerHelloV2, Session, SessionAcceptor, SessionMacVerifier, SessionStore,
+    StreamExhausted, hkdf_sha256, sign_session_request,
 )
 from .signing import (
     HEADER_NODE_ID, HEADER_NONCE, HEADER_SIGNATURE, HEADER_TARGET_NODE, HEADER_TIMESTAMP,
@@ -15,6 +17,7 @@ from .signing import (
 )
 
 __all__ = [
+    "aead", "ClientHelloV2", "ServerHelloV2", "StreamExhausted",
     "DEFAULT_TTL_SECONDS", "HEADER_MAC", "HEADER_NODE_ID", "HEADER_NONCE", "HEADER_SESSION_ID",
     "HEADER_SIGNATURE", "HEADER_TARGET_NODE", "HEADER_TIMESTAMP", "ClientHandshake", "ClientHello", "MeshVerifier",
     "PairingChallenge", "PairingCodeManager", "ServerHello", "Session", "SessionAcceptor", "TAILNET_CIDRS",
