@@ -336,16 +336,30 @@ class _Turn:
         if self.collection:
             self.collection.threads.add((*self.origin, thread_id))
 
+    def matches_scope(self, data):
+        if data.get("node_generation", self.generation) != self.generation:
+            return False
+        for name, expected in (("room_epoch", self.room["epoch"]), ("seat_epoch", self.seat["epoch"]),
+                               ("turn_count", self.turn_count)):
+            if expected is not None and name in data and (type(data[name]) is not int or data[name] != expected):
+                return False
+        return True
+
     def matches_receipt(self, *sources, require_identity=True):
         """Reject conflicting evidence; early detail also needs positive turn identity."""
         receipt = self.receipt
         seq, instance = receipt.get("turn_seq"), receipt.get("node_instance_id")
         matched = False
         for data in sources:
+            if "turn_id" in data and "turnId" in data and data["turn_id"] != data["turnId"]:
+                return False
             tid = data.get("turn_id") or data.get("turnId")
+            # Inbox epoch tracks the task's turn count, not the room or seat epoch.
             if (tid and tid != receipt["turn_id"]
                     or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
-                    or data.get("node_instance_id", instance) != instance):
+                    or data.get("node_instance_id", instance) != instance
+                    or self.turn_count and data.get("epoch", self.turn_count) != self.turn_count
+                    or not self.matches_scope(data)):
                 return False
             if tid or (instance and data.get("node_instance_id") == instance
                        and seq is not None and data.get("turn_seq") == seq):
@@ -1559,20 +1573,22 @@ class RoomRunner:
         return (turn for turn in self._running.values() if turn.token and not turn.receipt
                 and turn.request_id in self._isolated and (*turn.origin, turn.generation) == scope)
 
-    def defer_prompt(self, key, generation, req_id, callback, filtered, *sources, require_identity=True):
+    def defer_prompt(self, key, generation, req_id, callback, filtered, *sources, db, run, require_identity=True):
         bucket = (*key[:2], generation, key[2], req_id)
         candidates = self._early_prompts.get(bucket, {})
         # Keep outer and nested evidence distinct; a stale snapshot cannot overwrite a valid one.
-        fields = ("turn_id", "turnId", "turn_seq", "node_instance_id")
+        fields = ("turn_id", "turnId", "turn_seq", "node_instance_id", "epoch", "turn_count",
+                  "room_epoch", "seat_epoch", "node_generation")
         proof = json.dumps([{k: data[k] for k in fields if k in data} for data in sources])
         if proof in candidates:
             callback, blocked, sources, require_identity = candidates[proof]
             filtered = blocked or filtered  # Only identical evidence can merge before confirmation.
         elif len(candidates) >= 8 or (not candidates and len(self._early_prompts) >= 256):
             if filtered:
-                # We cannot pin this denial to a thread yet. Fence only starts already in flight.
+                # Fence every possible claimant, not unrelated threads sharing the adapter.
                 for turn in self._live_starts(bucket[:3]):
-                    turn.prompt_overflow = True
+                    if self._isolated[turn.request_id].covers(db, key, turn.request_id, run):
+                        turn.prompt_overflow = True
             return
         candidates[proof] = callback, filtered, sources, require_identity
         self._early_prompts[bucket] = candidates
@@ -1636,12 +1652,8 @@ class RoomRunner:
         if (not isinstance(payload, dict) or not turn.receipt
                 or turn.origin != (event.get("node_id"), event.get("adapter_id"))
                 or event.get("node_generation", turn.generation) != turn.generation
-                or payload.get("node_generation", turn.generation) != turn.generation):
+                or not turn.matches_scope(payload)):
             return False
-        for name, expected in (("room_epoch", turn.room["epoch"]), ("seat_epoch", turn.seat["epoch"]),
-                               ("turn_count", turn.turn_count)):
-            if expected is not None and name in payload and (type(payload[name]) is not int or payload[name] != expected):
-                return False
         if (payload.get("node_instance_id") and payload["node_instance_id"] != turn.receipt.get("node_instance_id")
                 or event["type"] in _END and payload.get("request_id", turn.request_id) != turn.request_id):
             return False

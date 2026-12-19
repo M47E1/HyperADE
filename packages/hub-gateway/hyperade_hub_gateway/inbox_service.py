@@ -244,7 +244,7 @@ def sync_thread_detail(hub, key, generation, detail, read_started, *, replay=Fal
                                                dict(meta, id=tid, pending_approvals=[prompt]),
                                                read_started, replay=True)
                         hub.room_runner.defer_prompt(key, generation, req_id, replay_entry,
-                                                     blocked_prompt(entry), meta, entry)
+                                                     blocked_prompt(entry), meta, entry, db=db, run=run)
                 return
             turn = hub.room_runner.decision_turn(key, generation, run, detail)
             if replay and (not turn or run["state"] in _FINISHED):
@@ -315,6 +315,8 @@ def observe_published(hub, event, node_generation, *, filtered=False):
     payload = event.get("payload")
     if not (node_id and adapter_id and thread_id and isinstance(payload, dict)):
         return
+    if event.get("node_generation", node_generation) != node_generation:
+        return
     key = node_id, adapter_id, thread_id
     count = None
     room_turn, cancelled_room = None, []
@@ -330,9 +332,9 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                                               node_generation, filtered=blocked)
                         hub.room_runner.defer_prompt(key, node_generation, req_id, replay_event,
                                                      filtered or blocked_prompt(payload), payload,
-                                                     require_identity=False)
+                                                     db=db, run=run, require_identity=False)
                     return
-            if event.get("node_generation", node_generation) != node_generation or not _matches_run(run, payload):
+            if not _matches_run(run, payload):
                 return
             epoch = _current_epoch(run, payload)
             if kind in _APPROVAL_EVENTS:
