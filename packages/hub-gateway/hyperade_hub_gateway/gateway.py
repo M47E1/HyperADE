@@ -575,9 +575,9 @@ class Gateway(SetupOnboarding):
         except (ValueError, TypeError):
             return False
 
-    def _unregistered_mesh_history(self, db, stored, ssh_ids):
+    def _unregistered_mesh_history(self, db, stored, ssh_ids, search_owners):
         # A name is not proof of ownership: v7 and early v8 have untagged remote history.
-        history, confirmed_ssh = set(stored), set()
+        history = set(stored)
         for node_id, gen in db.execute("""
                 SELECT node_id, node_generation FROM events
                 WHERE NOT (node_generation='' AND origin IS NULL AND (
@@ -587,14 +587,12 @@ class Gateway(SetupOnboarding):
                         'drop.clip_added','extensions.updated','inbox.updated','room.updated','room.paused'))
                     OR (node_id='hub' AND adapter_id IS 'mcp' AND type='approval.external')))
                 UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0"""):
-            if gen and gen == ssh_ids.get(node_id):
-                confirmed_ssh.add(node_id)
-            else:
+            if not gen or gen != ssh_ids.get(node_id):
                 history.add(node_id)
-        # Search projections have no generation column. A search-only ID is not confirmed SSH.
+        # A matching event authenticates only that event, never older untagged search rows.
         indexed = {row[0] for row in db.execute("""
             SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
-        history.update(indexed - confirmed_ssh)
+        history.update(indexed - search_owners)
         return history - {None, "", self.local_id}
 
     def _load_mesh_generations(self):
@@ -602,11 +600,13 @@ class Gateway(SetupOnboarding):
             return
         peer_ids = {row["id"] for row in self._peers()}
         ssh_nodes = getattr(self, "ssh_nodes", None)
-        ssh_ids, ssh_err = ssh_nodes.snapshot_registrations() if ssh_nodes is not None else ({}, False)
+        ssh_ids, search_owners, ssh_err = ssh_nodes.snapshot_ownership() if ssh_nodes is not None else ({}, set(), False)
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             if not self._registry_authoritative:
-                history = self._unregistered_mesh_history(db, stored, {} if ssh_err else ssh_ids)
+                if ssh_err:
+                    ssh_ids, search_owners = {}, set()
+                history = self._unregistered_mesh_history(db, stored, ssh_ids, search_owners)
                 self._recovering_mesh_ids.update(history)
                 if self._recovering_mesh_ids:
                     self.registry_warning = (f"nodes.json missing at startup; preserved history for "

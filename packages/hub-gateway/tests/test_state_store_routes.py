@@ -324,6 +324,10 @@ class StateRoutes(unittest.TestCase):
     def test_missing_registry_excludes_local_system_and_known_ssh_history(self):
         spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
         write_private(self.root / "ssh-nodes.json", json.dumps(dict(schema=1, nodes=[spec])).encode())
+        # Register against the empty store before the first read; a later event alone is not proof.
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub._node_generation("sshbox"), spec["registration_id"])
         with closing(StateStore(self.root)) as store, store.transaction() as db:
             for node in ("local", "hub", "system"):
                 events.append(db, dict(frame("mesh.updated", adapter_id="system"), node_id=node))
@@ -338,6 +342,78 @@ class StateRoutes(unittest.TestCase):
             self.assertFalse(hub._recovering_mesh_ids)
             self.assertIsNone(hub.registry_warning)
             self.assertEqual(hub._node_generation("sshbox"), spec["registration_id"])
+
+    def test_ssh_search_only_restart_allows_first_mesh_pair(self):
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            manager, client = hub.ssh_nodes, Mock()
+
+            def register(link, accept):
+                link.agent = SimpleNamespace(digest="f" * 64, rolled_back=False)
+                with patch.object(manager, "_authenticate"), patch.object(link.stop, "wait", return_value=True):
+                    manager._monitor(link, client, Mock())
+
+            with patch.object(manager, "_start", side_effect=register), patch.object(hub, "_pump"), \
+                    patch.object(hub, "_mesh_changed"):
+                spec = manager.connect(dict(id="sshbox", name="SSH", host="example.test"))
+            client.request.side_effect = [reply({"threads": [dict(id="thread", title="SSH reading")]}),
+                                          reply([dict(id="w", name="Library")])]
+            for resource in ("threads", "workspaces"):
+                hub.read_agent("sshbox", client, PREFIX + "/agents/codex/" + resource)
+        self.assertFalse((self.root / "nodes.json").exists())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_called_once()
+            self.assertEqual(hub._node_generation("sshbox"), spec["registration_id"])
+            self.assertFalse(hub.ssh_nodes._deferred)
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIsNone(hub.registry_warning)
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM events").fetchone())
+                self.assertFalse(db.execute("SELECT 1 FROM tasks").fetchone())
+                self.assertEqual(search.query(db, "reading")[0]["node_id"], "sshbox")
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
+            peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
+                        public_key="ed25519:" + "A" * 43)
+            with patch.object(hub, "discover_nodes", return_value={"self": {"tailscale_ip": "100.64.0.1"}}), \
+                    patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
+                self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
+
+    def test_matching_ssh_event_does_not_authorize_purging_v7_search(self):
+        self._v7_mesh_history()
+        node = "ephemeral-a"
+        spec = dict(id=node, name="SSH", host="example.test", registration_id="a" * 32, pending_removal=True)
+        write_private(self.root / "ssh-nodes.json", json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            events.append(db, dict(turn("delta", delta="new"), node_id=node),
+                          node_generation=spec["registration_id"])
+            self.assertFalse(db.execute("SELECT 1 FROM node_generations").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM tasks WHERE node_id=?", (node,)).fetchone())
+        with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertIn(node, hub._recovering_mesh_ids)
+            self.assertEqual(hub.ssh_nodes._deferred, [spec])
+            with self.assertRaises(AdapterError):
+                hub.ssh_nodes._purge_revoked(node, spec["registration_id"])
+            with hub.store.transaction() as db:
+                self.assertEqual(search.query(db, "preserved")[0]["node_id"], node)
+                self.assertEqual(db.execute("SELECT count(*) FROM events WHERE node_id=?", (node,)).fetchone()[0], 1)
+
+    def test_ssh_search_ownership_does_not_transfer_to_a_replaced_registration(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        write_private(path, json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            with hub.store.transaction() as db:
+                search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
+        registry = json.loads(path.read_bytes())
+        registry["nodes"][0].update(registration_id="b" * 32, pending_removal=True)
+        write_private(path, json.dumps(registry).encode())
+        with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub._recovering_mesh_ids, {"sshbox"})
+            with hub.store.transaction() as db:
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
 
     def test_missing_registry_preserves_system_named_peers_and_workspace_only_history(self):
         with closing(StateStore(self.root)) as store, store.transaction() as db:

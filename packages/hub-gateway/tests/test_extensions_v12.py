@@ -232,6 +232,21 @@ def register_hub(ctx):
                 save({"api_key": "third"})
                 self.assertEqual(save({key: "http://new.test:8443"})["api_key"], {"configured": False})
 
+    def test_openai_compute_provider_label_is_not_a_service_address(self):
+        store = ExtensionStateStore(self.data)
+        ext_id = "openai-compute"
+        path = Path(__file__).resolve().parents[3] / "modules" / ext_id / "extension.json"
+        manifest = validate_extension_manifest(json.loads(path.read_bytes()))
+        store.save_config(ext_id, manifest, {"base_url": "https://api.example.test/v1", "api_key": "keep"})
+        for label in ("Team API (https://docs.example.test)", "https://docs.example.test", "//docs.example.test"):
+            with self.subTest(label=label):
+                saved = store.save_config(ext_id, manifest, {"provider_label": label})["values"]
+                self.assertEqual(saved["provider_label"], label)
+                self.assertEqual(saved["api_key"], {"configured": True})
+                self.assertEqual(ExtensionStateStore(self.data).get_config(ext_id, manifest)["api_key"], "keep")
+        private = store._config_paths(ext_id)[1]
+        self.assertEqual(json.loads(private.read_bytes())["_origins"], {"base_url": ["https", "api.example.test", 443]})
+
     def test_string_endpoint_is_origin_bound_but_boolean_switch_is_not(self):
         store = ExtensionStateStore(self.data)
         manifest = dict(MANIFEST, config_schema=[dict(SCHEMA[1], key="service_endpoint"),
@@ -240,6 +255,9 @@ def register_hub(ctx):
         store.save_config("example", manifest, {"service_endpoint": "http://example.test:80/path", "use_endpoint": True})
         self.assertEqual(store.get_config("example", manifest)["key"], "original")
         store.save_config("example", manifest, {"service_endpoint": "http://other.test"})
+        self.assertNotIn("key", store.get_config("example", manifest))
+        store.save_config("example", manifest, {"service_endpoint": "//a.test", "key": "second"})
+        store.save_config("example", manifest, {"service_endpoint": "//b.test"})
         self.assertNotIn("key", store.get_config("example", manifest))
 
     def test_default_origin_drift_hides_secrets_and_never_rebinds_them(self):
@@ -302,14 +320,57 @@ def register_hub(ctx):
         self.assertNotIn("_unbound_secrets", json.loads(normal.read_bytes()))
         self.assertEqual(stored["_generation"], json.loads(normal.read_bytes())["_generation"])
 
+    def test_null_removes_quarantined_secrets_from_disk_across_restarts(self):
+        manifest = dict(MANIFEST, config_schema=[SCHEMA[0], dict(SCHEMA[-1], key="api_key"),
+                                               dict(SCHEMA[-1], key="other")])
+        for ext_id, remaining in (("single", {}), ("multiple", {"other": "still-isolated"})):
+            with self.subTest(ext_id=ext_id), self.assertLogs(hub_extensions.__name__, "WARNING"):
+                store = ExtensionStateStore(self.data)
+                normal, private = store._config_paths(ext_id)
+                original = encode_json(dict(remaining, api_key="erase-me"))
+                write_private(private, original)
+                self.assertFalse(normal.exists())
+                if remaining:
+                    store.save_config(ext_id, manifest, {"api_key": ""})
+                    self.assertEqual(private.read_bytes(), original)
+                saved = store.save_config(ext_id, manifest, {"api_key": None, "host": "https://pinned.test"})["values"]
+                self.assertEqual(saved["api_key"], {"configured": False})
+                self.assertEqual(saved["other"], {"configured": False})
+                disk = json.loads(private.read_bytes())
+                self.assertNotIn("api_key", disk)
+                self.assertNotIn(b"erase-me", private.read_bytes())
+                self.assertEqual(disk["_generation"], json.loads(normal.read_bytes())["_generation"])
+                self.assertNotIn("_origins", disk)
+                self.assertEqual({k: v for k, v in disk.items() if not k.startswith("_")}, remaining)
+                reopened = ExtensionStateStore(self.data)
+                self.assertEqual(reopened.get_config(ext_id, manifest), {"host": "https://pinned.test"})
+                reopened.save_config(ext_id, manifest, {"other": None})
+                self.assertEqual(set(json.loads(private.read_bytes())), {"_generation"})
+                self.assertNotIn(b"still-isolated", private.read_bytes())
+
+    def test_replacing_one_quarantined_key_never_binds_the_others(self):
+        store = ExtensionStateStore(self.data)
+        manifest = dict(MANIFEST, config_schema=[SCHEMA[0], SCHEMA[-1], dict(SCHEMA[-1], key="other")])
+        _, private = store._config_paths("example")
+        write_private(private, b'{"key":"original","other":"isolated"}')
+        with self.assertLogs(hub_extensions.__name__, "WARNING"):
+            store.save_config("example", manifest, {"key": "fresh", "other": ""})
+        reopened = ExtensionStateStore(self.data)
+        self.assertEqual(reopened.get_config("example", manifest), {"host": "https://example.test", "key": "fresh"})
+        self.assertIn(b"isolated", private.read_bytes())
+        reopened.save_config("example", manifest, {"other": None})
+        self.assertNotIn(b"isolated", private.read_bytes())
+        self.assertEqual(reopened.get_config("example", manifest)["key"], "fresh")
+
     def test_legacy_requires_all_service_fields_pinned_including_select_and_network_path(self):
         store = ExtensionStateStore(self.data)
         normal, private = store._config_paths("example")
         manifest = dict(MANIFEST, config_schema=[
             SCHEMA[0], dict(SCHEMA[1], key="backend", default="//first.test"),
-            dict(SCHEMA[4], default="local", options=["local", {"value": "https://second.test", "label": "Remote"}]),
+            dict(SCHEMA[4], key="server", default="local",
+                 options=["local", {"value": "https://second.test", "label": "Remote"}]),
             SCHEMA[-1]])
-        pinned = dict(host="https://pinned.test", backend="//first.test", plan="https://second.test")
+        pinned = dict(host="https://pinned.test", backend="//first.test", server="https://second.test")
         write_private(private, b'{"key":"legacy"}')
         for omitted in pinned:
             with self.subTest(omitted=omitted), self.assertLogs(hub_extensions.__name__, "WARNING"):
@@ -339,14 +400,18 @@ def register_hub(ctx):
         store = ExtensionStateStore(self.data)
         manifest = dict(MANIFEST, config_schema=[
             dict(SCHEMA[4], key="data_origin"), dict(SCHEMA[1], key="log_endpoint"),
+            dict(SCHEMA[4], key="title", options=["full", "https://docs.test"]), SCHEMA[1],
             dict(SCHEMA[2], key="max_url"), SCHEMA[-1]])
         store.save_config("example", manifest, {"key": "keep"})
         store.save_config("example", manifest, {"data_origin": "basic", "log_endpoint": "local", "max_url": 9})
         self.assertEqual(store.get_config("example", manifest)["key"], "keep")
+        store.save_config("example", manifest, {"log_endpoint": "See https://docs.test for details",
+                                                "name": "https://example.test", "title": "https://docs.test"})
+        self.assertEqual(store.get_config("example", manifest)["key"], "keep")
 
     def test_service_select_and_network_path_origins_use_values_not_key_suffixes(self):
         store = ExtensionStateStore(self.data)
-        selector = dict(SCHEMA[4], default="https://first.test/v1",
+        selector = dict(SCHEMA[4], key="service_url", default="https://first.test/v1",
                         options=["https://first.test/v1", "https://FIRST.test:443/v2",
                                  {"value": "https://second.test", "label": "Second"}])
         manifest = dict(MANIFEST, config_schema=[
@@ -359,8 +424,8 @@ def register_hub(ctx):
 
         self.assertEqual(save(key="one"), "one")
         self.assertEqual(save(data_origin="imported"), "one")
-        self.assertEqual(save(plan="https://FIRST.test:443/v2", backend="//A.test/path"), "one")
-        self.assertIsNone(save(plan="https://second.test"))
+        self.assertEqual(save(service_url="https://FIRST.test:443/v2", backend="//A.test/path"), "one")
+        self.assertIsNone(save(service_url="https://second.test"))
         self.assertEqual(save(key="two"), "two")
         self.assertIsNone(save(backend="//b.test"))
         self.assertEqual(save(key="three", backend="//[0:0:0:0:0:0:0:1]:8080"), "three")

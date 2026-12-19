@@ -51,6 +51,8 @@ _EMPTY_SNAPSHOT = MappingProxyType({})
 _GENERATION = "_generation"  # Manifest field keys must start with a letter.
 _ORIGINS = "_origins"
 _UNBOUND = "_unbound_secrets"
+_SECRET_METADATA = {_GENERATION, _ORIGINS, _UNBOUND}
+_ADDRESS_KEYS = {"url", "uri", "endpoint", "host", "origin", "server", "address", "backend"}
 _DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", ".git" + "config"})
 
 
@@ -144,7 +146,7 @@ def _legacy_pair(normal, secrets):
 
 
 def _secrets_match(manifest, normal, secrets, origins):
-    if _legacy_pair(normal, secrets):
+    if _UNBOUND in normal or _legacy_pair(normal, secrets):
         # Legacy saves could write only secrets.json. Today's defaults are not evidence of the old target.
         if not secrets or (_UNBOUND not in normal and origins.keys() <= normal.keys()):
             return True
@@ -154,7 +156,7 @@ def _secrets_match(manifest, normal, secrets, origins):
     if not isinstance(generation, str) or not generation or generation != secrets.get(_GENERATION):
         logging.getLogger(__name__).warning("Config generation mismatch for %s; ignoring secrets", manifest.get("id"))
         return False
-    if secrets.keys() - {_GENERATION} and secrets.get(_ORIGINS) != origins:
+    if secrets.keys() - _SECRET_METADATA and secrets.get(_ORIGINS) != origins:
         logging.getLogger(__name__).warning("Service origin mismatch for %s; ignoring secrets", manifest.get("id"))
         return False
     return True
@@ -165,8 +167,11 @@ def _service_field(field, value):
         return True
     if field["type"] not in ("select", "string"):
         return False
+    # A label or note can itself be a URL without being the destination of a request.
+    if field["key"].rsplit("_", 1)[-1] not in _ADDRESS_KEYS:
+        return False
     options = [opt if isinstance(opt, str) else opt["value"] for opt in field.get("options", ())]
-    return any(isinstance(v, str) and re.search(r"https?://|(?:^|[\s,;=])//[^/\s]", v, re.I)
+    return any(isinstance(v, str) and re.fullmatch(r"(?:https?:)?//[^/?#\s\\][^\s\\]*", v, re.I)
                for v in (value, field.get("default"), *options))
 
 
@@ -584,27 +589,40 @@ class ExtensionStateStore:
             # Discard stale credentials before applying explicit replacements, in either key order.
             origins = _service_origins(manifest, normal)
             secrets = old_secrets.copy() if matched and previous_origins == origins else {}
+            legacy_unbound = not matched and (_UNBOUND in old_normal or _legacy_pair(old_normal, old_secrets))
+            isolated = old_secrets if legacy_unbound else old_secrets.get(_UNBOUND, {})
+            if not isinstance(isolated, dict):
+                raise ValueError("Invalid private extension file")
+            unbound = {key: value for key, value in isolated.items() if key not in _SECRET_METADATA}
+            secrets.pop(_UNBOUND, None)
             for key, value in values.items():
                 field = fields[key]
-                if field["type"] != "secret":
+                if field["type"] != "secret" or value == "":
                     continue
+                unbound.pop(key, None)
                 if value is None:
                     secrets.pop(key, None)
-                elif value != "":
+                else:
                     secrets[key] = validate_config_value(field, value)
-            if not matched and not secrets and _legacy_pair(old_normal, old_secrets):
-                # Preserve the original bytes. Pinning a URL later cannot establish past ownership.
+            if legacy_unbound and unbound and not secrets:
+                # Keep untouched credentials isolated even if the URL was pinned in this save.
                 normal[_UNBOUND] = True
-                self._merged(manifest, normal, {})
-                write_private(config_path, _private_bytes(normal))
-                return self.public_config(ext_id, manifest)
-            normal.pop(_UNBOUND, None)
-            if secrets.keys() - {_GENERATION, _ORIGINS}:
-                secrets[_ORIGINS] = origins
+                if unbound == old_secrets:
+                    self._merged(manifest, normal, {})
+                    write_private(config_path, _private_bytes(normal))
+                    return self.public_config(ext_id, manifest)
+                secrets = unbound
             else:
-                secrets.pop(_ORIGINS, None)
-            if matched and _GENERATION in old_normal and normal == old_normal and secrets == old_secrets:
-                return self.public_config(ext_id, manifest)
+                normal.pop(_UNBOUND, None)
+                if unbound:
+                    # Never put unreplaced legacy keys beside newly bound credentials.
+                    secrets[_UNBOUND] = unbound
+                if secrets.keys() - _SECRET_METADATA:
+                    secrets[_ORIGINS] = origins
+                else:
+                    secrets.pop(_ORIGINS, None)
+                if matched and _GENERATION in old_normal and normal == old_normal and secrets == old_secrets:
+                    return self.public_config(ext_id, manifest)
             # Validate both documents before either atomic replacement.
             normal[_GENERATION] = secrets[_GENERATION] = token_hex(16)
             self._merged(manifest, normal, secrets)

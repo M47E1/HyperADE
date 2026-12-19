@@ -555,6 +555,7 @@ class SshNodeManager:
         self._load_error = False
         self._reserved_failed_ids = set()
         self._deferred = []
+        self._search_owners = {}
 
     @property
     def load_error(self):
@@ -570,18 +571,64 @@ class SshNodeManager:
         return set(registrations), error
 
     def snapshot_registrations(self):
+        registrations, _, error = self.snapshot_ownership()
+        return registrations, error
+
+    def _read_registry(self):
+        self.path.lstat()
+        registry = decode_json(read_private(self.path, max_bytes=1 << 20))
+        if (not isinstance(registry, dict) or registry.keys() - {"search_owners"} != {"schema", "nodes"}
+                or type(registry["schema"]) is not int or registry["schema"] != 1
+                or not isinstance(registry["nodes"], list)):
+            raise ValueError("Invalid SSH registry")
+        owners = registry.get("search_owners", {})
+        if not isinstance(owners, dict) or any(not isinstance(v, str) or not _SHA256.fullmatch(v)
+                                               for v in owners.values()):
+            raise ValueError("Invalid SSH search ownership")
+        return registry["nodes"], owners
+
+    def _search_stamp(self, spec):
+        # A private clean-start record belongs to one database and one SSH registration.
+        try:
+            info = self.hub.store.path.stat()
+        except OSError:
+            return None
+        if not info.st_ino:
+            return None
+        identity = [info.st_dev, info.st_ino, spec["id"], spec["registration_id"],
+                    spec["host"], spec["port"], spec.get("user")]
+        return hashlib.sha256(encode_json(identity)).hexdigest()
+
+    def _claim_search(self, spec):
+        if self.hub.store is None or spec.get("pending_removal"):
+            return False
+        node_id, reg = spec["id"], spec["registration_id"]
+        stamp = self._search_stamp(spec)
+        if not stamp or self._search_owners.get(node_id) == stamp:
+            return False
+        # Under the Hub lock, before publishing the connection. Never adopt existing projections.
+        with self.hub.store.transaction() as db:
+            if db.execute("""
+                    SELECT 1 FROM node_generations WHERE node_id=?1
+                    UNION ALL SELECT 1 FROM search_threads WHERE node_id=?1
+                    UNION ALL SELECT 1 FROM search_workspaces WHERE node_id=?1
+                    UNION ALL SELECT 1 FROM events WHERE node_id=?1 AND node_generation<>?2
+                    UNION ALL SELECT 1 FROM tasks WHERE node_id=?1 AND revoked=0 AND node_generation<>?2
+                    LIMIT 1""", (node_id, reg)).fetchone():
+                return False
+        self._search_owners[node_id] = stamp
+        return True
+
+    def snapshot_ownership(self):
+        """Snapshot SSH generations and independently verified, generation-less search owners."""
         registrations = dict.fromkeys(self._reserved_failed_ids)
         registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
+        verified = set()
         try:
-            self.path.lstat()
-            registry = decode_json(read_private(self.path, max_bytes=1 << 20))
-            if (not isinstance(registry, dict) or registry.keys() != {"schema", "nodes"}
-                    or type(registry["schema"]) is not int or registry["schema"] != 1
-                    or not isinstance(registry["nodes"], list)):
-                return registrations, True
+            nodes, owners = self._read_registry()
             invalid = self._load_error
             seen = set()
-            for row in registry["nodes"]:
+            for row in nodes:
                 try:
                     spec = _spec(row, require_name=True, stored=True)
                     node_id = spec["id"]
@@ -592,11 +639,14 @@ class SshNodeManager:
                     invalid = True
                 seen.add(node_id)
                 registrations[node_id] = spec.get("registration_id")
+                if (node_id in owners and registrations[node_id] and self.hub.store is not None
+                        and owners[node_id] == self._search_stamp(spec)):
+                    verified.add(node_id)
         except FileNotFoundError:
-            return registrations, self._load_error
+            return registrations, set(), self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
-            return registrations, True
-        return registrations, invalid
+            return registrations, set(), True
+        return registrations, verified, invalid
 
     def __contains__(self, node_id):
         return node_id in self._links
@@ -668,16 +718,11 @@ class SshNodeManager:
             backfilled = False
             seen_ids = set()
             try:
-                self.path.lstat()
-                registry = decode_json(read_private(self.path, max_bytes=1 << 20))
-                if (not isinstance(registry, dict) or registry.keys() != {"schema", "nodes"}
-                        or type(registry["schema"]) is not int or registry["schema"] != 1
-                        or not isinstance(registry["nodes"], list)):
-                    raise ValueError("Invalid SSH registry")
-                for row in registry["nodes"]:
+                nodes, self._search_owners = self._read_registry()
+                for row in nodes:
                     if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
                         seen_ids.add(row["id"])
-                for row in registry["nodes"]:
+                for row in nodes:
                     spec = _spec(row, require_name=True, stored=True)
                     if spec["id"] in getattr(self.hub, "_recovering_mesh_ids", ()):
                         # Keep the private row, but never bind, launch or purge this ID during recovery.
@@ -687,10 +732,12 @@ class SshNodeManager:
                         spec["registration_id"] = secrets.token_hex(16)
                         backfilled = True
                     self._reserve_restore(spec)
+                    if self._claim_search(spec):
+                        backfilled = True
             except FileNotFoundError:
                 self._reserved_failed_ids.clear()
                 return
-            except (OSError, KeyError, ValueError, TypeError, AdapterError):
+            except (OSError, KeyError, ValueError, TypeError, AdapterError, sqlite3.Error):
                 # A damaged/private registry must not prevent local Hub startup or free its IDs for reuse.
                 self._reserved_failed_ids.update(seen_ids | set(self._links))
                 self._links.clear()
@@ -700,7 +747,7 @@ class SshNodeManager:
                 try:
                     self._save()
                 except (OSError, AdapterError):
-                    # Never bind tasks or launch nodes with an unpersisted registration_id.
+                    # Never bind tasks or launch nodes with an unpersisted registration or ownership claim.
                     self._reserved_failed_ids.update(seen_ids | set(self._links))
                     self._links.clear()
                     self._load_error = True
@@ -734,11 +781,19 @@ class SshNodeManager:
                     self._start(link)
 
     def _save(self, *, adding=None, removing=None):
-        nodes = [link.spec for link in self._links.values() if link is not removing and (link.saved or link is adding)]
-        data = encode_json({"schema": 1, "nodes": self._deferred + nodes})
+        if adding is not None and not adding.saved:
+            self._claim_search(adding.spec)
+        nodes = self._deferred + [link.spec for link in self._links.values()
+                                  if link is not removing and (link.saved or link is adding)]
+        registry = {"schema": 1, "nodes": nodes}
+        owners = {row["id"]: self._search_owners[row["id"]] for row in nodes if row["id"] in self._search_owners}
+        if owners:
+            registry["search_owners"] = owners
+        data = encode_json(registry)
         if len(data) > 1 << 20:
             raise _error("ssh_registry_full", 409)
         write_private(self.path, data)
+        self._search_owners = owners
 
     def rows(self):
         # Do not expose SSH aliases or login names through general mesh state.
