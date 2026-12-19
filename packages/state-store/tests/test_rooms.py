@@ -19,6 +19,7 @@ ROOM = "r-1"
 BINDING = dict(node_id="node-a", adapter_id="codex", workspace_id="ws")
 EPOCHS = dict(expected_room_epoch=1, expected_seat_epoch=1)
 MESSAGE = dict(root_id="root", kind="user", body="Hello")
+PEER_MESSAGE = dict(MESSAGE, kind="peer")
 
 
 class MigrationTests(unittest.TestCase):
@@ -95,7 +96,7 @@ class RoomTests(unittest.TestCase):
             with self.assertRaises(rooms.SeatNotFound):
                 rooms.get_seat(db, other["id"], seat["id"])
             with self.assertRaises(rooms.TaskNotFound):
-                rooms.update_task(db, other["id"], task["id"], status="done")
+                rooms.admin_update_task(db, other["id"], task["id"], status="done")
 
     def test_nicknames_reserve_removed_seats_and_bound_suffixes(self):
         with self.store.transaction() as db:
@@ -132,9 +133,9 @@ class RoomTests(unittest.TestCase):
             with self.assertRaises(rooms.StaleEpoch):
                 rooms.claim_task(db, ROOM, task["id"], sid, **EPOCHS)
             with self.assertRaises(rooms.StaleEpoch):
-                rooms.update_task(db, ROOM, task["id"], seat_id=sid, status="done", **EPOCHS)
+                rooms.update_task(db, ROOM, task["id"], seat_id=sid, status="done", expected_task_epoch=1, **EPOCHS)
             with self.assertRaises(rooms.StaleEpoch):
-                rooms.append_message(db, ROOM, from_seat_id=sid, **MESSAGE, **EPOCHS)
+                rooms.append_message(db, ROOM, from_seat_id=sid, **PEER_MESSAGE, **EPOCHS)
             with self.assertRaises(rooms.RoomError):
                 rooms.seat_set_status(db, ROOM, sid, "idle")
             awake = rooms.seat_wake(db, ROOM, sid)
@@ -173,7 +174,7 @@ class RoomTests(unittest.TestCase):
             a, b, done, keep = [rooms.create_task(db, ROOM, title=str(i))["id"] for i in range(4)]
             for tid in (a, b, done):
                 rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
-            finished = rooms.update_task(db, ROOM, done, status="done", seat_id=sid, **EPOCHS)
+            finished = rooms.update_task(db, ROOM, done, status="done", seat_id=sid, expected_task_epoch=2, **EPOCHS)
             unrelated = rooms.claim_task(db, ROOM, keep, other, **EPOCHS)
             removed = rooms.seat_remove(db, ROOM, sid, expected_seat_epoch=1, now=7)
             self.assertEqual((removed["status"], removed["epoch"]), ("removed", 2))
@@ -221,7 +222,7 @@ class RoomTests(unittest.TestCase):
             with self.assertRaises(rooms.StaleEpoch):
                 rooms.seat_touch_activity(db, ROOM, sid, thread_id="late", expected_seat_epoch=1)
             with self.assertRaises(rooms.StaleEpoch):
-                rooms.append_message(db, ROOM, from_seat_id=sid, **MESSAGE, **EPOCHS)
+                rooms.append_message(db, ROOM, from_seat_id=sid, **PEER_MESSAGE, **EPOCHS)
             self.assertEqual(rooms.get_seat(db, ROOM, sid), rebound)
 
     def test_paused_allows_setup_but_not_dispatch_or_guarded_updates(self):
@@ -235,7 +236,7 @@ class RoomTests(unittest.TestCase):
             with self.assertRaises(rooms.RoomPaused):
                 rooms.claim_task(db, ROOM, task["id"], seat["id"], **EPOCHS)
             with self.assertRaises(rooms.RoomPaused):
-                rooms.append_message(db, ROOM, from_seat_id=seat["id"], **MESSAGE, **EPOCHS)
+                rooms.append_message(db, ROOM, from_seat_id=seat["id"], **PEER_MESSAGE, **EPOCHS)
             for opts in ({"seat_id": seat["id"], **EPOCHS}, {"expected_room_epoch": 1}, {"expected_task_epoch": 1}):
                 with self.assertRaises(rooms.RoomPaused):
                     rooms.update_task(db, ROOM, task["id"], status="done", **opts)
@@ -267,7 +268,9 @@ class RoomTests(unittest.TestCase):
                     (rooms.seat_rebind, (sid,), BINDING), (rooms.seat_touch_activity, (sid,), {}),
                     (rooms.seat_set_permission, (sid, "full_access"), {}),
                     (rooms.create_task, (), {"title": "New"}), (rooms.claim_task, (task["id"], sid), EPOCHS),
-                    (rooms.update_task, (task["id"],), {"status": "done"}), (rooms.append_message, (), MESSAGE),
+                    (rooms.update_task, (task["id"],), {"status": "done"}),
+                    (rooms.admin_update_task, (task["id"],), {"status": "open"}),
+                    (rooms.append_message, (), MESSAGE), (rooms.append_message, (), PEER_MESSAGE),
                 ):
                     with self.subTest(error=error.code, fn=fn.__name__), self.assertRaises(error):
                         fn(db, ROOM, *args, **opts)
@@ -317,6 +320,82 @@ class RoomTests(unittest.TestCase):
             self.assertIn(task["owner_seat_id"], seats)
             self.assertCountEqual(results, ["stale", task["owner_seat_id"]])
 
+    def test_update_task_cannot_omit_all_guards(self):
+        with self.store.transaction() as db:
+            sid = rooms.add_seat(db, ROOM, **BINDING)["id"]
+            tid = rooms.create_task(db, ROOM, title="Task")["id"]
+            claimed = rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
+            with self.assertRaises(rooms.StaleEpoch):
+                rooms.update_task(db, ROOM, tid, status="done", result_summary="late")
+            for opts in ({"expected_room_epoch": 2}, {"expected_task_epoch": 1}):
+                with self.assertRaises(rooms.StaleEpoch):
+                    rooms.admin_update_task(db, ROOM, tid, status="open", **opts)
+            self.assertEqual(rooms.get_task(db, ROOM, tid), claimed)
+
+    def test_removed_owner_cannot_resume_need_task(self):
+        with self.store.transaction() as db:
+            sid = rooms.add_seat(db, ROOM, **BINDING)["id"]
+            tid = rooms.create_task(db, ROOM, title="Task")["id"]
+            claimed = rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
+            need = rooms.update_task(db, ROOM, tid, status="need", seat_id=sid,
+                                     expected_task_epoch=claimed["epoch"], **EPOCHS)
+            with self.assertRaises(rooms.InvalidRoomInput):
+                rooms.admin_update_task(db, ROOM, tid, status="doing")
+            removed = rooms.seat_remove(db, ROOM, sid)
+            with self.assertRaises(rooms.StaleEpoch):
+                rooms.update_task(db, ROOM, tid, status="doing")
+            with self.assertRaises(rooms.StaleEpoch):
+                rooms.update_task(db, ROOM, tid, status="doing", seat_id=sid, expected_room_epoch=1,
+                                  expected_seat_epoch=removed["epoch"], expected_task_epoch=need["epoch"])
+            with self.assertRaises(rooms.InvalidRoomInput):
+                rooms.admin_update_task(db, ROOM, tid, status="doing")
+            self.assertEqual(rooms.get_task(db, ROOM, tid), need)
+
+    def test_same_seat_reclaim_requires_current_task_epoch_and_ownership(self):
+        with self.store.transaction() as db:
+            sid, other = [rooms.add_seat(db, ROOM, **BINDING)["id"] for _ in range(2)]
+            tid = rooms.create_task(db, ROOM, title="Task")["id"]
+            first = rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
+            opened = rooms.update_task(db, ROOM, tid, status="open", seat_id=sid,
+                                       expected_task_epoch=first["epoch"], **EPOCHS)
+            self.assertIsNone(opened["owner_seat_id"])
+            with self.assertRaises(rooms.StaleEpoch):
+                rooms.update_task(db, ROOM, tid, status="done", seat_id=sid,
+                                  expected_task_epoch=opened["epoch"], **EPOCHS)
+            current = rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
+            self.assertEqual((first["epoch"], opened["epoch"], current["epoch"]), (2, 3, 4))
+            for opts in ({"seat_id": sid, "expected_task_epoch": 2}, {"seat_id": sid},
+                         {"seat_id": other, "expected_task_epoch": 4}):
+                with self.subTest(opts=opts), self.assertRaises(rooms.StaleEpoch):
+                    rooms.update_task(db, ROOM, tid, status="done", **opts, **EPOCHS)
+            self.assertEqual(rooms.get_task(db, ROOM, tid), current)
+
+    def test_message_kinds_enforce_sender_in_active_and_paused_rooms(self):
+        with self.store.transaction() as db:
+            sid = rooms.add_seat(db, ROOM, **BINDING)["id"]
+            accepted = []
+            for status in ("active", "paused"):
+                db.execute("UPDATE rooms SET status=? WHERE id=?", (status, ROOM))
+                for kind in ("peer", "question", "answer", "review"):
+                    msg = dict(MESSAGE, kind=kind)
+                    for opts in ({}, EPOCHS):
+                        with self.subTest(status=status, kind=kind, opts=opts), self.assertRaises(rooms.InvalidRoomInput):
+                            rooms.append_message(db, ROOM, **msg, **opts)
+                    if status == "paused":
+                        with self.assertRaises(rooms.RoomPaused):
+                            rooms.append_message(db, ROOM, from_seat_id=sid, **msg, **EPOCHS)
+                    else:
+                        accepted.append(rooms.append_message(db, ROOM, from_seat_id=sid, **msg, **EPOCHS))
+                for kind in ("user", "system"):
+                    msg = dict(MESSAGE, kind=kind)
+                    for opts in ({"from_seat_id": sid}, {"expected_seat_epoch": 1}, {"from_seat_id": sid, **EPOCHS}):
+                        with self.subTest(status=status, kind=kind, opts=opts), self.assertRaises(rooms.InvalidRoomInput):
+                            rooms.append_message(db, ROOM, **msg, **opts)
+                    with self.assertRaises(rooms.StaleEpoch):
+                        rooms.append_message(db, ROOM, expected_room_epoch=2, **msg)
+                    accepted.append(rooms.append_message(db, ROOM, expected_room_epoch=1, **msg))
+            self.assertEqual(rooms.list_messages(db, ROOM), accepted[::-1])
+
     def test_stale_generations_and_missing_sender_epochs_cannot_write(self):
         with self.store.transaction() as db:
             sid = rooms.add_seat(db, ROOM, **BINDING)["id"]
@@ -333,17 +412,17 @@ class RoomTests(unittest.TestCase):
                         rooms.update_task(db, ROOM, tid, seat_id=sid, status="done", **opts)
                     if field != "expected_task_epoch":
                         with self.assertRaises(rooms.StaleEpoch):
-                            rooms.append_message(db, ROOM, from_seat_id=sid, **MESSAGE, **opts)
+                            rooms.append_message(db, ROOM, from_seat_id=sid, **PEER_MESSAGE, **opts)
             for opts in ({}, {"expected_seat_epoch": 1}, {"expected_room_epoch": 1}):
                 with self.assertRaises(rooms.StaleEpoch):
-                    rooms.append_message(db, ROOM, from_seat_id=sid, **MESSAGE, **opts)
+                    rooms.append_message(db, ROOM, from_seat_id=sid, **PEER_MESSAGE, **opts)
                 with self.assertRaises(rooms.StaleEpoch):
                     rooms.update_task(db, ROOM, tid, seat_id=sid, status="done", **opts)
             for opts in (EPOCHS, {"expected_task_epoch": 1}, {"expected_room_epoch": 1}):
                 with self.assertRaises(rooms.RoomError):
                     rooms.update_task(db, ROOM, tid, status="done", **opts)
             with self.assertRaises(rooms.InvalidRoomInput):
-                rooms.update_task(db, ROOM, tid, status="doing")
+                rooms.admin_update_task(db, ROOM, tid, status="doing")
             self.assertEqual(rooms.get_task(db, ROOM, tid), task)
             self.assertEqual(rooms.list_messages(db, ROOM), [])
             current = rooms.claim_task(db, ROOM, tid, sid, expected_task_epoch=1, **EPOCHS)
@@ -365,20 +444,20 @@ class RoomTests(unittest.TestCase):
                 with self.subTest(needs=needs), self.assertRaises(rooms.InvalidRoomInput):
                     rooms.create_task(db, ROOM, title="Bad", needs=needs)
                 with self.assertRaises(rooms.InvalidRoomInput):
-                    rooms.update_task(db, ROOM, b["id"], needs=needs)
+                    rooms.admin_update_task(db, ROOM, b["id"], needs=needs)
             with patch.object(rooms.secrets, "token_hex", return_value="self"), self.assertRaises(rooms.CyclicDependency):
                 rooms.create_task(db, ROOM, title="Self", needs=["self"])
             # A -> C -> B -> A has no shorter cycle that could mask a shallow check.
             for target in (a, b, c):
                 with self.assertRaises(rooms.CyclicDependency):
-                    rooms.update_task(db, ROOM, a["id"], needs=[target["id"]])
+                    rooms.admin_update_task(db, ROOM, a["id"], needs=[target["id"]])
             self.assertEqual(rooms.list_tasks(db, ROOM), [a, b, c])
-            updated = rooms.update_task(db, ROOM, c["id"], needs=[a["id"], b["id"]])
+            updated = rooms.admin_update_task(db, ROOM, c["id"], needs=[a["id"], b["id"]])
             self.assertEqual((updated["needs"], updated["epoch"]), ([a["id"], b["id"]], 2))
             for target in (a, b):
                 with self.assertRaises(rooms.UnmetDependencies):
                     rooms.claim_task(db, ROOM, c["id"], sid, **EPOCHS)
-                rooms.update_task(db, ROOM, target["id"], status="done")
+                rooms.admin_update_task(db, ROOM, target["id"], status="done")
             self.assertEqual(rooms.claim_task(db, ROOM, c["id"], sid, **EPOCHS)["status"], "doing")
 
     def test_review_index_guards_insert_and_reopen_until_terminal(self):
@@ -392,17 +471,18 @@ class RoomTests(unittest.TestCase):
                 if status == "doing":
                     rooms.claim_task(db, ROOM, tid, sid, **EPOCHS)
                 if status == "need":
-                    rooms.update_task(db, ROOM, tid, status=status)
+                    rooms.update_task(db, ROOM, tid, status=status, seat_id=sid, expected_task_epoch=2, **EPOCHS)
                 with self.subTest(status=status), self.assertRaises(rooms.DuplicateReviewTask):
                     rooms.create_task(db, ROOM, **review)
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO room_tasks(id,room_id,title,kind,updated_at) VALUES ('t',?,'R','review',1)", (ROOM,))
-            rooms.update_task(db, ROOM, tid, status="done")
+            rooms.update_task(db, ROOM, tid, status="done", seat_id=sid, expected_task_epoch=3, **EPOCHS)
             new = rooms.create_task(db, ROOM, **review)
             with self.assertRaises(rooms.DuplicateReviewTask):
-                rooms.update_task(db, ROOM, tid, status="open")
-            rooms.update_task(db, ROOM, new["id"], status="cancelled")
-            self.assertEqual(rooms.update_task(db, ROOM, tid, status="open")["status"], "open")
+                rooms.admin_update_task(db, ROOM, tid, status="open")
+            rooms.admin_update_task(db, ROOM, new["id"], status="cancelled")
+            opened = rooms.admin_update_task(db, ROOM, tid, status="open")
+            self.assertEqual((opened["status"], opened["owner_seat_id"]), ("open", None))
 
     def test_message_scope_unicode_and_exclusive_pagination(self):
         with self.store.transaction() as db:
@@ -433,7 +513,7 @@ class RoomTests(unittest.TestCase):
         with self.store.transaction() as db:
             room = rooms.create_room(db, grant, "divide")
             task = rooms.create_task(db, room["id"], title=grant, description=grant)
-            updated = rooms.update_task(db, room["id"], task["id"], result_summary=grant)
+            updated = rooms.admin_update_task(db, room["id"], task["id"], result_summary=grant)
             msg = rooms.append_message(db, room["id"], kind="system", root_id="r", body=grant)
             for field in (room["title"], task["title"], task["description"], updated["result_summary"],
                           msg["head_line"], msg["body"]):

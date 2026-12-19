@@ -22,7 +22,9 @@ NICKNAMES = (
 )
 PERMISSION_TIERS = ("read_only", "plan", "ask", "auto_edit", "full_access")
 TASK_STATUSES = ("open", "doing", "need", "done", "cancelled")
-MESSAGE_KINDS = ("user", "peer", "question", "answer", "review", "system")
+SEAT_MESSAGE_KINDS = frozenset({"peer", "question", "answer", "review"})
+HOST_MESSAGE_KINDS = frozenset({"user", "system"})
+MESSAGE_KINDS = SEAT_MESSAGE_KINDS | HOST_MESSAGE_KINDS
 _ID = re.compile(r"[a-z0-9_-]+")
 _NODE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _NICKNAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
@@ -461,19 +463,30 @@ def claim_task(db, room_id, task_id, seat_id, *, expected_room_epoch, expected_s
 
 def update_task(db, room_id, task_id, *, status=None, result_summary=None, needs=None, seat_id=None,
                 expected_room_epoch=None, expected_seat_epoch=None, expected_task_epoch=None, now=None):
-    """Only an unguarded operator edit can omit the worker binding."""
-    if any(x is not None for x in (seat_id, expected_room_epoch, expected_seat_epoch, expected_task_epoch)):
-        _work_room(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
-    else:
-        _write_room(db, room_id, active=status == "doing")
+    """Only the owning seat may write back against its current task generation."""
+    _work_room(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+    task = get_task(db, room_id, task_id)
+    _check_epoch(task, expected_task_epoch, required=True)
+    if task["owner_seat_id"] != seat_id:
+        raise StaleEpoch()
+    return _apply_task_update(db, room_id, task_id, expected_task_epoch, status, result_summary, needs, now)
+
+
+def admin_update_task(db, room_id, task_id, *, status=None, result_summary=None, needs=None,
+                      expected_room_epoch=None, expected_task_epoch=None, now=None):
+    """Explicit operator edits may reopen work but never start or resume it."""
+    room = _write_room(db, room_id)
+    _check_epoch(room, expected_room_epoch)
+    if status == "doing":
+        raise InvalidRoomInput("Only a seat may start or resume work")
     task = get_task(db, room_id, task_id)
     _check_epoch(task, expected_task_epoch)
-    if seat_id is not None and task["owner_seat_id"] not in (None, seat_id):
-        raise StaleEpoch()
+    return _apply_task_update(db, room_id, task_id, task["epoch"], status, result_summary, needs, now)
+
+
+def _apply_task_update(db, room_id, task_id, expected_task_epoch, status, result_summary, needs, now):
     if status is not None and status not in TASK_STATUSES:
         raise InvalidRoomInput("Invalid task status")
-    if status == "doing" and task["owner_seat_id"] is None:
-        raise InvalidRoomInput("Use claim_task to start unowned work")
     now = _now(now)
     changed = _write_task(db, """UPDATE room_tasks SET status=coalesce(?, status),
                                  owner_seat_id=CASE WHEN ?='open' THEN NULL ELSE owner_seat_id END,
@@ -481,7 +494,7 @@ def update_task(db, room_id, task_id, *, status=None, result_summary=None, needs
                                  epoch=epoch+1, updated_at=? WHERE id=? AND room_id=? AND epoch=?""",
                           (status, status, None if result_summary is None else _text(result_summary),
                            None if needs is None else _needs_json(db, room_id, task_id, needs),
-                           now, task_id, room_id, task["epoch"]))
+                           now, task_id, room_id, expected_task_epoch))
     if changed.rowcount != 1:
         raise StaleEpoch()
     _touch_room(db, room_id, now)
@@ -516,15 +529,15 @@ def list_messages(db, room_id, *, before_id=None, limit=50):
 
 def append_message(db, room_id, *, root_id, kind, body, from_seat_id=None, to_seat_id=None,
                    reply_to_msg_id=None, expected_room_epoch=None, expected_seat_epoch=None, now=None):
-    if from_seat_id is None:
-        room = _write_room(db, room_id)
-        _check_epoch(room, expected_room_epoch)
-        if expected_seat_epoch is not None:
-            raise InvalidRoomInput("Missing sender")
-    else:
+    if isinstance(kind, str) and kind in SEAT_MESSAGE_KINDS and from_seat_id is not None:
         room = _work_room(db, room_id, from_seat_id, expected_room_epoch, expected_seat_epoch)
-    if kind not in MESSAGE_KINDS:
-        raise InvalidRoomInput("Invalid message kind")
+    else:
+        room = _write_room(db, room_id)
+        if not isinstance(kind, str) or kind not in HOST_MESSAGE_KINDS:
+            raise InvalidRoomInput("Invalid message kind or missing seat sender")
+        if from_seat_id is not None or expected_seat_epoch is not None:
+            raise InvalidRoomInput("Host messages cannot have a seat sender")
+        _check_epoch(room, expected_room_epoch)
     if to_seat_id is not None:
         get_seat(db, room_id, to_seat_id)
     if reply_to_msg_id is not None and not db.execute(
