@@ -1117,7 +1117,7 @@ class RoomRunnerTests(unittest.TestCase):
 
     def test_late_alias_redacts_existing_prompts_and_preserves_denials(self):
         for limit in (256, 8):
-            for phase in ("pending", "sending", "structured"):
+            for phase in ("pending", "sending", "structured", "retry"):
                 with self.subTest(limit=limit, phase=phase):
                     self._check_late_alias(limit, phase)
                 self.api("POST", self.path + "/pause", {})
@@ -1151,6 +1151,15 @@ class RoomRunnerTests(unittest.TestCase):
         cursor = self.hub.log.cursor()
         if phase == "pending":
             rename()
+        elif phase == "retry":
+            def busy(*_):
+                rename()  # The decline is already in flight when the alias is claimed.
+                raise AdapterError(409, "thread_busy", "Retry later")
+
+            with patch.object(self.app, "answer_approval", side_effect=busy) as attempt:
+                retry = resolve("Edit", "decline", 409)
+            attempt.assert_called_once_with("codex", a, "late", "decline")
+            self.assertEqual((retry["error"], retry["status"]), ("thread_busy", "pending"))
         else:
             # The row has already been claimed and the original handler popped. Rename before sending.
             route = self.runner._route
@@ -1174,8 +1183,13 @@ class RoomRunnerTests(unittest.TestCase):
                              ("pending", True, expected, "[redacted]", []))
         self.assertEqual(after[before["Peer"]["id"]], before["Peer"])
         with self.hub.store.transaction() as db:
+            row = db.execute("SELECT status, filtered, title, summary, options_json FROM decision_items WHERE id=?",
+                             (before["Edit"]["id"],)).fetchone()
+            self.assertEqual(tuple(row), ("pending", 1, "Filtered approval", "[redacted]", "[]"))
             updates = [json.loads(r["payload_json"])["payload"] for r in events.replay(db, cursor)
                        if r["type"] == "inbox.updated"]
+        if phase == "retry":
+            self.assertEqual([u["pending_count"] for u in updates], [2, 3])
         self.assertEqual(updates[-1], {"pending_count": 3})
         for decision, extra in (("accept", {}), ("answer", {"answer": "go"}), ("decline", {"answer": "go"}),
                                 ("cancel", {"reason": "Bearer example"})):

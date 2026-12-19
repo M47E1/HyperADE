@@ -198,13 +198,13 @@ def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
 
 
 def _redact_room_prompts(db, item_ids):
-    """Mask only this dispatch's pending rows; never replace their registered handlers."""
+    """Mask pending and claimed prompts without changing their status or handlers."""
     tools = rooms.ALWAYS_ASK_TOOLS
     names = ",".join("?" for _ in tools)
     return db.executemany(
         f"""UPDATE decision_items SET filtered=1, summary='[redacted]', options_json='[]',
                    title=CASE WHEN title IN ({names}) THEN title ELSE 'Filtered approval' END
-            WHERE id=? AND source='room' AND status='pending' AND filtered=0""",
+            WHERE id=? AND source='room' AND status IN ('pending', 'resolving') AND filtered=0""",
         ((*tools, item_id) for item_id in item_ids),
     ).rowcount > 0
 
@@ -590,12 +590,16 @@ def _release(hub, item, handler=None, *, redact_room=False):
                 released = inbox.release_claim(db, item_id)
                 if released and redact_room:
                     _redact_room_prompts(db, (item_id,))
+                # A late alias may have filtered the row after the claim snapshot was taken.
+                notify = released and item["source"] == "room" and inbox.get_item(db, item_id)["filtered"]
             if released and handler is not None:
                 hub._decision_handlers[item_id] = handler
-            return released
     except (sqlite3.Error, AdapterError):
         logger.warning("Could not release resolving claim for %s", item_id)
         return False
+    if notify:
+        broadcast_inbox_updated(hub)
+    return released
 
 
 def _finish(hub, item_id, status, reason):
@@ -617,8 +621,6 @@ def _dispatch_error(hub, item, status, code, reason, handler=None):
     blocked = item["source"] == "room" and code == "filtered_decision_blocked"
     if status in (400, 403, 409, 422) and _release(hub, item, handler, redact_room=blocked):
         state = "pending"
-        if blocked:
-            broadcast_inbox_updated(hub)
     elif status == 404 and item["source"] == "adapter":
         state = _finish(hub, item["id"], "cancelled", "approval_not_found")
     else:
