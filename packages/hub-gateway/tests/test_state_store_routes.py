@@ -404,6 +404,24 @@ class StateRoutes(unittest.TestCase):
                 self.assertTrue(search.query(db, "Original"))
 
         write_private(path, original)
+        self._assert_owned_ssh_search_and_removal()
+
+    def test_ssh_search_recovers_after_registry_missing_for_one_boot(self):
+        path = self._owned_ssh_search()
+        saved = path.rename(self.root / "ssh-nodes.saved")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertFalse(path.exists())
+            self.assertFalse(hub.ssh_nodes.load_error)
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            with hub.store.transaction() as db:
+                self.assertTrue(search.query(db, "Original"))
+                with self.subTest(phase="missing"):
+                    self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+
+        saved.rename(path)
+        self._assert_owned_ssh_search_and_removal()
+
+    def _assert_owned_ssh_search_and_removal(self):
         with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
                 closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
             self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], {"sshbox"})
@@ -416,6 +434,77 @@ class StateRoutes(unittest.TestCase):
             with hub.store.transaction() as db:
                 for table in ("search_threads", "search_workspaces", "messages_index", "search_quarantine"):
                     self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+
+    def test_ssh_search_missing_first_read_rechecks_even_a_previously_quarantined_owner(self):
+        path = self._owned_ssh_search()
+        # Earlier Hubs persisted quarantine when the file was missing for one boot.
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            db.execute("INSERT INTO search_quarantine(node_id) VALUES ('sshbox')")
+        with patch("hyperade_hub_gateway.ssh_nodes.read_private", side_effect=[FileNotFoundError(), path.read_bytes()]), \
+                patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertTrue(hub.search({"q": "Original"})["results"])
+            self.assertNotIn("sshbox", hub.log._unowned_search_ids)
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+
+    def test_ssh_search_missing_registry_reuse_and_retirement_override_restored_stamp(self):
+        path = self._owned_ssh_search()
+        original = path.read_bytes()
+        path.unlink()
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            def register(link, accept):
+                hub.ssh_nodes._save(adding=link)
+                link.saved = True
+                link.ready.set()
+
+            with patch.object(hub.ssh_nodes, "_start", side_effect=register):
+                hub.ssh_nodes.connect(dict(id="sshbox", name="Other", host="other.test"))
+            self.assertNotIn("sshbox", json.loads(path.read_bytes()).get("search_owners", {}))
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                self.assertTrue(db.execute("SELECT 1 FROM ssh_search_retirements WHERE node_id='sshbox'").fetchone())
+
+        # Restoring a backup cannot reverse an explicit retirement of the isolated index.
+        write_private(path, original)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertFalse(hub.search({"q": "Original"})["results"])
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                self.assertTrue(search.query(db, "Original"))
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
+
+    def test_ssh_search_revoked_registration_cannot_release_quarantine(self):
+        path = self._owned_ssh_search()
+        reg = json.loads(path.read_bytes())["nodes"][0]["registration_id"]
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            tasks.revoke_node(db, "sshbox", reg)
+            db.execute("INSERT INTO search_quarantine(node_id) VALUES ('sshbox')")
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            with hub.store.transaction() as db:
+                self.assertTrue(db.execute("SELECT 1 FROM search_quarantine WHERE node_id='sshbox'").fetchone())
+
+    def test_ssh_search_pending_removal_resumes_after_registry_missing_for_one_boot(self):
+        path = self._owned_ssh_search()
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, \
+                patch.object(tasks, "revoke_node", side_effect=sqlite3.OperationalError("busy")):
+            with self.assertRaises(sqlite3.OperationalError):
+                hub.ssh_nodes.remove("sshbox")
+        self.assertTrue(json.loads(path.read_bytes())["nodes"][0]["pending_removal"])
+        saved = path.rename(self.root / "ssh-nodes.saved")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertIn("sshbox", hub._unowned_search_ids)
+        saved.rename(path)
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            self.assertFalse(json.loads(path.read_bytes())["nodes"])
+            for table in ("search_threads", "search_workspaces", "messages_index", "search_quarantine"):
+                self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
 
     def test_ssh_search_rechecks_ownership_on_same_boot_after_first_read_fails(self):
         path = self._owned_ssh_search()

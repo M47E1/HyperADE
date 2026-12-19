@@ -604,27 +604,36 @@ class Gateway(SetupOnboarding):
             ssh_nodes = getattr(self, "ssh_nodes", None)
             ssh_snapshot = ssh_nodes.snapshot_for_recovery() if ssh_nodes is not None else ({}, set(), set(), False)
         ssh_ids, search_owners, active_legacy, ssh_err = ssh_snapshot
-        retry = self._ssh_snapshot_incomplete and not ssh_err
-        self._ssh_snapshot_incomplete = ssh_err
+        # A missing SSH file leaves ownership unknown, without disabling ordinary Mesh cleanup.
+        complete = not ssh_err and search_owners is not None
+        retry = self._ssh_snapshot_incomplete and complete
+        self._ssh_snapshot_incomplete = not complete
         if ssh_err:
             ssh_ids, search_owners, active_legacy = {}, set(), set()
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             indexed = {row[0] for row in db.execute("""
                 SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
-            unowned = indexed - search_owners - {None, self.local_id}
+            unowned = indexed - (search_owners or set()) - {None, self.local_id}
             if ssh_err:
                 # A partial snapshot cannot disprove ownership. Protect in memory only.
                 quarantine = unowned - peer_ids
             else:
                 quarantine = unowned.intersection(ssh_ids)
-                if self._registry_authoritative:
+                if self._registry_authoritative or search_owners is None:
                     # An old Hub may already have removed the SSH entry. Don't adopt its leftover
                     # rows on first reuse, or interfere with normal generation-backed orphan cleanup.
                     quarantine.update(unowned - stored.keys())
                 quarantine.difference_update(peer_ids)
-                db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)",
-                               ((node,) for node in quarantine))
+            if complete:
+                search.quarantine_nodes(db, quarantine)
+                # Repair earlier false quarantines only with the original database-bound
+                # registration stamp. Neither a retired index nor a revoked generation can return.
+                db.executemany("""DELETE FROM search_quarantine WHERE node_id=?1
+                                  AND NOT EXISTS (SELECT 1 FROM ssh_search_retirements WHERE node_id=?1)
+                                  AND NOT EXISTS (SELECT 1 FROM revoked_generations
+                                                  WHERE node_id=?1 AND node_generation=?2)""",
+                               ((node, ssh_ids[node]) for node in search_owners - peer_ids))
             # Refresh the shared EventLog guard in place without dropping any durable quarantine.
             quarantine.update(row[0] for row in db.execute("SELECT node_id FROM search_quarantine"))
             self._unowned_search_ids.intersection_update(quarantine)
@@ -692,6 +701,10 @@ class Gateway(SetupOnboarding):
         gen = secrets.token_hex(16)
         if self.store is not None:
             with self.store.transaction() as db:
+                # Persist the guard before a new generation can make a pre-existing index
+                # look like Mesh property on the next boot.
+                if node_id in self._unowned_search_ids:
+                    search.quarantine_nodes(db, (node_id,))
                 db.execute("INSERT OR REPLACE INTO node_generations(node_id, generation) VALUES (?, ?)",
                            (node_id, gen))
         self._mesh_generations[node_id] = gen

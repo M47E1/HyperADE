@@ -81,6 +81,10 @@ def index_workspaces(db, node, adapter, workspaces, version=0):
                 _header(db, row["id"], row["title"], key[2], name, version)
 
 
+def quarantine_nodes(db, nodes):
+    db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)", ((node,) for node in nodes))
+
+
 def purge_nodes(db, nodes):
     for node in nodes:
         # Neither SSH removal nor Mesh cleanup owns a previous, untagged index.

@@ -665,7 +665,7 @@ class SshNodeManager:
     def snapshot_ownership(self):
         """Snapshot SSH generations and independently verified, generation-less search owners."""
         registrations, verified, _, error = self.snapshot_for_recovery()
-        return registrations, verified, error
+        return registrations, verified if verified is not None else set(), error
 
     def snapshot_for_recovery(self, *, registry=None):
         """An active legacy registration can reconnect, but cannot claim old search rows."""
@@ -698,7 +698,8 @@ class SshNodeManager:
                     elif owners[node_id] == stamp:
                         verified.add(node_id)
         except FileNotFoundError:
-            return registrations, set(), set(), self._load_error
+            # No file is normal for Mesh-only hubs, but is not a verified empty owner list.
+            return registrations, None, set(), self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
             return registrations, set(), set(), True
         return registrations, verified, active_legacy, invalid
@@ -761,6 +762,10 @@ class SshNodeManager:
                 # the SSH registry also drops the saved entry; it never grants index ownership.
                 link = self._links.get(node_id)
                 if link and link.saved and link.spec.get("pending_removal"):
+                    # An ID reused while the original registry was missing had only a memory
+                    # guard. Explicit removal now makes that isolation durable.
+                    if node_id in self.hub._unowned_search_ids:
+                        search.quarantine_nodes(db, (node_id,))
                     db.execute("""INSERT OR IGNORE INTO ssh_search_retirements(node_id)
                                   SELECT node_id FROM search_quarantine WHERE node_id=?""", (node_id,))
             inbox_service.discard_decision_handlers(self.hub, cancelled_room)
@@ -805,6 +810,7 @@ class SshNodeManager:
                         backfilled = True
             except FileNotFoundError:
                 self._reserved_failed_ids.clear()
+                self._search_owners.clear()
                 return
             except (OSError, KeyError, ValueError, TypeError, AdapterError, sqlite3.Error):
                 # A damaged/private registry must not prevent local Hub startup or free its IDs for reuse.
