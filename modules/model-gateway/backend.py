@@ -17,6 +17,7 @@ from urllib import error, parse, request
 _CONFIG_LIMIT = 64 << 10
 _REQUEST_LIMIT = 1 << 20  # Hub DEFAULT_MAX_JSON_BYTES
 _RESPONSE_LIMIT = 2 << 20
+_DEFAULT_TIMEOUT_S = 30
 _DEFAULTS = {"enabled": False, "active_channel": "", "channels": [], "revision": 0}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -37,12 +38,16 @@ def _unique(pairs):
     return obj
 
 
+def _no_constant(_):
+    raise ValueError
+
+
 def _encode(value):
     return json.dumps(value, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _object(raw):
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_no_constant)
     if not isinstance(value, dict):
         raise ValueError
     return value
@@ -158,7 +163,7 @@ def _read_response(response, deadline):
 
 def _send(channel, resource, payload):
     url = channel["base_url"] + "/" + resource
-    timeout = channel["timeout_s"]
+    timeout = _safe_timeout(channel.get("timeout_s"))
     deadline = monotonic() + timeout
     opener = request.build_opener(request.ProxyHandler({}), _NoRedirect(), _PinnedHTTPS(_resolve(url)))
     headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
@@ -179,7 +184,14 @@ def _timeout(value):
     return value
 
 
-def _channel(row, previous, timeout):
+def _safe_timeout(value, fallback=_DEFAULT_TIMEOUT_S):
+    try:
+        return _timeout(value)
+    except ValueError:
+        return fallback
+
+
+def _channel(row, previous, timeout, *, strict_timeout=True):
     if not isinstance(row, dict) or row.keys() - {"id", "base_url", "api_key", "timeout_s", "model_map"}:
         raise ValueError
     name = row.get("id")
@@ -201,22 +213,23 @@ def _channel(row, previous, timeout):
     if (not isinstance(key, str) or not re.fullmatch(r"[!-~]{0,1024}", key)
             or '"' in key or "\\" in key):
         raise ValueError
+    value = row.get("timeout_s", old.get("timeout_s", timeout))
     return {"id": name, "base_url": url, "model_map": aliases, "api_key": key,
-            "timeout_s": _timeout(row.get("timeout_s", old.get("timeout_s", timeout)))}
+            "timeout_s": _timeout(value) if strict_timeout else _safe_timeout(value, timeout)}
 
 
 def _contains_key(raw, channels):
     return any(ch["api_key"] and ch["api_key"].encode() in raw for ch in channels)
 
 
-def _merge(old, patch, timeout, initial=""):
+def _merge(old, patch, timeout, initial="", *, strict_timeout=True):
     if "revision" in patch or patch.keys() - _DEFAULTS.keys() or type(patch.get("enabled", False)) is not bool:
         raise ValueError
     cfg = {**old, **patch}
     if not isinstance(cfg["channels"], list) or len(cfg["channels"]) > 16:
         raise ValueError
     previous = {ch["id"]: ch for ch in old["channels"]}
-    channels = [_channel(row, previous, timeout) for row in cfg["channels"]]
+    channels = [_channel(row, previous, timeout, strict_timeout=strict_timeout) for row in cfg["channels"]]
     names = {ch["id"] for ch in channels}
     if len(names) != len(channels):
         raise ValueError
@@ -287,7 +300,7 @@ def _load(ctx):
     revision = saved.pop("revision", 0)
     if type(revision) is not int or not 0 <= revision < 2**53:
         raise ValueError
-    cfg = _merge(_DEFAULTS, saved, 30)
+    cfg = _merge(_DEFAULTS, saved, _DEFAULT_TIMEOUT_S, strict_timeout=False)
     cfg["revision"] = revision
     return cfg
 
@@ -380,7 +393,7 @@ def register_hub(ctx):
             try:
                 host = ctx.get_config()
                 blocked = host.get("enabled", True) is not True
-                timeout = _timeout(host.get("timeout_s", 30))
+                timeout = _safe_timeout(host.get("timeout_s", _DEFAULT_TIMEOUT_S))
                 cfg = _load(ctx)
             except (OSError, ValueError, RecursionError):
                 return 503, {"error": "configuration_unavailable"}

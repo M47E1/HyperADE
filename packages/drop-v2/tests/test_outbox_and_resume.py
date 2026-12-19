@@ -9,12 +9,13 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_drop import CHUNK_SIZE, DropError, DropSessionStore
+from hyperade_drop import CHUNK_SIZE, DropError, DropSessionStore, outbox
 from hyperade_drop.fs import Directory
 from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import BUFFER_SIZE, TEMP_PREFIX
@@ -46,6 +47,17 @@ class OutboxTests(DropCase):
 
     def open_box(self):
         return Outbox(self.folder, self.drop, sensitive_segment=lambda n: n.endswith(".key"), clock=self.clock)
+
+    @contextmanager
+    def _controlled_download(self, path, sid, byte_range):
+        # Allow concurrent writes to the fixture even on Windows, and inject faults below the wrapper.
+        with path.open("rb", buffering=0) as stream:
+            source = Mock(wraps=stream)
+            with patch.object(Directory, "open_read", return_value=nullcontext(source)):
+                status, _, data = self.box.download(sid, byte_range)
+            with data.stack:
+                self.assertEqual(status, 200 if byte_range is None else 206)
+                yield data, source
 
     def test_explicit_grant_reload_expiry_and_no_delete_of_inbox(self):
         path = self.drop / "memo.txt"
@@ -98,9 +110,14 @@ class OutboxTests(DropCase):
         stamp = path.stat()
         os.utime(other, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        self.box.download(sid, "bytes=0-1")[2].stack.close()
+        self.assertIn(sid, self.box._verified)
         shutil.copy2(other, path)
         self.assertTrue(os.path.samestat(stamp, path.stat()))
         self.assertEqual(stamp.st_mtime_ns, path.stat().st_mtime_ns)
+        for value in ("bytes=0-1", None):
+            self.rejected(404, self.box.download, sid, value)
+            self.assertNotIn(sid, self.box._verified)
         box = self.open_box()
         for value in (None, "bytes=0-1"):
             self.rejected(404, box.download, sid, value)
@@ -172,6 +189,255 @@ class OutboxTests(DropCase):
             raise
         self.rejected(403, self.box.share, {"source": "outbox", "name": "alias"})
 
+    def test_ranges_verify_once_per_outbox_and_revoke_rechecks(self):
+        path = self.folder / "data.bin"
+        raw = b"abcdefgh"
+        path.write_bytes(raw)
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        with patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint:
+            for value, expected in (("bytes=1-3", raw[1:4]), ("bytes=-2", raw[-2:]), ("bytes=0-0", raw[:1])):
+                status, _, data = self.box.download(sid, value)
+                with data.stack:
+                    body = io.BytesIO()
+                    data.write_to(body.write)
+                    self.assertEqual((status, body.getvalue()), (206, expected))
+            fingerprint.assert_called_once()
+            self.open_box().download(sid)[2].stack.close()
+            self.assertEqual(fingerprint.call_count, 2)
+            self.assertTrue(self.box.revoke(sid)["file_removed"])
+            self.assertEqual(fingerprint.call_count, 3)
+            self.assertNotIn(sid, self.box._verified)
+
+    def test_remote_read_failure_evicts_first_range_and_full_download(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abcdef")
+        for value in ("bytes=1-3", None):
+            for fault in ("error", "eof"):
+                with self.subTest(value=value, fault=fault):
+                    sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+                    with self._controlled_download(path, sid, value) as (data, source):
+                        self.assertEqual(data.stream.read(0), b"")
+                        self.assertIn(sid, self.box._verified)
+                        # Remote framing reads before calling data.verify().
+                        if fault == "error":
+                            source.read.side_effect = OSError("read failed")
+                            with self.assertRaisesRegex(OSError, "read failed"):
+                                data.stream.read(data.length)
+                        else:
+                            source.seek(0, os.SEEK_END)
+                            self.assertEqual(data.stream.read(data.length), b"")
+                        self.assertNotIn(sid, self.box._verified)
+
+    def test_full_download_refreshes_cache_and_stale_stream_failure_spares_new_entry(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abc")
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        with (self._controlled_download(path, sid, "bytes=0-1") as (old, source),
+              patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint):
+            previous = self.box._verified[sid]
+            self.box.download(sid)[2].stack.close()
+            fingerprint.assert_called_once()
+            current = self.box._verified[sid]
+            self.assertIsNot(previous, current)
+            source.seek(0, os.SEEK_END)
+            self.assertEqual(old.stream.read(1), b"")
+            self.assertIs(self.box._verified[sid], current)
+            with self.assertRaisesRegex(OSError, "Incomplete download"):
+                old.write_to(self.fail)
+            self.assertIs(self.box._verified[sid], current)
+
+    def test_expiry_evicts_cached_grant_on_access_and_remote_verify(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abc")
+        for action in ("download", "verify", "items", "revoke"):
+            with self.subTest(action=action):
+                sid = self.box.share(dict(source="outbox", name=path.name, ttl_seconds=1))["share_id"]
+                self.box.download(sid, "bytes=0-1")[2].stack.close()
+                self.assertIn(sid, self.box._verified)
+                if action == "verify":
+                    _, _, data = self.box.download(sid, "bytes=0-1")
+                    with data.stack:
+                        self.assertEqual(data.stream.read(1), b"a")
+                        self.now += 1
+                        with self.assertRaises(OSError):
+                            data.verify()
+                else:
+                    self.now += 1
+                    if action == "items":
+                        self.assertEqual(self.box.items(), [])
+                    else:
+                        self.rejected(404, getattr(self.box, action), sid)
+                self.assertNotIn(sid, self.box._verified)
+
+    def test_verified_block_size_and_digest_table_are_bounded(self):
+        self.assertEqual(outbox._block_size(1024 * BUFFER_SIZE), BUFFER_SIZE)
+        self.assertEqual(outbox._block_size(1024 * BUFFER_SIZE + 1), 2 * BUFFER_SIZE)
+        self.assertEqual(outbox._block_size(100 << 30), 4 << 20)
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abcdef")
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        with patch.object(outbox, "MAX_FILE", 5):
+            _, _, data = self.box.download(sid, "bytes=1-2")
+            with data.stack:
+                self.assertEqual(data.stream.read(data.length), b"bc")
+            self.assertNotIn(sid, self.box._verified)
+
+    def test_cached_range_delivers_only_the_bytes_verified_before_rewrite(self):
+        path = self.folder / "data.bin"
+        raw = b"a" * (5 * BUFFER_SIZE)
+        path.write_bytes(raw)
+        info = path.stat()
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        self.box.download(sid, "bytes=0-1")[2].stack.close()
+        with self._controlled_download(path, sid, "bytes=0-") as (data, source):
+            with path.open("r+b") as writer:
+                writer.write(b"b" * len(raw))
+            os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            self.assertTrue(os.path.samestat(info, path.stat()))
+            self.assertEqual(path.stat().st_mtime_ns, info.st_mtime_ns)
+            self.assertEqual(data.stream.read(7), raw[:7])
+            rest = bytearray(BUFFER_SIZE - 7)
+            self.assertEqual(data.stream.readinto(rest), len(rest))
+            self.assertEqual(rest, raw[7:BUFFER_SIZE])
+            source.read.assert_called_once_with(BUFFER_SIZE)
+            source.readinto.assert_not_called()
+            self.assertIn(sid, self.box._verified)
+            with self.assertRaisesRegex(OSError, "Shared file changed"):
+                data.stream.read(1)
+            self.assertEqual(source.read.call_count, 2)
+            self.assertNotIn(sid, self.box._verified)
+
+    def test_cached_stream_bounds_and_short_reads(self):
+        path = self.folder / "data.bin"
+        raw = bytes(range(6)) * BUFFER_SIZE
+        path.write_bytes(raw)
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        self.box.download(sid, "bytes=0-1")[2].stack.close()
+        _, _, data = self.box.download(sid, f"bytes=7-{5 * BUFFER_SIZE - 1}")
+        buf = bytearray(3)
+        with data.stack:
+            self.assertEqual(data.stream.read(BUFFER_SIZE), raw[7:BUFFER_SIZE + 7])
+            self.assertEqual(data.stream.readinto(buf), 3)
+            self.assertEqual(buf, raw[BUFFER_SIZE + 7:BUFFER_SIZE + 10])
+            self.assertEqual(data.stream.read(), raw[BUFFER_SIZE + 10:5 * BUFFER_SIZE])
+            self.assertEqual(data.stream.read(), b"")
+            self.assertEqual(data.stream.readinto(buf), 0)
+        for method, arg, remaining in (("read", 3, 1), ("readinto", buf, 0)):
+            with self.subTest(method=method):
+                self.box.download(sid, "bytes=0-1")[2].stack.close()
+                with self._controlled_download(path, sid, "bytes=0-") as (data, source):
+                    self.assertEqual(data.stream.read(BUFFER_SIZE), raw[:BUFFER_SIZE])
+                    source.seek(-remaining, os.SEEK_END)
+                    with self.assertRaisesRegex(OSError, "Incomplete download"):
+                        getattr(data.stream, method)(arg)
+                self.assertNotIn(sid, self.box._verified)
+
+    def test_unavailable_change_stamp_disables_cache(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abc")
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        self.box.download(sid, "bytes=0-1")[2].stack.close()
+        if os.name == "nt":
+            with path.open("rb") as stream:
+                # A successful call with a zero ChangeTime is not a usable stamp either.
+                for result in (False, True):
+                    with patch.object(outbox, "_basic_info", return_value=result):
+                        self.assertIsNone(outbox._handle_stamp(stream))
+        with (patch.object(outbox, "_handle_stamp", return_value=None),
+              patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint):
+            for _ in range(2):
+                self.box.download(sid, "bytes=1-2")[2].stack.close()
+                self.assertNotIn(sid, self.box._verified)
+            self.assertEqual(fingerprint.call_count, 2)
+
+    def test_cached_ranges_check_covered_blocks_even_when_stamps_collide(self):
+        path = self.folder / "data.bin"
+        raw = bytes(range(6)) * BUFFER_SIZE
+        for blocks, remote in ((4, False), (5, False), (5, True)):
+            with self.subTest(blocks=blocks, remote=remote):
+                path.write_bytes(raw)
+                info = path.stat()
+                sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+                # Model a coarse filesystem clock on every platform, keeping the real file reads.
+                with (patch.object(outbox, "_handle_stamp", return_value=(1,)),
+                      patch.object(outbox, "_identity", return_value=self.box._grants[sid]["identity"]),
+                      patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint):
+                    self.box.download(sid, "bytes=1-2")[2].stack.close()
+                    pos = (blocks - 1) * BUFFER_SIZE
+                    with path.open("r+b") as stream:
+                        stream.seek(pos)
+                        stream.write(b"x")
+                    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    start = 0 if remote else 7
+                    value = f"bytes={start}-{pos + 2}"
+                    if blocks == 4:
+                        self.rejected(404, self.box.download, sid, value)
+                    else:
+                        status, _, data = self.box.download(sid, value)
+                        self.assertEqual(status, 206)
+                        output = io.BytesIO()
+                        with data.stack, self.assertRaisesRegex(OSError, "Shared file changed"):
+                            if remote:
+                                # FrameCipher.encode reads and verifies directly, without write_to.
+                                for offset in range(0, data.length, BUFFER_SIZE):
+                                    block = data.stream.read(min(BUFFER_SIZE, data.length - offset))
+                                    data.verify()
+                                    output.write(block)
+                            else:
+                                data.write_to(output.write)
+                        self.assertEqual(output.getvalue(), raw[start:pos])
+                    self.assertNotIn(sid, self.box._verified)
+                    fingerprint.assert_called_once()
+
+    def test_unsatisfiable_range_checks_identity_without_hashing_or_reading(self):
+        path = self.folder / "data.bin"
+        path.write_bytes(b"abcd")
+        sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+        open_read = Directory.open_read
+
+        @contextmanager
+        def tracked(folder, name):
+            with open_read(folder, name) as stream:
+                spy = Mock(wraps=stream)
+                yield spy
+                spy.read.assert_not_called()
+                spy.readinto.assert_not_called()
+
+        with (patch.object(Directory, "open_read", tracked),
+              patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint):
+            status, headers, data = self.box.download(sid, "bytes=4-")
+            with data.stack:
+                self.assertEqual((status, headers["Content-Range"], data.length), (416, "bytes */4", 0))
+                data.write_to(self.fail)
+            self.assertNotIn(sid, self.box._verified)
+            path.rename(self.folder / "old")
+            self.rejected(404, self.box.download, sid, "bytes=4-")
+            path.write_bytes(b"wxyz")
+            self.rejected(404, self.box.download, sid, "bytes=4-")
+            fingerprint.assert_not_called()
+
+    def test_cached_range_rechecks_metadata_content_and_replacement(self):
+        for change in ("mtime", "content", "replacement"):
+            with self.subTest(change=change):
+                path = self.folder / change
+                path.write_bytes(b"public")
+                sid = self.box.share(dict(source="outbox", name=path.name))["share_id"]
+                self.box.download(sid, "bytes=1-2")[2].stack.close()
+                info = path.stat()
+                if change == "mtime":
+                    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 2_000_000_000))
+                elif change == "content":
+                    path.write_bytes(b"changed")
+                else:
+                    new = self.folder / "new"
+                    new.write_bytes(b"secret")
+                    os.utime(new, ns=(info.st_atime_ns, info.st_mtime_ns))
+                    new.replace(path)
+                with patch.object(outbox, "_fingerprint", wraps=outbox._fingerprint) as fingerprint:
+                    self.rejected(404, self.box.download, sid, "bytes=1-2")
+                    fingerprint.assert_called_once()
+                self.assertNotIn(sid, self.box._verified)
+
     def test_single_range_bounds_and_change_during_read(self):
         path = self.folder / "data.bin"
         raw = bytes(range(256)) * 600
@@ -199,6 +465,7 @@ class OutboxTests(DropCase):
 
         with data.stack, self.assertRaises(OSError):
             data.write_to(mutate)
+        self.assertNotIn(sid, self.box._verified)
         self.assertEqual(path.read_bytes(), b"changed")
         self.assertEqual(sizes, [BUFFER_SIZE])
 

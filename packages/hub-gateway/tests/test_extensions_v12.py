@@ -26,7 +26,7 @@ from hyperade_loopback_auth.fs import private_directory, read_private, write_pri
 from hyperade_node_agent import NodeApp
 from hyperade_ops_dx.ext_cli import ExtCliError, list_extensions, safe_extract
 from hyperade_protocol import (
-    CONFIG_FIELD_TYPES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
+    CONFIG_FIELD_TYPES, DEFAULT_MAX_JSON_BYTES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     encode_json, validate_extension_manifest,
 )
 
@@ -547,6 +547,67 @@ def register_hub(ctx):
         modules = Path(__file__).resolve().parents[3] / "modules"
         self.start(modules / "quota-panel", modules / "bot-bridge")
         self._assert_official_grants()
+
+    def test_model_gateway_invalid_host_timeout_does_not_block_settings(self):
+        self.start(Path(__file__).resolve().parents[3] / "modules" / "model-gateway")
+        path = self.data / "ext-data" / "model-gateway" / "config.json"
+        base = "/api/ext/model-gateway/"
+        channel = {"id": "main", "base_url": "https://one.example.test/v1"}
+        for value in (0, 61, -5, "bad", True, None):
+            with self.subTest(value=value):
+                raw = encode_json({"timeout_s": value})
+                write_private(path, raw)
+                self.assertEqual(self.api("GET", base + "config")["default_timeout_s"], 30)
+                saved = self.api("POST", base + "config", {"channels": [channel]})
+                self.assertEqual(saved["default_timeout_s"], 30)
+                self.assertEqual(saved["channels"][0]["timeout_s"], 30)
+                active = self.api("POST", base + "active", {"active_channel": "main"})
+                self.assertEqual(active["default_timeout_s"], 30)
+                self.assertEqual(active["active_channel"], "main")
+                body = {"channels": [dict(channel, timeout_s=value)]}
+                self.assertEqual(self.api("POST", base + "config", body, 400), {"error": "invalid_config"})
+                self.assertEqual(path.read_bytes(), raw)
+        for raw in (b'{"enabled":"bad"}', b'{"timeout_s":', b'{"timeout_s":NaN}'):
+            write_private(path, raw)
+            for method, body in (("GET", None), ("POST", {"channels": [channel]})):
+                self.assertEqual(self.api(method, base + "config", body, 503), {"error": "configuration_unavailable"})
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_model_gateway_persisted_timeout_can_be_repaired(self):
+        self.start(Path(__file__).resolve().parents[3] / "modules" / "model-gateway")
+        ctx = self.hub.extensions._contexts["model-gateway"]
+        path = "/api/ext/model-gateway/config"
+        channel = {"id": "main", "base_url": "https://one.example.test/v1"}
+        for value in (61, "bad", True, None):
+            with self.subTest(value=value):
+                raw = encode_json({"channels": [dict(channel, timeout_s=value)], "revision": 7})
+                ctx.write_private("channels.json", raw)
+                self.assertEqual(self.api("GET", path)["channels"][0]["timeout_s"], 30)
+                self.assertEqual(ctx.read_private("channels.json"), raw)
+                repair = {"channels": [{"id": "main", "timeout_s": 15}], "expected_revision": 7}
+                self.assertEqual(self.api("POST", path, repair)["revision"], 8)
+                self.assertEqual(json.loads(ctx.read_private("channels.json"))["channels"][0]["timeout_s"], 15)
+                ctx.write_private("channels.json", raw)
+                active = self.api("POST", "/api/ext/model-gateway/active", {"active_channel": "main"})
+                self.assertEqual(active["active_channel"], "main")
+                self.assertEqual(active["channels"][0]["timeout_s"], 30)
+        for bad in ({"revision": -1, "channels": [channel]}, {"channels": [channel, channel]},
+                    {"channels": [dict(channel, base_url="invalid")]}):
+            ctx.write_private("channels.json", encode_json(bad))
+            self.assertEqual(self.api("GET", path, status=503), {"error": "configuration_unavailable"})
+
+    def test_model_gateway_rejects_nonstandard_json_constants_without_overwrite(self):
+        self.start(Path(__file__).resolve().parents[3] / "modules" / "model-gateway")
+        ctx = self.hub.extensions._contexts["model-gateway"]
+        path = "/api/ext/model-gateway/config"
+        for constant in (b"NaN", b"Infinity", b"-Infinity"):
+            with self.subTest(constant=constant):
+                raw = (b'{"channels":[{"id":"main","base_url":"https://one.example.test/v1",'
+                       b'"timeout_s":' + constant + b'}],"revision":1}')
+                ctx.write_private("channels.json", raw)
+                for method, body in (("GET", None), ("POST", {"channels": []})):
+                    self.assertEqual(self.api(method, path, body, 503), {"error": "configuration_unavailable"})
+                    self.assertEqual(ctx.read_private("channels.json"), raw)
 
     def test_official_archive_grants_require_exact_tree_and_separate_trust(self):
         repo = Path(__file__).resolve().parents[3]
@@ -1169,13 +1230,32 @@ def register_hub(ctx):
         self.assertEqual(close_lock_states, [False])
         self.assertTrue(active_node.closed.is_set())
 
+    def test_state_fingerprint_size_boundary_and_io_errors(self):
+        store = ExtensionStateStore(self.data)
+        self.assertEqual(store.fingerprint(), "missing")
+        raw = b"x" * DEFAULT_MAX_JSON_BYTES
+        write_private(store.path, raw)
+        self.assertEqual(store.fingerprint(), hashlib.sha256(raw).hexdigest())
+        write_private(store.path, raw + b"x")
+        invalid = store.fingerprint()
+        self.assertTrue(invalid.startswith("invalid:"))
+        self.assertEqual(store.fingerprint(), invalid)
+        write_private(store.path, raw + b"xx")
+        self.assertNotEqual(store.fingerprint(), invalid)
+        for error in (PermissionError(), OSError()):
+            with (patch.object(hub_extensions, "read_private", side_effect=error),
+                  self.assertRaises(type(error)) as raised):
+                store.fingerprint()
+            self.assertIs(raised.exception, error)
+
     def test_corrupt_state_disables_extensions_without_overwrite(self):
         ext = fixture(self.root, "example", target="both", backend=BACKEND)
         bare = fixture(self.root, "bare", target="both")
         fixture(self.managed, "managed", target="both")
         path = self.data / "extensions.state.json"
-        for raw in (b'{"secret":', b'[]', b'\xff', b'{"example":{"enabled":true}}'):
-            with self.subTest(raw=raw), self.assertLogs(hub_extensions.__name__, "WARNING") as log:
+        oversized = b"x" * (DEFAULT_MAX_JSON_BYTES + 1024)
+        for raw in (b'{"secret":', b'[]', b'\xff', b'{"example":{"enabled":true}}', oversized):
+            with self.subTest(size=len(raw)), self.assertLogs(hub_extensions.__name__, "WARNING") as log:
                 write_private(path, raw)
                 node = create_local_node(self.data, adapters={})
                 with closing(Gateway(data_dir=self.data, ext_dirs=(ext, bare), local_node=node)) as hub:
@@ -1190,9 +1270,10 @@ def register_hub(ctx):
                     self.assertNotIn(str(self.data), str(cli_err.exception))
                     with self.assertRaises(ValueError):
                         hub.toggle_extension("example", {"enabled": False})
-                self.assertIn("extensions.state.json", log.output[0])
-                self.assertNotIn(str(self.data), log.output[0])
-                self.assertNotIn("secret", log.output[0])
+                warnings = "\n".join(log.output)
+                self.assertGreaterEqual(warnings.count("Invalid extensions.state.json"), 2)
+                self.assertNotIn(str(self.data), warnings)
+                self.assertNotIn("secret", warnings)
                 self.assertEqual(path.read_bytes(), raw)
 
     def test_implicit_cli_forbids_unhashable_and_carries_pins_across_initial_retry(self):

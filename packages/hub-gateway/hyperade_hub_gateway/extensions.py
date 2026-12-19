@@ -451,7 +451,15 @@ class ExtensionStateStore:
     def fingerprint(self):
         try:
             self.path.lstat()
-            raw = read_private(self.path, max_bytes=DEFAULT_MAX_JSON_BYTES)
+            try:
+                raw = read_private(self.path, max_bytes=DEFAULT_MAX_JSON_BYTES)
+            except ValueError:
+                # An oversized state still needs a stable drift check for the disabled snapshot.
+                info = self.path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or getattr(info, "st_file_attributes", 0) & 0x400):
+                    raise PermissionError("Unsafe extension state file") from None
+                return f"invalid:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
         except FileNotFoundError:
             return "missing"
         return sha256(raw).hexdigest()
@@ -565,7 +573,12 @@ class ExtensionStateStore:
             key = field["key"]
             source = secrets if field["type"] == "secret" else normal
             if key in source:
-                values[key] = validate_config_value(field, source[key])
+                try:
+                    values[key] = validate_config_value(field, source[key])
+                except ValueError:
+                    if manifest.get("id") != "model-gateway" or key != "timeout_s" or "default" not in field:
+                        raise
+                    values[key] = field["default"]
             elif "default" in field:
                 values[key] = field["default"]
         return values

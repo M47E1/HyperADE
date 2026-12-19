@@ -2,10 +2,12 @@
 export const CHUNK_SIZE = 8 * 2 ** 20;
 export const MAX_CHUNK = 16 * 2 ** 20;
 export const MAX_FILE = 100 * 2 ** 30;
+export const RESUME_FINGERPRINT_BYTES = 64 * 1024;
 export const HEADER_SESSION = "X-HyperADE-Drop-Session";
 export const HEADER_OFFSET = "X-HyperADE-Drop-Offset";
 
 const SESSION = /^[0-9a-f]{32}$/;
+const validSha256 = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const NODE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const TEMP_PREFIX = ".hyperade-drop-";
 const DEVICE = /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$)$/i;
@@ -110,7 +112,10 @@ export type UploadOptions = {
   fetcher?: typeof fetch;
   maxRetries?: number;
   resumeSessionId?: string;
+  resumePrefixSha256?: string;
 };
+
+const sessionFingerprints = new Map<string, { name: string; size: number; prefixSha256: string }>();
 
 class DropRequestError extends Error {
   readonly status: number;
@@ -123,16 +128,82 @@ class DropRequestError extends Error {
 
 class DropNetworkError extends Error {}
 
+export class DropCommitUnknownError extends Error {
+  readonly code = "DROP_COMMIT_UNKNOWN";
+  readonly indeterminate = true;
+}
+
 const transient = (error: unknown) => error instanceof DropNetworkError ||
   (error instanceof DropRequestError && ([408, 409, 425, 429].includes(error.status) || error.status >= 500));
+
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+// SHA-256 in block-aligned slices: Web Crypto's one-shot digest would buffer the entire prefix.
+async function sha256Prefix(file: File, length: number, signal?: AbortSignal) {
+  const state = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const w = new Uint32Array(64);
+  function block(data: DataView, offset: number) {
+    for (let i = 0; i < 16; i++) w[i] = data.getUint32(offset + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const x = w[i - 15], y = w[i - 2];
+      const s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >>> 3);
+      const s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >>> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    let [a, b, c, d, e, f, g, h] = state;
+    for (let i = 0; i < 64; i++) {
+      const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const t1 = h + s1 + ((e & f) ^ (~e & g)) + SHA256_K[i] + w[i];
+      const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+    state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+  }
+
+  const sliceSize = 1 << 20;
+  const tail = new Uint8Array(length % 64 < 56 ? 64 : 128);
+  for (let pos = 0; pos < length; pos += sliceSize) {
+    signal?.throwIfAborted();
+    const end = Math.min(pos + sliceSize, length);
+    const buffer = await file.slice(pos, end).arrayBuffer();
+    signal?.throwIfAborted();
+    if (buffer.byteLength !== end - pos) throw new Error("Local file changed while verifying drop content");
+    const data = new DataView(buffer);
+    let offset = 0;
+    for (; offset + 64 <= data.byteLength; offset += 64) block(data, offset);
+    if (offset < data.byteLength) tail.set(new Uint8Array(buffer, offset));
+  }
+  tail[length % 64] = 0x80;
+  const padded = new DataView(tail.buffer);
+  padded.setBigUint64(tail.length - 8, BigInt(length) * 8n);
+  for (let i = 0; i < tail.length; i += 64) block(padded, i);
+  return Array.from(state, word => word.toString(16).padStart(8, "0")).join("");
+}
 
 export async function uploadFileInChunks(file: File, options: UploadOptions): Promise<DropReceipt> {
   if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_FILE) {
     throw new RangeError("Drop size is outside the supported range");
   }
-  const { signal, onProgress, maxRetries = 3, resumeSessionId } = options;
+  const { signal, onProgress, maxRetries = 3, resumeSessionId, resumePrefixSha256 } = options;
   if (!Number.isSafeInteger(maxRetries) || maxRetries < 0 ||
-      (resumeSessionId !== undefined && !SESSION.test(resumeSessionId))) {
+      (resumeSessionId !== undefined && !SESSION.test(resumeSessionId)) ||
+      (resumePrefixSha256 !== undefined && !validSha256(resumePrefixSha256))) {
     throw new RangeError("Invalid drop retry options");
   }
   const request = options.fetcher ?? fetch;
@@ -140,6 +211,8 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
   const expectedName = cleanDropName(file.name);
   if (!expectedName) throw new Error("Invalid drop filename");
   let session = resumeSessionId;
+  const saved = session ? sessionFingerprints.get(session) : undefined;
+  let prefixSha256 = session ? saved?.prefixSha256 ?? resumePrefixSha256 : undefined;
   let ownsSession = false, retries = 0;
   async function retry(error: unknown) {
     if (signal?.aborted || !transient(error) || retries >= maxRetries) throw error;
@@ -170,7 +243,7 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
         value.chunk_size <= 0 || value.chunk_size > MAX_CHUNK) {
       throw new Error("Invalid drop session response");
     }
-    return { node: value.node_id, name: value.name, chunk: value.chunk_size };
+    return { session, node: value.node_id, name: value.name, chunk: value.chunk_size };
   }
 
   async function status() {
@@ -180,11 +253,12 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
         const meta = info(value);
         if (!record(value) || value.ok !== true || typeof value.busy !== "boolean" ||
             typeof value.received !== "number" || !Number.isSafeInteger(value.received) ||
-            value.received < 0 || value.received > file.size) {
+            value.received < 0 || value.received > file.size ||
+            (value.prefix_sha256 !== undefined && !validSha256(value.prefix_sha256))) {
           throw new Error("Invalid drop status response");
         }
         if (value.busy) throw new DropRequestError(409, "status");
-        return { ...meta, offset: value.received };
+        return { ...meta, offset: value.received, prefixSha256: value.prefix_sha256 };
       } catch (error) {
         await retry(error);
       }
@@ -193,12 +267,18 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
 
   try {
     let meta: ReturnType<typeof info>, offset = 0;
+    let committedPrefix: string | undefined;
     if (session) {
       const resumed = await status();
       if (resumed.name !== expectedName) throw new Error("Drop session belongs to another filename");
+      if (saved && (saved.name !== expectedName || saved.size !== file.size ||
+          (resumePrefixSha256 !== undefined && resumePrefixSha256 !== saved.prefixSha256))) {
+        throw new Error("Drop session content does not match local file");
+      }
+      if (!prefixSha256) throw new Error("Drop resume requires a verified content fingerprint");
+      committedPrefix = resumed.prefixSha256;
       meta = resumed;
       offset = resumed.offset;
-      ownsSession = true;
     } else {
       const init = await send("init", JSON.stringify({ name: file.name, size: file.size }), json, signal);
       if (record(init) && typeof init.session_id === "string" && SESSION.test(init.session_id)) {
@@ -208,16 +288,42 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
       meta = info(init);
       if (meta.name !== expectedName) throw new Error("Invalid receiver-sanitized filename");
     }
+    // The local sample is independent of the committed offset, including when no bytes arrived.
+    const sampleSize = Math.min(file.size, RESUME_FINGERPRINT_BYTES);
+    const actual = await sha256Prefix(file, sampleSize, signal);
+    if (prefixSha256 && prefixSha256 !== actual) throw new Error("Drop session content does not match local file");
+    if (committedPrefix) {
+      const committed = offset === sampleSize ? actual : await sha256Prefix(file, offset, signal);
+      if (committed !== committedPrefix) throw new Error("Drop session content does not match local file");
+    }
+    prefixSha256 = actual;
+    sessionFingerprints.set(meta.session, { name: expectedName, size: file.size, prefixSha256 });
+    if (sessionFingerprints.size > 256) sessionFingerprints.delete(sessionFingerprints.keys().next().value!);
+    ownsSession = true;
     onProgress?.(offset, file.size);
 
-    async function recover(error: unknown) {
+    function changedSession(): never {
+      sessionFingerprints.delete(meta.session);
+      throw new Error("Drop session changed during upload");
+    }
+
+    async function recover(error: unknown, expectedMaxOffset: number) {
+      const conflict = error instanceof DropRequestError && error.status === 409;
+      if (conflict) ownsSession = false;
       await retry(error);
+      // Do not cancel a session while its ownership is in doubt.
+      ownsSession = false;
       const current = await status();
       if (current.node !== meta.node || current.name !== meta.name || current.chunk !== meta.chunk ||
-          current.offset < offset) {
-        throw new Error("Drop session changed during upload");
+          current.offset < offset || current.offset > expectedMaxOffset) changedSession();
+      if (current.prefixSha256 !== undefined) {
+        if (current.prefixSha256 !== await sha256Prefix(file, current.offset, signal)) changedSession();
+      } else if (current.offset > offset && (conflict || current.offset !== expectedMaxOffset)) {
+        // Chunks commit atomically. A rejected or partial write cannot explain this progress.
+        changedSession();
       }
       if (current.offset > offset) retries = 0;
+      ownsSession = true;
       offset = current.offset;
     }
 
@@ -226,7 +332,7 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
       try {
         const result = await send("chunk", file.slice(offset, next), {
           "Content-Type": "application/octet-stream",
-          [HEADER_SESSION]: session!,
+          [HEADER_SESSION]: meta.session,
           [HEADER_OFFSET]: String(offset),
         }, signal);
         if (!record(result) || result.ok !== true || result.session_id !== session ||
@@ -236,7 +342,7 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
         offset = next;
         retries = 0;
       } catch (error) {
-        await recover(error);
+        await recover(error, next);
       }
       onProgress?.(offset, file.size);
     }
@@ -247,28 +353,37 @@ export async function uploadFileInChunks(file: File, options: UploadOptions): Pr
         if (!validDropReceipt(receipt) || receipt.size !== file.size || receipt.node_id !== meta.node) {
           throw new Error("Invalid drop receipt");
         }
+        sessionFingerprints.delete(meta.session);
         return receipt;
       } catch (error) {
         try {
-          await recover(error);
+          await recover(error, file.size);
         } catch (recovery) {
           // A lost finish reply may mean the commit succeeded; status cannot prove it.
-          if (transient(error) && recovery instanceof DropRequestError && recovery.status === 404) throw error;
+          if (transient(error) && recovery instanceof DropRequestError && recovery.status === 404) {
+            sessionFingerprints.delete(meta.session);
+            throw new DropCommitUnknownError("Drop finish outcome is unknown; session no longer exists", { cause: error });
+          }
           throw recovery;
         }
       }
     }
   } catch (error) {
+    if (error instanceof DropCommitUnknownError) throw error;
     if (!signal?.aborted && transient(error)) {
-      if (session) {
+      if (session && prefixSha256) {
         const interrupted = new Error("Drop interrupted; the session may be resumed", { cause: error });
-        Object.defineProperty(interrupted, "resumeSessionId", { value: session });
+        Object.defineProperties(interrupted, {
+          resumeSessionId: { value: session },
+          resumePrefixSha256: { value: prefixSha256 },
+        });
         throw interrupted;
       }
       throw error;
     }
-    if (session && (ownsSession || signal?.aborted)) {
+    if (session && ownsSession) {
       // Abort only the upload; send cleanup on a separate, bounded request.
+      sessionFingerprints.delete(session);
       const cleanup = new AbortController();
       const timer = setTimeout(() => cleanup.abort(), 5_000);
       try {
