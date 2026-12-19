@@ -1,0 +1,768 @@
+#!/usr/bin/env node
+// Node 22+. Example: node scripts/verify/e2e_cdp.mjs --out-dir dist/smoke --only s2,s3
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const win = process.platform === 'win32';
+const { values: args } = parseArgs({ options: {
+  'web-dist': { type: 'string', default: join(root, 'packages/web-ui/dist') },
+  python: { type: 'string', default: win ? 'python' : 'python3' },
+  'out-dir': { type: 'string', default: join(root, 'dist/verify') },
+  only: { type: 'string' }, concurrency: { type: 'string', default: '2' },
+  headed: { type: 'boolean' }, timeout: { type: 'string', default: '30000' },
+  'capture-commander-hero': { type: 'string' }, help: { type: 'boolean' },
+} });
+const timeout = Number(args.timeout);
+const concurrency = Number(args.concurrency);
+const dist = resolve(args['web-dist']);
+const out = resolve(args['out-dir']);
+const hero = args['capture-commander-hero'];
+const cancelled = new AbortController();
+const { signal } = cancelled;
+const safe = value => String(value).replace(/[a-f0-9]{32,}/gi, '<redacted>').replaceAll(root, '<repo>/').slice(0, 500);
+
+function findBrowsers() {
+  const env = process.env;
+  const program = env.ProgramFiles || 'C:\\Program Files';
+  const x86 = env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+  const installations = (folders, name) => folders.filter(Boolean).map(dir => join(dir, name));
+  const paths = [
+    env.HYPERADE_E2E_BROWSER,
+    ...installations([program, x86, env.LOCALAPPDATA], 'Google/Chrome/Application/chrome.exe'),
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/opt/google/chrome/chrome',
+    '/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium',
+    ...installations([x86, program, env.LOCALAPPDATA], 'Microsoft/Edge/Application/msedge.exe'),
+    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    '/usr/bin/microsoft-edge', '/usr/bin/microsoft-edge-stable', '/opt/microsoft/msedge/msedge',
+  ];
+  const found = paths.filter(path => path && existsSync(path)).map(path => resolve(path));
+  assert(found.length, 'No Chrome/Edge found; set HYPERADE_E2E_BROWSER');
+  return [...new Set(found)];
+}
+
+// The CLI's --demo disables local setup, Inbox, Rooms, Second Look, extensions and terminals.
+// Use the same GatewayServer and real embedded NodeApp, but supply only in-memory demo agents.
+// The two other external boundaries are the remote catalog download and OS shell.
+const HUB = String.raw`
+import argparse, json, sys, threading
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+from unittest.mock import Mock
+
+p = argparse.ArgumentParser()
+p.add_argument("root", type=Path)
+p.add_argument("--data-dir", type=Path, required=True)
+p.add_argument("--web-dist", required=True)
+p.add_argument("--port", type=int, required=True)
+p.add_argument("--isolated-token", action="store_true", required=True)
+p.add_argument("--catalog", action="store_true")
+args = p.parse_args()
+sys.path.insert(0, str(args.root / "scripts"))
+from hyperade import add_package_paths
+add_package_paths()
+from hyperade_hub_gateway import onboarding
+from hyperade_hub_gateway.demo import DemoNode
+from hyperade_hub_gateway.gateway import Gateway
+from hyperade_hub_gateway.local import create_local_node
+from hyperade_hub_gateway.remote import PREFIX, reply
+from hyperade_hub_gateway.server import GatewayServer
+from hyperade_node_agent import terminal
+from hyperade_ops_dx import ext_cli
+from hyperade_ops_dx.launcher import mint_loopback_ticket
+
+if args.catalog:
+    from build_modules import build_modules
+    blob = json.dumps(build_modules(args.root / "modules", check=True)).encode()
+    ext_cli.fetch_catalog = partial(ext_cli.fetch_catalog, fetch=lambda url, limit: blob)
+onboarding.running_wsl_distros = lambda: []
+data = args.data_dir
+workspace = data / "sample-project"
+workspace.mkdir(parents=True, exist_ok=True)
+local = create_local_node(data, adapters={})
+local.app.setup_state = lambda: dict(diagnostics=[], custom_acp=[], adapter_paths={})
+local.app.terminals.resolve = {"sample-project": workspace}.__getitem__
+
+def shell(*args):
+    backend = Mock()
+    backend.read.side_effect = [b"Sample project ready\r\n", b""]
+    backend.terminate.return_value = 0
+    return backend
+
+terminal._spawn = shell
+demo = DemoNode(local.node_id, "Workstation", lambda event: hub._publish(event, demo=False))
+for adapter in demo.adapters.values():
+    adapter.workspaces["sample-project"]["path"] = str(workspace)
+original_health = local.app.health
+def health():
+    result = original_health()
+    result["capabilities"]["agents"] = True
+    result["adapters"] = {key: dict(id=key, online=True, capabilities=a.capabilities)
+                          for key, a in demo.adapters.items()}
+    return result
+
+def request(method, target, headers, body, **kwargs):
+    path = target.partition("?")[0]
+    if path.startswith(PREFIX + "/agents/") or path.startswith(PREFIX + "/artifacts/"):
+        if method == "GET" and path.endswith("/checkpoints"):
+            return reply([])
+        return demo.request(method, target, headers, body)
+    return local.app.request(method, target, headers, body, **kwargs)
+
+local.app.health = health
+local.request = request
+with closing(Gateway(data_dir=data, web_dist=args.web_dist, local_node=local)) as hub:
+    if not args.port:
+        hub.theme_store.preferences({"locale": "en", "start_tab": "topology"})
+    with GatewayServer(("127.0.0.1", args.port), hub, isolated_token=args.isolated_token) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Production peer proof and POST /api/browser/ticket on one pinned connection.
+            ticket = mint_loopback_ticket("127.0.0.1", server.server_port, server.token, expected_demo=False)
+            print(json.dumps(dict(port=server.server_port, ticket=ticket)), flush=True)
+            sys.stdin.buffer.read(1)
+        finally:
+            server.shutdown()
+            thread.join()
+`;
+
+// Join a non-inheritable kill-on-close job before starting the Hub or spawning Chrome.
+// Even a crashing browser parent cannot orphan renderer processes.
+const WINDOWS_JOB = String.raw`
+import ctypes as c, subprocess, sys
+from ctypes import wintypes as w
+k = c.WinDLL("kernel32", use_last_error=True)
+k.CreateJobObjectW.restype = w.HANDLE
+job = w.HANDLE(k.CreateJobObjectW(None, None))
+# JOBOBJECT_EXTENDED_LIMIT_INFORMATION, LimitFlags at offset 16.
+info = c.create_string_buffer(144 if c.sizeof(w.HANDLE) == 8 else 112)
+w.DWORD.from_buffer(info, 16).value = 0x2000
+if not job or not k.SetInformationJobObject(job, 9, info, c.sizeof(info)):
+    raise c.WinError(c.get_last_error())
+if not k.AssignProcessToJobObject(job, w.HANDLE(-1)):
+    raise c.WinError(c.get_last_error())
+`;
+const pythonFlags = ['-I', '-B', '-S', '-X', 'utf8', '-u', '-c'];
+
+function environment(dir) {
+  const keep = ['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)',
+    'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'LANG'];
+  const env = Object.fromEntries(keep.filter(k => process.env[k]).map(k => [k, process.env[k]]));
+  for (const key of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TEMP', 'TMP',
+    'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) env[key] = dir;
+  return env;
+}
+
+function launch(ctx, kind, command, flags) {
+  signal.throwIfAborted();
+  if (win && kind === 'browser') {
+    flags = [...pythonFlags, WINDOWS_JOB + 'sys.exit(subprocess.call(sys.argv[1:]))', command, ...flags];
+    command = args.python;
+  }
+  const child = spawn(command, flags, {
+    cwd: ctx.dir, env: environment(ctx.dir), detached: !win, windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const proc = { child, kind, output: '', error: '' };
+  child.stdout.setEncoding('utf8').on('data', v => { proc.output += v; });
+  child.stderr.setEncoding('utf8').on('data', v => { proc.error = (proc.error + v).slice(-1500); });
+  child.on('error', err => { proc.error = err.message; });
+  proc.done = new Promise(done => child.once('close', code => { proc.closed = true; done(code); }));
+  ctx.children.add(proc);
+  return proc;
+}
+
+async function stop(ctx, proc) {
+  const { child, kind } = proc;
+  if (kind === 'hub' && !proc.closed) child.stdin.end();
+  if (kind === 'hub' && !proc.closed) await Promise.race([proc.done, sleep(3000, null, { ref: false })]);
+  if (child.pid && !win) {
+    try { process.kill(-child.pid, 'SIGKILL'); }
+    catch (e) { if (e.code !== 'ESRCH') throw e; }
+  } else if (child.pid && !proc.closed) {
+    child.kill('SIGKILL'); // Closing the Windows supervisor's handle kills the whole browser job.
+  }
+  const code = await Promise.race([proc.done, sleep(5000, 'timeout', { ref: false })]);
+  assert.notEqual(code, 'timeout', kind + ' failed to exit');
+  ctx.children.delete(proc);
+  if (kind === 'hub') assert.equal(code, 0, 'Hub exit: ' + safe(proc.error));
+}
+
+async function until(ctx, label, probe, limit = timeout) {
+  const end = Date.now() + limit;
+  do {
+    signal.throwIfAborted();
+    for (const p of ctx.children) {
+      if (p.closed) throw Error(p.kind + ' exited: ' + safe(p.error));
+    }
+    if (ctx.errors.length) throw Error(ctx.errors[0]);
+    const result = await probe();
+    if (result) return result;
+    await sleep(75, undefined, { signal });
+  } while (Date.now() < end);
+  throw Error('Timeout: ' + label);
+}
+
+async function startHub(ctx, port = 0) {
+  const script = win ? WINDOWS_JOB + HUB : HUB;
+  ctx.hub = launch(ctx, 'hub', args.python, [...pythonFlags, script, root, '--data-dir', join(ctx.dir, 'data'),
+    '--web-dist', dist, '--port', String(port), '--isolated-token', ...(ctx.name.startsWith('s5-') ? ['--catalog'] : [])]);
+  await until(ctx, 'waiting for Hub browser ticket', () => ctx.hub.output.includes('\n'));
+  const ready = JSON.parse(ctx.hub.output);
+  ctx.hub.output = '';
+  assert(ready.port > 0 && (!port || port === ready.port) && /^[0-9a-f]{64}$/.test(ready.ticket), 'Bad Hub handshake');
+  ctx.port = ready.port;
+  ctx.origin = 'http://127.0.0.1:' + ctx.port;
+  return ctx.origin + '/?ticket=' + ready.ticket;
+}
+
+async function startBrowser(ctx, browsers) {
+  for (const [index, browser] of browsers.entries()) {
+    const profile = join(ctx.dir, 'browser-' + index);
+    const proc = launch(ctx, 'browser', browser, [...(args.headed ? [] : ['--headless=new']),
+      '--user-data-dir=' + profile, '--remote-debugging-port=0', '--remote-debugging-address=127.0.0.1',
+      '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking',
+      '--disable-sync', '--disable-component-update', '--disable-breakpad', '--no-proxy-server',
+      '--disable-default-apps', '--password-store=basic', '--lang=en-US', 'about:blank']);
+    let port;
+    try {
+      const last = index + 1 === browsers.length;
+      port = await until(ctx, 'DevToolsActivePort', async () => {
+        try { return Number((await readFile(join(profile, 'DevToolsActivePort'), 'utf8')).split('\n')[0]); }
+        catch (e) { if (e.code !== 'ENOENT') throw e; }
+      }, last ? timeout : Math.min(8000, timeout));
+    } catch (error) {
+      if (signal.aborted || index + 1 === browsers.length || (!proc.closed && error.message !== 'Timeout: DevToolsActivePort')) throw error;
+      await stop(ctx, proc);
+      const note = basename(browser) + ': ' + safe(error.message) + '; trying ' + basename(browsers[index + 1]);
+      ctx.notes.push(note);
+      console.warn('WARN ' + ctx.name + ' ' + note);
+      continue;
+    }
+    ctx.browser = basename(browser);
+    return discoverTab(ctx, port);
+  }
+}
+
+async function discoverTab(ctx, port) {
+  const endpoint = 'http://127.0.0.1:' + port;
+  const target = await until(ctx, 'blank browser tab', async () => {
+    const response = await fetch(endpoint + '/json/list', { signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]) });
+    assert(response.ok, 'DevTools discovery failed');
+    return (await response.json()).find(t => t.type === 'page' && t.url === 'about:blank');
+  });
+  assert(target.webSocketDebuggerUrl.startsWith('ws://127.0.0.1:' + port + '/devtools/page/'));
+  return target.webSocketDebuggerUrl;
+}
+
+function observe(ctx, method, p) {
+  const { requestId: id, response, entry } = p;
+  const fail = reason => ctx.errors.push(safe(reason));
+  const path = url => url?.startsWith(ctx.origin + '/') ? new URL(url).pathname : '<other>';
+  if (method === 'Page.frameNavigated' && !p.frame.parentId) ctx.documents++;
+  if (method === 'Runtime.exceptionThrown') {
+    fail('Uncaught: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text));
+  }
+  if (method === 'Runtime.consoleAPICalled' && p.type === 'error') {
+    fail('console.error: ' + p.args.map(arg => arg.description || arg.value).join(' '));
+  }
+  if (method === 'Network.requestWillBeSent') {
+    const route = path(p.request.url);
+    ctx.requests.set(id, { route, method: p.request.method });
+    if (ctx.probe && route === ctx.probe && p.request.method === 'POST' && !ctx.probeId) ctx.probeId = id;
+  }
+  if (method === 'Network.responseReceived') {
+    const route = path(response.url);
+    if (response.status >= 400) {
+      if (response.status === 403 && id === ctx.probeId && route === ctx.probe && !ctx.blocked) {
+        ctx.blocked = true;
+        ctx.expected.push('403 ' + route);
+      } else fail('HTTP ' + response.status + ' ' + route);
+    }
+    if (route === '/api/events' && response.status === 200 && response.mimeType === 'text/event-stream') ctx.streams++;
+  }
+  if (method === 'Network.loadingFailed' || (method === 'Log.entryAdded' && entry.level === 'error')) {
+    const request = ctx.requests.get(id ?? entry?.networkRequestId);
+    const route = request?.route ?? path(entry?.url);
+    const message = p.errorText ?? entry.text;
+    const network = !entry || entry.source === 'network';
+    if (entry && network && ctx.probeId && entry.networkRequestId === ctx.probeId && /\b403\b/.test(message)) return;
+    if (network && ctx.down && request?.method === 'GET' && ['/api/events', '/api/mesh/state'].includes(route) &&
+        /net::ERR_(CONNECTION_(?:REFUSED|CLOSED|RESET|ABORTED)|EMPTY_RESPONSE|INCOMPLETE_CHUNKED_ENCODING|FAILED)\b/.test(message)) {
+      ctx.expected.push(route + ': ' + safe(message));
+      return;
+    }
+    fail(method + ' ' + route + ': ' + message);
+  }
+}
+
+async function connect(ctx, endpoint) {
+  const socket = ctx.socket = new WebSocket(endpoint);
+  const abort = () => socket.close();
+  signal.addEventListener('abort', abort, { once: true });
+  const pending = new Map();
+  let seq = 0;
+  socket.onmessage = event => {
+    const { id, method, params, result, error } = JSON.parse(event.data);
+    if (!id) return observe(ctx, method, params);
+    const command = pending.get(id);
+    if (!command) return;
+    if (error) command.reject(Error(command.method + ': ' + error.message));
+    else command.resolve(result);
+  };
+  socket.onclose = () => {
+    signal.removeEventListener('abort', abort);
+    for (const cmd of pending.values()) cmd.reject(Error('DevTools disconnected: ' + cmd.method));
+    if (!ctx.closing) ctx.errors.push('DevTools connection closed');
+  };
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(Error('DevTools connection timed out')), timeout);
+    socket.onopen = () => { clearTimeout(timer); resolve(); };
+    socket.onerror = () => { clearTimeout(timer); reject(Error('DevTools connection failed')); };
+  });
+  const call = ctx.call = (method, params = {}) => {
+    signal.throwIfAborted();
+    const id = ++seq;
+    let timer;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject, method });
+      timer = setTimeout(() => reject(Error('CDP timeout: ' + method)), timeout);
+      socket.send(JSON.stringify({ id, method, params }));
+    }).finally(() => { clearTimeout(timer); pending.delete(id); });
+  };
+  for (const domain of ['Runtime', 'Log', 'Network', 'Page']) await call(domain + '.enable');
+  await call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+  await call('Emulation.setLocaleOverride', { locale: 'en-US' });
+  ctx.eval = async (fn, ...args) => {
+    const { result, exceptionDetails } = await call('Runtime.evaluate', {
+      expression: '(' + fn + ')(...' + JSON.stringify(args) + ')', returnByValue: true, awaitPromise: true,
+    });
+    if (exceptionDetails) throw Error('Evaluation: ' + (exceptionDetails.exception?.description || exceptionDetails.text));
+    return result.value;
+  };
+  ctx.wait = (fn, ...values) => until(ctx, fn.name + ' ' + values.join(' '), () => ctx.eval(fn, ...values));
+  ctx.see = (selector, text = '') => ctx.wait(visible, selector, text);
+  ctx.click = async (selector, text = '') => {
+    const point = await ctx.wait(clickable, selector, text);
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await call('Input.dispatchMouseEvent', { type, ...point, button: 'left', clickCount: 1 });
+    }
+  };
+  ctx.fill = async (selector, text) => {
+    await ctx.click(selector);
+    assert(await ctx.eval(s => document.activeElement.matches(s) && document.activeElement.value === '', selector),
+      'Expected empty focused control: ' + selector);
+    await call('Input.insertText', { text });
+    await ctx.wait(function entered(s, t) { return document.querySelector(s)?.value === t; }, selector, text);
+  };
+  ctx.select = async (selector, value) => {
+    await ctx.wait(function choose(s, v) {
+      const select = document.querySelector(s);
+      if (!select || select.matches(':disabled') || ![...select.options].some(o => o.value === v && !o.disabled)) return false;
+      select.value = v;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }, selector, value);
+  };
+  ctx.api = async (route, body = null, status = 200) => {
+    const res = await ctx.eval(async (url, payload) => {
+      const response = await fetch(url, { redirect: 'error', cache: 'no-store', ...(payload === null ? {} : {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+      }) });
+      return { status: response.status, data: await response.json() };
+    }, route, body);
+    assert.equal(res.status, status, route + ': HTTP ' + res.status);
+    return res.data;
+  };
+  ctx.shot = async (filename = ctx.name + '.png', dir = out) => {
+    await ctx.eval(async () => {
+      await document.fonts.ready;
+      await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    });
+    const { data } = await call('Page.captureScreenshot', { format: 'png', fromSurface: true });
+    const png = Buffer.from(data, 'base64');
+    assert.equal(png.readUInt32BE(0), 0x89504e47);
+    assert.equal(png.readUInt32BE(16), ctx.width * ctx.scale, 'PNG width');
+    assert.equal(png.readUInt32BE(20), ctx.height * ctx.scale, 'PNG height');
+    await writeFile(join(dir, filename), png);
+    ctx.screenshots.push(filename);
+  };
+}
+
+function visible(selector, text) {
+  return [...document.querySelectorAll(selector)].some(el =>
+    el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && el.textContent.includes(text));
+}
+
+function clickable(selector, text) {
+  for (const el of document.querySelectorAll(selector)) {
+    if (el.matches(':disabled') || !el.textContent.includes(text) ||
+        !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+    el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+    if (el.contains(document.elementFromPoint(x, y))) return { x, y };
+  }
+}
+
+function gone(selector) { return !document.querySelector(selector); }
+
+async function viewport(c, width, height, scale = 1, mobile = false) {
+  Object.assign(c, { width, height, scale });
+  await c.call('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: scale, mobile });
+}
+
+async function ready(c) {
+  await c.see('.statusline', 'SSE');
+  await c.see('.topology-page .view-deck');
+  assert(c.streams, 'Expected authenticated SSE');
+  const mesh = await c.api('/api/mesh/state');
+  assert(mesh.local_setup && !mesh.demo_mode && mesh.nodes[0].adapters.some(a => a.id === 'codex'),
+    'Expected an isolated local Codex agent');
+}
+
+async function chat(c) {
+  await c.click('nav button[aria-label="Commander"]');
+  await c.click('.cmd-row', 'Prepare release notes');
+  await c.see('.cmd-row[aria-current="true"]', 'Prepare release notes');
+  await c.see('.cmd-chat-title', 'Codex');
+  await c.see('.cmd-turns [data-role="assistant"]', 'I drafted a checklist.');
+}
+
+async function send(c, text) {
+  await c.fill('.cmd-chat .cmd-input-wrap textarea', text);
+  await c.click('.cmd-chat .compose-actions button[type=submit]');
+  await c.see('.cmd-turns [data-role="user"]', text);
+}
+
+async function onboarding(c) {
+  await c.see('dialog .onboarding h3', 'Check local agents');
+  await c.see('.onboarding-agents', 'Codex');
+  await c.click('.onboarding button[aria-label="Switch to Chinese"]');
+  await c.see('html[lang="zh-CN"] .onboarding h3', '确认本机 Agent');
+  await c.see('dialog .dialog-heading', '欢迎使用 HyperADE');
+  await c.click('.onboarding button[aria-label="切换到英文"]');
+  await c.see('html[lang="en"] .onboarding h3', 'Check local agents');
+  for (const title of ['Add compute or pair computers', 'Desktop integration']) {
+    await c.click('.onboarding footer button.primary', 'Next');
+    await c.see('.onboarding h3', title);
+  }
+  await c.click('.onboarding footer button.primary', 'Finish');
+  await c.wait(gone, '.onboarding');
+  assert(await c.eval(() => localStorage.getItem('hyperade-onboarded-v1') === '1'));
+  await viewport(c, 390, 844, 2, true);
+  await c.see('.app.is-mobile .mobile-topology');
+  const check = async () => {
+    const metrics = await c.eval(() => [innerWidth, innerHeight, document.documentElement.scrollWidth,
+      document.documentElement.clientWidth]);
+    assert.deepEqual(metrics.slice(0, 2), [390, 844]);
+    assert(metrics[2] <= metrics[3] + 1, 'Horizontal overflow: ' + metrics.join(', '));
+  };
+  await check();
+  await c.shot();
+  await c.click('.mobile-tabs button.is-center-cmd');
+  await c.click('.cmd-row', 'Prepare release notes');
+  await c.see('.cmd-chat [data-role="assistant"]', 'I drafted a checklist.');
+  await c.click('.cmd-input-wrap textarea');
+  assert(await c.eval(() => document.activeElement.matches('.cmd-input-wrap textarea')));
+  await check();
+}
+
+async function diff(c) {
+  await chat(c);
+  await send(c, 'Review the release checklist.');
+  await c.see('.cmd-turns [data-role="assistant"]', 'Demo preview is ready.');
+  await c.click('.conversation-header .war-mini-btn[aria-pressed]');
+  await c.see('dialog[open] .diff-file', 'app.py');
+  await c.see('dialog .diff-cell[data-kind=delete] code', "status = 'draft'");
+  await c.see('dialog .diff-cell[data-kind=add] code', "status = 'ready'");
+  await c.shot();
+  await c.click('dialog .dialog-heading button');
+  await c.wait(gone, '.diff-review');
+  await c.click('.cmd-turns [data-role="assistant"] .war-mini-btn', 'Second Look');
+  await c.see('dialog[open] .dialog-heading', 'Second Look');
+  await c.fill('dialog textarea[maxlength="1000"]', 'Review the status transition');
+  await c.click('dialog .cmd-handoff-flags input:checked');
+  await c.see('dialog .cmd-handoff-flags input:not(:checked)');
+  await c.click('dialog .dialog-heading button');
+  await c.wait(gone, 'dialog[open]');
+  await c.see('.cmd-chat .cmd-input-wrap textarea');
+}
+
+async function approvals(c) {
+  const external = '/api/approvals/external';
+  const normal = await c.api(external, {
+    title: 'Check release notes', summary: 'Review the staged changes once.', risk_level: 'low',
+  }, 201);
+  await c.click('button.shell-inbox');
+  await c.see('dialog .inbox-card:not(.inbox-card-filtered)', normal.title);
+  await c.click('.inbox-actions button.primary', 'Accept');
+  await c.wait(gone, '.inbox-card');
+  assert.equal((await c.api(external + '/' + normal.id)).status, 'approved');
+  const sample = 'sk-live-' + 'testonly'.repeat(3);
+  const filtered = await c.api(external, { title: 'Check input', summary: 'Use ' + sample, risk_level: 'high' }, 201);
+  const inbox = await c.api('/api/inbox?status=pending');
+  const item = inbox.items.find(row => row.request_id === filtered.id);
+  assert(filtered.filtered && item?.filtered && !JSON.stringify([filtered, inbox]).includes(sample), 'Expected redaction');
+  const actions = '.inbox-card-filtered .inbox-actions button';
+  await c.see(actions + '.primary:disabled', 'Accept');
+  await c.see(actions + ':enabled', 'Decline');
+  assert(!await c.eval(t => document.body.innerText.includes(t), sample), 'Unredacted sensitive sample');
+  c.probe = '/api/inbox/' + item.id + '/resolve';
+  const denied = await c.api(c.probe, { decision: 'accept' }, 403);
+  assert.equal(denied.error, 'filtered_decision_blocked');
+  assert(c.blocked, '403 not observed by CDP');
+  c.probe = null;
+  assert.equal((await c.api(external + '/' + filtered.id)).status, 'pending');
+  await c.shot();
+  await c.click(actions, 'Decline');
+  await c.wait(gone, '.inbox-card');
+  assert.equal((await c.api(external + '/' + filtered.id)).status, 'denied');
+  assert.equal((await c.api('/api/inbox')).pending_count, 0);
+}
+
+async function persistence(c) {
+  const title = 'Release review', name = 'Review reminders';
+  const form = 'dialog form.room-ui ';
+  const create = form + '.primary[type=submit]';
+  await c.click('nav button[aria-label="Rooms"]');
+  await c.see('.room-layout .room-list');
+  await c.click('.room-layout aside > button.primary');
+  await c.fill(form + 'input[required][maxlength="200"]', title);
+  await c.click(form + 'button', 'Add seat');
+  const seat = form + '.room-tile select:has(option[value=';
+  for (const value of ['local', 'codex', 'sample-project']) await c.select(seat + value + '])', value);
+  await c.click(create);
+  await c.see('.room-layout header h2', title);
+  const [room] = (await c.api('/api/rooms?status=active')).rooms;
+  assert.equal(room.title, title);
+  await c.click('nav button[aria-label="Automations"]');
+  await c.click('.room-ui header button.primary');
+  await c.fill(form + 'input[required]:not([type=number])', name);
+  await c.select(form + 'select:has(option[value=room])', 'room');
+  await c.fill(form + 'textarea[spellcheck=false]', JSON.stringify({ room_id: room.id }));
+  await c.fill(form + 'textarea:not([spellcheck])', 'Summarize the open review tasks.');
+  await c.click(create);
+  const toggle = '.room-ui article input[role=switch]';
+  await c.see('.room-ui article h2', name);
+  await c.click(toggle + ':not(:checked)');
+  await c.see(toggle + ':checked:enabled');
+  const rule = async () => {
+    const { automations } = await c.api('/api/automations');
+    assert.equal(automations.length, 1);
+    const [item] = automations;
+    assert(item.enabled && item.name === name && item.target.room_id === room.id);
+    return item.id;
+  };
+  const id = await rule();
+  const before = c.documents;
+  await c.call('Page.reload', { ignoreCache: true });
+  await until(c, 'new main document', () => c.documents > before);
+  await c.see('.room-ui article h2', name);
+  assert(await c.eval(() => performance.getEntriesByType('navigation')[0].type === 'reload'));
+  await c.see(toggle + ':checked:enabled');
+  assert.equal(await rule(), id);
+  await c.click('nav button[aria-label="Rooms"]');
+  await c.see('.room-choice[aria-current=true]', title);
+  await c.see('.room-layout header h2', title);
+  const restored = await c.api('/api/rooms/' + room.id);
+  assert.equal(restored.room.title, title);
+  assert(restored.seats.some(s => s.adapter_id === 'codex' && s.workspace_id === 'sample-project'));
+  await c.shot();
+}
+
+async function surfaces(c) {
+  await chat(c);
+  await c.click('.conversation-header button[title="Local terminal"]');
+  await c.see('dialog.terminal-drawer[open] .terminal-screen', 'Sample project ready');
+  await c.see('.terminal-drawer header [role=status]', 'Exited · code 0');
+  await cleanSurface(c);
+  await c.shot(c.name + '-terminal.png');
+  await c.click('.terminal-drawer header button:last-child');
+  await c.wait(gone, '.terminal-drawer');
+  await c.click('nav button[aria-label="File Drop"]');
+  await c.see('.freight .log-empty', 'No matching records');
+  await c.see('.freight', 'DROP V2');
+  await cleanSurface(c);
+  await c.shot(c.name + '-drop.png');
+  await c.click('button.shell-settings[aria-label=Settings]');
+  await c.click('.settings-sidebar a[href="#settings/extensions"]');
+  await c.see('.ext-hub [role=tab][aria-selected=true]', 'Installed');
+  await c.see('.ext-hub [id$="-panel-installed"]', 'No external extensions loaded');
+  await cleanSurface(c);
+  await c.click('.ext-hub [role=tab]', 'Catalog');
+  await c.see('.ext-hub [role=tab][aria-selected=true]', 'Catalog');
+  await c.wait(function catalog() {
+    return document.querySelectorAll('.ext-hub [id$="-panel-catalog"] .ext-grid .ext-card').length === 11;
+  });
+  await c.shot();
+}
+
+async function cleanSurface(c) {
+  const selector = '.notice.danger,.cmd-live-err,.cmd-alert [role=alert],.terminal-notice';
+  assert(await c.eval(gone, selector), 'Unexpected frontend error notice');
+}
+
+async function recovery(c) {
+  const { port, streams, documents } = c;
+  c.down = true;
+  await stop(c, c.hub);
+  await c.see('.statusline', 'Reconnecting');
+  await c.see('.statusline', 'OFFLINE');
+  await c.shot(c.name + '-offline.png');
+  // BrowserSessions are process-local. Renew the cookie with a fresh one-use
+  // ticket before any retry can hit the new process with a stale session.
+  // No UI state writes, event injection, manual reconnect or document reload.
+  await c.call('Fetch.enable', { patterns: [{ urlPattern: c.origin + '/api/mesh/state*' }] });
+  const ticket = await startHub(c, port);
+  assert(await c.eval(async url => {
+    const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' });
+    return r.ok && r.redirected && r.url === location.origin + '/';
+  }, ticket), 'Session renewal failed');
+  c.down = false;
+  await c.call('Fetch.disable');
+  await until(c, 'automatic fresh SSE subscription', () => c.streams > streams);
+  await ready(c);
+  assert.equal(c.documents, documents, 'UI reloaded instead of recovering');
+  await c.wait(gone, '#main .notice.danger');
+  await c.shot();
+}
+
+async function commanderHero(c) {
+  await chat(c);
+  await send(c, 'Prepare the release summary and request approval before publishing.');
+  await c.see('.cmd-turns form.approval .primary:enabled');
+  for (const lang of ['en', 'zh-CN']) {
+    if (lang === 'zh-CN') await c.click('.top-right button[aria-label="Switch to Chinese"]');
+    await c.see('html[lang="' + lang + '"] nav [aria-current=page]', lang === 'en' ? 'Commander' : '总指挥');
+    for (const preset of ['light', 'dark']) {
+      await c.click('.theme-dot.' + preset);
+      await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
+      await c.see('.cmd-turns .approval button.primary:enabled');
+      await c.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
+      await c.shot('hero-commander-' + preset + (lang === 'en' ? '' : '.zh-CN') + '.png', resolve(hero));
+    }
+  }
+}
+
+const scenarios = {
+  's1-onboarding-i18n-mobile': onboarding,
+  's2-chat-diff-second-look': diff,
+  's3-inbox-approvals': approvals,
+  's4-room-automations-reload': persistence,
+  's5-terminal-drop-extensions': surfaces,
+  's6-disconnect-recovery': recovery,
+};
+
+async function run(name, test, browser) {
+  const started = Date.now();
+  const c = { name, children: new Set(), requests: new Map(), documents: 0, streams: 0,
+    screenshots: [], notes: [], errors: [], expected: [] };
+  const record = err => {
+    const message = safe(err.message);
+    if (!c.errors.includes(message)) c.errors.push(message);
+  };
+  try {
+    c.dir = await mkdtemp(join(await realpath(tmpdir()), 'hyperade-e2e-'));
+    await connect(c, await startBrowser(c, browser));
+    await viewport(c, test === diff ? 1152 : 1440, 900, test === commanderHero ? 2 : 1);
+    const url = await startHub(c);
+    const navigation = await c.call('Page.navigate', { url });
+    assert(!navigation.errorText, navigation.errorText);
+    await c.see('dialog[open] .onboarding');
+    assert(await c.eval(() => !location.search), 'One-use ticket still in URL');
+    await ready(c);
+    if (test !== onboarding) {
+      await c.click('.onboarding footer > button');
+      await c.wait(gone, '.onboarding');
+    }
+    await test(c);
+    await sleep(250, undefined, { signal });
+    await cleanSurface(c);
+    assert(c.screenshots.length, 'Missing screenshot');
+  } catch (err) {
+    record(err);
+    if (c.shot && !signal.aborted && c.socket.readyState === WebSocket.OPEN) {
+      try { await c.shot(name + '-failure.png'); }
+      catch (captureError) { record(captureError); }
+    }
+  } finally {
+    c.closing = true;
+    try { c.socket?.close(); }
+    catch (err) { record(err); }
+    for (const proc of c.children) {
+      try { await stop(c, proc); }
+      catch (err) { record(err); }
+    }
+    if (c.dir) {
+      try { await rm(c.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }); }
+      catch (err) { record(err); }
+    }
+  }
+  const status = c.errors.length ? 'FAIL' : 'PASS';
+  const ms = Date.now() - started;
+  console.log(status + ' ' + name + ' (' + ms + ' ms)' + (c.errors.length ? ': ' + c.errors.join('; ') : ''));
+  return { name, status, ms, browser: c.browser, screenshots: c.screenshots,
+    expected: c.expected, notes: c.notes, errors: c.errors };
+}
+
+async function main() {
+  if (args.help) {
+    console.log('node scripts/verify/e2e_cdp.mjs [--web-dist dir] [--python exe] [--out-dir dir] [--only s1,s2] ' +
+      '[--concurrency n] [--timeout ms] [--headed] [--capture-commander-hero dir]\n' + Object.keys(scenarios).join('\n'));
+    return;
+  }
+  const report = { results: [], status: 'FAIL' };
+  await mkdir(out, { recursive: true });
+  try {
+    assert(Number(process.versions.node.split('.')[0]) >= 22 && typeof WebSocket === 'function', 'Node 22+ required');
+    assert(Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 15, 'Concurrency must be 1..15');
+    assert(Number.isInteger(timeout) && timeout > 0 && timeout < 2 ** 31, 'Invalid timeout');
+    assert(!hero || args.only === undefined, 'Hero mode cannot be combined with --only');
+    const all = Object.keys(scenarios);
+    const selected = args.only === undefined ? all : [...new Set(args.only.split(',').map(value => {
+      const id = value.trim();
+      const name = all.find(key => key === id || key.split('-')[0] === id);
+      assert(name, 'Unknown scenario: ' + id);
+      return name;
+    }))];
+    assert(existsSync(join(dist, 'index.html')), 'Missing built Web UI: supply --web-dist (no automatic install)');
+    const browser = findBrowsers();
+    if (hero) await mkdir(hero, { recursive: true });
+    const queue = hero ? [['commander-hero', commanderHero]] : selected.map(key => [key, scenarios[key]]);
+    async function worker() {
+      while (queue.length && !signal.aborted) {
+        const [name, test] = queue.shift();
+        report.results.push(await run(name, test, browser));
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(queue.length, concurrency) }, worker));
+    signal.throwIfAborted();
+    report.results.sort((a, b) => a.name.localeCompare(b.name));
+    if (report.results.every(row => row.status === 'PASS')) report.status = 'PASS';
+  } catch (err) {
+    report.error = safe(err.message);
+    console.error(report.error);
+  }
+  await writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+  const passed = report.results.filter(r => r.status === 'PASS').length;
+  console.log(report.status + ': ' + passed + '/' + report.results.length + ' passed');
+  if (report.status !== 'PASS') process.exitCode ||= 1;
+}
+
+for (const [name, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(name, () => {
+    process.exitCode = code;
+    cancelled.abort(Error('Interrupted: ' + name));
+  });
+}
+await main();
