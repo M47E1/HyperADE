@@ -196,6 +196,11 @@ class EventHubTests(unittest.TestCase):
                 self.addCleanup(stream.close)
                 self.assertEqual([next(stream).seq for _ in expected], expected)
 
+    def test_stopped_turn_is_published_and_replayed(self):
+        hub = self.make_hub()
+        stopped = hub.publish("turn.stopped", {"turn_id": "t"}, thread_id="thread")
+        self.assertEqual(next(hub.stream()), stopped)
+
     def test_replay_batches_across_wrap_and_heartbeat_gap(self):
         hub = self.make_hub(capacity=180)
         for _ in range(100):

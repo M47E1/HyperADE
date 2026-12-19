@@ -4,7 +4,7 @@ import { pushTarget } from '../App';
 import { ApiError, errorText, watchEvents } from '../api';
 import { t } from '../i18n';
 import {
-  addSeat, archiveRoom, createRoom, createTask, deleteRoom, listMessages, listRooms, pageSize,
+  addSeat, archiveRoom, createRoom, createTask, deleteRoom, isPromptOnly, listMessages, listRooms, pageSize,
   pauseRoom, readRoom, removeSeat, resumeRoom, sendMessage, tiers, updateSeat,
   type MessagePage, type Room, type RoomDetail, type RoomFilter, type RoomMessage,
   type RoomSeat, type RoomSnapshot, type RoomTask, type Tier,
@@ -128,6 +128,8 @@ function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSe
     nickname: name, permission_tier: tier, status, worktree_branch: branch } = seat;
   const local = useStore(s => s.mesh?.local_setup === true && s.mesh.self?.id === node);
   const present = useStore(s => s.nodes.some(n => n.id === node && n.adapters.some(a => a.id === adapter)));
+  const checkout = seat.worktree_workspace_id;
+  const canDiff = present && typeof checkout === 'string' && !!checkout.trim() && checkout !== workspace;
   const hash = thread && '#commander?' + new URLSearchParams({ node, adapter, thread });
   const asleep = status === 'dormant';
   const change = (fields: Parameters<typeof updateSeat>[2]) =>
@@ -139,11 +141,14 @@ function SeatCard({ seat, snapshots, disabled, write }: Actions & { seat: RoomSe
       <span class="room-badge" data-state={status}>{t(`roomSeat_${status}`)}</span>
       <span class="room-badge" data-state={tier}>{t(`roomTier_${tier}`)}</span>
     </div>
+    {isPromptOnly(tier) && <p class="room-banner" role="status">{t('roomPromptOnlyWarning')}</p>}
     <small class="muted">{node} / {adapter} · {workspace}</small>
     <div class="row wrap">
       <code>{branch ?? t('roomNA')}</code>
-      {branch && <button disabled={!present} onClick={() => {
-        selectCommander({ node, adapter, thread: thread ?? '', workspace, intent: 'diff' });
+      {seat.worktree_task_id && <button disabled={!canDiff} onClick={() => {
+        if (!canDiff) return;
+        // Commander gives a thread's workspace precedence over the selected checkout.
+        selectCommander({ node, adapter, thread: '', workspace: checkout, intent: 'diff' });
         location.hash = '#commander';
       }}>{t('roomDiff')}</button>}
       {hash && present && pushTarget(hash) ? <a class="room-link" href={hash}>{t('roomCommander')}</a> :

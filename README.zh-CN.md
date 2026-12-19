@@ -92,7 +92,8 @@
 | v0.7.0 | PWA 与本机终端 | 安装 `hyperade[crypto]` 后，可在安全上下文中授权浏览器订阅 RFC 8291 Web Push。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
-| v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。[Room MCP](docs/architecture.md#room-mcp) 的 5 个 stdio 工具支持轻量互问和任务回写，限制提问次数并检测多跳循环等待。 |
+| v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。 |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | 5 个工具支持席位互问和任务回写，限制提问次数并检测多跳循环等待。当前需通过 `hyperade mcp --room-token-file <file>` 或 `HYPERADE_ROOM_TOKEN` 经 stdio 接入，尚未向第三方 CLI 子进程自动注入每轮令牌。 |
 | v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
 | v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
 | v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |

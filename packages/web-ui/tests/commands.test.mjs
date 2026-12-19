@@ -491,6 +491,30 @@ test('usage counts observed turns once, ignores redirects and excludes old or un
   });
 });
 
+test('turn.stopped closes only the matching turn, clears approvals and never records success', async ctx => {
+  const { getState, applyEvent, getListRevision, threadKey } = await loadState(ctx);
+  const key = threadKey(selection, selection.thread);
+  const live = () => getState().threads.get(key);
+  let seq = 0;
+  const emit = (type, fields) => applyEvent({
+    type, seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'current', ...fields },
+  }, false, selection, selection.thread, key);
+  emit('turn.started');
+  assert.equal([...getState().usage.values()][0].openThread, key);
+  emit('turn.approval_required', { request_id: 'pending' });
+  emit('turn.stopped', { turn_id: 'previous' });
+  assert.deepEqual([live().running, getState().pendingApprovals, live().revision], [true, 1, 0]);
+  emit('turn.stopped', { message: 'Stopped by user', text: 'partial' });
+  assert.deepEqual([live().running, getState().pendingApprovals, live().revision], [false, 0, 1]);
+  assert.equal(getListRevision(getState(), selection), 1);
+  assert.equal(live().error, 'Stopped by user');
+  assert.equal(live().messages[0].text, 'partial');
+  for (const row of getState().usage.values()) {
+    assert.equal(row.openThread, undefined);
+    assert.equal(row.outcome, undefined);
+  }
+});
+
 test('turn-less failures only finish in-flight turns; replays never clobber completed metrics', async ctx => {
   const { getState, applyEvent } = await loadState(ctx);
   const ts = new Date().toISOString();

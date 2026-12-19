@@ -7,7 +7,7 @@ from typing import Any, Iterator, Literal, Mapping, Protocol, TypedDict
 
 EVENT_TYPES = (
     "thread.updated", "turn.started", "turn.delta", "turn.approval_required",
-    "turn.artifact", "turn.completed", "turn.failed", "heartbeat",
+    "turn.artifact", "turn.completed", "turn.failed", "turn.stopped", "heartbeat",
     "turn.block", "turn.metrics", "turn.checkpoint", "drop.clip_added", "drop.outbox_updated",
 )
 CAPABILITY_KEYS = ("steer", "approvals", "media", "models", "workspaces")

@@ -49,15 +49,27 @@ test('DecisionInbox stays lazy, inert, free of left accent borders, and has no b
   assert.match(topbarSrc, /disabled=\{demo \|\| disabled\}/);
 });
 
+const mod = await import(await moduleUrl('views/DecisionInbox.tsx', {
+  'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'), 'preact/hooks': import.meta.resolve('preact/hooks'),
+  '../api': apiUrl, '../ui': 'data:text/javascript,export function Modal(p){return p;}export function Notice(p){return {type:"Notice",props:p};}',
+}, src => src.replace("import './decisionInbox.css';", '')));
+
+test('question IDs matching prototype keys require own string answers and survive JSON submission', () => {
+  const ids = ['constructor', 'toString', '__proto__'];
+  const item = { ...baseItem, kind: 'question', options: ids.map(id => ({ id })) };
+  const card = walk(mod.DecisionItemCard({ item, busy: false, answersById: {}, reason: '', freeAnswer: '' }));
+  assert.deepEqual(card.filter(n => n.type === 'input').map(n => n.props.value), ['', '', '', '']);
+  assert.equal(card.find(n => n.type === 'button').props.disabled, true);
+  const answers = Object.fromEntries(ids.map(id => [id, ' ' + id + ' ']));
+  assert.equal(mod.buildAnswerPayload(item, '', Object.create(answers)), undefined);
+  assert.equal(mod.buildAnswerPayload(item, '', { ...answers, constructor: 1 }), undefined);
+  const payload = mod.buildAnswerPayload(item, '', answers);
+  assert.equal(Object.getPrototypeOf(payload), Object.prototype);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload)), Object.fromEntries(ids.map(id => [id, { answers: [id] }])));
+});
+
 test('DecisionItemCard disables accept/answer for filtered items, hides allow_always, and maps answers', async () => {
   await i18n.setLocale('en');
-  const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
-  const hooks = import.meta.resolve('preact/hooks');
-  const uiStub = 'data:text/javascript,export function Modal(p){return p;}export function Notice(p){return {type:"Notice",props:p};}';
-  const mod = await import(await moduleUrl('views/DecisionInbox.tsx', {
-    ...jsx, 'preact/hooks': hooks, '../api': apiUrl, '../ui': uiStub,
-  }, src => src.replace("import './decisionInbox.css';", '')));
-
   // Filtered approval: Accept disabled, Decline/Cancel enabled, warning notice rendered.
   const submitted = [];
   const filteredTree = mod.DecisionItemCard({

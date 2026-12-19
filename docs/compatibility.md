@@ -25,7 +25,9 @@ v1 readers can consume.
   `hyperade_request_approval` and `hyperade_drop_send`. `hyperade_spawn_worker`
   requires `--allow-spawn`. The five optional seat-bound tools are **stdio only**:
   `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`,
-  `hyperade_room_read` and `hyperade_room_work`. No timeout or disconnect grants approval.
+  `hyperade_room_read` and `hyperade_room_work`. All five return JSON objects as
+  required by MCP `structuredContent`: `hyperade_room_peers` returns
+  `{"peers": [...]}` rather than a bare array. No timeout or disconnect grants approval.
 - **[Extension API v1](extension-agent-guide.md)**: existing `extension.json`
   manifests (`schema: 1`) must load without rewrites. Keep `id`, `name`, `version`,
   `target`, UI slots and configuration semantics. Preserve `register_hub(ctx)`
@@ -34,7 +36,7 @@ v1 readers can consume.
   (`usage_turns`, `status_counts`, `list_inbox`, `resolve_decision`) still require
   their grants. Private attributes are not an extension API.
 - **[SQLite](../packages/state-store/hyperade_state_store/db.py)**: migrations are
-  append-only from v1 (current baseline: v14). Never edit, reorder or remove a
+  append-only from v1 (current baseline: v15). Never edit, reorder or remove a
   published `_MIGRATIONS` tuple. Append a new migration, including for corrections.
   Upgrade in order; reject databases newer than the running Hub. No downgrade is implied.
 

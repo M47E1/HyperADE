@@ -18,6 +18,8 @@ export interface Room {
 
 export const tiers = ['read_only', 'plan', 'ask', 'auto_edit', 'full_access'] as const;
 export type Tier = typeof tiers[number];
+export const isPromptOnly = (tier?: Tier) => tier === 'read_only' || tier === 'plan';
+
 export interface SeatInput {
   node_id: string;
   adapter_id: string;
@@ -32,6 +34,7 @@ export interface RoomSeat extends Required<SeatInput> {
   status: 'idle' | 'busy' | 'waiting' | 'dormant' | 'removed';
   worktree_branch: string | null;
   worktree_task_id: string | null;
+  worktree_workspace_id?: string | null;
   thread_id: string | null;
   epoch: number;
   last_activity_at: number | null;
@@ -152,7 +155,7 @@ export interface AutomationRun {
   run_id: string;
   auto_id: string;
   status: 'running' | 'ok' | 'failed' | 'timeout';
-  worktree_task_id: string | null;
+  worktree_task_id?: string | null;
   dedupe_key: string | null;
   started_at: number;
   finished_at: number | null;

@@ -89,6 +89,13 @@ export function safeChoiceOptions(item: DecisionItem): DecisionChoiceOption[] {
       !['allow_always', 'allow_forever', 'always'].includes((entry as DecisionChoiceOption).kind ?? '')));
 }
 
+const emptyAnswers: Record<string, string> = Object.create(null);
+
+function answerFor(answers: Record<string, string>, id: string) {
+  const value = Object.hasOwn(answers, id) ? answers[id] : undefined;
+  return typeof value === 'string' ? value : '';
+}
+
 export function buildAnswerPayload(
   item: DecisionItem,
   freeText: string,
@@ -96,13 +103,13 @@ export function buildAnswerPayload(
 ): string | Record<string, { answers: string[] }> | undefined {
   const questions = questionPrompts(item);
   if (questions.length > 0) {
-    const mapped: Record<string, { answers: string[] }> = {};
-    for (const q of questions) {
-      const value = (answersById[q.id] ?? '').trim();
+    const entries: [string, { answers: string[] }][] = [];
+    for (const { id } of questions) {
+      const value = answerFor(answersById, id).trim();
       if (!value) return undefined;
-      mapped[q.id] = { answers: [value] };
+      entries.push([id, { answers: [value] }]);
     }
-    return mapped;
+    return Object.fromEntries(entries);
   }
   const trimmed = freeText.trim();
   return trimmed ? trimmed : undefined;
@@ -147,7 +154,7 @@ export function DecisionItemCard({
         <label class="field" key={q.id}>
           <span>{q.question || q.header || q.id}</span>
           <input type="text" autoComplete="off" disabled={busy}
-            value={answersById[q.id] ?? ''}
+            value={answerFor(answersById, q.id)}
             placeholder={t('inboxAnswerPlaceholder')}
             onInput={event => onQuestionAnswer(q.id, event.currentTarget.value)}/>
         </label>
@@ -200,7 +207,7 @@ export default function DecisionInbox({ revision, onCount, close }: {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [freeAnswers, setFreeAnswers] = useState<Record<string, string>>({});
-  const [questionAnswers, setQuestionAnswers] = useState<Record<string, Record<string, string>>>({});
+  const [questionAnswers, setQuestionAnswers] = useState(() => new Map<string, Record<string, string>>());
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [localRev, setLocalRev] = useState(0);
 
@@ -267,13 +274,15 @@ export default function DecisionInbox({ revision, onCount, close }: {
         {items.map(item => <DecisionItemCard key={item.id} item={item} busy={busyId === item.id}
           reason={reasons[item.id] ?? ''}
           freeAnswer={freeAnswers[item.id] ?? ''}
-          answersById={questionAnswers[item.id] ?? {}}
+          answersById={questionAnswers.get(item.id) ?? emptyAnswers}
           note={notes[item.id]}
           onReason={value => setReasons(prev => ({ ...prev, [item.id]: value }))}
           onFreeAnswer={value => setFreeAnswers(prev => ({ ...prev, [item.id]: value }))}
-          onQuestionAnswer={(qid, value) => setQuestionAnswers(prev => ({
-            ...prev, [item.id]: { ...(prev[item.id] ?? {}), [qid]: value },
-          }))}
+          onQuestionAnswer={(qid, value) => setQuestionAnswers(prev => {
+            const answers: Record<string, string> = Object.assign(Object.create(null), prev.get(item.id));
+            answers[qid] = value;
+            return new Map(prev).set(item.id, answers);
+          })}
           onSubmit={(decision, answer) => void submit(item, decision, answer)}/>)}
       </div>}
     </div>

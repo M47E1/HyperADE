@@ -16,7 +16,7 @@ const stateUrl = dataModule(`
   export const state = { mesh: { event_cursor: 10 }, demo: false, nodes: [], epoch: 1, recovery: 0 };
   export const getState = () => state;
   export const useStore = f => f(state);
-  export const selectCommander = () => {};
+  export const selectCommander = selection => { state.selection = selection; };
   export const beginWrite = () => { if (state.demo) throw Error('unexpected write'); return () => {}; };
 `);
 const hooks = dataModule(`
@@ -354,6 +354,55 @@ test('all room schema states, permissions and message kinds have localized label
 
 const seats = ['idle', 'busy', 'waiting', 'dormant', 'removed'].map((status, i) =>
   ({ id: 's' + i, room_id: 'a', nickname: ['dev', 'dev-2', 'qa', 'sleep', 'old'][i], status }));
+
+test('read-only and plan seats show prompt-only warnings in both the form and the live room', () => {
+  const warning = i18n.t('roomPromptOnlyWarning');
+  assert.match(warning, /still modify files/i);
+  for (const tier of api.tiers) {
+    const seat = { ...seats[0], permission_tier: tier };
+    const soft = tier === 'read_only' || tier === 'plan';
+    reset();
+    const form = render(() => modal.SeatFields({ seat }));
+    const card = render(() => rooms.SeatCard({ seat, snapshots: [] }));
+    for (const tree of [form, card]) {
+      const label = props(tree, 'option').find(p => p.value === tier).children;
+      assert.equal(label.includes('prompt_only'), soft);
+      assert.doesNotMatch(label, /enforced/i);
+      assert.equal(nodes(tree).some(n => n.props.children === warning), soft);
+    }
+    assert.equal(props(card, 'span').some(p => String(p.children).includes('prompt_only')), soft);
+  }
+});
+
+test('seat diff uses only the resolved checkout, never the source or a thread override', async ctx => {
+  const { state } = await import(stateUrl);
+  const original = state.nodes;
+  state.nodes = [{ id: 'n', adapters: [{ id: 'codex' }] }];
+  globalThis.location = { hash: '#rooms' };
+  ctx.after(() => { state.nodes = original; delete state.selection; delete globalThis.location; });
+  const diff = (worktree_workspace_id, thread_id) => {
+    const seat = { ...seats[0], node_id: 'n', adapter_id: 'codex', permission_tier: 'plan', workspace_id: 'source',
+      worktree_branch: 'hyperade/task', worktree_task_id: 'task', worktree_workspace_id, thread_id };
+    return props(rooms.SeatCard({ seat, snapshots: [] }), 'button').find(p => p.children === i18n.t('roomDiff'));
+  };
+  for (const id of [undefined, null, '', '  ', 42, 'source']) {
+    const button = diff(id, null);
+    assert.equal(button.disabled, true);
+    button.onClick();
+    assert.equal(state.selection, undefined);
+  }
+  assert.equal(diff(null, 'thread').disabled, true);
+  assert.equal(location.hash, '#rooms');
+  for (const thread of [null, 'thread']) {
+    delete state.selection;
+    const button = diff('checkout', thread);
+    assert.equal(button.disabled, false);
+    button.onClick();
+    assert.deepEqual(state.selection, { node: 'n', adapter: 'codex', workspace: 'checkout', thread: '', intent: 'diff' });
+    assert.equal(location.hash, '#commander');
+  }
+});
+
 test('blind isolation, turn clamp, active mention matching and snapshot ownership follow the room schema', () => {
   assert.deepEqual(['idle', 'running', 'blind_collect', 'synthesizing'].map(rooms.isBlindPhase), [false, false, true, false]);
   assert.deepEqual(['', 'bad', '0', '500', '85.5'].map(modal.clampTurns), [60, 60, 1, 200, 85]);

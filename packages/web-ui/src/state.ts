@@ -434,7 +434,6 @@ function statusError(payload: AgentEvent['payload']) {
 
 // Usage outlives the thread LRU. The Hub sequence identifies replays without a turn ID.
 function observeTurn({ type, payload: p, ts, seq }: AgentEvent, key: string, previous: LiveThread, turn?: string) {
-  if (!(type === 'turn.started' && turn) && type !== 'turn.completed' && type !== 'turn.failed') return current.usage;
   const time = Date.parse(ts);
   const cutoff = Date.now() - 7 * 86_400_000;
   const usage = new Map(current.usage);
@@ -455,7 +454,9 @@ function observeTurn({ type, payload: p, ts, seq }: AgentEvent, key: string, pre
     const ms = ((p.meta ?? p.metrics ?? p) as TurnMeta).duration_ms
       ?? (previous.turn && id === identity(previous.turn) ? previous.metrics?.duration_ms : undefined);
     if (typeof ms === 'number') row.duration_ms = ms;
-    if (!cancelled(p) && p.status !== 'stopped') row.outcome = type === 'turn.completed' ? 'done' : 'failed';
+    if (type !== 'turn.stopped' && !cancelled(p) && p.status !== 'stopped') {
+      row.outcome = type === 'turn.completed' ? 'done' : 'failed';
+    }
   }
   usage.set(id, row);
   if (usage.size > 4096) usage.delete(usage.keys().next().value!);
@@ -518,7 +519,8 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
     }
   }
   const next: LiveThread = { ...previous, version: ++version };
-  const usage = observeTurn(event, isText(alias) ? threadKey(target, alias) : key, previous, turn);
+  const trackTurn = () => observeTurn(event, isText(alias) ? threadKey(target, alias) : key, previous, turn);
+  let usage = current.usage;
   let refreshList = false;
   switch (type) {
     case 'thread.updated':
@@ -528,6 +530,7 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
       refreshList = true;
       break;
     case 'turn.started': {
+      if (turn) usage = trackTurn();
       const received = (turn && turn === previous.turn) || (p.request_id && p.request_id === previous.request);
       setRunning(next, true);
       Object.assign(next, emptyTurn, { turn, prompt: received ? previous.prompt : undefined, approvals: [] });
@@ -545,13 +548,16 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
       }
       break;
     }
+    case 'turn.stopped':
     case 'turn.failed':
     case 'turn.completed':
+      // A late terminal event closes its usage entry, not a newer live turn.
+      usage = trackTurn();
       if (turn && next.turn && turn !== next.turn) break;
       if (turn) next.turn = turn;
       setRunning(next, false);
       next.approvals = [];
-      next.error = type === 'turn.failed' ? statusError(p) : '';
+      next.error = type === 'turn.completed' ? '' : statusError(p);
       if (isText(p.text) && p.text && next.messages.length <= 1) next.messages = [{ id: next.messages[0]?.id ?? 'stream', text: p.text }];
       next.revision++;
       refreshList = true;
@@ -707,7 +713,7 @@ export function saveReceipt(target: AgentTarget, { thread_id, turn_id, status, t
   if (ord < 0 || (ord === 0 || newer) && !(ord > 0) && turn_id && old.turn && turn_id !== old.turn) return id;
   const next = { ...old, ...(newer ? {} : emptyTurn), prompt, request, inst: inst ?? old.inst,
     turn: turn_id ?? (newer ? old.turn : undefined), revision: old.revision + 1 };
-  if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|cancell?ed|interrupted)$/i.test(status), ++version);
+  if (!newer || old.running === undefined) setRunning(next, !/^(completed|failed|stopped|cancell?ed|interrupted)$/i.test(status), ++version);
   if (turn_seq !== undefined) {
     next.turnSeq = turn_seq;
     next.detailVersion = ++version;

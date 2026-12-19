@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { errorText } from '../api';
 import { t } from '../i18n';
-import { tiers, type RoomInput, type SeatInput, type Tier } from '../roomApi';
+import { isPromptOnly, tiers, type RoomInput, type SeatInput, type Tier } from '../roomApi';
 import { readWorkspaces } from '../routeApi';
 import { getState, useStore } from '../state';
 import { agentDisplay, type MeshState, type Workspace } from '../types';
@@ -90,6 +90,7 @@ function SeatFields({ seat, change }: { seat: SeatInput; change: (seat: SeatInpu
     </div>
     {!nodes.length && <Notice>{t('noAgents')}</Notice>}
     {adapter && error && <Notice error>{error} <button type="button" onClick={() => setRetry(x => x + 1)}>{t('retry')}</button></Notice>}
+    {isPromptOnly(seat.permission_tier) && <p class="room-banner" role="status">{t('roomPromptOnlyWarning')}</p>}
     {(seat.permission_tier === 'full_access' || !local) && <small class="muted">{t('roomFullLocal')}</small>}
   </div>;
 }
