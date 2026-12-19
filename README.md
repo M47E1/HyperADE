@@ -41,8 +41,7 @@
   </picture>
 </p>
 <p align="center">
-  <sub><strong>Commander Workbench</strong> — Review Git diffs, leave inline comments and stage changes on the local desktop.<br/>
-  <strong>Simulated capability preview.</strong> This image will be replaced with a screenshot from a live end-to-end run.</sub>
+  <sub><strong>Commander Workbench</strong> — Review Git diffs, sandboxed artifact previews, Second Look and interactive Codex approvals on the local desktop.</sub>
 </p>
 
 ---

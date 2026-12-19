@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from time import sleep
 from urllib.parse import urlsplit
 import zipfile
 
@@ -42,6 +43,12 @@ EXCLUDE = {".git", ".ssh", ".gnupg", ".aws", ".venv", "node_modules", "__pycache
            ".npmrc", ".netrc", "id_rsa", "id_ed25519"}
 # SystemRoot fallbacks are OS constants, not build-host paths.
 LOCAL = re.compile(r"(?i)(?<!\w)[a-z]:[/\\]+(?!windows\b)[\w.]|(?<![\w.-])/(?:mnt/[a-z]|private/tmp|tmp|Volumes)/[\w.]")
+# Match whole source lines in their original modules, never exempt a drive or path prefix.
+PATH_EXAMPLES = {
+    "packages/adapters/claude-code/README.md": r'adapter = ClaudeCodeAdapter(default_cwd=r"C:\work\project")',
+    "hyperade_ops_dx/task_handoff.py":
+        "    # so inputs like D:/api/private/report.txt can never masquerade as virtual API routes.",
+}
 PREACT = re.compile(r"(?im)^\s*(?:>\s*)?Copyright\s+(?:\(c\)|©)?\s*\d{4}[^\n]*(?:Jason Miller|Preact)\b")
 ARCHIVES = (".zip", ".tar.gz", ".pyz")
 # Check the actual PE signer and file identity in a single native Windows batch.
@@ -93,18 +100,31 @@ for name in names:
     if not Path(loaded.__file__).resolve().is_relative_to(base):
         raise ImportError(name + " did not come from the extracted archive")
 if sys.argv[1] == "loader":
+    from contextlib import contextmanager
+    import os
     from hyperade_hub_gateway import ssh_nodes
     archive = base / sys.argv[3]
     opened = set()
+    open_read = ssh_nodes.Directory.open_read
+    def reject_builder(path):
+        if Path(path).name.casefold() == "build_node_pyz.py":
+            raise ValueError("source builder used by packaged Hub")
     def observe(event, args):
-        if event == "open" and isinstance(args[0], str):
-            path = Path(args[0])
-            if path.name == "build_node_pyz.py":
-                raise ValueError("source builder used by packaged Hub")
-            if path.name in {archive.name, archive.name + ".sha256"}:
-                opened.add(path.resolve())
+        if event == "open" and isinstance(args[0], (str, bytes)):
+            reject_builder(os.fsdecode(args[0]))
+    @contextmanager
+    def observed_read(folder, name, **kwargs):
+        reject_builder(name)
+        # Windows opens a native handle; POSIX may audit only a dir_fd-relative name.
+        with open_read(folder, name, **kwargs) as stream:
+            opened.add((folder.path / name).resolve())
+            yield stream
     sys.addaudithook(observe)
-    data, digest = ssh_nodes._build()
+    ssh_nodes.Directory.open_read = observed_read
+    try:
+        data, digest = ssh_nodes._build()
+    finally:
+        ssh_nodes.Directory.open_read = open_read
     if opened != {archive, archive.with_name(archive.name + ".sha256")}:
         raise ValueError("packaged Hub did not load the distributed node archive and digest")
     if digest != sys.argv[4] or data != archive.read_bytes():
@@ -201,6 +221,16 @@ def safe_name(name):
 
 class WindowsFullBlocked(Exception):
     """The host cannot authenticate or execute a Windows Full runtime."""
+
+
+class WindowsLiteTooLarge(ValueError):
+    """The packager measured the staged files and stopped before producing a ZIP."""
+
+    def __init__(self, match, commercial):
+        self.commercial = commercial
+        self.extracted_bytes = int(match[1])
+        variant = "Commercial" if commercial else "Standard"
+        super().__init__(f"package-win.ps1 ({variant}): {match[0]}")
 
 
 def windows_layout(name):
@@ -312,6 +342,9 @@ def scan(path, problems=None, label="", *, runtime=False):
     text = re.sub(r"(?i)\b[0-9a-f]{64}\b", "<sha256>", text)
     require(not (policy.PRIVATE.search(text) or policy.FORBIDDEN_WORD.search(text)), f"private text in {path.name}")
     if LOCAL.search(text):
+        for suffix, example in PATH_EXAMPLES.items():
+            if path.match(suffix) and not any(LOCAL.search(line) for line in text.splitlines() if line != example):
+                return
         if problems is None:
             raise ValueError(f"machine path in {path.name}")
         problems.append(f"absolute path in {label}")
@@ -398,7 +431,9 @@ def isolated_env(home):
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_STATE_HOME",
                 "XDG_CONFIG_HOME", "TEMP", "TMP", "TMPDIR", "DOTNET_CLI_HOME", "npm_config_cache"):
         env[key] = str(home)
-    env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", npm_config_offline="true", npm_config_update_notifier="false")
+    env.update(DOTNET_CLI_TELEMETRY_OPTOUT="1", npm_config_offline="true", npm_config_update_notifier="false",
+               MSBUILDDISABLENODEREUSE="1", DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER="1",
+               UseSharedCompilation="false", DOTNET_EnableWriteXorExecute="0")
     return env
 
 
@@ -407,6 +442,12 @@ def run(cmd, cwd, env, timeout=120, *, stdin_data=None):
                             input=stdin_data, capture_output=True,
                             encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode:
+        if "scripts/package-win.ps1" in cmd:
+            # PowerShell appends error metadata after the actual throw. Keep its measured byte count.
+            size = re.search(r"Uncompressed Lite package must be smaller than 4 MiB:\s+(\d+)\s+bytes\.",
+                             result.stderr + "\n" + result.stdout)
+            if size:
+                raise WindowsLiteTooLarge(size, "-Commercial" in cmd)
         tail = (result.stderr or result.stdout).strip().splitlines()
         raise ValueError(f"{Path(cmd[0]).name} exit {result.returncode}: {tail[-1] if tail else 'no output'}")
     return result.stdout
@@ -841,14 +882,39 @@ def main():
         return check_release(args, inputs)
 
 
+@contextmanager
+def release_workspace(include_win, report):
+    work = tempfile.TemporaryDirectory(prefix="release-")
+    try:
+        yield Path(work.name).resolve()
+    finally:
+        # A lingering Roslyn handle must not replace the staging or verification exception.
+        for delay in (0.2, 0.5, None):
+            try:
+                work.cleanup()
+                break
+            except OSError as exc:
+                if not include_win or getattr(exc, "winerror", None) not in (5, 32, 33, 145):
+                    report["errors"].append(f"release cleanup: {exc}")
+                    break
+                if delay is None:
+                    report["notes"].append(f"Windows build temp cleanup still blocked (WinError {exc.winerror})")
+                else:
+                    sleep(delay)
+
+
 def check_release(args, inputs):
     root, catalog, web = inputs
     report = dict(artifacts=[], errors=[], notes=[])
     try:
-        with tempfile.TemporaryDirectory(prefix="release-") as tmp:
+        with release_workspace(args.include_win, report) as work:
             if args.stage_isolated:
-                root, catalog = stage(Path(tmp).resolve(), args, report, web)
+                root, catalog = stage(work, args, report, web)
             verify(root, catalog, args, report)
+    except WindowsLiteTooLarge as exc:
+        report["windows_build"] = dict(status="FAIL", edition="lite", commercial=exc.commercial,
+                                        extracted_bytes=exc.extracted_bytes, limit_bytes=4 << 20)
+        report["errors"].append(str(exc))
     except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile,
             subprocess.SubprocessError) as exc:
         report["errors"].append(f"{type(exc).__name__}: {exc}")

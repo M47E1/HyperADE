@@ -130,8 +130,8 @@ with closing(Gateway(data_dir=data, web_dist=args.web_dist, local_node=local)) a
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            # Production peer proof and POST /api/browser/ticket on one pinned connection.
-            ticket = mint_loopback_ticket("127.0.0.1", server.server_port, server.token, expected_demo=False)
+            # This is our fresh isolated server, not a reused Hub. Keep the pinned peer proof.
+            ticket = mint_loopback_ticket("127.0.0.1", server.server_port, server.token)
             print(json.dumps(dict(port=server.server_port, ticket=ticket)), flush=True)
             sys.stdin.buffer.read(1)
         finally:

@@ -41,8 +41,7 @@
   </picture>
 </p>
 <p align="center">
-  <sub><strong>Commander 指挥台</strong> — 在本机桌面审阅 Git 差异、添加行内评论并暂存改动。<br/>
-  <strong>当前图片为模拟能力预览</strong>，待真实端到端（E2E）运行后替换为实测截图。</sub>
+  <sub><strong>Commander 指挥台</strong> — 在本机桌面查看 Codex 对话、Git 变更、沙盒产物预览与「叫别的 Agent 看看」。</sub>
 </p>
 
 ---

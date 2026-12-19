@@ -313,48 +313,29 @@ def collision(data):
     from hyperade_node_agent.agents import read_agent_config
     from hyperade_protocol import validate_nodes_registry
 
-    presets = configs(data, "goose")
-    setup = SetupStore(data)
+    setup, node = configs(data, "goose")
+    registry = data / "nodes.json"
     agent = data / "local-node" / "agent-config.json"
-    readers = ((setup.path, lambda: setup.load()["custom_acp"]), (agent, lambda: read_agent_config(agent)[1]))
+    before = {path: path.read_bytes() for path in (registry, SetupStore(data).path, agent)}
+    require(validate_nodes_registry(json.loads(before[registry])) == REGISTRY, "legacy registry rejected")
 
-    def persisted(hub):
-        require(hub.registry == REGISTRY and not hub._setup_error, "registry or setup not loaded")
-        values = []
-        for (path, read), preset, live in zip(readers, presets, (hub._setup["custom_acp"], hub.local.app._custom_acp)):
-            require(path.is_file(), f"{path.name} missing; fallback is not migration")
-            saved = read()
-            require(saved == live and len(saved) == 1 and saved[0]["id"] != "goose"
-                    and saved[0] == dict(preset, id=saved[0]["id"]), f"{path.name}: custom ACP lost or shadowed")
-            values.append(saved)
-        return values
+    for phase in ("startup", "restart"):
+        with closing(boot(data)) as hub:
+            require(hub.registry == REGISTRY and not hub._setup_error, f"{phase}: registry or setup not loaded")
+            app = hub.local.app
+            require(hub._setup["custom_acp"] == [] and app._custom_acp == [],
+                    f"{phase}: conflicting goose preset activated or silently renamed")
+            require(hub.setup_store.custom_acp_conflicts == [setup], f"{phase}: setup conflict lost or changed")
+            require(app._custom_acp_conflicts == [node], f"{phase}: node conflict lost or changed")
 
-    require(validate_nodes_registry(json.loads((data / "nodes.json").read_bytes())) == REGISTRY,
-            "legacy registry rejected")
-    before = snapshot(data)
-    try:
-        hub = boot(data)
-    except ValueError as exc:
-        if str(exc) != "Invalid or conflicting ACP preset":
-            raise
-        errors = []
-        for path, read in readers:
-            require(path.is_file(), f"missing {path.name}")
-            try:
-                read()
-            except ValueError as issue:
-                if str(issue) != str(exc):
-                    raise
-                errors.append(path.name)
-        require(len(errors) == 2, f"expected both readers to reproduce the conflict; got {errors}")
-        after = snapshot(data)
-        require(all(after.get(k) == v for k, v in before.items()), "legacy config lost during failed startup")
-        raise BaselineGap(f"Gateway: goose in {', '.join(errors)}: {exc}; input files preserved") from exc
-    with closing(hub):
-        source = persisted(hub)
-    with closing(boot(data)) as reopened:
-        require(persisted(reopened) == source, "ACP migration not stable on reopen")
-    return "registry and both custom definitions preserved without a built-in collision"
+        for path, raw in before.items():
+            require(path.is_file() and path.read_bytes() == raw, f"{phase}: {path.name} removed or rewritten")
+        store = SetupStore(data)
+        require(store.load()["custom_acp"] == [] and store.custom_acp_conflicts == [setup],
+                f"{phase}: setup reader did not isolate the original preset")
+        require(read_agent_config(agent)[1:] == ([], [node]),
+                f"{phase}: node reader did not isolate the original preset")
+    return "both goose presets quarantined unchanged across restart; original files byte-identical"
 
 
 def peer_state(data, *, present):
