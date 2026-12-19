@@ -621,9 +621,14 @@ class SshNodeManager:
 
     def snapshot_ownership(self):
         """Snapshot SSH generations and independently verified, generation-less search owners."""
+        registrations, verified, _, error = self.snapshot_for_recovery()
+        return registrations, verified, error
+
+    def snapshot_for_recovery(self):
+        """An active legacy registration can reconnect, but cannot claim old search rows."""
         registrations = dict.fromkeys(self._reserved_failed_ids)
         registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
-        verified = set()
+        verified, active_legacy = set(), set()
         try:
             nodes, owners = self._read_registry()
             invalid = self._load_error
@@ -639,14 +644,16 @@ class SshNodeManager:
                     invalid = True
                 seen.add(node_id)
                 registrations[node_id] = spec.get("registration_id")
+                if node_id not in owners and not spec.get("pending_removal"):
+                    active_legacy.add(node_id)
                 if (node_id in owners and registrations[node_id] and self.hub.store is not None
                         and owners[node_id] == self._search_stamp(spec)):
                     verified.add(node_id)
         except FileNotFoundError:
-            return registrations, set(), self._load_error
+            return registrations, set(), set(), self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
-            return registrations, set(), True
-        return registrations, verified, invalid
+            return registrations, set(), set(), True
+        return registrations, verified, active_legacy, invalid
 
     def __contains__(self, node_id):
         return node_id in self._links
@@ -704,7 +711,8 @@ class SshNodeManager:
                 cancelled_inbox = inbox.cancel_node(db, node_id)
             inbox_service.discard_decision_handlers(self.hub, cancelled_room)
             self.hub.log.purge_node(node_id)
-            search.update(self.hub.store, search.purge_nodes, {node_id})
+            if node_id not in self.hub._unowned_search_ids:
+                search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
             if cancelled_inbox or cancelled_room:
                 inbox_service.broadcast_inbox_updated(self.hub)

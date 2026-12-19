@@ -149,12 +149,13 @@ def _node_state(row, *, transport, rtt_ms, configured=None, reported=None, compu
 
 
 class EventLog:
-    def __init__(self, store=None, *, generation_of=None):
+    def __init__(self, store=None, *, generation_of=None, unowned_search_ids=()):
         self.seq, self.floor, self.rows, self.ready = 0, 0, deque(maxlen=512), Condition()
         self.bytes = 0
         self.approving = []
         self._projections = deque()
         self._generation_of = generation_of
+        self._unowned_search_ids = unowned_search_ids
         self._purge_seq = 0
         self.store = store
         if store is not None:
@@ -197,7 +198,7 @@ class EventLog:
                 with self.store.transaction() as db:
                     prompt = fn(db)
                 self._projections.popleft()
-                if prompt:
+                if prompt and pid not in self._unowned_search_ids:
                     search.update(self.store, search.index_event, *prompt)
 
     def purge_node(self, node_id):
@@ -257,7 +258,8 @@ class EventLog:
             self.rows.append((seq, self._prefix(seq), raw[1:], size, local_only, event.get("node_id") or ""))
             self.bytes += size
             self.ready.notify_all()
-            if self.store and not local_only and event.get("thread_id"):
+            if (self.store and not local_only and event.get("thread_id")
+                    and event.get("node_id") not in self._unowned_search_ids):
                 search.update(self.store, search.index_event, event, seq)
             return True
 
@@ -382,8 +384,9 @@ class Gateway(SetupOnboarding):
         self._decision_handlers, self._decision_handlers_lock = {}, Lock()
         self._reconciler = None
         self._search_version = 0
+        self._unowned_search_ids = set()  # Read-only legacy indexes, not a transport reservation.
         self._reconcile_pending, self._reconcile_wake = {}, Event()
-        self.log = EventLog(generation_of=self._node_generation)
+        self.log = EventLog(generation_of=self._node_generation, unowned_search_ids=self._unowned_search_ids)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
         self._write_local = local()
@@ -515,7 +518,8 @@ class Gateway(SetupOnboarding):
         if self.closed.is_set():
             raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if not self.demo_mode and self.log.store is not self.store:
-            self.log = EventLog(self.store, generation_of=self._node_generation)
+            self.log = EventLog(self.store, generation_of=self._node_generation,
+                                unowned_search_ids=self._unowned_search_ids)
             self.notify_store.bind_store(self.store)
         inbox_service.discard_decision_handlers(self, cancelled_room)
         if self.local is None:
@@ -575,9 +579,9 @@ class Gateway(SetupOnboarding):
         except (ValueError, TypeError):
             return False
 
-    def _unregistered_mesh_history(self, db, stored, ssh_ids, search_owners):
+    def _unregistered_mesh_history(self, db, stored, ssh_ids, unregistered_search):
         # A name is not proof of ownership: v7 and early v8 have untagged remote history.
-        history = set(stored)
+        history = set(stored) | unregistered_search
         for node_id, gen in db.execute("""
                 SELECT node_id, node_generation FROM events
                 WHERE NOT (node_generation='' AND origin IS NULL AND (
@@ -589,10 +593,6 @@ class Gateway(SetupOnboarding):
                 UNION SELECT node_id, node_generation FROM tasks WHERE revoked=0"""):
             if not gen or gen != ssh_ids.get(node_id):
                 history.add(node_id)
-        # A matching event authenticates only that event, never older untagged search rows.
-        indexed = {row[0] for row in db.execute("""
-            SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
-        history.update(indexed - search_owners)
         return history - {None, "", self.local_id}
 
     def _load_mesh_generations(self):
@@ -600,13 +600,21 @@ class Gateway(SetupOnboarding):
             return
         peer_ids = {row["id"] for row in self._peers()}
         ssh_nodes = getattr(self, "ssh_nodes", None)
-        ssh_ids, search_owners, ssh_err = ssh_nodes.snapshot_ownership() if ssh_nodes is not None else ({}, set(), False)
+        ssh_ids, search_owners, active_legacy, ssh_err = (
+            ssh_nodes.snapshot_for_recovery() if ssh_nodes is not None else ({}, set(), set(), False))
+        if ssh_err:
+            search_owners, active_legacy = set(), set()
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
+            if not self._registry_authoritative or ssh_ids.keys() - search_owners:
+                # First Mesh pairing creates nodes.json, but does not grant ownership on the next boot.
+                indexed = {row[0] for row in db.execute("""
+                    SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
+                unowned = indexed - search_owners - {self.local_id}
+                self._unowned_search_ids.update(unowned.intersection(ssh_ids) - peer_ids)
             if not self._registry_authoritative:
-                if ssh_err:
-                    ssh_ids, search_owners = {}, set()
-                history = self._unregistered_mesh_history(db, stored, ssh_ids, search_owners)
+                history = self._unregistered_mesh_history(db, stored, {} if ssh_err else ssh_ids,
+                                                          unowned - active_legacy)
                 self._recovering_mesh_ids.update(history)
                 if self._recovering_mesh_ids:
                     self.registry_warning = (f"nodes.json missing at startup; preserved history for "
@@ -1081,10 +1089,11 @@ class Gateway(SetupOnboarding):
                     detail = {"id": thread, **data}
                     if self.store is not None and generation is not None and self._node_generation(node_id) == generation:
                         inbox_service.sync_thread_detail(self, (node_id, adapter, thread), generation, detail, read_started)
-                    search.update(self.store, search.index_thread, node_id, adapter, detail, since, version)
+                    if node_id not in self._unowned_search_ids:
+                        search.update(self.store, search.index_thread, node_id, adapter, detail, since, version)
                 else:
                     rows = data.get(resource) if isinstance(data, dict) else data
-                    if search.valid_rows(rows):
+                    if node_id not in self._unowned_search_ids and search.valid_rows(rows):
                         project = search.index_list if resource == "threads" else search.index_workspaces
                         search.update(self.store, project, node_id, adapter, rows, version)
         return result, data

@@ -167,29 +167,35 @@ def _service_field(field, value):
         return True
     if field["type"] not in ("select", "string"):
         return False
-    # A label or note can itself be a URL without being the destination of a request.
-    if field["key"].rsplit("_", 1)[-1] not in _ADDRESS_KEYS:
+    # Free text can be a display label. Selectors declare their own possible targets.
+    if field["type"] == "string" and field["key"].rsplit("_", 1)[-1] not in _ADDRESS_KEYS:
         return False
     options = [opt if isinstance(opt, str) else opt["value"] for opt in field.get("options", ())]
-    return any(isinstance(v, str) and re.fullmatch(r"(?:https?:)?//[^/?#\s\\][^\s\\]*", v, re.I)
-               for v in (value, field.get("default"), *options))
+    return any(_service_url(v) is not None for v in (value, field.get("default"), *options))
 
 
-def _service_origin(value):
-    relative = isinstance(value, str) and value.startswith("//")
-    address = "http:" + value if relative else value
+def _service_url(value):
+    if not isinstance(value, str):
+        return None
+    address = "http:" + value if value.startswith("//") else value
     try:
         validate_config_value({"type": "url"}, address)
     except ValueError:
+        return None
+    return urlsplit(address)
+
+
+def _service_origin(value):
+    url = _service_url(value)
+    if url is None:
         # Mixed selectors and malformed endpoints have no reliable origin. Require exact equality.
         return ["opaque", sha256(encode_json(value)).hexdigest()]
-    url = urlsplit(address)
     host = url.hostname
     try:
         host = str(ipaddress.ip_address(host))
     except ValueError:
         pass  # DNS name.
-    if relative:
+    if value.startswith("//"):
         return ["//", host, url.port]  # No implied scheme or default port.
     return [url.scheme, host, url.port or (443 if url.scheme == "https" else 80)]
 

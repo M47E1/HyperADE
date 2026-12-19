@@ -367,10 +367,9 @@ def register_hub(ctx):
         normal, private = store._config_paths("example")
         manifest = dict(MANIFEST, config_schema=[
             SCHEMA[0], dict(SCHEMA[1], key="backend", default="//first.test"),
-            dict(SCHEMA[4], key="server", default="local",
-                 options=["local", {"value": "https://second.test", "label": "Remote"}]),
+            dict(SCHEMA[4], default="local", options=["local", {"value": "https://second.test", "label": "Remote"}]),
             SCHEMA[-1]])
-        pinned = dict(host="https://pinned.test", backend="//first.test", server="https://second.test")
+        pinned = dict(host="https://pinned.test", backend="//first.test", plan="https://second.test")
         write_private(private, b'{"key":"legacy"}')
         for omitted in pinned:
             with self.subTest(omitted=omitted), self.assertLogs(hub_extensions.__name__, "WARNING"):
@@ -406,12 +405,28 @@ def register_hub(ctx):
         store.save_config("example", manifest, {"data_origin": "basic", "log_endpoint": "local", "max_url": 9})
         self.assertEqual(store.get_config("example", manifest)["key"], "keep")
         store.save_config("example", manifest, {"log_endpoint": "See https://docs.test for details",
-                                                "name": "https://example.test", "title": "https://docs.test"})
+                                                "name": "https://example.test"})
         self.assertEqual(store.get_config("example", manifest)["key"], "keep")
+        # Unlike free text, a standalone URL option is a destination even when the selector is named "title".
+        store.save_config("example", manifest, {"title": "https://docs.test"})
+        self.assertNotIn("key", store.get_config("example", manifest))
+
+    def test_select_distinguishes_standalone_service_addresses_from_display_text(self):
+        store = ExtensionStateStore(self.data)
+        caption = "Team API (https://docs.example.test)"
+        manifest = dict(MANIFEST, config_schema=[
+            dict(SCHEMA[4], key="caption", options=["full", caption, "https://docs.test:invalid"]),
+            dict(SCHEMA[4], key="region", options=["full", "//docs.test"]), SCHEMA[-1]])
+        store.save_config("example", manifest, {"key": "keep"})
+        for option in (caption, "https://docs.test:invalid"):
+            store.save_config("example", manifest, {"caption": option})
+            self.assertEqual(store.get_config("example", manifest)["key"], "keep")
+        store.save_config("example", manifest, {"region": "//docs.test"})
+        self.assertNotIn("key", store.get_config("example", manifest))
 
     def test_service_select_and_network_path_origins_use_values_not_key_suffixes(self):
         store = ExtensionStateStore(self.data)
-        selector = dict(SCHEMA[4], key="service_url", default="https://first.test/v1",
+        selector = dict(SCHEMA[4], default="https://first.test/v1",
                         options=["https://first.test/v1", "https://FIRST.test:443/v2",
                                  {"value": "https://second.test", "label": "Second"}])
         manifest = dict(MANIFEST, config_schema=[
@@ -424,8 +439,8 @@ def register_hub(ctx):
 
         self.assertEqual(save(key="one"), "one")
         self.assertEqual(save(data_origin="imported"), "one")
-        self.assertEqual(save(service_url="https://FIRST.test:443/v2", backend="//A.test/path"), "one")
-        self.assertIsNone(save(service_url="https://second.test"))
+        self.assertEqual(save(plan="https://FIRST.test:443/v2", backend="//A.test/path"), "one")
+        self.assertIsNone(save(plan="https://second.test"))
         self.assertEqual(save(key="two"), "two")
         self.assertIsNone(save(backend="//b.test"))
         self.assertEqual(save(key="three", backend="//[0:0:0:0:0:0:0:1]:8080"), "three")

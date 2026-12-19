@@ -378,6 +378,47 @@ class StateRoutes(unittest.TestCase):
                     patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
                 self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
 
+    def test_legacy_ssh_search_only_allows_restore_and_pair_but_not_index_cleanup(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
+        write_private(path, json.dumps(dict(schema=1, nodes=[spec])).encode())
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Preserved"))
+            search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
+            for table in ("events", "tasks", "node_generations"):
+                self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone())
+        self.assertFalse((self.root / "nodes.json").exists())
+        self.assertNotIn("search_owners", json.loads(path.read_bytes()))
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_called_once()
+            self.assertEqual(hub._node_generation("sshbox"), spec["registration_id"])
+            self.assertIsNone(hub.registry_warning)
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertFalse(hub.ssh_nodes._deferred)
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            self.assertNotIn("sshbox", json.loads(path.read_bytes()).get("search_owners", {}))
+            peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
+                        public_key="ed25519:" + "A" * 43)
+            with patch.object(hub, "discover_nodes", return_value={"self": {"tailscale_ip": "100.64.0.1"}}), \
+                    patch.object(hub, "pair", side_effect=[dict(peer, id="sshbox"), peer]), patch.object(hub, "_connect"):
+                self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 409)
+                self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
+            client = hub.remote["sshbox"] = Mock()
+            client.request.return_value = reply({"threads": [dict(id="thread", title="Replacement")]})
+            hub.read_agent("sshbox", client, PREFIX + "/agents/codex/threads")
+            hub.log.add(dict(frame("thread.updated", title="Replacement"), node_id="sshbox"),
+                        node_generation=spec["registration_id"])
+
+        # First pairing created nodes.json; that still does not establish ownership on a later removal.
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), patch.object(Gateway, "_connect"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            self.assertFalse(json.loads(path.read_bytes())["nodes"])
+            with hub.store.transaction() as db:
+                self.assertEqual(search.query(db, "Preserved")[0]["node_id"], "sshbox")
+                self.assertEqual(db.execute("SELECT name FROM search_workspaces").fetchone()[0], "Library")
+
     def test_matching_ssh_event_does_not_authorize_purging_v7_search(self):
         self._v7_mesh_history()
         node = "ephemeral-a"
@@ -407,6 +448,7 @@ class StateRoutes(unittest.TestCase):
             with hub.store.transaction() as db:
                 search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
         registry = json.loads(path.read_bytes())
+        self.assertRegex(registry["search_owners"]["sshbox"], r"^[0-9a-f]{64}$")
         registry["nodes"][0].update(registration_id="b" * 32, pending_removal=True)
         write_private(path, json.dumps(registry).encode())
         with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"), \
