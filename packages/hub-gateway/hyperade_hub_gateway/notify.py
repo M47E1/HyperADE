@@ -113,12 +113,15 @@ def _channels(rows, *, stored=False):
     return [_channel(row, stored=stored) for row in rows]
 
 
+def _file_version(info):
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def _revision(path):
     try:
-        info = path.lstat()
+        return _file_version(path.lstat())
     except FileNotFoundError:
         return None
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
 
 
 @dataclass
@@ -164,6 +167,32 @@ def _save(directory, temp):
     temp.published = True
     if _revision(directory.path / _FILENAME) != temp.version:
         raise OSError("Notification preferences changed during publication")
+
+
+def _rollback(directory, temp, previous):
+    # Delete only the verified handle (Windows) or its claimed entry (POSIX).
+    with directory.open_read(_FILENAME, delete=True) as stream:
+        info = os.fstat(stream.fileno())
+        if not info.st_ino or _file_version(info) != temp.version:
+            raise OSError("Notification preferences no longer owned by this writer")
+        directory.delete_open(_FILENAME, stream)
+
+    # A competing writer may already have reclaimed the name. Never replace it.
+    directory.same_location()
+    path = directory.path / _FILENAME
+    if previous is not None:
+        if os.name == "nt":
+            os.link(directory.path / previous.name, path)
+        else:
+            os.link(previous.name, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd,
+                    follow_symlinks=False)
+    restored = previous.version if previous is not None else None
+    if _revision(path) != restored:
+        raise OSError("Notification preferences changed during recovery")
+    if previous is not None:
+        directory.unlink(previous.name)
+        previous.published = True
+    return restored
 
 
 class NotifyStore:
@@ -402,15 +431,8 @@ class NotifyStore:
                 active.close(drop_pending=True)
             if temp.published:
                 try:
-                    directory.same_location()
-                    if _revision(path) != temp.version:
-                        raise OSError("Notification preferences no longer owned by this writer")
-                    if version is None:
-                        directory.unlink(_FILENAME)
-                    else:
-                        _save(directory, previous)
-                        self._revision = previous.version
-                except OSError as recovery:
+                    self._revision = _rollback(directory, temp, previous)
+                except (OSError, NotImplementedError) as recovery:
                     if previous is not None:
                         previous.retain = True
                     raise AdapterError(503, "notify_recovery_required",

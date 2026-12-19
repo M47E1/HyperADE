@@ -410,6 +410,51 @@ class ConfigTests(unittest.TestCase):
         with self.store.transaction() as db:
             self.assertEqual([r[0] for r in db.execute("SELECT kind FROM outbox")], [kind])
 
+    def test_notify_rollback_never_overwrites_a_reclaimed_name_after_ownership_check(self):
+        service = self.notifications()
+        path = self.root / "notify.json"
+        before = path.read_bytes()
+        newer = self.root / "other.token"
+        newer.write_bytes(b'{"min_interval":17}')
+        with self.reject_commit():
+            with blocked(os, "link") as restoring:
+                failed = self.pool.submit(service.update, {"enabled": False})
+                self.assertTrue(restoring.wait(2))
+                self.assertFalse(path.exists())
+                newer.replace(path)
+            with self.assertRaises(AdapterError) as error:
+                failed.result(2)
+        self.assertEqual(error.exception.code, "notify_recovery_required")
+        self.assertEqual(json.loads(path.read_bytes()), {"min_interval": 17})
+        backup, = self.root.glob(".notify-recovery-*.token")
+        self.assertEqual(backup.read_bytes(), before)
+
+    def test_first_notify_rollback_never_deletes_a_replacement(self):
+        service = notify.NotifyStore(self.root)
+        self.addCleanup(service.close)
+        service.bind_store(self.store)
+        path = self.root / "notify.json"
+        newer = self.root / "other.token"
+        newer.write_bytes(b'{"min_interval":19}')
+        with self.reject_commit():
+            with blocked(notify.Directory, "delete_open") as deleting:
+                failed = self.pool.submit(service.update, {"events": []})
+                self.assertTrue(deleting.wait(2))
+                if os.name == "nt":  # The checked handle pins the name through deletion.
+                    with self.assertRaises(PermissionError):
+                        newer.replace(path)
+                else:  # The POSIX quarantine must detect and return the raced entry.
+                    newer.replace(path)
+            with self.assertRaises(AdapterError) as error:
+                failed.result(2)
+        if os.name == "nt":
+            self.assertEqual(error.exception.code, "notify_unavailable")
+            self.assertFalse(path.exists())
+            self.assertTrue(newer.exists())
+        else:
+            self.assertEqual(error.exception.code, "notify_recovery_required")
+            self.assertEqual(json.loads(path.read_bytes()), {"min_interval": 19})
+
     def test_mesh_event_skips_subscription_lock(self):
         service = self.notifications()
         with service._lock:

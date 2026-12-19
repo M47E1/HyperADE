@@ -43,6 +43,11 @@ def _in_progress(status):
             "in_progress": True, "already_settled": False}
 
 
+def _inbox_unavailable():
+    return {"ok": False, "error": "inbox_unavailable", "action_completed": False,
+            "projection_confirmed": False, "already_settled": False}
+
+
 def _native_prompt(payload):
     # Distinguish actual prompts from legacy ID-only references and POST receipts.
     return bool(payload.get("filtered") or payload.get("truncated") or payload.get("has_secret")
@@ -684,14 +689,16 @@ def _dispatch_error(hub, item, status, code, reason, handler=None):
                  status if 400 <= status <= 599 else 502)
 
 
-def _error_code(raw, default="node_rejected"):
+def _error_receipt(raw):
     try:
         body = decode_json(raw, max_bytes=JSON_LIMIT)
-        if isinstance(body, dict) and isinstance(body.get("error"), str) and body["error"]:
-            return body["error"]
+        if isinstance(body, dict):
+            code = body.get("error")
+            completed = body.get("action_completed") is True or body.get("executed") is True
+            return (code if isinstance(code, str) and code else "node_rejected"), completed
     except ValueError:
         pass
-    return default
+    return "node_rejected", False
 
 
 def resolve_inbox_request(hub, item_id, payload, *, expected_epoch=None, owner_on_loopback=False):
@@ -885,29 +892,32 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
     with hub.write_scope(expected_epoch=expected_epoch, allow_demo=False,
                          demo_error=("inbox_disabled_in_demo", 409, "Decision inbox is disabled in demo mode")):
         if hub.store is None:
-            return reply({"error": "inbox_unavailable"}, 503)
+            return reply(_inbox_unavailable(), 503)
         # Phase 1: short SQLite transaction ONLY (no Hub lock, no network I/O).
         wire_decision = raw_decision
-        with hub.store.transaction() as db:
-            existing = inbox.get_item(db, item_id)
-            if existing is None:
-                return reply({"error": "not_found"}, 404)
-            if existing["status"] != "pending":
-                claimed, item = False, existing
-            else:
-                if existing["source"] == "mcp":
-                    if decision == "answer":
-                        return reply({"error": "invalid_request"}, 400)
-                    if decision == "cancel" and not owner_on_loopback:
-                        return reply({"error": "local_approvals_only"}, 403)
-                if existing["filtered"] and _blocked_when_filtered(
-                        decision, reason, answer, isinstance(raw_decision, dict)):
-                    return reply({"error": "filtered_decision_blocked"}, 403)
-                if existing["source"] == "adapter":
-                    if raw_decision is None:
-                        wire_decision = _map_adapter_decision(existing, decision, answer)
-                    terminal = _adapter_terminal(existing, wire_decision, decision)
-                claimed, item = inbox.claim_resolving(db, item_id)
+        try:
+            with hub.store.transaction() as db:
+                existing = inbox.get_item(db, item_id)
+                if existing is None:
+                    return reply({"error": "not_found"}, 404)
+                if existing["status"] != "pending":
+                    claimed, item = False, existing
+                else:
+                    if existing["source"] == "mcp":
+                        if decision == "answer":
+                            return reply({"error": "invalid_request"}, 400)
+                        if decision == "cancel" and not owner_on_loopback:
+                            return reply({"error": "local_approvals_only"}, 403)
+                    if existing["filtered"] and _blocked_when_filtered(
+                            decision, reason, answer, isinstance(raw_decision, dict)):
+                        return reply({"error": "filtered_decision_blocked"}, 403)
+                    if existing["source"] == "adapter":
+                        if raw_decision is None:
+                            wire_decision = _map_adapter_decision(existing, decision, answer)
+                        terminal = _adapter_terminal(existing, wire_decision, decision)
+                    claimed, item = inbox.claim_resolving(db, item_id)
+        except sqlite3.Error:
+            return reply(_inbox_unavailable(), 503)
         if not claimed:
             if item is None:
                 return reply({"error": "not_found"}, 404)
@@ -994,11 +1004,19 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
                     def project(db):
                         nonlocal projected_status
                         tasks.answer(db, *approval, since=since, node_generation=node_gen)
-                        _, row = inbox.finalize(db, item_id, terminal, reason=reason, extra_redact=redact)
-                        projected_status = row["status"] if row else None
+                        if settle_approval:
+                            _, row = inbox.finalize(db, item_id, terminal, reason=reason, extra_redact=redact)
+                            projected_status = row["status"] if row else None
 
                     try:
-                        hub.log.project(project, node_id=node_id, node_generation=node_gen)
+                        # EventLog.add can replay even without hub.lock. Disarm settlement
+                        # under the queue lock so retries project only the task receipt.
+                        with hub.log.ready:
+                            settle_approval = True
+                            try:
+                                hub.log.project(project, node_id=node_id, node_generation=node_gen)
+                            finally:
+                                settle_approval = False
                     except Exception as exc:
                         if isinstance(exc, sqlite3.Error):
                             gateway_logger.warning("Node command succeeded; retrying its task projection")
@@ -1014,7 +1032,11 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
             if allow_legacy_response:
                 return result
             return reply({"ok": True, "id": item_id, "status": terminal, "already_settled": False, "reason_forwarded": False}, 200)
-        code = _error_code(result[2]) if 400 <= status < 500 else f"node_http_{status}"
+        code, completed = _error_receipt(result[2])
+        if completed:
+            return _unconfirmed(hub, item_id)
+        if not 400 <= status < 500:
+            code = f"node_http_{status}"
         failure = _dispatch_error(hub, item, status, code, reason)
         return result if allow_legacy_response else failure
 
@@ -1044,7 +1066,8 @@ def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner
         state = _finish(hub, item_id, "cancelled", exc.code)
         if state != "cancelled":
             return _unconfirmed(hub, item_id, completed=False)
-        return reply({"ok": False, "error": exc.code, "status": state, "reason_forwarded": False}, exc.status)
+        return reply({"ok": False, "error": exc.code, "status": state,
+                      "already_settled": True, "reason_forwarded": False}, exc.status)
     except AdapterError as exc:
         return _dispatch_error(hub, item, exc.status, exc.code, reason, handler)
     if _negative_receipt(outcome):
@@ -1149,10 +1172,7 @@ def _external_mirror(hub, snap):
             logger.warning("Could not read external approval mirror")
             row = None
     if row is None and expected == "pending":
-        raise ApprovalSettlementError(503, {
-            "ok": False, "error": "inbox_unavailable", "status": "pending",
-            "action_completed": False, "projection_confirmed": False, "already_settled": False,
-        })
+        raise ApprovalSettlementError(503, dict(_inbox_unavailable(), status="pending"))
     if row and row["status"] == "resolving":
         raise ApprovalSettlementError(409, _in_progress("resolving"))
     if not row or row["status"] != expected:

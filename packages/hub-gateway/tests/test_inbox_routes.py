@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyperade_adapter_base import AdapterError, utc_now
+from hyperade_hub_gateway import inbox_service
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.remote import reply
@@ -244,6 +245,23 @@ class InboxRoutesTests(unittest.TestCase):
                                  "approval_already_resolved")
                 action.assert_called_once()
 
+    def test_external_respond_phase_one_failure_keeps_the_approval_pending(self):
+        with self.hub() as hub:
+            aid = hub.approvals.create({"title": "Review", "summary": "Change", "risk_level": "high"})["id"]
+            item, = hub.list_inbox({})["items"]
+            path = f"{EXTERNAL}/{aid}/respond"
+            with patch.object(hub.approvals, "respond", wraps=hub.approvals.respond) as action:
+                for step in ("get_item", "claim_resolving"):
+                    with self.subTest(step=step), patch.object(inbox, step, side_effect=sqlite3.OperationalError("busy")):
+                        result = self.api("POST", path, {"decision": "approve"}, 503)
+                        self.assertEqual(result, {"ok": False, "error": "inbox_unavailable",
+                                                  "action_completed": False, "projection_confirmed": False,
+                                                  "already_settled": False})
+                action.assert_not_called()
+            self.assertEqual(hub.approvals.get(aid)["status"], "pending")
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, item["id"])["status"], "pending")
+
     def test_external_respond_preserves_unconfirmed_action_receipt(self):
         with self.hub() as hub:
             aid = hub.approvals.create({"title": "Review", "summary": "Change", "risk_level": "high"})["id"]
@@ -328,6 +346,37 @@ class InboxRoutesTests(unittest.TestCase):
                 self.assertEqual(inbox.get_item(db, item["id"])["status"], "needs_reconcile")
             node.assert_called_once()
 
+    def test_queued_projection_replays_task_but_not_approval_before_unconfirmed(self):
+        node = Mock(return_value=reply({"ok": True}))
+        failed, replayed = Event(), Event()
+        answer, unconfirmed = tasks.answer, inbox_service._unconfirmed
+
+        def fail_once(*args, **kwargs):
+            answer(*args, **kwargs)
+            if not failed.is_set():
+                failed.set()
+                raise sqlite3.OperationalError("busy")
+            replayed.set()
+
+        def after_replay(*args, **kwargs):
+            # Let the real reconciler take the queued callback before settlement.
+            self.assertTrue(replayed.wait(3))
+            return unconfirmed(*args, **kwargs)
+
+        with self.hub(node) as hub:
+            hub._publish(approval_event("replay", title="Change"), demo=False)
+            item, = hub.list_inbox({})["items"]
+            with (patch.object(tasks, "answer", fail_once),
+                  patch.object(inbox_service, "_unconfirmed", after_replay)):
+                result = self.api("POST", f"/api/inbox/{item['id']}/resolve", {"decision": "accept"}, 503)
+            self.assertEqual((result["error"], result["status"]), ("needs_reconcile", "needs_reconcile"))
+            self.assertTrue(result["action_completed"])
+            self.assertFalse(result["projection_confirmed"])
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, item["id"])["status"], "needs_reconcile")
+                self.assertEqual(tasks.list_tasks(db)[0]["state"], "RUNNING")
+            node.assert_called_once()
+
     def test_negative_receipts_cannot_approve_or_implicitly_replay(self):
         node, handler = Mock(), Mock()
         with self.hub(node) as hub:
@@ -393,6 +442,20 @@ class InboxRoutesTests(unittest.TestCase):
                     self.assertEqual(inbox.get_item(db, item_id)["status"], "needs_reconcile")
             self.assertEqual(idx, len(outcomes))
             self.assertEqual(self.api("GET", "/api/inbox")["pending_count"], 0)
+
+    def test_non_success_receipt_reporting_execution_cannot_reopen_the_claim(self):
+        node = Mock()
+        with self.hub(node) as hub:
+            for flag in ("executed", "action_completed"):
+                node.return_value = reply({"error": "rejected", flag: True}, 409)
+                hub._publish(approval_event(flag, title="Run tests"), demo=False)
+                item, = hub.list_inbox({})["items"]
+                path = f"/api/inbox/{item['id']}/resolve"
+                result = self.api("POST", path, {"decision": "accept"}, 503)
+                self.assertEqual(result["status"], "needs_reconcile")
+                self.assertTrue(result["action_completed"])
+                self.assertTrue(self.api("POST", path, {"decision": "accept"})["already_settled"])
+            self.assertEqual(node.call_count, 2)
 
     def test_only_definite_rejections_can_be_retried(self):
         node = Mock()

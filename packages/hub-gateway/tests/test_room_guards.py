@@ -1,9 +1,11 @@
 """Room guards on the live Hub path with isolated SQLite and authenticated loopback SSE."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
@@ -162,6 +164,38 @@ class RoomHubTests(unittest.TestCase):
                     with self.assertRaises(rooms.RoomError):
                         captured(claimed, "accept", "", None, owner_on_loopback=True)
                     handler.assert_not_called()
+
+    def test_seat_removed_after_claim_reports_already_cancelled(self):
+        entered, release = Event(), Event()
+        handler = Mock(return_value={})
+        with self.hub() as hub, ThreadPoolExecutor(1) as pool:
+            with hub.store.transaction() as db:
+                rooms.create_room(db, "Room", "divide", room_id=ROOM)
+                seat = rooms.add_seat(db, ROOM, **BINDING)
+            item_id = self.decision(hub, seat, "claimed", handler)["id"]
+
+            def pause(*args, **kwargs):
+                entered.set()
+                release.wait(5)
+                return guarded(*args, **kwargs)
+
+            with hub._decision_handlers_lock:
+                guarded = hub._decision_handlers[item_id]
+                hub._decision_handlers[item_id] = pause
+            pending = pool.submit(hub.resolve_decision, item_id, "accept")
+            try:
+                self.assertTrue(entered.wait(2))
+                with hub.write_scope(), hub.lock, hub._room_transaction() as (db, ids):
+                    self.assertEqual(inbox.get_item(db, item_id)["status"], "resolving")
+                    rooms.seat_remove(db, ROOM, seat["id"], cancelled_decision_ids=ids)
+                    self.assertEqual(inbox.get_item(db, item_id)["status"], "cancelled")
+            finally:
+                release.set()
+            status, _, raw = pending.result(2)
+            result = json.loads(raw)
+            self.assertEqual((status, result["error"], result["status"]), (409, "stale_epoch", "cancelled"))
+            self.assertTrue(result["already_settled"])
+            handler.assert_not_called()
 
     def test_room_rollback_keeps_handler_and_external_cancellation_blocks_dispatch(self):
         with self.hub() as hub:
