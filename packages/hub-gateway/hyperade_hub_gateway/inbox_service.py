@@ -139,11 +139,11 @@ def broadcast_inbox_updated(hub, count=None):
 
 def _task_run(db, key, generation):
     return db.execute(
-        """SELECT task_id, state, turn_count, turn_id, turn_seq, node_instance_id, updated_at,
-                  approval_ids, resolved_ids, started_seq,
-                  (SELECT request_id FROM task_receipts WHERE task_id=tasks.id
-                   AND turn_count=tasks.turn_count) AS dispatch_id
-           FROM tasks JOIN task_runs ON task_id=id
+        """SELECT t.id AS task_id, state, t.turn_count, c.turn_id, t.turn_seq, t.node_instance_id,
+                  t.created_at, updated_at, approval_ids, resolved_ids, started_seq,
+                  r.request_id AS dispatch_id, r.task_id IS NOT NULL AS confirmed
+           FROM tasks t JOIN task_runs c ON c.task_id=t.id
+           LEFT JOIN task_receipts r ON r.task_id=t.id AND r.turn_count=t.turn_count
            WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=? AND revoked=0""",
         (*key, generation),
     ).fetchone()
@@ -219,7 +219,24 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
     return item
 
 
-def sync_thread_detail(hub, key, generation, detail, read_started):
+def _same_receipt(turn, detail, entry):
+    """Require positive identity and reject conflicting evidence, including nested fields."""
+    receipt = turn.receipt
+    seq, instance = receipt.get("turn_seq"), receipt.get("node_instance_id")
+    matched = False
+    for data in (detail, entry):
+        tid = data.get("turn_id") or data.get("turnId")
+        if (tid and tid != receipt["turn_id"]
+                or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
+                or data.get("node_instance_id", instance) != instance):
+            return False
+        if tid or (instance and data.get("node_instance_id") == instance
+                   and seq is not None and data.get("turn_seq") == seq):
+            matched = True
+    return matched
+
+
+def sync_thread_detail(hub, key, generation, detail, read_started, *, replay=False):
     """Project only a sanitized, explicit list from the same live thread and turn."""
     pending = detail.get("pending_approvals")
     if not isinstance(pending, list) or detail.get("id", key[2]) != key[2]:
@@ -228,13 +245,22 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
     try:
         with hub.store.transaction() as db:
             run = _task_run(db, key, generation)
-            if run and run["updated_at"] > read_started:
+            if not replay and run and run["updated_at"] > read_started:
                 return
-            if starting := hub.room_runner.starting_turn(key, generation, run):
-                meta = {k: v for k, v in detail.items() if k != "messages"}
-                starting.early_prompts[key] = lambda: sync_thread_detail(hub, key, generation, meta, read_started)
+            if starting := hub.room_runner.starting_turn(db, key, generation, run):
+                meta = {k: v for k, v in detail.items() if k not in ("messages", "pending_approvals")}
+                for entry in pending:
+                    req_id = entry.get("request_id") or entry.get("approval_id")
+                    if isinstance(req_id, str) and req_id:
+                        def replay_entry(filtered, entry=entry):
+                            prompt = dict(entry, filtered=True) if filtered else entry
+                            sync_thread_detail(hub, key, generation, dict(meta, pending_approvals=[prompt]),
+                                               read_started, replay=True)
+                        starting.defer_prompt(("detail", key, req_id), replay_entry, blocked_prompt(entry))
                 return
             turn = hub.room_runner.decision_turn(key, generation, run, detail)
+            if replay and (not turn or run["state"] in _FINISHED):
+                return
             epoch = _current_epoch(run, detail)
             known = {}
             if run and run["state"] in _FINISHED:
@@ -255,10 +281,11 @@ def sync_thread_detail(hub, key, generation, detail, read_started):
                 return
             ids = set()
             changed = False
-            complete = True
+            complete = not replay  # An early snapshot can prove presence, never absence.
             for entry in pending:
                 req_id = entry.get("request_id") or entry.get("approval_id")
-                if not isinstance(req_id, str) or not req_id or not _matches_run(run, entry):
+                if (not isinstance(req_id, str) or not req_id or not _matches_run(run, entry)
+                        or replay and not _same_receipt(turn, detail, entry)):
                     complete = False  # A mismatched/unnamed prompt is not evidence of absence.
                     continue
                 if req_id not in resolved:
@@ -307,11 +334,11 @@ def observe_published(hub, event, node_generation, *, filtered=False):
         with hub.store.transaction() as db:
             run = _task_run(db, key, node_generation or "")
             if kind in _APPROVAL_EVENTS:
-                if starting := hub.room_runner.starting_turn(key, node_generation, run):
+                if starting := hub.room_runner.starting_turn(db, key, node_generation, run):
                     req_id = payload.get("request_id") or payload.get("approval_id")
                     if isinstance(req_id, str):
-                        starting.early_prompts[key, req_id] = lambda: observe_published(
-                            hub, event, node_generation, filtered=filtered)
+                        starting.defer_prompt((key, req_id), lambda blocked: observe_published(
+                            hub, event, node_generation, filtered=blocked), filtered or blocked_prompt(payload))
                     return
             if event.get("node_generation", node_generation) != node_generation or not _matches_run(run, payload):
                 return
@@ -325,7 +352,7 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                     if not run or run["state"] != "WAITING_APPROVAL" or req_id not in json.loads(run["approval_ids"]):
                         return
                     if (not room_turn and payload.keys() <= {"request_id", "turn_id"}
-                            and _legacy_stub(db, hub._node(node_id, False), run, None)):
+                            and _legacy_stub(db, hub._peek_node(node_id), run, None)):
                         return  # Leave a proven legacy acknowledgement to the early-receipt path.
                 if not room_turn and _upsert_adapter(db, key, epoch, req_id, payload, filtered=filtered)[1]:
                     count = inbox.pending_count(db)
@@ -662,6 +689,8 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
                 raise AdapterError(409, "node_changed", "Target node is no longer active")
             with hub.store.transaction() as db:
                 run = _task_run(db, key, generation)
+                if hub.room_runner.starting_turn(db, key, generation, run):
+                    raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
                 try:
                     turn = hub.room_runner.decision_turn(key, generation, run, {})
                 except rooms.RoomError:
@@ -672,8 +701,6 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
                     if detail is None:
                         return None, False  # Live detail must also enter through the Room gate.
                     raise AdapterError(404, "not_found", "No pending Room approval")
-                if hub.room_runner.starting_turn(key, generation, run):
-                    raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
                 row = inbox.find_adapter_item(db, *key, req_id)
                 if not run or (row and row["epoch"] == run["turn_count"]):
                     return row, False
@@ -823,8 +850,17 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
         return _dispatch_error(hub, item, 502, "node_unavailable", reason)
     try:
         hub._ensure_node(node_id, node)
+        # Even a previously mirrored adapter item must not bypass an unresolved Room dispatch.
+        with hub.lock:
+            if hub.room_runner._isolated:
+                key = node_id, adapter, thread
+                with hub.store.transaction() as db:
+                    run = _task_run(db, key, node_gen)
+                    if hub.room_runner.starting_turn(db, key, node_gen, run):
+                        raise AdapterError(409, "unconfirmed_receipt", "Room turn not yet confirmed")
     except AdapterError as exc:
-        failure = _dispatch_error(hub, item, 502, exc.code, reason)
+        status = 409 if exc.code == "unconfirmed_receipt" else 502
+        failure = _dispatch_error(hub, item, status, exc.code, reason)
         return reply({"error": exc.code}, exc.status) if allow_legacy_response else failure
 
     body = raw_body if raw_body is not None else encode_json({"request_id": req_id, "decision": wire_decision})

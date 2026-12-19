@@ -56,6 +56,7 @@ LEGACY_ADAPTERS = {"codex", "agy-acp", "claude-code"}
 # Pairing stored the full built-in list as the discovery default, not a restriction.
 V05_ADAPTERS = LEGACY_ADAPTERS | {"opencode", "gemini-cli", "kimi-code", "qwen-code", "pi-rpc", "dsh"}
 _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "unsupported",
+                  "session_not_found", "thread_not_found", "adapter_retired", "unconfirmed_receipt",
                   "thread_busy", "stale_turn_seq", "git_read_failed", "unsafe_executable", "acp_probe_failed",
                   "agent_config_write_failed", "adapter_busy", "workspace_registry_full",
                   "git_ops_unavailable", "git_unavailable", "git_failed", "git_timeout", "git_output_limit",
@@ -70,6 +71,12 @@ _PUBLIC_ERRORS = ("not_found", "auth_required", "conflict", "invalid_request", "
                   "gh_unavailable", "gh_auth_required", "pr_failed",
                   "invalid_task_id", "invalid_base_ref", "invalid_worktreeinclude", "worktree_exists",
                   "unmanaged_worktree", "dirty_worktree", "worktree_force_local_only")
+
+
+def missing_session_message(message):
+    """Exact adapter diagnostics only. A missing route, adapter or workspace is not a lost session."""
+    return message in ("Unknown ACP session", "Unknown thread", "Claude Code session not found",
+                       "Pi session file is unavailable", "Thread not found", "Session not found")
 
 
 def reply(data, status=200):
@@ -424,6 +431,11 @@ class RemoteNode:
                         value = decode_json(raw, max_bytes=JSON_LIMIT)
                         if isinstance(value, dict) and value.get("error") in _PUBLIC_ERRORS:
                             error = value["error"]
+                            if (method == "POST" and status == 404 and error == "not_found"
+                                    and re.fullmatch(PREFIX + r"/agents/[^/]+/turns", target)
+                                    and (value.get("session_missing") is True
+                                         or missing_session_message(value.get("message")))):
+                                return reply({"error": error, "session_missing": True}, status)
                             seq = value.get("pre_restore_seq")
                             if method == "POST" and target.endswith("/restore") and type(seq) is int and seq > 0:
                                 return reply({"error": error, "pre_restore_seq": seq}, status)

@@ -377,6 +377,10 @@ class EphemeralManager:
                 return [], []
             return [node.snapshot() for node in self.nodes.values()], [dict(row) for row in self.archived]
 
+    def peek(self, node_id):
+        # Snapshot only: the expiry worker can hold cv while posting a notification to SQLite.
+        return None if self.hub.demo_mode else self.nodes.get(node_id)
+
     def get(self, node_id):
         with self.cv:
             self._expire(self.clock())

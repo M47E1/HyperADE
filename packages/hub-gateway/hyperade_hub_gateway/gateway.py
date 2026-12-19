@@ -10,7 +10,7 @@ import socket
 import sqlite3
 import tempfile
 from collections import OrderedDict, deque
-from contextlib import closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
@@ -798,7 +798,7 @@ class Gateway(SetupOnboarding):
         """Use the live target and authenticated request context, never a transport label or body flags."""
         with self.lock:
             embedded = (not self.demo_mode and node_id == self.local_id and isinstance(self.local, EmbeddedNode)
-                        and self._node(node_id, False) is self.local)
+                        and self._peek_node(node_id) is self.local)
             return {"is_local_embedded": embedded, "is_loopback_owner": owner_on_loopback is True}
 
     def request_room_tool_decision(self, room_id, seat_id, tool_name, *, expected_room_epoch, expected_seat_epoch,
@@ -849,7 +849,7 @@ class Gateway(SetupOnboarding):
     def reserve_unassisted_turn(self, room_id, *, expected_room_epoch, seat_id=None, expected_seat_epoch=None,
                                 owner_on_loopback=False):
         """Pass the seat and its epoch for dispatch: authenticate the live binding before charging the room."""
-        with self.write_scope(), self.lock:
+        with self.write_scope(), ExitStack() as finish, self.lock:
             with self._room_transaction() as (db, cancelled):
                 if seat_id is not None:
                     seat = rooms.get_seat(db, room_id, seat_id)
@@ -861,24 +861,19 @@ class Gateway(SetupOnboarding):
                 if result["paused_now"]:
                     self.room_runner._release(db, room_id)
             if result["paused_now"]:
-                retired, runs = self.room_runner._interrupt(room_id)
+                self.room_runner._interrupt(finish, room_id)
                 self._publish_room_event(result["event"])
-        if result["paused_now"]:
-            self.room_runner._stop(retired)
-            self.room_runner.notify_runs(runs)
         return result
 
     def stop_seat(self, room_id, seat_id, *, pause_room=True, expected_room_epoch=None):
-        with self.write_scope(), self.lock:
+        with self.write_scope(), ExitStack() as finish, self.lock:
             with self._room_transaction() as (db, cancelled):
                 self.room_runner._release(db, room_id, None if pause_room else seat_id)
                 result = rooms.stop_seat(db, room_id, seat_id, pause_room=pause_room,
                                          expected_room_epoch=expected_room_epoch, cancelled_decision_ids=cancelled)
-            retired, runs = self.room_runner._interrupt(room_id, None if pause_room else seat_id)
+            self.room_runner._interrupt(finish, room_id, None if pause_room else seat_id)
             for event in result["events"]:
                 self._publish_room_event(event)
-        self.room_runner._stop(retired)
-        self.room_runner.notify_runs(runs)
         return result
 
     def _publish_room_event(self, event):
@@ -1174,12 +1169,20 @@ class Gateway(SetupOnboarding):
             return False
         if status not in (404, 410) and not isinstance(detail, dict):
             return False
+        terminal = None
         with self.lock:
             if (not self.closed.is_set() and not self.demo_mode and self._node(node_id, False) is node
                     and self._node_generation(node_id) == expected_gen):
                 self.log.project()
                 with self.store.transaction() as db:
                     tasks.reconcile(db, task, detail)
+                    terminal = db.execute("""SELECT r.request_id FROM tasks t JOIN task_receipts r
+                                             ON r.task_id=t.id AND r.turn_count=t.turn_count
+                                             WHERE t.id=? AND t.node_generation=? AND t.turn_count=?
+                                             AND NOT t.revoked AND t.state IN ('DONE','ABORTED')""",
+                                          (task["id"], expected_gen, task["turn_count"])).fetchone()
+        if terminal and terminal[0]:
+            self.room_runner.reconciled(terminal[0])
         return True
 
     def _reconcile(self):
@@ -2027,6 +2030,12 @@ class Gateway(SetupOnboarding):
     def require_live_extensions(self):
         if self.demo_mode:
             raise AdapterError(409, "extensions_disabled_in_demo", "Extensions are disabled in demo mode")
+
+    def _peek_node(self, node_id):
+        """Identity check under the registry lock, including inside a store transaction."""
+        if node_id in self._pending_mesh_cleanup:
+            return None
+        return self.local if node_id == self.local_id else self.remote.get(node_id) or self.ephemeral.peek(node_id)
 
     def _node(self, node_id, demo):
         if demo:
