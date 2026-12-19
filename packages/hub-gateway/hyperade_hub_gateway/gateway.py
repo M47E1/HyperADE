@@ -1773,6 +1773,10 @@ class Gateway(SetupOnboarding):
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
                 if enabled != self.demo_mode or (not enabled and self._recovery_pending):
                     was_demo = self.demo_mode
+                    if enabled and self.store is not None:
+                        with self.store.transaction() as db:
+                            inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
+                            inbox.cancel_stale_room(db, reason="demo_mode_enabled")
                     if not enabled:
                         pending = self._real()
                     live = None if enabled else self.store
@@ -1781,11 +1785,6 @@ class Gateway(SetupOnboarding):
                     self._handoff_origins.clear()
                     if enabled:
                         self.approvals.set_paused(True)
-                        if self.store is not None:
-                            with suppress(sqlite3.Error):
-                                with self.store.transaction() as db:
-                                    inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
-                                    inbox.cancel_stale_room(db, reason="demo_mode_enabled")
                         with self._decision_handlers_lock:
                             self._decision_handlers.clear()
                     with self._mode_cv:

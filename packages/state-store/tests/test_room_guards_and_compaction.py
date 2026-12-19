@@ -174,6 +174,20 @@ class RoomGuards(unittest.TestCase):
                 self.assertEqual((row["filtered"], row["summary"], row["options_json"]), (1, "[redacted]", "[]"))
                 for secret in (raw, "private", "验证码", "口令"):
                     self.assertNotIn(secret, str(row))
+            first, created = rooms.record_tool_decision(
+                db, ROOM, self.sid, "AskUserQuestion", request_id="upgrade", **EPOCHS,
+                summary="Enter your password", options=[{"optionId": "a", "label": "中文口令"}], filtered=False,
+            )
+            self.assertTrue(created)
+            second, created2 = rooms.record_tool_decision(
+                db, ROOM, self.sid, "AskUserQuestion", request_id="upgrade", **EPOCHS,
+                summary="ignored", options=[{"optionId": "b", "label": "ignored"}], filtered=True,
+            )
+            self.assertFalse(created2)
+            self.assertEqual((second["id"], second["status"]), (first["id"], "pending"))
+            upgraded = dict(db.execute("SELECT * FROM decision_items WHERE id=?", (first["id"],)).fetchone())
+            self.assertEqual((upgraded["filtered"], upgraded["summary"], upgraded["options_json"]), (1, "[redacted]", "[]"))
+            self.assertNotIn("中文口令", str(upgraded))
 
     def test_room_cancellation_uses_literal_prefix_and_only_unsettled_room_items(self):
         with self.store.transaction() as db:

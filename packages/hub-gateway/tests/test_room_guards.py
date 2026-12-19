@@ -224,6 +224,14 @@ class RoomHubTests(unittest.TestCase):
                 rooms.create_room(db, "Room", "divide", room_id=ROOM)
                 seat = rooms.add_seat(db, ROOM, **BINDING)
             demo = unresolved(hub, "demo")
+            with patch.object(inbox, "cancel_stale_room", side_effect=sqlite3.OperationalError("locked")):
+                with self.assertRaises(sqlite3.OperationalError):
+                    hub.toggle_demo(True)
+            self.assertFalse(hub.demo_mode)
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, demo[0])["status"], "pending")
+            for item_id in demo:
+                self.assertIn(item_id, hub._decision_handlers)
             hub.toggle_demo(True)
             check_cancelled(hub, demo, "demo_mode_enabled")
             hub.toggle_demo(False)

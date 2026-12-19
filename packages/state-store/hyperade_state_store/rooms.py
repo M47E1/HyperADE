@@ -480,7 +480,7 @@ def record_tool_decision(db, room_id, seat_id, tool_name, *, request_id, expecte
     digest = sha256(json.dumps([tool_name, _identity(request_id)], separators=(",", ":")).encode("utf-8")).hexdigest()
     if filtered:
         summary, options = "[redacted]", None
-    return inbox.upsert_pending(
+    row, created = inbox.upsert_pending(
         db, source="room", kind="question" if tool_name == "AskUserQuestion" else "approval",
         node_id=seat["node_id"], adapter_id=seat["adapter_id"],
         thread_id=seat["thread_id"] or f"room:{room_id}:{seat_id}", epoch=room["epoch"],
@@ -488,6 +488,14 @@ def record_tool_decision(db, room_id, seat_id, tool_name, *, request_id, expecte
         title=tool_name, summary=_text(summary) if summary is not None else None,
         options=options, filtered=filtered, extra_redact=extra_redact,
     )
+    if filtered and not created and row is not None and row["status"] == "pending":
+        db.execute(
+            "UPDATE decision_items SET filtered=1, title=?, summary='[redacted]', options_json='[]' "
+            "WHERE id=? AND status='pending'",
+            (tool_name, row["id"]),
+        )
+        row = inbox.get_item(db, row["id"])
+    return row, created
 
 
 def _room_event(room, kind, **fields):
