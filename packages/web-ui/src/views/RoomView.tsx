@@ -15,6 +15,9 @@ import './room.css';
 
 const RoomCreateModal = lazy(() => import('./RoomCreateModal'));
 const AddSeatForm = lazy(() => import('./RoomCreateModal').then(m => ({ default: m.AddSeatForm })));
+const RoomMap = lazy(() => import('./RoomMap'));
+const RoomChronicle = lazy(() => import('./RoomChronicle'));
+const panes = ['feed', 'map', 'chronicle'] as const;
 
 type Actions = { disabled: boolean; write: (operation: () => Promise<unknown>) => Promise<boolean> };
 type Feed = { messages: RoomMessage[]; more: boolean };
@@ -252,9 +255,8 @@ function Tasks({ detail, disabled, write }: Actions & { detail: RoomDetail }) {
   </details>;
 }
 
-// B6-02: this feed is the default content pane below the shared room header and cards.
-function MessageFeed({ detail, feed, older, paging, disabled, write }: Actions & {
-  detail: RoomDetail; feed: Feed; older: () => void; paging: boolean;
+function MessageFeed({ detail, feed, older, paging, hidden, disabled, write }: Actions & {
+  detail: RoomDetail; feed: Feed; older: () => void; paging: boolean; hidden: boolean;
 }) {
   const { seats, room } = detail;
   const [body, setBody] = useState('');
@@ -265,8 +267,8 @@ function MessageFeed({ detail, feed, older, paging, disabled, write }: Actions &
   const options = mentionOptions(seats, body.slice(0, caret));
   const canSend = !disabled && room.status === 'active';
   useLayoutEffect(() => {
-    if (pinned.current && log.current) log.current.scrollTop = log.current.scrollHeight;
-  }, [feed.messages.at(-1)?.id]);
+    if (!hidden && pinned.current && log.current) log.current.scrollTop = log.current.scrollHeight;
+  }, [hidden, feed.messages.at(-1)?.id]);
 
   function mention(name: string) {
     const field = input.current;
@@ -280,7 +282,7 @@ function MessageFeed({ detail, feed, older, paging, disabled, write }: Actions &
     field.setSelectionRange(prefix.length, prefix.length);
   }
 
-  return <section class="panel stack" aria-label={t('roomMessages')}>
+  return <section class="panel stack room-feed" hidden={hidden} aria-label={t('roomMessages')}>
     <div class="row spread wrap">
       <h3>{t('roomMessages')}</h3>
       {feed.more && <button type="button" disabled={paging} onClick={older}>{t(paging ? 'readingData' : 'roomEarlier')}</button>}
@@ -326,6 +328,8 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave }: Actions & {
 }) {
   const [detail, setDetail] = useState<RoomDetail>();
   const [feed, setFeed] = useState<Feed>({ messages: [], more: false });
+  const [pane, setPane] = useState<typeof panes[number]>('feed');
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [paging, setPaging] = useState(false);
   const observer = useRef<ReturnType<typeof observeRoom>>();
@@ -371,7 +375,18 @@ function RoomPanel({ id, revision, disabled, write, onRoom, leave }: Actions & {
         <Seats detail={detail} disabled={locked} write={write}/>
         <Tasks detail={detail} disabled={locked} write={write}/>
       </div>
-      <MessageFeed detail={detail} disabled={locked} write={write} feed={feed} older={older} paging={paging}/>
+      <div class="row wrap" role="group" aria-label={t('roomViews')}>
+        {panes.map(name => <button key={name} type="button" aria-pressed={pane === name}
+          onClick={() => setPane(name)}>{t(`roomPane_${name}`)}</button>)}
+      </div>
+      {/* Keep the draft and scroll position for the lifetime of this room. */}
+      <MessageFeed detail={detail} disabled={locked} write={write} feed={feed}
+        older={older} paging={paging} hidden={pane !== 'feed'}/>
+      {pane !== 'feed' && <Suspense fallback={<Notice>{t('readingData')}</Notice>}>
+        {pane === 'map' ? <RoomMap detail={detail} messages={feed.messages}/> :
+          <RoomChronicle detail={detail} messages={feed.messages} expanded={expanded}
+            onExpand={(key, open) => setExpanded(prev => ({ ...prev, [key]: open }))}/>}
+      </Suspense>}
     </>}
   </div>;
 }
