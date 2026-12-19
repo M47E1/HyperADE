@@ -17,11 +17,14 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from hyperade_hub_gateway.extensions import HubExtensionContext
+from hyperade_hub_gateway.extensions import (
+    HubExtensionContext, _OFFICIAL_DIR_SHA256, _finalize_tree_hash, extension_tree_sha256,
+)
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN
+from hyperade_loopback_auth.fs import write_private
 from hyperade_ops_dx.ext_cli import check_extension
 from hyperade_ops_dx.ext_scanner import scan_extension
 from hyperade_protocol import validate_extension_manifest
@@ -35,6 +38,23 @@ SECRET = "fixture-signing-value"
 TG = {"X-Telegram-Bot-Api-Secret-Token": SECRET}
 TELEGRAM = {"enabled": True, "provider": "telegram", "secret": SECRET, "allowed_sender_ids": ["42"]}
 FEISHU = dict(TELEGRAM, provider="feishu", allowed_sender_ids=["ou_user"])
+
+
+def _fixture_digest(directory):
+    """Hash the actual source bytes for the HTTP fixture, which skips filesystem discovery."""
+    files = {}
+    for path in directory.rglob("*"):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            raw = path.read_bytes()
+            files[path.relative_to(directory).as_posix()] = len(raw), hashlib.sha256(raw).digest()
+    return _finalize_tree_hash(files)
+
+
+def _modified_copy(parent, name):
+    path = shutil.copytree(MODULES_DIR / name, parent / name)
+    doc = path / "README.md"
+    doc.write_bytes(b"!" + doc.read_bytes()[1:])  # One byte; manifest and backend unchanged.
+    return path
 
 
 def telegram(text, sender=42):
@@ -57,6 +77,7 @@ class CatalogTests(unittest.TestCase):
             path = MODULES_DIR / name
             for rel in REQUIRED_FILES:
                 self.assertTrue((path / rel).is_file(), rel)
+            self.assertEqual(_OFFICIAL_DIR_SHA256[name], _fixture_digest(path))
             manifest = validate_extension_manifest(json.loads((path / "extension.json").read_bytes()))
             self.assertEqual((manifest["id"], manifest["target"], manifest["backend"]), (name, "hub", "backend.py"))
             source = (path / "backend.py").read_text(encoding="utf-8")
@@ -109,6 +130,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(hub.extensions.accepts_bot_inbound())
                 self.assertEqual(len(hub.extensions._contexts), 3)
                 for name in (QUOTA, BOT):
+                    self.assertEqual(_OFFICIAL_DIR_SHA256[name], extension_tree_sha256(MODULES_DIR / name))
                     self.assertEqual(hub.extensions._contexts[name].data_dir, Path(tmp) / "ext-data" / name)
                 old = hub.extensions._contexts[BOT]
                 self.assertEqual(_call(old, "POST", "config", body=TELEGRAM)[0], 200)
@@ -120,6 +142,46 @@ class CatalogTests(unittest.TestCase):
                 self.assertFalse(hub.extensions.accepts_bot_inbound())
             finally:
                 hub.close()
+
+    def test_explicit_load_and_normal_repin_never_grant_privileges(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        source = Path(tmp.name) / "source"
+        bot, quota = (_modified_copy(source, name) for name in (BOT, QUOTA))
+        with (patch.dict(os.environ, HYPERADE_EXT_DIRS=""),
+              patch("hyperade_hub_gateway.gateway.current", side_effect=FileNotFoundError)):
+            hub = Gateway(data_dir=Path(tmp.name) / "data", local_node=UnavailableNode(), ext_dirs=[bot, quota])
+            self.addCleanup(hub.close)
+            store = hub.extensions.policy.store
+            self.assertEqual(store.load(), {})
+            self.assertFalse(hub.extensions.accepts_bot_inbound())
+            for name in (BOT, QUOTA):
+                self.assertEqual(hub.extensions._contexts[name].data_dir.parts[-2:], ("ext", name))
+                self.assertEqual(hub.extensions.policy.granted_capabilities[name], ())
+
+            digest = extension_tree_sha256(bot)
+            enable = {"enabled": True, "confirm_trust_sha256": digest}
+            with self.assertRaises(ValueError):
+                hub.toggle_extension(BOT, dict(enable, privileged_grants=digest))
+            hub.toggle_extension(BOT, enable)
+            self.assertFalse(hub.extensions.accepts_bot_inbound())
+            with store.lock():
+                state = store.load()
+                state[BOT]["privileged_grants"] = digest
+                write_private(store.path, json.dumps(state).encode())
+            hub.reload_extensions()
+            self.assertTrue(hub.extensions.accepts_bot_inbound())
+            previous = hub.extensions._contexts[BOT]
+            previous.status_counts()
+
+            doc = bot / "README.md"
+            doc.write_bytes(b"?" + doc.read_bytes()[1:])
+            hub.toggle_extension(BOT, dict(enable, confirm_trust_sha256=extension_tree_sha256(bot)))
+            self.assertNotIn("privileged_grants", store.load()[BOT])
+            self.assertFalse(hub.extensions.accepts_bot_inbound())
+            for ctx in (previous, hub.extensions._contexts[BOT]):
+                with self.assertRaises(PermissionError):
+                    ctx.status_counts()
 
     @unittest.skipUnless(shutil.which("node"), "Node is needed for the DOM fixture")
     def test_ui_reminders_masking_and_unmount(self):
@@ -293,21 +355,27 @@ class IngressTests(unittest.TestCase):
         server = GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN)
         self.addCleanup(server.server_close)
         self.port = server.server_port
-        registry = self.hub.extensions
+        self.root = Path(tmp.name)
         for name in (QUOTA, BOT):
-            directory = MODULES_DIR / name
-            manifest = validate_extension_manifest(json.loads((directory / "extension.json").read_bytes()))
-            registry.policy.catalog[name] = directory, manifest
-            private = Path(tmp.name) / name
-            private.mkdir(mode=0o700)
-            ctx = HubExtensionContext(name, directory, private, self.hub, registry.policy)
-            _load_script("_p2_" + name, directory / "backend.py").register_hub(ctx)
-            ctx._activate()
-            registry._contexts[name] = ctx
+            self.mount(MODULES_DIR / name)
         thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(thread.join, 2)
         self.addCleanup(server.shutdown)
+
+    def mount(self, directory, record=None):
+        registry = self.hub.extensions
+        manifest = validate_extension_manifest(json.loads((directory / "extension.json").read_bytes()))
+        name = manifest["id"]
+        registry.policy.catalog[name] = directory, manifest
+        registry.policy._bind_capabilities(name, manifest, _fixture_digest(directory), record)
+        private = self.root / name
+        private.mkdir(mode=0o700, exist_ok=True)
+        ctx = HubExtensionContext(name, directory, private, self.hub, registry.policy)
+        _load_script("_p2_" + name, directory / "backend.py").register_hub(ctx)
+        ctx._activate()
+        registry._contexts[name] = ctx
+        return ctx
 
     def http(self, method, path, body=None, headers=None, *, owner=False, expected=200):
         headers = dict(headers or {})
@@ -328,6 +396,45 @@ class IngressTests(unittest.TestCase):
 
     def configure(self, cfg=TELEGRAM):
         return self.http("POST", "/api/ext/bot-bridge/config", cfg, owner=True)
+
+    def assert_unprivileged(self, ctx):
+        for call in (ctx.usage_turns, ctx.status_counts, ctx.list_inbox,
+                     lambda: ctx.resolve_decision("id", "accept"), lambda: ctx._require("webhook.inbound")):
+            with self.assertRaises(PermissionError):
+                call()
+        self.assertFalse(self.hub.extensions.accepts_bot_inbound())
+        for owner in (False, True):
+            self.http("POST", INBOUND, telegram("/status"), TG, owner=owner, expected=403)
+
+    def test_one_byte_drift_denies_both_same_id_modules(self):
+        self.configure()
+        bot = self.mount(_modified_copy(self.root / "source", BOT))
+        quota = self.mount(_modified_copy(self.root / "source", QUOTA))
+        self.assert_unprivileged(bot)
+        self.assert_unprivileged(quota)
+        self.http("GET", "/api/ext/quota-panel/summary", owner=True, expected=403)
+
+    def test_copied_declaration_under_another_id_is_not_authority(self):
+        self.hub.extensions.close()
+        path = shutil.copytree(MODULES_DIR / BOT, self.root / "copy")
+        manifest = path / "extension.json"
+        manifest.write_text(json.dumps(dict(json.loads(manifest.read_bytes()), id="copy")), encoding="utf-8")
+        self.assert_unprivileged(self.mount(path))
+        digest = _fixture_digest(path)
+        self.assert_unprivileged(self.mount(path, dict(enabled=True, trusted_sha256=digest, privileged_grants=digest)))
+        self.http("POST", "/api/ext/copy/inbound", telegram("/status"), TG, owner=True, expected=403)
+
+    def test_privileged_pin_cannot_follow_a_changed_tree(self):
+        path = _modified_copy(self.root / "source", BOT)
+        digest = _fixture_digest(path)
+        record = dict(enabled=True, trusted_sha256=digest, privileged_grants=digest)
+        self.mount(path, record)
+        self.configure()
+        self.http("POST", INBOUND, telegram("/status"), TG)
+        doc = path / "README.md"
+        doc.write_bytes(b"?" + doc.read_bytes()[1:])
+        record["trusted_sha256"] = _fixture_digest(path)  # Only ordinary trust was renewed.
+        self.assert_unprivileged(self.mount(path, record))
 
     def test_only_active_literal_post_and_never_trust_hub_cookie_as_signature(self):
         self.http("POST", INBOUND, telegram("/status"), TG, expected=403)
@@ -367,7 +474,9 @@ class IngressTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             bridge.resolve_decision("id", "allow_always")
         path, manifest = reg.policy.catalog[BOT]
-        reg.policy.catalog[BOT] = path, dict(manifest, permissions_note="status.read")
+        manifest = dict(manifest, permissions_note="status.read")
+        reg.policy.catalog[BOT] = path, manifest
+        reg.policy._bind_capabilities(BOT, manifest, _fixture_digest(path), None)
         ctx = HubExtensionContext(BOT, path, bridge.data_dir, self.hub, reg.policy)
         ctx.route("POST", "inbound", lambda _: {"ok": True})
         ctx._activate()

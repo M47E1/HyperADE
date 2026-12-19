@@ -335,10 +335,13 @@ class ExtensionStateStore:
             validate_ext_id(ext_id)
             if (not isinstance(entry, dict)
                     or not {"enabled", "trusted_sha256"} <= entry.keys()
-                    or entry.keys() - {"enabled", "trusted_sha256", "warnings_accepted"}
+                    or entry.keys() - {"enabled", "trusted_sha256", "warnings_accepted", "privileged_grants"}
                     or type(entry["enabled"]) is not bool
                     or not isinstance(entry["trusted_sha256"], str)
                     or not re.fullmatch(r"(?:[0-9a-f]{64})?", entry["trusted_sha256"])
+                    or ("privileged_grants" in entry and (
+                        not isinstance(entry["privileged_grants"], str)
+                        or not _SHA256_RE.fullmatch(entry["privileged_grants"])))
                     or ("warnings_accepted" in entry and type(entry["warnings_accepted"]) is not bool)):
                 raise ValueError("Invalid extension state")
 
@@ -421,6 +424,10 @@ class ExtensionStateStore:
                 "trusted_sha256": trusted,
                 "warnings_accepted": warnings_accepted,
             }
+            # state[ext_id]["privileged_grants"] is a separate owner-pinned
+            # directory SHA-256. A toggle cannot create it or move it to new bytes.
+            if previous.get("privileged_grants") == trusted == previous.get("trusted_sha256"):
+                state[ext_id]["privileged_grants"] = trusted
             write_private(self.path, _private_bytes(state))
 
     def delete_extension(self, ext_id, *, reload=None):
@@ -658,6 +665,7 @@ class _LoadPolicy:
         self._cli = {Path(p).absolute() for p in cli}
         self._check = checked_setup_extensions(set(gui) - set(cli))
         self._manifests, self._pins, self._scan_cache = {}, {}, {}
+        self.granted_capabilities: dict[str, tuple[str, ...]] = {}
         self._snapshot = snapshot
         self._implicit_digests: dict[tuple[str, str], str] = dict(implicit_digests) if implicit_digests else {}
         self._implicit_sealed = bool(implicit_sealed)
@@ -752,8 +760,22 @@ class _LoadPolicy:
             if fingerprint != fingerprints.get("extension.json"):
                 raise OSError("Manifest changed during discovery")
             self._pins[os.path.normcase(path)] = {os.path.normcase(k): v for k, v in fingerprints.items()}
+            self._bind_capabilities(ext_id, manifest, meta["sha256"], record)
         self.catalog[ext_id] = path, manifest
         return allowed, meta
+
+    def _bind_capabilities(self, ext_id, manifest, digest, record):
+        # Same verified tree as the executable pins, never the ordinary trust
+        # confirmation. Keep the verdict on the host, not on the plugin context.
+        self.granted_capabilities.pop(ext_id, None)
+        note = manifest.get("permissions_note", "")
+        approved = record.get("privileged_grants") if record else None
+        for owner, grants in _HUB_GRANTS.items():
+            if note.startswith("[" + " ".join(grants) + "] "):
+                authorized = (ext_id == owner and manifest["target"] == "hub" and digest
+                              and digest in (_OFFICIAL_DIR_SHA256[owner], approved))
+                self.granted_capabilities[ext_id] = grants if authorized else ()
+                break
 
     def lookup(self, ext_id):
         try:
@@ -786,8 +808,12 @@ class _LoadPolicy:
         self.store.delete_extension(ext_id, reload=reload)
 
 
-# Schema 1 rejects unknown manifest keys. Require both a host allowlist and an
-# explicit capability declaration in the owner's pinned permissions note.
+# Raw extension_tree_sha256 pins, not registry.json's compressed archive hashes.
+# Lite does not ship modules/. Review and update pins with each official release.
+_OFFICIAL_DIR_SHA256 = MappingProxyType({
+    "quota-panel": "9400cc66423115981e2223e354a1879e212ce4553576a7c38f2db1172407b784",
+    "bot-bridge": "8b4f5cdad681af08368120ceb20d3cfc454d76718d6c27c2de52fabc09ff160f",
+})
 _HUB_GRANTS = {
     "quota-panel": ("usage.read",),
     "bot-bridge": ("status.read", "inbox.read", "inbox.resolve", "webhook.inbound"),
@@ -799,15 +825,12 @@ class HubExtensionContext(ExtensionContext):
         super().__init__(ext_id, ext_dir, data_dir)
         self._hub = hub
         self._store, self._manifest = policy.store, policy.lookup(ext_id)[1]
-        grants = _HUB_GRANTS.get(ext_id, ())
-        self._grants = ()
-        if (grants and self._manifest["target"] == "hub"
-                and self._manifest.get("permissions_note", "").startswith("[" + " ".join(grants) + "] ")):
-            self._grants = grants
 
     def _require(self, grant):
         self._hub.require_live_extensions()
-        if grant not in self._grants or self._hub.extensions._contexts.get(self.ext_id) is not self:
+        registry = self._hub.extensions
+        if (registry._contexts.get(self.ext_id) is not self
+                or grant not in registry.policy.granted_capabilities.get(self.ext_id, ())):
             raise PermissionError("Extension capability unavailable")
 
     def usage_turns(self):
@@ -911,7 +934,7 @@ class HubExtensions(ExtensionRegistry):
 
         def context(ext_id, root, data_dir):
             ctx = HubExtensionContext(ext_id, root, data_dir, hub, policy)
-            if ctx._grants:
+            if policy.granted_capabilities.get(ext_id):
                 # List-valued settings cannot use v1's scalar config_schema.
                 private = policy.store._config_paths(ext_id)[0].parent
                 _ensure_lock_dir(private.parent)
@@ -936,7 +959,8 @@ class HubExtensions(ExtensionRegistry):
 
     def accepts_bot_inbound(self):
         ctx = self._contexts.get("bot-bridge")
-        return ctx is not None and "webhook.inbound" in ctx._grants and ("POST", "inbound") in ctx._routes
+        return (ctx is not None and "webhook.inbound" in self.policy.granted_capabilities.get("bot-bridge", ())
+                and ("POST", "inbound") in ctx._routes)
 
     def request_limit(self, ext_id, relative):
         if (ext_id, relative) == ("bot-bridge", "inbound"):
@@ -944,7 +968,13 @@ class HubExtensions(ExtensionRegistry):
         return MAX_CONTEXT_REQ_BYTES if self._context_route(ext_id, relative) else DEFAULT_MAX_JSON_BYTES
 
     def dispatch(self, ext_id, method, subpath, query, headers, body):
+        # An ungranted privileged declaration must not reach a handler, even
+        # with a Hub cookie. Ordinary modules have no entry in this map.
+        if self.policy.granted_capabilities.get(ext_id) == ():
+            return reply({"error": "forbidden"}, 403)
         if (ext_id, method, subpath) == ("bot-bridge", "POST", "inbound"):
+            if not self.accepts_bot_inbound():
+                return reply({"error": "forbidden"}, 403)
             # Reject duplicates before ExtensionHeaders folds them; forward no Hub credentials.
             signed = {}
             for name, value in (headers or {}).items():
