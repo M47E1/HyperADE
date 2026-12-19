@@ -328,7 +328,10 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
             return False
 
     try:
-        for path, old, indirect in reader._candidates(source, rev):
+        # Check historical paths against both policies before similarity reads.
+        # File/directory swaps in these trees need not match the live checkout.
+        candidates, collisions = reader._candidates(source, rev, safe=safe)
+        for (path, old), indirect in candidates.items():
             redacted = indirect or any(not safe(p) for p in (path, old) if p)
             entry = dict(path=path, orig_path=old, additions=0, deletions=0, diff="", binary=False,
                          redacted=redacted, truncated=False, untracked=False)
@@ -340,9 +343,9 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
             result["files"].append(entry)
             if not redacted:
                 visible[path, old] = entry
-        reader._tracked_stats(source, rev, visible)
+        reader._tracked_stats(source, rev, visible, collisions)
         for entry in visible.values():
-            reader._tracked_patch(source, rev, entry, 3, min(budget, remaining // 2))
+            reader._tracked_patch(source, rev, collisions, entry, 3, min(budget, remaining // 2))
             text = entry["diff"]
             # Charge the escaped UTF-8 patch twice (file and aggregate).
             if 2 * (reader._json_size(text) - 2) > remaining:

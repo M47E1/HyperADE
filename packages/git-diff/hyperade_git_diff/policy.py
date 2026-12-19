@@ -6,8 +6,14 @@ import stat
 from pathlib import Path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+AGENT_DIRS = tuple(f".{agent}" for agent in ("codex", "claude"))
+_IDENTITY = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+             *(name + ".json" for name in AGENT_DIRS))
+_AGENT_PREFIXES = tuple(name + "-" for name in AGENT_DIRS)
 _PRIVATE = frozenset((".git", ".ssh", ".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
-                      ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json", "stt.json", "automations-secrets.json"))
+                      ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json", "stt.json",
+                      "automations-secrets.json", ".gitconfig", "bridge.json", "tracker.json", "channels.json",
+                      *AGENT_DIRS, *_IDENTITY))
 _SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
@@ -16,8 +22,9 @@ _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CON
 def is_sensitive_path(rel_path) -> bool:
     for name in os.fspath(rel_path).replace("\\", "/").casefold().split("/"):
         name = name.rstrip(" .")
-        if (name in _PRIVATE or ".sqlite" in name or name.endswith(_SECRETS)
-                or name.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))):
+        if (name in _PRIVATE or name.startswith(_IDENTITY) or name.startswith(_AGENT_PREFIXES)
+                or ".sqlite" in name or name.endswith(_SECRETS)
+                or name.startswith((".env.", ".token-", "id_rsa", "id_ed25519", "state.db"))):
             return True
     return False
 
@@ -65,7 +72,7 @@ def workspace_path(value):
     return root
 
 
-def target_info(root, relative):
+def target_info(root, relative, *, allow_directory=False):
     parts = relative_path(relative).split("/")
     path = root
     for i, part in enumerate(parts):
@@ -74,6 +81,8 @@ def target_info(root, relative):
             info = _info(path)
         except FileNotFoundError:
             return None
+        if allow_directory and i == len(parts) - 1 and stat.S_ISDIR(info.st_mode):
+            return info
         if (stat.S_ISDIR if i < len(parts) - 1 else stat.S_ISREG)(info.st_mode):
             continue
         raise ValueError("Path must identify a regular file")

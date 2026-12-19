@@ -29,8 +29,28 @@ CLI identity or SQLite files. Only set `allow_env_include=True` to opt into `.en
 The list is limited to 64 KiB and copies to 16 MiB total. The result reports
 `copied_files` and `skipped_files`. A sibling `.<task-id>.json` stores SHA-256
 digests for copies and `null` for missing sources. Later creation, modification or
-removal counts as dirty even for ignored files. The baseline is published atomically;
-initialization failure rolls back the new checkout and its unchanged branch.
+removal counts as dirty even for ignored files. The baseline is published atomically.
+
+Both deletion and initialization rollback run `git status --porcelain` before
+removal and refuse local changes. Rollback includes ignored files in the check.
+Before checkout completes, force removal requires a clean status or only
+staged deletions with an empty index confirmed by `git ls-files -z --`.
+After checkout, rollback checks the index and never uses `--force`. Immediately
+before unlinking each copy, it verifies that the path is still untracked or
+ignored and its hash is unchanged. After removing the copies, rollback rechecks
+the entire worktree (including ignored files) and index immediately before
+`git worktree remove`. Only successful removal permits deleting the branch
+if it still points to the initial commit.
+
+If rollback is refused before baseline publication, the checkout and branch
+remain without an external baseline. Even `delete_worktree(force=True)` will
+refuse removal; inspect and clean up the checkout manually.
+
+`delete_worktree` defaults to `force=False` and requires an actual boolean.
+Only the authenticated local desktop owner on the primary loopback Hub may
+explicitly request `force=True` (`force=1` over HTTP). The caller must enforce
+this authorization. It overrides dirty refusal only, never the identity, status,
+index or baseline checks.
 
 ## Agent API
 
@@ -43,8 +63,7 @@ Append to `/api/nodes/{node}/agents/{adapter}` (Hub) or
   `workspace` and `workspace_id`. The node checks registry capacity before Git writes.
 - `DELETE /worktrees/{task_id}?workspace_id=...&force=0&delete_branch=0` removes
   only a managed linked checkout. A dirty checkout returns 409
-  `dirty_worktree` with at most 50 `dirty_paths`. Only the authenticated local
-  desktop owner on the primary loopback Hub can use `force=1`. Branch deletion
+  `dirty_worktree` with at most 50 `dirty_paths` by default. Branch deletion
   uses Git's merged-only `branch -d`; check `branch_deleted` in the result.
   Removal clears the node's registrations for the checkout across adapters.
 

@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 from urllib.parse import quote, urlencode
 
 from hyperade_adapter_base import AdapterError
+from hyperade_artifact_sandbox import policy as artifact_policy
 from hyperade_drop import DropError
-from hyperade_git_diff import GitReadError
+from hyperade_git_diff import GitReadError, is_sensitive_path
 from hyperade_node_agent import NodeApp
 from hyperade_node_agent.app import MAX_MEDIA
 from hyperade_protocol import decode_json, encode_json
@@ -119,6 +120,122 @@ class GitRoutes(unittest.TestCase):
         self.assertGreater(result["additions"], 0)
         status, result = self.get("diff", path="notify.json", **query)
         self.assertEqual((status, result["diff"], result["redacted"]), (200, "", True))
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_diff_accepts_only_proven_old_child_of_directory_replaced_by_file(self):
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                            *args], cwd=self.root, env=env, timeout=10).decode().strip()
+
+        git("init", "-q", "--template=")
+        cfg = self.root / "cfg"
+        cfg.mkdir()
+        (cfg / "main.txt").write_bytes(b"public\n")
+        (cfg / "secrets.json").write_bytes(b"private fixture\n")
+        git("add", "-A")
+        git("update-ref", "HEAD", git("commit-tree", git("write-tree"), "-m", "fixture"))
+        (cfg / "secrets.json").unlink()
+        (cfg / "main.txt").rename(self.root / "moving")
+        cfg.rmdir()
+        (self.root / "moving").rename(cfg)
+        git("add", "-A")
+        status, result = self.get("diff", workspace_id=self.workspace_id, path="cfg/main.txt")
+        self.assertEqual((status, result["redacted"]), (200, False))
+        self.assertEqual(result["diff"], "diff --git a/cfg/main.txt b/cfg\nrename from cfg/main.txt\nrename to cfg\n")
+        with self.assertRaises(AdapterError) as error:
+            self.get("diff", workspace_id=self.workspace_id, path="cfg/missing.txt")
+        self.assertEqual((error.exception.status, error.exception.code), (400, "invalid_request"))
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_private_diff_paths_are_never_opened_or_forwarded(self):
+        agents = ("codex", "claude")
+        names = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+                 *(f".{agent}/auth.json" for agent in agents), *(f".{agent}/notes" for agent in agents),
+                 *(f".{agent}.json" for agent in agents), *(f".{agent}-cache/notes" for agent in agents),
+                 f"state_{5}.sqlite", "state.db", "bridge.json", "tracker.json", "channels.json", ".gitconfig")
+        paths = [*names, *("tracked/" + name for name in names)]
+        for name in paths:
+            target = self.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"private-fixture\n")
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        for args in (("init", "-q", "--template="), ("add", "-f", "--", "tracked")):
+            subprocess.run(["git", *args], cwd=self.root, env=env, check=True, capture_output=True)
+        query = dict(workspace_id=self.workspace_id, include_untracked="1")
+        with patch("os.open", wraps=os.open) as opened:
+            status, result = self.get("diff", **query)
+            self.assertEqual((status, result["redacted"], result["diff"]), (200, True, ""))
+            self.assertCountEqual([row["path"] for row in result["files"]], paths)
+            self.assertTrue(all(row["redacted"] and not row["diff"] for row in result["files"]))
+            self.assertNotIn("private-fixture", str(result))
+            with patch("hyperade_git_diff.workspace_diff") as read:
+                for name in paths:
+                    with self.subTest(path=name):
+                        status, result = self.get("diff", path=name.replace("/", "\\"), **query)
+                        self.assertEqual((status, result["redacted"], result["diff"]), (200, True, ""))
+                        self.assertEqual(result["workspace_id"], self.workspace_id)
+                        row, = result["files"]
+                        self.assertEqual((row["path"], row["redacted"], row["diff"]), (name, True, ""))
+                        self.assertNotIn("private-fixture", str(result))
+                read.assert_not_called()
+        protected = {self.root / name for name in paths}
+        self.assertFalse(protected.intersection(self.root / call.args[0] for call in opened.call_args_list))
+
+    def test_git_pre_read_policy_covers_artifact_sensitive_segments(self):
+        for name in (*artifact_policy._PRIVATE, *("file" + suffix for suffix in artifact_policy._SECRETS),
+                     ".env.prod", "state.db.backup", "cache.sqlite3-wal"):
+            with self.subTest(name=name):
+                self.assertTrue(artifact_policy.sensitive_segment(name))
+                self.assertTrue(is_sensitive_path("dir/" + name.upper() + "/file"))
+        self.assertFalse(artifact_policy.sensitive_segment(".gitconfig"))
+        self.assertTrue(is_sensitive_path(".gitconfig"))
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_redacted_diff_checks_repository_not_just_git_marker(self):
+        (self.root / ".git").mkdir()  # Not a repository.
+        with patch("hyperade_git_diff.workspace_diff") as read:
+            status, result = self.get("diff", workspace_id=self.workspace_id, path="auth.json")
+        read.assert_not_called()
+        self.assertEqual((status, result["redacted"], result["diff"]), (200, True, ""))
+        self.assertEqual((result["git_available"], result["is_git_repo"]), (True, False))
+
+    def test_redacted_diff_without_git_returns_complete_payload(self):
+        with patch("hyperade_git_diff.reader.shutil.which", return_value=None), \
+                patch("hyperade_git_diff.workspace_diff") as read:
+            status, result = self.get("diff", workspace_id=self.workspace_id, path="auth.json")
+        read.assert_not_called()
+        redacted = dict(diff="", redacted=True, additions=0, deletions=0, binary=False, truncated=False)
+        entry = dict(path="auth.json", orig_path=None, untracked=False, **redacted)
+        self.assertEqual(status, 200)
+        self.assertEqual(result, dict(workspace_id=self.workspace_id, scope="all", git_available=False,
+                                      is_git_repo=False, files=[entry], **redacted))
+
+    def test_diff_segment_guard_redacts_either_rename_side_and_rebuilds_totals(self):
+        rows = [dict(path="hidden/a", diff="private-fixture", additions=7, binary=True),
+                dict(path="visible", orig_path="hidden/b", diff="private-fixture", deletions=8),
+                dict(path="safe", diff="public", additions=2, deletions=1)]
+        payload = dict(files=rows, diff="private-fixturepublic", additions=9, deletions=9, binary=True)
+        with patch("hyperade_node_agent.app.sensitive_segment", side_effect=lambda name: name == "hidden"), \
+                patch("hyperade_git_diff.workspace_diff", return_value=payload) as read:
+            status, single = self.get("diff", workspace_id=self.workspace_id, path="hidden/a")
+            self.assertEqual((status, single["redacted"], single["diff"]), (200, True, ""))
+            read.assert_not_called()
+            status, result = self.get("diff", workspace_id=self.workspace_id)
+        self.assertEqual((status, result["redacted"], result["diff"]), (200, True, "public"))
+        self.assertEqual((result["additions"], result["deletions"], result["binary"]), (2, 1, False))
+        self.assertNotIn("private-fixture", str(result))
+        self.assertTrue(all(row["redacted"] and not row["diff"] for row in result["files"][:2]))
+
+    def test_sensitive_directory_still_requires_a_valid_file_path(self):
+        (self.root / "auth.json").mkdir()
+        with patch("hyperade_git_diff.workspace_diff") as read, self.assertRaises(AdapterError) as error:
+            self.get("diff", workspace_id=self.workspace_id, path="auth.json")
+        self.assertEqual((error.exception.status, error.exception.code), (400, "invalid_request"))
+        read.assert_not_called()
 
 
 class DropRouteMappingTests(unittest.TestCase):

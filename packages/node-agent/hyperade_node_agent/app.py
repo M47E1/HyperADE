@@ -811,13 +811,37 @@ class NodeApp(AgentManagement):
         if scope not in ("all", "staged", "unstaged") or include_untracked not in ("0", "1"):
             raise AdapterError(400, "invalid_request", "Invalid Git diff options")
         _, path = self._git_workspace(adapter_id, workspace_id)
+        policy = git_diff.policy
+        redacted = dict(diff="", redacted=True, additions=0, deletions=0, binary=False, truncated=False)
+
+        def sensitive(name):
+            return policy.is_sensitive_path(name) or any(map(sensitive_segment, name.replace("\\", "/").split("/")))
+
         try:
-            result = git_diff.workspace_diff(path, rel_path=rel_path or None, scope=scope,
+            selected = policy.relative_path(rel_path) if rel_path else None
+            if selected is not None and sensitive(selected):
+                policy.target_info(path, selected)
+                git = git_diff.reader._Git(policy.workspace_path(path), 3.0)
+                entry = dict(path=selected, orig_path=None, untracked=False, **redacted)
+                return dict(workspace_id=workspace_id, scope=scope, files=[entry], **redacted,
+                            git_available=git.available, is_git_repo=git.prepare())
+            # Only the reader can prove a public former child is now hidden by a file rename.
+            result = git_diff.workspace_diff(path, rel_path=selected, scope=scope,
                                              include_untracked=include_untracked == "1", max_bytes=262144)
         except git_diff.GitReadError:
             raise AdapterError(500, "git_read_failed", "Git read failed") from None
         except ValueError:
             raise AdapterError(400, "invalid_request", "Invalid Git diff path") from None
+        files = result.get("files") or ()
+        masked = False
+        for row in files:
+            if any(name and sensitive(name) for name in (row.get("path"), row.get("orig_path"))):
+                row.update(redacted)
+                masked = True
+        if masked:
+            result.update(redacted=True, diff="".join(row.get("diff", "") for row in files),
+                          binary=any(row.get("binary") for row in files),
+                          **{k: sum(row.get(k, 0) for row in files) for k in ("additions", "deletions")})
         return dict(result, workspace_id=workspace_id)
 
     def git_action(self, adapter_id, workspace_id, action, **options):

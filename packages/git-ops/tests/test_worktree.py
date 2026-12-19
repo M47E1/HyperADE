@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from hyperade_git_ops import GitOpError, create_worktree, delete_worktree, list_worktrees, worktree_path
+from hyperade_git_ops import GitOpError, create_worktree, delete_worktree, list_worktrees, worktree, worktree_path
 from hyperade_git_ops.runner import Git
 
 
@@ -275,6 +275,203 @@ class WorktreeTests(unittest.TestCase):
         self.assertEqual(git(self.repo, "branch", "--list", "hyperade/*"), "")
         self.assertEqual(len(list_worktrees(self.repo, self.data)), 1)
         self.assertEqual(self.create()["path"], str(path))
+
+    def test_failed_publication_preserves_local_changes_and_branch(self):
+        (self.repo / "local").mkdir()
+        (self.repo / "local/copy").write_bytes(b"ignored")
+        (self.repo / "copy").write_bytes(b"included")
+        (self.repo / ".worktreeinclude").write_text("local/copy\ncopy\n")
+        for task, name in (("new", "unexpected"), ("edit", "tracked"), ("draft", "local/draft"),
+                           ("ignored", "local/copy"), ("removed", "local/copy"), ("staged", "copy")):
+            path = worktree_path(self.repo, self.data, task)
+            target = path / name
+
+            def fail(staged, final):
+                if task == "removed":
+                    target.unlink()
+                elif task == "staged":
+                    git(path, "add", "--", name)
+                else:
+                    target.write_bytes(b"local edits")
+                raise OSError("publication failed")
+
+            with self.subTest(task=task), patch("hyperade_git_ops.worktree.os.replace", fail), \
+                    patch("hyperade_git_ops.worktree._force_remove") as force:
+                details = self.error(409, "dirty_worktree", self.create, task)
+                force.assert_not_called()
+                self.assertEqual(details["dirty_paths"], [name])
+                self.assertTrue(path.is_dir())
+                self.assertEqual(git(self.repo, "rev-parse", "refs/heads/hyperade/" + task),
+                                 git(path, "rev-parse", "HEAD"))
+                self.assertEqual((path / "copy").read_bytes(), b"included")
+                if task == "removed":
+                    self.assertFalse(target.exists())
+                elif task != "staged":
+                    self.assertEqual(target.read_bytes(), b"local edits")
+                if task == "draft":
+                    self.assertEqual(git(path, "check-ignore", name), name)
+                    self.error(403, "unmanaged_worktree", self.remove, task, force=True)
+                    self.assertEqual(target.read_bytes(), b"local edits")
+
+    def test_rollback_rechecks_copies_and_preserves_branch_on_cleanup_errors(self):
+        (self.repo / ".worktreeinclude").write_text("copy")
+        (self.repo / "copy").write_bytes(b"included")
+        check, unlink, run = worktree._rollback_paths, Path.unlink, Git.run
+        for task in ("changed", "staged", "locked", "remove"):
+            path = worktree_path(self.repo, self.data, task)
+            copy = path / "copy"
+
+            def verified(*args):
+                paths = check(*args)
+                self.assertFalse(paths)
+                if task == "changed":
+                    copy.write_bytes(b"late edit")
+                elif task == "staged":
+                    git(path, "add", "-f", "--", "copy")
+                return paths
+
+            def blocked(file, *args, **kwargs):
+                if task == "locked" and file == copy:
+                    raise PermissionError("locked")
+                return unlink(file, *args, **kwargs)
+
+            def remove(runner, *args, **kwargs):
+                if task == "remove" and args[:2] == ("worktree", "remove"):
+                    raise GitOpError(409, "git_failed", "cannot remove")
+                return run(runner, *args, **kwargs)
+
+            with self.subTest(task=task), patch.object(worktree, "_save_baseline", side_effect=OSError("full")), \
+                    patch.object(worktree, "_rollback_paths", verified), patch.object(Path, "unlink", blocked), \
+                    patch.object(Git, "run", remove):
+                if task in ("changed", "staged"):
+                    self.assertEqual(self.error(409, "dirty_worktree", self.create, task)["dirty_paths"], ["copy"])
+                    self.assertEqual(copy.read_bytes(), b"late edit" if task == "changed" else b"included")
+                    if task == "staged":
+                        self.assertEqual(git(path, "show", ":copy"), "included")
+                        self.assertEqual(git(path, "status", "--porcelain"), "A  copy")
+                else:
+                    self.error(500, "git_failed", self.create, task)
+                    if task == "locked":
+                        self.assertEqual(copy.read_bytes(), b"included")
+                self.assertTrue(path.is_dir())
+                self.assertEqual(git(self.repo, "rev-parse", "refs/heads/hyperade/" + task),
+                                 git(path, "rev-parse", "HEAD"))
+
+    def test_rollback_preserves_ignored_file_created_during_copy_cleanup(self):
+        (self.repo / "local").mkdir()
+        (self.repo / "local/copy").write_bytes(b"included")
+        (self.repo / ".worktreeinclude").write_text("local/copy\n")
+        path = worktree_path(self.repo, self.data, "job-1")
+        unlink = Path.unlink
+
+        def inject(file, *args, **kwargs):
+            unlink(file, *args, **kwargs)
+            if file == path / "local/copy":
+                (path / "local/draft").write_bytes(b"late edit")
+
+        with patch.object(worktree, "_save_baseline", side_effect=OSError("full")), \
+                patch.object(Path, "unlink", inject):
+            details = self.error(409, "dirty_worktree", self.create)
+        self.assertEqual(details["dirty_paths"], ["local/draft"])
+        self.assertFalse((path / "local/copy").exists())
+        self.assertEqual((path / "local/draft").read_bytes(), b"late edit")
+        self.assertEqual(git(path, "check-ignore", "local/draft"), "local/draft")
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/hyperade/job-1"), git(path, "rev-parse", "HEAD"))
+
+    def test_failed_publication_removes_only_unchanged_copies_without_force(self):
+        for name in ("local/copy", "not-ignored/copy"):
+            (self.repo / name).parent.mkdir()
+            (self.repo / name).write_bytes(b"included")
+        (self.repo / ".worktreeinclude").write_text("local/copy\nnot-ignored/copy\n")
+        path = worktree_path(self.repo, self.data, "job-1")
+
+        def fail(staged, final):
+            for name in ("local/copy", "not-ignored/copy"):
+                self.assertEqual((path / name).read_bytes(), b"included")
+            raise OSError("full")
+
+        with patch("hyperade_git_ops.worktree.os.replace", fail), \
+                patch("hyperade_git_ops.worktree._force_remove") as force:
+            self.error(500, "git_failed", self.create)
+        force.assert_not_called()
+        self.assertFalse(path.exists())
+        self.assertEqual(git(self.repo, "branch", "--list", "hyperade/*"), "")
+
+    def test_failed_checkout_or_status_never_discards_unverified_files(self):
+        run = Git.run
+        for task in ("untracked", "status-before", "status-after", "clean"):
+            path = worktree_path(self.repo, self.data, task)
+
+            def fail(runner, *args, **kwargs):
+                if args[0] == "read-tree" and task != "status-after":
+                    if task == "untracked":
+                        (path / "draft").write_bytes(b"keep")
+                    raise OSError("checkout failed")
+                if args[0] == "status" and task.startswith("status"):
+                    if task == "status-after":
+                        raise OSError("status unavailable")
+                    raise GitOpError(409, "git_failed", "status failed")
+                return run(runner, *args, **kwargs)
+
+            with self.subTest(task=task), patch.object(Git, "run", fail), \
+                    patch("hyperade_git_ops.worktree.os.replace", side_effect=OSError("full")):
+                if task == "untracked":
+                    self.assertEqual(self.error(409, "dirty_worktree", self.create, task)["dirty_paths"], ["draft"])
+                    self.assertEqual((path / "draft").read_bytes(), b"keep")
+                else:
+                    self.error(500, "git_failed", self.create, task)
+                branch = "hyperade/" + task
+                self.assertEqual(path.is_dir(), task != "clean")
+                self.assertEqual(bool(git(self.repo, "branch", "--list", branch)), task != "clean")
+
+    def test_failed_read_tree_preserves_staged_modified_and_ignored_files(self):
+        run = Git.run
+        for task, name in (("added", "draft"), ("staged", "tracked"), ("modified", "tracked"),
+                           ("ignored", "local/draft")):
+            path = worktree_path(self.repo, self.data, task)
+            file = path / name
+
+            def fail(runner, *args, **kwargs):
+                if args[0] != "read-tree":
+                    return run(runner, *args, **kwargs)
+                if task != "added":
+                    run(runner, *args, **kwargs)  # Index populated before checkout reported failure.
+                file.parent.mkdir(exist_ok=True)
+                file.write_bytes(b"local edits")
+                if task in ("added", "staged"):
+                    git(path, "add", "--", name)
+                raise OSError("checkout failed")
+
+            with self.subTest(task=task), patch.object(Git, "run", fail), \
+                    patch.object(worktree, "_force_remove") as force:
+                self.assertEqual(self.error(409, "dirty_worktree", self.create, task)["dirty_paths"], [name])
+                force.assert_not_called()
+                self.assertEqual(file.read_bytes(), b"local edits")
+                if task in ("added", "staged"):
+                    self.assertEqual(git(path, "show", ":" + name), "local edits")
+                self.assertEqual(git(self.repo, "rev-parse", "refs/heads/hyperade/" + task),
+                                 git(path, "rev-parse", "HEAD"))
+
+    def test_failed_read_tree_preserves_staged_deletion_in_populated_index(self):
+        path = worktree_path(self.repo, self.data, "job-1")
+        run = Git.run
+
+        def fail(runner, *args, **kwargs):
+            result = run(runner, *args, **kwargs)
+            if args[0] == "read-tree":
+                git(path, "rm", "--", "tracked")
+                self.assertEqual(git(path, "status", "--porcelain"), "D  tracked")
+                raise OSError("checkout failed")
+            return result
+
+        with patch.object(Git, "run", fail), patch.object(worktree, "_force_remove") as force:
+            self.assertEqual(self.error(409, "dirty_worktree", self.create)["dirty_paths"], ["tracked"])
+        force.assert_not_called()
+        self.assertTrue(path.is_dir())
+        self.assertFalse((path / "tracked").exists())
+        self.assertEqual(git(path, "ls-files"), ".gitignore")
+        self.assertEqual(git(path, "diff", "--cached", "--name-status"), "D\ttracked")
+        self.assertEqual(git(self.repo, "rev-parse", "refs/heads/hyperade/job-1"), git(path, "rev-parse", "HEAD"))
 
     def test_broken_baseline_or_index_is_local_to_one_listing_entry(self):
         broken = Path(self.create("bad")["path"])

@@ -1,12 +1,14 @@
 """Exercise the actual Git object store, index, refs and worktree, not a mock Git."""
 
 from hashlib import sha1
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -205,7 +207,7 @@ class CheckpointTests(unittest.TestCase):
         reader = Mock(_JSON_LIMIT=1 << 20, _json_size=lambda value: len(json.dumps(value)),
                       _limit=int, relative_path=str, GitReadError=RuntimeError)
         reader.is_sensitive_path.return_value = False
-        reader._candidates.return_value = [(name, None, False) for name in SECRET_PATHS]
+        reader._candidates.return_value = ({(name, None): False for name in SECRET_PATHS}, {})
         diff = checkpoints.checkpoint_diff(self.repo, THREAD, added["seq"], reader=reader)
         self.assertEqual([f["path"] for f in diff["files"] if f["redacted"]], list(SECRET_PATHS))
         self.assertEqual((diff["diff"], diff["additions"], diff["deletions"]), ("", 0, 0))
@@ -230,6 +232,58 @@ class CheckpointTests(unittest.TestCase):
         reverse = create_checkpoint(self.repo, THREAD, base_tree=forward["tree"], tree=legacy)
         self.assertEqual((forward["files_changed"], forward["additions"], forward["deletions"]), (1, 2, 1))
         self.assertEqual((reverse["files_changed"], reverse["additions"], reverse["deletions"]), (1, 1, 2))
+
+    def test_checkpoint_diff_filters_restricted_renames_during_directory_swap(self):
+        # Load the real sibling reader for this integration test only. The
+        # standalone git-ops suite deliberately has no git-diff import root.
+        package = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff"
+        spec = spec_from_file_location("fixture_git_diff", package / "__init__.py")
+        diff = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: diff}):
+            spec.loader.exec_module(diff)
+        reader = diff.reader
+
+        cfg = self.repo / "cfg"
+        cfg.mkdir()
+        shared = b"public unchanged\n" * 8
+        (cfg / "main.txt").write_bytes(shared + b"before\n")
+        (cfg / "secrets.json").write_bytes(b"private sibling\n")
+        (self.repo / "draft.part").write_bytes(b"private draft\n")
+        self.git("add", "-A")
+        base = self.git("write-tree")
+        private = self.git("rev-parse", base + ":cfg/secrets.json")
+        (cfg / "secrets.json").rename(self.repo / "ordinary.json")
+        (cfg / "main.txt").unlink()
+        cfg.rmdir()
+        cfg.write_bytes(shared + b"after\nextra\n")
+        (self.repo / "draft.part").unlink()
+        (self.repo / "other.part").write_bytes(b"private updated draft\n")
+        self.git("add", "-A")
+        row = create_checkpoint(self.repo, THREAD, base_tree=base, tree=self.git("write-tree"))
+        cfg.write_bytes(b"not the historical file\n")
+        run = reader._Git.run
+
+        def checked(git, *args, **options):
+            if args[0] == "cat-file":
+                self.assertNotEqual(args[-1], private)
+            if args[0] == "diff":
+                self.assertIn("--no-renames", args)
+                self.assertFalse(args[args.index("--") + 1:])
+            return run(git, *args, **options)
+
+        with patch.object(reader._Git, "run", checked):
+            result = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)
+        files = {entry["path"]: entry for entry in result["files"]}
+        self.assertEqual(files["ordinary.json"]["orig_path"], "cfg/secrets.json")
+        for name in ("ordinary.json", "draft.part", "other.part"):
+            self.assertEqual((files[name]["redacted"], files[name]["diff"]), (True, ""))
+        self.assertEqual((files["cfg"]["orig_path"], files["cfg"]["redacted"]), ("cfg/main.txt", False))
+        self.assertEqual((result["redacted"], result["additions"], result["deletions"]), (True, 2, 1))
+        self.assertEqual(result["diff"], files["cfg"]["diff"])
+        self.assertIn("rename from cfg/main.txt\nrename to cfg\n", result["diff"])
+        self.assertIn("-before\n+after\n+extra\n", result["diff"])
+        self.assertNotIn("private", result["diff"])
+        self.assertNotIn("historical", result["diff"])
 
     def test_restore_fails_closed_on_conflict_or_failed_protection(self):
         self.initial()

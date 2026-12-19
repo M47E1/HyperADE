@@ -13,7 +13,8 @@ _LIMIT = 4 << 20
 AGENT_DIRS = tuple(f".{agent}" for agent in ("codex", "claude"))
 PROTECTED_PATH = re.compile(r"(?:^|[/\\=])(?:\.git[/\\]hooks|\.gitconfig)(?:[/\\]|$)", re.I)
 _OPTIONS = frozenset("""
-    -b -d -m -u -z -- --no-checkout --porcelain --porcelain=v1 --no-renames --untracked-files=all --ignore-submodules=none
+    -b -d -m -u -z -- --no-checkout --porcelain --porcelain=v1 --no-renames
+    --untracked-files=all --ignored=traditional --ignore-submodules=none
     --cached --name-only --no-ext-diff --no-textconv --verify --quiet --end-of-options --left-right --count
     --path-format=absolute --git-common-dir --show-toplevel --symbolic-full-name
 """.split())
@@ -60,7 +61,7 @@ class Git:
         return self if self.root == root else Git(root, timeout=self.deadline - monotonic(), filters=self.filters)
 
     def run(self, *args, codes=(0,)):
-        if args == ("ls-files", "-co", "--exclude-standard", "-z", "--"):
+        if args in (("ls-files", "-co", "--exclude-standard", "-z", "--"), ("ls-files", "-z", "--")):
             self._check_paths()
             return self._exec(args)
         # Use complete options only: Git also accepts abbreviated long flags.

@@ -91,6 +91,17 @@ def _file(root, name, check):
     return info
 
 
+def _index_entries(git, scope):
+    # Limit explicit queries to the requested paths. An unmerged path has up
+    # to three modes, and a regular last stage doesn't make the others safe.
+    index = {}
+    raw = git._exec(("ls-files", "-t", "-z", "--stage", "--abbrev=8", "--", *scope))
+    for record in filter(None, raw.decode().split("\0")):
+        entry, name = record.split("\t", 1)
+        index.setdefault(name, []).append(entry.split())
+    return index
+
+
 def _select(git, paths, check, *, unstage=False, discard=False):
     all_files = paths == "*" and not discard
     if not all_files and (not isinstance(paths, list) or not paths or not all(isinstance(p, str) for p in paths)):
@@ -99,13 +110,7 @@ def _select(git, paths, check, *, unstage=False, discard=False):
     for name in scope:
         _file(git.root, name, check)
 
-    # Limit explicit queries to the requested paths. An unmerged path has up
-    # to three modes, and a regular last stage doesn't make the others safe.
-    index = {}
-    raw = git._exec(("ls-files", "-t", "-z", "--stage", "--abbrev=8", "--", *scope))
-    for record in filter(None, raw.decode().split("\0")):
-        entry, name = record.split("\t", 1)
-        index.setdefault(name, []).append(entry.split())
+    index = _index_entries(git, scope)
     names = _staged(git, scope) if unstage else index.keys() | cp._names(git, "--others", "--", *scope)
     selected = {}
     for name in sorted(names) if all_files else scope:
@@ -202,10 +207,10 @@ def _fingerprint(path, info):
     return [info.st_mode, digest.hexdigest()]
 
 
-def _save_receipt(git, commit, after):
+def _save_receipt(git, commit, metadata):
     ref, receipt = _discard_refs(git)
     with TemporaryFile() as stream:
-        stream.write(json.dumps(after, ensure_ascii=False).encode())
+        stream.write(json.dumps(metadata, ensure_ascii=False).encode())
         stream.seek(0)
         blob = git._write(("hash-object", "-w", "--stdin"), stdin=stream).decode().strip()
     cp._feed(git, ("update-ref", "--no-deref", "--stdin"), f"verify {ref} {commit}\ncreate {receipt} {blob}\n".encode())
@@ -222,10 +227,14 @@ def discard(workspace, paths, *, check=None):
     snapshot = _git(workspace, snapshot=True)
     protection = _protect(snapshot, saved)
     after = {}
+    checked_out = False
+    failure = None
     try:
         if any(cp._eligible(git.root, p) != saved[p] for p in files):
             raise GitOpError(409, "checkpoint_conflict", "Files changed during protection")
-        _pathspec(git, ("checkout",), tracked)
+        if tracked:
+            checked_out = True  # Even a failed checkout can have changed files.
+            _pathspec(git, ("checkout",), tracked)
         for name in tracked:
             after[name] = _fingerprint(git.root / name, _file(git.root, name, check))
         for name in files:
@@ -236,11 +245,51 @@ def discard(workspace, paths, *, check=None):
             (git.root / name).unlink()
             after[name] = None
     except (GitOpError, OSError) as exc:
-        raise GitOpError(409, "checkpoint_conflict", "Discard incomplete", checkpoint_id=protection["commit"]) from exc
-    finally:
-        # On partial deletion only the completed paths belong to undo.
-        _save_receipt(snapshot, protection["commit"], after)
+        failure = exc
+    # Failed unlinks are untouched; a checkout without fingerprints is not reversible automatically.
+    unverified = [name for name in tracked if name not in after] if checked_out else []
+    if after or unverified:
+        try:
+            _save_receipt(snapshot, protection["commit"], dict(version=2, after=after, unverified=unverified))
+        except (GitOpError, OSError) as exc:
+            failure = failure or exc
+    if failure:
+        raise GitOpError(409, "checkpoint_conflict", "Discard incomplete; protection checkpoint preserved",
+                         checkpoint_id=protection["commit"], unverified_paths=unverified) from failure
     return dict(ok=True, checkpoint_id=protection["commit"], pre_discard=protection)
+
+
+def _parse_receipt(raw):
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError
+        return obj
+
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(data, dict):
+            raise ValueError
+        # A legacy receipt can itself contain a file named "version".
+        if type(data.get("version")) is not int:
+            after, unverified = data, []
+        else:
+            if data["version"] != 2 or data.keys() != {"version", "after", "unverified"}:
+                raise ValueError
+            after, unverified = data["after"], data["unverified"]
+        if not isinstance(after, dict) or not isinstance(unverified, list):
+            raise ValueError
+        for name in (*after, *unverified):
+            if not isinstance(name, str) or not _allowed(name, False) or cp._protected(name):
+                raise ValueError
+        for value in after.values():
+            if value is not None and (not isinstance(value, list) or len(value) != 2
+                                      or type(value[0]) is not int or not isinstance(value[1], str)
+                                      or not re.fullmatch("[0-9a-f]{64}", value[1])):
+                raise ValueError
+        return after, unverified
+    except (ValueError, RecursionError):
+        raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt") from None
 
 
 def undo_discard(workspace, checkpoint_id=None, *, check=None):
@@ -248,14 +297,46 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
         _invalid("Invalid discard checkpoint")
     git = _git(workspace, snapshot=True)
     ref, receipt = _discard_refs(git)
-    commit, blob = _rev(git, ref), _rev(git, receipt)
-    if not commit or not blob or checkpoint_id is not None and checkpoint_id != commit:
+    commit = _rev(git, ref)
+    if not commit or checkpoint_id is not None and checkpoint_id != commit:
         raise GitOpError(404, "checkpoint_not_found", "No matching discard to undo")
+    blob = _rev(git, receipt)
+    if not blob:
+        raise GitOpError(409, "checkpoint_conflict", "Discard receipt missing; protection checkpoint preserved",
+                         checkpoint_id=commit)
+    after, unverified = _parse_receipt(git._exec(("cat-file", "blob", blob)))
+    if unverified or not after:
+        raise GitOpError(409, "checkpoint_conflict", "Discard not verified; protection checkpoint preserved",
+                         checkpoint_id=commit, unverified_paths=unverified)
     tree = _rev(git, commit + "^{tree}")
     before = cp._entries(git, tree)
-    after = json.loads(git._exec(("cat-file", "blob", blob)))
-    if not isinstance(after, dict):
+    # An unlinked file must have saved bytes. Validate the entire plan before restoring any path.
+    if any(expected is None and name not in before for name, expected in after.items()):
         raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt")
+    # Either format may omit a failed unlink, but not an unverified checkout.
+    if missing := sorted(before.keys() - after.keys()):
+        indexed = set(git._exec(("ls-files", "-z", "--", *missing)).split(b"\0"))
+        tracked_missing = [name for name in missing if name.encode() in indexed]
+        if tracked_missing:
+            raise GitOpError(409, "checkpoint_conflict",
+                             "Discard receipt is incomplete; protection checkpoint preserved",
+                             checkpoint_id=commit, unverified_paths=tracked_missing)
+        # An omitted unlink is only safe to skip while the user's file still exists.
+        missing_untracked = [name for name in missing if _file(git.root, name, check) is None]
+        if missing_untracked:
+            raise GitOpError(409, "checkpoint_conflict",
+                             "Discard receipt is missing removed files; protection checkpoint preserved",
+                             checkpoint_id=commit, unverified_paths=missing_untracked)
+    # Only checkout of a locally deleted index entry can create an unsaved file.
+    extra = sorted(after.keys() - before.keys())
+    if extra:
+        index = _index_entries(git, extra)
+        for name in extra:
+            match index.get(name):
+                case [[tag, "100644" | "100755", _, "0"]] if tag != "S":
+                    continue
+                case _:
+                    raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt")
     changed = GitOpError(409, "checkpoint_conflict", "Discarded files have since changed")
     saved = {}
     for name, expected in after.items():
@@ -271,7 +352,7 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
             if any(cp._eligible(git.root, p) != saved[p] for p in restore):
                 raise changed
             cp._feed(git, ("checkout-index", "-f", "-z", "--stdin"), b"".join(p.encode() + b"\0" for p in restore))
-    for name in after.keys() - before.keys():
+    for name in extra:
         if cp._eligible(git.root, name) != saved[name]:
             raise changed
         _plain(git.root / name).unlink()

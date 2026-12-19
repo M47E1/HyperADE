@@ -14,6 +14,8 @@ from .runner import AGENT_DIRS, PROTECTED_PATH, Git, GitOpError
 _TASK = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 _PREFIX = "hyperade/"
 _COPY_LIMIT = 16 << 20
+_ROLLBACK_STATUS = ("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+                    "--ignored=traditional", "--ignore-submodules=none", "--")
 _PRIVATE = {".git", ".ssh", ".gitconfig", "secrets.json", ".hyperade-private",
             "automations-secrets.json", "stt.json", "bridge.json", "tracker.json", "channels.json", *AGENT_DIRS}
 _IDENTITY = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
@@ -126,8 +128,7 @@ def _includes(root):
     return list(dict.fromkeys(line for line in map(str.strip, text.splitlines()) if line and not line.startswith("#")))
 
 
-def _copy_files(root, dest, names, allow_env):
-    hashes = {}
+def _copy_files(root, dest, names, allow_env, hashes):
     remaining = _COPY_LIMIT
     for name in names:
         if not _allowed(name, allow_env):
@@ -142,12 +143,12 @@ def _copy_files(root, dest, names, allow_env):
             continue
         except (GitOpError, OSError):
             continue
+        hashes[name] = None  # A partial write is not a verified copy.
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:  # Never replace checked-out files.
             stream.write(data)
         remaining -= len(data)
         hashes[name] = sha256(data).hexdigest()
-    return hashes
 
 
 def _save_baseline(path, hashes):
@@ -176,7 +177,60 @@ def _force_remove(git, dest):
     git._write(("worktree", "remove", "--force", str(_plain(dest))), dest)
 
 
+def _include_matches(path, expected):
+    try:
+        if expected is None:
+            _plain(path).lstat()
+            return False
+        return sha256(_read_file(path, _COPY_LIMIT)).hexdigest() == expected
+    except FileNotFoundError:
+        return expected is None
+
+
+def _rollback_paths(target, checked_out, hashes):
+    paths = _dirty(target, False) if checked_out else set()
+    raw = target.run(*_ROLLBACK_STATUS)
+    entries = [(item[:2], item[3:]) for item in raw.split(b"\0") if item]
+    if not checked_out:
+        unexpected = {name for status, name in entries if status != b"D "}
+        if unexpected or not entries:
+            return unexpected
+        # Staged deletions are expected only while the --no-checkout index is empty.
+        return {name for _, name in entries} if target.run("ls-files", "-z", "--") else set()
+
+    untracked = {name for status, name in entries if status in (b"??", b"!!")}
+    paths.update(untracked)
+    for name, expected in hashes.items():
+        key = name.encode()
+        if not _include_matches(target.root / name, expected):
+            paths.add(key)
+        elif expected is not None and key in untracked:
+            paths.discard(key)
+    # A staged change must survive even if the same path also appeared as untracked.
+    paths.update(name for status, name in entries if status not in (b"??", b"!!"))
+    return paths
+
+
+def _remove_clean_checkout(cleanup, target, dest, hashes):
+    """Unlink only an unchanged copy that is still untracked or ignored."""
+    for name, expected in hashes.items():
+        if expected is None:
+            continue
+        path = dest / name
+        key = name.encode()
+        status = target.run(*_ROLLBACK_STATUS, "./" + name if name.startswith("-") else name)
+        if status not in (b"?? " + key + b"\0", b"!! " + key + b"\0") or not _include_matches(path, expected):
+            return {key}
+        path.unlink()
+    late = _rollback_paths(target, True, {})
+    if late:
+        return late
+    cleanup.run("worktree", "remove", str(dest))
+    return set()
+
+
 def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow_env_include=False, expected_path=None):
+    """Roll back only a verified clean initialization; never force a completed checkout."""
     from .checkpoint import _clear_checkpoints
 
     if (not isinstance(base_ref, str) or not re.fullmatch(r"\w[\w./~^+-]{0,255}", base_ref)
@@ -198,16 +252,35 @@ def create_worktree(workspace, data_dir, task_id=None, *, base_ref="HEAD", allow
     # Retry any interrupted cleanup before reusing this task's namespace.
     _clear_checkpoints(git, dest)
     names = _includes(git.root)
+    checked_out = False
+    hashes = {}
     git.run("worktree", "add", "--no-checkout", "-b", branch, str(dest), head)
     try:
         # includeIf can enable new filters only on the task branch.
         git.at(dest).run("read-tree", "-m", "-u", "HEAD")
-        hashes = _copy_files(git.root, dest, names, allow_env_include)
+        checked_out = True
+        _copy_files(git.root, dest, names, allow_env_include, hashes)
         _save_baseline(baseline, hashes)
     except Exception as exc:
         # Fresh deadline for rollback. Never drop a ref that has advanced since add.
-        cleanup = Git(git.root)
-        _force_remove(cleanup, dest)
+        try:
+            target = Git(git.root).at(dest)
+            cleanup = target.at(git.root)  # Keep task-branch filters disabled during removal too.
+            paths = _rollback_paths(target, checked_out, hashes)
+        except (GitOpError, OSError):
+            raise GitOpError(500, "git_failed", "Could not verify worktree cleanliness during rollback") from exc
+        if not paths:
+            try:
+                if checked_out:
+                    paths = _remove_clean_checkout(cleanup, target, dest, hashes)
+                else:
+                    _force_remove(cleanup, dest)
+            except (GitOpError, OSError) as error:
+                raise GitOpError(500, "git_failed", "Could not remove worktree during rollback") from error
+        if paths:
+            raise GitOpError(409, "dirty_worktree",
+                             "Worktree initialization failed; rollback refused because worktree has local changes",
+                             dirty_paths=[p.decode("utf-8", "replace") for p in sorted(paths)[:50]]) from exc
         cleanup._write(("update-ref", "--no-deref", "-d", "refs/heads/" + branch, head))
         if isinstance(exc, OSError):
             raise GitOpError(500, "git_failed", "Could not initialize worktree") from exc
@@ -230,12 +303,7 @@ def _changed_includes(path):
                 and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected))):
             raise GitOpError(403, "unmanaged_worktree", "Invalid worktree baseline")
         try:
-            if expected is None:
-                _plain(path / name).lstat()
-            elif sha256(_read_file(path / name, _COPY_LIMIT)).hexdigest() == expected:
-                continue
-        except FileNotFoundError:
-            if expected is None:
+            if _include_matches(path / name, expected):
                 continue
         except (GitOpError, OSError):
             pass
@@ -293,6 +361,10 @@ def _verify_identity(primary, target, dest, branch):
 
 
 def delete_worktree(workspace, data_dir, task_id, *, force=False, delete_branch=False):
+    """Refuse dirty trees by default. Only the authenticated local desktop owner
+    on the primary loopback Hub may explicitly opt in to the boolean force=True.
+    This never skips identity, status, baseline or index checks.
+    """
     from .checkpoint import _clear_checkpoints
 
     task_id = _task(task_id)

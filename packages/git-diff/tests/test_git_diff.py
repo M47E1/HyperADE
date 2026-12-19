@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from hyperade_git_diff import GitReadError, is_sensitive_path, workspace_diff, workspace_summary
 from hyperade_git_diff.policy import FILE_ATTRIBUTE_REPARSE_POINT
-from hyperade_git_diff.reader import _Git
+from hyperade_git_diff.reader import _Git, _safe, _similar_moves, _tracked_stats, _untracked_patch
 
 _GIT = shutil.which("git.exe" if os.name == "nt" else "git")
 _TEMP_PARENT = Path(__file__).resolve().parents[1]
@@ -194,6 +194,250 @@ class GitDiffTests(unittest.TestCase):
                        self.diff("secrets.json"), self.diff("ordinary.json")):
             self.assertTrue(result["redacted"])
             self.assertEqual((result["diff"], result["additions"], result["deletions"]), ("", 0, 0))
+        self.write("ordinary.json", "private fixture\nworking edit\n")
+        edited, = self.diff("ordinary.json")["files"]
+        self.assertEqual((edited["orig_path"], edited["redacted"], edited["diff"]), ("secrets.json", True, ""))
+        run = _Git.run
+
+        def checked(git, *args, **options):
+            self.assertNotIn("--find-renames", args)
+            if "--numstat" in args or "--patch" in args:
+                self.assertNotIn("ordinary.json", args)
+            return run(git, *args, **options)
+
+        for selected in (None, "ordinary.json"):
+            with self.subTest(selected=selected), patch.object(_Git, "run", checked):
+                result = self.diff(selected, scope="unstaged")
+                row, = result["files"]
+                self.assertEqual(row["path"], "ordinary.json")
+                for item in (result, row):
+                    self.assertEqual((item["redacted"], item["diff"], item["additions"], item["deletions"]),
+                                     (True, "", 0, 0))
+
+    def test_unstaged_edits_inherit_indirect_origin_without_hiding_public_changes(self):
+        self.init()
+        self.write("ordinary.txt", "link target\n")
+        self.write("public.txt", "before\n")
+        blob = self.git("hash-object", "-w", "ordinary.txt")
+        self.git("update-index", "--add", "--cacheinfo", "120000", blob, "old-link")
+        self.git("update-ref", "HEAD", self.git("commit-tree", self.git("write-tree"), "-m", "link fixture"))
+        self.git("add", "--all", "--")
+        self.write("ordinary.txt", "link target\nedited\n")
+        self.write("public.txt", "after\n")
+        result = self.diff(scope="unstaged")
+        rows = {row["path"]: row for row in result["files"]}
+        self.assertTrue(rows["ordinary.txt"]["redacted"])
+        self.assertFalse(rows["public.txt"]["redacted"])
+        self.assertEqual(result["diff"], rows["public.txt"]["diff"])
+        self.assertEqual((result["additions"], result["deletions"]), (1, 1))
+
+    def test_similarity_reads_only_unpaired_public_files_in_summary_and_diff(self):
+        self.init()
+        private = {"ordinary.json": "secrets.json", "after.txt": "rename.pem"}
+        for name in private.values():
+            self.write(name, f"private fixture {name}\n")
+        base = "".join(f"public line {n}\n" for n in range(12))
+        self.write("old.txt", base + "before\n")
+        self.write("removed.key", "private fixture removed\n")
+        self.snapshot()
+        for dest, source in private.items():
+            self.git("mv", "--", source, dest)
+        self.git("mv", "--", "old.txt", "new.txt")
+        self.write("new.txt", base + "after\n")
+        (self.root / "removed.key").unlink()
+        self.write("new.token", "private fixture added\n")
+        self.git("add", "--all", "--")
+        run = _Git.run
+        similarity = []
+
+        def checked(git, *args, **options):
+            if args[0] == "status":
+                self.assertIn("--no-renames", args)
+            if "--find-renames" in args or "--renames" in args:
+                paths = args[args.index("--") + 1:]
+                self.assertCountEqual(paths, ["old.txt", "new.txt"])
+                if "--raw" in args:
+                    similarity.append(paths)
+            return run(git, *args, **options)
+
+        for read in (self.summary, self.diff):
+            similarity.clear()
+            with self.subTest(read=read.__name__), patch.object(_Git, "run", checked):
+                result = read()
+                self.assertTrue(similarity)
+                rows = {f["path"]: f for f in result["files"]}
+                for dest, source in private.items():
+                    self.assertEqual((rows[dest]["orig_path"], rows[dest]["redacted"]), (source, True))
+                    self.assertNotIn(source, rows)
+                public = rows["new.txt"]
+                self.assertEqual((public["orig_path"], public["redacted"]), ("old.txt", False))
+                self.assertNotIn("private fixture", str(result))
+                if "diff" in result:
+                    self.assertEqual((result["additions"], result["deletions"]), (1, 1))
+                    self.assertIn("+after\n", result["diff"])
+                else:
+                    self.assertEqual((public["index_status"], result["counts"]["staged"]), ("R", 5))
+
+    def test_identity_paths_are_redacted_before_open_or_patch(self):
+        self.init()
+        agents = ("codex", "claude")
+        names = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
+                 *(f".{agent}/auth.json" for agent in agents), *(f".{agent}/notes" for agent in agents),
+                 *(f".{agent}.json" for agent in agents), *(f".{agent}-cache/notes" for agent in agents),
+                 f"state_{5}.sqlite", "state.db", "bridge.json", "tracker.json", "channels.json", ".gitconfig")
+        tracked = ["tracked/" + name for name in names]
+        for path in tracked:
+            self.write(path, "private-fixture-before\n")
+        self.snapshot()
+        paths = [*tracked, *names]
+        for path in paths:
+            self.write(path, "private-fixture-after\n")
+
+        git = _Git(self.root, 15)
+        with patch("hyperade_git_diff.reader.target_info") as info, \
+                patch("hyperade_git_diff.reader.workspace_path") as workspace, patch("os.open") as opened:
+            for path in paths:
+                self.assertFalse(_safe(git, path), path)
+                entry = dict(path=path, diff="", redacted=False)
+                _untracked_patch(git, entry, 3, 1024)
+                self.assertEqual((entry["redacted"], entry["diff"]), (True, ""), path)
+            info.assert_not_called()
+            workspace.assert_not_called()
+            opened.assert_not_called()
+
+        with patch("os.open", wraps=os.open) as opened:
+            summary = self.summary()
+            self.assertCountEqual([row["path"] for row in summary["files"]], paths)
+            self.assertTrue(all(row["redacted"] and "diff" not in row for row in summary["files"]))
+            self.assertNotIn("diff", summary)
+            self.assertNotIn("private-fixture", str(summary))
+            full = self.diff(include_untracked=True)
+            self.assertCountEqual([row["path"] for row in full["files"]], paths)
+            self.assertCountEqual([row["path"] for row in full["files"] if row["untracked"]], names)
+            self.assertEqual((full["redacted"], full["diff"]), (True, ""))
+            self.assertNotIn("private-fixture", str(full))
+            for row in full["files"]:
+                with self.subTest(path=row["path"]):
+                    self.assertEqual((row["redacted"], row["diff"]), (True, ""))
+                    direct = self.diff(row["path"])
+                    self.assertEqual((direct["redacted"], direct["diff"]), (True, ""))
+                    self.assertNotIn("private-fixture", str(direct))
+        protected = {self.root / name for name in paths}
+        self.assertFalse(protected.intersection(self.root / call.args[0] for call in opened.call_args_list))
+
+    def test_mixed_tracked_stats_and_patches_only_pass_validated_paths(self):
+        self.init()
+        public = "ordinary file.txt"
+        private = ("sub/auth.json", "bridge.json", "state.db.backup")
+        for version in ("base", "index", "working"):
+            self.write(public, version + "\n")
+            for path in private:
+                self.write(path, "private-fixture-" + version + "\n")
+            if version == "base":
+                self.snapshot()
+            elif version == "index":
+                self.git("add", "--all", "--")
+
+        popen = subprocess.Popen
+        calls = []
+
+        def checked(argv, **kwargs):
+            self.assertTrue(set(private).isdisjoint(argv))
+            for flag in ("--numstat", "--patch"):
+                if flag in argv:
+                    self.assertEqual(argv[argv.index("--") + 1:], [public])
+                    calls.append(flag)
+            return popen(argv, **kwargs)
+
+        for scope in ("all", "staged", "unstaged"):
+            calls.clear()
+            with self.subTest(scope=scope), patch("subprocess.Popen", checked):
+                result = self.diff(scope=scope)
+                self.assertCountEqual(calls, ["--numstat", "--patch"])
+                self.assertTrue(result["redacted"])
+                self.assertEqual((result["additions"], result["deletions"]), (1, 1))
+                self.assertIn(public, result["diff"])
+                self.assertNotIn("private-fixture", str(result))
+
+    def test_numstat_batches_bound_quoted_utf16_and_keep_renames_together(self):
+        prefix = "name with spaces " + "\U0001f310" * 60
+        entries = {(f"{prefix}new{i}", None): dict(additions=0, deletions=0) for i in range(240)}
+        entries["dest", "source"] = dict(additions=0, deletions=0)
+        entries[prefix + "new", prefix + "old"] = dict(additions=0, deletions=0)
+        batches = []
+
+        def run(*args):
+            cmd = subprocess.list2cmdline([*git.command, *args])
+            self.assertLess(len(cmd.encode("utf-16-le")) // 2, 32767)
+            paths = args[args.index("--") + 1:]
+            self.assertTrue(paths)
+            if "--find-renames" in args:
+                if paths == ("source", "dest"):
+                    return 0, b"0\t2\tsource\0" b"1\t0\tdest\0", False
+                self.assertEqual(paths, (prefix + "old", prefix + "new"))
+                return 0, f"1\t2\t\0{paths[0]}\0{paths[1]}\0".encode(), False
+            self.assertIn("--no-renames", args)
+            batches.append(paths)
+            rows = [f"1\t2\t{path}\0" for path in paths]
+            return 0, "".join(rows).encode(), False
+
+        git = SimpleNamespace(command=["git", "-c", "filter.test.clean=" + "x" * 4096], run=run)
+        _tracked_stats(git, ("--cached",), entries)
+        self.assertGreater(len(batches), 1)
+        self.assertTrue(all(row == dict(additions=1, deletions=2) for row in entries.values()))
+
+    def test_similarity_batches_pair_across_quoted_utf16_command_lines(self):
+        prefix = "spaces " + "\U0001f310" * 50
+        expected = {f"{prefix}new{i:03}": f"{prefix}old{299-i:03}" for i in range(300)}
+        batches = []
+
+        def run(*args):
+            cmd = subprocess.list2cmdline([*git.command, *args])
+            self.assertLess(len(cmd.encode("utf-16-le")) // 2, 32767)
+            self.assertIn("--find-renames", args)
+            paths = set(args[args.index("--") + 1:])
+            self.assertTrue(paths.intersection(expected) and paths.intersection(expected.values()))
+            batches.append(paths)
+            records = [f":100644 100644 1111 2222 R080\0{old}\0{new}\0"
+                       for new, old in expected.items() if {new, old} <= paths]
+            return 0, "".join(records).encode(), False
+
+        git = SimpleNamespace(command=["git", "-c", "filter.test.clean=" + "x" * 4096], run=run)
+        self.assertEqual(_similar_moves(git, ("--cached",), set(expected), set(expected.values())), expected)
+        self.assertGreater(len(batches), 1)
+
+    def test_rename_limit_keeps_filtered_additions_and_deletions_separate(self):
+        self.init()
+        ordinary = "".join(f"public line {i}\n" for i in range(12))
+        private = "".join(f"private-fixture {i}\n" for i in range(12))
+        self.write("old.txt", ordinary + "before\n")
+        self.write("auth.json", private + "before\n")
+        self.snapshot()
+        self.git("mv", "--", "old.txt", "new.txt")
+        self.git("mv", "--", "auth.json", "bridge.json")
+        self.write("new.txt", ordinary + "after\n")
+        self.write("bridge.json", private + "after\n")
+        self.git("add", "--all", "--")
+
+        # The full candidate set exceeds the limit; filtering the private pair
+        # first would let Git turn two independent records into a rename.
+        for limit, expected in (("1", {"new.txt": (None, 13, 0), "old.txt": (None, 0, 13)}),
+                                ("10", {"new.txt": ("old.txt", 1, 1)})):
+            self.git("config", "diff.renameLimit", limit)
+            with self.subTest(limit=limit):
+                summary = {row["path"]: row["orig_path"] for row in self.summary()["files"] if not row["redacted"]}
+                self.assertEqual(summary, {name: stats[0] for name, stats in expected.items()})
+                result = self.diff(scope="staged")
+                self.assertTrue(result["redacted"])
+                self.assertNotIn("private-fixture", str(result))
+                public = {row["path"]: row for row in result["files"] if not row["redacted"]}
+                self.assertEqual(public.keys(), expected.keys())
+                for name, (old, added, deleted) in expected.items():
+                    row = public[name]
+                    self.assertEqual((row["orig_path"], row["additions"], row["deletions"]), (old, added, deleted))
+                    hunk = row["diff"].split("\n@@")[-1].splitlines()[1:]
+                    self.assertEqual((sum(s.startswith("+") for s in hunk), sum(s.startswith("-") for s in hunk)),
+                                     (added, deleted))
 
     def test_notification_credentials_do_not_consume_patch_budget(self):
         self.init()
@@ -225,6 +469,20 @@ class GitDiffTests(unittest.TestCase):
         self.write("nested/file.txt", "ok\n")
         self.assertIn("+ok", self.diff("nested\\file.txt")["diff"])
 
+    def _diff_without_prefix_pathspec(self, path, **kwargs):
+        run = _Git.run
+
+        def checked(git, *args, **options):
+            if "--numstat" in args or "--patch" in args or "--find-renames" in args:
+                paths = args[args.index("--") + 1:]
+                self.assertTrue(paths)
+                self.assertNotIn("cfg", paths)
+                self.assertFalse(any(map(is_sensitive_path, paths)))
+            return run(git, *args, **options)
+
+        with patch.object(_Git, "run", checked):
+            return self.diff(path, **kwargs)
+
     def test_directory_replaced_by_file_does_not_include_child_patches_or_stats(self):
         self.init()
         marker = "fixture-not-for-output"
@@ -238,14 +496,115 @@ class GitDiffTests(unittest.TestCase):
         self.git("add", "--all", "--")
         for path in ("cfg", None):
             with self.subTest(path=path):
-                result = self.diff(path)
+                result = self._diff_without_prefix_pathspec(path)
                 entry = next(row for row in result["files"] if row["path"] == "cfg")
                 self.assertEqual((entry["additions"], entry["deletions"]), (1, 0))
                 self.assertEqual((result["additions"], result["deletions"]), (1, 0))
-                self.assertIn("diff --git a/cfg b/cfg\n", entry["diff"])
-                self.assertIn("+replacement", result["diff"])
+                self.assertEqual(entry["diff"], "diff --git a/cfg b/cfg\nnew file mode 100644\n"
+                                                "--- /dev/null\n+++ b/cfg\n@@ -0,0 +1 @@\n+replacement\n")
+                self.assertEqual(result["diff"], entry["diff"])
                 for excluded in (marker, "cfg/.env", "second line", "cfg/ordinary.txt", "old child"):
                     self.assertNotIn(excluded, result["diff"])
+
+        self.write("cfg", "working\n界")
+        staged = self._diff_without_prefix_pathspec("cfg", scope="staged")
+        self.assertIn("+replacement", staged["diff"])
+        working = self._diff_without_prefix_pathspec("cfg")
+        self.assertEqual((working["additions"], working["deletions"]), (2, 0))
+        self.assertIn("+working\n+界\n\\ No newline at end of file\n", working["diff"])
+        cap = working["diff"].encode().index("界".encode()) + 1
+        clipped = self._diff_without_prefix_pathspec("cfg", max_bytes=cap)
+        self.assertTrue(clipped["truncated"])
+        self.assertEqual(clipped["diff"], working["diff"].encode()[:cap - 1].decode())
+        self.assertEqual(clipped["additions"], 2)
+
+        self.write("cfg", b"binary\0bytes")
+        self.git("add", "--", "cfg")
+        binary = self._diff_without_prefix_pathspec("cfg", scope="staged")
+        self.assertEqual((binary["binary"], binary["diff"], binary["additions"]), (True, "", 0))
+
+    def test_file_replaced_by_directory_reads_only_deleted_blob(self):
+        self.init()
+        self.write("cfg", "old text\nlast line")
+        self.snapshot()
+        (self.root / "cfg").unlink()
+        self.write("cfg/.env", "private-fixture\n")
+        self.git("add", "--all", "--")
+        for path in ("cfg", None):
+            with self.subTest(path=path), patch("os.open", wraps=os.open) as opened:
+                result = self._diff_without_prefix_pathspec(path, scope="staged")
+                self.assertFalse(any((self.root / call.args[0]).is_relative_to(self.root / "cfg")
+                                     for call in opened.call_args_list))
+                self.assertEqual((result["additions"], result["deletions"]), (0, 2))
+                self.assertEqual(result["diff"], "diff --git a/cfg b/cfg\ndeleted file mode 100644\n"
+                                                 "--- a/cfg\n+++ /dev/null\n@@ -1,2 +0,0 @@\n"
+                                                 "-old text\n-last line\n\\ No newline at end of file\n")
+                self.assertNotIn("private-fixture", str(result))
+                self.assertEqual(result["redacted"], path is None)
+        with patch("hyperade_git_diff.reader._UNTRACKED_LIMIT", 8):
+            capped = self._diff_without_prefix_pathspec("cfg")
+        self.assertEqual((capped["truncated"], capped["diff"]), (True, ""))
+        self.write("plain/file", "normal directory")
+        with self.assertRaises(ValueError):
+            self.diff("plain")
+
+    def test_rename_into_same_named_directory_uses_only_the_two_blobs(self):
+        self._check_collision_rename("cfg", "cfg/main.txt")
+
+    def test_rename_out_of_directory_with_restricted_sibling_reads_no_children(self):
+        self._check_collision_rename("cfg/main.txt", "cfg")
+
+    def _check_collision_rename(self, old, new):
+        self.init()
+        common = "unchanged line\n" * 8
+        self.write(old, common + "-- before\n")
+        if new == "cfg":
+            self.write("cfg/secrets.json", "private sibling\n")
+        self.snapshot()
+        self.git("mv", "--", old, "moving")
+        if new == "cfg":
+            (self.root / "cfg/secrets.json").unlink()
+            (self.root / "cfg").rmdir()
+        else:
+            (self.root / "cfg").mkdir()
+        self.git("mv", "--", "moving", new)
+        self.git("add", "--all", "--")
+        header = f"diff --git a/{old} b/{new}\nrename from {old}\nrename to {new}\n"
+
+        def verify(selected, expected, counts):
+            result = self._diff_without_prefix_pathspec(selected)
+            row, = (f for f in result["files"] if f["path"] == new)
+            self.assertEqual((row["orig_path"], row["redacted"], row["diff"]), (old, False, expected))
+            self.assertEqual((row["additions"], row["deletions"]), counts)
+            self.assertEqual((result["additions"], result["deletions"]), counts)
+            self.assertEqual(result["diff"], expected)
+            self.assertEqual(result["redacted"], selected is None and new == "cfg")
+            self.assertNotIn("private sibling", str(result))
+
+        for selected in (None, old, new):
+            with self.subTest(selected=selected, version="exact"):
+                verify(selected, header, (0, 0))
+        self.write(new, common + "++ after\n界")
+        changed = (header + f"--- a/{old}\n+++ b/{new}\n@@ -6,4 +6,5 @@\n" + " unchanged line\n" * 3
+                   + "--- before\n+++ after\n+界\n\\ No newline at end of file\n")
+        verify(old, changed, (2, 1))  # Working bytes have no stored blob.
+        self.git("add", "--", new)
+        for selected in (None, old, new):
+            with self.subTest(selected=selected, version="staged edit"):
+                verify(selected, changed, (2, 1))
+        cap = changed.encode().index("界".encode()) + 1
+        clipped = self._diff_without_prefix_pathspec(new, scope="staged", max_bytes=cap)
+        self.assertEqual((clipped["truncated"], clipped["diff"]), (True, changed.encode()[:cap - 1].decode()))
+        self.assertEqual((clipped["additions"], clipped["deletions"]), (2, 1))
+        empty = self._diff_without_prefix_pathspec(old, max_bytes=0)
+        self.assertEqual((empty["truncated"], empty["diff"], empty["additions"], empty["deletions"]), (True, "", 2, 1))
+        self.git("update-index", "--chmod=+x", "--", new)
+        executable = self._diff_without_prefix_pathspec(old, scope="staged")
+        modes = "old mode 100644\nnew mode 100755\n"
+        self.assertEqual(executable["diff"], changed.replace("rename from", modes + "rename from", 1))
+        self.assertEqual((executable["additions"], executable["deletions"]), (2, 1))
+        with self.assertRaises(ValueError):
+            self.diff("cfg/not-a-child" if new == "cfg" else "cfg/main.txt/not-a-child")
 
     def test_patch_header_allows_literal_space_followed_by_b_directory(self):
         self.init()
@@ -314,7 +673,7 @@ class GitDiffTests(unittest.TestCase):
 
     def test_json_budget_truncates_large_lists_and_keeps_summary_counts(self):
         self.init()
-        entries = [(f"{n}/" + "界" * 2000, None, "?", "?") for n in range(900)]
+        entries = [(f"{n}/" + "界" * 2000, None, "?", "?", None) for n in range(900)]
         with patch("hyperade_git_diff.reader._status", return_value=("main", entries)), \
                 patch("hyperade_git_diff.reader._safe", return_value=False):
             summary = self.summary()
@@ -383,7 +742,9 @@ class SensitivePathsTests(unittest.TestCase):
     def test_sensitive_components(self):
         for name in (".git/config", "nested/.SSH/config", ".gnupg/data", ".env", ".env.local",
                      "secrets.json", "sub/Secrets.JSON", "ext-data/demo/secrets.json", "Secrets.JSON. ",
-                     "config/nodes.json", "config/NOTIFY.json", "config/SETUP.json", "nested/.TOKEN-001", "state_5.sqlite-wal", "nested/data.SQLITE3",
+                     "config/nodes.json", "config/NOTIFY.json", "config/SETUP.json", "nested/.TOKEN-001",
+                     f"state_{5}.sqlite-wal", "nested/data.SQLITE3", "State.DB-journal", "AUTH.JSON.bak",
+                     "Sub\\Credentials.Json. \\child", *(f".{agent}.json.bak" for agent in ("codex", "claude")),
                      "x.key", "x.pem", "x.token", "x.pfx", "x.db", "x.db-wal", "x.db-shm", "x.lock",
                      "nested\\id_rsa.pub", "id_ed25519_backup", "node_modules/docs", ".scratch/results",
                      "nested/receipts/data"):

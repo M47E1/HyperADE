@@ -235,6 +235,12 @@ class GitActions(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b"first\r\n")
 
     def test_partial_unlink_returns_working_undo_for_completed_files_only(self):
+        self._partial_unlink(legacy=False)
+
+    def test_legacy_partial_unlink_allows_omitted_untracked_file(self):
+        self._partial_unlink(legacy=True)
+
+    def _partial_unlink(self, *, legacy):
         self.save()
         self.file.write_bytes(b"edited")
         first, locked = self.repo / "draft", self.repo / "locked"
@@ -252,9 +258,282 @@ class GitActions(unittest.TestCase):
         self.assertFalse(first.exists())
         self.assertEqual(self.file.read_bytes(), b"first\n")
         locked.write_bytes(b"newer")
-        ops.undo_discard(self.repo, error.details["checkpoint_id"])
+        if legacy:
+            self._rewrite_receipt(legacy=True)
+        self.assertTrue(ops.undo_discard(self.repo, error.details["checkpoint_id"])["ok"])
         self.assertEqual((self.file.read_bytes(), first.read_bytes(), locked.read_bytes()),
                          (b"edited", b"draft", b"newer"))
+        self.assertEqual(git(self.repo, "for-each-ref", "refs/hyperade"), "")
+
+    def _rewrite_receipt(self, *, legacy=False, omit=None, extra=None):
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        metadata = json.loads(git(self.repo, "cat-file", "blob", receipt))
+        self.assertEqual((metadata["version"], metadata["unverified"]), (2, []))
+        after = metadata["after"]
+        if omit:
+            del after[omit]
+        if extra:
+            after[extra.name] = actions._fingerprint(extra, extra.stat())
+        blob = git(self.repo, "hash-object", "-w", "--stdin", data=json.dumps(after if legacy else metadata))
+        git(self.repo, "update-ref", receipt, blob)
+        return ref, receipt, blob
+
+    def test_legacy_receipt_missing_tracked_file_refuses_before_restore(self):
+        self._missing_tracked_file(legacy=True)
+
+    def test_v2_receipt_missing_tracked_file_refuses_before_restore(self):
+        self._missing_tracked_file(legacy=False)
+
+    def _missing_tracked_file(self, *, legacy):
+        other = self.repo / "other"
+        self.file.write_bytes(b"first")
+        other.write_bytes(b"second")
+        git(self.repo, "add", "--", "tracked", "other")
+        self.file.write_bytes(b"saved first")
+        other.write_bytes(b"saved second")
+        oid = ops.discard(self.repo, ["tracked", "other"])["checkpoint_id"]
+        ref, receipt, blob = self._rewrite_receipt(legacy=legacy, omit="other")
+        with patch.object(actions.cp, "_index", side_effect=AssertionError("restore started")), \
+                patch.object(Path, "unlink", side_effect=AssertionError("unlink started")):
+            error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.details, dict(checkpoint_id=oid, unverified_paths=["other"]))
+        self.assertEqual((self.file.read_bytes(), other.read_bytes()), (b"first", b"second"))
+        self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+        self.assertEqual(git(self.repo, "show", f"{oid}:other"), "saved second")
+
+    def test_v2_receipt_omitting_removed_untracked_file_refuses_before_restore(self):
+        self._missing_removed_file(legacy=False)
+
+    def test_legacy_receipt_omitting_removed_untracked_file_refuses_before_restore(self):
+        self._missing_removed_file(legacy=True)
+
+    def _missing_removed_file(self, *, legacy):
+        self.file.write_bytes(b"base")
+        git(self.repo, "add", "--", "tracked")
+        self.file.write_bytes(b"saved")
+        draft = self.repo / "draft"
+        draft.write_bytes(b"saved draft")
+        oid = ops.discard(self.repo, ["tracked", "draft"])["checkpoint_id"]
+        self.assertFalse(draft.exists())
+        ref, receipt, blob = self._rewrite_receipt(legacy=legacy, omit="draft")
+        with patch.object(actions.cp, "_index", side_effect=AssertionError("restore started")), \
+                patch.object(Path, "unlink", side_effect=AssertionError("unlink started")):
+            error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(error.details, dict(checkpoint_id=oid, unverified_paths=["draft"]))
+        self.assertEqual(self.file.read_bytes(), b"base")
+        self.assertFalse(draft.exists())
+        self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+        self.assertEqual(git(self.repo, "show", f"{oid}:draft"), "saved draft")
+
+    def test_receipt_cannot_authorize_unlink_of_an_unprotected_untracked_file(self):
+        self.file.write_bytes(b"base")
+        git(self.repo, "add", "--", "tracked")
+        self.file.write_bytes(b"saved")
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        extra = self.repo / "draft"
+        extra.write_bytes(b"keep me")
+        ref, receipt, blob = self._rewrite_receipt(extra=extra)
+        with patch.object(actions.cp, "_index", side_effect=AssertionError("restore started")), \
+                patch.object(Path, "unlink", side_effect=AssertionError("unlink started")):
+            error = self.error("invalid_checkpoint", ops.undo_discard, self.repo, oid)
+        self.assertEqual(error.status, 409)
+        self.assertEqual((self.file.read_bytes(), extra.read_bytes()), (b"base", b"keep me"))
+        self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+
+    def test_undo_requires_one_regular_stage_zero_entry_before_unlink(self):
+        extra = self.repo / "extra"
+        self.file.write_bytes(b"base")
+        extra.write_bytes(b"keep me")
+        git(self.repo, "add", "--", "tracked", "extra")
+        content = git(self.repo, "rev-parse", ":extra")
+        self.file.write_bytes(b"saved")
+        extra.unlink()
+        oid = ops.discard(self.repo, ["tracked", "extra"])["checkpoint_id"]
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        blob = git(self.repo, "rev-parse", receipt)
+        # Only change the index: the restored regular file still matches the receipt.
+        cases = {
+            "gitlink": [("160000", oid, 0)],
+            "symlink": [("120000", content, 0)],
+            "unmerged": [("100644", content, 2)],
+            "multiple": [("100644", content, 2), ("100755", content, 3)],
+            "sparse": [("100644", content, 0)],
+        }
+        for kind, entries in cases.items():
+            with self.subTest(kind=kind):
+                data = f"0 {content}\textra\0" + "".join(
+                    f"{mode} {obj} {stage}\textra\0" for mode, obj, stage in entries)
+                git(self.repo, "update-index", "-z", "--index-info", data=data)
+                if kind == "sparse":
+                    git(self.repo, "update-index", "--skip-worktree", "--", "extra")
+                    self.assertEqual(git(self.repo, "ls-files", "-t", "--", "extra"), "S extra")
+                with patch.object(actions.cp, "_index", side_effect=AssertionError("restore started")), \
+                        patch.object(Path, "unlink", side_effect=AssertionError("unlink started")):
+                    error = self.error("invalid_checkpoint", ops.undo_discard, self.repo, oid)
+                self.assertEqual(error.status, 409)
+                self.assertEqual((self.file.read_bytes(), extra.read_bytes()), (b"base", b"keep me"))
+                self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+        # A regular executable entry permits retrying the same protected undo.
+        git(self.repo, "update-index", "--no-skip-worktree", "--", "extra")
+        git(self.repo, "update-index", "--chmod=+x", "--", "extra")
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertEqual(self.file.read_bytes(), b"saved")
+        self.assertFalse(extra.exists())
+
+    def test_checkout_fingerprint_failure_keeps_every_protected_file(self):
+        second = self.repo / "second"
+        second.write_bytes(b"base\n")
+        git(self.repo, "add", "second")
+        self.save()
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        fingerprint = actions._fingerprint
+        for names, failure in ((["tracked"], PermissionError("locked")), (["tracked", "second"], OSError("read"))):
+            with self.subTest(names=names):
+                for name in names:
+                    (self.repo / name).write_bytes(b"edited-" + name.encode())
+
+                def fail(path, info):
+                    if path.name == names[-1]:
+                        raise failure
+                    return fingerprint(path, info)
+
+                with patch.object(actions, "_fingerprint", fail):
+                    error = self.error("checkpoint_conflict", ops.discard, self.repo, names)
+                oid = error.details["checkpoint_id"]
+                self.assertEqual((error.status, error.details["unverified_paths"]), (409, [names[-1]]))
+                metadata = json.loads(git(self.repo, "cat-file", "blob", receipt))
+                self.assertEqual((metadata["version"], list(metadata["after"]), metadata["unverified"]),
+                                 (2, names[:-1], [names[-1]]))
+                for args in ((oid,), ()):
+                    error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, *args)
+                    self.assertEqual(error.status, 409)
+                    self.assertEqual(error.details, dict(checkpoint_id=oid, unverified_paths=[names[-1]]))
+                    self.assertEqual(git(self.repo, "rev-parse", ref), oid)
+                    self.assertEqual(json.loads(git(self.repo, "cat-file", "blob", receipt)), metadata)
+                    for name in names:
+                        self.assertEqual(git(self.repo, "show", f"{oid}:{name}"), "edited-" + name)
+                    self.assertEqual((self.file.read_bytes(), second.read_bytes()), (b"first\n", b"base\n"))
+
+    def test_partial_checkout_marks_all_tracked_paths_unverified(self):
+        names = ["tracked", "second"]
+        for name in names:
+            (self.repo / name).write_bytes(b"base")
+        git(self.repo, "add", "--", *names)
+        for name in names:
+            (self.repo / name).write_bytes(b"edited-" + name.encode())
+        pathspec = actions._pathspec
+
+        def partial(runner, args, paths):
+            if args == ("checkout",):
+                pathspec(runner, args, paths[:1])
+                raise ops.GitOpError(409, "git_failed", "checkout interrupted")
+            return pathspec(runner, args, paths)
+
+        with patch.object(actions, "_pathspec", partial):
+            error = self.error("checkpoint_conflict", ops.discard, self.repo, names)
+        oid = error.details["checkpoint_id"]
+        self.assertEqual((error.status, error.details["unverified_paths"]), (409, names))
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        blob = git(self.repo, "rev-parse", receipt)
+        self.assertEqual(json.loads(git(self.repo, "cat-file", "blob", blob)),
+                         dict(version=2, after={}, unverified=names))
+        error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual((error.status, error.details["unverified_paths"]), (409, names))
+        self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+        for name in names:
+            self.assertEqual(git(self.repo, "show", f"{oid}:{name}"), "edited-" + name)
+        self.assertEqual([(self.repo / name).read_bytes() for name in names], [b"base", b"edited-second"])
+
+    def test_missing_receipt_preserves_checkpoint_even_after_combined_failures(self):
+        self.save()
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        for failed_read in (False, True):
+            self.file.write_bytes(b"edited")
+            with self.subTest(failed_read=failed_read), \
+                    patch.object(actions, "_save_receipt", side_effect=OSError("full")), \
+                    patch.object(actions, "_fingerprint", wraps=actions._fingerprint,
+                                 side_effect=PermissionError("locked") if failed_read else None):
+                error = self.error("checkpoint_conflict", ops.discard, self.repo, ["tracked"])
+                oid = error.details["checkpoint_id"]
+                self.assertEqual(error.status, 409)
+                if failed_read:
+                    self.assertEqual(error.details["unverified_paths"], ["tracked"])
+                self.assertEqual(git(self.repo, "for-each-ref", receipt), "")
+                self.assertEqual(self.error("checkpoint_not_found", ops.undo_discard, self.repo, "0" * 40).status, 404)
+                error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+                self.assertEqual((error.status, error.details["checkpoint_id"]), (409, oid))
+                self.assertEqual(git(self.repo, "rev-parse", ref), oid)
+                self.assertEqual(git(self.repo, "show", f"{oid}:tracked"), "edited")
+
+    def test_pre_checkout_conflict_does_not_publish_empty_receipt(self):
+        self.save()
+        self.file.write_bytes(b"edited")
+        saved = actions.cp._eligible(self.repo, "tracked")
+        with patch.object(actions.cp, "_eligible", side_effect=[saved, None]), \
+                patch.object(actions, "_save_receipt") as save:
+            error = self.error("checkpoint_conflict", ops.discard, self.repo, ["tracked"])
+            save.assert_not_called()
+        self.assertEqual(self.file.read_bytes(), b"edited")
+        self.assertEqual(self.error("checkpoint_conflict", ops.undo_discard, self.repo).details["checkpoint_id"],
+                         error.details["checkpoint_id"])
+
+    def test_empty_and_malformed_receipts_preserve_ref_and_valid_legacy_undo(self):
+        self.save()
+        self.file.write_bytes(b"edited")
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        after = json.loads(git(self.repo, "cat-file", "blob", receipt))["after"]
+
+        def replace(raw):
+            blob = git(self.repo, "hash-object", "-w", "--stdin", data=raw)
+            git(self.repo, "update-ref", receipt, blob)
+            return blob
+
+        empty = ("{}", '{"version":2,"after":{},"unverified":[]}')
+        invalid = ("{", "[]", '{"tracked":false}', '{"version":2,"after":[],"unverified":[]}',
+                   '{"version":2,"after":{},"unverified":[1]}', '{"version":2,"after":{},"unverified":{}}',
+                   '{"version":3,"after":{},"unverified":[]}')
+        for raw in (*empty, *invalid):
+            with self.subTest(raw=raw):
+                blob = replace(raw)
+                code = "checkpoint_conflict" if raw in empty else "invalid_checkpoint"
+                error = self.error(code, ops.undo_discard, self.repo, oid)
+                self.assertEqual(error.status, 409)
+                if raw in empty:
+                    self.assertEqual(error.details, dict(checkpoint_id=oid, unverified_paths=[]))
+                self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+                self.assertEqual(self.file.read_bytes(), b"first\n")
+        replace(json.dumps(after))
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertEqual(self.file.read_bytes(), b"edited")
+
+    def test_duplicate_keys_and_phantom_deletion_are_rejected_before_restore(self):
+        self.save()
+        self.file.write_bytes(b"edited")
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        ref, receipt = actions._discard_refs(actions.Git(self.repo))
+        after = json.loads(git(self.repo, "cat-file", "blob", receipt))["after"]
+        valid = json.dumps(after)
+        invalid = {
+            "unverified": '{"version":2,"unverified":["tracked"],"unverified":[],"after":' + valid + '}',
+            "after": '{"version":2,"unverified":[],"after":{},"after":' + valid + '}',
+            "nested": '{"version":2,"unverified":[],"after":{"tracked":null,' + valid[1:] + '}',
+            "legacy": '{"tracked":null,' + valid[1:],
+            "phantom": json.dumps(dict(version=2, after={**after, "ghost": None}, unverified=[])),
+        }
+        for case, raw in invalid.items():
+            with self.subTest(case=case):
+                blob = git(self.repo, "hash-object", "-w", "--stdin", data=raw)
+                git(self.repo, "update-ref", receipt, blob)
+                with patch.object(actions.cp, "_index", side_effect=AssertionError("restore started")):
+                    error = self.error("invalid_checkpoint", ops.undo_discard, self.repo, oid)
+                self.assertEqual(error.status, 409)
+                self.assertEqual(self.file.read_bytes(), b"first\n")
+                self.assertFalse((self.repo / "ghost").exists())
+                self.assertEqual(git(self.repo, "rev-parse", ref, receipt).splitlines(), [oid, blob])
+                self.assertEqual(git(self.repo, "show", f"{oid}:tracked"), "edited")
 
     def test_discard_refuses_lfs_and_required_filters_before_checkpoint(self):
         self.save(b"pointer\n")
