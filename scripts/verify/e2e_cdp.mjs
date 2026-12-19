@@ -154,12 +154,19 @@ if not k.AssignProcessToJobObject(job, w.HANDLE(-1)):
 `;
 const pythonFlags = ['-I', '-B', '-S', '-X', 'utf8', '-u', '-c'];
 
-function environment(dir) {
+async function environment(dir) {
   const keep = ['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)',
     'DISPLAY', 'WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_RUNTIME_DIR', 'LANG'];
   const env = Object.fromEntries(keep.filter(k => process.env[k]).map(k => [k, process.env[k]]));
   for (const key of ['HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TEMP', 'TMP',
     'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME']) env[key] = dir;
+  if (win) {
+    // Chrome can reject even an explicit --user-data-dir as the default profile
+    // if LOCALAPPDATA is flattened into USERPROFILE. Keep both locations isolated.
+    env.LOCALAPPDATA = join(dir, 'AppData', 'Local');
+    env.APPDATA = join(dir, 'AppData', 'Roaming');
+    for (const path of [env.LOCALAPPDATA, env.APPDATA]) await mkdir(path, { recursive: true });
+  }
   return env;
 }
 
@@ -170,7 +177,7 @@ function launch(ctx, kind, command, flags) {
     command = args.python;
   }
   const child = spawn(command, flags, {
-    cwd: ctx.dir, env: environment(ctx.dir), detached: !win, windowsHide: true,
+    cwd: ctx.dir, env: ctx.env, detached: !win, windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   const proc = { child, kind, output: '', error: '' };
@@ -205,8 +212,10 @@ async function until(ctx, label, probe, limit = timeout) {
     for (const p of ctx.children) {
       if (p.closed) throw Error(p.kind + ' exited: ' + safe(p.error));
     }
-    if (ctx.errors.length) throw Error(ctx.errors[0]);
+    // A failed resource still fails the run, but does not invalidate later UI evidence.
+    if (ctx.fatal) throw ctx.fatal;
     const result = await probe();
+    if (ctx.fatal) throw ctx.fatal;
     if (result) return result;
     await sleep(75, undefined, { signal });
   } while (Date.now() < end);
@@ -265,21 +274,32 @@ async function discoverTab(ctx, port) {
   return target.webSocketDebuggerUrl;
 }
 
+function fatal(ctx, reason) {
+  const message = safe(reason);
+  ctx.errors.push(message);
+  ctx.fatal ??= Error(message);
+}
+
 function observe(ctx, method, p) {
   const { requestId: id, response, entry } = p;
   const fail = reason => ctx.errors.push(safe(reason));
   const path = url => url?.startsWith(ctx.origin + '/') ? new URL(url).pathname : '<other>';
   if (method === 'Page.frameNavigated' && !p.frame.parentId) ctx.documents++;
+  if (method === 'Page.domContentEventFired') ctx.domReady = ctx.documents;
   if (method === 'Runtime.exceptionThrown') {
-    fail('Uncaught: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text));
+    fatal(ctx, 'Uncaught: ' + (p.exceptionDetails.exception?.description || p.exceptionDetails.text));
   }
   if (method === 'Runtime.consoleAPICalled' && p.type === 'error') {
     fail('console.error: ' + p.args.map(arg => arg.description || arg.value).join(' '));
   }
   if (method === 'Network.requestWillBeSent') {
     const route = path(p.request.url);
-    ctx.requests.set(id, { route, method: p.request.method });
+    ctx.requests.set(id, { route, method: p.request.method, pending: route.startsWith('/api/') });
     if (ctx.probe && route === ctx.probe && p.request.method === 'POST' && !ctx.probeId) ctx.probeId = id;
+  }
+  if (method === 'Network.responseReceived' || method === 'Network.loadingFailed') {
+    const request = ctx.requests.get(id);
+    if (request) request.pending = false;
   }
   if (method === 'Network.responseReceived') {
     const route = path(response.url);
@@ -323,7 +343,7 @@ async function connect(ctx, endpoint) {
   socket.onclose = () => {
     signal.removeEventListener('abort', abort);
     for (const cmd of pending.values()) cmd.reject(Error('DevTools disconnected: ' + cmd.method));
-    if (!ctx.closing) ctx.errors.push('DevTools connection closed');
+    if (!ctx.closing) fatal(ctx, 'DevTools connection closed');
   };
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(Error('DevTools connection timed out')), timeout);
@@ -373,6 +393,7 @@ async function connect(ctx, endpoint) {
       select.dispatchEvent(new Event('change', { bubbles: true }));
       return true;
     }, selector, value);
+    await ctx.wait(function selected(s, v) { return document.querySelector(s)?.value === v; }, selector, value);
   };
   ctx.api = async (route, body = null, status = 200) => {
     const res = await ctx.eval(async (url, payload) => {
@@ -404,17 +425,36 @@ function visible(selector, text) {
     el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) && el.textContent.includes(text));
 }
 
-function clickable(selector, text) {
+async function clickable(selector, text) {
   for (const el of document.querySelectorAll(selector)) {
     if (el.matches(':disabled') || !el.textContent.includes(text) ||
         !el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
     el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+    // Lazy panels and auto-scrolling chat feeds can move or replace the control after render.
+    await new Promise(requestAnimationFrame);
+    if (!el.isConnected || !el.matches(selector) || el.matches(':disabled') || !el.textContent.includes(text)) continue;
     const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
     if (el.contains(document.elementFromPoint(x, y))) return { x, y };
   }
 }
 
 function gone(selector) { return !document.querySelector(selector); }
+
+function newDocument(c, before) {
+  return until(c, 'new main document ready', () => c.documents > before && c.domReady === c.documents);
+}
+
+// Wait for API headers before navigating or taking the Hub down. CDP may never
+// deliver loadingFinished for a stream or a response the app doesn't consume.
+function settled(c) {
+  let quiet = false;
+  return until(c, 'pending page requests', () => {
+    const idle = ![...c.requests.values()].some(r => r.pending);
+    const done = idle && quiet;
+    quiet = idle;
+    return done;
+  });
+}
 
 async function viewport(c, width, height, scale = 1, mobile = false) {
   Object.assign(c, { width, height, scale });
@@ -432,10 +472,18 @@ async function ready(c) {
 
 async function chat(c) {
   await c.click('nav button[aria-label="Commander"]');
-  await c.click('.cmd-row', 'Prepare release notes');
+  await c.see('nav button[aria-label="Commander"][aria-current=page]');
+  await openSample(c);
   await c.see('.cmd-row[aria-current="true"]', 'Prepare release notes');
   await c.see('.cmd-chat-title', 'Codex');
-  await c.see('.cmd-turns [data-role="assistant"]', 'I drafted a checklist.');
+}
+
+async function openSample(c) {
+  await c.see('.cmd-row', 'Prepare release notes');
+  await settled(c);
+  await c.click('.cmd-row', 'Prepare release notes');
+  await c.see('.cmd-chat .cmd-turns [data-role="assistant"]', 'I drafted a checklist.');
+  await settled(c);
 }
 
 async function send(c, text) {
@@ -470,8 +518,8 @@ async function onboarding(c) {
   await check();
   await c.shot();
   await c.click('.mobile-tabs button.is-center-cmd');
-  await c.click('.cmd-row', 'Prepare release notes');
-  await c.see('.cmd-chat [data-role="assistant"]', 'I drafted a checklist.');
+  await c.see('.mobile-tabs button.is-center-cmd[aria-current=page]');
+  await openSample(c);
   await c.click('.cmd-input-wrap textarea');
   assert(await c.eval(() => document.activeElement.matches('.cmd-input-wrap textarea')));
   await check();
@@ -481,58 +529,66 @@ async function diff(c) {
   await chat(c);
   await send(c, 'Review the release checklist.');
   await c.see('.cmd-turns [data-role="assistant"]', 'Demo preview is ready.');
-  await c.click('.conversation-header .war-mini-btn[aria-pressed]');
+  await settled(c);
+  await c.click('.conversation-header button.war-mini-btn[aria-pressed]', 'Git changes');
   await c.see('dialog[open] .diff-file', 'app.py');
   await c.see('dialog .diff-cell[data-kind=delete] code', "status = 'draft'");
   await c.see('dialog .diff-cell[data-kind=add] code', "status = 'ready'");
   await c.shot();
-  await c.click('dialog .dialog-heading button');
+  await c.click('dialog[open]:has(.diff-review) .dialog-heading button');
   await c.wait(gone, '.diff-review');
+  await c.see('.cmd-turns [data-role="assistant"]:has(.war-mini-btn)', 'Demo preview is ready.');
   await c.click('.cmd-turns [data-role="assistant"] .war-mini-btn', 'Second Look');
-  await c.see('dialog[open] .dialog-heading', 'Second Look');
-  await c.fill('dialog textarea[maxlength="1000"]', 'Review the status transition');
+  await c.see('dialog[open] .dialog-heading', 'Second Look review');
+  await c.fill('dialog .cmd-handoff-form textarea[maxlength="1000"]', 'Review the status transition');
   await c.click('dialog .cmd-handoff-flags input:checked');
   await c.see('dialog .cmd-handoff-flags input:not(:checked)');
-  await c.click('dialog .dialog-heading button');
+  await c.click('dialog[open]:has(.cmd-handoff-form) .dialog-heading button');
   await c.wait(gone, 'dialog[open]');
   await c.see('.cmd-chat .cmd-input-wrap textarea');
 }
 
 async function approvals(c) {
   const external = '/api/approvals/external';
+  await settled(c);
   const normal = await c.api(external, {
     title: 'Check release notes', summary: 'Review the staged changes once.', risk_level: 'low',
   }, 201);
+  await c.see('button.shell-inbox .inbox-badge', '1');
   await c.click('button.shell-inbox');
-  await c.see('dialog .inbox-card:not(.inbox-card-filtered)', normal.title);
-  await c.click('.inbox-actions button.primary', 'Accept');
+  const ordinary = 'dialog[open] .inbox-card:not(.inbox-card-filtered)';
+  await c.see(ordinary + ' strong', normal.title);
+  await c.click(ordinary + ' .inbox-actions button.primary', 'Accept');
   await c.wait(gone, '.inbox-card');
+  await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
   assert.equal((await c.api(external + '/' + normal.id)).status, 'approved');
   const sample = 'sk-live-' + 'testonly'.repeat(3);
   const filtered = await c.api(external, { title: 'Check input', summary: 'Use ' + sample, risk_level: 'high' }, 201);
   const inbox = await c.api('/api/inbox?status=pending');
   const item = inbox.items.find(row => row.request_id === filtered.id);
   assert(filtered.filtered && item?.filtered && !JSON.stringify([filtered, inbox]).includes(sample), 'Expected redaction');
-  const actions = '.inbox-card-filtered .inbox-actions button';
+  await c.see('dialog[open] .inbox-card-filtered strong', filtered.title);
+  const actions = 'dialog[open] .inbox-card-filtered .inbox-actions button';
   await c.see(actions + '.primary:disabled', 'Accept');
   await c.see(actions + ':enabled', 'Decline');
   assert(!await c.eval(t => document.body.innerText.includes(t), sample), 'Unredacted sensitive sample');
   c.probe = '/api/inbox/' + item.id + '/resolve';
   const denied = await c.api(c.probe, { decision: 'accept' }, 403);
   assert.equal(denied.error, 'filtered_decision_blocked');
-  assert(c.blocked, '403 not observed by CDP');
+  await until(c, 'filtered approval 403 observed by CDP', () => c.blocked);
   c.probe = null;
   assert.equal((await c.api(external + '/' + filtered.id)).status, 'pending');
   await c.shot();
   await c.click(actions, 'Decline');
   await c.wait(gone, '.inbox-card');
+  await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
   assert.equal((await c.api(external + '/' + filtered.id)).status, 'denied');
   assert.equal((await c.api('/api/inbox')).pending_count, 0);
 }
 
 async function persistence(c) {
   const title = 'Release review', name = 'Review reminders';
-  const form = 'dialog form.room-ui ';
+  const form = 'dialog[open] form.room-ui ';
   const create = form + '.primary[type=submit]';
   await c.click('nav button[aria-label="Rooms"]');
   await c.see('.room-layout .room-list');
@@ -545,15 +601,18 @@ async function persistence(c) {
   await c.see('.room-layout header h2', title);
   const [room] = (await c.api('/api/rooms?status=active')).rooms;
   assert.equal(room.title, title);
+  await settled(c);
   await c.click('nav button[aria-label="Automations"]');
-  await c.click('.room-ui header button.primary');
+  await c.see('.room-ui .notice', 'No rules yet.');
+  await c.click('.room-ui header button.primary', 'Create rule');
   await c.fill(form + 'input[required]:not([type=number])', name);
   await c.select(form + 'select:has(option[value=room])', 'room');
-  await c.fill(form + 'textarea[spellcheck=false]', JSON.stringify({ room_id: room.id }));
-  await c.fill(form + 'textarea:not([spellcheck])', 'Summarize the open review tasks.');
+  await c.fill(form + 'textarea[required][placeholder*="room_id"]', JSON.stringify({ room_id: room.id }));
+  await c.fill(form + 'textarea[required]:not([placeholder])', 'Summarize the open review tasks.');
   await c.click(create);
   const toggle = '.room-ui article input[role=switch]';
   await c.see('.room-ui article h2', name);
+  await settled(c);
   await c.click(toggle + ':not(:checked)');
   await c.see(toggle + ':checked:enabled');
   const rule = async () => {
@@ -564,9 +623,10 @@ async function persistence(c) {
     return item.id;
   };
   const id = await rule();
+  await settled(c);
   const before = c.documents;
   await c.call('Page.reload', { ignoreCache: true });
-  await until(c, 'new main document', () => c.documents > before);
+  await newDocument(c, before);
   await c.see('.room-ui article h2', name);
   assert(await c.eval(() => performance.getEntriesByType('navigation')[0].type === 'reload'));
   await c.see(toggle + ':checked:enabled');
@@ -589,17 +649,19 @@ async function surfaces(c) {
   await c.shot(c.name + '-terminal.png');
   await c.click('.terminal-drawer header button:last-child');
   await c.wait(gone, '.terminal-drawer');
+  await settled(c);
   await c.click('nav button[aria-label="File Drop"]');
   await c.see('.freight .log-empty', 'No matching records');
   await c.see('.freight', 'DROP V2');
   await cleanSurface(c);
   await c.shot(c.name + '-drop.png');
+  await settled(c);
   await c.click('button.shell-settings[aria-label=Settings]');
   await c.click('.settings-sidebar a[href="#settings/extensions"]');
   await c.see('.ext-hub [role=tab][aria-selected=true]', 'Installed');
   await c.see('.ext-hub [id$="-panel-installed"]', 'No external extensions loaded');
   await cleanSurface(c);
-  await c.click('.ext-hub [role=tab]', 'Catalog');
+  await c.click('.ext-hub [role=tab][aria-controls$="-panel-catalog"]', 'Catalog');
   await c.see('.ext-hub [role=tab][aria-selected=true]', 'Catalog');
   await c.wait(function catalog() {
     return document.querySelectorAll('.ext-hub [id$="-panel-catalog"] .ext-grid .ext-card').length === 11;
@@ -613,6 +675,7 @@ async function cleanSurface(c) {
 }
 
 async function recovery(c) {
+  await settled(c);
   const { port, streams, documents } = c;
   c.down = true;
   await stop(c, c.hub);
@@ -644,6 +707,7 @@ async function commanderHero(c) {
   for (const lang of ['en', 'zh-CN']) {
     if (lang === 'zh-CN') await c.click('.top-right button[aria-label="Switch to Chinese"]');
     await c.see('html[lang="' + lang + '"] nav [aria-current=page]', lang === 'en' ? 'Commander' : '总指挥');
+    await c.see('.cmd-turns form.approval button.primary:enabled', lang === 'en' ? 'Approve once' : '仅批准本次');
     for (const preset of ['light', 'dark']) {
       await c.click('.theme-dot.' + preset);
       await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
@@ -667,17 +731,21 @@ async function run(name, test, browser) {
   const started = Date.now();
   const c = { name, children: new Set(), requests: new Map(), documents: 0, streams: 0,
     screenshots: [], notes: [], errors: [], expected: [] };
+  let bodyCompleted = false;
   const record = err => {
     const message = safe(err.message);
     if (!c.errors.includes(message)) c.errors.push(message);
   };
   try {
     c.dir = await mkdtemp(join(await realpath(tmpdir()), 'hyperade-e2e-'));
+    c.env = await environment(c.dir);
     await connect(c, await startBrowser(c, browser));
     await viewport(c, test === diff ? 1152 : 1440, 900, test === commanderHero ? 2 : 1);
     const url = await startHub(c);
+    const before = c.documents;
     const navigation = await c.call('Page.navigate', { url });
     assert(!navigation.errorText, navigation.errorText);
+    await newDocument(c, before);
     await c.see('dialog[open] .onboarding');
     assert(await c.eval(() => !location.search), 'One-use ticket still in URL');
     await ready(c);
@@ -686,6 +754,7 @@ async function run(name, test, browser) {
       await c.wait(gone, '.onboarding');
     }
     await test(c);
+    bodyCompleted = true;
     await sleep(250, undefined, { signal });
     await cleanSurface(c);
     assert(c.screenshots.length, 'Missing screenshot');
@@ -711,7 +780,7 @@ async function run(name, test, browser) {
   const status = c.errors.length ? 'FAIL' : 'PASS';
   const ms = Date.now() - started;
   console.log(status + ' ' + name + ' (' + ms + ' ms)' + (c.errors.length ? ': ' + c.errors.join('; ') : ''));
-  return { name, status, ms, browser: c.browser, screenshots: c.screenshots,
+  return { name, status, bodyCompleted, ms, browser: c.browser, screenshots: c.screenshots,
     expected: c.expected, notes: c.notes, errors: c.errors };
 }
 
