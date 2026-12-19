@@ -727,9 +727,7 @@ def check_windows(root, edition):
             require((root / filename).is_file() and (root / filename).stat().st_size, "missing Windows " + filename)
 
     required(["HyperADEShell.exe", "HyperADEShell.dll", "HyperADEShell.deps.json", "HyperADEShell.runtimeconfig.json",
-              "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.Wpf.dll"])
-    loaders = [root / "WebView2Loader.dll", root / "runtimes/win-x64/native/WebView2Loader.dll"]
-    require(any(p.is_file() and p.stat().st_size for p in loaders), "missing WebView2Loader.dll")
+              "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.Wpf.dll", "WebView2Loader.dll"])
     if edition == "lite":
         required(["hub/adapters.zip"])
         runtime = re.compile(r"python(?:w|\d+)?(?:\.(?:exe|dll|zip|_pth))?|dotnet(?:\.exe)?|"

@@ -1,8 +1,10 @@
 import os
 import shutil
 import subprocess
+import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as hub_cli
@@ -41,6 +43,29 @@ class UserLocalHubDataTests(unittest.TestCase):
 
 
 class WindowsPackagingTests(unittest.TestCase):
+    def test_lite_requires_nonempty_webview2_loader_at_root(self):
+        with patch.object(sys, "path", [str(Path(__file__).resolve().parents[3]), *sys.path]):
+            from scripts.verify.verify_release_bundle import check_windows
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("HyperADEShell.exe", "HyperADEShell.dll", "HyperADEShell.deps.json",
+                         "HyperADEShell.runtimeconfig.json", "Microsoft.Web.WebView2.Core.dll",
+                         "Microsoft.Web.WebView2.Wpf.dll", "hub/adapters.zip"):
+                (root / name).parent.mkdir(exist_ok=True)
+                (root / name).write_bytes(b"fixture")
+            loader = root / "WebView2Loader.dll"
+            nested = root / "runtimes/win-x64/native" / loader.name
+            nested.parent.mkdir(parents=True)
+            nested.write_bytes(b"loader")
+            for state in ("missing", "empty"):
+                if state == "empty":
+                    loader.touch()
+                with self.subTest(state=state), self.assertRaisesRegex(ValueError, r"WebView2Loader\.dll"):
+                    check_windows(root, "lite")
+            nested.replace(loader)
+            check_windows(root, "lite")
+
     def test_powershell_packager_parses(self):
         shell = shutil.which("powershell") or shutil.which("pwsh")
         if not shell:

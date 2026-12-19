@@ -99,17 +99,23 @@ foreach ($file in 'HyperADEShell.exe', 'HyperADEShell.dll', 'HyperADEShell.deps.
                   'HyperADEShell.runtimeconfig.json', 'Microsoft.Web.WebView2.Core.dll', 'Microsoft.Web.WebView2.Wpf.dll') {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $file) -PathType Leaf)) { throw "Missing build output: $file" }
 }
-if (-not (Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'WebView2Loader.dll')) {
-    throw 'Missing WebView2Loader.dll.'
+# WebView2 loads the native DLL beside the shell, even when the SDK also stages a RID copy.
+$loader = Join-Path $stage 'WebView2Loader.dll'
+$runtimeLoader = Join-Path $stage 'runtimes/win-x64/native/WebView2Loader.dll'
+$hasRuntimeLoader = Test-Path -LiteralPath $runtimeLoader -PathType Leaf
+if ($hasRuntimeLoader -and !(Test-Path -LiteralPath $loader)) {
+    Copy-Item -LiteralPath $runtimeLoader -Destination $loader
 }
-if (!$Standalone) {
-    # Keep the SDK's architecture-specific loader (referenced in .deps.json)
-    # and omit the byte-identical root copy.
-    $loader = Join-Path $stage 'WebView2Loader.dll'
-    $runtimeLoader = Join-Path $stage 'runtimes/win-x64/native/WebView2Loader.dll'
-    if ((Test-Path -LiteralPath $loader -PathType Leaf) -and (Test-Path -LiteralPath $runtimeLoader -PathType Leaf) -and
-        ((Get-FileHash -LiteralPath $loader).Hash -eq (Get-FileHash -LiteralPath $runtimeLoader).Hash)) {
-        Remove-Item -LiteralPath $loader
+if (!(Test-Path -LiteralPath $loader -PathType Leaf) -or !(Get-Item -LiteralPath $loader).Length) {
+    throw 'Missing or empty WebView2Loader.dll at the application root.'
+}
+if (!$Standalone -and $hasRuntimeLoader -and
+    (Get-FileHash -LiteralPath $loader -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $runtimeLoader -Algorithm SHA256).Hash) {
+    Remove-Item -LiteralPath $runtimeLoader
+    foreach ($relative in 'runtimes/win-x64/native', 'runtimes/win-x64', 'runtimes') {
+        $dir = Join-Path $stage $relative
+        if (Get-ChildItem -LiteralPath $dir -Force) { break }
+        [IO.Directory]::Delete($dir)
     }
 }
 foreach ($doc in Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object Extension -In '.xml', '.pdb') {
