@@ -4,7 +4,7 @@ from collections import OrderedDict, deque
 from contextlib import suppress
 import re
 import secrets
-from threading import Condition, Lock
+from threading import Condition
 import time
 from unicodedata import category
 
@@ -48,7 +48,7 @@ class ExternalApprovalStore:
 
     def __init__(self, *, on_change=None, clock=time.monotonic, paused: bool = False):
         self._cv = Condition()
-        self._drain_lock = Lock()
+        self._draining = False
         self._items: OrderedDict[str, dict] = OrderedDict()
         self._by_client: dict[str, str] = {}
         self._client_of: dict[str, str] = {}
@@ -69,28 +69,37 @@ class ExternalApprovalStore:
             return True
 
     def _emit(self, snapshot, *, notify=False, epoch=None):
-        if self._on_change is not None:
-            self._on_change(snapshot, notify=notify, epoch=epoch)
+        # Recheck after dequeue. The gateway also checks the epoch at publication.
+        with self._cv:
+            if self._closed or self._paused or self._epoch != epoch:
+                return
+            if notify:
+                status = self._items.get(snapshot["id"], {}).get("status")
+                if status in (None, "cancelled"):
+                    return
+                notify = status == "pending"
+        self._on_change(snapshot, notify=notify, epoch=epoch)
 
-    def _drain_locked(self) -> None:
-        if self._on_change is None:
-            return
+    def _drain(self) -> None:
+        with self._cv:
+            if self._draining or not self._outbox:
+                return
+            self._draining = True
+        failure = None
         while True:
             with self._cv:
                 if not self._outbox:
-                    return
+                    # Release ownership atomically with observing the empty queue.
+                    self._draining = False
+                    break
                 snapshot, notify, epoch = self._outbox.popleft()
-                if self._closed or self._paused or self._epoch != epoch:
-                    continue
-                if notify and self._items.get(snapshot["id"], {}).get("status") != "pending":
-                    notify = False
-            self._emit(snapshot, notify=notify, epoch=epoch)
-
-    def _drain(self) -> None:
-        if self._on_change is None:
-            return
-        with self._drain_lock:
-            self._drain_locked()
+            try:
+                self._emit(snapshot, notify=notify, epoch=epoch)
+            except BaseException as exc:
+                # Concurrent and reentrant producers already handed us their events.
+                failure = failure or exc
+        if failure is not None:
+            raise failure
 
     def set_paused(self, paused: bool) -> None:
         with self._cv:
@@ -155,7 +164,7 @@ class ExternalApprovalStore:
                             self._by_client.pop(old_cid, None)
             snapshot = dict(item)
             if self._on_change is not None:
-                self._outbox.append((snapshot, True, self._epoch))
+                self._outbox.append((dict(item), True, self._epoch))
             self._cv.notify_all()
         self._drain()
         return snapshot
@@ -181,25 +190,24 @@ class ExternalApprovalStore:
 
     def _resolve(self, approval_id: str, status: str, *, allow_client_id: bool = False) -> tuple[dict, bool]:
         aid = _valid_id(approval_id)
-        with self._drain_lock:
-            with self._cv:
-                if self._paused:
-                    raise AdapterError(409, "approvals_disabled_in_demo", "External approvals are disabled in demo mode")
-                item = self._items.get(aid)
-                if item is None and allow_client_id:
-                    mapped = self._by_client.get(aid)
-                    item = self._items.get(mapped) if mapped is not None else None
-                if item is None:
-                    raise AdapterError(404, "not_found", "Approval not found")
-                if item["status"] != "pending":
-                    return dict(item), False
-                item["status"] = status
-                item["resolved_at"] = utc_now()
-                snapshot = dict(item)
-                if self._on_change is not None:
-                    self._outbox.append((snapshot, False, self._epoch))
-                self._cv.notify_all()
-            self._drain_locked()
+        with self._cv:
+            if self._paused:
+                raise AdapterError(409, "approvals_disabled_in_demo", "External approvals are disabled in demo mode")
+            item = self._items.get(aid)
+            if item is None and allow_client_id:
+                mapped = self._by_client.get(aid)
+                item = self._items.get(mapped) if mapped is not None else None
+            if item is None:
+                raise AdapterError(404, "not_found", "Approval not found")
+            if item["status"] != "pending":
+                return dict(item), False
+            item["status"] = status
+            item["resolved_at"] = utc_now()
+            snapshot = dict(item)
+            if self._on_change is not None:
+                self._outbox.append((dict(item), False, self._epoch))
+            self._cv.notify_all()
+        self._drain()
         return snapshot, True
 
     def respond(self, approval_id: str, decision: str) -> dict:
@@ -248,15 +256,10 @@ class ExternalApprovalStore:
         return queued
 
     def cancel_all(self, *, close: bool = False, silent: bool = True) -> None:
-        if close and silent:
-            with self._cv:
-                self._cancel_all_locked(close=True, silent=True)
-            return
-        with self._drain_lock:
-            with self._cv:
-                queued = self._cancel_all_locked(close=close, silent=silent)
-            if queued:
-                self._drain_locked()
+        with self._cv:
+            queued = self._cancel_all_locked(close=close, silent=silent)
+        if queued:
+            self._drain()
 
     def close(self) -> None:
         self.cancel_all(close=True, silent=True)

@@ -6,7 +6,7 @@ import os
 import re
 import secrets
 import sqlite3
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -113,34 +113,41 @@ def _channels(rows, *, stored=False):
     return [_channel(row, stored=stored) for row in rows]
 
 
-def _save(root, config):
-    data = encode_json(config)
+def _revision(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size
+
+
+@contextmanager
+def _stage(directory, data):
     if len(data) > NOTIFY_LIMIT:
         raise ValueError("Notification preferences exceed size limit")
-    with Directory(root) as directory:
-        windows = os.name == "nt"
-        base = directory.path if windows else Path()
-        opts = {} if windows else {"dir_fd": directory.scan_path}
-        replace_opts = {} if windows else {"src_dir_fd": directory.scan_path, "dst_dir_fd": directory.scan_path}
-        temp = base / (".notify-" + secrets.token_hex(12) + ".token")
-        if windows:
-            # Windows ignores POSIX permission bits; reuse the private ACL writer.
-            write_private(temp, data)
+    temp = ".notify-" + secrets.token_hex(12) + ".token"
+    if os.name != "nt":
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory.fd)
+    try:
+        if os.name == "nt":
+            write_private(directory.path / temp, data)
         else:
-            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, **opts)
-        try:
-            if not windows:
-                with os.fdopen(fd, "wb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            directory.same_location()
-            os.replace(temp, base / _FILENAME, **replace_opts)
-        finally:
-            try:
-                os.unlink(temp, **opts)
-            except FileNotFoundError:
-                pass
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+        yield temp
+    finally:
+        with suppress(FileNotFoundError):
+            directory.unlink(temp)
+
+
+def _save(directory, temp):
+    directory.same_location()
+    if os.name == "nt":
+        os.replace(directory.path / temp, directory.path / _FILENAME)
+    else:
+        os.replace(temp, _FILENAME, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
 
 
 class NotifyStore:
@@ -152,11 +159,11 @@ class NotifyStore:
         self._push_ids = ()
         self._inflight = (Lock(), set())
         self._vapid_path = self.root / ".hyperade-private" / "vapid.key"
-        try:
-            path = self.root / _FILENAME
-            path.lstat()
+        path = self.root / _FILENAME
+        self._revision = _revision(path)
+        if self._revision is not None:
             saved = decode_json(safe_read(path, NOTIFY_LIMIT), max_bytes=NOTIFY_LIMIT)
-        except FileNotFoundError:
+        else:
             saved = {}
         if not isinstance(saved, dict) or saved.keys() - _DEFAULT.keys():
             raise ValueError("Invalid notification preferences")
@@ -304,60 +311,92 @@ class NotifyStore:
     def public_config(self):
         return self._public(*self._state)
 
-    def update(self, patch):
+    @staticmethod
+    def _updated(cfg, patch):
         if not isinstance(patch, dict) or patch.keys() - (_DEFAULT.keys() | {"add_channel", "remove_channel_id"}):
             raise ValueError("Unknown notification preferences")
         edit = patch.keys() & {"add_channel", "remove_channel_id"}
         if "channels" in patch and edit:
             raise ValueError("Cannot combine channel replacement with channel edits")
+        updated = cfg | _settings({key: deepcopy(value) for key, value in patch.items() if key in _DEFAULT})
+        if "channels" in patch:
+            updated["channels"] = _channels(patch["channels"])
+        if "remove_channel_id" in edit:
+            key = patch["remove_channel_id"]
+            if not isinstance(key, str) or not key:
+                raise ValueError("Expected notification channel ID")
+            updated["channels"] = [row for row in cfg["channels"] if row["id"] != key]
+            if len(updated["channels"]) == len(cfg["channels"]):
+                raise AdapterError(404, "not_found", "Notification channel not found")
+        if "add_channel" in edit:
+            if len(updated["channels"]) >= 16:
+                raise ValueError("Too many notification channels")
+            updated["channels"] = [*updated["channels"], _channel(patch["add_channel"])]
+        if len({row["id"] for row in updated["channels"]}) != len(updated["channels"]):
+            raise ValueError("Duplicate notification channel IDs")
+        return updated
+
+    def update(self, patch):
         with self._lock:
             if self._closed:
                 raise AdapterError(503, "closing", "Notification store is closing")
-            cfg, old = self._state
-            updated = cfg | _settings({key: deepcopy(value) for key, value in patch.items() if key in _DEFAULT})
-            if "channels" in patch:
-                updated["channels"] = _channels(patch["channels"])
-            if "remove_channel_id" in edit:
-                key = patch["remove_channel_id"]
-                if not isinstance(key, str) or not key:
-                    raise ValueError("Expected notification channel ID")
-                updated["channels"] = [row for row in cfg["channels"] if row["id"] != key]
-                if len(updated["channels"]) == len(cfg["channels"]):
-                    raise AdapterError(404, "not_found", "Notification channel not found")
-            if "add_channel" in edit:
-                if len(updated["channels"]) >= 16:
-                    raise ValueError("Too many notification channels")
-                updated["channels"] = [*updated["channels"], _channel(patch["add_channel"])]
-            if len({row["id"] for row in updated["channels"]}) != len(updated["channels"]):
-                raise ValueError("Duplicate notification channel IDs")
-            if updated == cfg:
-                return self._public(cfg, old)
-            active = self._dispatcher(updated)
+            state, store, version = self._state, self._store, self._revision
+            cfg, old = state
             outbox = old.outbox if old else None
-            removed_events = set(cfg["events"]).difference(updated["events"]) if self._store else set()
-            try:
-                self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                # Keep the old dispatcher live until both writes succeed. A
-                # failed preference save also rolls back removal of queued work.
-                with (self._store.transaction() if outbox or removed_events else nullcontext()) as db:
-                    if outbox:
-                        outbox.discard(db)
-                    if removed_events:
-                        push.discard_events(db, removed_events)
-                    _save(self.root, updated)
-            except BaseException as exc:
-                if active is not None:
-                    active.close(drop_pending=True)
-                if isinstance(exc, sqlite3.Error):
-                    raise AdapterError(503, "notify_unavailable", "Notification queue unavailable") from exc
-                raise
-            if old is not None:
-                old.close(timeout=0, drop_pending=True)
-            self._bind_outbox(updated, active)
-            self._state = updated, active
+        updated = self._updated(cfg, patch)
+        if updated == cfg:
+            return self._public(cfg, old)
+        removed_events = set(cfg["events"]).difference(updated["events"]) if store else set()
+        durable = outbox or removed_events
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = self.root / _FILENAME
+        with Directory(self.root) as directory, _stage(directory, encode_json(updated)) as temp:
+            # Pre-stage rollback too: SQLite can reject COMMIT after the rename.
+            backup = _stage(directory, safe_read(path, NOTIFY_LIMIT)) if durable and version else nullcontext()
+            with backup as previous, self._lock:
+                if self._closed:
+                    raise AdapterError(503, "closing", "Notification store is closing")
+                if self._state is not state or self._store is not store:
+                    raise AdapterError(409, "notify_changed", "Notification preferences changed")
+                active = self._commit(directory, temp, previous, version, updated, outbox, removed_events)
+                if old is not None:
+                    old.close(timeout=0, drop_pending=True)
+                self._bind_outbox(updated, active)
+                self._state = updated, active
         if old is not None:
             old.close(drop_pending=True)
         return self._public(updated, active)
+
+    def _commit(self, directory, temp, previous, version, updated, outbox, removed_events):
+        path = directory.path / _FILENAME
+        replaced = False
+        active = self._dispatcher(updated)
+        try:
+            with (self._store.transaction() if outbox or removed_events else nullcontext()) as db:
+                if db is not None:
+                    db.execute("BEGIN IMMEDIATE")
+                if _revision(path) != version:
+                    raise AdapterError(409, "notify_changed", "Notification preferences changed")
+                if outbox:
+                    outbox.discard(db)
+                if removed_events:
+                    push.discard_events(db, removed_events)
+                _save(directory, temp)
+                replaced = True
+                self._revision = _revision(path)
+        except BaseException as exc:
+            if active is not None:
+                active.close(drop_pending=True)
+            if replaced:
+                if previous is None:
+                    directory.unlink(_FILENAME)
+                else:
+                    _save(directory, previous)
+                self._revision = _revision(path)
+            if isinstance(exc, sqlite3.Error):
+                raise AdapterError(503, "notify_unavailable", "Notification queue unavailable") from exc
+            raise
+        return active
 
     def test_send(self, channel_id=None):
         cfg, _ = self._state
@@ -405,16 +444,19 @@ class NotifyStore:
             if subscriber and subscriber.outbox:
                 subscriber.wake()
 
-    def dispatch_event(self, event):
+    def dispatch_event(self, event, *, retired=None):
         with self.subscription(event) as active:
             if active is None:
                 return
             if active.outbox is None:
-                active.enqueue(event)
+                if retired is None or not retired.is_set():
+                    active.enqueue(event)
                 return
             try:
                 with self._store.transaction() as db:
-                    active.outbox.put(db, event)
+                    # A worker may have disconnected while we waited for either lock.
+                    if retired is None or not retired.is_set():
+                        active.outbox.put(db, event)
             except sqlite3.Error:
                 logger.warning("Could not queue node lifecycle notification")
 

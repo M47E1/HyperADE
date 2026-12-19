@@ -11,7 +11,8 @@ import secrets
 import shlex
 import time
 from collections import OrderedDict, deque
-from dataclasses import asdict
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from threading import Condition, Event, Thread
 from urllib.parse import urlencode
@@ -141,6 +142,15 @@ def _runpod_snippet(endpoint, token, digest, hub_id, public, *, allow_commands=F
     return f"{feed} | {invoke}"
 
 
+@dataclass(frozen=True)
+class _Notice:
+    node_id: str
+    session_id: str
+    name: str
+    expires_at: float
+    retired: Event
+
+
 class _Task:
     def __init__(self, kind, headers, raw, now, *, execution_timeout=_EXECUTION_TIMEOUT):
         self.id = secrets.token_hex(16)
@@ -163,6 +173,7 @@ class EphemeralNode:
         self.expires_at = now + row["session_ttl_seconds"]
         self.warning_before_s = row["warning_before_s"]
         self.warned, self.online, self.polling = False, True, False
+        self.retired = Event()
         self.offline_at = None
         self.compute, self.bound = {}, set()
         self.compute_token = secrets.token_hex(32)
@@ -225,6 +236,8 @@ class EphemeralManager:
         self.store = SessionStore(max_sessions=_MAX_NODES, clock=clock)
         self.mac = SessionMacVerifier(self.store, clock=clock, max_nonces=16384)
         self.nodes, self.invites = {}, {}
+        self._notices = deque()
+        self._notifying = False
         self.prefix_failures, self.peer_failures = OrderedDict(), OrderedDict()
         self.archived = deque(maxlen=16)
         self.quick_tunnel = QuickTunnel(stop_listener=stop_listener)
@@ -239,17 +252,58 @@ class EphemeralManager:
         while not self.stopped.wait(1):
             self.tick()
 
+    def _queue_notice(self, node, kind, now):
+        snapshot = _Notice(node.node_id, node.session_id, node.name, node.expires_at, node.retired)
+        self._notices.append((snapshot, kind, now))
+
+    def _drain_notices(self):
+        # Pairing calls get() under an outer cv. Leave delivery to the next
+        # lifecycle tick rather than dispatching under that outer lock.
+        if not self._notices or self.cv._is_owned():
+            return
+        with self.cv:
+            if self._notifying or not self._notices:
+                return
+            self._notifying = True
+        while True:
+            with self.cv:
+                if not self._notices:
+                    self._notifying = False
+                    return
+                snapshot, kind, now = self._notices.popleft()
+                node = self.nodes.get(snapshot.node_id)
+                if node is None or node.session_id != snapshot.session_id:
+                    continue
+            try:
+                self._notify(snapshot, kind, now)
+            except BaseException:
+                with self.cv:
+                    self._notifying = False
+                raise
+
+    @contextmanager
+    def _lifecycle(self):
+        try:
+            with self.cv:
+                now = self.clock()
+                self._expire(now)
+                yield now
+        finally:
+            self._drain_notices()
+
     def _notify(self, node, kind, now):
-        if not self.hub.demo_mode and not self.stopped.is_set():
+        retired = getattr(node, "retired", None)
+        if not self.hub.demo_mode and not self.stopped.is_set() and not (retired and retired.is_set()):
             status = {"node.online": "online", "node.offline": "offline",
                       "ephemeral.expiring": "expiring"}[kind]
             expires = _utc(node.expires_at)
             self.hub.notify_store.dispatch_event(dict(
                 type=kind, ts=_utc(now), node_id=node.node_id, adapter_id="system",
                 payload=dict(node_name=node.name, expires_at=expires, title=f"{node.name}: {status}",
-                             message=f"{node.name} is {status}. Session expires at {expires}.")))
+                             message=f"{node.name} is {status}. Session expires at {expires}.")), retired=retired)
 
     def _remove(self, node, reason, now, *, archive=True):
+        node.retired.set()
         self.store.revoke(node.session_id)
         del self.nodes[node.node_id]
         node.compute_token = None
@@ -276,18 +330,19 @@ class EphemeralManager:
             if now > offline_at and node.online and not node.polling and not running_exec:
                 node.online, node.offline_at = False, offline_at
                 node.compute_token = None
-                self._notify(node, "node.offline", now)
+                self._queue_notice(node, "node.offline", now)
                 self.cv.notify_all()
             if node.offline_at is not None and now >= node.offline_at + self.grace:
                 self._remove(node, "heartbeat_timeout", now)
                 continue
             if (not node.warned and node.warning_before_s and now >= node.expires_at - node.warning_before_s):
                 node.warned = True
-                self._notify(node, "ephemeral.expiring", now)
+                self._queue_notice(node, "ephemeral.expiring", now)
 
     def tick(self):
         with self.cv:
             self._expire(self.clock())
+        self._drain_notices()
 
     def _check_live(self):
         if self.hub.demo_mode:
@@ -296,6 +351,7 @@ class EphemeralManager:
             _error(503, "hub_closing")
 
     def _clear_live(self, *, archive):
+        self._notices.clear()
         self.invites.clear()
         self.prefix_failures.clear()
         self.peer_failures.clear()
@@ -371,19 +427,17 @@ class EphemeralManager:
             self.thread.join()
 
     def snapshot(self):
-        with self.cv:
-            self._expire(self.clock())
+        with self._lifecycle():
             if self.hub.demo_mode:
                 return [], []
             return [node.snapshot() for node in self.nodes.values()], [dict(row) for row in self.archived]
 
     def peek(self, node_id):
-        # Snapshot only: the expiry worker can hold cv while posting a notification to SQLite.
+        # Registry identity only; callers may already hold a SQLite transaction.
         return None if self.hub.demo_mode else self.nodes.get(node_id)
 
     def get(self, node_id):
-        with self.cv:
-            self._expire(self.clock())
+        with self._lifecycle():
             return None if self.hub.demo_mode else self.nodes.get(node_id)
 
     @staticmethod
@@ -393,8 +447,7 @@ class EphemeralManager:
                 and hmac.compare_digest(node.compute_token, candidate))
 
     def accepts_compute_token(self, node_id, candidate):
-        with self.cv:
-            self._expire(self.clock())
+        with self._lifecycle():
             return (not self.hub.demo_mode and not self.stopped.is_set() and not self.hub.closed.is_set()
                     and self._matches_compute_token(self.nodes.get(node_id), candidate))
 
@@ -421,10 +474,8 @@ class EphemeralManager:
         qt_url = None if self.hub.demo_mode else self.quick_tunnel.active_url()
         fallback = (qt_url, "quick-tunnel") if qt_url else ("https://<YOUR-TUNNEL-HOST>", "quick-tunnel-required")
         endpoint, mode = (_endpoint(args["endpoint_url"]) if "endpoint_url" in args else self.configured or fallback)
-        now = self.clock()
         public, hub_id = format_public_key(self.hub.public), self.hub.local_id
-        with self.cv:
-            self._expire(now)
+        with self._lifecycle() as now:
             if self.stopped.is_set() or self.hub.closed.is_set():
                 _error(503, "hub_closing")
             demo = self.hub.demo_mode
@@ -448,7 +499,7 @@ class EphemeralManager:
                 result["demo"] = True
             if self.hub.access.enabled and mode not in ("quick-tunnel", "loopback"):
                 result["endpoint_hint"] = "The published route must allow the worker API through the edge."
-            return reply(result, 201)
+        return reply(result, 201)
 
     @staticmethod
     def _attempts(buckets, key, now):
@@ -486,11 +537,9 @@ class EphemeralManager:
                 buckets.popitem(last=False)
 
     def download(self, token, peer, *, owner=False):
-        with self.cv:
+        with self._lifecycle() as now:
             self._check_live()
             if not owner:
-                now = self.clock()
-                self._expire(now)
                 self._find_invite(token, peer, now)
             return 200, {"Content-Type": "text/x-python; charset=utf-8", "X-HyperADE-Worker-SHA256": self.digest,
                          "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}, self.source
@@ -506,10 +555,8 @@ class EphemeralManager:
         node_id = validate_node_id(hello["initiator"])
         if not re.fullmatch(r"ephemeral-[a-f0-9]{1,22}", node_id):
             raise ValueError("Invalid ephemeral node ID")
-        with self.cv:
+        with self._lifecycle() as now:
             self._check_live()
-            now = self.clock()
-            self._expire(now)
             token = self._find_invite(data["invite_token"], peer, now)
             if (node_id in self.nodes or node_id == self.hub.local_id or node_id in self.hub.ssh_nodes
                     or node_id in getattr(self.hub, "_recovering_mesh_ids", ())
@@ -535,11 +582,11 @@ class EphemeralManager:
             node = EphemeralNode(self, node_id, session.session_id, row, self.clock())
             self.nodes[node_id] = node
             self._start()
-            self._notify(node, "node.online", node.joined_at)
-            return reply(dict(node_id=node_id, session_id=node.session_id, server_hello=asdict(server_hello),
-                              heartbeat_interval_s=_HEARTBEAT_INTERVAL, expires_at=_utc(node.expires_at),
-                              warning_before_s=node.warning_before_s, scopes=list(node.scopes),
-                              allow_commands="exec" in node.scopes))
+            self._queue_notice(node, "node.online", node.joined_at)
+        return reply(dict(node_id=node_id, session_id=node.session_id, server_hello=asdict(server_hello),
+                          heartbeat_interval_s=_HEARTBEAT_INTERVAL, expires_at=_utc(node.expires_at),
+                          warning_before_s=node.warning_before_s, scopes=list(node.scopes),
+                          allow_commands="exec" in node.scopes))
 
     def body_limit(self, path, session_id):
         if path in (API + "connect", API + "poll", API + "disconnect"):
@@ -554,14 +601,11 @@ class EphemeralManager:
             limit = node.inflight.limit if node.inflight else _CONTROL_LIMIT
             return 4 * ((limit + 2) // 3) + _CONTROL_LIMIT
 
-    def _authenticated(self, path, headers, raw):
+    def _check_session(self, node, sid):
         self._check_live()
-        self._expire(self.clock())
-        checked = self.mac.verify(headers, "POST", path, raw)
-        node = self.nodes.get(checked.node_id) if checked.ok else None
-        if node is None or node.session_id != headers[HEADER_SESSION_ID]:
+        if (node is None or self.nodes.get(node.node_id) is not node
+                or node.session_id != sid or self.store.get(sid) is None):
             _error(401, "invalid_session")
-        return node
 
     def _observe(self, node, value, now):
         if not isinstance(value, dict):
@@ -584,60 +628,69 @@ class EphemeralManager:
         if not node.online:
             node.online, node.offline_at = True, None
             node.compute_token = secrets.token_hex(32)
-            self._notify(node, "node.online", now)
+            self._queue_notice(node, "node.online", now)
 
     def _discard_timed_out(self, node, now):
         changed = False
-        while node.queue and now >= node.queue[0].pickup_deadline:
-            node.queue.popleft()
-            changed = True
+        # Two concurrent encoders can enqueue in a different order than their deadlines.
+        for task in tuple(node.queue):
+            if now >= task.pickup_deadline:
+                node.queue.remove(task)
+                changed = True
         if node.inflight is not None and now >= node.inflight.execution_deadline:
             node.inflight = None
             changed = True
         if changed:
             self.cv.notify_all()
 
-    def _poll(self, node, data):
+    def _poll(self, node, sid, data):
         if data.keys() - {"telemetry", "wait_seconds"}:
             raise ValueError("Unexpected poll fields")
         wait = data.get("wait_seconds", 0)
         if type(wait) is not int:
             raise ValueError("Expected integer wait_seconds")
-        if node.polling:
-            _error(429, "poll_in_progress")
-        node.polling = True
+        with self.cv:
+            self._expire(self.clock())
+            self._check_session(node, sid)
+            if node.polling:
+                _error(429, "poll_in_progress")
+            node.polling = True
         try:
-            self._observe(node, data.get("telemetry", {}), self.clock())
-            deadline = time.monotonic() + max(0, min(15, wait))
-            task = None
-            while True:
-                self._check_live()
-                now = self.clock()
-                self._expire(now)
-                if self.nodes.get(node.node_id) is not node:
-                    _error(401, "invalid_session")
+            with self._lifecycle() as now:
+                self._check_session(node, sid)
+                self._observe(node, data.get("telemetry", {}), now)
+                deadline = time.monotonic() + max(0, min(15, wait))
+                while True:
+                    self._discard_timed_out(node, self.task_clock())
+                    task = node.queue[0] if node.inflight is None and node.queue else None
+                    remaining = deadline - time.monotonic()
+                    if task or remaining <= 0:
+                        break
+                    self.cv.wait(remaining)
+                    now = self.clock()
+                    self._expire(now)
+                    self._check_session(node, sid)
+
+            # polling reserves the head, but timeout/disconnect can still retire it.
+            response = reply(dict(ok=True, task=task.wire if task else None,
+                                  server_ts=_utc(now), expires_at=_utc(node.expires_at)))
+            with self._lifecycle() as now:
+                self._check_session(node, sid)
                 task_now = self.task_clock()
                 self._discard_timed_out(node, task_now)
-                if node.inflight is None and node.queue:
+                if task is not None:
+                    if node.inflight is not None or not node.queue or node.queue[0] is not task:
+                        _error(404, "unknown_task")
                     node.inflight = node.queue.popleft()
                     node.inflight.execution_deadline = task_now + node.inflight.execution_timeout
-                    task = node.inflight.wire
                     self.cv.notify_all()
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self.cv.wait(remaining)
-            # The connection stayed active while waiting; start the next heartbeat
-            # interval when releasing it, whether it carries a task or no work.
-            self._touch(node, now)
-            return reply(dict(ok=True, task=task, server_ts=_utc(now), expires_at=_utc(node.expires_at)))
+                self._touch(node, now)
+            return response
         finally:
-            node.polling = False
+            with self.cv:
+                node.polling = False
 
-    def _reply(self, node, data):
-        self._discard_timed_out(node, self.task_clock())
-        task = node.inflight
+    def _reply(self, node, sid, task, data):
         if data.keys() != {"task_id", "status", "headers", "body_b64"}:
             raise ValueError("Invalid task reply")
         if task is None or data["task_id"] != task.id:
@@ -666,48 +719,68 @@ class EphemeralManager:
             public["Content-Type"] = "application/json"
         if status in (204, 205) and raw:
             raise ValueError("Unexpected no-content body")
-        self._discard_timed_out(node, self.task_clock())
-        if node.inflight is not task:
-            _error(404, "unknown_task")
-        self._touch(node, self.clock())
-        task.result = status, public, raw
-        node.inflight = None
-        self.cv.notify_all()
+        with self._lifecycle() as now:
+            self._check_session(node, sid)
+            self._discard_timed_out(node, self.task_clock())
+            if node.inflight is not task:
+                _error(404, "unknown_task")
+            self._touch(node, now)
+            task.result = status, public, raw
+            node.inflight = None
+            self.cv.notify_all()
         return reply({"ok": True})
 
     def reverse(self, path, headers, raw):
-        with self.cv:
-            node = self._authenticated(path, headers, raw)
-            data = _object(raw, self.body_limit(path, node.session_id))
-            if path == API + "poll":
-                return self._poll(node, data)
-            if path == API + "reply":
-                return self._reply(node, data)
-            if data:
-                raise ValueError("Unexpected disconnect payload")
-            self._remove(node, "disconnected", self.clock())
-            return reply({"ok": True})
+        checked = self.mac.verify(headers, "POST", path, raw)
+        with self._lifecycle():
+            node = self.nodes.get(checked.node_id) if checked.ok else None
+            sid = headers.get(HEADER_SESSION_ID)
+            self._check_session(node, sid)
+            self._discard_timed_out(node, self.task_clock())
+            task = node.inflight
+            limit = self.body_limit(path, sid)
+        data = _object(raw, limit)
+        if path == API + "poll":
+            return self._poll(node, sid, data)
+        if path == API + "reply":
+            return self._reply(node, sid, task, data)
+        if data:
+            raise ValueError("Unexpected disconnect payload")
+        with self._lifecycle() as now:
+            self._check_session(node, sid)
+            self._remove(node, "disconnected", now)
+        return reply({"ok": True})
 
     def submit(self, node, kind, headers, raw, *, bearer=None, execution_timeout=_EXECUTION_TIMEOUT):
-        with self.cv:
+        def check():
             self._check_live()
-            self._expire(self.clock())
             active = self.nodes.get(node.node_id)
             if bearer is not None and (active is not node or not self._matches_compute_token(node, bearer)):
                 _error(401, "authentication_required")
-            if active is not node or not node.online:
+            if active is not node or not node.online or node.session_id != sid or self.store.get(sid) is None:
                 _error(503, "ephemeral_offline")
             if kind == "exec" and "exec" not in node.scopes:
                 _error(403, "commands_not_allowed")
+            if kind.startswith("compute_") and node.compute.get("openai_proxy_ready") is not True:
+                _error(503, "compute_unavailable")
             if kind.startswith("drop_") and not node.drop_enabled:
                 _error(404, "not_found")
             now = self.task_clock()
             self._discard_timed_out(node, now)
             if len(node.queue) + int(node.inflight is not None) >= 2:
                 _error(429, "ephemeral_queue_full")
-            task = _Task(kind, headers, raw, now, execution_timeout=execution_timeout)
+            return now
+
+        sid = node.session_id
+        with self._lifecycle():
+            started = check()
+        task = _Task(kind, headers, raw, started, execution_timeout=execution_timeout)
+        with self._lifecycle():
+            if check() >= task.pickup_deadline:
+                _error(504, "ephemeral_task_timeout")
             node.queue.append(task)
             self.cv.notify_all()
+        with self.cv:
             while task.result is None:
                 if self.nodes.get(node.node_id) is not node:
                     _error(503, "ephemeral_offline")
@@ -721,6 +794,7 @@ class EphemeralManager:
 
     def exec_command(self, node_id, raw):
         node_id = validate_node_id(node_id)
+        node = self.peek(node_id)
         data = _object(raw, EXEC_REQUEST_LIMIT)
         argv, timeout = validate_exec_request(data)
         payload = {"argv": argv}
@@ -729,11 +803,9 @@ class EphemeralManager:
         encoded = encode_json(payload)
         if len(encoded) > EXEC_REQUEST_LIMIT:
             _error(413, "payload_too_large")
-        with self.cv:
+        with self._lifecycle():
             self._check_live()
-            self._expire(self.clock())
-            node = self.nodes.get(node_id)
-            if node is None:
+            if node is None or self.nodes.get(node_id) is not node:
                 _error(404, "not_found")
             if "exec" not in node.scopes:
                 _error(403, "commands_not_allowed")
@@ -742,30 +814,32 @@ class EphemeralManager:
         return self.submit(node, "exec", {}, encoded, execution_timeout=timeout + 10)
 
     def compute(self, node_id, op, raw, *, bearer=None):
+        node = self.peek(node_id)
         if op == "v1/chat/completions" and _object(raw, CHAT_LIMIT).get("stream") is True:
             _error(400, "streaming_not_supported")
-        with self.cv:
+        if op == "bind":
+            data = _object(raw)
+            if data.keys() != {"consumer_node_id", "action"} or data["action"] not in ("bind", "unbind"):
+                raise ValueError("Invalid compute binding")
+            consumer = validate_node_id(data["consumer_node_id"])
+        with self._lifecycle():
             self._check_live()
-            self._expire(self.clock())
-            node = self.nodes.get(node_id)
+            if self.nodes.get(node_id) is not node:
+                node = None
             if bearer is not None and (op not in ("v1/models", "v1/chat/completions")
                                        or not self._matches_compute_token(node, bearer)):
                 _error(401, "authentication_required")
             if node is None or "compute" not in node.capabilities:
                 _error(404, "not_found")
             if op == "bind":
-                data = _object(raw)
-                if data.keys() != {"consumer_node_id", "action"} or data["action"] not in ("bind", "unbind"):
-                    raise ValueError("Invalid compute binding")
-                consumer = validate_node_id(data["consumer_node_id"])
                 if data["action"] == "bind":
                     if len(node.bound) >= 64 and consumer not in node.bound:
                         _error(429, "too_many_consumers")
                     node.bound.add(consumer)
                 else:
                     node.bound.discard(consumer)
-                return reply(dict(node_id=node_id, bound_consumers=sorted(node.bound)))
-            if op == "snippet":
+                info = dict(node_id=node_id, bound_consumers=sorted(node.bound))
+            elif op == "snippet":
                 origin, loopback = _hub_origin(self.hub)
                 base, token = f"{origin}/api/compute/{node_id}/v1", node.compute_token
                 info = dict(node_id=node_id, node_name=node.name, base_url=base, compute_token=token,
@@ -776,7 +850,8 @@ class EphemeralManager:
                 if not loopback:
                     info["bind_hint"] = (f"Use owner authentication at {origin}, or bind the Hub to loopback "
                                          "to use the compute token.")
-                return reply(info)
-            if not node.online or node.compute.get("openai_proxy_ready") is not True:
+            elif not node.online or node.compute.get("openai_proxy_ready") is not True:
                 _error(503, "compute_unavailable")
+        if op in ("bind", "snippet"):
+            return reply(info)
         return self.submit(node, "compute_models" if op == "v1/models" else "compute_chat", {}, raw, bearer=bearer)

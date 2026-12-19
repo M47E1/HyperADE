@@ -477,7 +477,7 @@ class ExternalApprovalRoutes(unittest.TestCase):
             publish.assert_not_called()
             dispatch.assert_not_called()
 
-        # 3) Concurrent respond after dequeue cannot resolve before dispatch_event finishes.
+        # 3) A resolution after dequeue wins without waiting for the slow callback.
         entered2, release2, dispatched = Event(), Event(), Event()
         seen_statuses = []
         orig_dispatch = self.hub.notify_store.dispatch_event
@@ -502,13 +502,15 @@ class ExternalApprovalRoutes(unittest.TestCase):
             aid = self.hub.approvals.list_pending()[0]["id"]
             responder = Thread(target=self.hub.approvals.respond, args=(aid, "deny"))
             responder.start()
-            Event().wait(0.05)
-            self.assertEqual(self.hub.approvals.get(aid)["status"], "pending")
-            release2.set()
-            creator.join(timeout=3)
-            responder.join(timeout=3)
-        self.assertTrue(dispatched.is_set())
-        self.assertEqual(seen_statuses, ["pending"])
+            try:
+                responder.join(timeout=2)
+                self.assertFalse(responder.is_alive())
+                self.assertEqual(self.hub.approvals.get(aid)["status"], "denied")
+            finally:
+                release2.set()
+                creator.join(timeout=3)
+        self.assertFalse(dispatched.is_set())
+        self.assertEqual(seen_statuses, [])
         self.assertEqual(self.hub.approvals.get(aid)["status"], "denied")
 
     def test_lost_201_response_cancels_created_approval(self):

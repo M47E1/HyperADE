@@ -451,7 +451,7 @@ class AutomationTests(unittest.TestCase):
         body = b"@atlas @unknown"
         template = "Review {{auto_name}} {{body_preview}} @{{body_preview}}atlas"
         self.create(secret=None, name="@other", prompt_template=template)
-        with patch.object(self.hub.automations, "_secrets", return_value={AUTO: KEY}):
+        with patch.object(self.hub.automations, "_secrets", return_value=({AUTO: KEY}, None)):
             for i, names in enumerate((frozenset(), frozenset({"lead-2"}))):
                 if i:
                     self.api("POST", ITEM, {"prompt_template": "@Lead-2 @lead-2 user@mail " + template})
@@ -978,7 +978,7 @@ class AutomationTests(unittest.TestCase):
             self.assertIsNone(self.runs()[0]["worktree_task_id"])
             return rid
 
-        with (patch.object(service, "_secrets", return_value={AUTO: KEY}),
+        with (patch.object(service, "_secrets", return_value=({AUTO: KEY}, None)),
               patch.object(self.hub.local, "request", side_effect=node)):
             first = trigger(NONCE)
             for i in range(1, 4):  # starter, work, independent review

@@ -617,6 +617,14 @@ def _finish(hub, item_id, status, reason):
     return row["status"] if row else None
 
 
+def _unconfirmed(hub, item_id, *, completed=True):
+    # Only the projection may be repaired. Never release the claim or repeat dispatch.
+    state = _finish(hub, item_id, "needs_reconcile", "projection_unconfirmed")
+    return reply({"ok": False, "error": "needs_reconcile", "id": item_id,
+                  "status": state or "needs_reconcile", "action_completed": completed,
+                  "projection_confirmed": False, "already_settled": False}, 503)
+
+
 def _dispatch_error(hub, item, status, code, reason, handler=None):
     blocked = item["source"] == "room" and code == "filtered_decision_blocked"
     if status in (400, 403, 409, 422) and _release(hub, item, handler, redact_room=blocked):
@@ -864,10 +872,16 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                     terminal = _adapter_terminal(existing, wire_decision, decision)
                 claimed, item = inbox.claim_resolving(db, item_id)
         if not claimed:
+            if item is None:
+                return reply({"error": "not_found"}, 404)
+            if item["status"] not in inbox.TERMINAL_STATUSES:
+                return reply({"ok": False, "error": "approval_in_progress", "status": item["status"],
+                              "in_progress": True, "already_settled": False}, 409)
             if item["source"] == "room" and item["status"] == "cancelled":
                 discard_decision_handlers(hub, [item_id])
                 return _missing_room_handler()
-            return reply({"ok": True, "already_settled": True, "status": item["status"]}, 200)
+            return reply({"ok": item["status"] != "needs_reconcile", "already_settled": True,
+                          "status": item["status"]}, 200)
 
         # Phase 2 & 3: strictly outside DB lock and Hub lock during dispatch.
         try:
@@ -927,6 +941,7 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
         status = result[0]
         if 200 <= status < 300:
             projected = False
+            projected_status = None
             with hub.lock:
                 same_node = (
                     not hub.demo_mode and not hub.closed.is_set()
@@ -934,19 +949,25 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
                 )
                 if same_node:
                     def project(db):
+                        nonlocal projected_status
                         tasks.answer(db, *approval, since=since, node_generation=node_gen)
-                        inbox.finalize(db, item_id, terminal, reason=reason, extra_redact=redact)
+                        _, row = inbox.finalize(db, item_id, terminal, reason=reason, extra_redact=redact)
+                        projected_status = row["status"] if row else None
 
                     try:
                         hub.log.project(project, node_id=node_id, node_generation=node_gen)
+                        # Only trust the callback's row after the transaction committed.
                         projected = True
                     except sqlite3.Error:
                         gateway_logger.warning("Node command succeeded; retrying its task projection")
                         hub._wake_reconciler()
-            if not projected:
-                _finish(hub, item_id, terminal, reason)
-            else:
+            if projected:
+                settled = projected_status
                 broadcast_inbox_updated(hub)
+            else:
+                settled = _finish(hub, item_id, terminal, reason)
+            if settled != terminal:
+                return _unconfirmed(hub, item_id)
             if allow_legacy_response:
                 return result
             return reply({"ok": True, "id": item_id, "status": terminal, "already_settled": False, "reason_forwarded": False}, 200)
@@ -967,7 +988,8 @@ def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner
     if handler is None:
         if item["source"] == "mcp":
             return _dispatch_error(hub, item, 503, "mcp_handler_missing", reason)
-        _finish(hub, item_id, "cancelled", "decision_handler_missing")
+        if _finish(hub, item_id, "cancelled", "decision_handler_missing") != "cancelled":
+            return _unconfirmed(hub, item_id, completed=False)
         return _missing_room_handler()
     try:
         if item["source"] == "room":
@@ -977,26 +999,25 @@ def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner
     except rooms.RoomError as exc:
         # A retired binding is terminal, not a retryable rejection that restores its callback.
         state = _finish(hub, item_id, "cancelled", exc.code)
+        if state != "cancelled":
+            return _unconfirmed(hub, item_id, completed=False)
         return reply({"ok": False, "error": exc.code, "status": state, "reason_forwarded": False}, exc.status)
     except AdapterError as exc:
         return _dispatch_error(hub, item, exc.status, exc.code, reason, handler)
-    reason_forwarded = bool(outcome.get("reason_forwarded", False)) if isinstance(outcome, dict) else False
-    final_status = outcome.get("terminal", terminal) if isinstance(outcome, dict) else terminal
+    outcome = outcome if isinstance(outcome, dict) else {}
+    reason_forwarded = bool(outcome.get("reason_forwarded", False))
+    final_status = outcome.get("terminal", terminal)
     settled = _finish(hub, item_id, final_status, reason)
-    if item["source"] == "room" and settled == "cancelled" and final_status != "cancelled":
-        return _missing_room_handler()
-    if isinstance(outcome, dict) and outcome.get("already_settled"):
+    if settled != final_status:
+        return _unconfirmed(hub, item_id, completed=not outcome.get("already_settled"))
+    if outcome.get("already_settled"):
         return reply({"ok": True, "already_settled": True, "status": final_status}, 200)
     return reply({"ok": True, "id": item_id, "status": final_status, "already_settled": False, "reason_forwarded": reason_forwarded}, 200)
 
 
 def _mcp_already_settled(hub, approval_id):
-    try:
-        cur = hub.approvals.get(approval_id)
-        mapped = _EXT_TERMINAL.get(cur.get("status"), "cancelled")
-    except AdapterError:
-        mapped = "cancelled"
-    return {"already_settled": True, "terminal": mapped}
+    cur = hub.approvals.get(approval_id)
+    return {"already_settled": True, "terminal": _EXT_TERMINAL[cur["status"]]}
 
 
 def sync_external_approval(hub, item):
@@ -1016,7 +1037,9 @@ def sync_external_approval(hub, item):
             def _handler(_row, decision, _reason, _answer):
                 try:
                     if decision == "cancel":
-                        hub.approvals.cancel(aid)
+                        status = hub.approvals.cancel(aid)["status"]
+                        if status != "cancelled":
+                            return {"already_settled": True, "terminal": _EXT_TERMINAL[status]}
                     else:
                         hub.approvals.respond(aid, "approve" if decision == "accept" else "deny")
                 except AdapterError as exc:
@@ -1044,7 +1067,9 @@ def sync_external_approval(hub, item):
                     if row is not None and row["status"] == "pending":
                         claimed, _ = inbox.claim_resolving(db, row["id"])
                         if claimed:
-                            inbox.finalize(db, row["id"], terminal, reason=status)
+                            changed, _ = inbox.finalize(db, row["id"], terminal, reason=status)
+                            if not changed:
+                                inbox.finalize(db, row["id"], "needs_reconcile", reason="projection_unconfirmed")
                             count = inbox.pending_count(db)
                             pop_id = row["id"]
                 if pop_id is not None:
@@ -1066,20 +1091,24 @@ def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None
 
     with hub.lock:
         snap = hub.approvals.get(approval_id)
+        row = None
+        if hub.store is not None:
+            try:
+                row = mirror()
+                if row is None and snap["status"] == "pending":
+                    sync_external_approval(hub, snap)
+                    row = mirror()
+            except sqlite3.Error:
+                logger.warning("Could not read external approval mirror")
+        if row and row["status"] == "resolving":
+            raise AdapterError(409, "approval_in_progress", "Approval is being resolved")
+        if row and row["status"] == "needs_reconcile":
+            raise AdapterError(503, "needs_reconcile", "Approval projection unconfirmed")
         if snap["status"] != "pending":
             sync_external_approval(hub, snap)
             raise AdapterError(409, "approval_already_resolved", "Approval is already resolved")
         if decision not in ("approve", "deny"):
             raise ValueError("Expected decision 'approve' or 'deny'")
-        row = None
-        if hub.store is not None:
-            try:
-                row = mirror()
-                if row is None:
-                    sync_external_approval(hub, snap)
-                    row = mirror()
-            except sqlite3.Error:
-                logger.warning("Could not read external approval mirror")
         if row is None:
             raise AdapterError(503, "inbox_unavailable", "Decision inbox unavailable")
 
@@ -1088,6 +1117,9 @@ def resolve_external_approval(hub, approval_id, decision, *, expected_epoch=None
     if status != 200:
         code = _error_code(raw, "forbidden")
         raise AdapterError(status, code, code)
-    if decode_json(raw).get("already_settled"):
+    result = decode_json(raw)
+    if result["status"] == "needs_reconcile":
+        raise AdapterError(503, "needs_reconcile", "Approval projection unconfirmed")
+    if result.get("already_settled"):
         raise AdapterError(409, "approval_already_resolved", "Approval is already resolved")
     return hub.approvals.get(approval_id)

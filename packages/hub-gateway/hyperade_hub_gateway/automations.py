@@ -1,12 +1,13 @@
 """Owner-managed automations. Signed input can trigger a rule, never select its target."""
 
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 import hmac
 import inspect
 import json
 import math
+import os
 import re
 import secrets
 import sqlite3
@@ -15,7 +16,7 @@ from time import monotonic, time
 from urllib.parse import quote
 
 from hyperade_adapter_base import AdapterError
-from hyperade_drop.fs import is_plain_local
+from hyperade_drop.fs import Directory, is_plain_local
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_ops_dx.export_thread import _redact
 from hyperade_ops_dx.memory_files import load_workspace_memory
@@ -219,17 +220,33 @@ class Automations:
         self._running: dict[str, _Run] = {}
         self._draining: dict[str, _Run] = {}
 
-    def _secrets(self, db):
-        keys, unresolved = self._secret_state(db)
-        return {k: v for k, v in keys.items() if k not in unresolved}
+    def _secret_version(self):
+        try:
+            info = self.path.lstat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size, info.st_nlink
 
-    def _secret_state(self, db):
+    @staticmethod
+    def _revisions(db, ids):
+        revisions = {}
+        for auto_id in ids:
+            row = db.execute("SELECT updated_at FROM automations WHERE id=?", (auto_id,)).fetchone()
+            revisions[auto_id] = row["updated_at"] if row else None
+        return revisions
+
+    def _secrets(self):
+        keys, unresolved, version = self._secret_state()
+        return {k: v for k, v in keys.items() if k not in unresolved}, version
+
+    def _secret_state(self):
         try:
             self.path.parent.lstat()
             with private_directory(self.path.parent):
+                version = self._secret_version()
                 raw = read_private(self.path, max_bytes=_SECRET_LIMIT)
         except FileNotFoundError:
-            return {}, {}
+            return {}, {}, None
         keys = decode_json(raw, max_bytes=_SECRET_LIMIT)
         pending = {}
         # The normal format is still {id: secret} (including IDs "keys" and "pending").
@@ -239,6 +256,10 @@ class Automations:
                 raise ValueError("Invalid pending secrets")
         if not isinstance(keys, dict) or any(not re.fullmatch(_ID, k) or not _valid_secret(v) for k, v in keys.items()):
             raise ValueError("Invalid automation secrets")
+        if not pending:
+            return keys, {}, version
+        with self.hub.store.transaction() as db:
+            revisions = self._revisions(db, pending)
         unresolved = {}
         for auto_id, entry in pending.items():
             if (not re.fullmatch(_ID, auto_id) or not isinstance(entry, dict)
@@ -251,8 +272,7 @@ class Automations:
                     or deleted and (expected is not None or auto_id in keys)
                     or not deleted and type(expected) not in (int, float)):
                 raise ValueError("Invalid secret revision")
-            row = db.execute("SELECT updated_at FROM automations WHERE id=?", (auto_id,)).fetchone()
-            revision = row["updated_at"] if row else None
+            revision = revisions[auto_id]
             if revision == expected:  # Deletion expects an absent row.
                 continue
             if "previous_updated_at" not in entry or revision != previous:
@@ -263,44 +283,72 @@ class Automations:
             else:
                 keys[auto_id] = prev
         if len(unresolved) != len(pending):
-            self._save(keys, unresolved)
-        return keys, unresolved
+            version = self._save(keys, unresolved, version, revisions)
+        return keys, unresolved, version
 
-    def _save(self, keys, pending=None):
+    @contextmanager
+    def _stage(self, keys, pending):
         raw = encode_json({"keys": keys, "pending": pending} if pending else keys)
         if len(raw) > _SECRET_LIMIT:
             raise ValueError("Automation secret storage full")
-        with private_directory(self.path.parent, create=True):
-            write_private(self.path, raw)
+        with private_directory(self.path.parent, create=True), Directory(self.path.parent) as directory:
+            temp = ".token-" + secrets.token_hex(16)
+
+            def publish():
+                directory.same_location()
+                if os.name == "nt":
+                    os.replace(directory.path / temp, directory.path / self.path.name)
+                else:
+                    os.replace(temp, self.path.name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+                return self._secret_version()
+
+            try:
+                write_private(self.path.with_name(temp), raw)
+                yield publish
+            finally:
+                with suppress(FileNotFoundError):
+                    directory.unlink(temp)
+
+    def _save(self, keys, pending, version, revisions):
+        # Recovery/cleanup can race another editor too. Check both sides of the journal.
+        with self._stage(keys, pending) as publish, self.hub.store.transaction() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._secret_version() != version or self._revisions(db, revisions) != revisions:
+                raise _error(409, "secret_revision_conflict")
+            return publish()
 
     def manage(self, method, path, query, patch):
         runs = _RUNS.fullmatch(path)
         item = ITEM.fullmatch(path)
         if query and not runs:
             raise ValueError("Unexpected query")
-        with self._lock, self.hub.store.transaction() as db:
-            if method == "GET" and runs:
-                args = extension_query(query)
-                limit, offset = args.get("limit", "50"), args.get("offset", "0")
-                if (args.keys() - {"limit", "offset"} or not re.fullmatch("[0-9]{1,3}", limit)
-                        or not 1 <= int(limit) <= 200 or not re.fullmatch("[0-9]{1,10}", offset)):
-                    raise ValueError("Invalid page")
+        if method == "GET" and path == ROOT:
+            keys, version = self._secrets()
+            with self.hub.store.transaction() as db:
+                rows = db.execute("SELECT * FROM automations ORDER BY created_at DESC, id").fetchall()
+                if self._secret_version() != version:
+                    raise _error(409, "secret_revision_conflict")
+            return reply({"automations": [_public(row, keys) for row in rows]})
+        if method == "GET" and runs:
+            args = extension_query(query)
+            limit, offset = args.get("limit", "50"), args.get("offset", "0")
+            if (args.keys() - {"limit", "offset"} or not re.fullmatch("[0-9]{1,3}", limit)
+                    or not 1 <= int(limit) <= 200 or not re.fullmatch("[0-9]{1,10}", offset)):
+                raise ValueError("Invalid page")
+            with self._lock, self.hub.store.transaction() as db:
                 if not db.execute("SELECT 1 FROM automations WHERE id=?", (runs[1],)).fetchone():
                     raise _error(404, "not_found")
                 rows = db.execute("""SELECT * FROM automation_runs WHERE auto_id=?
                                      ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?""",
-                                  (runs[1], int(limit), int(offset)))
-                return reply({"runs": [dict(row) for row in rows]})
-            if method == "GET" and path == ROOT:
-                keys = self._secrets(db)
-                rows = db.execute("SELECT * FROM automations ORDER BY created_at DESC, id")
-                return reply({"automations": [_public(row, keys) for row in rows]})
-            if not (method == "POST" and (item or path == ROOT) or method == "DELETE" and item):
-                raise _error(405, "method_not_allowed")
+                                  (runs[1], int(limit), int(offset))).fetchall()
+            return reply({"runs": [dict(row) for row in rows]})
+        if not (method == "POST" and (item or path == ROOT) or method == "DELETE" and item):
+            raise _error(405, "method_not_allowed")
 
-            auto_id = item[1] if item else patch.pop("id", secrets.token_hex(12))
-            if not isinstance(auto_id, str) or not re.fullmatch(_ID, auto_id):
-                raise ValueError("Invalid automation ID")
+        auto_id = item[1] if item else patch.pop("id", secrets.token_hex(12))
+        if not isinstance(auto_id, str) or not re.fullmatch(_ID, auto_id):
+            raise ValueError("Invalid automation ID")
+        with self._lock, self.hub.store.transaction() as db:
             old = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
             if item and not old:
                 raise _error(404, "not_found")
@@ -332,28 +380,30 @@ class Automations:
         return reply(_public(rule, keys), 200 if old else 201)
 
     def _change(self, auto_id, old, rule, supplied):
-        with self._lock:
-            staged = False
+        before, pending, version = self._secret_state()
+        if auto_id in pending and supplied == "":
+            raise _error(409, "secret_revision_conflict")
+        keys = before.copy()
+        if supplied is None or not old and supplied == "":
+            keys.pop(auto_id, None)
+        elif supplied != "":
+            keys[auto_id] = supplied
+        stage = nullcontext()
+        if keys != before or auto_id in pending:
+            entry = dict(prev=None if auto_id in pending else before.get(auto_id), deleted=rule is None,
+                         previous_updated_at=old["updated_at"] if old else None,
+                         expected_updated_at=rule["updated_at"] if rule else None)
+            stage = self._stage(keys, pending | {auto_id: entry})
+        with stage as publish:
+            staged = None
             try:
-                with self.hub.store.transaction() as db:
+                with self._lock, self.hub.store.transaction() as db:
                     db.execute("BEGIN IMMEDIATE")
                     current = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
                     if current != old:
                         raise _error(409, "automation_changed" if old else "automation_exists")
-                    before, pending = self._secret_state(db)
-                    if auto_id in pending and supplied == "":
+                    if self._secret_version() != version:
                         raise _error(409, "secret_revision_conflict")
-                    keys = before.copy()
-                    if supplied is None or not old and supplied == "":
-                        keys.pop(auto_id, None)
-                    elif supplied != "":
-                        keys[auto_id] = supplied
-                    if keys != before or auto_id in pending:
-                        entry = dict(prev=None if auto_id in pending else before.get(auto_id), deleted=rule is None,
-                                     previous_updated_at=old["updated_at"] if old else None,
-                                     expected_updated_at=rule["updated_at"] if rule else None)
-                        self._save(keys, pending | {auto_id: entry})
-                        staged = True
                     if rule is None:
                         db.execute("DELETE FROM automations WHERE id=?", (auto_id,))
                     elif old:
@@ -362,40 +412,45 @@ class Automations:
                     else:
                         columns = ("id", *_FIELDS, "created_at", "updated_at")
                         db.execute(f"INSERT INTO automations ({','.join(columns)}) VALUES (:{',:'.join(columns)})", rule)
+                    if publish:
+                        staged = publish()
             except BaseException:
                 if staged:
-                    self._save(before, pending)
+                    self._save(before, pending, staged, {auto_id: entry["previous_updated_at"]})
                 raise
             if staged:
                 # Already committed. On an interrupted cleanup the next reader consults SQLite.
                 pending.pop(auto_id, None)
-                with suppress(OSError, ValueError):
-                    self._save(keys, pending)
+                with suppress(OSError, ValueError, AdapterError, sqlite3.Error):
+                    self._save(keys, pending, staged, {auto_id: entry["expected_updated_at"]})
             return keys
 
     def _reserve(self, auto_id, headers, body, tunnel):
+        key = version = None
+        if headers is not None:
+            try:
+                keys, version = self._secrets()
+                key = keys.get(auto_id)
+            except (OSError, ValueError, AdapterError, sqlite3.Error):
+                raise _error(403, "forbidden") from None
         with self._lock:
-            admitted = self._admit(auto_id, headers, body, tunnel)
+            admitted = self._admit(auto_id, headers, body, tunnel, key, version)
             if admitted:
                 run = admitted[0]
                 self._running[run.run_id] = run
             return admitted
 
-    def _admit(self, auto_id, headers, body, tunnel):
+    def _admit(self, auto_id, headers, body, tunnel, key, version):
         with self.hub.store.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
             now = self.clock()
-            key = nonce = None
+            nonce = None
             if headers is not None:
                 if (not row or row["enabled"] != 1 or row["trigger_kind"] != "webhook"
                         or tunnel and row["allow_tunnel"] != 1):
                     raise _error(403, "forbidden")
-                try:
-                    key = self._secrets(db).get(auto_id)
-                except (OSError, ValueError, sqlite3.Error):
-                    raise _error(403, "forbidden") from None
-                if not key:
+                if not key or self._secret_version() != version:
                     raise _error(403, "forbidden")
                 nonce, expires = _verify(row, key, headers, body, now)
             elif not row or row["enabled"] != 1 or row["trigger_kind"] != "interval":

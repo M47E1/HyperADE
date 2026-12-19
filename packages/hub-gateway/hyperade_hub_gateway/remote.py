@@ -5,6 +5,7 @@ import math
 import re
 import socket
 import time
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from threading import Event, Lock, Thread, Timer
@@ -206,6 +207,7 @@ class RemoteNode:
         self.allowlist = adapter_allowlist(peer["adapters"])
         self.key, self.store, self.sid = parse_public_key(peer["public_key"]), SessionStore(max_sessions=1), ""
         self._session_lock, self._pool_lock = Lock(), Lock()
+        self._flight = None
         self._idle, self._active, self.stopped = [], set(), Event()
         self.timeout, self.max_idle = timeout, max_idle
         self._refresh_lock, self._snapshot_lock, self._next_refresh = Lock(), Lock(), 0
@@ -266,11 +268,13 @@ class RemoteNode:
                 or actual == "tailscale" and transport in ("tailscale", "reverse_tunnel"))
 
     def _handshake(self):
+        # finish() inserts into its store. Never let an obsolete offer evict the live key.
+        store = SessionStore(max_sessions=1)
         available = aead.is_available()
         if not available and not self._allow_v1():
             raise AdapterError(501, "optional_crypto_required", "Mesh encryption requires cryptography")
         for version in ((2, 1) if available else (1,)):
-            hello = ClientHandshake(self.node_id, self.peer["id"], self.seed, self.key, self.store, version=version)
+            hello = ClientHandshake(self.node_id, self.peer["id"], self.seed, self.key, store, version=version)
             path = PREFIX + ("/handshake/v2" if version == 2 else "/handshake")
             with self._exchange("POST", path, encode_json(asdict(hello.hello)), {"Content-Type": JSON}) as response:
                 if version == 2 and response.status in (404, 405):
@@ -282,27 +286,61 @@ class RemoteNode:
                 if response.status != 200 or _media(response) != JSON:
                     raise ValueError("Handshake rejected")
                 reply_type = ServerHelloV2 if version == 2 else ServerHello
-                return hello.finish(reply_type(**decode_json(_bounded(response, 4096))))
+                return store, hello.finish(reply_type(**decode_json(_bounded(response, 4096))))
 
     def _live_session(self):
         session = self.store.get(self.sid)
         if session and (session.version == 2 or self._allow_v1()):
             return session
 
-    def _session(self, rejected=None):
+    def _invalidate_flight(self):
+        # Under _session_lock. A cursor reset alone does not revoke an established session.
+        if self._flight is not None:
+            self._flight.set_exception(ConnectionError("Handshake interrupted"))
+            self._flight = None
+
+    def _session(self, rejected=None, *, metadata=False):
         with self._session_lock:
+            if self.stopped.is_set():
+                raise ConnectionError("Remote client is closed")
             if rejected is not None and rejected == self.sid:
                 self.store.revoke(self.sid)
             session = self._live_session()
-            if session is None:
-                session = self._handshake()
-                self.sid = session.session_id
+            if session is not None or metadata:
+                return session
+            flight = self._flight
+            leader = flight is None
+            if leader:
+                self._flight = flight = Future()
+                epoch, previous = self._connection_epoch, self.sid
+        if leader:
+            try:
+                store, session = self._handshake()
+            except BaseException as exc:
+                with self._session_lock:
+                    if self._flight is flight:
+                        self._flight = None
+                        flight.set_exception(exc)
+                raise
+            with self._session_lock:
+                if self._flight is flight:
+                    if self.stopped.is_set() or epoch != self._connection_epoch or previous != self.sid:
+                        self._invalidate_flight()
+                    else:
+                        self.store, self.sid = store, session.session_id
+                        self._flight = None
+                        flight.set_result(session)
+        # Signed requests need the very same stream allocator; wait without either lock.
+        session = flight.result()
+        with self._session_lock:
+            if self.stopped.is_set() or self._live_session() is not session:
+                raise ConnectionError("Remote session changed")
             return session
 
     @contextmanager
     def _signed(self, method, target, headers, body, *, binding=None, pool=True, expected_session=None, metadata=False):
         # Metadata reuses the SSE session but must never keep the pump waiting on a handshake.
-        session = self._live_session() if metadata else self._session()
+        session = self._session(metadata=metadata)
         if session is None:
             raise ValueError("Metadata requires a live session")
         chunk = method == "POST" and target.partition("?")[0] == PREFIX + "/drop/chunk"
@@ -338,7 +376,9 @@ class RemoteNode:
                         return
                     # A plaintext error can invalidate a session, never authenticate a result or replay a write.
                     if failed:
-                        self.store.revoke(session.session_id)
+                        with self._session_lock:
+                            if self.sid == session.session_id:
+                                self.store.revoke(session.session_id)
                     if not failed or method != "GET" or attempt or metadata:
                         raise ValueError("Expected encrypted mesh response")
                 elif attempt or metadata or not failed:
@@ -478,6 +518,9 @@ class RemoteNode:
             raise ValueError("Invalid peer adapter snapshot")
 
     def refresh_adapters(self, *, metadata=False):
+        # A full refresh may own the snapshot lock while negotiating a session.
+        if metadata and self._session(metadata=True) is None:
+            raise ValueError("Metadata requires a live session")
         with self._snapshot_lock:
             return self._refresh_adapters(metadata)
 
@@ -551,7 +594,9 @@ class RemoteNode:
             changed = self.connected != connected
             self.connected = connected
             if changed:
-                self._connection_epoch += 1
+                with self._session_lock:
+                    self._connection_epoch += 1
+                    self._invalidate_flight()
             if not connected:
                 self.rtt_ms = None
                 for _, conn in self._idle:
@@ -570,6 +615,8 @@ class RemoteNode:
                 if response.status == 409:
                     if isinstance(response, aead.Response):
                         _bounded(response, JSON_LIMIT)
+                    with self._session_lock:
+                        self._invalidate_flight()
                     raise CursorReset()
                 if response.status != 200 or _media(response) != SSE:
                     raise ValueError("Expected node SSE")
@@ -614,7 +661,9 @@ class RemoteNode:
 
     def close(self):
         with self._pool_lock:
-            self.stopped.set()
+            with self._session_lock:
+                self.stopped.set()
+                self._invalidate_flight()
             self.connected = False
             self.rtt_ms = None
             for conn in self._active:
