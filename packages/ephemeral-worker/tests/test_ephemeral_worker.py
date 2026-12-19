@@ -1,4 +1,5 @@
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -206,6 +207,51 @@ class WorkerTests(unittest.TestCase):
             worker = self.worker()
             worker.sid, worker.key = "a" * 32, bytes(32)
             worker.drop = drop = MagicMock()
+            sock = MagicMock()
+            address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 10000))
+            connecting, closed = [], []
+
+            def pending(target):
+                connecting.append(current_thread())
+                return errno.EWOULDBLOCK
+
+            def stall(read, write, error, timeout):
+                self.assertEqual((read, write, error), ([], [sock], [sock]))
+                self.assertLessEqual(timeout, 0.1)
+                worker._on_signal(w.signal.SIGTERM, None)
+                worker.stopping.wait(timeout)
+                return [], [], []
+
+            sock.connect_ex.side_effect = pending
+            sock.close.side_effect = lambda: closed.append(current_thread())
+            if op == "reply":
+                worker.poll_once = MagicMock(return_value={"task": {}})
+                worker.task = MagicMock(return_value={"status": 200})
+            with (self.subTest(op=op), patch.object(worker, "telemetry", return_value={}),
+                  patch.object(socket, "getaddrinfo", side_effect=([address], [])),
+                  patch.object(socket, "socket", return_value=sock),
+                  patch.object(w.select, "select", side_effect=stall) as select):
+                start = time.monotonic()
+                worker.run()
+                self.assertLess(time.monotonic() - start, 1.5)
+                sock.setblocking.assert_called_once_with(False)
+                sock.connect_ex.assert_called_once_with(address[-1])
+                self.assertTrue(select.called)
+                sock.connect.assert_not_called()
+                sock.shutdown.assert_not_called()
+                sock.dup.assert_not_called()
+                sock.close.assert_called_once_with()
+                self.assertEqual(closed, connecting)
+                self.assertNotIn(current_thread(), closed)
+                self.assertTrue(worker.stopping.is_set())
+                self.assertIsNone(worker.sid)
+                drop.close.assert_called_once()
+
+    def test_signal_interrupts_connected_write_for_poll_and_reply(self):
+        for op in ("poll", "reply"):
+            worker = self.worker()
+            worker.sid, worker.key = "a" * 32, bytes(32)
+            worker.drop = drop = MagicMock()
             interrupted = Event()
             sock = MagicMock()
             sock.shutdown.side_effect = lambda *_: interrupted.set()
@@ -217,7 +263,8 @@ class WorkerTests(unittest.TestCase):
                     raise TimeoutError()
                 raise ConnectionAbortedError()
 
-            sock.connect.side_effect = stall
+            sock.connect_ex.return_value = 0
+            sock.dup.return_value.sendall.side_effect = stall
             if op == "reply":
                 worker.poll_once = MagicMock(return_value={"task": {}})
                 worker.task = MagicMock(return_value={"status": 200})
@@ -228,10 +275,79 @@ class WorkerTests(unittest.TestCase):
                 worker.run()
                 self.assertLess(time.monotonic() - start, 1.5)
                 sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
-                self.assertTrue(sock.close.called)
+                sock.close.assert_called_once_with()
+                sock.dup.return_value.close.assert_called_once_with()
                 self.assertTrue(worker.stopping.is_set())
                 self.assertIsNone(worker.sid)
                 drop.close.assert_called_once()
+
+    def test_timed_out_dns_stays_bounded_and_never_sends_late_requests(self):
+        worker = self.worker()
+        worker.sid, worker.key = "a" * 32, bytes(32)
+        worker.drop = drop = MagicMock()
+        first, release = Event(), Event()
+        resolvers = []
+
+        def resolve(*args, **kwargs):
+            resolvers.append(current_thread())
+            if len(resolvers) == 3:
+                worker._on_signal(w.signal.SIGTERM, None)
+            (first if len(resolvers) == 1 else release).wait(5)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 10000))]
+
+        with (patch.object(socket, "getaddrinfo", side_effect=resolve),
+              patch.object(socket, "socket") as create_socket,
+              patch.object(w.http.client.HTTPConnection, "request") as send,
+              patch.object(worker, "telemetry", return_value={}),
+              patch.object(worker.stopping, "wait", side_effect=AssertionError("unexpected retry")),
+              patch.object(w.threading, "Thread", wraps=Thread) as spawn):
+            try:
+                for _ in range(8):
+                    with self.assertRaises(TimeoutError):
+                        worker._post("poll", {}, timeout=0.1)
+                self.assertEqual(spawn.call_count, 2)
+                self.assertEqual(len(resolvers), 2)
+                self.assertTrue(all(thread.is_alive() for thread in resolvers))
+                # One stale resolution finishes before any stop signal. Its slot
+                # must become available without ever starting the expired request.
+                first.set()
+                resolvers[0].join(timeout=1)
+                self.assertFalse(resolvers[0].is_alive())
+                create_socket.assert_not_called()
+                send.assert_not_called()
+                start = time.monotonic()
+                worker.run()
+                self.assertLess(time.monotonic() - start, 1.5)
+                self.assertTrue(worker.stopping.is_set())
+                self.assertEqual(spawn.call_count, 3)
+                self.assertEqual(sum(thread.is_alive() for thread in resolvers), 2)
+                drop.close.assert_called_once()
+            finally:
+                first.set()
+                release.set()
+                for thread in resolvers:
+                    thread.join(timeout=1)
+            self.assertFalse(any(thread.is_alive() for thread in resolvers))
+            create_socket.assert_not_called()
+            send.assert_not_called()
+
+    def test_disconnect_thread_start_failure_cannot_skip_local_cleanup_or_signal_restore(self):
+        worker = self.worker()
+        worker.sid, worker.key = "a" * 32, bytes(32)
+        worker.drop = drop = MagicMock()
+        worker.stop()  # Only the final disconnect needs a network thread.
+        previous = {sig: w.signal.getsignal(sig) for sig in (w.signal.SIGINT, w.signal.SIGTERM)}
+        with patch.object(Thread, "start", side_effect=RuntimeError("can't start new thread")) as start:
+            worker.run()
+        start.assert_called_once_with()
+        drop.close.assert_called_once_with()
+        self.assertIsNone(worker.drop)
+        self.assertIsNone(worker.sid)
+        self.assertIsNone(worker.key)
+        for sig, handler in previous.items():
+            self.assertEqual(w.signal.getsignal(sig), handler)
+        self.assertTrue(worker._http_slots.acquire(blocking=False))
+        self.assertTrue(worker._http_slots.acquire(blocking=False))
 
     def test_signal_interrupts_real_tls_handshake_before_worker_authentication(self):
         worker = self.worker()

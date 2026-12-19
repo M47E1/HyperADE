@@ -36,6 +36,60 @@ class ReservedNames(unittest.TestCase):
 
 
 class StateDirectory(unittest.TestCase):
+    def test_posix_dir_verification_checks_pinned_fd_fresh_walk_and_current_name(self):
+        original = SimpleNamespace(st_dev=3, st_ino=5)
+        changed = SimpleNamespace(st_dev=3, st_ino=7)
+        lock = fs._InstanceLock(PurePosixPath("/state/.hub.lock"))
+        lock.parent, lock.identity = 42, (3, 5)
+
+        @contextmanager
+        def walk(*args, **kwargs):
+            yield 43
+
+        for wrong in (None, 42, 43, "name"):
+            def info(key):
+                return changed if key == wrong else original
+
+            posix = SimpleNamespace(name="posix", path=os.path, fstat=info, lstat=lambda _: info("name"))
+            with self.subTest(wrong=wrong), patch.object(fs, "os", posix), patch.object(fs, "_posix_parent", walk):
+                if wrong is None:
+                    lock.verify_dir(lock.path.parent)
+                else:
+                    with self.assertRaisesRegex(PermissionError, "directory changed"):
+                        lock.verify_dir(lock.path.parent)
+        lock.close()
+        with self.assertRaises(PermissionError):
+            lock.verify_dir(lock.path.parent)
+
+    def test_posix_anchor_requires_a_traversable_alias_of_the_locked_directory(self):
+        lock = fs._InstanceLock(PurePosixPath("/state/.hub.lock"))
+        lock.parent, lock.identity = 42, (3, 5)
+        wrong = SimpleNamespace(st_dev=3, st_ino=6)
+        right = SimpleNamespace(st_dev=3, st_ino=5)
+        posix = SimpleNamespace(name="posix", stat=Mock(side_effect=[wrong, right, wrong, NotADirectoryError()]))
+        with patch.object(fs, "os", posix), patch.object(fs, "Path", PurePosixPath):
+            self.assertEqual(lock.anchored_dir(), PurePosixPath("/dev/fd/42"))
+            with self.assertRaisesRegex(PermissionError, "fd anchor"):
+                lock.anchored_dir()
+
+    @unittest.skipUnless(os.name == "nt", "Windows handle sharing")
+    def test_instance_directory_and_marker_deny_share_delete(self):
+        from hyperade_loopback_auth import _windows
+
+        with tempfile.TemporaryDirectory() as temp:
+            data = fs.ensure_state_dir(Path(temp).resolve() / "hub")
+            marker = data / ".hub.lock"
+            with (patch.object(_windows, "_open", wraps=_windows._open) as opened,
+                  fs.instance_lock(marker) as lock):
+                self.assertEqual(lock.anchored_dir(), data)
+                for entry in (data, marker):
+                    shares = [c.args[2] for c in opened.call_args_list if c.args[0] == entry]
+                    self.assertTrue(shares)
+                    self.assertFalse(any(share & 4 for share in shares))  # FILE_SHARE_DELETE
+                    with self.assertRaises(OSError):
+                        entry.rename(entry.with_name("moved"))
+                lock.verify_dir(data)
+
     def test_unsupported_directory_flock_never_falls_back_to_marker(self):
         released = []
 

@@ -3,6 +3,7 @@
 import argparse
 import base64
 import csv
+import errno
 import hashlib
 import hmac
 import http.client
@@ -11,6 +12,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import stat
@@ -1041,6 +1043,7 @@ class Worker:
         self.port, self.drop_dir, self.probe, self.provider, self.clock = openai_port, drop_dir, probe, provider, clock
         self.allow_commands, self._session_exec = allow_commands, False
         self._session_lock = threading.Lock()
+        self._http_slots = threading.BoundedSemaphore(2)
         self._conn_gen = 0
         self._connecting = False
         self.stopping = threading.Event()
@@ -1051,12 +1054,14 @@ class Worker:
     def _http(self, method, path, raw, headers, *, timeout, limit):
         factory = http.client.HTTPSConnection if self.endpoint.scheme == "https" else http.client.HTTPConnection
         deadline = time.monotonic() + timeout
+        cancellable = path != API + "disconnect"
         cancelled = threading.Event()
         result = Future()
+        active_lock = threading.Lock()
         active = None
 
         def check_cancelled():
-            if cancelled.is_set():
+            if cancelled.is_set() or (cancellable and (self._signal_stop or self.stopping.is_set())):
                 raise InterruptedError("Worker request cancelled")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1064,25 +1069,38 @@ class Worker:
             return remaining
 
         def dial(address, timeout, source_address):
-            # HTTPConnection's per-connection socket factory. Publish the socket
-            # before connect, and retain a duplicate through TLS and response detach.
+            # Only this thread owns the connecting socket. Do not publish it
+            # until connected, even to interrupt a stalled Winsock connect.
             nonlocal active
+            check_cancelled()
             error = OSError("No endpoint address")
             for family, kind, proto, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
                 check_cancelled()
+                sock = None
                 try:
-                    active = socket.socket(family, kind, proto)
-                    active.settimeout(check_cancelled())
-                    active.connect(target)
-                    active.settimeout(check_cancelled())
-                    return active.dup()
+                    sock = socket.socket(family, kind, proto)
+                    sock.setblocking(False)
+                    code = sock.connect_ex(target)
+                    while code in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR):
+                        _, ready, failed = select.select([], [sock], [sock], min(0.1, check_cancelled()))
+                        if ready or failed:
+                            code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if code:
+                        raise OSError(code, "Worker connection failed")
+                    with active_lock:
+                        sock.settimeout(check_cancelled())
+                        transport = sock.dup()  # Retain a shutdown handle through TLS and response detach.
+                        active = sock
+                        return transport
                 except OSError as exc:
                     error = exc
-                    if active is not None:
-                        active.close()
+                finally:
+                    if sock is not None and sock is not active:
+                        sock.close()
             raise error
 
         def exchange():
+            nonlocal active
             try:
                 with closing(factory(self.endpoint.hostname, self.endpoint.port, timeout=timeout)) as conn:
                     conn._create_connection = dial
@@ -1098,25 +1116,34 @@ class Worker:
             except BaseException as exc:
                 result.set_exception(exc)
             finally:
-                if active is not None:
-                    active.close()
+                with active_lock:
+                    sock, active = active, None
+                try:
+                    if sock is not None:
+                        sock.close()
+                finally:
+                    self._http_slots.release()
 
-        # DNS may block before there is any socket to interrupt. Never join an
-        # uncancellable resolver indefinitely or let it send a late request.
-        thread = threading.Thread(target=exchange, daemon=True)
-        thread.start()
+        # A timed-out resolver keeps its slot until it actually exits.
+        if not self._http_slots.acquire(blocking=False):
+            raise TimeoutError("Worker network requests busy")
+        try:
+            thread = threading.Thread(target=exchange, daemon=True)
+            thread.start()
+        except BaseException:
+            self._http_slots.release()
+            raise
         while thread.is_alive():
-            stopping = path != API + "disconnect" and self._stopped()
+            stopping = cancellable and self._stopped()
             remaining = deadline - time.monotonic()
             if stopping or remaining <= 0:
                 cancelled.set()
-                sock = active
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
-                    sock.close()
+                with active_lock:
+                    if active is not None:
+                        try:
+                            active.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
                 thread.join(0.1)
                 if stopping:
                     raise InterruptedError("Worker request cancelled")
@@ -1416,7 +1443,7 @@ class Worker:
                 headers = {"Content-Type": "application/json",
                            **mac_headers(sid, key, "POST", path, raw, self.clock())}
                 self._http("POST", path, raw, headers, timeout=0.5 if self.stopping.is_set() else 3, limit=65536)
-            except (OSError, http.client.HTTPException, ValueError, TunnelRejected):
+            except (OSError, http.client.HTTPException, ValueError, TunnelRejected, RuntimeError):
                 pass
 
     def run(self):
@@ -1451,11 +1478,13 @@ class Worker:
                     self._wait(1)
         finally:
             try:
-                self._stopped()
-                self.disconnect()
-                if self.drop:
-                    self.drop.close()
-                    self.drop = None
+                try:
+                    self._stopped()
+                    self.disconnect()
+                finally:
+                    drop, self.drop = self.drop, None
+                    if drop is not None:
+                        drop.close()
             finally:
                 for sig, handler in previous.items():
                     signal.signal(sig, handler)

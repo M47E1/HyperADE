@@ -2,7 +2,9 @@
 
 import http.client
 import io
+import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -11,6 +13,7 @@ from contextlib import closing, nullcontext, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as cli
@@ -19,7 +22,26 @@ from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import HEADER_TOKEN, fs
 from hyperade_loopback_auth.fs import InstanceBusy
+from hyperade_ops_dx import launcher
 from test_hub_gateway import TOKEN, request, running
+
+
+def movable_lock(path):
+    if os.name != "nt":
+        return fs.instance_lock(path)
+    # NT normally denies the rename itself. Retain its real file ID but
+    # let go of the deny-delete handles to exercise the POSIX race here.
+    from hyperade_loopback_auth import _windows
+    lock = fs._InstanceLock(path)
+    with _windows._parent_handles(path, create=False) as (handle, _):
+        lock.identity = _windows._inspect(handle, directory=True)
+    return lock
+
+
+def pending_rows(data):
+    # Reopening with StateStore would itself cancel the pending MCP approval.
+    with closing(sqlite3.connect((data / "state.db").as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT * FROM decision_items ORDER BY id").fetchall()
 
 
 class InstanceTests(unittest.TestCase):
@@ -59,18 +81,113 @@ class InstanceTests(unittest.TestCase):
         mkdir.assert_not_called()
         lock.assert_not_called()
 
-    def test_demo_live_rejects_renamed_data_before_and_during_open(self):
-        def movable_lock(path):
-            if os.name != "nt":
-                return fs.instance_lock(path)
-            # NT normally denies the rename itself. Retain its real file ID but
-            # let go of the deny-delete handles to exercise the POSIX race here.
-            from hyperade_loopback_auth import _windows
-            lock = fs._InstanceLock(path)
-            with _windows._parent_handles(path, create=False) as (handle, _):
-                lock.identity = _windows._inspect(handle, directory=True)
-            return lock
+    def seed_approval(self, data):
+        with closing(gateway.StateStore(fs.ensure_state_dir(data))) as store, store.transaction() as db:
+            item, _ = gateway.inbox.upsert_pending(db, source="mcp", kind="approval", node_id="local",
+                                                  adapter_id="mcp", thread_id="thread", request_id="request")
+            self.assertEqual(item["status"], "pending")
+        rows = pending_rows(data)
+        self.assertEqual(len(rows), 1)
+        return rows
 
+    def test_live_start_without_fd_anchor_leaves_real_mcp_approval_untouched(self):
+        before = self.seed_approval(self.data)
+        anchored_dir = fs._InstanceLock.anchored_dir
+        posix = SimpleNamespace(name="posix", stat=Mock(side_effect=FileNotFoundError()))
+
+        def no_alias(lock):
+            with patch.object(fs, "os", posix):
+                return anchored_dir(lock)
+
+        with (patch.object(fs._InstanceLock, "anchored_dir", no_alias),
+              patch.object(gateway, "StateStore", wraps=gateway.StateStore) as opened,
+              self.assertRaisesRegex(PermissionError, "fd anchor")):
+            gateway.Gateway(data_dir=self.data)
+        self.assertEqual(posix.stat.call_count, 2)
+        opened.assert_not_called()
+        self.assertEqual(pending_rows(self.data), before)
+
+    def test_swap_after_reservation_cannot_cancel_real_mcp_approval(self):
+        other = self.data.with_name("other")
+        before = self.seed_approval(other)
+        with (patch.object(gateway, "instance_lock", side_effect=movable_lock),
+              closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub):
+            reserve = hub._instance_lock.file_stat
+
+            def swap(*args, **kwargs):
+                info = reserve(*args, **kwargs)
+                self.data.rename(self.data.with_name("original"))
+                other.rename(self.data)
+                return info
+
+            with (patch.object(hub._instance_lock, "file_stat", side_effect=swap),
+                  patch.object(gateway, "StateStore", wraps=gateway.StateStore) as opened,
+                  self.assertRaisesRegex(PermissionError, "directory changed")):
+                hub.toggle_demo(False)
+            opened.assert_not_called()
+            self.assertIsNone(hub.store)
+            self.assertEqual(pending_rows(self.data), before)
+
+    @unittest.skipUnless(os.name == "posix", "native directory fd alias")
+    def test_swap_inside_real_constructor_opens_only_locked_directory(self):
+        other = self.data.with_name("other")
+        before = self.seed_approval(other)
+        constructor = gateway.StateStore
+
+        def swap_then_open(directory):
+            self.data.rename(self.data.with_name("original"))
+            other.rename(self.data)
+            return constructor(directory)
+
+        with (patch.object(gateway, "StateStore", side_effect=swap_then_open),
+              self.assertRaisesRegex(PermissionError, "directory changed")):
+            gateway.Gateway(data_dir=self.data)
+        self.assertEqual(pending_rows(self.data), before)
+
+    def test_reuse_rejects_directory_swap_at_probe_and_at_ticket(self):
+        receive = http.client.HTTPConnection.getresponse
+
+        def getresponse(conn):
+            response = receive(conn)
+            statuses.append(response.status)
+            if len(statuses) == swap_after:
+                # After peer proof, or after the authenticated startup snapshot.
+                data.rename(data.with_name(data.name + "-original"))
+                data.mkdir(mode=0o700)
+            if response.status == 409:
+                errors.append(json.loads(response.read())["error"])
+            return response
+
+        for swap_after, option in ((1, "--open"), (2, "--app")):
+            data = self.data / str(swap_after)
+            statuses, errors = [], []
+            with (self.subTest(option=option), patch.object(gateway, "instance_lock", side_effect=movable_lock),
+                  closing(gateway.Gateway(data_dir=data, demo=True)) as hub,
+                  running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server,
+                  patch("hyperade_loopback_auth.current", return_value=TOKEN),
+                  patch.object(launcher, "resolve_web_dist", return_value=None),
+                  patch.object(launcher, "_browse") as browse, patch.object(server.browser, "issue") as issue,
+                  patch.object(gateway, "StateStore") as opened,
+                  patch.object(gateway, "Gateway", side_effect=AssertionError("second Hub")) as start,
+                  redirect_stderr(io.StringIO()) as error):
+                with patch.object(http.client.HTTPConnection, "getresponse", getresponse):
+                    status = launcher.main(["--demo", option, "--data-dir", str(data),
+                                            "--listen", f"127.0.0.1:{server.server_port}"])
+                self.assertEqual(status, 2)
+                self.assertIn("Cannot reuse", error.getvalue())
+                self.assertEqual(statuses, [200] * swap_after + [409])
+                self.assertEqual(errors, ["startup_changed"])
+                # A fresh connection without a launcher snapshot cannot bypass the check.
+                for method, path in (("GET", "/api/health?startup"), ("POST", "/api/browser/ticket")):
+                    code, _, body = request(server.server_port, method, path)
+                    self.assertEqual((code, json.loads(body)["error"]), (409, "startup_changed"))
+                self.assertEqual(request(server.server_port, "GET", "/api/health")[0], 200)
+                start.assert_not_called()
+                opened.assert_not_called()
+                issue.assert_not_called()
+                browse.assert_not_called()
+
+    def test_demo_live_rejects_renamed_data_before_and_during_open(self):
         for stage in ("before", "during"):
             data = self.data / stage
             store = Mock()

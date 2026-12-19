@@ -68,6 +68,8 @@ def _check_startup(conn, authority, token, demo, settings):
     fd = sock.fileno()
     conn.request("GET", "/api/health?startup", headers={"Host": authority, HEADER_NONCE: secrets.token_hex(24)})
     with conn.getresponse() as response:
+        if response.status == 409:
+            raise _HubModeMismatch("Cannot reuse the existing Hub: data directory changed. Retry startup.")
         health = decode_json(_fixed_body(response, 4096))
     _pinned(conn, sock, fd)
     epoch = health.get("mode_epoch") if isinstance(health, dict) else None

@@ -479,8 +479,8 @@ class Gateway(SetupOnboarding):
         lock = self._instance_lock
         if fresh:
             lock.verify_dir(self.data)
-            self._store_identity = lock.file_stat("state.db", reserve=True)
             directory = lock.anchored_dir()
+            self._store_identity = lock.file_stat("state.db", reserve=True)
             lock.verify_dir(self.data)
             store = StateStore(directory)
             self._verify_instance(store)

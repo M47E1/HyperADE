@@ -361,9 +361,17 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
+    def _verify_startup_dir(self):
+        hub = self.server.gateway
+        try:
+            hub._instance_lock.verify_dir(hub.data)
+        except OSError:
+            raise AdapterError(409, "startup_changed", "Hub data directory changed") from None
+
     def _startup_id(self):
         # Caller holds the registry and mode locks, in that order.
         hub = self.server.gateway
+        self._verify_startup_dir()
         return startup_id(self.server.token, hub.data, hub.config, hub.registry, hub._startup_ext_dirs,
                           hub.web_dist, hub.demo_mode, hub._mode_epoch,
                           self.server.server_address, self.server.loopback_only)
@@ -371,10 +379,11 @@ class Handler(BaseHTTPRequestHandler):
     def _issue_ticket(self):
         expected = self._one(STARTUP_HEADER)
         probed = getattr(self, "_startup_probe", None)
-        if expected is None and probed is None:  # Ordinary non-launcher ticket exchange.
-            return self.server.browser.issue()
         hub = self.server.gateway
         with hub.lock, hub._mode_cv:
+            if expected is None and probed is None:  # Ordinary non-launcher ticket exchange.
+                self._verify_startup_dir()
+                return self.server.browser.issue()
             if (self.server.borrowed or not self.server.loopback_only
                     or hub._mode_switching or hub._closing or hub.closed.is_set()
                     or not accepts(probed, expected) or not accepts(self._startup_id(), expected)):
@@ -676,10 +685,13 @@ class Handler(BaseHTTPRequestHandler):
                           "shell_protocol": 1, "demo_mode": hub.demo_mode}
                 nonce = self._one(HEADER_NONCE)
                 probe = loop and nonce and nonce.isascii() and len(nonce) <= 256
-                if probe and not srv.borrowed and url.query in ("startup", "startup=web"):
+                if loop and not srv.borrowed and url.query in ("startup", "startup=web"):
                     with hub.lock, hub._mode_cv:
-                        self._startup_probe = self._startup_id()
-                        health.update(startup=self._startup_probe, demo_mode=hub.demo_mode, mode_epoch=hub._mode_epoch)
+                        if probe:
+                            self._startup_probe = self._startup_id()
+                            health.update(startup=self._startup_probe, demo_mode=hub.demo_mode, mode_epoch=hub._mode_epoch)
+                        else:
+                            self._verify_startup_dir()
                 result = reply(health)
                 if probe:
                     result[1][HEADER_PROOF] = proof(srv.token, nonce)

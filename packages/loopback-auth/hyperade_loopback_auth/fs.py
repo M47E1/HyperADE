@@ -194,29 +194,32 @@ class _InstanceLock(ExitStack):
             if os.name == "nt":
                 from . import _windows
                 with _windows._parent_handles(self.path, create=False) as (handle, _):
-                    identity = _windows._inspect(handle, directory=True)
+                    valid = _windows._inspect(handle, directory=True) == self.identity
             else:
+                pinned = os.fstat(self.parent)
                 with _posix_parent(self.path, create=False) as fd:
-                    info = os.fstat(fd)
-                    identity = info.st_dev, info.st_ino
+                    valid = ((pinned.st_dev, pinned.st_ino) == self.identity
+                             and os.path.samestat(pinned, os.fstat(fd))
+                             and os.path.samestat(pinned, os.lstat(directory)))
         except OSError as exc:
             raise PermissionError("Cannot verify Hub data directory") from exc
-        if identity != self.identity:
+        if not valid:
             raise PermissionError("Hub data directory changed")
 
     def anchored_dir(self):
-        # Where the OS exposes directory descriptors as paths, even a constructor
-        # doing its own recovery must open relative to the pinned directory.
-        if os.name != "nt":
-            for root in ("/proc/self/fd", "/dev/fd"):
-                alias = Path(root) / str(self.parent)
-                try:
-                    info = alias.stat()
-                except OSError:
-                    continue
-                if (info.st_dev, info.st_ino) == self.identity:
-                    return alias
-        return self.path.parent
+        # Windows holds the entire chain and marker without FILE_SHARE_DELETE.
+        if os.name == "nt":
+            return self.path.parent
+        for root in ("/proc/self/fd", "/dev/fd"):
+            alias = Path(root) / str(self.parent)
+            try:
+                info = os.stat(f"{alias}/.")  # Must support child lookup, not just stat(fd).
+            except OSError:
+                continue
+            if (info.st_dev, info.st_ino) == self.identity:
+                return alias
+        # StateStore runs recovery in its constructor; a post-open check is too late.
+        raise PermissionError("Hub requires a usable directory fd anchor (/proc/self/fd or /dev/fd)")
 
     def file_stat(self, name, *, reserve=False):
         """Remember even a new file's identity before a path-based opener runs."""
