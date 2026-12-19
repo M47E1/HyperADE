@@ -405,6 +405,8 @@ class RecipeTests(unittest.TestCase):
             {"hub_url": "http://example.org"}, {"hub_url": "https://user@example.org"},
             {"hub_url": "https://example.org/../"}, {"hub_url": "https://example.org\n"},
             {"hub_url": "https://example.org:65536"}, {"hub_url": "https://example.org?token=" + candidate},
+            {"gpu": candidate}, {"region": candidate.upper()},
+            {"hub_url": "https://example.org/p/" + candidate}, {"hub_url": "https://example.org/" + candidate + "/x"},
         ):
             status, _, _, raw = _call(self.ctx, "POST", "render", body={"hub_url": "https://hub.example", **bad})
             self.assertEqual(status, 400)

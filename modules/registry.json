@@ -30,7 +30,7 @@
       "name": "Cloud VM Recipes",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-cloud-vm-recipes-0.1.0.tar.gz",
-      "sha256": "30a214319088b33b05d6821ce76a150f8acfe84248994ee52d61f69354a536c5",
+      "sha256": "ca4170d20c8f07efa02c75991b77c3d9023eafb89863864109b980815fe59f31",
       "description": "Local RunPod, Vast.ai and Lambda setup cards with a single-line worker.py command and invitation placeholders.",
       "author": "HyperADE",
       "slots": [

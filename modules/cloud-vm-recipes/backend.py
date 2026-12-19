@@ -25,6 +25,9 @@ _LAUNCH = (
 )
 
 
+_HEX_TOKEN = re.compile(r"[0-9a-fA-F]{64}")
+
+
 def _card(provider):
     name, first = _PROVIDERS[provider]
     return {"provider": provider, "name": name, "steps": [first, *_STEPS]}
@@ -62,7 +65,8 @@ def _render(req):
     try:
         data = json.loads(req.body.decode("utf-8"), object_pairs_hook=_object)
         if (not isinstance(data, dict) or data.keys() - {"provider", "hub_url", "invite_token", "gpu", "region"}
-                or not all(isinstance(v, str) and v.isprintable() and v == v.strip() for v in data.values())):
+                or not all(isinstance(v, str) and v.isprintable() and v == v.strip() for v in data.values())
+                or any(_HEX_TOKEN.search(v) for v in data.values())):
             raise ValueError
         hub = _hub_url(data.get("hub_url", ""))
         token = data.get("invite_token", "<INVITE_TOKEN>")
