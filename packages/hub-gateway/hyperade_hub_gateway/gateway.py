@@ -385,6 +385,7 @@ class Gateway(SetupOnboarding):
         self._reconciler = None
         self._search_version = 0
         self._unowned_search_ids = set()  # Read-only legacy indexes, not a transport reservation.
+        self._ssh_snapshot_incomplete = False
         self._reconcile_pending, self._reconcile_wake = {}, Event()
         self.log = EventLog(generation_of=self._node_generation, unowned_search_ids=self._unowned_search_ids)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
@@ -595,32 +596,49 @@ class Gateway(SetupOnboarding):
                 history.add(node_id)
         return history - {None, "", self.local_id}
 
-    def _load_mesh_generations(self):
+    def _load_mesh_generations(self, *, ssh_snapshot=None):
         if self.store is None:
             return
         peer_ids = {row["id"] for row in self._peers()}
-        ssh_nodes = getattr(self, "ssh_nodes", None)
-        ssh_ids, search_owners, active_legacy, ssh_err = (
-            ssh_nodes.snapshot_for_recovery() if ssh_nodes is not None else ({}, set(), set(), False))
+        if ssh_snapshot is None:
+            ssh_nodes = getattr(self, "ssh_nodes", None)
+            ssh_snapshot = ssh_nodes.snapshot_for_recovery() if ssh_nodes is not None else ({}, set(), set(), False)
+        ssh_ids, search_owners, active_legacy, ssh_err = ssh_snapshot
+        retry = self._ssh_snapshot_incomplete and not ssh_err
+        self._ssh_snapshot_incomplete = ssh_err
         if ssh_err:
-            search_owners, active_legacy = set(), set()
+            ssh_ids, search_owners, active_legacy = {}, set(), set()
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
             indexed = {row[0] for row in db.execute("""
                 SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
             unowned = indexed - search_owners - {None, self.local_id}
-            quarantine = unowned.intersection(ssh_ids)
-            if self._registry_authoritative:
-                # An old Hub may already have removed the SSH entry. Don't adopt its leftover
-                # rows on first reuse, or interfere with normal generation-backed orphan cleanup.
-                quarantine.update(unowned - stored.keys())
-            db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)",
-                           ((node,) for node in quarantine - peer_ids))
-            # Load even after the last SSH entry was removed, before recovery, cleanup or event pumps.
-            self._unowned_search_ids.update(row[0] for row in db.execute("SELECT node_id FROM search_quarantine"))
+            if ssh_err:
+                # A partial snapshot cannot disprove ownership. Protect in memory only.
+                quarantine = unowned - peer_ids
+            else:
+                quarantine = unowned.intersection(ssh_ids)
+                if self._registry_authoritative:
+                    # An old Hub may already have removed the SSH entry. Don't adopt its leftover
+                    # rows on first reuse, or interfere with normal generation-backed orphan cleanup.
+                    quarantine.update(unowned - stored.keys())
+                quarantine.difference_update(peer_ids)
+                db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)",
+                               ((node,) for node in quarantine))
+            # Refresh the shared EventLog guard in place without dropping any durable quarantine.
+            quarantine.update(row[0] for row in db.execute("SELECT node_id FROM search_quarantine"))
+            self._unowned_search_ids.intersection_update(quarantine)
+            self._unowned_search_ids.update(quarantine)
             if not self._registry_authoritative:
-                history = self._unregistered_mesh_history(db, stored, {} if ssh_err else ssh_ids,
-                                                          unowned - active_legacy)
+                retired = set()
+                if not ssh_err:
+                    # Only a revoked SSH entry now absent from a complete registry explains an
+                    # isolated index. Never discount independent generations, events or tasks.
+                    retired = {r[0] for r in db.execute("SELECT node_id FROM ssh_search_retirements")
+                               if r[0] not in ssh_ids}
+                history = self._unregistered_mesh_history(db, stored, ssh_ids, unowned - active_legacy - retired)
+                if retry:
+                    self._recovering_mesh_ids.difference_update((ssh_ids.keys() | retired) - history)
                 self._recovering_mesh_ids.update(history)
                 if self._recovering_mesh_ids:
                     self.registry_warning = (f"nodes.json missing at startup; preserved history for "
@@ -628,6 +646,7 @@ class Gateway(SetupOnboarding):
                                              "Restore the registry and restart the Hub before pairing.")
                     logger.warning(self.registry_warning)
                     return
+                self.registry_warning = None
                 self._registry_authoritative = True
                 return
             for node_id in peer_ids:
@@ -769,7 +788,7 @@ class Gateway(SetupOnboarding):
             self._removed_mesh_nodes.add(node_id)
             if node_id not in self._pending_reverse_revokes:
                 self._pending_mesh_cleanup.discard(node_id)
-        search.update(self.store, search.purge_nodes, set(node_ids))
+        search.update(self.store, search.purge_nodes, set(node_ids) - self._unowned_search_ids)
         if reset_cursor:
             self.log.reset(self.store)
         if cancelled_inbox or cancelled_room:

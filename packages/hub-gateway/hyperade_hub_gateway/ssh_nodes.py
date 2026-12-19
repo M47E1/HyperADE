@@ -667,13 +667,15 @@ class SshNodeManager:
         registrations, verified, _, error = self.snapshot_for_recovery()
         return registrations, verified, error
 
-    def snapshot_for_recovery(self):
+    def snapshot_for_recovery(self, *, registry=None):
         """An active legacy registration can reconnect, but cannot claim old search rows."""
-        registrations = dict.fromkeys(self._reserved_failed_ids)
-        registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
+        registrations = {}
+        if registry is None:
+            registrations.update(dict.fromkeys(self._reserved_failed_ids))
+            registrations.update((key, link.spec.get("registration_id")) for key, link in self._links.items())
         verified, active_legacy = set(), set()
         try:
-            nodes, owners = self._read_registry()
+            nodes, owners = self._read_registry() if registry is None else registry
             invalid = self._load_error
             seen = set()
             for row in nodes:
@@ -689,9 +691,12 @@ class SshNodeManager:
                 registrations[node_id] = spec.get("registration_id")
                 if node_id not in owners and not spec.get("pending_removal"):
                     active_legacy.add(node_id)
-                if (node_id in owners and registrations[node_id] and self.hub.store is not None
-                        and owners[node_id] == self._search_stamp(spec)):
-                    verified.add(node_id)
+                if node_id in owners and registrations[node_id] and self.hub.store is not None:
+                    stamp = self._search_stamp(spec)
+                    if stamp is None:
+                        invalid = True
+                    elif owners[node_id] == stamp:
+                        verified.add(node_id)
         except FileNotFoundError:
             return registrations, set(), set(), self._load_error
         except (OSError, KeyError, ValueError, TypeError, AdapterError):
@@ -752,9 +757,16 @@ class SshNodeManager:
                 events.purge_node(db, node_id)
                 cancelled_room = rooms.revoke_node(db, node_id)
                 cancelled_inbox = inbox.cancel_node(db, node_id)
+                # The revocation and this marker commit together. It takes effect only once
+                # the SSH registry also drops the saved entry; it never grants index ownership.
+                link = self._links.get(node_id)
+                if link and link.saved and link.spec.get("pending_removal"):
+                    db.execute("""INSERT OR IGNORE INTO ssh_search_retirements(node_id)
+                                  SELECT node_id FROM search_quarantine WHERE node_id=?""", (node_id,))
             inbox_service.discard_decision_handlers(self.hub, cancelled_room)
             self.hub.log.purge_node(node_id)
-            search.update(self.hub.store, search.purge_nodes, {node_id})
+            if node_id not in self.hub._unowned_search_ids:
+                search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
             if cancelled_inbox or cancelled_room:
                 inbox_service.broadcast_inbox_updated(self.hub)
@@ -772,6 +784,13 @@ class SshNodeManager:
                 for row in nodes:
                     if isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"]:
                         seen_ids.add(row["id"])
+                if self.hub._ssh_snapshot_incomplete:
+                    # The first read may have failed before restore. Recheck this exact snapshot
+                    # before reserving IDs, claiming fresh indexes or processing pending removals.
+                    snapshot = self.snapshot_for_recovery(registry=(nodes, self._search_owners))
+                    if snapshot[-1]:
+                        raise ValueError("Incomplete SSH registry")
+                    self.hub._load_mesh_generations(ssh_snapshot=snapshot)
                 for row in nodes:
                     spec = _spec(row, require_name=True, stored=True)
                     if spec["id"] in getattr(self.hub, "_recovering_mesh_ids", ()):

@@ -378,6 +378,57 @@ class StateRoutes(unittest.TestCase):
                     patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
                 self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
 
+    def _owned_ssh_search(self):
+        path = self.root / "ssh-nodes.json"
+        spec = dict(id="sshbox", name="SSH", host="example.test")
+        write_private(path, json.dumps(dict(schema=1, nodes=[spec])).encode())
+        write_private(self.root / "nodes.json", json.dumps(dict(
+            schema=1, hub={"ingress_mode": "tailscale-direct"}, nodes=[])).encode())
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertIn("sshbox", json.loads(path.read_bytes())["search_owners"])
+            with hub.store.transaction() as db:
+                search.index_thread(db, "sshbox", "codex", dict(id="thread", title="Original"))
+                search.index_workspaces(db, "sshbox", "codex", [dict(id="w", name="Library")])
+        return path
+
+    def test_ssh_search_recovers_after_damaged_registry_is_repaired(self):
+        path = self._owned_ssh_search()
+        original = path.read_bytes()
+        write_private(path, b"{")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertTrue(hub.ssh_nodes.load_error)
+            self.assertIn("sshbox", hub._unowned_search_ids)
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+                self.assertTrue(search.query(db, "Original"))
+
+        write_private(path, original)
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub.ssh_nodes.snapshot_ownership()[1], {"sshbox"})
+            client = hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertTrue(hub.search({"q": "Original"})["results"])
+            client.request.return_value = reply({"threads": [dict(id="new", title="Fresh")]})
+            hub.read_agent("sshbox", client, PREFIX + "/agents/codex/threads")
+            self.assertTrue(hub.search({"q": "Fresh"})["results"])
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                for table in ("search_threads", "search_workspaces", "messages_index", "search_quarantine"):
+                    self.assertFalse(db.execute(f"SELECT 1 FROM {table}").fetchone(), table)
+
+    def test_ssh_search_rechecks_ownership_on_same_boot_after_first_read_fails(self):
+        path = self._owned_ssh_search()
+        with patch("hyperade_hub_gateway.ssh_nodes.read_private", side_effect=[OSError(), path.read_bytes()]), \
+                patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start") as start, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            start.assert_called_once()
+            hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertTrue(hub.search({"q": "Original"})["results"])
+            self.assertNotIn("sshbox", hub.log._unowned_search_ids)
+            with hub.store.transaction() as db:
+                self.assertFalse(db.execute("SELECT 1 FROM search_quarantine").fetchone())
+
     def test_legacy_ssh_search_only_allows_restore_and_pair_but_not_index_cleanup(self):
         path = self.root / "ssh-nodes.json"
         spec = dict(id="sshbox", name="SSH", host="example.test", registration_id="a" * 32)
@@ -468,6 +519,66 @@ class StateRoutes(unittest.TestCase):
             self.assertIn("sshbox", hub._unowned_search_ids)
             self.assertEqual(dict(db.execute("SELECT node_id, name FROM search_workspaces")), {"sshbox": "Library"})
             self.assertEqual([r[0] for r in db.execute("SELECT body FROM messages_index")], ["Preserved"])
+
+    def _remove_legacy_ssh_without_mesh(self, *ids):
+        path = self.root / "ssh-nodes.json"
+        nodes = [dict(id=node, name="SSH", host="example.test") for node in ids]
+        write_private(path, json.dumps(dict(schema=1, nodes=nodes)).encode())
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            for node in ids:
+                search.index_thread(db, node, "codex", dict(id="thread", title="Preserved"))
+                search.index_workspaces(db, node, "codex", [dict(id="w", name="Library")])
+        with patch("hyperade_hub_gateway.ssh_nodes.SshNodeManager._start"), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            for node in ids:
+                self.assertTrue(hub.ssh_nodes.remove(node)["removed"])
+            self.assertFalse(json.loads(path.read_bytes())["nodes"])
+        self.assertFalse((self.root / "nodes.json").exists())
+        return path
+
+    def test_ssh_search_removal_without_mesh_allows_reuse_and_first_pair(self):
+        path = self._remove_legacy_ssh_without_mesh("sshbox")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertFalse(hub._recovering_mesh_ids)
+            self.assertIsNone(hub.registry_warning)
+
+            def register(link, accept):
+                hub.ssh_nodes._save(adding=link)
+                link.saved = True
+                link.ready.set()
+
+            with patch.object(hub.ssh_nodes, "_start", side_effect=register):
+                hub.ssh_nodes.connect(dict(id="sshbox", name="New", host="replacement.test"))
+            self.assertNotIn("sshbox", json.loads(path.read_bytes()).get("search_owners", {}))
+            client = hub.remote["sshbox"] = Mock(allowlist={"codex"})
+            self.assertFalse(hub.search({"q": "Preserved"})["results"])
+            client.request.return_value = reply({"threads": [dict(id="thread", title="Replacement")]})
+            hub.read_agent("sshbox", client, PREFIX + "/agents/codex/threads")
+            peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
+                        public_key="ed25519:" + "A" * 43)
+            with patch.object(hub, "discover_nodes", return_value={"self": {"tailscale_ip": "100.64.0.1"}}), \
+                    patch.object(hub, "pair", return_value=peer), patch.object(hub, "_connect"):
+                self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 201)
+            self.assertTrue(hub.ssh_nodes.remove("sshbox")["removed"])
+            with hub.store.transaction() as db:
+                self.assertEqual([r[0] for r in db.execute("SELECT body FROM messages_index")], ["Preserved"])
+                self.assertEqual(dict(db.execute("SELECT node_id, name FROM search_workspaces")), {"sshbox": "Library"})
+
+    def test_ssh_search_removal_never_discounts_other_missing_mesh_history(self):
+        path = self._remove_legacy_ssh_without_mesh("generation", "event", "task", "retired")
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            db.execute("INSERT INTO node_generations VALUES ('generation','mesh-generation')")
+            events.append(db, dict(frame("thread.updated"), node_id="event"))
+            tasks.start(db, ("task", "codex", "task"), {"turn_id": "one"})
+            # A plain quarantine, without a completed SSH removal, is still ambiguous.
+            search.index_workspaces(db, "unknown", "codex", [dict(id="w", name="Library")])
+            db.execute("INSERT INTO search_quarantine(node_id) VALUES ('unknown')")
+        with self.assertLogs("hyperade_hub_gateway.gateway", "WARNING"), \
+                patch("hyperade_hub_gateway.ssh_nodes.read_private", side_effect=[OSError(), path.read_bytes()]), \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            self.assertEqual(hub._recovering_mesh_ids, {"generation", "event", "task", "unknown"})
+            self.assertEqual(hub.pair_node({})[0], 503)
+            self.assertIn("retired", hub._unowned_search_ids)
 
     def test_pre_upgrade_leftover_index_never_becomes_mesh_property(self):
         write_private(self.root / "nodes.json", json.dumps(dict(
