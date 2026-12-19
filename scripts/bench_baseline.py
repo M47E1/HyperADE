@@ -185,7 +185,7 @@ def _validate_out(path: Path) -> None:
         name = candidate.name.casefold()
         if (name in {"automations-secrets.json", "stt.json", "peers.json", "workspaces.json",
                      "setup.json", "nodes.json"} or sensitive_segment(candidate.name)
-                or name.startswith("state.db") or name.endswith((".token", ".pfx", ".sqlite", ".db", ".db-wal", ".db-shm"))):
+                or ".db" in name or ".sqlite" in name or name.endswith((".token", ".pfx"))):
             raise ValueError(f"--out must not target a sensitive file: {candidate.name!r}")
 
 
