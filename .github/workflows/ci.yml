@@ -55,6 +55,7 @@ jobs:
             "${python_cmd[@]}" -B -S -X utf8 scripts/hyperade.py ext check "${mod%/}"
           done
           "${python_cmd[@]}" -B -S -X utf8 scripts/build_modules.py --check
+          "${python_cmd[@]}" -B -S -X utf8 scripts/bench_baseline.py --check
           if [[ "$RUNNER_OS" == Linux || "$RUNNER_OS" == macOS ]]; then
             smoke=$(mktemp -d "$(cd "$RUNNER_TEMP" && pwd -P)/hyperade.XXXXXXXX")
             "${python_cmd[@]}" -B -S -X utf8 scripts/build_node_pyz.py --output "$smoke/node.pyz"
