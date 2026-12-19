@@ -13,9 +13,23 @@ from hyperade_adapter_base import AdapterError, strict_json_loads
 from hyperade_adapter_base.probe import wait_probe
 from hyperade_adapter_base.process import start_process_group, terminate_process, windows_command
 
+from ._projection import join_room_history
+
 MAX_LINE = 4 << 20
 FLAGS = ("--enable", "default_mode_request_user_input",
          "--disable", "defer_async_user_messaging")
+
+
+def _missing_thread(message, thread_id):
+    # Match the entire diagnostic and the requested identity, never a nested
+    # workspace/route error. Remote Room seats also use resident connections.
+    if message in ("thread not found", "unknown thread", "session not found"):
+        return True
+    if not isinstance(thread_id, str) or not thread_id:
+        return False
+    tid = thread_id.casefold()
+    return message in (f"thread {tid} not found", f"thread id {tid} not found",
+                       f"no rollout found for thread id {tid}", f"no rollout found for thread id: {tid}")
 
 
 class RpcConnection:
@@ -127,11 +141,12 @@ class RpcConnection:
         if self.room:
             if method == "turn/start" and "result" in reply:
                 return self.room.turn_fields(reply["result"])
+            join_room_history(method, reply.get("result"), self.room.guard)
             reply, _ = self.room.guard.message(reply)
         if "error" not in reply:
             return reply["result"]
         error = reply["error"]
-        lower = str(error.get("message", "")).lower()
+        lower = str(error.get("message", "")).strip().casefold()
         message = "Room RPC failed" if self.room else str(error.get("message", "Codex RPC failed"))
         if error.get("code") == -32601:
             raise AdapterError(400, "unsupported", message)
@@ -140,8 +155,7 @@ class RpcConnection:
         )):
             # Only an explicit missing session on resume may clear a Room seat binding.
             # Never relay arbitrary RPC diagnostics or turn a route/workspace 404 into a reset.
-            if self.room and method == "thread/resume" and lower.strip() in (
-                    "thread not found", "unknown thread", "session not found"):
+            if method == "thread/resume" and _missing_thread(lower, (params or {}).get("threadId")):
                 message = "thread not found"
             raise AdapterError(404, "not_found", message)
         raise AdapterError(400, "rpc_error", message)

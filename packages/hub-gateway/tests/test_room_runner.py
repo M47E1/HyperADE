@@ -15,9 +15,10 @@ from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import Mock, patch
 
-from hyperade_adapter_base import AdapterError, normalize_turn_request, utc_now
+from hyperade_adapter_base import AdapterError, TurnRequest, normalize_turn_request, utc_now
+from hyperade_adapter_claude_code import ClaudeCodeAdapter
 from hyperade_git_ops import create_worktree, delete_worktree, list_worktrees
-from hyperade_loopback_auth.fs import read_private
+from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
 from hyperade_hub_gateway.remote import RemoteNode, reply
@@ -229,6 +230,32 @@ class RoomRunnerTests(unittest.TestCase):
         self.runner.close()
         self.assertFalse(path.exists() or self.runner._files)
 
+    def test_room_mcp_projects_private_paths_before_delivery_paging_and_commit(self):
+        a, b = self.room(READER, SECOND)
+        self.send(f"@{a['nickname']} @{b['nickname']} begin")
+        path, peer = [Path(self.launches[self.call_for(s)[0]["request_id"]].token_file) for s in (a, b)]
+        with self.hub.store.transaction() as db:
+            task = rooms.create_task(db, self.rid, title="Work")
+        self.mcp(a, "work", action="claim", task_id=task["id"])
+        plain = "user https://example.org/user?next=/answer/ src/report.token"
+        secrets = [str(path), peer.as_posix().swapcase(), path.name, str(peer)[:-8],
+                   str(path.parent), ".hyperade-private/room/" + "b" * 32 + ".token"]
+        body = " ".join([*secrets, plain])
+        expected = "[redacted] " * len(secrets) + plain
+        sent = self.mcp(a, "send", to_seat_id=b["id"], message=body)
+        self.assertEqual(sent["delivered_text"], expected)
+        self.assertEqual(sent["head_line"], expected[:200])
+        page = self.mcp(b, "read", msg_id=sent["msg_id"], offset=3)
+        self.assertEqual((page["total_chars"], page["text"]), (len(expected), expected[3:]))
+        update = self.mcp(a, "work", action="update", task_id=task["id"], summary=body)
+        self.assertEqual(update["task"]["result_summary"], expected)
+        with self.hub.store.transaction() as db:
+            self.assertEqual(rooms.get_message(db, self.rid, sent["msg_id"])["body"], expected)
+            self.assertEqual(rooms.get_task(db, self.rid, task["id"])["result_summary"], expected)
+            dump = "\n".join(db.iterdump()).casefold()
+            for value in (path.name, peer.name, ".hyperade-private"):
+                self.assertNotIn(value.casefold(), dump)
+
     def test_room_epoch_headers_and_demo_stop_the_original_turn(self):
         self.room(READER)
         self.send()
@@ -310,6 +337,150 @@ class RoomRunnerTests(unittest.TestCase):
         self.assertEqual(self.app.steer_or_stop.call_count, 2)
         for call in self.app.steer_or_stop.call_args_list:
             self.assertEqual(call.kwargs["expected_turn_seq"], turn.receipt["turn_seq"])
+
+    def test_gateway_close_is_bounded_while_remote_stop_is_in_flight(self):
+        self.room(READER)
+        self.send()
+        turn, = self.runner._running.values()
+        token = turn.token_file
+        entered, release = Event(), Event()
+        remote = Mock(spec=RemoteNode)
+
+        def blocked(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return reply({"ok": True})
+
+        remote.request.side_effect = blocked
+        with ThreadPoolExecutor(2) as pool:
+            stop = pool.submit(self.runner._send_stop, turn, remote, "/stop")
+            try:
+                self.assertTrue(entered.wait(2))
+                close = pool.submit(self.hub.close, timeout=0.1)
+                close.result(timeout=1)
+                self.assertTrue(self.hub.closed.is_set())
+                self.assertFalse(token.exists() or self.hub.room_broker._tokens)
+                self.runner._send_stop(turn, remote, "/stop")
+                remote.request.assert_called_once()
+                self.assertFalse(stop.done())
+            finally:
+                release.set()
+            stop.result(timeout=2)
+        self.assertTrue(self.runner._sealed.is_set())
+
+    def test_gateway_close_does_not_wait_for_claude_stop_owner(self):
+        cli = self.root / "fixture.exe"
+        cli.touch()
+        adapter = ClaudeCodeAdapter(cli_path=str(cli), projects_dir=self.root / "projects", default_cwd=self.root)
+        app = NodeApp(data_dir=self.root / "node", adapters={adapter.id: adapter}, auto_probe=False,
+                      embedded=True, drop_enabled=False)
+        self.addCleanup(app.close)
+        self.hub.local = EmbeddedNode(app)
+        entered, release = Event(), Event()
+
+        def terminate(*args):
+            entered.set()
+            return release.wait(5)
+
+        with patch("hyperade_adapter_claude_code.launch_turn"), patch.object(adapter, "_read"), \
+                patch("hyperade_adapter_claude_code.terminate_process", side_effect=terminate) as kill, \
+                ThreadPoolExecutor(2) as pool:
+            tid = adapter.start_turn(TurnRequest("go"))["thread_id"]
+            run = adapter._active[tid]
+            stop = pool.submit(adapter.steer_or_stop, tid, "stop")
+            try:
+                self.assertTrue(entered.wait(2))
+                pool.submit(self.hub.close, timeout=0.1).result(timeout=0.8)
+                self.assertTrue(app._closed.is_set() and adapter._closed)
+                self.assertFalse(run.done.is_set() or stop.done())
+            finally:
+                release.set()
+            self.assertTrue(stop.result(timeout=2)["ok"])
+            kill.assert_called_once()
+            self.assertTrue(run.done.is_set())
+            self.assertFalse(adapter._active)
+            self.assertTrue(adapter._hub._closed.is_set())
+
+    def test_gateway_close_revokes_scope_during_blocked_private_write(self):
+        self.room(READER)
+        entered, release = Event(), Event()
+        paths = []
+
+        def delayed(path, data):
+            paths.append(path)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            write_private(path, data)
+
+        with patch("hyperade_hub_gateway.room_runner.write_private", side_effect=delayed), ThreadPoolExecutor(2) as pool:
+            start = pool.submit(self.runner.message, self.rid, "go")
+            try:
+                self.assertTrue(entered.wait(2))
+                pool.submit(self.hub.close, timeout=0.1).result(timeout=0.8)
+                self.assertFalse(self.hub.room_broker._tokens)
+                self.assertFalse(start.done())
+            finally:
+                release.set()
+            with self.assertRaises(AdapterError) as caught:
+                start.result(timeout=2)
+            self.assertEqual(caught.exception.code, "hub_closing")
+        self.assertFalse(self.calls or self.runner._files or paths[0].exists())
+
+    def test_gateway_close_seals_during_sqlite_scope_validation(self):
+        from hyperade_hub_gateway import room_broker
+
+        self.room(READER)
+        entered, release = Event(), Event()
+        broker, live = self.hub.room_broker, room_broker._live
+        held = []
+
+        def blocked(db, *args):
+            held.append(broker._cv._is_owned())
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return live(db, *args)
+
+        with patch.object(room_broker, "_live", blocked), ThreadPoolExecutor(2) as pool:
+            start = pool.submit(self.runner.message, self.rid, "go")
+            try:
+                self.assertTrue(entered.wait(2))
+                pool.submit(self.hub.close, timeout=0.1).result(timeout=0.8)
+                self.assertFalse(start.done() or broker._tokens or self.hub._instance_lock.closed)
+                self.assertTrue(broker._closed)
+                self.assertEqual(held, [False])
+            finally:
+                release.set()
+            with self.assertRaises(AdapterError) as error:
+                start.result(timeout=2)
+            self.assertEqual(error.exception.code, "hub_closing")
+        self.assertTrue(self.hub._instance_lock.closed)
+        self.assertFalse(self.calls or self.runner._files or broker._tokens)
+
+    def test_gateway_close_seals_before_waiting_for_file_registry(self):
+        self.room(READER)
+        self.send()
+        turn, = self.runner._running.values()
+        path = turn.token_file
+        with ThreadPoolExecutor(1) as pool:
+            with self.runner._file_lock:
+                pool.submit(self.hub.close, timeout=0.1).result(timeout=0.8)
+                self.assertFalse(self.hub.room_broker._tokens)
+                self.assertTrue(self.runner._sealing.is_set())
+        self.runner._file_cleanup.join(timeout=2)
+        self.assertFalse(path.exists() or self.runner._files or self.runner._running)
+
+    def test_busy_stop_retries_have_a_finite_budget(self):
+        self.room(READER)
+        self.send()
+        turn, = self.runner._running.values()
+        with patch.object(self.runner, "_stop", return_value=False) as busy, ThreadPoolExecutor(1) as pool:
+            future = pool.submit(self.runner._retry_stop, turn)
+            try:
+                future.result(timeout=3)
+            finally:
+                self.runner.seal()
+        self.assertGreater(busy.call_count, 0)
+        self.assertLessEqual(busy.call_count, 20)
 
     def test_forged_launch_rejected_before_node_forward(self):
         path = "/api/nodes/local/agents/codex/turns"

@@ -11,7 +11,7 @@ from threading import Condition
 from time import monotonic, time
 
 from hyperade_adapter_base import AdapterError
-from hyperade_adapter_base.protocol import ROOM_TOKEN
+from hyperade_adapter_base.room_projection import RoomRedactor
 from hyperade_protocol import decode_json
 from hyperade_state_store import made, rooms
 
@@ -38,7 +38,11 @@ class _Scope:
     seat_epoch: int
     room_epoch: int
     expires: float
+    guard: RoomRedactor = field(compare=False, repr=False)
     task_epochs: dict[str, int] = field(default_factory=dict, compare=False, repr=False)
+
+    def text(self, value):
+        return self.guard.final_text(value, mask="[redacted]")
 
 
 def _live(db, room_id, seat_id, seat_epoch, room_epoch):
@@ -83,9 +87,10 @@ def _delivery(msg):
     return {"msg_id": mid, "truncated": len(body) > 4000, "head_line": head, "delivered_text": text}
 
 
-def _received(msg):
-    return dict(_delivery(msg), reply_to_msg_id=msg["reply_to_msg_id"], from_seat_id=msg["from_seat_id"],
-                char_len=msg["char_len"])
+def _received(scope, msg):
+    body = scope.text(msg["body"])
+    return dict(_delivery(dict(msg, body=body)), reply_to_msg_id=msg["reply_to_msg_id"],
+                from_seat_id=msg["from_seat_id"], char_len=len(body))
 
 
 def _send(db, room, scope, to_seat_id, message, expect_reply=True, reply_to_msg_id=None):
@@ -116,7 +121,7 @@ def _send(db, room, scope, to_seat_id, message, expect_reply=True, reply_to_msg_
                                 WHERE root_id=? AND room_id=? AND used_count<max_count""", (now, root, rid))
         if not charged.rowcount:
             raise AdapterError(429, "question_budget_exhausted", "Question budget exhausted")
-    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=ROOM_TOKEN.sub("[redacted]", message),
+    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=scope.text(message),
                                  from_seat_id=scope.seat_id,
                                  to_seat_id=to_seat_id, reply_to_msg_id=reply_to_msg_id,
                                  expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
@@ -132,7 +137,7 @@ def _read(db, room, scope, msg_id, offset=0, limit=16000):
         raise AdapterError(403, "forbidden", "Message unavailable in this room") from None
     if msg["from_seat_id"] not in (None, scope.seat_id) and msg["kind"] != "user":
         _require_visible(room)
-    body = msg["body"]
+    body = scope.text(msg["body"])  # Also project older rows before applying offsets.
     text = body[offset:offset + max(1, min(16000, limit))]
     return {"msg_id": msg_id, "total_chars": len(body), "offset": offset, "text": text,
             "has_more": offset + len(text) < len(body)}
@@ -162,7 +167,7 @@ def _poll(db, scope, ids):
         raise AdapterError(403, "forbidden", "Only your own directed questions can be awaited")
     pending = {mid: found[mid][0] for mid in ids if found[mid][1] is None}
     if not pending:
-        answers = [_received(rooms.get_message(db, scope.room_id, found[mid][1])) for mid in ids]
+        answers = [_received(scope, rooms.get_message(db, scope.room_id, found[mid][1])) for mid in ids]
         return pending, {"kind": "replied", "answers": answers}
     incoming = db.execute(f"""SELECT q.* FROM room_messages q
                               JOIN room_seats s ON s.id=q.from_seat_id AND s.room_id=q.room_id AND s.status!='removed'
@@ -171,7 +176,7 @@ def _poll(db, scope, ids):
                               ORDER BY q.id DESC LIMIT 1""",
                           (scope.room_id, scope.seat_id)).fetchone()
     if incoming:
-        return pending, {"kind": "incoming_question", "question": _received(incoming)}
+        return pending, {"kind": "incoming_question", "question": _received(scope, incoming)}
     return pending, None
 
 
@@ -251,20 +256,25 @@ def _pin_artifact_epoch(db, scope, task_id, expected, claim):
 
 
 class RoomBroker:
-    """One per Gateway. Lock order: optional write scope / Hub lock -> CV -> short DB transaction."""
+    """Hub lock serializes transactions and revocation. CV is a leaf for admission and wakeups only."""
 
     def __init__(self, hub):
         self._hub = hub
+        self.guard = RoomRedactor(root=hub.data / ".hyperade-private")
         self._cv = Condition()
         self._tokens = {}
         self._waiting = {}
+        self._revision = 0
         self._closed = False
 
-    def _scope(self, token):
+    def _open(self):
         if self._closed or self._hub.closed.is_set():
             raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if self._hub.demo_mode:
             raise AdapterError(409, "room_disabled_in_demo", _DEMO[2])
+
+    def _scope(self, token):
+        self._open()
         scope = self._tokens.get(token)
         if scope is None or scope.expires <= monotonic():
             self._tokens.pop(token, None)
@@ -274,27 +284,27 @@ class RoomBroker:
     def issue_seat_scope(self, room_id, seat_id, seat_epoch, ttl_s=86400, *, room_epoch=None):
         if type(ttl_s) not in (float, int) or not 0 < ttl_s <= float_info.max:
             raise ValueError("Invalid Room token lifetime")
-        with self._hub.write_scope(demo_error=_DEMO), self._cv:
-            if self._closed:
-                raise AdapterError(503, "hub_closing", "Hub is shutting down")
-            now = monotonic()
+        # Keep the store alive if shutdown exhausts its Hub lock budget.
+        with self._hub.write_scope(demo_error=_DEMO), self._hub._hold_instance(), self._hub.lock:
             with self._hub.store.transaction() as db:
                 db.execute("BEGIN")
                 room, _ = _live(db, room_id, seat_id, seat_epoch, room_epoch)
-                scope = _Scope(room_id, seat_id, seat_epoch, room["epoch"], now + ttl_s)
-            self._tokens = {key: value for key, value in self._tokens.items() if value.expires > now}
             token = "rmtok-" + secrets.token_hex(32)
-            self._tokens[token] = scope
-            return token
+            with self._cv:
+                self._open()
+                now = monotonic()
+                self._tokens = {key: value for key, value in self._tokens.items() if value.expires > now}
+                self._tokens[token] = _Scope(room_id, seat_id, seat_epoch, room["epoch"], now + ttl_s, self.guard)
+                return token
 
     def revoke_seat_scope(self, token):
-        with self._cv:
+        with self._hub.lock, self._cv:
             removed = self._tokens.pop(token, None)
             self._cv.notify_all()
             return removed is not None
 
     def revoke_room_scopes(self, room_id):
-        with self._cv:
+        with self._hub.lock, self._cv:
             before = len(self._tokens)
             self._tokens = {k: v for k, v in self._tokens.items() if v.room_id != room_id}
             self._cv.notify_all()
@@ -305,23 +315,26 @@ class RoomBroker:
             self._tokens.clear()
             self._cv.notify_all()
 
-    def close(self):
+    def close(self, *, deadline=None):
         with self._cv:
             self._closed = True
             self._tokens.clear()
             self._cv.notify_all()
-            # Gateway closes SQLite next. Waiters need only the CV and the still-live store to unwind.
-            self._cv.wait_for(lambda: not self._waiting)
+            remaining = None if deadline is None else max(0.0, deadline - monotonic())
+            self._cv.wait_for(lambda: not self._waiting, timeout=remaining)
 
     @contextmanager
     def _bound(self, token, *, write=False):
-        """Caller holds the CV, so revocation cannot race the commit."""
-        self._scope(token)
-        with self._hub.store.transaction() as db:
+        with self._cv:
+            self._scope(token)
+        with self._hub.lock, self._hub.store.transaction() as db:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            scope = self._scope(token)  # A busy writer may have outlived the token.
+            with self._cv:
+                scope = self._scope(token)  # A busy writer may have outlived the token.
             room, seat = _live(db, scope.room_id, scope.seat_id, scope.seat_epoch, scope.room_epoch)
             yield db, scope, room, seat
+            with self._cv:
+                self._scope(token)  # Roll back if shutdown won during a blocking operation.
 
     def call(self, token, operation, args, *, expected_epoch=None, owner_on_loopback=False, cancel_event=None,
              seat_epoch=None, room_epoch=None):
@@ -340,17 +353,20 @@ class RoomBroker:
                             or room_epoch is not None and room_epoch != str(scope.room_epoch)):
                         raise rooms.StaleEpoch()
             if operation == "wait":
-                return self._wait(token, *_wait_args(**args), cancel_event)
+                with self._hub._hold_instance():
+                    return self._wait(token, *_wait_args(**args), cancel_event)
             if operation == "work":
                 return self._work(token, args, expected_epoch, owner_on_loopback)
-            with self._hub.write_scope(expected_epoch=expected_epoch, demo_error=_DEMO), self._cv:
+            with self._hub.write_scope(expected_epoch=expected_epoch, demo_error=_DEMO), self._hub._hold_instance():
                 with self._bound(token, write=operation == "send") as (db, scope, room, seat):
                     if operation == "peers":
                         return _peers(db, scope.room_id)
                     if operation == "read":
                         return _read(db, room, scope, **args)
                     result = _send(db, room, scope, **args)
-                self._cv.notify_all()  # Commit before notifying. No lost wakeup between poll and wait.
+                with self._cv:
+                    self._revision += 1
+                    self._cv.notify_all()
                 return result
         except rooms.RoomError as exc:
             raise AdapterError(exc.status, exc.code, str(exc)) from None
@@ -367,13 +383,11 @@ class RoomBroker:
         action, paths, summary = args["action"], args.get("made_paths"), args.get("summary")
         if action not in ("claim", "update", "done", "need") or not isinstance(args.get("summary", ""), str):
             raise rooms.InvalidRoomInput()
-        if summary is not None:
-            summary = ROOM_TOKEN.sub("[redacted]", summary)
         claim = action == "claim"
         prepared = None
         # Usually one transaction. Only file/binding checks require a second pass.
         while True:
-            with self._hub.write_scope(expected_epoch=epoch, demo_error=_DEMO), self._hub.lock, self._cv:
+            with self._hub.write_scope(expected_epoch=epoch, demo_error=_DEMO), self._hub._hold_instance(), self._hub.lock:
                 with self._bound(token, write=True) as (db, scope, room, seat):
                     _require_visible(room)
                     guards = dict(expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
@@ -403,23 +417,29 @@ class RoomBroker:
                         else:
                             task = rooms.update_task(db, scope.room_id, task_id, seat_id=scope.seat_id,
                                                      status=None if action == "update" else action,
-                                                     result_summary=summary, **guards)
+                                                     result_summary=scope.text(summary) if summary is not None else None,
+                                                     **guards)
                         artifacts = made.register(db, *prepared) if paths is not None else []
                 if not check_files:
-                    # Publish a lease only after both task and artifacts have committed, still under the CV.
+                    # Publish a lease only after both task and artifacts have committed, still under the Hub lock.
                     if action == "done" or task["status"] in ("done", "cancelled"):
                         scope.task_epochs.pop(task_id, None)
                     else:
                         scope.task_epochs[task_id] = task["epoch"]
+                    for key in ("title", "description", "result_summary"):
+                        if task.get(key):
+                            task[key] = scope.text(task[key])
                     return {"task": task, "artifacts": artifacts}
             prepared = prepare_room_artifacts(local, original, task_id, paths)
 
     def _edges(self, db, ticket, scope, ids, pending, expires):
         # The DDL shares an edge across concurrent calls waiting for the same message.
         # Removing one call must not delete or shorten another call's lease.
-        self._waiting.pop(ticket, None)
-        if pending:
-            self._waiting[ticket] = (scope, pending, expires)
+        with self._cv:
+            if pending:
+                self._waiting[ticket] = (scope, pending, expires)
+            else:
+                self._waiting.pop(ticket, None)
         key = scope.room_id, scope.seat_id
         active = {}
         for other, targets, until in self._waiting.values():
@@ -438,40 +458,45 @@ class RoomBroker:
         deadline, expires = monotonic() + timeout, time() + timeout
         with self._cv:
             scope = self._scope(token)
-            try:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise AdapterError(499, "cancelled", "Room wait cancelled")
-                    with self._bound(token, write=True) as (db, _, room, _):
-                        _require_visible(room)
-                        now = time()
-                        db.execute("DELETE FROM room_wait_edges WHERE expires_at<=?", (now,))
-                        pending, result = _poll(db, scope, ids)
-                        if result is None and monotonic() >= deadline:
-                            result = {"kind": "timeout", "pending": list(pending)}
-                        if result is None and (ticket not in self._waiting or self._waiting[ticket][1] != pending):
-                            self._edges(db, ticket, scope, ids, pending, expires)
-                        if pending and (result is None or result["kind"] == "incoming_question"):
-                            cycle = _cycle(db, scope, pending.values(), now)
-                            if cycle:
-                                result = result or {"kind": "incoming_question", "question": {"cycle": cycle}}
-                                result["cycle"] = cycle
-                        if result is not None:
-                            self._edges(db, ticket, scope, ids, {}, expires)
-                            return result
-                    # No write_scope, Hub registry lock or DB transaction during sleep.
-                    # Periodic checks also catch seat changes and disconnected clients without a signal.
-                    remaining = min(deadline, scope.expires) - monotonic()
-                    self._cv.wait(min(0.25, remaining))
-            finally:
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise AdapterError(499, "cancelled", "Room wait cancelled")
+                with self._cv:
+                    revision = self._revision
+                with self._bound(token, write=True) as (db, _, room, _):
+                    _require_visible(room)
+                    now = time()
+                    db.execute("DELETE FROM room_wait_edges WHERE expires_at<=?", (now,))
+                    pending, result = _poll(db, scope, ids)
+                    if result is None and monotonic() >= deadline:
+                        result = {"kind": "timeout", "pending": list(pending)}
+                    if result is None and (ticket not in self._waiting or self._waiting[ticket][1] != pending):
+                        self._edges(db, ticket, scope, ids, pending, expires)
+                    if pending and (result is None or result["kind"] == "incoming_question"):
+                        cycle = _cycle(db, scope, pending.values(), now)
+                        if cycle:
+                            result = result or {"kind": "incoming_question", "question": {"cycle": cycle}}
+                            result["cycle"] = cycle
+                    if result is not None:
+                        return result
+                # A commit between poll and sleep must not cost a missed notification.
+                with self._cv:
+                    self._scope(token)
+                    if revision == self._revision:
+                        remaining = min(deadline, scope.expires) - monotonic()
+                        self._cv.wait(min(0.25, remaining))
+        finally:
+            with self._hub.lock:
                 try:
                     if ticket in self._waiting:
                         with self._hub.store.transaction() as db:
                             self._edges(db, ticket, scope, ids, {}, expires)
                 finally:
-                    self._waiting.pop(ticket, None)
-                    if self._closed and not self._waiting:
-                        self._cv.notify_all()
+                    with self._cv:
+                        self._waiting.pop(ticket, None)
+                        if self._closed and not self._waiting:
+                            self._cv.notify_all()
 
 
 class _Disconnect:

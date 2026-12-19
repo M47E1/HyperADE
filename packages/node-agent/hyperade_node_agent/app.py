@@ -25,6 +25,7 @@ import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentAdapter, AgentEvent, IdempotencyLedger, normalize_turn_request, utc_now
 from hyperade_adapter_base.protocol import ROOM_ADAPTERS
+from hyperade_adapter_base.process import close_before
 from hyperade_adapter_base.room_projection import compact_terminal
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
@@ -1266,11 +1267,24 @@ class NodeApp(AgentManagement):
         if expected_turn_seq is not None:
             expected_turn_seq = wire.validate_turn_seq(expected_turn_seq)
 
+        @contextmanager
+        def checkpoint(lock):
+            # A stop must not queue behind a checkpoint probing the very adapter
+            # being stopped. Report contention before dispatch, with the lease intact.
+            if not lock.acquire(blocking=action != "stop"):
+                raise AdapterError(409, "thread_busy", "Checkpoint in progress")
+            try:
+                yield
+            finally:
+                lock.release()
+
         def write():
             key = self._turn_key(adapter, thread_id)
-            with self._checkpoint_lock:
+            with checkpoint(self._checkpoint_lock):
                 run = next((r for r in self._checkpoint_turns if r.key == key), None)
-            with run.lock if run else nullcontext():
+            with checkpoint(run.lock) if run else nullcontext():
+                if self._is_closing():
+                    raise AdapterError(503, "node_closing", "Node is shutting down")
                 result = adapter.steer_or_stop(thread_id, action, text)
                 if run and result and result.get("mode") == "restart":
                     run.turn_id = result["turn_id"]
@@ -1380,6 +1394,9 @@ class NodeApp(AgentManagement):
                      "X-HyperADE-Media-Mime": mime}, raw
 
     def close(self):
+        self.close_until(None)
+
+    def close_until(self, deadline):
         if closing := getattr(self, "_closing", None):
             closing.set()
         with self._lock:
@@ -1399,10 +1416,10 @@ class NodeApp(AgentManagement):
             self._drops.close()
         for adapter in adapters:
             try:
-                adapter.close()
+                close_before(adapter, deadline)
             except Exception:  # noqa: BLE001 - Always close the remaining adapters.
                 _LOG.warning("Adapter shutdown failed for %s", adapter.id)
         if worker is not None:
-            worker.join(timeout=4)
+            worker.join(timeout=4 if deadline is None else max(0.0, min(4, deadline - monotonic())))
         if worker_pool := getattr(self, "_checkpoint_worker", None):
             worker_pool.shutdown(wait=False, cancel_futures=True)

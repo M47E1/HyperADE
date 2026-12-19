@@ -259,6 +259,147 @@ class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
         self.assertNotIn(token, repr(events))
 
+    def test_room_adjacent_blocks_redact_before_display_separators(self):
+        launch = self.room_launch()
+        token = "rmtok-" + "a" * 64
+        for secret, cut in ((token, 6), (token.upper(), 2), (launch.token_file.swapcase(), 12)):
+            for mode in ("delta", "assistant", "result"):
+                with self.subTest(mode=mode, cut=cut):
+                    texts = ["user", secret[:cut], secret[cut:], "https://example.org/user?q=answer&next=/"]
+                    content = [dict(type="text", text=t) for t in texts]
+
+                    def frames(sid):
+                        if mode == "delta":
+                            return [stream(sid, "content_block_delta", index=i, delta=dict(type="text_delta", text=t))
+                                    for i, t in enumerate(texts)]
+                        if mode == "assistant":
+                            return [dict(type="assistant", message=dict(id="m", content=content))]
+                        return [dict(result(sid), result=content)]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    expected = "user\n[REDACTED]\n" + texts[-1]
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                     expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+
+    def test_ordered_snapshot_after_tool_and_empty_last_message_result(self):
+        tool = dict(type="tool_use", id="t", name="Read")
+        texts = [dict(type="text", text=t) for t in ("user", "answer")]
+        for room in (False, True):
+            for mode in ("tool", "reverse", "result", "empty"):
+                with self.subTest(room=room, mode=mode):
+                    def frames(sid):
+                        start = stream(sid, "message_start", message=dict(id="m"))
+                        if mode == "empty":
+                            return [assistant(sid, "prior", "user"), start,
+                                    stream(sid, "content_block_start", index=0, content_block=dict(type="text", text="")),
+                                    dict(result(sid), result="answer")]
+                        rows = [start, *(stream(sid, "content_block_delta", index=i,
+                                                delta=dict(type="text_delta", text=t))
+                                         for i, t in enumerate(("use", "ans")))]
+                        if mode == "reverse":
+                            for i in (1, 0):
+                                rows.append(dict(type="assistant", message=dict(id="m", content=[dict(texts[i], index=i)])))
+                            return rows
+                        rows.append(stream(sid, "content_block_start", index=2, content_block=tool))
+                        if mode == "tool":
+                            rows.append(dict(type="assistant", message=dict(id="m", content=[*texts, tool])))
+                        return [*rows, dict(result(sid), result="user\nanswer")]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    reply = adapter.get_thread(tid)["messages"][-1]
+                    expected = "useranswer" if mode == "empty" else "user\nanswer"
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual((reply["text"], events[-1].payload["text"]), (expected, expected))
+                    if mode in ("tool", "result"):
+                        self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                                         [("text", expected), ("tool_call", None)])
+
+    def test_partial_delta_then_structured_result_scans_raw_blocks_once(self):
+        launch = self.room_launch()
+        for secret, cut in (("rmtok-" + "a" * 64, 6), (launch.token_file.swapcase(), 8)):
+            for prefix in ("", "user "):
+                with self.subTest(cut=cut, prefix=prefix):
+                    left = prefix + secret[:cut]
+                    parts = [left, secret[cut:], "answer"]
+                    if prefix:
+                        parts = [dict(type="text", text=t) for t in parts]
+                    adapter, _, _ = self.make_fixture(frames=lambda sid: [
+                        stream(sid, "content_block_delta", index=0, delta=dict(type="text_delta", text=left)),
+                        dict(result(sid), result=parts)])
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    expected = prefix + "[REDACTED]\nanswer"
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                     expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+                    self.assertNotIn(secret[cut:], repr(events))
+
+    def test_empty_starts_inverse_snapshots_growth_and_prior_message_result(self):
+        for room in (False, True):
+            for mode in ("inverse", "growth", "whole", "wrapped", "wrapped_whole", "empty_tail"):
+                with self.subTest(room=room, mode=mode):
+                    def frames(sid):
+                        def snapshot(*pairs):
+                            return dict(type="assistant", message=dict(id="m", content=[
+                                dict(type="text", text=t, index=i) for i, t in pairs]))
+                        rows = [stream(sid, "message_start", message=dict(id="m"))]
+                        rows.extend(stream(sid, "content_block_start", index=i, content_block=dict(type="text", text=""))
+                                    for i in (0, 1))
+                        if mode == "inverse":
+                            return rows + [snapshot((1, "answer")), snapshot((0, "user"))]
+                        wrapped = dict(result(sid), result=[dict(type="text", text="user\nanswer")])
+                        if mode == "wrapped":
+                            return rows + [snapshot((0, "use"), (1, "ans")), wrapped]
+                        if mode == "empty_tail":
+                            return rows + [dict(result(sid), result="user answer")]
+                        if mode == "growth":
+                            rows.append(snapshot((0, "use"), (1, "answer")))
+                        rows.append(snapshot((0, "user"), (1, "answer")))
+                        if mode in ("whole", "wrapped_whole"):
+                            rows.append(stream(sid, "message_start", message=dict(id="empty")))
+                        if mode == "wrapped_whole":
+                            return rows + [wrapped]
+                        return [*rows, dict(result(sid), result="user\nanswer")]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    expected = "user answer" if mode == "empty_tail" else "user\nanswer"
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+
+    def test_result_aligns_with_nonempty_prefixes_after_empty_starts(self):
+        for room in (False, True):
+            for empty, chunks, final in ((1, ["ans"], "answer"), (2, ["use", "ans"], "user\nanswer"),
+                                         (1, ["use", "ans"], ["user", "answer"]),
+                                         (1, ["ans"], ["", "answer"])):
+                with self.subTest(room=room, empty=empty, final=final):
+                    def frames(sid):
+                        rows = [stream(sid, "content_block_start", index=i, content_block=dict(type="text", text=""))
+                                for i in range(empty + len(chunks))]
+                        rows.extend(stream(sid, "content_block_delta", index=i, delta=dict(type="text_delta", text=t))
+                                    for i, t in enumerate(chunks, empty))
+                        return [*rows, dict(result(sid), result=final)]
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch() if room else None))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    expected = "answer" if len(chunks) == 1 else "user\nanswer"
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"), expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+
     def test_room_launch_failures_leave_no_receipt_or_private_home(self):
         launch = self.room_launch()
         adapter, _, calls = self.make_fixture()

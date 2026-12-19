@@ -87,10 +87,44 @@ def _transcript(home, tid):
                             return Path(e.path).relative_to(home), src.read(8 << 20)
 
 
+def _safe_transcript(data, guard):
+    """JSON syntax is not a content boundary. Rewrite only records with changed text."""
+    lines = data.decode("utf-8").splitlines(keepends=True)
+    rows, changed = {}, set()
+    channels = {}
+
+    def collect(obj):
+        kind = obj.get("type")
+        for field in ("text", "thinking", "summary", "content"):
+            value = obj.get(field)
+            if not isinstance(value, (str, list)):
+                continue
+            # Unrelated records cannot break the continuity of a native channel.
+            channel = channels.setdefault(kind if isinstance(kind, str) else field, [])
+            if isinstance(value, str):
+                channel.append((index, obj, field))
+            else:
+                channel.extend((index, value, i) for i, part in enumerate(value) if isinstance(part, str))
+        return obj
+
+    for index, line in enumerate(lines):
+        if line.lstrip().startswith(("{", "[")):
+            rows[index] = json.loads(line, object_hook=collect)
+    for slots in channels.values():
+        safe = guard.fragments(obj[key] for _, obj, key in slots)
+        for (index, obj, key), text in zip(slots, safe):
+            if obj[key] != text:
+                obj[key] = text
+                changed.add(index)
+    for index in changed:
+        lines[index] = json.dumps(rows[index], separators=(",", ":")) + "\n"
+    return guard.final_text("".join(lines)).encode()
+
+
 class RoomProcess:
-    def __init__(self, launch, home):
+    def __init__(self, launch, home, previous=()):
         self.launch, self.home = launch, home
-        self.guard = RoomRedactor(launch, home)
+        self.guard = RoomRedactor(launch, home, *previous)
         self.env = {k: v for k, v in os.environ.items() if k.upper() in _ENV and not ROOM_TOKEN.search(v)}
         self.child = None
         self.identity = home.lstat()
@@ -122,11 +156,11 @@ class RoomHomes:
             home = _home(launch, cwd)
             with self._lock:
                 saved = self._saved.get(tid)
-            if saved:
-                name, data = saved
+            if saved and saved[0]:
+                name, data, _ = saved
                 (home / name).parent.mkdir(mode=0o700, parents=True)
                 _write(home / name, data)
-            return RoomProcess(launch, home)
+            return RoomProcess(launch, home, saved[2] if saved else ())
         except (OSError, ValueError, RuntimeError):
             if home is not None:
                 shutil.rmtree(home, ignore_errors=True)
@@ -155,15 +189,14 @@ class RoomHomes:
 
     def _remember(self, room, tid):
         try:
-            record = _transcript(room.home, tid)
-            if not record:
-                return
-            name, data = record
-            safe = room.guard.final_text(data.decode("utf-8")).encode()
-        except (ValueError, OSError):
+            name, data = _transcript(room.home, tid) or (None, b"")
+            safe = _safe_transcript(data, room.guard)
+        except (ValueError, OSError, RecursionError):
             _LOG.warning("Room transcript unavailable")
-            return
-        self._saved[tid] = name, safe
+            name, safe = None, b""
+        # Keep only the handoff's exact aliases (including standalone paths).
+        # Rotated Hub names are covered by the namespace, not a per-turn log.
+        self._saved[tid] = name, safe, (room.launch.token_file, room.launch.hub_token_file, room.home)
         self._saved.move_to_end(tid)
         while sum(len(v[1]) for v in self._saved.values()) > 32 << 20 or len(self._saved) > 64:
             self._saved.popitem(last=False)

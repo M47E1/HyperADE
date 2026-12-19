@@ -403,7 +403,7 @@ class CodexAdapter:
             if exc.code != "unsupported":
                 raise
             turns = conn.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
-        rows = [message for turn in turns for message in messages(turn)]
+        rows = [message for turn in turns for message in messages(turn, room=bool(conn.room))]
         with self.state_lock:
             if conn.room and self.active.get(thread_id) != (conn, conn.room.turn):
                 if thread_id not in self._room_threads:
@@ -412,8 +412,9 @@ class CodexAdapter:
             detail = dict(self._summary(thread), messages=rows, pending_approvals=[
                 row[3] for row in self.approvals.values() if row[:2] == (conn, thread_id) and conn.alive
             ])
-            # RPC replies and stored approval payloads were projected before any clipping.
-            return deepcopy(detail)
+        # TurnBlocks may merge across invisible items. The final visible strings,
+        # not the native RPC item boundaries, are the authority at egress.
+        return conn.room.guard.message(detail)[0] if conn.room else deepcopy(detail)
 
     def start_turn(self, req):
         req = normalize_turn_request(req)
@@ -662,14 +663,16 @@ class CodexAdapter:
             if isinstance(remaining, list):
                 for item in remaining:
                     items.project(item)
-            items.blocks.finish()
+            items.finish()
             if conn.room:
                 row = self._room_threads[tid]
-                text = conn.room.guard.final_text("".join(conn.room.answer))
+                text = conn.room.answer
                 if not text and isinstance(payload.get("text"), str):
                     text = payload["text"]
+                if text:
+                    payload = dict(payload, text=text)
                 if text or items.blocks:
-                    row["messages"].append(items.reply(text))
+                    row["messages"].append(conn.room.guard.message(items.reply(text))[0])
                 row.update(running=False, preview=text[:240] or row["preview"])
                 if len(self._room_threads) > 128:
                     for old in list(self._room_threads):

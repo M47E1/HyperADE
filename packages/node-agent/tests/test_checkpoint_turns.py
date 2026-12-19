@@ -1,5 +1,6 @@
 """Real adapters with the existing isolated scripted CLI peers and a real Git root."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import shutil
@@ -70,6 +71,26 @@ class CheckpointTurns(unittest.TestCase):
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, first["thread_id"], "stop")
         self.check_after(aid, first["thread_id"], first["turn_id"])
+
+    def test_stop_under_checkpoint_contention_releases_lease_without_dispatch(self):
+        self.fx.codex_peer.hold = True
+        receipt = self.app.start_turn("codex", {"prompt": "start", "workspace_id": str(self.repo)})
+        run, = self.app._checkpoint_turns
+        tid = receipt["thread_id"]
+        adapter = self.app._adapter("codex")
+        with patch.object(adapter, "steer_or_stop", wraps=adapter.steer_or_stop) as dispatch, \
+                ThreadPoolExecutor(1) as pool:
+            for lock in (run.lock, self.app._checkpoint_lock):
+                with lock, self.assertRaises(AdapterError) as busy:
+                    pool.submit(self.app.steer_or_stop, "codex", tid, "stop",
+                                expected_turn_seq=receipt["turn_seq"]).result(timeout=1)
+                self.assertEqual(busy.exception.code, "thread_busy")
+                self.assertFalse(self.app._busy)
+                dispatch.assert_not_called()
+            self.file.write_bytes(b"final\n")
+            self.app.steer_or_stop("codex", tid, "stop", expected_turn_seq=receipt["turn_seq"])
+            dispatch.assert_called_once()
+        self.check_after("codex", tid, receipt["turn_id"])
 
     def test_room_steer_holds_original_lease_and_checkpoint(self):
         self.fx.codex_peer.hold = True

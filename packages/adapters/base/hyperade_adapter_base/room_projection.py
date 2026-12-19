@@ -6,58 +6,95 @@ import json
 import re
 from urllib.parse import quote, quote_plus
 
-from .protocol import AdapterError, ROOM_TOKEN
+from .protocol import AdapterError
 
 _MASK = "[REDACTED]"
 _STEM = "rmtok-"
-_PARTIAL = re.compile(r"rmtok-[0-9a-f]{0,63}\Z")
+_PRIVATE = ".hyperade-private"
+_ROOM_PATH = re.compile(r"\.hyperade-private(?![\w.-])|(?<![\w-])[a-f0-9]{32}\.token\b", re.I | re.ASCII)
+_END_PATH = re.compile(r"""(?<=\.token)|[\s"'<>|,;!?#&()\[\]{}]""", re.I)
 _IDS = {"id", "method", "threadId", "thread_id", "turnId", "turn_id", "request_id", "itemId", "session_id"}
 
 
 def _forms(path):
     # Fixed literal spellings, not alternative decoders at every character.
+    start = path.lower().find(_PRIVATE)
+    # A shared directory (including its slash) is public. Beyond it even an
+    # unfinished private filename must not escape at EOF.
+    private = start + len(_PRIVATE) if start >= 0 else max(path.rfind("/"), path.rfind("\\")) + 2
     for value in {path, path.replace("\\", "/"), path.replace("/", "\\")}:
-        yield value
-        yield json.dumps(value, ensure_ascii=False)[1:-1]
-        yield json.dumps(value)[1:-1]
-        yield value.replace("/", "\\/")
-        yield quote(value)
-        yield quote(value, safe="")
-        yield quote_plus(value)
+        for spell in (str, lambda s: json.dumps(s, ensure_ascii=False)[1:-1], lambda s: json.dumps(s)[1:-1],
+                      lambda s: s.replace("/", "\\/"), quote, lambda s: quote(s, safe=""), quote_plus):
+            yield spell(value), len(spell(value[:private]))
+
+
+def _private_spans(text, roots):
+    """Recognize the reserved namespace, not a growing list of retired capabilities."""
+    pos = 0
+    while match := _ROOM_PATH.search(text, pos):
+        start, end = match.span()
+        if match[0].casefold() == _PRIVATE:
+            # Prefer the actual parent (including spaces); a transcript may
+            # also originate in a different private directory.
+            for root in roots:
+                if end - pos >= len(root) and text[end - len(root):end].casefold() == root.casefold():
+                    start = end - len(root)
+                    break
+            else:
+                while start > pos and not _END_PATH.match(text, start - 1) and text[start - 1] != "=":
+                    start -= 1
+            # A following item may begin immediately after the filename.
+            stop = _END_PATH.search(text, end)
+            end = stop.start() if stop else len(text)
+        yield start, end
+        pos = end
+
+
+def _project_paths(parts, roots, mask):
+    """Map each match to its first owner, consuming continuations even across empty items."""
+    text = "".join(parts)
+    spans = _private_spans(text, roots)
+    span = next(spans, None)
+    if span is None:
+        return parts
+    offset = 0
+    for i, part in enumerate(parts):
+        end, pos, chunks = offset + len(part), offset, []
+        while span and span[0] < end:
+            if span[0] >= offset:
+                chunks.extend((text[pos:span[0]], mask))
+            pos = span[1]
+            if pos > end:
+                break
+            span = next(spans, None)
+        parts[i] = "".join(chunks) + text[pos:end]
+        offset = end
+    return parts
 
 
 class _Literal:
     """Longest possible unfinished literal suffix, with linear prefix fallback."""
 
-    def __init__(self, value):
-        self.value = value
-        marker = ".hyperade-private"
-        self.private = max(8, len(value) - 6)
-        if marker in value:
-            self.private = min(self.private, value.index(marker) + len(marker))
+    def __init__(self, value, private):
+        self.value, self.private = value, private
+        # Fold one character at a time: offsets and emitted spelling stay native.
+        self.folded = tuple(map(str.casefold, value))
         self.prefix = [0] * len(value)
         for i in range(1, len(value)):
-            self.prefix[i] = self.step(self.prefix[i - 1], value[i])
+            self.prefix[i] = self.step(self.prefix[i - 1], self.folded[i])
 
     def step(self, length, char):
-        while length and self.value[length] != char:
+        while length and self.folded[length] != char:
             length = self.prefix[length - 1]
-        return length + (self.value[length] == char)
-
-    def suffix(self, text):
-        start = text.find(self.value[0], max(0, len(text) - len(self.value) + 1))
-        length = 0
-        if start >= 0:
-            for char in text[start:]:
-                length = self.step(length, char)
-        return length
+        return length + (self.folded[length] == char)
 
 
 class _Stream:
     """Advance each literal's prefix length once per new character, never rescan a carry."""
 
-    def __init__(self, guard):
+    def __init__(self, guard, mask=_MASK):
         self.leads, self.starts = guard.leads, guard.starts
+        self.mask = mask
         self.lengths = {}
         self.token = 0
         self.tail = deque()
@@ -73,9 +110,9 @@ class _Stream:
                 if start.start() > pos:
                     yield owner, chunk[pos:start.start()]
                     pos = start.start()
-            char = chunk[pos]
+            self.tail.append((owner, chunk[pos]))
+            char = chunk[pos].casefold()
             pos += 1
-            self.tail.append((owner, char))
             # The token stem has no internal 'r', and the suffix is exactly 64 hex digits.
             n = self.token
             if n and (char == _STEM[n] if n < len(_STEM) else char in "0123456789abcdef"):
@@ -97,7 +134,7 @@ class _Stream:
             while len(self.tail) > keep:
                 yield self.tail.popleft()
             if match:
-                yield self.tail[0][0], _MASK
+                yield self.tail[0][0], self.mask
                 self.tail.clear()
                 self.lengths.clear()
                 self.token = 0
@@ -118,29 +155,39 @@ def _coalesce(parts):
 class RoomRedactor:
     """Ordered live content and independent snapshot reads share one set of literals."""
 
-    def __init__(self, launch, *private_paths):
-        paths = (launch.token_file, launch.hub_token_file, *private_paths)
-        forms = {form for path in paths if path for form in _forms(str(path))}
-        self.literals = [_Literal(s) for s in sorted(forms, key=len, reverse=True)]
+    def __init__(self, launch=None, *private_paths, root=None):
+        paths = (launch.token_file, launch.hub_token_file, *private_paths) if launch else private_paths
+        forms = dict(form for path in paths if path for form in _forms(str(path)))
+        roots = {s[:private] for s, private in forms.items() if _PRIVATE in s.casefold()}
+        if root:
+            roots.update(s for s, _ in _forms(str(root)))
+        self.roots = sorted(roots, key=len, reverse=True)
+        self.literals = [_Literal(s, private) for s, private in forms.items()]
         self.starts = {}
         for literal in self.literals:
-            self.starts.setdefault(literal.value[0], []).append(literal)
-        self.leads = re.compile("[" + re.escape(_STEM[0] + "".join(self.starts)) + "]")
+            self.starts.setdefault(literal.folded[0], []).append(literal)
+        self.leads = re.compile("[" + re.escape(_STEM[0] + "".join(self.starts)) + "]", re.I)
         self.pending = {}
         self.kind = None
 
-    def final_text(self, text):
-        text = ROOM_TOKEN.sub(_MASK, text)
-        for literal in self.literals:
-            text = text.replace(literal.value, _MASK)
-        partial = _PARTIAL.search(text, max(0, len(text) - 69))
-        keep = len(text) - partial.start() if partial else 0
-        for literal in self.literals:
-            size = literal.suffix(text)
-            # A common directory or a trailing slash is not a truncated secret.
-            if size >= literal.private:
-                keep = max(keep, size)
-        return text[:len(text) - keep]
+    def final_text(self, text, mask=_MASK):
+        # Independent snapshots must not consume or reset a live stream's carry.
+        stream = _Stream(self, mask)
+        safe = ("".join(piece for _, piece in stream.scan(None, text))
+                + "".join(piece for _, piece in stream.boundary()))
+        return _project_paths([safe], self.roots, mask)[0]
+
+    def fragments(self, texts):
+        """Scan a snapshot channel before clipping, retaining the owner of each visible span."""
+        stream = _Stream(self)
+        out = []
+        for index, text in enumerate(texts):
+            out.append([])
+            for owner, piece in _coalesce(stream.scan(index, text)):
+                out[owner].append(piece)
+        for owner, piece in _coalesce(stream.boundary()):
+            out[owner].append(piece)
+        return _project_paths(["".join(parts) for parts in out], self.roots, _MASK)
 
     def _push(self, channel, owner, chunk):
         stream = self.pending.get(channel) or _Stream(self)

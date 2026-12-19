@@ -452,6 +452,232 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.assertEqual(reply["text"], "user answer")
         self.assertEqual(reply["blocks"][0], {"kind": "thinking", "text": "checking"})
 
+    def test_room_adjacent_reasoning_and_messages_in_live_detail_and_cache(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        token = "rmtok-" + "ab" * 32
+        self.fake.history = [
+            dict(type="reasoning", id="one", summary=["user rm"]),
+            dict(type="reasoning", id="two", content=[token[2:] + " answer"]),
+            dict(type="agentMessage", id="a", text="user " + token[:16]),
+            dict(type="agentMessage", id="b", text=token[16:] + " answer"),
+        ]
+        self.fake.notifications = [("item/completed", dict(item=item)) for item in self.fake.history]
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+        conn, turn = adapter.active[tid]
+        live = adapter.get_thread(tid)
+        adapter._message(conn, dict(method="turn/completed", params=dict(
+            threadId=tid, turn=dict(id=turn, status="completed", items=self.fake.history))))
+        cached = adapter.get_thread(tid)
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        expected = "user [REDACTED] answer"
+        for detail in (live, cached):
+            replies = [m for m in detail["messages"] if m["role"] == "assistant"]
+            self.assertTrue(replies[0]["text"].startswith(expected), replies)
+            self.assertEqual(replies[0]["blocks"][0], dict(kind="thinking", text=expected))
+        for kind in ("text", "thinking"):
+            self.assertEqual("".join(e.payload["block"]["text"] for e in events
+                                     if e.type == "turn.block" and e.payload["block"]["kind"] == kind), expected)
+        self.assertNotIn(token[16:], repr((events, live, cached)))
+
+    def test_room_visible_history_redacts_across_invisible_items_on_both_routes(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+        conn, _ = adapter.active[tid]
+        call = conn.call
+
+        def fallback(method, params, **options):
+            if method == "thread/turns/list":
+                raise AdapterError(400, "unsupported", "legacy")
+            return call(method, params, **options)
+
+        for secret, cut in (("rmtok-" + "b" * 64, 2), (launch.token_file.swapcase(), 7)):
+            self.fake.history = [
+                dict(type="reasoning", id="one", summary=["user " + secret[:cut]]),
+                dict(type="webSearch", id="ignored"), dict(type="reasoning", summary=[]),
+                dict(type="reasoning", id="two", content=[secret[cut:] + " answer"]),
+                dict(type="agentMessage", id="a", text="user " + secret[:cut]),
+                dict(type="webSearch"), dict(type="fileChange", changes=[]),
+                dict(type="agentMessage", id="b", text=secret[cut:] + " answer"),
+                dict(type="commandExecution", id="cmd", summary="check " + secret),
+            ]
+            self.fake.threads[tid].update(turns=[dict(items=self.fake.history)], preview="preview " + secret)
+            for legacy in (False, True):
+                with self.subTest(cut=cut, legacy=legacy), patch.object(conn, "call", side_effect=fallback if legacy else call):
+                    detail = adapter.get_thread(tid)
+                    reply = next(m for m in detail["messages"] if m["role"] == "assistant")
+                    expected = "user [REDACTED] answer"
+                    self.assertEqual(reply["blocks"][:2], [dict(kind=k, text=expected) for k in ("thinking", "text")])
+                    self.assertTrue(reply["text"].startswith(expected))
+                    self.assertEqual(detail["preview"], "preview [REDACTED]")
+                    self.assertIn("check [REDACTED]", repr(detail["messages"]))
+                    self.assertNotIn(secret[cut:], repr(detail))
+
+    def test_room_resume_projects_rotated_paths_in_both_history_routes(self):
+        first, second = self.room_launch(), self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        tid = adapter.start_turn(TurnRequest("first", room_mcp=first))["thread_id"]
+        conn, turn = adapter.active[tid]
+        old_home = str(conn.room.process.home)
+        adapter._message(conn, dict(method="turn/completed", params=dict(
+            threadId=tid, turn=dict(id=turn, status="completed"))))
+        adapter.start_turn(TurnRequest("second", thread_id=tid, room_mcp=second))
+        conn, _ = adapter.active[tid]
+        call = conn.call
+
+        def fallback(method, params, **options):
+            if method == "thread/turns/list":
+                raise AdapterError(400, "unsupported", "legacy")
+            return call(method, params, **options)
+
+        for path in (first.token_file, old_home, str(Path(first.token_file).parent / "room" / ("a" * 32 + ".token"))):
+            for cut in (7, len(path) - 4):
+                self.fake.history = [
+                    dict(type="reasoning", id="one", summary=["user " + path[:cut]]),
+                    dict(type="webSearch"), dict(type="reasoning", id="two", content=[path[cut:] + " answer"]),
+                    dict(type="agentMessage", id="a", text="user " + path[:cut]),
+                    dict(type="webSearch"), dict(type="agentMessage", id="b", text=path[cut:] + " answer"),
+                ]
+                self.fake.threads[tid].update(turns=[dict(items=self.fake.history)], preview=path)
+                for legacy in (False, True):
+                    with self.subTest(cut=cut, legacy=legacy), patch.object(conn, "call", side_effect=fallback if legacy else call):
+                        detail = adapter.get_thread(tid)
+                        reply = next(m for m in detail["messages"] if m["role"] == "assistant")
+                        self.assertEqual(reply["blocks"][0]["text"], "user [REDACTED] answer")
+                        self.assertTrue(reply["text"].startswith("user [REDACTED] answer"))
+                        self.assertEqual(detail["preview"], "[REDACTED]")
+                        self.assertNotIn(".hyperade-private", repr(detail))
+                        self.assertNotIn(Path(path).name, repr(detail))
+
+    def test_room_final_snapshot_inserts_missing_middle_before_cache_and_terminal(self):
+        for parts, expected in ((["do ", "not ", "ship"], "do not ship"),
+                                (["user rm", "tok-", "A" * 64 + " answer"], "user [REDACTED] answer")):
+            with self.subTest(expected=expected):
+                items = [dict(type="agentMessage", id=k, text=text) for k, text in zip("abc", parts)]
+                notices = [("item/agentMessage/delta", dict(itemId=items[i]["id"], delta=parts[i])) for i in (0, 2)]
+                detail, events = self.room_reply(notices, items)
+                reply = detail["messages"][-1]
+                self.assertEqual((reply["text"], detail["preview"]), (expected, expected))
+                self.assertNotIn("blocks", reply)  # No divergent second copy of the answer.
+                terminal, = [e for e in events if e.type == "turn.completed"]
+                self.assertEqual(terminal.payload["text"], expected)
+                self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), expected)
+                self.assertNotIn("A" * 64, repr((events, detail)))
+
+    def test_room_item_completion_is_not_a_final_prefix_fence(self):
+        for kind, method, field in (("agentMessage", "item/agentMessage/delta", "text"),
+                                    ("reasoning", "item/reasoning/textDelta", "summary")):
+            with self.subTest(kind=kind):
+                first = dict(type=kind, id="a", **{field: "use"})
+                notices = [(method, dict(itemId="a", delta="use")),
+                           ("item/completed", dict(item=first)),
+                           (method, dict(itemId="b", delta=" answer"))]
+                detail, events = self.room_reply(notices, [dict(first, **{field: "user"}),
+                                                           dict(first, id="b", **{field: " answer"})])
+                self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                 "user answer")
+                reply = detail["messages"][-1]
+                if kind == "agentMessage":
+                    self.assertEqual((reply["text"], detail["preview"]), ("user answer", "user answer"))
+                    self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), "user answer")
+                else:
+                    self.assertEqual(reply["blocks"], [dict(kind="thinking", text="user answer")])
+
+    def test_invisible_native_items_do_not_flush_visible_live_channels(self):
+        token = "rmtok-" + "cd" * 32
+        items = [dict(type="reasoning", id="r", summary=["user " + token[:2]]),
+                 dict(type="webSearch"), dict(type="reasoning", summary=[]),
+                 dict(type="reasoning", id="s", summary=[token[2:] + " answer"]),
+                 dict(type="agentMessage", id="a", text="user " + token[:2]),
+                 dict(type="fileChange", status="completed", changes=[]),
+                 dict(type="agentMessage", id="b", text=token[2:] + " answer")]
+        detail, events = self.room_reply([("item/completed", dict(item=i)) for i in items], items)
+        expected = "user [REDACTED] answer"
+        self.assertEqual(detail["preview"], expected)
+        for kind in ("thinking", "text"):
+            self.assertEqual("".join(e.payload["block"]["text"] for e in events
+                                     if e.type == "turn.block" and e.payload["block"]["kind"] == kind), expected)
+
+    def test_empty_reasoning_completion_releases_live_delta_before_terminal(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        empty = dict(type="reasoning", id="r", summary=None, content=None)
+        self.fake.notifications = [("item/started", dict(item=empty)),
+                                   ("item/agentMessage/delta", dict(itemId="a", delta="live!")),
+                                   ("item/completed", dict(item=empty))]
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+        self.assertIn(tid, adapter.active)
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), "live!")
+
+    def test_room_ordered_item_suffixes_and_reversed_completions(self):
+        for kind, method, field in (("agentMessage", "item/agentMessage/delta", "text"),
+                                    ("reasoning", "item/reasoning/textDelta", "summary")):
+            for live in (True, False):
+                with self.subTest(kind=kind, live=live):
+                    items = [dict(type=kind, id=k, **{field: s}) for k, s in (("a", "user"), ("b", " answer"))]
+                    notices = [(method, dict(itemId="a", delta="use")), (method, dict(itemId="b", delta=" ans"))]
+                    if live:
+                        notices.extend(("item/completed", dict(item=item)) for item in reversed(items))
+                    detail, events = self.room_reply(notices, items)
+                    reply = detail["messages"][-1]
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events
+                                             if e.type == "turn.block"), "user answer")
+                    if kind == "agentMessage":
+                        self.assertEqual(reply["text"], "user answer")
+                        for key, value in (("a", "user"), ("b", " answer")):
+                            self.assertEqual("".join(e.payload["delta"] for e in events
+                                                     if e.type == "turn.delta" and e.payload["itemId"] == key), value)
+                    else:
+                        self.assertEqual(reply["blocks"], [dict(kind="thinking", text="user answer")])
+
+    def test_room_flush_drains_every_open_command_channel_before_terminal(self):
+        adapter = self.make_adapter()
+        self.fake.hold, self.fake.delta = True, ""
+        for key, value in (("cmd", "user"), ("other", "answer"), ("partial", "ok!RMTOK-abcd")):
+            self.fake.notifications.extend([
+                ("item/started", dict(item=dict(type="commandExecution", id=key, command="report"))),
+                ("item/commandExecution/outputDelta", dict(itemId=key, delta=value)),
+            ])
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        conn, turn = adapter.active[tid]
+        adapter._message(conn, dict(method="turn/completed", params=dict(
+            threadId=tid, turn=dict(id=turn, status="completed"))))
+        self.assertFalse(conn.room.guard.pending)
+        blocks = adapter.get_thread(tid)["messages"][-1]["blocks"]
+        self.assertEqual([(b["call_id"], b["status"], b["output"]) for b in blocks],
+                         [("cmd", "error", "user"), ("other", "error", "answer"), ("partial", "error", "ok!")])
+
+    def test_parameterized_resume_requires_the_requested_thread_not_a_route(self):
+        adapter = self.make_adapter()
+        for launch in (self.room_launch(), None):
+            for message in ("No Rollout Found For Thread Id THREAD-1", "thread thread-1 NOT FOUND",
+                            "no rollout found for thread id: thread-1"):
+                with self.subTest(room=bool(launch), message=message), self.assertRaises(AdapterError) as caught:
+                    self.fake.missing_message = message
+                    adapter.start_turn(TurnRequest("go", thread_id="thread-1", room_mcp=launch))
+                self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
+                                 (404, "not_found", "thread not found"))
+        for message in ("thread endpoint not found", "no rollout found for thread id other",
+                        "thread thread-1 not found in workspace", "route not found"):
+            self.fake.missing_message = message
+            with self.assertRaises(AdapterError) as caught:
+                adapter.start_turn(TurnRequest("resume", thread_id="thread-1", room_mcp=self.room_launch()))
+            self.assertEqual(caught.exception.message, "Room RPC failed")
+        self.assertFalse(any(r.get("method") == "turn/start" for r in self.fake.received))
+
+    def test_resume_without_params_preserves_rpc_error_semantics(self):
+        conn = self.make_adapter()._connection()
+        error = dict(code=-32600, message="thread unknown-id not found")
+        with patch.object(conn, "_submit", return_value=dict(error=error)), self.assertRaises(AdapterError) as caught:
+            conn.call("thread/resume", None)
+        self.assertEqual((caught.exception.code, caught.exception.message), ("not_found", error["message"]))
+
     def test_room_resume_preserves_missing_thread_diagnostic(self):
         adapter = self.make_adapter()
         launch = self.room_launch()

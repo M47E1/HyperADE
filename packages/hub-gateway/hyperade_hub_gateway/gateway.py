@@ -24,6 +24,7 @@ from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
 from hyperade_adapter_base.protocol import ROOM_ADAPTERS, reject_room_fields
 from hyperade_adapter_base.probe import stop_probe_on
+from hyperade_adapter_base.process import close_before
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
 from hyperade_loopback_auth.fs import ensure_state_dir, instance_lock, write_private
@@ -2498,6 +2499,8 @@ class Gateway(SetupOnboarding):
                     self.store.close()
 
     def close(self, timeout=None):
+        wait = self._close_lock_timeout if timeout is None else max(0.0, float(timeout))
+        deadline = monotonic() + wait
         if hasattr(self, "room_runner"):
             self.room_runner.seal()
         with self._mode_cv:
@@ -2507,23 +2510,21 @@ class Gateway(SetupOnboarding):
             self._closing = True
             self._mode_cv.notify_all()
         try:
-            self._close_services(timeout)
+            self._close_services(deadline)
         finally:
             self._release_instance()
 
-    def _close_services(self, timeout):
+    def _close_services(self, deadline):
         self.ephemeral.begin_close()
         self.automations.stop()
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()
         self.room_runner.close()
-        self.room_broker.close()
+        self.room_broker.close(deadline=deadline)
         with self._decision_handlers_lock:
             self._decision_handlers.clear()
         acquired = []
-        wait = getattr(self, "_close_lock_timeout", 2.0) if timeout is None else max(0.0, float(timeout))
-        deadline = monotonic() + wait
         for lk in (self._setup_lock, self.pair_lock, self.lock):
             if lk.acquire(timeout=max(0.0, deadline - monotonic())):
                 acquired.append(lk)
@@ -2562,6 +2563,7 @@ class Gateway(SetupOnboarding):
         for client in tuple(self.remote.values()):
             client.close()
         if self.local is not None:
-            self.local.close()
+            close_before(self.local.app if isinstance(self.local, EmbeddedNode) else self.local, deadline)
+        self.room_runner.drain_stops(deadline)
         if self._reconciler is not None:
-            self._reconciler.join(timeout=2 if timeout is None else max(0.0, deadline - monotonic()))
+            self._reconciler.join(timeout=max(0.0, deadline - monotonic()))

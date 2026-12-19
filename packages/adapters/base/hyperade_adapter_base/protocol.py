@@ -100,7 +100,7 @@ class AdapterError(Exception):
 
 
 ROOM_ADAPTERS = ("codex", "claude-code")
-ROOM_TOKEN = re.compile(r"rmtok-[0-9a-f]{64}")
+ROOM_TOKEN = re.compile(r"rmtok-[0-9a-f]{64}", re.IGNORECASE | re.ASCII)
 
 
 def reject_room_fields(*sources):

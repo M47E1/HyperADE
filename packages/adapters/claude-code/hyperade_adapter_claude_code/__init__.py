@@ -4,6 +4,7 @@ import os
 import subprocess as sp
 from pathlib import Path
 from threading import Lock, Thread
+from time import monotonic
 from uuid import uuid4
 from hyperade_adapter_base import AdapterError, EventHub, IdempotencyLedger, TurnRequest, normalize_turn_request
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli, prepare_cli_change, require_launch_executable
@@ -13,7 +14,7 @@ from hyperade_adapter_base.models import curated_models
 from hyperade_adapter_base.room_process import RoomHomes
 from hyperade_adapter_base.text_stream import IndexedContent
 from hyperade_adapter_base.process import (ProcessTurn, discard_process, launch_turn, stream_prompt, close_process_tree,
-                                            terminate_process, windows_command as _windows_command)
+                                            claim_stops, terminate_process, windows_command as _windows_command)
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 from ._projection import LINE_LIMIT, Projection, Reply, frame, obj, offset, parts, stamp, title, workspace
 @dataclass
@@ -176,14 +177,15 @@ class ClaudeCodeAdapter:
         run.thread["id"] = run.blocks.thread_id = key
         self._emit(run, "thread.updated")
     def _content(self, run, updates):
-        for kind, key, text in updates:
-            pieces = run.room.guard.content(kind, key, text) if run.room else [((kind, key), text)]
-            for (name, _), piece in pieces:
-                run.blocks.text(piece, name)
-                if name == "text" and piece:
-                    run.reply.append(piece)
-                    run.thread["updated_at"] = stamp()
-                    self._emit(run, "turn.delta", text=piece)
+        for name, piece in run.source.project(updates, run.room and run.room.guard):
+            if name == "tool":
+                run.blocks.tool_part(*piece)
+                continue
+            run.blocks.text(piece, name)
+            if name == "text" and piece:
+                run.reply.append(piece)
+                run.thread["updated_at"] = stamp()
+                self._emit(run, "turn.delta", text=piece)
     def _frame(self, run, row):
         kind, source = row.get("type"), run.source
         if kind == "result" or kind == "system" and row.get("subtype") == "init":
@@ -195,9 +197,7 @@ class ClaudeCodeAdapter:
             if isinstance(meta["session_id"], str) and meta["session_id"]:
                 run.ready.set()
             if kind == "result" and not row.get("is_error"):
-                text = "\n".join(p["text"] for p in parts(row.get("result"))
-                                 if p.get("type") == "text" and isinstance(p.get("text"), str) and p["text"])
-                self._content(run, source.result(text))
+                self._content(run, source.result(row.get("result")))
             return
         event, message = obj(row.get("event")), obj(row.get("message"))
         if kind == "stream_event":
@@ -210,12 +210,14 @@ class ClaudeCodeAdapter:
             block = obj(event.get("content_block" if subtype == "content_block_start" else "delta"))
             if block.get("type") not in ("text", "text_delta", "thinking", "thinking_delta", "tool_use", "tool_result"): return
             field = block["type"].removesuffix("_delta")
+            if subtype == "content_block_start" and field in ("text", "thinking"): block.setdefault(field, "")
             if field in ("text", "thinking") and not isinstance(block.get(field), str): return
             self._content(run, source.select(index))
             content = [block]
         else:
             if kind == "assistant":
                 mid = message.get("id")
+                if source.stale(mid) or mid is not None and not isinstance(mid, str): return
                 if (row.get("parent_tool_use_id") or (source.index is None and not mid)
                         or source.message_id and mid not in (None, source.message_id)):
                     self._content(run, source.begin(mid))
@@ -226,11 +228,12 @@ class ClaudeCodeAdapter:
             name = part.get("type")
             if name not in ("text", "text_delta", "thinking", "thinking_delta"):
                 if name in ("tool_use", "tool_result"):
-                    self._content(run, source.boundary())
-                    run.blocks.tool_part(run.room.guard.message(part)[0] if run.room else part, row)
+                    safe = run.room.guard.message(part)[0] if run.room else part
+                    self._content(run, source.event("tool", index, (safe, row)))
                 continue
             name = name.removesuffix("_delta")
-            if kind != "user" and isinstance(text := part.get(name), str) and text:
+            if kind == "assistant": index = part.get("index", index)
+            if kind != "user" and type(index) is int and index >= 0 and isinstance(text := part.get(name), str):
                 self._content(run, source.part(name, index, text, snapshot=kind == "assistant"))
     def _read(self, run, prompt):
         child, error = run.process, None
@@ -276,19 +279,17 @@ class ClaudeCodeAdapter:
                 if old not in self._active:
                     self._recent.pop(old)
             self._aliases = {alias: target for alias, target in self._aliases.items() if target in self._recent}
-            if continuing:
-                run.done.set()
-                return
             if error:
                 self._emit(run, "turn.failed", error=error, cancelled=cancelled)
-            else:
+            elif not continuing:
                 self._emit(run, "turn.completed", text=text, status="cancelled" if cancelled else "completed")
             run.done.set()
             run.ready.set()
-    def _cancel(self, run, *, restart=False):
+            self._close_if_idle()
+    def _cancel(self, run, *, restart=False, grace=2):
         stopped = False
         try:
-            stopped = terminate_process(run.process, 2)
+            stopped = terminate_process(run.process, grace)
         finally:
             error = (None if restart and stopped else
                      "Claude Code turn cancelled" if stopped else "Could not stop Claude Code turn")
@@ -330,18 +331,19 @@ class ClaudeCodeAdapter:
         raise AdapterError(400, "unsupported", "Claude Code adapter does not support interactive approvals")
     def stream_events(self, *, since_seq=0):
         return self._hub.stream(since_seq=since_seq)
+    def _close_if_idle(self):
+        # The last stop owner finishes publishing before closing the event hub.
+        if self._closed and not self._active:
+            self._homes.close()
+            self._hub.close()
     def close(self):
+        self.close_until(None)
+    def close_until(self, deadline):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            runs = list(self._active.values())
-            stopping = [run for run in runs if not run.cancelled]
-            for run in stopping:
-                run.cancelled = True
+            stopping = claim_stops(self._active.values())
+            self._close_if_idle()
         for run in stopping:
-            self._cancel(run)
-        for run in runs:
-            run.done.wait()
-        self._homes.close()
-        self._hub.close()
+            self._cancel(run, grace=2 if deadline is None else max(0.0, min(2, deadline - monotonic())))

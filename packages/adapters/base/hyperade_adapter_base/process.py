@@ -3,14 +3,47 @@
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
+import logging
 import os
 from pathlib import Path
 import re
 import signal
 import subprocess
 from threading import Event, Lock, Thread
+from time import monotonic
 
 from .protocol import AdapterError, ROOM_TOKEN
+
+
+def close_before(service, deadline):
+    """Pass one absolute deadline down the embedded stack, including legacy close() hooks.
+
+    A slow OS call cannot be cancelled safely. Its sole owner keeps cleaning
+    up after the caller's budget expires; never dispatch a second close.
+    """
+    if deadline is None:
+        return service.close()
+
+    def shutdown():
+        try:
+            if hasattr(type(service), "close_until"):
+                service.close_until(deadline)
+            else:
+                service.close()
+        except Exception:
+            logging.getLogger(__name__).warning("Local service shutdown failed: %s", type(service).__name__)
+
+    worker = Thread(target=shutdown, name="local-shutdown", daemon=True)
+    worker.start()
+    worker.join(timeout=max(0.0, deadline - monotonic()))
+
+
+def claim_stops(runs):
+    """Under the adapter lock claim only turns not already owned by a stop."""
+    stopping = [run for run in runs if not run.cancelled]
+    for run in stopping:
+        run.cancelled = True
+    return stopping
 
 
 @dataclass
