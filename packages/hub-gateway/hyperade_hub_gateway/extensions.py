@@ -888,7 +888,7 @@ class _LoadPolicy:
         for owner, grants in _HUB_GRANTS.items():
             if note.startswith("[" + " ".join(grants) + "] "):
                 authorized = (ext_id == owner and manifest["target"] == "hub" and digest
-                              and digest in (_OFFICIAL_DIR_SHA256[owner], approved))
+                              and (digest in _OFFICIAL_DIR_SHA256[owner] or digest == approved))
                 self.granted_capabilities[ext_id] = grants if authorized else ()
                 break
 
@@ -924,10 +924,16 @@ class _LoadPolicy:
 
 
 # Raw extension_tree_sha256 pins, not registry.json's compressed archive hashes.
-# Lite does not ship modules/. Review and update pins with each official release.
+# Per module: source tree, then extracted release tree with LICENSE. Review both at release.
 _OFFICIAL_DIR_SHA256 = MappingProxyType({
-    "quota-panel": "9400cc66423115981e2223e354a1879e212ce4553576a7c38f2db1172407b784",
-    "bot-bridge": "8b4f5cdad681af08368120ceb20d3cfc454d76718d6c27c2de52fabc09ff160f",
+    "quota-panel": frozenset({
+        "9400cc66423115981e2223e354a1879e212ce4553576a7c38f2db1172407b784",
+        "a042f8aaade565e7da7c5b4a78ce3c4a65ca8b2d20d04f9d2a75eed81af26e7f",
+    }),
+    "bot-bridge": frozenset({
+        "8b4f5cdad681af08368120ceb20d3cfc454d76718d6c27c2de52fabc09ff160f",
+        "bd98f85a138f9592e786920ecd8eb43a0a05fb05e227d1e618341c9d6d706014",
+    }),
 })
 _HUB_GRANTS = {
     "quota-panel": ("usage.read",),

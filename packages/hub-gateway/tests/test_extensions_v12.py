@@ -3,6 +3,8 @@ import ipaddress
 import json
 import ntpath
 import os
+import runpy
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack, closing
@@ -22,6 +24,7 @@ from hyperade_hub_gateway.local import UnavailableNode, create_local_node
 from hyperade_hub_gateway.server import GatewayServer, Handler
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_node_agent import NodeApp
+from hyperade_ops_dx.ext_cli import safe_extract
 from hyperade_protocol import (
     CONFIG_FIELD_TYPES, MAX_CONFIG_FIELDS, MAX_CONTEXT_REQ_BYTES, MAX_CONTEXT_TEXT_BYTES,
     encode_json, validate_extension_manifest,
@@ -530,6 +533,69 @@ def register_hub(ctx):
             store.save_config("example", MANIFEST, {"key": ""})
         self.assertEqual(store.public_config("example", MANIFEST), original)
         self.assertEqual(store.get_config("example", MANIFEST)["key"], "first")
+
+    def _assert_official_grants(self):
+        self.assertEqual(self.hub.extensions.policy.granted_capabilities, {
+            "quota-panel": ("usage.read",),
+            "bot-bridge": ("status.read", "inbox.read", "inbox.resolve", "webhook.inbound"),
+        })
+        self.assertTrue(self.hub.extensions.accepts_bot_inbound())
+        self.api("GET", "/api/ext/quota-panel/summary")
+        self.api("GET", "/api/ext/bot-bridge/config")
+
+    def test_official_source_grants(self):
+        modules = Path(__file__).resolve().parents[3] / "modules"
+        self.start(modules / "quota-panel", modules / "bot-bridge")
+        self._assert_official_grants()
+
+    def test_official_archive_grants_require_exact_tree_and_separate_trust(self):
+        repo = Path(__file__).resolve().parents[3]
+        archives = self.root / "archives"
+        with patch.object(sys, "path", sys.path.copy()):
+            build_modules = runpy.run_path(str(repo / "scripts/build_modules.py"))["build_modules"]
+            build_modules(repo / "modules", archives, self.root / "registry.json")
+        routes = {"quota-panel": "summary", "bot-bridge": "config"}
+        for name in routes:
+            archive, = archives.glob(f"hyperade-mod-{name}-*.tar.gz")
+            dest = self.managed / name
+            dest.mkdir(parents=True)
+            safe_extract(archive.read_bytes(), archive.name, dest, ext_id=name)
+            self.assertEqual((dest / "LICENSE").read_bytes(), (repo / "LICENSE").read_bytes().replace(b"\r\n", b"\n"))
+
+        def enable(name, digest, status=200):
+            self.api("POST", f"/api/extensions/{name}/toggle",
+                     {"enabled": True, "confirm_trust_sha256": digest}, status)
+
+        self.start()
+        self.assertFalse(self.hub.extensions.policy.granted_capabilities)
+        for name in routes:
+            source = extension_tree_sha256(repo / "modules" / name)
+            packaged = extension_tree_sha256(self.managed / name)
+            pins = hub_extensions._OFFICIAL_DIR_SHA256[name]
+            self.assertIsInstance(pins, frozenset)
+            self.assertNotEqual(source, packaged)
+            self.assertEqual(pins, {source, packaged})
+            enable(name, source, 409)  # An official source pin cannot confirm a different tree.
+            enable(name, packaged)
+        self._assert_official_grants()
+
+        for name, route in routes.items():
+            dest = self.managed / name
+            for path in sorted(dest.rglob("*")):
+                if not path.is_file():
+                    continue
+                with self.subTest(module=name, file=path.relative_to(dest)):
+                    original = path.read_bytes()
+                    try:
+                        # Keep code and JSON valid: even renewed ordinary trust must not restore grants.
+                        path.write_bytes(original + b"\n")
+                        enable(name, extension_tree_sha256(dest))
+                        self.assertEqual(self.hub.extensions.policy.granted_capabilities[name], ())
+                        self.api("GET", f"/api/ext/{name}/{route}", status=403)
+                    finally:
+                        path.write_bytes(original)
+            enable(name, extension_tree_sha256(dest))
+        self._assert_official_grants()
 
     def test_managed_trust_on_both_roles_and_reconfirmation_after_edit(self):
         marker = self.data / "executed"
@@ -1140,16 +1206,20 @@ def register_hub(ctx):
             self.assertEqual(hub.extensions.dispatch("example", "GET", "version", {}, {}, b"")[0], 404)
 
     def test_reload_blocks_legacy_warned_and_scan_error_without_mutating_state(self):
+        # Do not inject the checkout's absolute path into the code under static analysis.
+        def marker_source(marker):
+            return f'from pathlib import Path\n(Path(__file__).parents[2] / {marker.name!r}).touch()\n'
+
         warn_marker = self.data / "warn-ran"
         bad_marker = self.data / "bad-ran"
         clean = fixture(self.managed, "clean", target="both", backend=BACKEND)
         warn = fixture(
             self.managed, "warn", target="both",
-            backend=f'import urllib.request\nfrom pathlib import Path\nPath({str(warn_marker)!r}).touch()\n' + BACKEND,
+            backend="import urllib.request\n" + marker_source(warn_marker) + BACKEND,
         )
         bad = fixture(
             self.managed, "bad", target="both",
-            backend=f'from pathlib import Path\nPath({str(bad_marker)!r}).touch()\neval("1")\n' + BACKEND,
+            backend=marker_source(bad_marker) + 'eval("1")\n' + BACKEND,
         )
         state_bytes = encode_json({
             "clean": {"enabled": True, "trusted_sha256": extension_tree_sha256(clean)},
@@ -1167,8 +1237,10 @@ def register_hub(ctx):
         self.assertEqual(rows["clean"]["status"], "active")
         self.assertEqual(rows["warn"]["status"], "untrusted")
         self.assertIs(rows["warn"]["needs_warning_confirmation"], True)
+        self.assertEqual({f["code"] for f in rows["warn"]["findings"]}, {"network_import"})
         self.assertEqual(rows["bad"]["status"], "untrusted")
         self.assertEqual(rows["bad"]["error"], "extension_scan_failed")
+        self.assertEqual({f["code"] for f in rows["bad"]["findings"]}, {"dynamic_exec"})
         self.assertEqual(self.api("GET", "/api/ext/clean/version")["version"], "one")
         self.api("GET", "/api/ext/warn/version", status=404)
         self.api("GET", "/api/nodes/local/ext/warn/version", status=404)

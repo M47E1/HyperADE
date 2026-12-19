@@ -77,7 +77,7 @@ class CatalogTests(unittest.TestCase):
             path = MODULES_DIR / name
             for rel in REQUIRED_FILES:
                 self.assertTrue((path / rel).is_file(), rel)
-            self.assertEqual(_OFFICIAL_DIR_SHA256[name], _fixture_digest(path))
+            self.assertIn(_fixture_digest(path), _OFFICIAL_DIR_SHA256[name])
             manifest = validate_extension_manifest(json.loads((path / "extension.json").read_bytes()))
             self.assertEqual((manifest["id"], manifest["target"], manifest["backend"]), (name, "hub", "backend.py"))
             source = (path / "backend.py").read_text(encoding="utf-8")
@@ -130,7 +130,7 @@ class CatalogTests(unittest.TestCase):
                 self.assertTrue(hub.extensions.accepts_bot_inbound())
                 self.assertEqual(len(hub.extensions._contexts), 3)
                 for name in (QUOTA, BOT):
-                    self.assertEqual(_OFFICIAL_DIR_SHA256[name], extension_tree_sha256(MODULES_DIR / name))
+                    self.assertIn(extension_tree_sha256(MODULES_DIR / name), _OFFICIAL_DIR_SHA256[name])
                     self.assertEqual(hub.extensions._contexts[name].data_dir, Path(tmp) / "ext-data" / name)
                 old = hub.extensions._contexts[BOT]
                 self.assertEqual(_call(old, "POST", "config", body=TELEGRAM)[0], 200)

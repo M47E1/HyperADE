@@ -24,7 +24,7 @@ See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the co
 
 Each module ships `extension.json`, `backend.py`, `ui/index.js`, `ui/style.css`, `README.md`, and `AGENT_SETUP.md`. None of the modules make outbound network requests on import or startup.
 
-Release archives also include the repository's MIT license as `<id>/LICENSE`. The extracted directory hash includes that file, so it differs from the source directory hash. In particular, the source pins for `quota-panel` and `bot-bridge` do not grant privileges to these packaged trees. An ordinary trust confirmation does not grant those capabilities either.
+For each of `quota-panel` and `bot-bridge`, the Hub pins exactly two directory SHA-256 hashes for official privileges: the source tree and the extracted release tree, which also contains the repository's MIT license as `<id>/LICENSE`. These are distinct from the compressed archive checksum in `registry.json`. A managed install still requires confirmation of its actual directory hash. If an edit to any file, including `LICENSE`, leaves the tree matching neither pin, ordinary trust confirmation cannot grant official privileges.
 
 Quota Panel and Bot Bridge require a Hub with the matching capability grants. Schema 1 uses a bracketed declaration at the start of `permissions_note`; the Hub also checks the module ID, target and active registration. Their tabs manage list-valued settings under their own private `ext-data/<id>` directories, not the generic scalar settings form. Only Bot Bridge has a provider-authenticated inbound route. Webhook Inbox still requires Hub authentication.
 
