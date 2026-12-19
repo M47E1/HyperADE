@@ -130,6 +130,7 @@ class TerminalRouteTests(unittest.TestCase):
         sessions = SessionStore()
         session = Session("01" * 16, bytes(32), 300, "peer", b"x" * 32, b"x" * 32)
         sessions._put(session, monotonic())
+        self.app._sessions = sessions
         self.app.mac_verifier = SessionMacVerifier(sessions)
         server = self.stack.enter_context(running(NodeServer(self.app, port=0)))
         with patch.object(self.app.terminals, "request") as run:
