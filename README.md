@@ -74,7 +74,7 @@
 
 ## v0.6.1 → v1.0.0 capability matrix
 
-These are development milestones, not release tags. The table starts with v0.6.0. **Pending** marks features awaiting integration beyond the SQLite v13 baseline; check your build before relying on them. [v1.0.0 awaits final release approval](CHANGELOG.md#unreleased).
+The table starts with v0.6.0 and groups features by development milestone, not release tag. The v0.8.0 and v0.9.0 features, including SQLite schema v15, are merged into `main` and listed under [Unreleased](CHANGELOG.md#unreleased). `v1.0.0` awaits final release approval.
 
 | Version | Workflow | What you can do and where it stops |
 | --- | --- | --- |
@@ -92,11 +92,11 @@ These are development milestones, not release tags. The table starts with v0.6.0
 | v0.7.0 | PWA & local terminal | Opt into RFC 8291 Web Push with `hyperade[crypto]` and browser permission in a secure context. The terminal loads on demand: Windows ConPTY or POSIX PTY, primary loopback desktop owner only, never from the phone or a tunnel. |
 | v0.7.0 | Desktop entry & modules | Windows Full/Lite installers; macOS and Linux desktop shortcuts open the browser. `quota-panel` and `bot-bridge` join the five original optional modules. |
 | v0.8.0 | Multi-agent rooms | A separate ledger tracks seats, tasks, messages and live output. Permission checks and a turn limit keep unattended work bounded. |
-| v0.8.0 · Pending | Room workflows | Each seat gets its own `git worktree`. Use `divide` for implementation and review, or `independent` for blind answers followed by synthesis. [Room MCP](docs/architecture.md#room-mcp) provides 5 stdio tools for questions and task updates, with a question budget and multi-hop wait-cycle detection. |
-| v0.8.0 · Pending | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
-| v0.9.0 · Pending | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups loaded milestones into 5m windows and folds windows that ended more than 30m ago. |
-| v0.9.0 · Pending | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
-| v0.9.0 · Pending | LAN AEAD v2 | With `hyperade[crypto]` on both ends, RFC 8439 ChaCha20-Poly1305 encrypts Mesh request and response bodies. LAN connections cannot silently downgrade to v1. |
+| v0.8.0 | Room workflows | Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Use `divide` for implementation and review. In `independent`, ask without an `@` mention to collect blind answers before synthesis. [Room MCP](docs/architecture.md#room-mcp) provides 5 stdio tools for questions and task updates, with a question budget and multi-hop wait-cycle detection. |
+| v0.8.0 | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
+| v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups loaded milestones into 5m windows and folds windows that ended more than 30m ago. |
+| v0.9.0 | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
+| v0.9.0 | LAN AEAD v2 | Direct LAN connections require AEAD v2 and `hyperade[crypto]` on both ends. RFC 8439 ChaCha20-Poly1305 encrypts Mesh request and response bodies. There is no fallback to v1 on LAN. |
 
 **Mixed versions: upgrade Node first, then Hub** when enabling `hyperade[crypto]`. An older Node may reject `/handshake/v2` with a status other than `404` or `405`, blocking the handshake. Even those two responses allow fallback only on a protected transport without mandatory encryption. See [Mesh negotiation](docs/architecture.md#aead-v2-message-body-encryption).
 
@@ -248,7 +248,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 ## Verification and measurements
 
-Run the [v0.6.1 smoke checklist](docs/smoke-checklist.md) on the candidate build. It does not verify the entire v1.0.0 scope. The initial Web UI gzip budget is warning-only before v1.0.0. Historical test and bundle results (`01f76bc`) and Mesh/Drop microbenchmarks (`184a09c`) are not measurements of this candidate. For fresh results, run `scripts/bench_baseline.py` on a build that includes it and record the commit and environment.
+Run the [v0.6.1 smoke checklist](docs/smoke-checklist.md) on the candidate build. It does not verify the entire v1.0.0 scope. The initial Web UI gzip budget is warning-only before v1.0.0. Historical test and bundle results (`01f76bc`) and Mesh/Drop microbenchmarks (`184a09c`) are not measurements of this candidate. For fresh results, run `scripts/bench_baseline.py` on the final candidate from `main` and record the commit and environment.
 
 ## License & artwork notice
 

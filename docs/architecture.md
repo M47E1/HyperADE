@@ -39,7 +39,7 @@ flowchart LR
 
 ## Route reference
 
-Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below. Sections marked **integration contract** describe the [unreleased v1.0.0 target](../CHANGELOG.md#unreleased), not guarantees for a v13 checkout or an older download.
+This reference describes `main` ([Unreleased](../CHANGELOG.md#unreleased)), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |
@@ -61,7 +61,7 @@ Product milestones, SQLite schema versions and the Node protocol version are ind
 | Ephemeral compute and reverse tunnel | `POST /api/mesh/ephemeral-invite`, `GET /api/mesh/ephemeral/worker.py`, `POST /api/mesh/ephemeral/connect`, `POST /api/mesh/ephemeral/poll`, `POST /api/mesh/ephemeral/reply`, `POST /api/mesh/ephemeral/disconnect`, `GET /api/compute/{node_id}/v1/models`, `POST /api/compute/{node_id}/v1/chat/completions`, `GET /api/compute/{node_id}/snippet`, `POST /api/compute/{node_id}/bind` |
 | Colab / RunPod controls | `GET /api/mesh/ephemeral/quick-tunnel`, `POST /api/mesh/ephemeral/quick-tunnel/start`, `POST /api/mesh/ephemeral/quick-tunnel/stop`, `POST /api/mesh/ephemeral/{node_id}/exec`. Primary loopback desktop only. Commands require both the `exec` scope and worker opt-in. |
 | Local desktop updater (owner on a non-borrowed loopback-only listener) | `GET /api/system/update/check`, `POST /api/system/update/apply` (requires the primary token and no `Origin` header) |
-| Node bootstrap | `GET /node/v1/health` (public within the IP allowlist), `POST /node/v1/pair` (code), `POST /node/v1/handshake` (signed hello). The [AEAD v2 integration contract](#aead-v2-message-body-encryption) adds `POST /node/v1/handshake/v2`. |
+| Node bootstrap | `GET /node/v1/health` (public within the IP allowlist), `POST /node/v1/pair` (code), `POST /node/v1/handshake` (v1 signed hello), `POST /node/v1/handshake/v2` ([AEAD v2](#aead-v2-message-body-encryption)). |
 | Node session | `GET /node/v1/status`, `GET /node/v1/events`, `POST /node/v1/mesh/revoke` (authenticated peer revokes itself) |
 | Agent dispatch | Hub `/api/nodes/{id}/agents/{adapter}/…` maps to Node `/node/v1/agents/{adapter}/…`; see the [Web UI route table](../packages/web-ui/README.md) for method and suffix details |
 | Commander input | `CommanderView` already supports file drops and image paste. `GET /files` under the agent suggests workspace paths for `@file`. `GET/POST /api/templates` manages slash templates. Template writes, `GET/POST /api/stt/config` and `POST /api/stt/transcribe` require a loopback owner. BYO STT sends audio to the configured transcription endpoint. |
@@ -104,17 +104,23 @@ The Hub keeps a separate ledger in the same local SQLite database, not in the SS
 
 ### Seat isolation and review
 
-**Integration contract.** Each seat gets its own `git worktree`. Removal checks `git status --porcelain` first; a dirty tree stays in place with `409 dirty_worktree`. In `divide`, seats split implementation and review. In `independent`, `blind_collect` isolates answers: seats cannot read each other's drafts or exchange peer questions, and the SVG map shows no peer links. Synthesis follows collection. The map and Chronicle project current state and loaded messages, not a complete audit trail. Chronicle groups milestones into 5m windows and collapses windows that ended over 30m ago.
+Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Removal checks `git status --porcelain` first; a dirty worktree stays in place with `409 dirty_worktree`.
+
+If concurrent seats in a room would use overlapping workspace roots on the same node, the Hub rejects the batch before dispatch with `409 workspace_conflict`. This includes multiple `read_only` seats sharing one source workspace. `TurnRequest` has no fields for per-turn environment variables or adapter-enforced read-only execution. The Room runner passes the `read_only` instruction in the prompt.
+
+In `divide`, seats split implementation and review. In `independent`, only questions without an explicit `@` seat mention enter `blind_collect`. Explicit mentions route the question to the named seats instead. Blind isolation is limited to Room messages, peer questions via Room MCP, search and `/made`. It is not an OS-level filesystem sandbox. After collection, the lead seat synthesizes the answers.
+
+The SVG map hides peer links during blind collection. The map and Chronicle project current state and loaded messages, not a complete audit trail. Chronicle groups milestones into 5m windows and collapses windows that ended over 30m ago.
 
 ### Room MCP
 
-**Integration contract · v14.** Expose the five Room MCP tools **only over stdio**, never on the general MCP server's optional HTTP listener: `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`, `hyperade_room_read` and `hyperade_room_work`. The Hub must bind a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Tool arguments cannot choose a new identity. Stale bindings must fail rather than carry work into a new epoch.
+The five Room MCP tools are available **only over stdio**, never on the general MCP server's optional HTTP listener: `hyperade_room_peers`, `hyperade_room_send`, `hyperade_room_wait`, `hyperade_room_read` and `hyperade_room_work`. The Hub binds a high-entropy opaque token in memory to the room, seat, `room_epoch` and `seat_epoch`. Tool arguments cannot choose a new identity. The Hub rejects stale bindings.
 
-All seats share a `room_budgets` allowance of 20 questions requiring replies per root user message. This is separate from the room's turn limit. Before blocking, the broker runs DFS over live `room_wait_edges` to detect multi-hop cycles such as A → B → C → A. It returns the cycle instead of waiting indefinitely. A timeout is never approval.
+SQLite schema v14 adds `room_budgets` and `room_wait_edges`. All seats share a budget of 20 questions requiring replies per root user message. This is separate from the room's turn limit. Before blocking, the broker runs DFS over live wait edges to detect multi-hop cycles such as A → B → C → A. It returns the cycle instead of waiting indefinitely. A timeout is never approval.
 
 ### Automation
 
-**Integration contract · v15.** `automations`, `automation_runs` and `webhook_nonces` store rules, run history and replay tracking. Only two triggers are supported:
+SQLite schema v15 adds `automations`, `automation_runs` and `webhook_nonces` for rules, run history and replay tracking. Only two triggers are supported:
 
 - `interval` ≥ 60s for scheduled runs.
 - `POST /api/webhooks/{id}` with HMAC-SHA256 verification. `custom_v2` binds the rule ID, timestamp, nonce and raw body; `github` verifies the raw body against `X-Hub-Signature-256`. Tunnel requests get `403` by default. Enabling a tunnel for a rule does not waive authentication.
@@ -142,7 +148,7 @@ Adapters supervise their owned CLI processes using Windows Job Objects or POSIX 
 
 ### AEAD v2 message body encryption
 
-**Integration contract.** With `PREFIX = /node/v1`, the Node keeps v1 `POST {PREFIX}/handshake` and adds `POST {PREFIX}/handshake/v2`. The latter negotiates [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html) ChaCha20-Poly1305 for request and response **bodies**. It does not hide the URL or HTTP headers, replace pairing, or change the public Node protocol prefix.
+With `PREFIX = /node/v1`, the Node supports both v1 `POST {PREFIX}/handshake` and v2 `POST {PREFIX}/handshake/v2`. The latter negotiates [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html) ChaCha20-Poly1305 for request and response **bodies**. It does not hide the URL or HTTP headers, replace pairing, or change the public Node protocol prefix.
 
 | Condition | Hub / Node behavior |
 | --- | --- |

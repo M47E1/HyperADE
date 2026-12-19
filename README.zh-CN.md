@@ -74,7 +74,7 @@
 
 ## v0.6.1 → v1.0.0 能力矩阵
 
-下表从 v0.6.0 基础能力列起，版本号表示开发里程碑，不代表已发布标签。标为**待集成**的功能超出 SQLite v13 基线，使用前请核对所用构建。[v1.0.0 仍待最终审批发布](CHANGELOG.md#unreleased)。
+下表从 v0.6.0 基础能力列起，版本号表示开发里程碑，不代表已发布标签。v0.8.0 和 v0.9.0 的功能及本机 SQLite 数据库的 v15 迁移已合入 `main`，列于 [Unreleased](CHANGELOG.md#unreleased)。`v1.0.0` 仍待最终审批发布。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
@@ -92,11 +92,11 @@
 | v0.7.0 | PWA 与本机终端 | 安装 `hyperade[crypto]` 后，可在安全上下文中授权浏览器订阅 RFC 8291 Web Push。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
 | v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
 | v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
-| v0.8.0 · 待集成 | 任务室协作 | 每个席位使用独立的 `git worktree`。`divide` 分工实现与复核，`independent` 独立盲答后合成。[Room MCP](docs/architecture.md#room-mcp) 的 5 个 stdio 工具支持轻量互问和任务回写，限制提问次数并检测多跳循环等待。 |
-| v0.8.0 · 待集成 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
-| v0.9.0 · 待集成 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
-| v0.9.0 · 待集成 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
-| v0.9.0 · 待集成 | LAN AEAD v2 | 两端启用 `hyperade[crypto]` 后，以 RFC 8439 ChaCha20-Poly1305 加密 Mesh 请求和响应的消息体。LAN 连接禁止静默降级到 v1。 |
+| v0.8.0 | 任务室协作 | Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。`divide` 用于分工实现与复核。`independent` 模式下，只有未用 `@` 指定席位的提问才会先盲答再合成。[Room MCP](docs/architecture.md#room-mcp) 的 5 个 stdio 工具支持轻量互问和任务回写，限制提问次数并检测多跳循环等待。 |
+| v0.8.0 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
+| v0.9.0 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
+| v0.9.0 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
+| v0.9.0 | LAN AEAD v2 | 局域网直连必须使用 AEAD v2，两端都需启用 `hyperade[crypto]`。Mesh 请求和响应的消息体使用 RFC 8439 ChaCha20-Poly1305 加密，局域网直连不允许回退到 v1。 |
 
 **混部升级：启用 `hyperade[crypto]` 时请先升级 Node，再升级 Hub。** 旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。即便收到这两种状态，也仅在传输受保护且未强制加密时允许回退。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
 
@@ -245,7 +245,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 ## 验证与实测数据
 
-候选构建需按 [v0.6.1 真机烟雾清单](docs/smoke-checklist.md)逐项验证，该清单不覆盖 v1.0.0 的全部范围。Web UI 首屏 gzip 预算在 v1.0.0 前仅告警。历史测试与体积记录（`01f76bc`）及 Mesh / Drop 微基准（`184a09c`）不是本次候选构建的实测值。如需新数据，请在包含该脚本的构建中运行 `scripts/bench_baseline.py` 实测，并记录提交和环境。
+候选构建需按 [v0.6.1 真机烟雾清单](docs/smoke-checklist.md)逐项验证，该清单不覆盖 v1.0.0 的全部范围。Web UI 首屏 gzip 预算在 v1.0.0 前仅告警。历史测试与体积记录（`01f76bc`）及 Mesh / Drop 微基准（`184a09c`）不是本次候选构建的实测值。如需新数据，请在 `main` 的最终候选构建上运行 `scripts/bench_baseline.py` 实测，并记录提交和环境。
 
 ## 开源许可与可选立绘说明
 

@@ -7,6 +7,7 @@ body:
     attributes:
       value: |
         Use a real CLI and a disposable repository. Demo sessions and mock responses are not live tests.
+        This report is public. Redact sensitive information before submitting.
         请用真实 CLI 和临时仓库测试，不要用演示或模拟结果代替实测。此报告将公开，请先脱敏。
   - type: dropdown
     id: adapter

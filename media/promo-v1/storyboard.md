@@ -2,7 +2,9 @@
 
 **72 秒 · 5 镜 · 16:9 · 1920 × 1080（1080p）· 30 fps**。主线：一份 CSV 的末行重复了。跟随同一条任务，从找窗口、给上下文到决定是否运行测试，最后看清谁改、谁复核。
 
-制作两条语言轨：每版只读对应语言的旁白，按表中时间切换字幕，不把两种旁白串读。字幕居中放在底部安全区，避开输入框与审批按钮。用自制示例数据、几何徽标和明暗层次；不拍真实账号、路径、密钥或会话。以下为 `v1.0.0` 宣传片脚本，未在候选构建确认的画面标注 **Preview / 功能预览**，不冒充实测。
+**制作状态**：本分镜展示已合入 `main` 的 [Unreleased](../../CHANGELOG.md#unreleased) 功能。`v1.0.0` 仍待最终审批发布。影片尚未渲染，画面待最终候选构建逐镜核实；未核实的画面标注 **Preview / 功能预览**，不冒充实测。
+
+制作两条语言轨：每版只读对应语言的旁白，按表中时间切换字幕，不把两种旁白串读。字幕居中放在底部安全区，避开输入框与审批按钮。用自制示例数据、几何徽标和明暗层次；不拍真实账号、路径、密钥或会话。
 
 ## 01 · 00:00–00:11 · 哪个窗口在等我？
 
@@ -49,10 +51,12 @@
 
 | 时间 | 画面、镜头动作与 UI | English subtitles | 简体中文字幕 |
 | --- | --- | --- | --- |
-| 00:40–00:45 | 任务室 A 选 `divide`。修复席和复核席并排，各自显示独立 `git worktree`；镜头跟着“修复 → 复核”移动。 | Divide the fix and the review. One worktree per seat. | 修复、复核分工，每席独立工作树。 |
+| 00:40–00:45 | 任务室 A 选 `divide`。在同一 Git 仓库设置两个非只读席位，并排展示两个 `git worktree`；镜头从修复席移到复核席。 | Two separate worktrees in this example. | 本例两席使用独立工作树。 |
 | 00:45–00:50 | SVG 地图上，复核席通过 Room MCP 问“空表呢？”。沿问答箭头往返一次，示意图标出每条用户根消息的 20 次提问预算与多跳等待环拦截。 | Ask a teammate. Stop circular waits. | 席位轻量互问，拦住循环等待。 |
-| 00:50–00:55 | 切到另一个 `independent` 任务室 B，同一问题先盲答。收集时不展示互问连线或对方答案，合成阶段才汇总。 | Or collect independent answers before combining them. | 也可以先独立盲答，再合成结论。 |
+| 00:50–00:55 | 切到 `independent` 任务室 B，提出同一问题，不用 `@` 指定席位。盲答收集时不展示互问连线或对方答案，合成阶段才汇总。 | Or collect independent answers before combining them. | 也可以先独立盲答，再合成结论。 |
 | 00:55–01:00 | 回 A，展开 Chronicle 的一组里程碑。转场到定时与 Webhook 规则，最后匹配剪辑到只剩一行的 `item-42`，不显示自动合并。 | Trace the review. Schedule the next check. | 回看复核经过，安排下次检查。 |
+
+**拍摄说明**：Git 仓库中的非只读席位使用独立工作树；只读席位及符合条件的本机非 Git 工作区可沿用原工作区。
 
 **旁白 EN** — One agent fixes the export. Another checks it and asks, “What about an empty file?” For a fresh take, I can collect answers independently. The timeline shows how we got here. A schedule or webhook can start the next check.
 
@@ -65,7 +69,7 @@
 | 时间 | 画面、镜头动作与 UI | English subtitles | 简体中文字幕 |
 | --- | --- | --- | --- |
 | 01:00–01:04 | 从修正后的 CSV 拉远，原 CLI 仍在。叠加简图：适配器经公开接口连接，不写第三方 CLI 配置。 | Keep your CLI and its settings. | 继续用原来的 CLI，不改它的配置。 |
-| 01:04–01:08 | Mesh 连线旁标 `LAN AEAD v2 · hyperade[crypto]`。切至模块目录，显示按需安装、默认关闭。 | Optional LAN encryption. 11 optional modules. | 局域网加密可选，11 个官方模块按需安装。 |
+| 01:04–01:08 | Mesh 连线旁标 `LAN AEAD v2 · hyperade[crypto]`，说明这项可选依赖在局域网直连时两端都需要。切至模块目录，显示按需安装、默认关闭。 | LAN requires AEAD v2. 11 optional modules. | 局域网直连须加密，11 个官方模块按需安装。 |
 | 01:08–01:12 | 静止片尾：**HyperADE · Open source / 开源**、`github.com/M47E1/HyperADE` 和 **Adapter live test / 适配器实测**。 | Try your CLI. Share a redacted test report. | 用你的 CLI 跑一遍，分享脱敏实测结果。 |
 
 **旁白 EN** — Your CLI settings stay yours. Choose the modules you need. Try HyperADE with your own CLI and tell us what worked, or what didn't.

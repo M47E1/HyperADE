@@ -2,20 +2,20 @@
 
 ## [Unreleased]
 
-**Target: `v1.0.0` — pending final release approval.** The versions below group development milestones, not published tags. The SQLite v13 baseline includes the Room ledger and seven modules. Full Room orchestration, Automation, Mesh AEAD v2 and the remaining four modules are integration targets.
+**Target: `v1.0.0` — pending final release approval.** The versions below group development milestones, not published tags. `main` now includes SQLite schema v15, 11 official optional modules, Room orchestration, Room MCP, Automation and Mesh AEAD v2.
 
 ### Added
 
 - **v0.6.1 — Decisions and review.** One “Waiting for your decision” inbox for adapter questions, approvals and external MCP approvals. Single-chat Second Look reviews a completed reply with an optional diff. A three-part digest summarizes task status. The local `made` API lists explicitly allowlisted outputs.
 - **v0.7.0 — Desktop and mobile.** Commander gains `@file` suggestions, slash templates, bring-your-own speech transcription (BYO STT) and a lazy local ConPTY/PTY terminal. The PWA supports opt-in RFC 8291 Web Push. Linux menu entries and macOS launcher scripts complement the Windows installers. New optional modules: `quota-panel` and `bot-bridge`.
-- **v0.8.0 — Multi-agent rooms and automation.** Room seats have permission tiers and an unattended turn limit. Integration covers a separate `git worktree` per seat, `divide` for work and review, `independent` for blind collection and synthesis, five Room MCP tools, and `interval` (≥ 60s) or webhook triggers.
-- **v0.9.0 — Room visibility and optional integrations.** An SVG map shows seat interactions. Chronicle groups milestones into 5m windows and folds groups older than 30m. `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the target catalog to 11 official optional modules.
+- **v0.8.0 — Multi-agent rooms and automation.** Rooms support `divide` for work and review, `independent` for blind collection and synthesis, five Room MCP tools, seat permission tiers and an unattended turn limit. Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Automations run on an `interval` (≥ 60s) or a webhook.
+- **v0.9.0 — Room visibility and optional integrations.** The SVG RoomMap shows seat interactions. Chronicle groups milestones into 5m windows and folds groups older than 30m. `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11 official optional modules.
 - **v1.0.0 preparation.** [Bilingual promotional storyboard](media/promo-v1/storyboard.md), [community adapter live-test form](.github/ISSUE_TEMPLATE/adapter-live-test.yml), refreshed [English](README.md) and [Simplified Chinese](README.zh-CN.md) guides, and [architecture notes](docs/architecture.md). No rendered video is bundled.
 
 ### Changed
 
 - **v0.6.1–v0.7.0.** CLI discovery distinguishes missing tools, timeouts and nonzero exits. Windows firewall checks are read-only; WSL discovery skips stopped distributions. Drag-and-drop uploads and image paste were already built into `CommanderView`.
-- **SQLite migration path to v15.** Versions refer to the local Hub schema, not product releases. v14 and v15 follow the v13 baseline at integration.
+- **SQLite migrations through v15.** The Hub now migrates its local database to schema v15. These schema versions are independent of product releases.
 
   | Schema | Persistent state |
   | --- | --- |
@@ -32,7 +32,7 @@
 ### Security
 
 - **Approvals and files.** A timeout never grants permission. Filtered requests cannot be accepted or answered. Downloads recheck `made` fingerprints. Handoff `patch_sha256` is an integrity check, not proof of origin. SSH pins the interpreter and restricts archive rollback.
-- **Room and Automation integration.** Only the local loopback owner can grant `full_access` on the embedded node. Room MCP limits questions and rejects multi-hop wait cycles. Webhooks require `custom_v2` or `github` HMAC-SHA256 verification; tunnel access is off by default. Local `SOUL.md` / `MEMORY.md` injection is opt-in, redacted and limited to 16 KiB combined. Automation never pushes or merges automatically.
+- **Room and Automation safeguards.** Only the local loopback owner can grant `full_access` on the embedded node. Room MCP limits questions and rejects multi-hop wait cycles. Webhooks require `custom_v2` or `github` HMAC-SHA256 verification; tunnel access is off by default. Local `SOUL.md` / `MEMORY.md` injection is opt-in, redacted and limited to 16 KiB combined. Automation never pushes or merges automatically.
 - **Optional crypto.** `hyperade[crypto]` (`cryptography>=42,<45`) enables Web Push and, with Mesh AEAD v2, RFC 8439 ChaCha20-Poly1305 body encryption. **Upgrade Node first, then Hub** in mixed deployments. Older nodes may reject `/handshake/v2` with a status other than `404` or `405` and block negotiation. LAN or `require_encryption=true` never permits silent fallback.
 
 ### Known Deferred
