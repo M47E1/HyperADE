@@ -27,6 +27,7 @@ from hyperade_protocol.extensions import extension_query
 from hyperade_state_store import rooms
 from hyperade_state_store.artifacts import strip_artifacts
 
+from .inbox_service import valid_turn_evidence
 from .local import EmbeddedNode, object_body
 from .remote import JSON, JSON_LIMIT, missing_session_message, reply
 
@@ -308,6 +309,7 @@ class _Turn:
     decisions: dict = field(default_factory=dict)
     filtered_prompts: set[str] = field(default_factory=set, repr=False)
     prompt_overflow: bool = False
+    alias_overflow: bool = False
     task_thread_id: str | None = None
     receipt: dict | None = None
     node: object = None
@@ -332,6 +334,8 @@ class _Turn:
         return self.seat["node_id"], self.seat["adapter_id"]
 
     def remember(self, thread_id):
+        if self.alias_overflow and self.seat["thread_id"] is not None and thread_id != self.seat["thread_id"]:
+            self.prompt_overflow = True
         self.aliases.add(thread_id)
         if self.collection:
             self.collection.threads.add((*self.origin, thread_id))
@@ -351,14 +355,12 @@ class _Turn:
         seq, instance = receipt.get("turn_seq"), receipt.get("node_instance_id")
         matched = False
         for data in sources:
-            if "turn_id" in data and "turnId" in data and data["turn_id"] != data["turnId"]:
+            if not valid_turn_evidence(data, self.turn_count):
                 return False
             tid = data.get("turn_id") or data.get("turnId")
-            # Inbox epoch tracks the task's turn count, not the room or seat epoch.
-            if (tid and tid != receipt["turn_id"]
+            if (tid is not None and tid != receipt["turn_id"]
                     or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
-                    or data.get("node_instance_id", instance) != instance
-                    or self.turn_count and data.get("epoch", self.turn_count) != self.turn_count
+                    or data.get("node_instance_id") is not None and data["node_instance_id"] != instance
                     or not self.matches_scope(data)):
                 return False
             if tid or (instance and data.get("node_instance_id") == instance
@@ -1574,6 +1576,9 @@ class RoomRunner:
                 and turn.request_id in self._isolated and (*turn.origin, turn.generation) == scope)
 
     def defer_prompt(self, key, generation, req_id, callback, filtered, *sources, db, run, require_identity=True):
+        # Malformed evidence must not consume a slot or trip the overflow fence.
+        if not all(valid_turn_evidence(data) for data in sources):
+            return
         bucket = (*key[:2], generation, key[2], req_id)
         candidates = self._early_prompts.get(bucket, {})
         # Keep outer and nested evidence distinct; a stale snapshot cannot overwrite a valid one.
@@ -1584,11 +1589,19 @@ class RoomRunner:
             callback, blocked, sources, require_identity = candidates[proof]
             filtered = blocked or filtered  # Only identical evidence can merge before confirmation.
         elif len(candidates) >= 8 or (not candidates and len(self._early_prompts) >= 256):
-            if filtered:
-                # Fence every possible claimant, not unrelated threads sharing the adapter.
+            if not filtered:
+                return
+            mapped = False
+            for turn in self._live_starts(bucket[:3]):
+                record = self._isolated[turn.request_id]
+                if record.covers(db, key, turn.request_id, run):
+                    turn.prompt_overflow = True
+                    mapped |= record.thread_id is not None
+            if not mapped:
+                # Only new starts covered this ID. A resumed thread may claim it on a later rename.
                 for turn in self._live_starts(bucket[:3]):
-                    if self._isolated[turn.request_id].covers(db, key, turn.request_id, run):
-                        turn.prompt_overflow = True
+                    if turn.seat["thread_id"] is not None:
+                        turn.alias_overflow = True
             return
         candidates[proof] = callback, filtered, sources, require_identity
         self._early_prompts[bucket] = candidates
@@ -1654,7 +1667,8 @@ class RoomRunner:
                 or event.get("node_generation", turn.generation) != turn.generation
                 or not turn.matches_scope(payload)):
             return False
-        if (payload.get("node_instance_id") and payload["node_instance_id"] != turn.receipt.get("node_instance_id")
+        instance = payload.get("node_instance_id")
+        if (instance is not None and instance != turn.receipt.get("node_instance_id")
                 or event["type"] in _END and payload.get("request_id", turn.request_id) != turn.request_id):
             return False
         ids = [tid for tid in (event.get("thread_id"), payload.get("initial_thread_id"))

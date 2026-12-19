@@ -809,6 +809,21 @@ class RoomRunnerTests(unittest.TestCase):
         self.app.answer_approval.assert_called_once_with("codex", self.calls[-1][1]["thread_id"], "Valid", "accept")
 
     def test_conflicting_early_evidence_cannot_filter_or_displace_a_valid_prompt(self):
+        def conflicts(receipt):
+            return (dict(epoch=2), dict(turn_count=2), dict(turn_count=True),
+                    dict(room_epoch=2), dict(seat_epoch=2), dict(node_generation="old"),
+                    dict(turn_id=receipt["turn_id"], turnId="other"))
+
+        self._check_early_conflicts(conflicts)
+
+    def test_wrong_typed_early_evidence_cannot_filter_a_valid_prompt(self):
+        def conflicts(_receipt):
+            return (dict(epoch=True), dict(epoch=1.0), dict(turn_id=False), dict(turnId=0),
+                    dict(turn_id=123), dict(node_instance_id=False), dict(node_generation=0))
+
+        self._check_early_conflicts(conflicts, epoch=1, turn_id=None, node_generation="")
+
+    def _check_early_conflicts(self, conflicts, **valid):
         self.app.answer_approval.return_value = {"ok": True}
         for stale_first in (False, True):
             with self.subTest(stale_first=stale_first):
@@ -818,12 +833,9 @@ class RoomRunnerTests(unittest.TestCase):
                 def early(*args):
                     receipt = self.start(*args)
                     tid = receipt["thread_id"]
-                    conflicts = (dict(epoch=2), dict(turn_count=2), dict(turn_count=True),
-                                 dict(room_epoch=2), dict(seat_epoch=2), dict(node_generation="old"),
-                                 dict(turn_id=receipt["turn_id"], turnId="other"))
                     entries = [dict(request_id="same", title="Stale", filtered=True, **fields)
-                               for fields in conflicts]
-                    entries.insert(len(entries) if stale_first else 0, dict(request_id="same", title="Valid"))
+                               for fields in conflicts(receipt)]
+                    entries.insert(len(entries) if stale_first else 0, dict(request_id="same", title="Valid", **valid))
                     for entry in entries:
                         detail = dict(receipt, id=tid, messages=[], pending_approvals=[entry])
                         self.app.get_thread.side_effect = lambda *_, d=detail: d
@@ -838,6 +850,21 @@ class RoomRunnerTests(unittest.TestCase):
                 tid = self.calls[-1][1]["thread_id"]
                 self.app.answer_approval.assert_called_once_with("codex", tid, "same", "accept")
             self.api("POST", self.path + "/pause", {})
+
+    def test_confirmed_approval_rejects_malformed_identity_fields(self):
+        self.room(READER)
+        self.send()
+        receipt = self.calls[-1][1]
+        tid = receipt["thread_id"]
+        bad = (dict(epoch=True), dict(epoch=False), dict(epoch=1.0), dict(epoch="1"),
+               dict(turn_id=False), dict(turnId=0), dict(turn_id=""), dict(turn_id=receipt["turn_id"], turnId="other"),
+               dict(node_instance_id=0), dict(node_generation=False))
+        entries = [dict(request_id=str(i), title="Invalid", **fields) for i, fields in enumerate(bad)]
+        entries.append(dict(request_id="ok", title="Valid", turn_id=None, turnId=receipt["turn_id"], epoch=1))
+        self.app.get_thread.side_effect = lambda *_: dict(receipt, id=tid, messages=[], pending_approvals=entries)
+        self.api("GET", "/api/nodes/local/agents/codex/threads/" + tid)
+        item, = self.hub.list_inbox({})["items"]
+        self.assertEqual((item["source"], item["title"], item["filtered"]), ("room", "Valid", False))
 
     def test_concurrent_starts_claim_filtered_prompt_by_confirmed_thread(self):
         self.room(READER, SECOND)
@@ -969,12 +996,24 @@ class RoomRunnerTests(unittest.TestCase):
         self.assertFalse(item["filtered"])  # A later dispatch does not inherit the overflow fence.
 
     def test_early_filter_overflow_only_fences_possible_concurrent_claimants(self):
+        self._check_overflow_claimants()
+
+    def test_unmapped_overflow_follows_alias_before_and_after_receipt(self):
+        for rename in ("before_receipt", "after_receipt"):
+            self._check_overflow_claimants(rename)
+
+    def test_mapped_overflow_does_not_fence_a_renamed_peer(self):
+        self._check_overflow_claimants(rename_peer=True)
+        self._check_overflow_claimants("before_overflow", rename_peer=True)
+
+    def _check_overflow_claimants(self, rename=None, *, rename_peer=False):
         prompt = dict(request_id="late", title="ExitPlanMode", summary="Review")
         self.app.answer_approval.return_value = {"ok": True}
         for limit in (256, 8):
-            with self.subTest(limit=limit):
+            with self.subTest(limit=limit, rename=rename, rename_peer=rename_peer):
                 seats = self.room(READER, SECOND, THIRD)
-                a, b = f"a-{limit}", f"b-{limit}"
+                a, b = f"a-{limit}-{rename}", f"b-{limit}-{rename}"
+                x, y = "native-" + a, "native-" + b
                 # Only the seats know these IDs. The third, new start cannot yet rule out A.
                 with self.hub.store.transaction() as db:
                     for seat, tid in zip(seats, (a, b)):
@@ -985,8 +1024,13 @@ class RoomRunnerTests(unittest.TestCase):
                     receipt = self.start(adapter, payload)
                     ready.wait()
                     if receipt["thread_id"] == a:
-                        self._fill_early_prompts(receipt, limit)
-                        self.publish((payload, receipt), "turn.approval_required", filtered=True, **prompt)
+                        candidate = dict(receipt, thread_id=x) if rename else receipt
+                        self._fill_early_prompts(candidate, limit)
+                        if rename == "before_overflow":
+                            self.publish((payload, candidate), "thread.updated", initial_thread_id=a)
+                        self.publish((payload, candidate), "turn.approval_required", filtered=True, **prompt)
+                        if rename == "before_receipt":
+                            self.publish((payload, candidate), "thread.updated", initial_thread_id=a)
                     ready.wait()
                     return receipt
 
@@ -994,15 +1038,26 @@ class RoomRunnerTests(unittest.TestCase):
                 self.app.start_turn.side_effect = concurrent
                 self.send(" ".join("@" + seat["nickname"] for seat in seats))
                 c = self.call_for(seats[2])[1]["thread_id"]
+                if rename == "after_receipt":
+                    native = dict(self.call_for(seats[0])[1], thread_id=x)
+                    self.publish(({}, native), "thread.updated", initial_thread_id=a)
                 for call in self.calls[-3:]:
+                    if rename_peer and call[1]["thread_id"] == b:
+                        call = call[0], dict(call[1], thread_id=y)
+                        self.publish(call, "thread.updated", initial_thread_id=b)
+                    # The unmarked copy can use the original ID even if the denial arrived on its alias.
                     self.publish(call, "turn.approval_required", **prompt)
                 items = self.hub.list_inbox({})["items"]
                 self.assertCountEqual([(i["thread_id"], i["filtered"]) for i in items],
                                       [(a, True), (b, False), (c, True)])
                 for item in items:
-                    self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"},
-                             200 if item["thread_id"] == b else 403)
-                self.app.answer_approval.assert_called_once_with("codex", b, "late", "accept")
+                    self.assertEqual(item["source"], "room")
+                    result = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"},
+                                      200 if item["thread_id"] == b else 403)
+                    if item["thread_id"] != b:
+                        self.assertEqual(item["summary"], "[redacted]")
+                        self.assertEqual(result["error"], "filtered_decision_blocked")
+                self.app.answer_approval.assert_called_once_with("codex", y if rename_peer else b, "late", "accept")
             self.api("POST", self.path + "/pause", {})
 
     def test_approval_after_native_rename_uses_live_thread_for_dispatch_and_projection(self):

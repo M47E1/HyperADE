@@ -149,18 +149,34 @@ def _task_run(db, key, generation):
     ).fetchone()
 
 
+def valid_turn_evidence(payload, turn_count=None):
+    """Validate optional wire fields before coalescing IDs or merging approval filters."""
+    epoch = payload.get("epoch")  # Inbox epoch is the task's turn count, not a room or seat epoch.
+    if epoch is not None and (type(epoch) is not int or turn_count and epoch != turn_count):
+        return False
+    tid, native = payload.get("turn_id"), payload.get("turnId")
+    for value in (tid, native, payload.get("node_instance_id")):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            return False
+    if tid is not None and native is not None and tid != native:
+        return False
+    generation = payload.get("node_generation")
+    return generation is None or isinstance(generation, str)  # The local generation is "".
+
+
 def _matches_run(run, payload):
+    if not valid_turn_evidence(payload, run["turn_count"] if run is not None else None):
+        return False
     if run is None:
         return True
     turn = payload.get("turn_id") or payload.get("turnId")
     instance = payload.get("node_instance_id")
     seq = payload.get("turn_seq", run["turn_seq"])
     return not (
-        (turn and run["turn_id"] and turn != run["turn_id"])
-        or (instance and run["node_instance_id"] and instance != run["node_instance_id"])
+        (turn is not None and run["turn_id"] and turn != run["turn_id"])
+        or (instance is not None and run["node_instance_id"] and instance != run["node_instance_id"])
         # Native steer advances the node sequence without starting a new turn.
         or type(seq) is not int or seq < run["turn_seq"]
-        or (run["turn_count"] and payload.get("epoch", run["turn_count"]) != run["turn_count"])
     )
 
 
