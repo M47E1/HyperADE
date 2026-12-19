@@ -61,8 +61,8 @@ def local_executable_path(raw):
         return None
 
 
-def plain_executable(raw, *, allow_links=False, rejected=None):
-    """Keep the original launcher path after checking every component, including opt-in POSIX link hops."""
+def plain_executable(raw, *, allow_links=False, resolve_target=False, rejected=None):
+    """Check every component and optionally return the validated POSIX link target."""
     def unsafe():
         if rejected is not None:
             rejected.add("unsafe_permissions")
@@ -103,7 +103,9 @@ def plain_executable(raw, *, allow_links=False, rejected=None):
             target = target.parent if part == ".." else target / part
         if follow and local_executable_path(target) is None:
             return unsafe()
-        return str(path) if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) else unsafe()
+        if not stat.S_ISREG(info.st_mode) or not os.access(target, os.X_OK):
+            return unsafe()
+        return str(target if follow and resolve_target else path)
     except PermissionError:
         return unsafe()
     except OSError:
@@ -113,7 +115,9 @@ def plain_executable(raw, *, allow_links=False, rejected=None):
 def launch_executable(cached, explicit):
     """Revalidate a saved override at use time, without falling back to PATH."""
     if cached and explicit is not None:
-        return plain_executable(cached, allow_links=(os.name != "nt"))
+        # A rescan may have followed a link that replaced the saved file.
+        approved = plain_executable(explicit)
+        return approved if approved == str(cached) else None
     return cached
 
 
@@ -155,7 +159,8 @@ def cli_fallbacks(name, *, rejected=None):
 def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=(), rejected=None):
     """Resolve as usual; diagnostics may collect rejection codes, never candidate paths."""
     if explicit is not None:
-        return plain_executable(explicit, allow_links=(os.name != "nt"), rejected=rejected)
+        posix = os.name != "nt"
+        return plain_executable(explicit, allow_links=posix, resolve_target=posix, rejected=rejected)
     if os.name != "nt":
         for entry in os.get_exec_path():
             if not os.path.isabs(entry):

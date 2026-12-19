@@ -207,19 +207,8 @@ class _InstanceLock(ExitStack):
             raise PermissionError("Hub data directory changed")
 
     def anchored_dir(self):
-        # Windows holds the entire chain and marker without FILE_SHARE_DELETE.
-        if os.name == "nt":
-            return self.path.parent
-        for root in ("/proc/self/fd", "/dev/fd"):
-            alias = Path(root) / str(self.parent)
-            try:
-                info = os.stat(f"{alias}/.")  # Must support child lookup, not just stat(fd).
-            except OSError:
-                continue
-            if (info.st_dev, info.st_ino) == self.identity:
-                return alias
-        # StateStore runs recovery in its constructor; a post-open check is too late.
-        raise PermissionError("Hub requires a usable directory fd anchor (/proc/self/fd or /dev/fd)")
+        self.verify_dir(self.path.parent)
+        return self.path.parent
 
     def file_stat(self, name, *, reserve=False):
         """Remember even a new file's identity before a path-based opener runs."""

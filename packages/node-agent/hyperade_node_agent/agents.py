@@ -5,7 +5,7 @@ from threading import Lock, Thread
 from time import monotonic
 
 from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
-from hyperade_adapter_base.discovery import local_executable_path, plain_executable
+from hyperade_adapter_base.discovery import find_cli, local_executable_path, plain_executable
 from hyperade_adapter_base.probe import (
     ERROR, MISSING, PROBE_ERRORS, acquire_probe_lock, missing, probe_cancelled, probe_error, receipt, stop_probe_on,
 )
@@ -185,7 +185,7 @@ class AgentManagement:
 
     def set_adapter_path(self, adapter_id, path):
         if adapter_id not in _PROFILES or (path is not None and
-           (not isinstance(path, str) or len(path) > 4096 or not (path := plain_executable(path)))):
+           (not isinstance(path, str) or len(path) > 4096 or not (path := find_cli(adapter_id, explicit=path)))):
             raise AdapterError(400, "unsafe_executable", "请选择普通本地可执行文件的绝对路径")
         with self._probe_lock_for(adapter_id):
             with self._discovery_lock:

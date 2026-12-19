@@ -144,7 +144,7 @@ class DiscoveryTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX executable permissions and links")
     def test_posix_links_validate_the_final_target(self):
         with TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             exe = root / "tool"
             exe.touch()
             exe.chmod(0o700)
@@ -153,14 +153,16 @@ class DiscoveryTests(unittest.TestCase):
             link = root / "link"
             link.symlink_to(first.name)
             self.assertEqual(plain_executable(link, allow_links=True), str(link))
-            self.assertEqual(find_cli("tool", link), str(link))
-            self.assertEqual(launch_executable(str(link), str(link)), str(link))
+            self.assertEqual(find_cli("tool", link), str(exe))
+            self.assertEqual(launch_executable(str(exe), str(exe)), str(exe))
+            self.assertIsNone(launch_executable(str(link), str(link)))
             with patch.dict(os.environ, PATH=str(root / "empty")):
                 self.assertEqual(find_cli("tool", fallback_paths=[link]), str(link))
             with patch.dict(os.environ, PATH=str(root)):
                 self.assertEqual(find_cli(link.name), str(link))
             root.chmod(0o777)
             self.assertIsNone(plain_executable(link, allow_links=True))
+            self.assertIsNone(find_cli("tool", link))
             root.chmod(0o1777)
             self.assertEqual(plain_executable(link, allow_links=True), str(link))
             for mode in (0o777, 0o600):
@@ -212,12 +214,15 @@ class PosixLinkTests(unittest.TestCase):
         with patch.object(discovery, "Path", PosixPath), patch.object(discovery, "os", posix):
             self.assertIsNone(plain_executable(link))
             rejected = set()
-            expected = link if accepted else None
+            expected = target if accepted else None
             self.assertEqual(find_cli("tool", link, rejected=rejected), expected)
             self.assertEqual(rejected, set() if accepted or missing else {"unsafe_permissions"})
-            self.assertEqual(launch_executable(link, link), expected)
+            self.assertIsNone(launch_executable(link, link))
+            if accepted:
+                self.assertEqual(launch_executable(target, target), target)
+                self.assertIsNone(launch_executable(target, link))
 
-    def test_explicit_homebrew_and_local_links_preserve_launcher_path(self):
+    def test_explicit_homebrew_and_local_links_return_regular_target(self):
         self.check_link(accepted=True)
         self.check_link(accepted=True, link="/usr/local/bin/claude", target="/usr/local/lib/claude/cli")
 

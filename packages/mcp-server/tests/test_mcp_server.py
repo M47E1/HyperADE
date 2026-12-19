@@ -136,10 +136,16 @@ class CliAndStdioTests(unittest.TestCase):
         self.assertEqual(json.loads(result["content"][0]["text"]), result["structuredContent"])
         hub.request_json.assert_called_once_with("GET", "/api/tasks")
 
+    def _stdio_by_id(self, hub, raw, *ids):
+        rows = stdio(hub, raw)
+        self.assertCountEqual([row["id"] for row in rows], ids)
+        # Tool replies can trail synchronous frames. Keep both null-ID errors.
+        return sorted(rows, key=lambda row: ids.index(row["id"]))
+
     def test_protocol_errors_do_not_corrupt_following_frames(self):
         raw = (b"\n{\n" + frame("ping", False) + frame("unknown", 2)
                + frame("tools/call", 3, name="hyperade_list_tasks", arguments=[]) + frame("ping", "ok"))
-        *errors, ping = stdio(Mock(), raw)
+        *errors, ping = self._stdio_by_id(Mock(), raw, None, None, 2, 3, "ok")
         self.assertEqual([(r["id"], r["error"]["code"]) for r in errors],
                          [(None, -32700), (None, -32600), (2, -32601), (3, -32602)])
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": "ok", "result": {}})
@@ -150,9 +156,9 @@ class CliAndStdioTests(unittest.TestCase):
         ping = sized(frame("ping", 0), MIB)
         too_big = sized(tool("list_tasks", 1), MIB + 1)
         apply = sized(tool("apply_handoff", 2, **target("x" * (16 * MIB))), 17 * MIB)
-        ok, rejected, accepted = stdio(hub, ping + too_big + apply)
+        ok, rejected, accepted = self._stdio_by_id(hub, ping + too_big + apply, 0, 1, 2)
         self.assertEqual(ok["result"], {})
-        self.assertEqual((rejected["id"], rejected["error"]["code"]), (1, -32600))
+        self.assertEqual(rejected["error"]["code"], -32600)
         self.assertEqual(accepted["result"]["structuredContent"], {"ok": True})
         hub.request_json.assert_called_once()
         self.assertEqual(len(hub.request_json.call_args.kwargs["body"]["patch"]), 16 * MIB)
@@ -174,9 +180,9 @@ class CliAndStdioTests(unittest.TestCase):
         exact_crlf = exact_lf[:-1] + b"\r\n"
         self.assertEqual(len(exact_crlf), 17 * MIB + 2)
         over_crlf = sized(tool("apply_handoff", 2, **target("diff")), 17 * MIB + 1)[:-1] + b"\r\n"
-        ok, err, ping = stdio(hub, exact_crlf + over_crlf + frame("ping", 3))
-        self.assertEqual((ok["id"], ok["result"]["structuredContent"]), (1, {"ok": True}))
-        self.assertEqual((err["id"], err["error"]["code"]), (None, -32600))
+        ok, err, ping = self._stdio_by_id(hub, exact_crlf + over_crlf + frame("ping", 3), 1, None, 3)
+        self.assertEqual(ok["result"]["structuredContent"], {"ok": True})
+        self.assertEqual(err["error"]["code"], -32600)
         self.assertEqual(ping, {"jsonrpc": "2.0", "id": 3, "result": {}})
 
     def test_stdio_17th_call_rejected_without_blocking_cancel_or_eof(self):

@@ -1246,6 +1246,20 @@ class InstallAndCliTests(_TempCase):
         self.assertFalse(managed.exists() and any(managed.iterdir()))
         self.assertFalse((self.data / "extensions-staging").exists())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX directory modes")
+    def test_install_creates_private_data_dir_but_never_repairs_existing_permissions(self):
+        archive = _make_zip(_sample_files("demo-ext"))
+        fetch = self._fetcher(_catalog_bytes(archive), archive)
+        fresh = self.root / "fresh"
+        install_extension("demo-ext", data_dir=fresh, fetch=fetch, notify_hub=False)
+        self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
+        self.data.chmod(0o755)
+        with self.assertRaises(ExtCliError) as ctx:
+            install_extension("demo-ext", data_dir=self.data, fetch=fetch, notify_hub=False)
+        self.assertEqual(ctx.exception.code, "state_write_failed")
+        self.assertFalse(ExtensionStateStore(self.data).path.exists())
+        self.assertEqual(stat.S_IMODE(self.data.stat().st_mode), 0o755)
+
     def test_install_error_paths_leave_no_files(self):
         archive = _make_zip(_sample_files("demo-ext"))
         # SHA-256 mismatch.
@@ -1615,7 +1629,8 @@ class InstallAndCliTests(_TempCase):
 
         # CLI init rejects mismatched managed dir name, clears stale trust before creating files, and obeys lock failure.
         data_init = self.root / "hub-init"
-        (data_init / "extensions").mkdir(parents=True)
+        data_init.mkdir(mode=0o700)
+        (data_init / "extensions").mkdir()
         init_store = ExtensionStateStore(data_init)
         stale = {"existing": {"enabled": True, "trusted_sha256": "e" * 64}}
         write_private(init_store.path, encode_json(stale))
@@ -2403,9 +2418,10 @@ class RemediationRegressionTests(_TempCase):
 
     def test_protected_root_redirected_to_extensions_blocks_install_and_remove(self):
         data = self.root / "hub-redir"
+        data.mkdir(mode=0o700)
         managed = data / "extensions"
         existing = managed / "keep-ext"
-        managed.mkdir(parents=True)
+        managed.mkdir()
         init_extension("keep-ext", "api", existing)
         enable_extension("keep-ext", data, notify_hub=False)
         state_before = ExtensionStateStore(data).load()

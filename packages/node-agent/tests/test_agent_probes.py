@@ -1,4 +1,5 @@
 import json
+import os
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -265,6 +266,21 @@ class AgentProbeTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "adapter_busy")
             self.assertEqual([call.args for call in app._save_agents.call_args_list],
                              [({"dsh": str(candidate)}, []), ({}, [])])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI symlinks")
+    def test_save_symlink_persists_and_probes_regular_target(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            target, _ = cli(root, "approved", "ready")
+            link = root / "dsh"
+            link.symlink_to(target.name)
+            adapter = DshAdapter(cli_path=root / "missing", data_dir=root)
+            app = self.management_fixture([adapter])
+            app._agent_config = root / "agent-config.json"
+            self.assertEqual(app.set_adapter_path(adapter.id, str(link))["probe_status"], READY)
+            self.assertEqual(json.loads(app._agent_config.read_bytes())["adapter_paths"], {adapter.id: str(target)})
+            link.unlink()
+            self.assertEqual(app.probe_adapter(adapter.id)["probe_status"], READY)
 
     def test_saved_path_rejects_symlink_swap_before_probe_and_spawn(self):
         with TemporaryDirectory() as tmp:

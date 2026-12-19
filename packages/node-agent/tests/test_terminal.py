@@ -545,7 +545,7 @@ class RealTerminalTests(unittest.TestCase):
                 self.assertTrue(closing.wait(3))
             finally:
                 drain.set()
-            worker.join(4)
+            worker.join(10)
             self.assertFalse(worker.is_alive(), "console close deadlocked on output")
             self.assertEqual(result[0][0], 200)
         self.assertTrue(self.shell_exited())

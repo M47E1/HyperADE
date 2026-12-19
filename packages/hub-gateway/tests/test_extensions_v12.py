@@ -112,7 +112,7 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(extension_tree_sha256(root), expected)
             with directory_link(root / "link", root / "a"), self.assertRaises(OSError):
                 extension_tree_sha256(root)
-            os.link(root / "a.txt", Path(tmp) / "hardlink")
+            os.link(root / "a.TXT", Path(tmp) / "hardlink")
             with self.assertRaises(OSError):
                 extension_tree_sha256(root)
 

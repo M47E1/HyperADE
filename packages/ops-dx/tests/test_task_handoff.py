@@ -462,7 +462,7 @@ class TaskRelay(HubHTTP, unittest.TestCase):
         (self.src / self.name).write_bytes(b"before\n")
         self.git(self.src, "add", "--", self.name)
         self.git(self.src, "commit", "-m", "base")
-        shutil.copytree(self.src, self.dst)
+        shutil.copytree(self.src, self.dst, ignore=shutil.ignore_patterns("*.lock"))
         self.git(self.src, "remote", "add", "origin", ORIGIN.replace("https://", "https://alice:opaque@"))
         self.git(self.dst, "remote", "add", "origin", ORIGIN)
         (self.src / self.name).write_bytes("after é\n".encode())
@@ -473,7 +473,8 @@ class TaskRelay(HubHTTP, unittest.TestCase):
     def git(path, *args):
         env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *args],
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                               "-c", "maintenance.auto=false", *args],
                               cwd=path, env=env, check=True, capture_output=True, timeout=10).stdout
 
     def node(self, key, path):

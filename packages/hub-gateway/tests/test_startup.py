@@ -13,7 +13,6 @@ from contextlib import closing, nullcontext, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as cli
@@ -90,22 +89,22 @@ class InstanceTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         return rows
 
-    def test_live_start_without_fd_anchor_leaves_real_mcp_approval_untouched(self):
+    def test_live_start_with_unverified_directory_leaves_real_mcp_approval_untouched(self):
         before = self.seed_approval(self.data)
-        anchored_dir = fs._InstanceLock.anchored_dir
-        posix = SimpleNamespace(name="posix", stat=Mock(side_effect=FileNotFoundError()))
-
-        def no_alias(lock):
-            with patch.object(fs, "os", posix):
-                return anchored_dir(lock)
-
-        with (patch.object(fs._InstanceLock, "anchored_dir", no_alias),
+        with (patch.object(fs._InstanceLock, "verify_dir", side_effect=PermissionError("directory changed")),
               patch.object(gateway, "StateStore", wraps=gateway.StateStore) as opened,
-              self.assertRaisesRegex(PermissionError, "fd anchor")):
+              self.assertRaisesRegex(PermissionError, "directory changed")):
             gateway.Gateway(data_dir=self.data)
-        self.assertEqual(posix.stat.call_count, 2)
         opened.assert_not_called()
         self.assertEqual(pending_rows(self.data), before)
+
+    def test_store_path_remains_usable_after_close(self):
+        with closing(gateway.Gateway(data_dir=self.data, local_node=UnavailableNode())) as hub:
+            identity = hub.store.path.stat()
+        self.assertEqual(hub.store.path, self.data / "state.db")
+        self.assertTrue(os.path.samestat(identity, hub.store.path.stat()))
+        with closing(sqlite3.connect(hub.store.path)) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM decision_items").fetchone())
 
     def test_swap_after_reservation_cannot_cancel_real_mcp_approval(self):
         other = self.data.with_name("other")
@@ -128,18 +127,19 @@ class InstanceTests(unittest.TestCase):
             self.assertIsNone(hub.store)
             self.assertEqual(pending_rows(self.data), before)
 
-    @unittest.skipUnless(os.name == "posix", "native directory fd alias")
-    def test_swap_inside_real_constructor_opens_only_locked_directory(self):
+    @unittest.skipUnless(os.name == "posix", "rename an open database directory")
+    def test_swap_after_real_open_rejected_before_hub_recovery(self):
         other = self.data.with_name("other")
         before = self.seed_approval(other)
         constructor = gateway.StateStore
 
-        def swap_then_open(directory):
+        def open_then_swap(directory):
+            store = constructor(directory)
             self.data.rename(self.data.with_name("original"))
             other.rename(self.data)
-            return constructor(directory)
+            return store
 
-        with (patch.object(gateway, "StateStore", side_effect=swap_then_open),
+        with (patch.object(gateway, "StateStore", side_effect=open_then_swap),
               self.assertRaisesRegex(PermissionError, "directory changed")):
             gateway.Gateway(data_dir=self.data)
         self.assertEqual(pending_rows(self.data), before)
