@@ -424,12 +424,14 @@ class Gateway(SetupOnboarding):
             self._load_mesh_generations()
         with self.store.transaction() as db:
             inbox.cancel_stale_mcp(db)
+            cancelled_room = inbox.cancel_stale_room(db)
             inbox.mark_stale_resolving(db, reason="hub_restarted")
             pending = tasks.pending(db)
             latest = db.execute("""SELECT max(version) FROM (
                 SELECT max(read_version, metadata_version) AS version FROM search_threads
                 UNION ALL SELECT read_version FROM search_workspaces)""").fetchone()[0]
             self._search_version = max(self._search_version, latest or 0)
+        inbox_service.discard_decision_handlers(self, cancelled_room)
         if self.local is None:
             self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
         if isinstance(self.local, EmbeddedNode):
@@ -502,10 +504,12 @@ class Gateway(SetupOnboarding):
                         tasks.revoke_node(db, node_id, old_gen, include_legacy=not ssh_owned)
                     if not ssh_owned:
                         events.purge_node(db, node_id)
+                        cancelled_room = rooms.revoke_node(db, node_id)
                         inbox.cancel_node(db, node_id)
                     db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
                 self._mesh_generations.pop(node_id, None)
                 if not ssh_owned:
+                    inbox_service.discard_decision_handlers(self, cancelled_room)
                     self.log.purge_node(node_id)
                     self._removed_mesh_nodes.add(node_id)
                     search.update(self.store, search.purge_nodes, {node_id})
@@ -593,7 +597,7 @@ class Gateway(SetupOnboarding):
                 if node_id not in self._pending_reverse_revokes:
                     self._pending_mesh_cleanup.discard(node_id)
             return
-        cancelled_inbox = 0
+        cancelled_inbox, cancelled_room = 0, []
         with self.store.transaction() as db:
             for node_id in node_ids:
                 old_gen = self._mesh_generations.get(node_id) or ""
@@ -603,8 +607,10 @@ class Gateway(SetupOnboarding):
                         old_gen = row[0]
                 tasks.revoke_node(db, node_id, old_gen)
                 events.purge_node(db, node_id)
+                cancelled_room.extend(rooms.revoke_node(db, node_id))
                 cancelled_inbox += inbox.cancel_node(db, node_id)
                 db.execute("DELETE FROM node_generations WHERE node_id=?", (node_id,))
+        inbox_service.discard_decision_handlers(self, cancelled_room)
         for node_id in node_ids:
             self.log.purge_node(node_id)
             self._mesh_generations.pop(node_id, None)
@@ -614,7 +620,7 @@ class Gateway(SetupOnboarding):
         search.update(self.store, search.purge_nodes, set(node_ids))
         if reset_cursor:
             self.log.reset(self.store)
-        if cancelled_inbox:
+        if cancelled_inbox or cancelled_room:
             inbox_service.broadcast_inbox_updated(self)
 
     def _publish(self, event, *, demo):
@@ -764,39 +770,64 @@ class Gateway(SetupOnboarding):
                         and self._node(node_id, False) is self.local)
             return {"is_local_embedded": embedded, "is_loopback_owner": owner_on_loopback is True}
 
-    def request_room_tool_decision(self, room_id, seat_id, tool_name, *, handler=None, **request):
+    def request_room_tool_decision(self, room_id, seat_id, tool_name, *, expected_room_epoch, expected_seat_epoch,
+                                   handler=None, **request):
         """Room coordinator gate, before any automatic tier policy. Only human settlement runs the handler."""
+        epochs = dict(expected_room_epoch=expected_room_epoch, expected_seat_epoch=expected_seat_epoch)
+
+        def guarded(item, decision, reason, answer, *, owner_on_loopback=False):
+            with self.lock, self.store.transaction() as db:
+                seat = rooms.get_seat(db, room_id, seat_id)
+                context = self.room_permission_context(seat["node_id"], owner_on_loopback=owner_on_loopback)
+                rooms.assert_seat_dispatch_allowed(db, room_id, seat_id, **epochs, **context)
+                current = inbox.get_item(db, item["id"])
+                if current is None or current["status"] != "resolving":
+                    raise rooms.StaleEpoch()
+            return handler(item, decision, reason, answer)
+
         with self.write_scope(), self.lock:
-            with self.store.transaction() as db:
-                item, created = rooms.record_tool_decision(db, room_id, seat_id, tool_name,
-                                                           extra_redact=redact, **request)
-            if handler is not None and item["status"] == "pending":
-                with self._decision_handlers_lock:
-                    self._decision_handlers.setdefault(item["id"], handler)
+            # A claimant must not see a committed item before its callback is installed.
+            with self._decision_handlers_lock:
+                with self.store.transaction() as db:
+                    item, created = rooms.record_tool_decision(db, room_id, seat_id, tool_name,
+                                                               extra_redact=redact, **epochs, **request)
+                if handler is not None and item["status"] == "pending":
+                    self._decision_handlers.setdefault(item["id"], guarded)
             if created:
                 inbox_service.broadcast_inbox_updated(self)
             return item
+
+    @contextmanager
+    def _room_transaction(self):
+        """Under the Hub write scope and lock, invalidate callbacks only after the Room change commits."""
+        cancelled = []
+        with self.store.transaction() as db:
+            yield db, cancelled
+        if cancelled:
+            inbox_service.discard_decision_handlers(self, cancelled)
+            inbox_service.broadcast_inbox_updated(self)
 
     def reserve_unassisted_turn(self, room_id, *, expected_room_epoch, seat_id=None, expected_seat_epoch=None,
                                 owner_on_loopback=False):
         """Pass the seat and its epoch for dispatch: authenticate the live binding before charging the room."""
         with self.write_scope(), self.lock:
-            with self.store.transaction() as db:
+            with self._room_transaction() as (db, cancelled):
                 if seat_id is not None:
                     seat = rooms.get_seat(db, room_id, seat_id)
                     context = self.room_permission_context(seat["node_id"], owner_on_loopback=owner_on_loopback)
                     rooms.assert_seat_dispatch_allowed(db, room_id, seat_id, expected_room_epoch=expected_room_epoch,
                                                        expected_seat_epoch=expected_seat_epoch, **context)
-                result = rooms.reserve_unassisted_turn(db, room_id, expected_room_epoch=expected_room_epoch)
+                result = rooms.reserve_unassisted_turn(db, room_id, expected_room_epoch=expected_room_epoch,
+                                                       cancelled_decision_ids=cancelled)
             if result["paused_now"]:
                 self._publish_room_event(result["event"])
             return result
 
     def stop_seat(self, room_id, seat_id, *, pause_room=True, expected_room_epoch=None):
         with self.write_scope(), self.lock:
-            with self.store.transaction() as db:
+            with self._room_transaction() as (db, cancelled):
                 result = rooms.stop_seat(db, room_id, seat_id, pause_room=pause_room,
-                                         expected_room_epoch=expected_room_epoch)
+                                         expected_room_epoch=expected_room_epoch, cancelled_decision_ids=cancelled)
             for event in result["events"]:
                 self._publish_room_event(event)
             return result
@@ -1750,12 +1781,13 @@ class Gateway(SetupOnboarding):
                     self._handoff_origins.clear()
                     if enabled:
                         self.approvals.set_paused(True)
-                        with self._decision_handlers_lock:
-                            self._decision_handlers.clear()
                         if self.store is not None:
                             with suppress(sqlite3.Error):
                                 with self.store.transaction() as db:
                                     inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
+                                    inbox.cancel_stale_room(db, reason="demo_mode_enabled")
+                        with self._decision_handlers_lock:
+                            self._decision_handlers.clear()
                     with self._mode_cv:
                         self.demo_mode = enabled
                         self._mode_epoch += 1

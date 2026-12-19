@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
+from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -109,6 +111,21 @@ class RoomGuards(unittest.TestCase):
             self.assert_local_only(rooms.assert_seat_dispatch_allowed, db, ROOM, full["id"],
                                    expected_room_epoch=resumed["epoch"], expected_seat_epoch=1)
 
+    def test_full_access_need_to_doing_requires_fresh_proof_not_result_writes(self):
+        with self.store.transaction() as db:
+            rooms.seat_set_permission(db, ROOM, self.sid, "full_access", **OWNER)
+            tid = rooms.create_task(db, ROOM, title="Work")["id"]
+            task = rooms.claim_task(db, ROOM, tid, self.sid, **EPOCHS, **OWNER)
+            guards = dict(seat_id=self.sid, **EPOCHS)
+            need = rooms.update_task(db, ROOM, tid, status="need", expected_task_epoch=task["epoch"], **guards)
+            resume = dict(status="doing", expected_task_epoch=need["epoch"], **guards)
+            self.assert_local_only(rooms.update_task, db, ROOM, tid, **resume)
+            self.assertEqual(rooms.get_task(db, ROOM, tid), need)
+            resumed = rooms.update_task(db, ROOM, tid, **resume, **OWNER)
+            self.assertEqual((resumed["status"], resumed["epoch"]), ("doing", need["epoch"] + 1))
+            done = rooms.update_task(db, ROOM, tid, status="done", expected_task_epoch=resumed["epoch"], **guards)
+            self.assertEqual(done["status"], "done")
+
     def test_only_explicit_tier_enforcement_without_bypass(self):
         for tier in rooms.PERMISSION_TIERS:
             for adapter in ("codex", "claude-code", "agy-acp", "custom", None,
@@ -142,6 +159,40 @@ class RoomGuards(unittest.TestCase):
                 rooms.record_tool_decision(*args, "ExitPlanMode", request_id="late",
                                            expected_room_epoch=2, expected_seat_epoch=1)
             self.assertEqual(inbox.pending_count(db), 10)
+
+    def test_filtered_prompt_and_request_are_not_persisted_in_cleartext(self):
+        raw = "token=private:请求"
+        with self.store.transaction() as db:
+            for name in ("AskUserQuestion", "ExitPlanMode"):
+                item, created = rooms.record_tool_decision(
+                    db, ROOM, self.sid, name, request_id=raw, filtered=True,
+                    summary="验证码 123456", options=[{"label": "口令 654321"}], **EPOCHS)
+                self.assertTrue(created)
+                digest = sha256(json.dumps([name, raw], separators=(",", ":")).encode("utf-8")).hexdigest()
+                self.assertEqual(item["request_id"], f"rm:{ROOM}:{self.sid}:1:{digest}")
+                row = dict(db.execute("SELECT * FROM decision_items WHERE id=?", (item["id"],)).fetchone())
+                self.assertEqual((row["filtered"], row["summary"], row["options_json"]), (1, "[redacted]", "[]"))
+                for secret in (raw, "private", "验证码", "口令"):
+                    self.assertNotIn(secret, str(row))
+
+    def test_room_cancellation_uses_literal_prefix_and_only_unsettled_room_items(self):
+        with self.store.transaction() as db:
+            def put(key, source="room"):
+                return inbox.upsert_pending(db, source=source, kind="approval", node_id="local", adapter_id="codex",
+                                            thread_id="shared", request_id=key)[0]["id"]
+
+            key = "rm:r_1:s_1:1:abc"
+            first, sibling, other = put(key), put("rm:r_1:sx1:1:abc"), put("rm:rx1:s_1:1:abc")
+            legacy, native, settled = put("legacy"), put(key, "adapter"), put("rm:r_1:s_1:1:done")
+            inbox.claim_resolving(db, first)
+            inbox.claim_resolving(db, settled)
+            inbox.finalize(db, settled, "accepted")
+            self.assertEqual(inbox.cancel_room_decisions(db, "r_1", seat_id="s_1"), [first])
+            self.assertEqual(inbox.cancel_room_decisions(db, "r_1"), [sibling])
+            self.assertEqual(inbox.cancel_room_decisions(db, "r_1"), [])
+            self.assertCountEqual(inbox.cancel_stale_room(db), [other, legacy])
+            self.assertEqual(inbox.get_item(db, native)["status"], "pending")
+            self.assertEqual(inbox.get_item(db, settled)["status"], "accepted")
 
     def test_five_connections_contend_for_last_slot_and_pause_once(self):
         with self.store.transaction() as db:
@@ -211,12 +262,15 @@ class RoomGuards(unittest.TestCase):
         with self.store.transaction() as db:
             rooms.seat_set_status(db, ROOM, self.sid, "busy")
             other = rooms.add_seat(db, ROOM, **(TARGET | {"node_id": "peer"}))
+            pending, _ = rooms.record_tool_decision(db, ROOM, other["id"], "ExitPlanMode", request_id="r", **EPOCHS)
         with self.assertRaisesRegex(RuntimeError, "rollback"), self.store.transaction() as db:
             rooms.stop_seat(db, ROOM, self.sid)
             raise RuntimeError("rollback")
         with self.store.transaction() as db:
             self.assertEqual(rooms.get_seat(db, ROOM, self.sid)["status"], "busy")
+            self.assertEqual(inbox.get_item(db, pending["id"])["status"], "pending")
             result = rooms.stop_seat(db, ROOM, self.sid, expected_room_epoch=1)
+            self.assertEqual(inbox.get_item(db, pending["id"])["status"], "cancelled")
             self.assertEqual((result["room"]["status"], result["room"]["epoch"]), ("paused", 2))
             self.assertEqual(result["seat"]["status"], "idle")
             self.assertEqual([e["type"] for e in result["events"]], ["room.paused", "room.updated"])
@@ -247,7 +301,8 @@ class RoomGuards(unittest.TestCase):
             for old in (1000, 995):
                 rooms.observe_event(db, self.seat, frame(turn_id="t", item_id="i", text="duplicate"), old)
             row, = rooms.list_active_snapshots(db, ROOM)
-            self.assertEqual((row["stream_key"], row["last_seq"], row["text_buf"]), ("turn:t:i", 1000, "".join(parts)))
+            self.assertEqual((row["stream_key"], row["last_seq"], row["text_buf"]),
+                             ("turn:1:t:i", 1000, "".join(parts)))
             self.assertEqual(row["meta"], {})
             self.assertEqual((events.floor(db), events.cursor(db)), (0, 1000))
             for cursor in (0, 501):
@@ -279,6 +334,16 @@ class RoomGuards(unittest.TestCase):
             rooms.observe_event(db, self.seat, frame(turn_id="t", item_id="2", delta="!"), 5)
             self.assertTrue(rooms.list_active_snapshots(db, ROOM)[1]["meta"]["truncated"])
 
+    def test_colons_in_turn_or_item_do_not_alias_or_cross_delete(self):
+        with self.store.transaction() as db:
+            for seq, (turn, item) in enumerate((("a", "b:c"), ("a:b", "c")), 1):
+                rooms.observe_event(db, self.seat, frame(turn_id=turn, item_id=item, delta=item), seq)
+            self.assertEqual([(s["stream_key"], s["text_buf"]) for s in rooms.list_active_snapshots(db, ROOM)],
+                             [("turn:1:a:b:c", "b:c"), ("turn:3:a:b:c", "c")])
+            rooms.observe_event(db, self.seat, frame("turn.completed", turn_id="a"), 3)
+            remaining, = rooms.list_active_snapshots(db, ROOM)
+            self.assertEqual(remaining["stream_key"], "turn:3:a:b:c")
+
     def test_terminal_matches_literal_turn_and_only_the_bound_seat(self):
         with self.store.transaction() as db:
             peer = rooms.add_seat(db, ROOM, **(TARGET | {"node_id": "peer"}))
@@ -295,13 +360,40 @@ class RoomGuards(unittest.TestCase):
             rooms.observe_event(db, self.seat, frame("turn.completed", turnId=turn), 4)
             remaining = rooms.list_active_snapshots(db, ROOM)
             self.assertCountEqual([(r["stream_key"], r["text_buf"]) for r in remaining],
-                                  [(f"turn:{name}:", "local") for name in other] + [(f"turn:{turn}:", "remote")])
+                                  [(f"turn:{len(name)}:{name}:", "local") for name in other]
+                                  + [(f"turn:{len(turn)}:{turn}:", "remote")])
             for name in other:
                 rooms.observe_event(db, self.seat, frame("turn.failed", turn_id=name), 5)
             last, = rooms.list_active_snapshots(db, ROOM)
             self.assertEqual((last["seat_id"], last["text_buf"]), (peer["id"], "remote"))
             rooms.observe_event(db, peer, frame("turn.stopped", node="peer", turn_id=turn), 6)
             self.assertEqual(rooms.list_active_snapshots(db, ROOM), [])
+
+    def test_revoke_node_invalidates_only_its_live_seats_and_doing_work(self):
+        with self.store.transaction() as db:
+            peer = rooms.add_seat(db, ROOM, **(TARGET | {"node_id": "peer"}))
+            removed = rooms.seat_remove(db, ROOM, rooms.add_seat(db, ROOM, **TARGET)["id"])
+            task = rooms.create_task(db, ROOM, title="In flight")
+            doing = rooms.claim_task(db, ROOM, task["id"], self.sid, **EPOCHS)
+            entry, _ = rooms.record_tool_decision(db, ROOM, self.sid, "AskUserQuestion", request_id="r", **EPOCHS)
+            inbox.claim_resolving(db, entry["id"])
+            for seat in (peer, self.seat):
+                event = frame(node=seat["node_id"], turn_id="t", delta=seat["node_id"])
+                rooms.observe_logged_event(db, event, events.append(db, event))
+            self.assertEqual(len(rooms.list_active_snapshots(db, ROOM)), 2)
+            self.assertEqual(rooms.revoke_node(db, "local"), [entry["id"]])
+            self.assertEqual(inbox.get_item(db, entry["id"])["status"], "cancelled")
+            seat = rooms.get_seat(db, ROOM, self.sid)
+            self.assertEqual((seat["status"], seat["thread_id"], seat["epoch"]), ("dormant", None, 2))
+            self.assertEqual(rooms.get_seat(db, ROOM, removed["id"]), removed)
+            self.assertEqual(rooms.get_seat(db, ROOM, peer["id"]), peer)
+            task = rooms.get_task(db, ROOM, task["id"])
+            self.assertEqual((task["status"], task["owner_seat_id"], task["epoch"]), ("open", None, doing["epoch"] + 1))
+            new = frame(turn_id="t", delta="different node")
+            rooms.observe_logged_event(db, new, events.append(db, new))
+            row, = rooms.list_active_snapshots(db, ROOM)
+            self.assertEqual((row["seat_id"], row["text_buf"]), (peer["id"], "peer"))
+            self.assertEqual([r["seq"] for r in events.replay(db, 0)], [1, 2, 3])
 
     def test_observer_ignores_missing_inactive_and_stale_bindings(self):
         with self.store.transaction() as db:

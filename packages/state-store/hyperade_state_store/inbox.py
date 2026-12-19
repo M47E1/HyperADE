@@ -322,6 +322,30 @@ def cancel_stale_mcp(db, reason="hub_restarted", *, settled_at=None):
     ).rowcount
 
 
+def _cancel_room(db, prefix, reason):
+    # Use a literal prefix, not LIKE: underscores and other pattern characters are data.
+    where = """source='room' AND status IN ('pending','resolving')
+               AND (? IS NULL OR instr(request_id, ?)=1)"""
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    ids = [row[0] for row in db.execute(f"SELECT id FROM decision_items WHERE {where}", (prefix, prefix))]
+    if ids:
+        db.execute(f"UPDATE decision_items SET status='cancelled', reason=?, settled_at=? WHERE {where}",
+                   (_clean_reason(reason)[0], time(), prefix, prefix))
+    return ids
+
+
+def cancel_room_decisions(db, room_id, *, seat_id=None, reason="room_state_changed") -> list[str]:
+    """Return handler IDs for disposal only after the caller's transaction commits."""
+    prefix = f"rm:{room_id}:" if seat_id is None else f"rm:{room_id}:{seat_id}:"
+    return _cancel_room(db, prefix, reason)
+
+
+def cancel_stale_room(db, *, reason="hub_restarted") -> list[str]:
+    """No Room callback survives restart or demo entry, including legacy request IDs."""
+    return _cancel_room(db, None, reason)
+
+
 def mark_stale_resolving(db, reason="hub_restarted"):
     """An interrupted dispatch has no confirmed receipt and must not be retried."""
     return db.execute(

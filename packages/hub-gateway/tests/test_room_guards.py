@@ -12,12 +12,13 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_protocol import validate_agent_event
-from hyperade_state_store import events, rooms
+from hyperade_state_store import events, inbox, rooms
 from test_hub_gateway import TOKEN, read_events, request, running
 
 
 ROOM = "room-1"
 BINDING = dict(node_id="local", adapter_id="codex", workspace_id="ws", thread_id="shared")
+EPOCHS = dict(expected_room_epoch=1, expected_seat_epoch=1)
 
 
 def frame(kind, seq, *, node="local", **payload):
@@ -38,6 +39,11 @@ class RoomHubTests(unittest.TestCase):
             with running(GatewayServer(("127.0.0.1", 0), hub, token=TOKEN)) as server:
                 self.port = server.server_port
                 yield hub
+
+    def decision(self, hub, seat, key, handler=None):
+        return hub.request_room_tool_decision(
+            seat["room_id"], seat["id"], "ExitPlanMode", request_id=key, handler=handler,
+            expected_room_epoch=1, expected_seat_epoch=seat["epoch"])
 
     def test_live_embedded_and_owner_both_required_and_tools_never_auto_approved(self):
         app = Mock(node_id="local", drop_enabled=True)
@@ -78,6 +84,14 @@ class RoomHubTests(unittest.TestCase):
                 self.assertEqual(status, 200)
             handler.assert_called_once()
             self.assertEqual(handler.call_args.args[1:], ("answer", "", "yes"))
+            # Neither the original request nor the last resolution grants loopback authority.
+            blocked = self.decision(hub, seat, "blocked", handler)
+            status, _, raw = hub.resolve_decision(blocked["id"], "accept", owner_on_loopback=False)
+            self.assertEqual((status, json.loads(raw)["error"]), (403, "full_access_local_only"))
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, blocked["id"])["status"], "cancelled")
+            self.assertNotIn(blocked["id"], hub._decision_handlers)
+            handler.assert_called_once()
             app.request.assert_not_called()
         with self.hub() as hub:
             # The same node ID now resolves to a fallback, not an EmbeddedNode.
@@ -87,6 +101,179 @@ class RoomHubTests(unittest.TestCase):
             with hub.store.transaction() as db, self.assertRaises(rooms.FullAccessLocalOnly):
                 rooms.assert_seat_dispatch_allowed(db, ROOM, seat["id"], expected_room_epoch=1,
                                                    expected_seat_epoch=1, **ctx)
+
+    def test_shared_thread_request_keeps_separate_handlers_across_seats_and_rebind(self):
+        with self.hub() as hub:
+            with hub.store.transaction() as db:
+                rooms.create_room(db, "Room", "divide", room_id=ROOM)
+                a, b = [rooms.add_seat(db, ROOM, **BINDING) for _ in range(2)]
+            first, second, third, duplicate = [Mock(return_value={}) for _ in range(4)]
+            one = self.decision(hub, a, "same", first)
+            two = self.decision(hub, b, "same", second)
+            self.assertEqual(self.decision(hub, a, "same", duplicate), one)
+            self.assertNotEqual(one["id"], two["id"])
+            self.assertEqual(hub.list_inbox({})["pending_count"], 2)
+            self.assertEqual(hub.resolve_decision(one["id"], "accept")[0], 200)
+            first.assert_called_once()
+            second.assert_not_called()
+            duplicate.assert_not_called()
+            with hub.write_scope(), hub.lock, hub._room_transaction() as (db, ids):
+                rebound = rooms.seat_rebind(db, ROOM, a["id"], **BINDING, cancelled_decision_ids=ids)
+            three = self.decision(hub, rebound, "same", third)
+            self.assertEqual(len({i["request_id"] for i in (one, two, three)}), 3)
+            self.assertEqual(hub.resolve_decision(two["id"], "decline")[0], 200)
+            self.assertEqual(hub.resolve_decision(three["id"], "accept")[0], 200)
+            self.assertEqual(second.call_args.args[0]["id"], two["id"])
+            self.assertEqual(third.call_args.args[0]["id"], three["id"])
+
+    def test_retired_decisions_cancel_pending_and_claimed_and_block_captured_callbacks(self):
+        with self.hub() as hub:
+            for action in ("stop", "single", "rebind", "remove", "budget", "archive", "delete"):
+                with self.subTest(action=action):
+                    with hub.store.transaction() as db:
+                        rooms.create_room(db, "Room", "divide", room_id=action, max_turns=1)
+                        seat = rooms.add_seat(db, action, **BINDING)
+                    handler = Mock(return_value={})
+                    pending, claimed = [self.decision(hub, seat, key, handler) for key in ("pending", "claimed")]
+                    with hub.store.transaction() as db:
+                        ok, claimed = inbox.claim_resolving(db, claimed["id"])
+                        self.assertTrue(ok)
+                    with hub._decision_handlers_lock:
+                        captured = hub._decision_handlers.pop(claimed["id"])
+                    if action in ("stop", "single"):
+                        hub.stop_seat(action, seat["id"], pause_room=action == "stop")
+                    elif action == "budget":
+                        hub.reserve_unassisted_turn(action, expected_room_epoch=1)
+                        self.assertTrue(hub.reserve_unassisted_turn(action, expected_room_epoch=1)["paused_now"])
+                    else:
+                        with hub.write_scope(), hub.lock, hub._room_transaction() as (db, ids):
+                            if action == "rebind":
+                                rooms.seat_rebind(db, action, seat["id"], **BINDING, cancelled_decision_ids=ids)
+                            elif action == "remove":
+                                rooms.seat_remove(db, action, seat["id"], cancelled_decision_ids=ids)
+                            else:
+                                close = rooms.room_archive if action == "archive" else rooms.room_delete
+                                close(db, action, cancelled_decision_ids=ids)
+                    self.assertNotIn(pending["id"], hub._decision_handlers)
+                    with hub.store.transaction() as db:
+                        for item in (pending, claimed):
+                            self.assertEqual(inbox.get_item(db, item["id"])["status"], "cancelled")
+                    self.assertEqual(hub.resolve_decision(pending["id"], "accept")[0], 409)
+                    with self.assertRaises(rooms.RoomError):
+                        captured(claimed, "accept", "", None, owner_on_loopback=True)
+                    handler.assert_not_called()
+
+    def test_room_rollback_keeps_handler_and_external_cancellation_blocks_dispatch(self):
+        with self.hub() as hub:
+            with hub.store.transaction() as db:
+                rooms.create_room(db, "Room", "divide", room_id=ROOM)
+                seat = rooms.add_seat(db, ROOM, **BINDING)
+            handler = Mock(return_value={})
+            item_id = self.decision(hub, seat, "pending", handler)["id"]
+            with self.assertRaisesRegex(RuntimeError, "rollback"):
+                with hub.write_scope(), hub.lock, hub._room_transaction() as (db, ids):
+                    rooms.seat_remove(db, ROOM, seat["id"], cancelled_decision_ids=ids)
+                    self.assertEqual(ids, [item_id])
+                    raise RuntimeError("rollback")
+            self.assertIn(item_id, hub._decision_handlers)
+            with hub.store.transaction() as db:
+                self.assertEqual(inbox.get_item(db, item_id)["status"], "pending")
+                # A ledger-only writer has no access to the Hub's handler map.
+                rooms.seat_remove(db, ROOM, seat["id"])
+            self.assertEqual(hub.resolve_decision(item_id, "accept")[0], 409)
+            self.assertNotIn(item_id, hub._decision_handlers)
+            handler.assert_not_called()
+
+    def test_resolve_rechecks_live_permission_and_dormancy_before_calling_handler(self):
+        with self.hub() as hub:
+            with hub.store.transaction() as db:
+                rooms.create_room(db, "Room", "divide", room_id=ROOM)
+                seat = rooms.add_seat(db, ROOM, **BINDING)
+            handler = Mock(return_value={})
+            first, second = [self.decision(hub, seat, key, handler) for key in ("privilege", "dormant")]
+            with hub.store.transaction() as db:
+                rooms.seat_set_permission(db, ROOM, seat["id"], "full_access",
+                                          is_local_embedded=True, is_loopback_owner=True)
+            status, _, raw = hub.resolve_decision(first["id"], "accept", owner_on_loopback=True)
+            self.assertEqual((status, json.loads(raw)["error"]), (403, "full_access_local_only"))
+            with hub.store.transaction() as db:
+                rooms.seat_dormant(db, ROOM, seat["id"])
+            status, _, raw = hub.resolve_decision(second["id"], "accept", owner_on_loopback=True)
+            self.assertEqual((status, json.loads(raw)["error"]), (409, "stale_epoch"))
+            self.assertEqual(hub.list_inbox({})["pending_count"], 0)
+            handler.assert_not_called()
+
+    def test_demo_restart_and_missing_callbacks_never_acknowledge_lost_answers(self):
+        handler = Mock(return_value={})
+
+        def unresolved(hub, key):
+            items = [self.decision(hub, seat, key + str(i), handler) for i in range(2)]
+            with hub.store.transaction() as db:
+                inbox.claim_resolving(db, items[1]["id"])
+            return [item["id"] for item in items]
+
+        def check_cancelled(hub, ids, reason):
+            with hub.store.transaction() as db:
+                for item_id in ids:
+                    row = inbox.get_item(db, item_id)
+                    self.assertEqual((row["status"], row["reason"]), ("cancelled", reason))
+                    self.assertNotIn(item_id, hub._decision_handlers)
+
+        with self.hub() as hub:
+            with hub.store.transaction() as db:
+                rooms.create_room(db, "Room", "divide", room_id=ROOM)
+                seat = rooms.add_seat(db, ROOM, **BINDING)
+            demo = unresolved(hub, "demo")
+            hub.toggle_demo(True)
+            check_cancelled(hub, demo, "demo_mode_enabled")
+            hub.toggle_demo(False)
+            stale = unresolved(hub, "restart")
+        with self.hub() as hub:
+            check_cancelled(hub, stale, "hub_restarted")
+            missing = self.decision(hub, seat, "no-handler")["id"]
+            for item_id in [missing, *demo, *stale]:
+                status, _, raw = request(self.port, "POST", f"/api/inbox/{item_id}/resolve", {"decision": "accept"})
+                self.assertEqual((status, json.loads(raw)["error"]), (409, "decision_handler_missing"))
+            check_cancelled(hub, [missing], "decision_handler_missing")
+            handler.assert_not_called()
+
+    def test_mesh_orphan_and_ssh_revoke_retire_room_bindings_before_node_id_reuse(self):
+        with self.hub() as hub:
+            for node in ("mesh", "orphan", "ssh"):
+                with self.subTest(node=node):
+                    with hub.store.transaction() as db:
+                        rooms.create_room(db, "Room", "divide", room_id=node)
+                        seat = rooms.add_seat(db, node, **(BINDING | {"node_id": node}))
+                        tid = rooms.create_task(db, node, title="In flight")["id"]
+                        doing = rooms.claim_task(db, node, tid, seat["id"], **EPOCHS)
+                        if node != "ssh":
+                            db.execute("INSERT INTO node_generations VALUES (?, 'old')", (node,))
+                    handler = Mock(return_value={})
+                    item = self.decision(hub, seat, "request", handler)
+                    hub.log.add(frame("turn.delta", 1, node=node, delta="old"), node_generation="old")
+                    with hub.store.transaction() as db:
+                        self.assertEqual(len(rooms.list_active_snapshots(db, node)), 1)
+                    with hub.lock:
+                        if node == "mesh":
+                            hub._purge_mesh_db([node])
+                        elif node == "orphan":
+                            hub._load_mesh_generations()
+                        else:
+                            hub.ssh_nodes._purge_revoked(node, "old")
+                    self.assertNotIn(item["id"], hub._decision_handlers)
+                    hub.log.add(frame("turn.delta", 1, node=node, delta="new"), node_generation="new")
+                    with hub.store.transaction() as db:
+                        self.assertEqual(rooms.list_active_snapshots(db, node), [])
+                        live = rooms.get_seat(db, node, seat["id"])
+                        self.assertEqual((live["status"], live["thread_id"], live["epoch"]), ("dormant", None, 2))
+                        task = rooms.get_task(db, node, tid)
+                        self.assertEqual((task["status"], task["owner_seat_id"], task["epoch"]),
+                                         ("open", None, doing["epoch"] + 1))
+                        self.assertEqual(inbox.get_item(db, item["id"])["status"], "cancelled")
+                        replay = events.replay(db, 0)
+                        self.assertEqual([r["seq"] for r in replay], list(range(1, events.cursor(db) + 1)))
+                        self.assertEqual(json.loads(replay[-1]["payload_json"])["payload"]["delta"], "new")
+                    handler.assert_not_called()
 
     def test_pause_broadcast_once_and_stop_replays_without_thread(self):
         with self.hub() as hub:
@@ -129,7 +316,7 @@ class RoomHubTests(unittest.TestCase):
             self.assertLess(len(hub.log.rows), len(frames))
             with hub.store.transaction() as db:
                 row, = rooms.list_active_snapshots(db, ROOM)
-                self.assertEqual((row["last_seq"], row["stream_key"]), (1000, "turn:turn:msg"))
+                self.assertEqual((row["last_seq"], row["stream_key"]), (1000, "turn:4:turn:msg"))
                 self.assertEqual(row["text_buf"], "".join(e["payload"]["delta"] for e in frames))
                 self.assertEqual((events.floor(db), db.execute("SELECT count(*) FROM events").fetchone()[0]), (0, 1000))
             for since in (0, 410, 880):

@@ -536,7 +536,8 @@ class IngressTests(unittest.TestCase):
             def pending(suffix, **extra):
                 return self.hub.record_decision(
                     source="room", kind="approval", node_id="local", adapter_id="room",
-                    thread_id="private-thread", request_id=name + suffix, title="private title", **extra)["id"]
+                    thread_id="private-thread", request_id=name + suffix, title="private title",
+                    handler=lambda _i, _d, _r, _a: None, **extra)["id"]
 
             safe, reject = pending("accept"), pending("decline")
             filtered = pending("blocked", filtered=True, summary="private content")

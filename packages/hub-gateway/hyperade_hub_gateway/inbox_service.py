@@ -10,7 +10,7 @@ from urllib.parse import quote, unquote
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
 from hyperade_protocol import decode_json, encode_json
-from hyperade_state_store import inbox, tasks
+from hyperade_state_store import inbox, rooms, tasks
 
 from .local import UnavailableNode
 from .remote import JSON, JSON_LIMIT, PREFIX, reply
@@ -322,10 +322,22 @@ def record_decision(hub, *, source, kind, node_id, adapter_id, thread_id, reques
             )
             count = inbox.pending_count(db) if created else None
         if handler is not None and item["status"] == "pending":
-            hub._decision_handlers[item["id"]] = handler
+            # Generic callers still supply four-argument callbacks, not a Room binding guard.
+            def local_handler(item, decision, reason, answer, *, owner_on_loopback):
+                return handler(item, decision, reason, answer)
+
+            hub._decision_handlers[item["id"]] = local_handler if source == "room" else handler
     if created:
         broadcast_inbox_updated(hub, count)
     return item
+
+
+def discard_decision_handlers(hub, item_ids):
+    """Call after commit: registration and claim rollback take the handler lock before SQLite."""
+    if item_ids:
+        with hub._decision_handlers_lock:
+            for item_id in item_ids:
+                hub._decision_handlers.pop(item_id, None)
 
 
 def cancel_decision(hub, item_id=None, *, source=None, node_id=None, adapter_id=None,
@@ -355,10 +367,7 @@ def cancel_decision(hub, item_id=None, *, source=None, node_id=None, adapter_id=
                 reason=reason, include_resolving=include_resolving,
             )
         count = inbox.pending_count(db) if cancelled else None
-    if popped_ids:
-        with hub._decision_handlers_lock:
-            for pid in popped_ids:
-                hub._decision_handlers.pop(pid, None)
+    discard_decision_handlers(hub, popped_ids)
     if cancelled:
         broadcast_inbox_updated(hub, count)
     return cancelled
@@ -663,23 +672,27 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
             if existing is None:
                 return reply({"error": "not_found"}, 404)
             if existing["status"] != "pending":
-                return reply({"ok": True, "already_settled": True, "status": existing["status"]}, 200)
-            if existing["source"] == "mcp":
-                if decision == "answer":
-                    return reply({"error": "invalid_request"}, 400)
-                if decision == "cancel" and not owner_on_loopback:
-                    return reply({"error": "local_approvals_only"}, 403)
-            if existing["filtered"]:
-                has_answer = answer is not None and answer != "" and answer != {}
-                if (decision in ("accept", "answer") or has_answer
-                        or (reason and inbox.contains_sensitive(reason, extra_redact=redact))):
-                    return reply({"error": "filtered_decision_blocked"}, 403)
-            if existing["source"] == "adapter":
-                if raw_decision is None:
-                    wire_decision = _map_adapter_decision(existing, decision, answer)
-                terminal = _adapter_terminal(existing, wire_decision, decision)
-            claimed, item = inbox.claim_resolving(db, item_id)
+                claimed, item = False, existing
+            else:
+                if existing["source"] == "mcp":
+                    if decision == "answer":
+                        return reply({"error": "invalid_request"}, 400)
+                    if decision == "cancel" and not owner_on_loopback:
+                        return reply({"error": "local_approvals_only"}, 403)
+                if existing["filtered"]:
+                    has_answer = answer is not None and answer != "" and answer != {}
+                    if (decision in ("accept", "answer") or has_answer
+                            or (reason and inbox.contains_sensitive(reason, extra_redact=redact))):
+                        return reply({"error": "filtered_decision_blocked"}, 403)
+                if existing["source"] == "adapter":
+                    if raw_decision is None:
+                        wire_decision = _map_adapter_decision(existing, decision, answer)
+                    terminal = _adapter_terminal(existing, wire_decision, decision)
+                claimed, item = inbox.claim_resolving(db, item_id)
         if not claimed:
+            if item["source"] == "room" and item["status"] == "cancelled":
+                discard_decision_handlers(hub, [item_id])
+                return _missing_room_handler()
             return reply({"ok": True, "already_settled": True, "status": item["status"]}, 200)
 
         # Phase 2 & 3: strictly outside DB lock and Hub lock during dispatch.
@@ -690,7 +703,8 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                     raw_body=raw_body, node=node, target=target, headers=headers,
                     allow_legacy_response=allow_legacy_response,
                 )
-            return _settle_local_source(hub, item, decision, terminal, reason, answer)
+            return _settle_local_source(hub, item, decision, terminal, reason, answer,
+                                        owner_on_loopback=owner_on_loopback)
         except Exception as exc:
             timeout = isinstance(exc, TimeoutError)
             return _dispatch_error(hub, item, 504 if timeout else 502,
@@ -756,22 +770,36 @@ def _settle_adapter(hub, item, terminal, reason, wire_decision, *,
         return result if allow_legacy_response else failure
 
 
-def _settle_local_source(hub, item, decision, terminal, reason, answer):
+def _missing_room_handler():
+    return reply({"ok": False, "error": "decision_handler_missing", "status": "cancelled",
+                  "reason_forwarded": False}, 409)
+
+
+def _settle_local_source(hub, item, decision, terminal, reason, answer, *, owner_on_loopback=False):
     item_id = item["id"]
     with hub._decision_handlers_lock:
         handler = hub._decision_handlers.pop(item_id, None)
     if handler is None:
         if item["source"] == "mcp":
             return _dispatch_error(hub, item, 503, "mcp_handler_missing", reason)
-        _finish(hub, item_id, terminal, reason)
-        return reply({"ok": True, "id": item_id, "status": terminal, "already_settled": False, "reason_forwarded": False}, 200)
+        _finish(hub, item_id, "cancelled", "decision_handler_missing")
+        return _missing_room_handler()
     try:
-        outcome = handler(item, decision, reason, answer)
+        if item["source"] == "room":
+            outcome = handler(item, decision, reason, answer, owner_on_loopback=owner_on_loopback)
+        else:
+            outcome = handler(item, decision, reason, answer)
+    except rooms.RoomError as exc:
+        # A retired binding is terminal, not a retryable rejection that restores its callback.
+        state = _finish(hub, item_id, "cancelled", exc.code)
+        return reply({"ok": False, "error": exc.code, "status": state, "reason_forwarded": False}, exc.status)
     except AdapterError as exc:
         return _dispatch_error(hub, item, exc.status, exc.code, reason, handler)
     reason_forwarded = bool(outcome.get("reason_forwarded", False)) if isinstance(outcome, dict) else False
     final_status = outcome.get("terminal", terminal) if isinstance(outcome, dict) else terminal
-    _finish(hub, item_id, final_status, reason)
+    settled = _finish(hub, item_id, final_status, reason)
+    if item["source"] == "room" and settled == "cancelled" and final_status != "cancelled":
+        return _missing_room_handler()
     if isinstance(outcome, dict) and outcome.get("already_settled"):
         return reply({"ok": True, "already_settled": True, "status": final_status}, 200)
     return reply({"ok": True, "id": item_id, "status": final_status, "already_settled": False, "reason_forwarded": reason_forwarded}, 200)

@@ -5,6 +5,7 @@ All identities, dependencies and replies are resolved within the given room.
 """
 
 from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
 from itertools import count
 import json
 import re
@@ -221,18 +222,27 @@ def list_rooms(db, *, status="active", limit=50):
     return [dict(row) for row in rows]
 
 
-def room_archive(db, room_id, *, expected_room_epoch=None, now=None):
+def _cancel_decisions(db, room_id, cancelled_decision_ids, *, seat_id=None, reason="room_state_changed"):
+    # Preserve the public room/seat records; the Hub drains this list only after commit.
+    ids = inbox.cancel_room_decisions(db, room_id, seat_id=seat_id, reason=reason)
+    if cancelled_decision_ids is not None:
+        cancelled_decision_ids.extend(ids)
+
+
+def room_archive(db, room_id, *, expected_room_epoch=None, now=None, cancelled_decision_ids=None):
     room = _write_room(db, room_id)
     _check_epoch(room, expected_room_epoch)
     db.execute("UPDATE rooms SET status='archived', epoch=epoch+1, updated_at=? WHERE id=?", (_now(now), room_id))
+    _cancel_decisions(db, room_id, cancelled_decision_ids)
     return get_room(db, room_id)
 
 
-def room_delete(db, room_id, *, now=None):
+def room_delete(db, room_id, *, now=None, cancelled_decision_ids=None):
     _write_room(db, room_id, deleting=True)
     now = _now(now)
     db.execute("UPDATE rooms SET status='deleted', deleted_at=?, updated_at=?, epoch=epoch+1 WHERE id=?",
                (now, now, room_id))
+    _cancel_decisions(db, room_id, cancelled_decision_ids)
     return get_room(db, room_id)
 
 
@@ -332,18 +342,39 @@ def seat_wake(db, room_id, seat_id, *, now=None, is_local_embedded=False, is_loo
     return _change_seat(db, seat, now, status="idle")
 
 
-def _retire_binding(db, seat, now, **fields):
-    """Invalidate old callbacks and release only work still in flight."""
-    updated = _change_seat(db, seat, now, epoch=seat["epoch"] + 1, **fields)
+def _release_work(db, room_id, seat_id, now):
     db.execute("""UPDATE room_tasks SET status='open', owner_seat_id=NULL, epoch=epoch+1, updated_at=?
                   WHERE room_id=? AND owner_seat_id=? AND status='doing'""",
-               (updated["last_activity_at"], seat["room_id"], seat["id"]))
+               (now, room_id, seat_id))
+
+
+def _retire_binding(db, seat, now, cancelled_decision_ids, **fields):
+    """Invalidate old callbacks and release only work still in flight."""
+    updated = _change_seat(db, seat, now, epoch=seat["epoch"] + 1, **fields)
+    _release_work(db, seat["room_id"], seat["id"], updated["last_activity_at"])
+    _cancel_decisions(db, seat["room_id"], cancelled_decision_ids, seat_id=seat["id"])
     return updated
 
 
-def seat_remove(db, room_id, seat_id, *, expected_seat_epoch=None, now=None):
+def revoke_node(db, node_id) -> list[str]:
+    """Retire the old node's bindings before its ID can be reused, without touching replay."""
+    _begin_write(db)
+    db.execute("""DELETE FROM room_stream_snapshots WHERE seat_id IN
+                  (SELECT id FROM room_seats WHERE node_id=?)""", (node_id,))
+    now = time()
+    cancelled = []
+    for room_id, seat_id in db.execute("SELECT room_id, id FROM room_seats WHERE node_id=? AND status!='removed'",
+                                       (node_id,)):
+        _release_work(db, room_id, seat_id, now)
+        _cancel_decisions(db, room_id, cancelled, seat_id=seat_id, reason="node_removed")
+    db.execute("""UPDATE room_seats SET thread_id=NULL, status='dormant', epoch=epoch+1, last_activity_at=?
+                  WHERE node_id=? AND status!='removed'""", (now, node_id))
+    return cancelled
+
+
+def seat_remove(db, room_id, seat_id, *, expected_seat_epoch=None, now=None, cancelled_decision_ids=None):
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
-    removed = _retire_binding(db, seat, now, status="removed")
+    removed = _retire_binding(db, seat, now, cancelled_decision_ids, status="removed")
     db.execute("""UPDATE rooms SET lead_seat_id=(
                     SELECT id FROM room_seats WHERE room_id=? AND status!='removed'
                     ORDER BY status='dormant', rowid LIMIT 1)
@@ -353,14 +384,15 @@ def seat_remove(db, room_id, seat_id, *, expected_seat_epoch=None, now=None):
 
 def seat_rebind(db, room_id, seat_id, *, node_id, adapter_id, workspace_id, thread_id=None,
                 worktree_branch=None, worktree_task_id=None, expected_seat_epoch=None, now=None,
-                permission_tier=None, is_local_embedded=False, is_loopback_owner=False):
+                permission_tier=None, is_local_embedded=False, is_loopback_owner=False, cancelled_decision_ids=None):
     """Check both the old privilege and the requested tier against the destination; never inherit either."""
     seat = _write_seat(db, room_id, seat_id, expected_seat_epoch)
     for tier in (seat["permission_tier"], permission_tier):
         if tier is not None:
             require_permission_allowed(tier, is_local_embedded=is_local_embedded, is_loopback_owner=is_loopback_owner)
     return _retire_binding(
-        db, seat, now, node_id=_identity(node_id, _NODE_ID), adapter_id=_identity(adapter_id, _NODE_ID),
+        db, seat, now, cancelled_decision_ids,
+        node_id=_identity(node_id, _NODE_ID), adapter_id=_identity(adapter_id, _NODE_ID),
         workspace_id=_identity(workspace_id), thread_id=_optional_id(thread_id),
         worktree_branch=_optional_id(worktree_branch), worktree_task_id=_optional_id(worktree_task_id),
         permission_tier="ask", status="dormant" if seat["status"] == "dormant" else "idle",
@@ -445,11 +477,15 @@ def record_tool_decision(db, room_id, seat_id, tool_name, *, request_id, expecte
     room, seat = _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
     if not isinstance(tool_name, str) or tool_name not in ALWAYS_ASK_TOOLS:
         raise InvalidRoomInput("Not a mandatory human decision")
+    digest = sha256(json.dumps([tool_name, _identity(request_id)], separators=(",", ":")).encode("utf-8")).hexdigest()
+    if filtered:
+        summary, options = "[redacted]", None
     return inbox.upsert_pending(
         db, source="room", kind="question" if tool_name == "AskUserQuestion" else "approval",
         node_id=seat["node_id"], adapter_id=seat["adapter_id"],
         thread_id=seat["thread_id"] or f"room:{room_id}:{seat_id}", epoch=room["epoch"],
-        request_id=_identity(request_id), title=tool_name, summary=_text(summary) if summary is not None else None,
+        request_id=f"rm:{room_id}:{seat_id}:{expected_seat_epoch}:{digest}",
+        title=tool_name, summary=_text(summary) if summary is not None else None,
         options=options, filtered=filtered, extra_redact=extra_redact,
     )
 
@@ -458,14 +494,15 @@ def _room_event(room, kind, **fields):
     return {"type": kind, "payload": {"room_id": room["id"], "epoch": room["epoch"], **fields}}
 
 
-def _pause(db, room_id, now):
+def _pause(db, room_id, now, cancelled_decision_ids):
     db.execute("UPDATE rooms SET status='paused', epoch=epoch+1, updated_at=? WHERE id=?", (now, room_id))
     # The old epoch's terminal callbacks may never arrive after a stop.
     db.execute("DELETE FROM room_stream_snapshots WHERE room_id=?", (room_id,))
+    _cancel_decisions(db, room_id, cancelled_decision_ids)
     return get_room(db, room_id)
 
 
-def reserve_unassisted_turn(db, room_id, *, expected_room_epoch):
+def reserve_unassisted_turn(db, room_id, *, expected_room_epoch, cancelled_decision_ids=None):
     """Consume a slot before dispatch. Only the first over-budget caller pauses the room."""
     _begin_write(db)
     epoch = expected_room_epoch
@@ -481,7 +518,7 @@ def reserve_unassisted_turn(db, room_id, *, expected_room_epoch):
     if room["status"] == "paused":
         return {"reserved": False, "paused_now": False, "room": room, "event": None}
     now = time()
-    room = _pause(db, room_id, now)
+    room = _pause(db, room_id, now, cancelled_decision_ids)
     msg = append_message(db, room_id, root_id=f"pause:{room['epoch']}", kind="system",
                          body=f"Auto-paused: reached max_turns ({room['max_turns']}) without user input.",
                          expected_room_epoch=room["epoch"], now=now)
@@ -513,7 +550,8 @@ def resume_room(db, room_id, *, reset_turns=True, expected_room_epoch=None, now=
     return get_room(db, room_id)
 
 
-def stop_seat(db, room_id, seat_id, *, pause_room=True, expected_room_epoch=None, now=None):
+def stop_seat(db, room_id, seat_id, *, pause_room=True, expected_room_epoch=None, now=None,
+              cancelled_decision_ids=None):
     room = _write_room(db, room_id)
     _check_epoch(room, expected_room_epoch)
     if type(pause_room) is not bool:
@@ -524,9 +562,10 @@ def stop_seat(db, room_id, seat_id, *, pause_room=True, expected_room_epoch=None
                         status="idle" if seat["status"] == "busy" else seat["status"])
     events = []
     if pause_room:
-        room = _pause(db, room_id, now)
+        room = _pause(db, room_id, now, cancelled_decision_ids)
         events.append(_room_event(room, "room.paused", reason="seat_stopped", seat_id=seat_id))
     else:
+        _cancel_decisions(db, room_id, cancelled_decision_ids, seat_id=seat_id)
         room = get_room(db, room_id)
     events.append(_room_event(room, "room.updated", seat_id=seat_id))
     return {"room": room, "seat": seat, "events": events}
@@ -622,13 +661,17 @@ def claim_task(db, room_id, task_id, seat_id, *, expected_room_epoch, expected_s
 
 
 def update_task(db, room_id, task_id, *, status=None, result_summary=None, needs=None, seat_id=None,
-                expected_room_epoch=None, expected_seat_epoch=None, expected_task_epoch=None, now=None):
+                expected_room_epoch=None, expected_seat_epoch=None, expected_task_epoch=None, now=None,
+                is_local_embedded=False, is_loopback_owner=False):
     """Only the owning seat may write back against its current task generation."""
-    _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
+    _, seat = _work_binding(db, room_id, seat_id, expected_room_epoch, expected_seat_epoch)
     task = get_task(db, room_id, task_id)
     _check_epoch(task, expected_task_epoch, required=True)
     if task["owner_seat_id"] != seat_id:
         raise StaleEpoch()
+    if status == "doing":
+        require_permission_allowed(seat["permission_tier"], is_local_embedded=is_local_embedded,
+                                   is_loopback_owner=is_loopback_owner)
     return _apply_task_update(db, room_id, task_id, expected_task_epoch, status, result_summary, needs, now)
 
 
@@ -755,7 +798,7 @@ def observe_event(db, seat, event, seq):
             return
         if key in event and current[key] is not None and event[key] != current[key]:
             return
-    prefix = f"turn:{turn}:"
+    prefix = f"turn:{len(turn)}:{turn}:"
     if kind != "turn.delta":
         # Bound the LIKE pattern for long IDs; instr checks the entire case-sensitive prefix.
         pattern = prefix[:1024].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
