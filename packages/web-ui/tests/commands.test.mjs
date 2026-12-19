@@ -544,6 +544,7 @@ test('stale camelCase turnId and detail-restored turns ignore late turn.stopped 
     pending_approvals: [{ request_id: 'req-c', turnId: 'C' }],
   }, eventVersion(), getState().epoch);
   const live2 = () => getState().threads.get(key2);
+  assert.equal(live2().turn, 'C');
   applyEvent({ type: 'turn.started', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'C' } },
     false, selection, 'restored', key2);
   applyEvent({ type: 'turn.approval_required', seq: ++seq, ts: new Date().toISOString(), payload: { request_id: 'req-c', turnId: 'C' } },
@@ -577,6 +578,16 @@ test('stale camelCase turnId and detail-restored turns ignore late turn.stopped 
   applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'D', message: 'Stopped D' } },
     false, selection, 'restored', key2);
   assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [false, 0, 1, 'Stopped D']);
+  // Cross-instance swap resets turn_seq; a lower seq on the new instance must still recover turn E.
+  saveDetail(key2, {
+    id: 'restored', title: 'Restored', updated_at: new Date().toISOString(), running: true,
+    turn_seq: 1, node_instance_id: 'inst-3', messages: [],
+    pending_approvals: [{ request_id: 'req-e', turnId: 'E' }],
+  }, eventVersion(), getState().epoch);
+  assert.equal(live2().turn, 'E');
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'A' } },
+    false, selection, 'restored', key2);
+  assert.deepEqual([live2().running, live2().approvals.length], [true, 1]);
 });
 
 test('turn-less failures only finish in-flight turns; replays never clobber completed metrics', async ctx => {
