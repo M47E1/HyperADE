@@ -891,20 +891,20 @@ class AutomationTests(unittest.TestCase):
             with self.assertRaises(AdapterError) as refused:
                 service.submit(AUTO, self.hub.mode_epoch())
             self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
-        # Backed-off active probe keeps slot while still running, stale, or mismatched; releases when confirmed idle.
-        with patch.object(self.hub, "read_agent", return_value=(200, {"running": True, "node_instance_id": "unit", "turn_seq": 10})):
-            self.tick()
-            self.assertIn(second, service._draining)
-        self.now += 10
-        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "unit", "turn_seq": 8})):
-            self.tick()
-            self.assertIn(second, service._draining)
-        self.now += 10
-        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "other", "turn_seq": 10})):
-            self.tick()
-            self.assertIn(second, service._draining)
-        self.now += 20
-        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "unit", "turn_seq": 10})):
+        # Backed-off active probe uses real read_agent ((status, headers, body), detail) contract.
+        for delta, detail in (
+            (0, {"running": True, "node_instance_id": "unit", "turn_seq": 10}),
+            (10, {"running": False, "node_instance_id": "unit", "turn_seq": 8}),
+            (10, {"running": False, "node_instance_id": "unit"}),
+            (20, {"running": False, "node_instance_id": "other", "turn_seq": 10}),
+        ):
+            self.now += delta
+            with patch.object(self.hub, "read_agent", return_value=(reply(detail), detail)):
+                self.tick()
+                self.assertIn(second, service._draining)
+        self.now += 40
+        idle = {"running": False, "node_instance_id": "unit", "turn_seq": 10}
+        with patch.object(self.hub, "read_agent", return_value=(reply(idle), idle)):
             self.tick()
             self.assertNotIn(second, service._draining)
 
@@ -1002,8 +1002,12 @@ class AutomationTests(unittest.TestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                self.now += 10
-                self.tick()  # Times out while /turns is still in flight.
+                self.now += 60
+                self.tick()  # Times out while /turns is still in flight; even a due interval must wait.
+                self.assertEqual(calls, 1)
+                with self.assertRaises(AdapterError) as busy:
+                    service.submit(AUTO, self.hub.mode_epoch())
+                self.assertEqual((busy.exception.status, busy.exception.code), (429, "max_concurrent"))
                 return reply({"thread_id": "existing", "turn_id": "late-1", "turn_seq": 3, "node_instance_id": "unit"})
             return reply({"error": "thread_busy"}, 409)
 
@@ -1077,9 +1081,11 @@ class AutomationTests(unittest.TestCase):
         self.now += 10
         self.tick()
         self.finished("timeout")
-        self.assertNotIn(run["run_id"], self.hub.automations._draining)
+        # Hold the concurrency slot while room_dispatch is still in flight; release once it exits unbound.
+        self.assertIn(run["run_id"], self.hub.automations._draining)
         release.set()
         self.assertTrue(done.wait(3))
+        self.wait_for(lambda: run["run_id"] not in self.hub.automations._draining)
         self.finished("timeout")
 
     def test_thread_dispatch_worktree_receipt_and_terminal_events(self):

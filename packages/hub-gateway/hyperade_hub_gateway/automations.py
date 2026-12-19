@@ -200,6 +200,7 @@ class _Run:
     projection: tuple[int, int, str] | None = None
     room: _RoomRun | None = None
     room_status: str | None = None
+    dispatching: bool = False
     next_probe: float = 0.0
     probe_step: float = 5.0
 
@@ -321,8 +322,7 @@ class Automations:
         # A pending revision must differ from its predecessor even with a frozen/backwards clock.
         rule.update(patch, updated_at=max(now, math.nextafter(old["updated_at"], math.inf)) if old else now)
         target = _validate(rule, self.hub.local_id)
-        disabling_only = (bool(old) and not rule["enabled"] and rule["target_kind"] == old["target_kind"]
-                          and decode_json(old["target_json"]) == target)
+        disabling_only = bool(old) and bool(old["enabled"]) and patch == {"enabled": False}
         if rule["target_kind"] == "thread" and not disabling_only:
             if target.get("thread_id"):
                 self._thread_target(target)  # May project a thread; no store lock here.
@@ -525,6 +525,7 @@ class Automations:
         raw = encode_json(dict(args, prompt=prompt, request_id=request_id))
         headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
         start_seq = hub.log.cursor()
+        self._begin_dispatch(run)
         status, _, data = hub.task_request(node_id, node, path, headers, raw, expected_epoch=epoch)
         if status in (408, 504):
             raise TimeoutError
@@ -556,6 +557,7 @@ class Automations:
                     self._thread(run, epoch, target, prompt)
                     return
                 args = (target["room_id"], prompt, run.run_id)
+                self._begin_dispatch(run)
                 try:
                     inspect.signature(room_dispatch).bind(*args, mentions=mentions)
                 except (TypeError, ValueError):
@@ -579,6 +581,17 @@ class Automations:
                 timeout = isinstance(exc, TimeoutError) or getattr(exc, "status", None) in (408, 504)
                 reason = exc.code if isinstance(exc, _InvalidThreadTarget) else None
                 self._finish(run, "timeout" if timeout else "failed", reason)
+        finally:
+            with self._lock:
+                run.dispatching = False
+                if run.task is None and run.room is None and self._draining.get(run.run_id) is run:
+                    del self._draining[run.run_id]
+
+    def _begin_dispatch(self, run):
+        with self._lock:
+            if self._running.get(run.run_id) is not run:
+                raise TimeoutError
+            run.dispatching = True
 
     def _enqueue_drain(self, run):
         run.probe_step = 5.0
@@ -587,7 +600,7 @@ class Automations:
 
     def _bind(self, run, *, task=None, room=None):
         with self._lock:
-            run.task, run.room = task, room
+            run.task, run.room, run.dispatching = task, room, False
             late = self._running.get(run.run_id) is not run
             status = run.room_status
             drain = late and not status and not self.hub.closed.is_set() and (task is not None or room is not None)
@@ -627,7 +640,10 @@ class Automations:
                 changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
                                         WHERE run_id=? AND status='running'""",
                                      (status, now, summary, run.run_id)).rowcount
-            drain = status == "timeout" and (run.task is not None or run.room is not None and not run.room_status)
+            drain = status == "timeout" and (
+                run.task is not None or (run.room is not None and not run.room_status) or run.dispatching
+            )
+            cancel_now = drain and (run.task is not None or run.room is not None)
             if drain:
                 self._enqueue_drain(run)
             del self._running[run.run_id]
@@ -640,7 +656,7 @@ class Automations:
                 })
             except Exception:
                 pass  # The run is final even if the notification queue is unavailable.
-        if drain:
+        if cancel_now:
             self._cancel(run)
 
     def _cancel(self, run):
@@ -698,16 +714,16 @@ class Automations:
         if node is None or node is not self.hub.local:
             return False
         try:
-            status, detail = self.hub.read_agent(row["node_id"], node, target)
+            response, detail = self.hub.read_agent(row["node_id"], node, target)
         except Exception:
             return False
-        if status != 200 or not isinstance(detail, dict):
+        if not response or response[0] != 200 or not isinstance(detail, dict):
             return False
         d_inst = detail.get("node_instance_id")
         if d_inst and row["node_instance_id"] and d_inst != row["node_instance_id"]:
             return False
         d_seq = detail.get("turn_seq")
-        if row["turn_seq"] is not None and type(d_seq) is int and d_seq < row["turn_seq"]:
+        if row["turn_seq"] is not None and (type(d_seq) is not int or d_seq < row["turn_seq"]):
             return False
         return detail.get("running") is False
 
