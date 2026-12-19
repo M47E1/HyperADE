@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "id": "model-gateway",
+  "name": "Model Gateway",
+  "version": "0.1.0",
+  "target": "hub",
+  "author": "HyperADE",
+  "description": "Switch between your own public HTTPS providers for OpenAI-compatible models and chat, with per-channel keys and model aliases.",
+  "permissions_note": "Direct loopback owner only. Forwarding starts off. When enabled, sends model requests, chat content and the selected key to the configured provider. Keys are stored in the module's private data directory. No listener, background polling, proxies or redirects.",
+  "backend": "backend.py",
+  "ui": {
+    "entry": "ui/index.js",
+    "style": "ui/style.css",
+    "slots": [
+      {"kind": "nav_tab", "id": "gateway-tab", "label": "Model Gateway", "short_label": "Gateway", "icon": "compute"}
+    ]
+  },
+  "config_schema": [
+    {
+      "key": "enabled",
+      "label": "Allow forwarding in Model Gateway",
+      "type": "boolean",
+      "description": "If explicitly off, blocks forwarding even in the tab. If unset, the tab controls forwarding. Forwarding starts off; use the tab to enable it."
+    },
+    {
+      "key": "active_channel",
+      "label": "Initial channel ID",
+      "type": "string",
+      "description": "Optional initial selection when adding channels. Use the Model Gateway tab to change the active channel."
+    },
+    {
+      "key": "timeout_s",
+      "label": "Default timeout (seconds)",
+      "type": "number",
+      "default": 30,
+      "description": "For new channels only, from 1 to 60 seconds."
+    }
+  ]
+}

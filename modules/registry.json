@@ -86,6 +86,18 @@
       ]
     },
     {
+      "id": "model-gateway",
+      "name": "Model Gateway",
+      "version": "0.1.0",
+      "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-model-gateway-0.1.0.tar.gz",
+      "sha256": "01e99bae2d5b38f91b28ce949533c437d42185ec7a411d1a02e52b80b0c300fc",
+      "description": "Switch between your own public HTTPS providers for OpenAI-compatible models and chat, with per-channel keys and model aliases.",
+      "author": "HyperADE",
+      "slots": [
+        "nav_tab"
+      ]
+    },
+    {
       "id": "openai-compute",
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",

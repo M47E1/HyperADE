@@ -20,10 +20,13 @@ See [docs/extension-agent-guide.md](../docs/extension-agent-guide.md) for the co
 | [`design-picker`](design-picker/README.md) | `0.1.0` | `nav_tab` | - | Local bookmarklet and reviewed DOM/CSS captures for Commander, up to 50 in memory. |
 | [`issue-tracker`](issue-tracker/README.md) | `0.1.0` | `nav_tab` | - | On-demand GitHub CLI, Linear, Jira and GitLab issue templates with copyable worktree plans. |
 | [`cloud-vm-recipes`](cloud-vm-recipes/README.md) | `0.1.0` | `nav_tab` | - | Offline RunPod, Vast.ai and Lambda worker launch cards with invitation placeholders. |
+| [`model-gateway`](model-gateway/README.md) | `0.1.0` | `nav_tab` | - | Direct loopback owner only. Opt-in OpenAI-compatible models and chat via one selected public HTTPS channel, with per-channel keys and model aliases. |
 
 Each module ships `extension.json`, `backend.py`, `ui/index.js`, `ui/style.css`, `README.md`, and `AGENT_SETUP.md`. None of the modules make outbound network requests on import or startup.
 
 Quota Panel and Bot Bridge require a Hub with the matching capability grants. Schema 1 uses a bracketed declaration at the start of `permissions_note`; the Hub also checks the module ID, target and active registration. Their tabs manage list-valued settings under their own private `ext-data/<id>` directories, not the generic scalar settings form. Only Bot Bridge has a provider-authenticated inbound route. Webhook Inbox still requires Hub authentication.
+
+Model Gateway needs no capability grant. It requires a Hub that supplies the trusted `direct_loopback_owner` request flag; older hosts fail closed. Configure channels and keys in its tab, not in the scalar settings form.
 
 ## Packaging & Validation
 

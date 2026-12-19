@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]
 MODULES_DIR = ROOT / "modules"
 EXPECTED_MODULES = (
     "api-connector", "bot-bridge", "cloud-vm-recipes", "design-picker", "info-feed",
-    "issue-tracker", "local-rag", "openai-compute", "quota-panel", "webhook-inbox",
+    "issue-tracker", "local-rag", "model-gateway", "openai-compute", "quota-panel", "webhook-inbox",
 )
 REQUIRED_FILES = ("extension.json", "backend.py", "ui/index.js", "ui/style.css", "README.md", "AGENT_SETUP.md")
 
