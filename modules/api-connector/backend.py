@@ -1,5 +1,6 @@
 """Hub backend for the API Connector demo module."""
 
+from array import array
 from http.client import HTTPException
 import json
 import math
@@ -35,7 +36,6 @@ _JSON_ESC_MAP = {
     '\\"': '"', "\\\\": "\\", "\\/": "/", "\\b": "\b",
     "\\f": "\f", "\\n": "\n", "\\r": "\r", "\\t": "\t",
 }
-_UNSET = object()
 
 
 def _has_ctrl(value):
@@ -156,162 +156,54 @@ def _read_limited(stream, limit, deadline):
     return bytes(buf), truncated
 
 
-def _hex_pat(byte):
-    hi, lo = f"{byte:02x}"
-    hp = f"[{hi}{hi.upper()}]" if hi.isalpha() else hi
-    lp = f"[{lo}{lo.upper()}]" if lo.isalpha() else lo
-    return f"%{hp}{lp}"
+# Keep auth headers and target URLs out of diagnostics. For upstream echoes,
+# match literals and one URL-encoding layer, not ambiguous mixed/nested escapes.
+_URL_BYTE = re.compile(rb"%[0-9a-fA-F]{2}|.", re.DOTALL)
 
 
-_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-
-
-def _match_pct_bytes(text, pos, target):
-    end = pos + 3 * len(target)
-    if end > len(text):
-        return False
-    for idx, expected in enumerate(target):
-        off = pos + 3 * idx
-        if text[off] != "%" or text[off + 1] not in _HEX_CHARS or text[off + 2] not in _HEX_CHARS:
-            return False
-        if int(text[off + 1:off + 3], 16) != expected:
-            return False
-    return True
-
-
-def _redact_pct_nfa(text, secret, *, plus_space, ignore_case=False):
-    m = len(secret)
-    if m == 0 or not text:
-        return text
-    lit_sets = []
-    byte_sets = []
-    for ch in secret:
-        forms = {ch}
-        if ignore_case:
-            forms.add(ch.lower())
-            forms.add(ch.upper())
-        lits = {c for c in forms if len(c) == 1}
-        if plus_space and ch == " ":
-            lits.add("+")
-        lit_sets.append(lits)
-        byte_sets.append(tuple(sorted({c.encode("utf-8") for c in forms})))
-    n = len(text)
-    pending = {}
-    spans = []
-    for i in range(n):
-        ch = text[i]
-        cur = pending.pop(i, None)
-        if ch in lit_sets[0] or (ch == "%" and any(_match_pct_bytes(text, i, b) for b in byte_sets[0])):
-            if cur is None:
-                cur = {0: i}
-            elif 0 not in cur:
-                cur[0] = i
-        if not cur:
-            continue
-        for k, start in cur.items():
-            adv = []
-            if ch in lit_sets[k]:
-                adv.append(i + 1)
-            if ch == "%":
-                for b in byte_sets[k]:
-                    if _match_pct_bytes(text, i, b):
-                        adv.append(i + 3 * len(b))
-            nk = k + 1
-            for nxt in adv:
-                if nk == m:
-                    spans.append((start, nxt))
-                else:
-                    bucket = pending.setdefault(nxt, {})
-                    prev = bucket.get(nk)
-                    if prev is None or start < prev:
-                        bucket[nk] = start
-    if not spans:
-        return text
-    spans.sort(key=lambda pair: (pair[0], -pair[1]))
-    out = []
-    last = 0
-    for s, e in spans:
-        if s >= last:
-            out.append(text[last:s])
-            out.append("[REDACTED]")
-            last = e
-        elif e > last:
-            last = e
-    out.append(text[last:])
-    return "".join(out)
-
-
-def _redact_pct_pass(text, secret_bytes, *, plus_space, ignore_case=False):
-    buf = bytearray()
-    starts = []
-    ends = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
-            buf.append(int(text[i + 1:i + 3], 16))
-            starts.append(i)
-            ends.append(i + 3)
-            i += 3
-        elif plus_space and ch == "+":
-            buf.append(0x20)
-            starts.append(i)
-            ends.append(i + 1)
-            i += 1
-        else:
-            enc = ch.encode("utf-8")
-            buf.extend(enc)
-            for _ in enc:
-                starts.append(i)
-                ends.append(i + 1)
-            i += 1
-    hay = bytes(buf)
-    if ignore_case:
-        if secret_bytes.decode("utf-8", errors="replace").lower() in hay.decode("utf-8", errors="replace").lower():
-            return "[REDACTED]"
-        return text
-    m = len(secret_bytes)
-    pos = hay.find(secret_bytes)
-    if pos < 0:
-        return text
-    out = []
-    last = 0
-    while pos >= 0:
-        s = starts[pos]
-        e = ends[pos + m - 1]
-        if s >= last:
-            out.append(text[last:s])
-            out.append("[REDACTED]")
-            last = e
-        pos = hay.find(secret_bytes, pos + m)
-    out.append(text[last:])
-    return "".join(out)
-
-
-def _redact_plain(text, secret, *, ignore_case=False):
-    if not secret or not text:
-        return text
+def _split_secret(text, secret, ignore_case):
     variants = {
         secret,
-        json.dumps(secret, ensure_ascii=True)[1:-1],
-        json.dumps(secret, ensure_ascii=False)[1:-1],
+        urlparse.quote(secret),
         urlparse.quote(secret, safe=""),
         urlparse.quote_plus(secret),
+        json.dumps(secret, ensure_ascii=True)[1:-1],
+        json.dumps(secret, ensure_ascii=False)[1:-1],
         secret.replace("/", "\\/"),
     }
-    for variant in sorted((v for v in variants if v), key=len, reverse=True):
-        text = text.replace(variant, "[REDACTED]")
+    if ignore_case:
+        variants = {v.lower() for v in variants}
+        secret = secret.lower()
+    # Insert markers only after scanning; short keys can occur in "[REDACTED]".
+    parts = [text]
+    for variant in sorted(variants, key=lambda v: (-len(v), v)):
+        if variant in text:
+            parts = [piece for part in parts for piece in part.split(variant)]
     if "%" in text or (" " in secret and "+" in text):
-        if len(secret) <= 256 and ("%" in secret or ignore_case):
-            text = _redact_pct_nfa(text, secret, plus_space=" " in secret, ignore_case=ignore_case)
-        else:
-            secret_bytes = secret.encode("utf-8")
-            if "%" in text:
-                text = _redact_pct_pass(text, secret_bytes, plus_space=False, ignore_case=ignore_case)
-            if " " in secret and "+" in text:
-                text = _redact_pct_pass(text, secret_bytes, plus_space=True, ignore_case=ignore_case)
-    return text
+        parts = [piece for part in parts for piece in _split_url(part, secret, ignore_case)]
+    return parts
+
+
+def _split_url(text, secret, ignore_case):
+    # Compare decoded bytes, but splice only matched spans from the original.
+    if len(text) < len(secret):
+        return [text]
+    raw = text.encode("utf-8")
+    view = urlparse.unquote_to_bytes(raw.replace(b"+", b" ") if " " in secret else raw)
+    needle = secret.encode("utf-8")
+    if ignore_case:
+        view = view.lower()
+    if needle not in view:
+        return [text]
+    offsets = array("I", (m.start() for m in _URL_BYTE.finditer(raw)))
+    offsets.append(len(raw))
+    parts = []
+    pos = 0
+    for part in view.split(needle):
+        end = pos + len(part)
+        parts.append(raw[offsets[pos]:offsets[end]].decode("utf-8"))
+        pos = end + len(needle)
+    return parts
 
 
 def _decode_json_escapes(text):
@@ -325,22 +217,20 @@ def _decode_json_escapes(text):
 
 
 def _redact_text(text, secret, *, ignore_case=False):
-    if not secret or not text:
+    if not isinstance(secret, str) or not secret or len(text) < len(secret):
         return text
-    out = _redact_plain(text, secret, ignore_case=ignore_case)
-    if "\\" in out:
-        decoded = _decode_json_escapes(out)
+    parts = _split_secret(text, secret, ignore_case)
+    for i, part in enumerate(parts):
+        if "\\" not in part or len(part) < len(secret):
+            continue
+        decoded = _decode_json_escapes(part)
         if ignore_case:
-            decoded_cmp = decoded.lower()
-            if decoded_cmp != out:
-                redacted = _redact_plain(decoded_cmp, secret, ignore_case=True)
-                if redacted != decoded_cmp:
-                    out = redacted
-        elif decoded != out:
-            redacted = _redact_plain(decoded, secret)
-            if redacted != decoded:
-                out = redacted
-    return out
+            decoded = decoded.lower()
+        if decoded != part:
+            pieces = _split_secret(decoded, secret, ignore_case)
+            if len(pieces) > 1:
+                parts[i] = "[REDACTED]".join(pieces)
+    return "[REDACTED]".join(parts)
 
 
 def _redact_json_value(value, secret):
@@ -351,6 +241,11 @@ def _redact_json_value(value, secret):
     def _check_scalar(item):
         if isinstance(item, float) and not math.isfinite(item):
             raise ValueError("non_finite_json_number")
+        # Mask scalar echoes here, never the JSON syntax or already masked strings.
+        if secret:
+            literal = json.dumps(item)
+            if secret in literal:
+                return literal.replace(secret, "[REDACTED]")
         return item
 
     if isinstance(value, str):
@@ -403,13 +298,7 @@ def _trunc_utf8(text, limit):
 def _clean_content_type(raw_header, secret):
     raw = (raw_header or "").split(";", 1)[0].strip()
     raw = "".join(c for c in raw if ord(c) >= 0x20 and not (0x7F <= ord(c) <= 0x9F))
-    lower = raw.lower()
-    if secret:
-        lower = _redact_text(lower, secret, ignore_case=True)
-        lo_secret = secret.lower()
-        if lo_secret != secret:
-            lower = _redact_text(lower, lo_secret, ignore_case=True)
-    return lower[:256]
+    return _redact_text(raw.lower(), secret, ignore_case=True)[:256]
 
 
 def _preview(raw, secret, was_truncated):
@@ -422,7 +311,6 @@ def _preview(raw, secret, was_truncated):
         except (ValueError, RecursionError):
             pass
         else:
-            formatted = _redact_plain(formatted, secret)
             return _trunc_utf8(formatted, _MAX_RESP_BYTES)
     redacted = _redact_text(text, secret)
     clipped, clipped_trunc = _trunc_utf8(redacted, _MAX_RESP_BYTES)
@@ -440,11 +328,12 @@ def register_hub(ctx):
     def info(_req):
         cfg = ctx.get_config() or {}
         valid = _validate_base_url(cfg.get("base_url"))
+        secret = cfg.get("api_key")
         default_path = _validate_path(cfg.get("default_path")) or _DEFAULT_PATH
         return {
             "configured": valid is not None,
-            "base_url": _format_host(valid[1]) if valid else "",
-            "default_path": default_path,
+            "base_url": _redact_text(_format_host(valid[1]), secret) if valid else "",
+            "default_path": _redact_text(default_path, secret),
         }
 
     def proxy_request(req):
@@ -495,41 +384,37 @@ def register_hub(ctx):
         }
         if out_bytes is not None:
             headers["Content-Type"] = "application/json"
-        if auth_header is not None and auth_value is not None:
-            headers[auth_header] = auth_value
         timeout = _clamp_timeout(cfg.get("timeout_sec"))
-        upstream_req = urlrequest.Request(target, data=out_bytes, headers=headers, method=method)
         deadline = time.monotonic() + timeout
         try:
+            upstream_req = urlrequest.Request(target, data=out_bytes, headers=headers, method=method)
+            if auth_header is not None:
+                upstream_req.add_unredirected_header(auth_header, auth_value)
             with opener.open(upstream_req, timeout=timeout) as resp:
                 ctype = _clean_content_type(resp.headers.get("Content-Type"), secret)
                 body_bytes, truncated = _read_limited(resp, _MAX_RESP_BYTES, deadline)
                 status = resp.status
         except urlerror.HTTPError as exc:
-            code = exc.code
-            ctype = _clean_content_type(exc.headers.get("Content-Type"), secret) if exc.headers else ""
+            status = exc.code
             try:
-                if 300 <= code < 400:
+                if 300 <= status < 400:
                     return 502, {
                         "error": "redirect_blocked",
-                        "message": f"Upstream redirect (HTTP {code}) was rejected.",
-                        "status": code,
+                        "message": f"Upstream redirect (HTTP {status}) was rejected.",
+                        "status": status,
                         "ok": False,
                         "content_type": "",
                         "body": "",
                     }
+                ctype = _clean_content_type(exc.headers.get("Content-Type"), secret) if exc.headers else ""
                 body_bytes, truncated = _read_limited(exc, _MAX_RESP_BYTES, deadline)
-            except (TimeoutError, OSError):
+            except (HTTPException, OSError):
                 body_bytes, truncated = b"", False
             finally:
                 exc.close()
-            text, truncated = _preview(body_bytes, secret, truncated)
-            if truncated:
-                text += "\n... [truncated at 256 KiB]"
-            return 200, {"status": code, "ok": False, "content_type": ctype, "body": text}
         except TimeoutError:
             return 502, {"error": "upstream_timeout", "message": "Upstream API request timed out."}
-        except (urlerror.URLError, HTTPException, OSError):
+        except (urlerror.URLError, HTTPException, OSError, ValueError):
             return 502, {"error": "upstream_unreachable", "message": "Could not reach configured API endpoint."}
         text, truncated = _preview(body_bytes, secret, truncated)
         if truncated:

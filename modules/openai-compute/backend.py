@@ -1,5 +1,6 @@
 """Hub backend for the OpenAI-Compatible Compute demo module."""
 
+from array import array
 import hashlib
 from http.client import HTTPException
 import json
@@ -13,7 +14,6 @@ _MAX_RESP_BYTES = 1 << 20
 _MAX_MODELS = 200
 _DEFAULT_LABEL = "Local / OpenAI API"
 _DEFAULT_TIMEOUT = 5.0
-_UNSET = object()
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -61,9 +61,9 @@ def _clamp_timeout(value):
     return _DEFAULT_TIMEOUT
 
 
-def _clean_label(value):
+def _clean_label(value, secret=None):
     if isinstance(value, str) and value.strip():
-        return value.strip().replace("\x00", "")[:80]
+        return _redact_secret(value.strip().replace("\x00", ""), secret)[:80]
     return _DEFAULT_LABEL
 
 
@@ -80,145 +80,48 @@ def _read_limited(stream, limit, deadline):
             raise ValueError("response_too_large")
 
 
-def _hex_pat(byte):
-    hi, lo = f"{byte:02x}"
-    hp = f"[{hi}{hi.upper()}]" if hi.isalpha() else hi
-    lp = f"[{lo}{lo.upper()}]" if lo.isalpha() else lo
-    return f"%{hp}{lp}"
-
-
-_HEX_CHARS = frozenset("0123456789abcdefABCDEF")
-
-
-def _redact_pct_pass(text, secret_bytes, *, plus_space):
-    buf = bytearray()
-    starts = []
-    ends = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "%" and i + 2 < n and text[i + 1] in _HEX_CHARS and text[i + 2] in _HEX_CHARS:
-            buf.append(int(text[i + 1:i + 3], 16))
-            starts.append(i)
-            ends.append(i + 3)
-            i += 3
-        elif plus_space and ch == "+":
-            buf.append(0x20)
-            starts.append(i)
-            ends.append(i + 1)
-            i += 1
-        else:
-            enc = ch.encode("utf-8")
-            buf.extend(enc)
-            for _ in enc:
-                starts.append(i)
-                ends.append(i + 1)
-            i += 1
-    hay = bytes(buf)
-    m = len(secret_bytes)
-    pos = hay.find(secret_bytes)
-    if pos < 0:
-        return text
-    out = []
-    last = 0
-    while pos >= 0:
-        s = starts[pos]
-        e = ends[pos + m - 1]
-        if s >= last:
-            out.append(text[last:s])
-            out.append("[REDACTED]")
-            last = e
-        pos = hay.find(secret_bytes, pos + m)
-    out.append(text[last:])
-    return "".join(out)
-
-
-def _match_pct_bytes(text, pos, target):
-    end = pos + 3 * len(target)
-    if end > len(text):
-        return False
-    for idx, expected in enumerate(target):
-        off = pos + 3 * idx
-        if text[off] != "%" or text[off + 1] not in _HEX_CHARS or text[off + 2] not in _HEX_CHARS:
-            return False
-        if int(text[off + 1:off + 3], 16) != expected:
-            return False
-    return True
-
-
-def _redact_pct_nfa(text, secret, *, plus_space):
-    m = len(secret)
-    if m == 0 or not text:
-        return text
-    lit_sets = []
-    byte_sets = []
-    for ch in secret:
-        lits = {ch}
-        if plus_space and ch == " ":
-            lits.add("+")
-        lit_sets.append(lits)
-        byte_sets.append(ch.encode("utf-8"))
-    n = len(text)
-    pending = {}
-    spans = []
-    for i in range(n):
-        ch = text[i]
-        cur = pending.pop(i, None)
-        if ch in lit_sets[0] or (ch == "%" and _match_pct_bytes(text, i, byte_sets[0])):
-            if cur is None:
-                cur = {0: i}
-            elif 0 not in cur:
-                cur[0] = i
-        if not cur:
-            continue
-        for k, start in cur.items():
-            adv = []
-            if ch in lit_sets[k]:
-                adv.append(i + 1)
-            if ch == "%" and _match_pct_bytes(text, i, byte_sets[k]):
-                adv.append(i + 3 * len(byte_sets[k]))
-            nk = k + 1
-            for nxt in adv:
-                if nk == m:
-                    spans.append((start, nxt))
-                else:
-                    bucket = pending.setdefault(nxt, {})
-                    prev = bucket.get(nk)
-                    if prev is None or start < prev:
-                        bucket[nk] = start
-    if not spans:
-        return text
-    spans.sort(key=lambda pair: (pair[0], -pair[1]))
-    out = []
-    last = 0
-    for s, e in spans:
-        if s >= last:
-            out.append(text[last:s])
-            out.append("[REDACTED]")
-            last = e
-        elif e > last:
-            last = e
-    out.append(text[last:])
-    return "".join(out)
+# Keep auth headers and target URLs out of diagnostics. For upstream echoes,
+# match literals and one URL-encoding layer, not ambiguous mixed/nested escapes.
+_URL_BYTE = re.compile(rb"%[0-9a-fA-F]{2}|.", re.DOTALL)
 
 
 def _redact_secret(text, secret):
-    if not secret or not text:
+    if not isinstance(secret, str) or not secret or len(text) < len(secret):
         return text
-    variants = {secret, urlparse.quote(secret, safe=""), urlparse.quote_plus(secret)}
-    for variant in sorted((v for v in variants if v), key=len, reverse=True):
-        text = text.replace(variant, "[REDACTED]")
+    variants = {
+        secret,
+        urlparse.quote(secret),
+        urlparse.quote(secret, safe=""),
+        urlparse.quote_plus(secret),
+    }
+    # Insert markers only after scanning; short keys can occur in "[REDACTED]".
+    parts = [text]
+    for variant in sorted(variants, key=lambda v: (-len(v), v)):
+        if variant in text:
+            parts = [piece for part in parts for piece in part.split(variant)]
     if "%" in text or (" " in secret and "+" in text):
-        if len(secret) <= 256 and "%" in secret:
-            text = _redact_pct_nfa(text, secret, plus_space=" " in secret)
-        else:
-            secret_bytes = secret.encode("utf-8")
-            if "%" in text:
-                text = _redact_pct_pass(text, secret_bytes, plus_space=False)
-            if " " in secret and "+" in text:
-                text = _redact_pct_pass(text, secret_bytes, plus_space=True)
-    return text
+        parts = [piece for part in parts for piece in _split_url(part, secret)]
+    return "[REDACTED]".join(parts)
+
+
+def _split_url(text, secret):
+    # Compare decoded bytes, but splice only matched spans from the original.
+    if len(text) < len(secret):
+        return [text]
+    raw = text.encode("utf-8")
+    view = urlparse.unquote_to_bytes(raw.replace(b"+", b" ") if " " in secret else raw)
+    needle = secret.encode("utf-8")
+    if needle not in view:
+        return [text]
+    offsets = array("I", (m.start() for m in _URL_BYTE.finditer(raw)))
+    offsets.append(len(raw))
+    parts = []
+    pos = 0
+    for part in view.split(needle):
+        end = pos + len(part)
+        parts.append(raw[offsets[pos]:offsets[end]].decode("utf-8"))
+        pos = end + len(needle)
+    return parts
 
 
 def _config_fingerprint(cfg, valid):
@@ -273,7 +176,8 @@ def register_hub(ctx):
         state.update(fp=fp, checked=False, online=False, latency_ms=None, models=[], error="")
 
     def _snapshot_locked(cfg, valid, fp, *, invalidate=True):
-        label = _clean_label(cfg.get("provider_label"))
+        secret = cfg.get("api_key")
+        label = _clean_label(cfg.get("provider_label"), secret)
         if valid is None:
             if invalidate and state["fp"] is not None:
                 _clear_locked(None)
@@ -296,7 +200,7 @@ def register_hub(ctx):
         return {
             "configured": True,
             "label": label,
-            "host": _format_host(parts),
+            "host": _redact_secret(_format_host(parts), secret),
             "checked": state["checked"] if same else False,
             "online": state["online"] if same else False,
             "latency_ms": state["latency_ms"] if same else None,
@@ -380,9 +284,9 @@ def register_hub(ctx):
             "Accept": "application/json",
             "User-Agent": "HyperADE-OpenAI-Compute/0.1",
         }
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
         req = urlrequest.Request(target, headers=headers, method="GET")
+        if api_key:
+            req.add_unredirected_header("Authorization", f"Bearer {api_key}")
         started = time.monotonic()
         deadline = started + timeout
         try:

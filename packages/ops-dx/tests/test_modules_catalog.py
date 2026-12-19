@@ -13,8 +13,10 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import threading
+from time import process_time
 import unittest
 from unittest import mock
+from urllib import error as urlerror, parse as urlparse
 
 from hyperade_adapter_base.blocks import redact as host_redact
 from hyperade_hub_gateway.extensions import validate_context_response
@@ -1172,6 +1174,76 @@ console.log("UI_RACE_OK");
             finally:
                 ctx._close()
 
+    def test_request_credentials_stay_out_of_diagnostics(self):
+        secret = "private+key &value"
+        path = "/check?v=1&q=hello%20world&key=" + urlparse.quote_plus(secret)
+        base = "https://example.test/private-target"
+        for module, get, post, header, prefix in (
+            ("api-connector", "info", "request", "X-Private", "Token "),
+            ("openai-compute", "models", "probe", "Authorization", "Bearer "),
+        ):
+            with self.subTest(module=module), mock.patch("urllib.request.build_opener") as build:
+                opener = build.return_value
+                opener.open.side_effect = urlerror.URLError(f"{header}: {prefix}{secret} at {base}{path}")
+                ctx = _mount_backend(module, config={
+                    "base_url": base, "api_key": secret, "default_path": path,
+                    "auth_header": header, "auth_prefix": prefix, "provider_label": f"Lab {secret}",
+                })
+                self.addCleanup(ctx._close)
+                st, _, info, before = _call(ctx, "GET", get)
+                self.assertEqual(st, 200)
+                if get == "info":
+                    self.assertEqual(info["default_path"], "/check?v=1&q=hello%20world&key=[REDACTED]")
+                else:
+                    self.assertEqual(info["label"], "Lab [REDACTED]")
+                body = {"method": "GET", "path": path} if post == "request" else None
+                st, _, data, failed = _call(ctx, "POST", post, body=body)
+                self.assertEqual(st, 502)
+                self.assertIn(data["error"], ("upstream_unreachable", "Endpoint unreachable"))
+                req = opener.open.call_args.args[0]
+                self.assertEqual(req.get_header(header.capitalize()), prefix + secret)
+                self.assertNotIn(header.capitalize(), req.headers)
+                for private in (secret, urlparse.quote_plus(secret), header, prefix, "private-target"):
+                    self.assertNotIn(private.encode(), before + failed)
+
+    def test_redaction_standard_forms_and_text_fidelity(self):
+        api = _load_script("_api_echo", MODULES_DIR / "api-connector/backend.py")
+        oai = _load_script("_oai_echo", MODULES_DIR / "openai-compute/backend.py")
+        secret = "Ab%41/é +&?"
+        forms = [secret, urlparse.quote(secret), urlparse.quote(secret, safe=""), urlparse.quote_plus(secret)]
+        plain = "All systems OK. 100% ready.\nhttps://example.test/a%2Fb?q=caf%C3%A9+tea&x=%ff&n=42 %z %2"
+        echo = plain + " | " + " | ".join(forms)
+        expected = plain + " | [REDACTED]" * len(forms)
+        self.assertEqual(api._preview(echo.encode(), secret, False), (expected, False))
+        doc = {"data": [{"id": f"m{i}-{form}"} for i, form in enumerate(forms)]}
+        self.assertEqual(oai._extract_models(doc, secret), [f"m{i}-[REDACTED]" for i in range(len(forms))])
+        for redact in (api._redact_text, oai._redact_secret):
+            self.assertEqual(redact(plain, "demo key"), plain)
+            self.assertEqual(redact(plain + " café d%65mo+key %2f", "demo key"), plain + " café [REDACTED] %2f")
+        self.assertEqual(api._clean_content_type("application/vnd.%44emo%2f%4bey+json", "demo/key"),
+                         "application/vnd.[REDACTED]+json")
+
+    def test_redaction_short_special_and_repetitive_inputs(self):
+        api = _load_script("_api_short", MODULES_DIR / "api-connector/backend.py")
+        oai = _load_script("_oai_short", MODULES_DIR / "openai-compute/backend.py")
+        for redact in (api._redact_text, oai._redact_secret):
+            self.assertEqual(redact("keep %20 + words", ""), "keep %20 + words")
+            self.assertEqual(redact("", "x"), "")
+            self.assertEqual(redact("E %45 %20", "E"), "[REDACTED] [REDACTED] %20")
+            for key in ("x", "%", "+", "/", "[", "]", ".*?"):
+                with self.subTest(redact=redact.__name__, key=key):
+                    text = f"left {key} middle {urlparse.quote_plus(key)} right"
+                    self.assertEqual(redact(text, key), "left [REDACTED] middle [REDACTED] right")
+            key = "%" * 240 + "Z"
+            repeated = "%25" * 80000
+            started = process_time()
+            self.assertEqual(redact(repeated + " " + key, key), repeated + " [REDACTED]")
+            self.assertLess(process_time() - started, 5)
+        for key in ('"', "E", "123"):
+            doc = {"echo": key, "n": 123}
+            preview, _ = api._preview(json.dumps(doc).encode(), key, False)
+            self.assertEqual(json.loads(preview), {"echo": "[REDACTED]", "n": "[REDACTED]" if key == "123" else 123})
+
     def test_webhook_inbox_non_dict_roots_and_escape_redaction(self):
         secret = "demo/key"
         ctx = _mount_backend("webhook-inbox", config={"signing_secret": secret})
@@ -1533,11 +1605,10 @@ console.log("UI_ORDER_OK");
         self.assertEqual(ct_doti, "application/vnd.[REDACTED]")
         ct_doti_lit = api_mod._clean_content_type("application/vnd.İkey", "İkey")
         self.assertEqual(ct_doti_lit, "application/vnd.[REDACTED]")
-        # B4a-1: literal %xx inside secret mixed with encoded slash, plus overlapping NFA confluence (1a%3).
-        self.assertEqual(api_mod._redact_text("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
-        self.assertEqual(oai_mod._redact_secret("v=a%41%2Fb&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
-        self.assertEqual(api_mod._redact_text("1%61%31%61%3", "1a%3"), "[REDACTED]")
-        self.assertEqual(oai_mod._redact_secret("1%61%31%61%3", "1a%3"), "[REDACTED]")
+        # B4a-1: literal percent sequences, raw and quoted once.
+        for redact in (api_mod._redact_text, oai_mod._redact_secret):
+            self.assertEqual(redact("v=a%41/b&w=a%2541%2Fb", "a%41/b"), "v=[REDACTED]&w=[REDACTED]")
+            self.assertEqual(redact("1a%3 1a%253", "1a%3"), "[REDACTED] [REDACTED]")
         for cache_key in list(_re._cache):
             self.assertNotIn("demo", str(cache_key))
             self.assertNotIn("a%41", str(cache_key))

@@ -6,7 +6,7 @@
       "name": "API Connector",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-api-connector-0.1.0.tar.gz",
-      "sha256": "c41c2942035cdaf5d0836cc35e643b29cf08f98bcd228b6e067b771b165bf686",
+      "sha256": "95944947764ffaa0c0e50cbe892a36d65b755258b6c101c1e985fcb07e778988",
       "description": "Minimal REST API connector template with masked secret storage and a safe GET/POST request tester.",
       "author": "HyperADE",
       "slots": [
@@ -102,7 +102,7 @@
       "name": "OpenAI-Compatible Compute",
       "version": "0.1.0",
       "url": "https://github.com/M47E1/HyperADE/releases/latest/download/hyperade-mod-openai-compute-0.1.0.tar.gz",
-      "sha256": "837c0c6e7f92844dacf43713eb79ea53ef0754670255d5f71369eb31eea56a47",
+      "sha256": "5dc5701ae7c57608c9b48a798b56b09262a4131d14cb017137b27be1f86fff32",
       "description": "Probe an OpenAI-compatible /models endpoint (Ollama, LM Studio, vLLM, or hosted API) and display available models.",
       "author": "HyperADE",
       "slots": [
