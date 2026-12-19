@@ -969,12 +969,13 @@ class HubExtensions(ExtensionRegistry):
             return 32 << 10
         return MAX_CONTEXT_REQ_BYTES if self._context_route(ext_id, relative) else DEFAULT_MAX_JSON_BYTES
 
-    def dispatch(self, ext_id, method, subpath, query, headers, body):
+    def dispatch(self, ext_id, method, subpath, query, headers, body, *, direct_loopback_owner=False):
         # An ungranted privileged declaration must not reach a handler, even
         # with a Hub cookie. Ordinary modules have no entry in this map.
         if self.policy.granted_capabilities.get(ext_id) == ():
             return reply({"error": "forbidden"}, 403)
         if (ext_id, method, subpath) == ("bot-bridge", "POST", "inbound"):
+            direct_loopback_owner = False
             if not self.accepts_bot_inbound():
                 return reply({"error": "forbidden"}, 403)
             # Reject duplicates before ExtensionHeaders folds them; forward no Hub credentials.
@@ -992,7 +993,8 @@ class HubExtensions(ExtensionRegistry):
             return reply({"error": "payload_too_large"}, 413)
         if provider and not _valid_context_request(body):
             return reply({"error": "invalid_request"}, 400)
-        result = super().dispatch(ext_id, method, subpath, query, headers, body)
+        result = super().dispatch(ext_id, method, subpath, query, headers, body,
+                                  direct_loopback_owner=direct_loopback_owner is True)
         return validate_context_response(*result) if provider else result
 
     def close(self):

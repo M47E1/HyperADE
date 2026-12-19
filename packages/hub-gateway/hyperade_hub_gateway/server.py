@@ -864,7 +864,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._deny(409, "setup_disabled_in_demo")
                 if not loop or scoped is not None:
                     return self._deny(403, "local_setup_only")
-            desktop_route = path in ("/api/events", "/api/mesh/state") or path.endswith("/drop/outbox/share")
+            desktop_route = (path in ("/api/events", "/api/mesh/state")
+                             or path.endswith("/drop/outbox/share") or path.startswith("/api/ext/"))
             return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=loop and scoped is None,
                                   git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
                                   local_desktop=desktop_route and loop and scoped is None and self._primary_local(peer),
@@ -1100,8 +1101,9 @@ class Handler(BaseHTTPRequestHandler):
                      if method == "POST" else nullcontext())
             with scope:
                 hub.require_live_extensions()
-                return self._send(hub.extensions.dispatch(ext_id, method, relative, extension_query(url.query),
-                                                          self.headers, body))
+                return self._send(hub.extensions.dispatch(
+                    ext_id, method, relative, extension_query(url.query), self.headers, body,
+                    direct_loopback_owner=bool(owner_on_loopback and local_desktop and scoped is None)))
         if method == "POST" and (inbox_match := _INBOX_RESOLVE.fullmatch(path)):
             if url.query or url.path != path:
                 return self._deny(400, "invalid_request")

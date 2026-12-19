@@ -64,9 +64,11 @@ class ExtensionRequest:
     query: dict
     headers: Mapping[str, str]
     body: bytes
+    direct_loopback_owner: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "headers", ExtensionHeaders(self.headers if self.headers is not None else {}))
+        object.__setattr__(self, "direct_loopback_owner", self.direct_loopback_owner is True)
 
 
 class ExtensionContext:
@@ -170,9 +172,10 @@ class ExtensionRegistry:
     def listing(self):
         return deepcopy(self._rows)
 
-    def dispatch(self, ext_id, method, subpath, query, headers, body):
+    def dispatch(self, ext_id, method, subpath, query, headers, body, *, direct_loopback_owner=False):
         ctx = self._contexts.get(validate_ext_id(ext_id))
-        req = ExtensionRequest(method, extension_subpath(subpath), query, headers, body or b"")
+        req = ExtensionRequest(method, extension_subpath(subpath), query, headers, body or b"",
+                               direct_loopback_owner=direct_loopback_owner is True)
         return ctx._dispatch(req) if ctx is not None else _json(404, {"error": "not_found"})
 
     def close(self):
