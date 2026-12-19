@@ -22,6 +22,7 @@ _METADATA_LIMIT = 16 * 1024 * 1024
 _UNTRACKED_LIMIT = 1024 * 1024
 _GRAM = 8
 _GRAM_LIMIT = 16384
+_GRAM_SCAN_LIMIT = 1024
 _CHUNK = 64
 # Leave space below 1 MiB for the node's workspace fields, well below the Hub's 4 MiB.
 _JSON_LIMIT = (1 << 20) - (64 << 10)
@@ -332,21 +333,32 @@ def _similar_moves(git, rev, added, deleted):
 
 
 def _similarity(first, second):
-    limit = max(len(first), len(second))
-    if not limit or min(len(first), len(second)) * 2 < limit:
+    """Score how much of restricted source `first` appears in `second`."""
+    if not first or not second:
         return 0.0
+    src_len, dst_len = len(first), len(second)
+    max_len = max(src_len, dst_len)
+    # Very short sources (< _GRAM bytes) use symmetric ratio to avoid matching
+    # tiny boilerplate lines inside unrelated large files.
+    denom = src_len if src_len >= _GRAM else max_len
     left_lines = Counter(first.splitlines(keepends=True))
     right_lines = Counter(second.splitlines(keepends=True))
-    ratio = sum(len(part) * n for part, n in (left_lines & right_lines).items()) / limit
-    if ratio >= 0.5 or min(len(first), len(second)) < _GRAM:
+    ratio = sum(len(part) * n for part, n in (left_lines & right_lines).items()) / denom
+    if ratio >= 0.5 or min(src_len, dst_len) < _GRAM:
         return ratio
-    if limit <= _GRAM_LIMIT:
-        left = Counter(first[i:i + _GRAM] for i in range(len(first) - _GRAM + 1))
-        right = Counter(second[i:i + _GRAM] for i in range(len(second) - _GRAM + 1))
-        return max(ratio, sum((left & right).values()) / (limit - _GRAM + 1))
-    left = Counter(first[i:i + _CHUNK] for i in range(0, len(first), _CHUNK))
-    right = Counter(second[i:i + _CHUNK] for i in range(0, len(second), _CHUNK))
-    return max(ratio, sum(len(part) * n for part, n in (left & right).items()) / limit)
+    if max_len <= _GRAM_LIMIT:
+        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
+        right = Counter(second[i:i + _GRAM] for i in range(dst_len - _GRAM + 1))
+        return max(ratio, sum((left & right).values()) / (src_len - _GRAM + 1))
+    if src_len <= _GRAM_SCAN_LIMIT:
+        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
+        gram_ratio = sum(n for gram, n in left.items() if gram in second) / (src_len - _GRAM + 1)
+        if gram_ratio >= 0.5:
+            return gram_ratio
+        ratio = max(ratio, gram_ratio)
+    left = Counter(first[i:i + _CHUNK] for i in range(0, src_len, _CHUNK))
+    right = Counter(second[i:i + _CHUNK] for i in range(0, dst_len, _CHUNK))
+    return max(ratio, sum(len(part) * n for part, n in (left & right).items()) / denom)
 
 
 def _restricted_moves(git, rev, added, deleted, allowed):
@@ -396,7 +408,8 @@ def _find_moves(git, rev, changes, unsafe, directories, allowed):
     deleted = {p: c for p, c in changes.items() if c.status == b"D"}
     if not added or not deleted:
         return {}
-    moves = _exact_moves(git, rev, added, deleted, unsafe)
+    exact_moves = _exact_moves(git, rev, added, deleted, unsafe)
+    moves = dict(exact_moves)
     if unsafe and len(rev) == 1 and "--cached" not in rev:
         working = {p for p in added.keys() - moves.keys() - unsafe if not added[p].new_oid.strip(b"0")}
         if working:
@@ -415,23 +428,28 @@ def _find_moves(git, rev, changes, unsafe, directories, allowed):
         moves.update(restricted_moves)
     public_a = {p: added[p] for p in added.keys() - moves.keys() - unsafe}
     public_d = {p: deleted[p] for p in deleted.keys() - set(moves.values()) - unsafe}
-    if not public_a or not public_d:
+    exact_restricted_d = {old: deleted[old] for old in set(exact_moves.values()) if old in unsafe}
+    if not public_a:
         return moves
-
-    # Apply Git's inexact search limit to the entire unmatched matrix, not
-    # to the filtered subset or a single command-line batch.
-    _, raw, _ = git.run("config", "--type=int", "--get", "diff.renameLimit", codes=(0, 1))
-    limit = int(raw or 1000)
-    exact = sum(bool(added[p].new_oid.strip(b"0")) for p in moves)
-    if limit and (len(added) - exact) * (len(deleted) - exact) > limit * limit:
-        return moves
-
-    if directories:
-        moves.update(_collision_moves(git, rev, public_a, public_d, directories, allowed))
-    leaves_a = {p for p in public_a.keys() - directories if allowed(p)}
-    leaves_d = {p for p in public_d.keys() - directories if allowed(p)}
-    if leaves_a and leaves_d:
-        moves.update(_similar_moves(git, rev, leaves_a, leaves_d))
+    if public_d:
+        # Apply Git's inexact search limit to the entire unmatched matrix, not
+        # to the filtered subset or a single command-line batch.
+        _, raw, _ = git.run("config", "--type=int", "--get", "diff.renameLimit", codes=(0, 1))
+        limit = int(raw or 1000)
+        exact = sum(bool(added[p].new_oid.strip(b"0")) for p in exact_moves)
+        if not (limit and (len(added) - exact) * (len(deleted) - exact) > limit * limit):
+            if directories:
+                moves.update(_collision_moves(git, rev, public_a, public_d, directories, allowed))
+            leaves_a = {p for p in public_a.keys() - directories if allowed(p)}
+            leaves_d = {p for p in public_d.keys() - directories if allowed(p)}
+            if leaves_a and leaves_d:
+                moves.update(_similar_moves(git, rev, leaves_a, leaves_d))
+    # Also check still-unmatched public additions against exact-matched restricted
+    # sources so a verbatim copy cannot shield an edited copy from redaction.
+    unmatched_a = {p: added[p] for p in public_a.keys() - moves.keys() - unsafe}
+    if exact_restricted_d and unmatched_a:
+        _, extra_blocked = _restricted_moves(git, rev, unmatched_a, exact_restricted_d, allowed)
+        unsafe.update(extra_blocked)
     return moves
 
 
@@ -454,18 +472,21 @@ def _staged_restricted_moves(git, paths):
     exact_targets = defaultdict(list)
     for path in blocked:
         exact_targets[added[path].new_oid].append(path)
-    moves, matched_d = {}, set()
+    moves = {}
     for oid, names in exact_targets.items():
         originals = sources[oid]
         if len(originals) == len(names) == 1:
             moves[names[0]] = originals[0]
-            matched_d.add(originals[0])
     unmatched_a = {p: c for p, c in added.items() if p not in blocked and not _restricted(p, c)}
-    unmatched_d = {p: c for p, c in restricted_d.items() if p not in matched_d}
-    if unmatched_a and unmatched_d:
-        similar, extra = _restricted_moves(git, ("--cached",), unmatched_a, unmatched_d, lambda _: True)
+    if unmatched_a and restricted_d:
+        # Keep exact-matched restricted sources so a verbatim copy cannot shield an edited copy.
+        similar, extra = _restricted_moves(git, ("--cached",), unmatched_a, restricted_d, lambda _: True)
         blocked.update(extra)
-        moves.update(similar)
+        used = set(moves.values())
+        for path, old in similar.items():
+            if old not in used:
+                moves[path] = old
+                used.add(old)
     return moves, blocked
 
 

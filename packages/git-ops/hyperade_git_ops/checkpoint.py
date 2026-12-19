@@ -187,7 +187,7 @@ def _stats(git, base, tree):
     return dict(files_changed=files, additions=additions, deletions=deletions)
 
 
-def _store(git, prefix, history, kind, tree, base):
+def _store(git, prefix, history, kind, tree, base, *, head=None):
     last = history[0] if history else None
     if last and tree == last["tree"] and kind != "pre_restore":
         return None
@@ -195,7 +195,10 @@ def _store(git, prefix, history, kind, tree, base):
     base = base or (last["tree"] if last else tree)
     meta = dict(kind=kind, base_tree=base, ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
                 **_stats(git, base, tree))
-    commit = git._write(("commit-tree", tree, "-m", json.dumps(meta, separators=(",", ":")))).decode().strip()
+    commit_meta = dict(meta)
+    if head is not None:
+        commit_meta["head"] = head
+    commit = git._write(("commit-tree", tree, "-m", json.dumps(commit_meta, separators=(",", ":")))).decode().strip()
     # A hash in JSON is not a GC root. Pin only the base tree, not its whole history.
     bases = prefix.replace(_PREFIX, _BASES)
     changes = [f"create {prefix}{seq} {commit}\n", f"create {bases}{seq} {base}\n"]
@@ -210,7 +213,11 @@ def create_checkpoint(workspace, thread_id, kind="before", *, tree=None, base_tr
         raise GitOpError(400, "invalid_request", "Invalid checkpoint options")
     git = _git(workspace)
     prefix = _prefix(git.root, thread_id)
-    return _store(git, prefix, _history(git, prefix), kind, tree or _snapshot(git)[0], base_tree)
+    head = None
+    if kind == "before":
+        value = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
+        head = value if _OID.fullmatch(value) else None
+    return _store(git, prefix, _history(git, prefix), kind, tree or _snapshot(git)[0], base_tree, head=head)
 
 
 def _target(history, seq):
@@ -307,10 +314,116 @@ def restore_checkpoint(workspace, thread_id, seq):
     return dict(ok=True, seq=seq, pre_restore=protection)
 
 
+def _base_heads(git, history, base_tree):
+    heads = []
+    current = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
+    if _OID.fullmatch(current):
+        heads.append(current)
+    for entry in history:
+        if entry["tree"] != base_tree or entry["kind"] != "before":
+            continue
+        subject = git._exec(("show", "-s", "--format=%s", entry["commit"])).decode().strip()
+        try:
+            recorded = json.loads(subject).get("head")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(recorded, str) and _OID.fullmatch(recorded) and recorded not in heads:
+            heads.append(recorded)
+    return heads
+
+
+def _redact_from_heads(git, source, history, row, visible, reader, safe, remaining):
+    """Redact checkpoint additions derived from tracked restricted files stripped out of base_tree."""
+    heads = _base_heads(git, history, row["base_tree"])
+    if not heads:
+        return remaining
+    present = {
+        record.split("\t", 1)[1]
+        for record in git._exec(("ls-tree", "-rz", row["base_tree"])).decode().split("\0")
+        if record
+    }
+    sources, by_oid = {}, {}
+    origins = {}
+    for commit in heads:
+        tree = git.run("rev-parse", "--verify", "--quiet", commit + "^{tree}", codes=(0, 1)).decode().strip()
+        if not tree:
+            continue
+        for record in git._exec(("ls-tree", "-rz", tree)).decode().split("\0"):
+            if not record:
+                continue
+            meta, path = record.split("\t", 1)
+            mode, kind, oid = meta.split(" ", 2)
+            if kind != "blob" or mode not in ("100644", "100755", "120000") or path in present:
+                continue
+            if not safe(path) or mode == "120000":
+                key = f"{oid}:{path}"
+                if key in origins:
+                    continue
+                oid_b, mode_b = oid.encode("ascii"), mode.encode("ascii")
+                sources[key] = reader._Change(mode_b, b"000000", oid_b, b"0" * 40, b"D")
+                origins[key] = path
+                by_oid.setdefault(oid_b, []).append(path)
+    if not sources:
+        return remaining
+    after_entries = {}
+    for record in git._exec(("ls-tree", "-rz", row["tree"])).decode().split("\0"):
+        if not record:
+            continue
+        meta, path = record.split("\t", 1)
+        mode, kind, oid = meta.split(" ", 2)
+        if kind == "blob" and mode in ("100644", "100755"):
+            after_entries[path] = (mode.encode("ascii"), oid.encode("ascii"))
+    added, pair_by_path = {}, {}
+    for pair in visible:
+        path, _ = pair
+        info = after_entries.get(path)
+        if info is None:
+            continue
+        mode_b, oid_b = info
+        added[path] = reader._Change(b"000000", mode_b, b"0" * 40, oid_b, b"A")
+        pair_by_path[path] = pair
+    if not added:
+        return remaining
+    blocked = set()
+    matched_origin = {}
+    for path, change in added.items():
+        if change.new_oid in by_oid:
+            blocked.add(path)
+            names = set(by_oid[change.new_oid])
+            if len(names) == 1:
+                matched_origin[path] = next(iter(names))
+    unmatched = {path: change for path, change in added.items() if path not in blocked}
+    if unmatched:
+        # Keep exact-matched restricted sources so a verbatim copy cannot shield an edited copy.
+        moves, extra = reader._restricted_moves(source, (row["base_tree"], row["tree"]),
+                                                unmatched, sources, lambda _: True)
+        blocked.update(extra)
+        for path, key in moves.items():
+            matched_origin[path] = origins[key]
+    for path in blocked:
+        pair = pair_by_path[path]
+        entry = visible.pop(pair)
+        entry.update(redacted=True, diff="", additions=0, deletions=0, binary=False, truncated=False)
+        origin = matched_origin.get(path)
+        if origin is not None:
+            delta = reader._json_size(origin) - reader._json_size(entry["orig_path"])
+            if delta <= remaining:
+                entry["orig_path"] = origin
+                remaining -= delta
+            elif entry["orig_path"] is not None:
+                remaining += reader._json_size(entry["orig_path"]) - reader._json_size(None)
+                entry["orig_path"] = None
+        elif entry["orig_path"] is not None:
+            remaining += reader._json_size(entry["orig_path"]) - reader._json_size(None)
+            entry["orig_path"] = None
+    return remaining
+
+
 def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
     """The node supplies git-diff's reader; git-ops stays standalone."""
     git = _git(workspace)
-    row = _target(_history(git, _prefix(git.root, thread_id)), seq)
+    history = _history(git, _prefix(git.root, thread_id))
+    row = _target(history, seq)
     rev = (row["base_tree"], row["tree"])
     git.env["GIT_ATTR_SOURCE"] = row["tree"]
     source = reader._Git(git.root, 20)
@@ -343,6 +456,8 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
             result["files"].append(entry)
             if not redacted:
                 visible[path, old] = entry
+        if visible:
+            remaining = _redact_from_heads(git, source, history, row, visible, reader, safe, remaining)
         reader._tracked_stats(source, rev, visible, collisions)
         for entry in visible.values():
             reader._tracked_patch(source, rev, collisions, entry, 3, min(budget, remaining // 2))

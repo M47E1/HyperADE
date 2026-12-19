@@ -335,6 +335,89 @@ class CheckpointTests(unittest.TestCase):
         self.assertNotIn("private-entry", result["diff"])
         self.assertNotIn("token-value-123456", result["diff"])
 
+    def test_checkpoint_diff_exact_copy_does_not_shield_edited_copy(self):
+        package = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff"
+        spec = spec_from_file_location("fixture_git_diff_exact", package / "__init__.py")
+        diff = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: diff}):
+            spec.loader.exec_module(diff)
+        reader = diff.reader
+
+        secret = b'{"api_key": "sk-1234567890abcdef"}\n'
+        edited = b'{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n'
+        public = "".join(f"public-line-{i}\n" for i in range(10)).encode()
+        (self.repo / "secrets.json").write_bytes(secret)
+        (self.repo / "normal-old.txt").write_bytes(public + b"before\n")
+        self.git("add", "-A")
+        base = self.git("write-tree")
+        (self.repo / "secrets.json").unlink()
+        (self.repo / "verbatim.json").write_bytes(secret)
+        (self.repo / "edited.json").write_bytes(edited)
+        (self.repo / "normal-old.txt").rename(self.repo / "normal-new.txt")
+        (self.repo / "normal-new.txt").write_bytes(public + b"after\n")
+        self.git("add", "-A")
+        row = create_checkpoint(self.repo, THREAD, base_tree=base, tree=self.git("write-tree"))
+        result = checkpoints.checkpoint_diff(self.repo, THREAD, row["seq"], reader=reader)
+        files = {entry["path"]: entry for entry in result["files"]}
+        for name in ("verbatim.json", "edited.json"):
+            self.assertEqual((files[name]["redacted"], files[name]["diff"],
+                              files[name]["additions"], files[name]["deletions"]), (True, "", 0, 0))
+        self.assertEqual((files["normal-new.txt"]["orig_path"], files["normal-new.txt"]["redacted"],
+                          files["normal-new.txt"]["additions"], files["normal-new.txt"]["deletions"]),
+                         ("normal-old.txt", False, 1, 1))
+        self.assertNotIn("sk-123456", result["diff"])
+        self.assertIn("-before\n+after\n", result["diff"])
+
+    def test_real_snapshot_tree_checkpoint_diff_redacts_restricted_renames(self):
+        package = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff"
+        spec = spec_from_file_location("fixture_git_diff_snap", package / "__init__.py")
+        diff = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: diff}):
+            spec.loader.exec_module(diff)
+        reader = diff.reader
+
+        secret = b'{"api_key": "sk-1234567890abcdef"}\n'
+        edited = b'{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n'
+        public = "".join(f"public-line-{i}\n" for i in range(10)).encode()
+        (self.repo / "secrets.json").write_bytes(secret)
+        (self.repo / "normal-old.txt").write_bytes(public + b"before\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "initial")
+
+        for committed in (False, True):
+            with self.subTest(committed=committed):
+                thread = f"{THREAD}-{int(committed)}"
+                base = snapshot_tree(self.repo)
+                self.assertNotIn("secrets.json", self.git("ls-tree", "-r", "--name-only", base).splitlines())
+                before = create_checkpoint(self.repo, thread, "before", tree=base)
+                self.assertEqual(set(before), {"seq", "tree", "commit", "base_tree", "kind", "ts",
+                                               "files_changed", "additions", "deletions"})
+                (self.repo / "secrets.json").unlink()
+                (self.repo / "verbatim.json").write_bytes(secret)
+                (self.repo / "edited.json").write_bytes(edited)
+                (self.repo / "normal-old.txt").rename(self.repo / "normal-new.txt")
+                (self.repo / "normal-new.txt").write_bytes(public + b"after\n")
+                self.git("add", "-A")
+                if committed:
+                    self.git("commit", "-m", "rename secret")
+                after = create_checkpoint(self.repo, thread, "after", base_tree=base)
+                self.assertNotIn("secrets.json", self.git("ls-tree", "-r", "--name-only", after["tree"]).splitlines())
+                self.assertEqual(list_checkpoints(self.repo, thread)[0], after)
+                result = checkpoints.checkpoint_diff(self.repo, thread, after["seq"], reader=reader)
+                files = {entry["path"]: entry for entry in result["files"]}
+                for name in ("verbatim.json", "edited.json"):
+                    self.assertEqual((files[name]["redacted"], files[name]["diff"],
+                                      files[name]["additions"], files[name]["deletions"]), (True, "", 0, 0))
+                self.assertEqual((files["normal-new.txt"]["orig_path"], files["normal-new.txt"]["redacted"],
+                                  files["normal-new.txt"]["additions"], files["normal-new.txt"]["deletions"]),
+                                 ("normal-old.txt", False, 1, 1))
+                self.assertNotIn("sk-123456", result["diff"])
+                self.assertIn("-before\n+after\n", result["diff"])
+                if committed:
+                    self.git("reset", "--hard", "HEAD~1")
+                else:
+                    self.git("reset", "--hard", "HEAD")
+
     def test_restore_fails_closed_on_conflict_or_failed_protection(self):
         self.initial()
         name = self.repo / "plain"

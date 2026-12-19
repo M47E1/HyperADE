@@ -224,6 +224,14 @@ class GitDiffTests(unittest.TestCase):
                             '{"api_key": "sk-1234567890abcdef"}\n',
                             '{"api_key": "sk-1234567890abcdef", "moved": true}\n',
                             "completely replaced working edit\n"),
+            "single_line_region": ("secrets.json", "ordinary.json",
+                                   '{"api_key": "sk-1234567890abcdef"}\n',
+                                   '{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n',
+                                   "completely replaced working edit\n"),
+            "single_line_large_wrapper": ("secrets.json", "ordinary.json",
+                                          '{"api_key": "sk-1234567890abcdef"}\n',
+                                          '{"pad": "' + ("p" * 20000) + '", "api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n',
+                                          "completely replaced working edit\n"),
             "binary": ("secret.key", "ordinary.bin",
                        b"\x00\x01binary-secret-" + bytes(range(128)),
                        b"\x00\x01binary-secret-" + bytes(range(128)) + b"\x02",
@@ -319,6 +327,65 @@ class GitDiffTests(unittest.TestCase):
         for scope in ("unstaged", "all"):
             result = self.diff("link-copy.txt", scope=scope)
             self.assertEqual((result["redacted"], result["diff"]), (True, ""))
+
+    def test_exact_copy_does_not_shield_edited_copy_from_redaction(self):
+        self.init()
+        secret = '{"api_key": "sk-1234567890abcdef"}\n'
+        edited = '{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n'
+        public = "".join(f"public line {i}\n" for i in range(10))
+        self.write("secrets.json", secret)
+        self.write("normal-old.txt", public + "before\n")
+        self.snapshot()
+        self.git("rm", "--", "secrets.json")
+        self.write("verbatim.json", secret)
+        self.write("edited.json", edited)
+        self.git("mv", "--", "normal-old.txt", "normal-new.txt")
+        self.write("normal-new.txt", public + "after\n")
+        self.git("add", "--all", "--")
+
+        summary = {row["path"]: row for row in self.summary()["files"]}
+        self.assertTrue(summary["verbatim.json"]["redacted"])
+        self.assertTrue(summary["edited.json"]["redacted"])
+        self.assertFalse(summary["normal-new.txt"]["redacted"])
+        for scope in ("staged", "all"):
+            result = self.diff(scope=scope)
+            rows = {row["path"]: row for row in result["files"]}
+            for name in ("verbatim.json", "edited.json"):
+                self.assertEqual((rows[name]["redacted"], rows[name]["diff"],
+                                  rows[name]["additions"], rows[name]["deletions"]), (True, "", 0, 0))
+            self.assertEqual((rows["normal-new.txt"]["orig_path"], rows["normal-new.txt"]["redacted"],
+                              rows["normal-new.txt"]["additions"], rows["normal-new.txt"]["deletions"]),
+                             ("normal-old.txt", False, 1, 1))
+            self.assertNotIn("sk-123456", result["diff"])
+            self.assertIn("-before\n+after\n", result["diff"])
+        self.write("edited.json", "totally replaced later\n")
+        for scope in ("unstaged", "all"):
+            result = self.diff("edited.json", scope=scope)
+            self.assertEqual((result["redacted"], result["diff"],
+                              result["additions"], result["deletions"]), (True, "", 0, 0))
+
+    def test_restricted_rename_does_not_count_as_exact_for_rename_limit(self):
+        self.init()
+        public = "".join(f"public line {i}\n" for i in range(10))
+        self.write("secrets.json", '{"api_key": "sk-1234567890abcdef"}\n')
+        self.write("normal-old.txt", public + "before\n")
+        self.snapshot()
+        self.git("mv", "--", "secrets.json", "ordinary.json")
+        self.write("ordinary.json", '{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n')
+        self.git("mv", "--", "normal-old.txt", "normal-new.txt")
+        self.write("normal-new.txt", public + "after\n")
+        self.git("add", "--all", "--")
+        self.git("config", "diff.renameLimit", "1")
+        result = self.diff(scope="staged")
+        rows = {row["path"]: row for row in result["files"]}
+        self.assertEqual((rows["ordinary.json"]["redacted"], rows["ordinary.json"]["diff"]), (True, ""))
+        self.assertEqual((rows["normal-new.txt"]["orig_path"], rows["normal-new.txt"]["redacted"],
+                          rows["normal-new.txt"]["additions"], rows["normal-new.txt"]["deletions"]),
+                         (None, False, 11, 0))
+        self.assertEqual((rows["normal-old.txt"]["orig_path"], rows["normal-old.txt"]["redacted"],
+                          rows["normal-old.txt"]["additions"], rows["normal-old.txt"]["deletions"]),
+                         (None, False, 0, 11))
+        self.assertNotIn("sk-123456", result["diff"])
 
     def test_collision_rename_binary_and_oversized_preserve_metadata_and_normal_fidelity(self):
         self.init()
