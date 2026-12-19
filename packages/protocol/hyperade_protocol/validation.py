@@ -5,6 +5,7 @@ import json
 import math
 import re
 from datetime import date
+from sys import float_info
 from typing import cast
 
 from .constants import (
@@ -241,6 +242,96 @@ def _counts(row: dict, fields: str) -> None:
             continue
         if type(value) is not int or value < 0:
             raise ValueError(f"invalid {key}")
+
+
+_ROOM_ID = re.compile(r"[a-z0-9_-]+")
+_NICKNAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+
+
+def _room_record(value: object, name: str, required: str) -> dict:
+    row = _record(value, name, required)
+    if name != "roomMessage":
+        _text(row["id"], "id", _ROOM_ID)
+    if "room_id" in row:
+        _text(row["room_id"], "room_id", _ROOM_ID)
+    for field in ("lead_seat_id", "owner_seat_id", "from_seat_id", "to_seat_id"):
+        if row.get(field) is not None:
+            _text(row[field], field, _ROOM_ID)
+    for field in ("epoch", "room_epoch"):
+        if field in row and (type(row[field]) is not int or row[field] < 1):
+            raise ValueError(f"invalid {field}")
+    for field in ("created_at", "updated_at", "deleted_at", "last_activity_at"):
+        if field not in row or (field in ("deleted_at", "last_activity_at") and row[field] is None):
+            continue
+        if type(row[field]) not in (int, float) or not -float_info.max <= row[field] <= float_info.max:
+            raise ValueError(f"invalid {field}")
+    if "title" in row:
+        title = _text(row["title"], "title")
+        if not title.strip() or len(title) > 200 or re.search(r"[\x00-\x1f\x7f-\x9f]", title):
+            raise ValueError("invalid title")
+    _check_unicode(row)
+    return row
+
+
+def validate_room(value: object) -> dict:
+    room = _room_record(value, "room", "id title mode status lead_seat_id phase epoch unassisted_turns "
+                        "max_turns created_at updated_at deleted_at")
+    _counts(room, "unassisted_turns max_turns")
+    if (room["mode"] not in ("divide", "independent") or not 1 <= room["max_turns"] <= 200
+            or room["status"] not in ("active", "paused", "archived", "deleted")
+            or (room["status"] == "deleted") != (room["deleted_at"] is not None)
+            or room["phase"] not in ("idle", "running", "blind_collect", "synthesizing")):
+        raise ValueError("invalid room")
+    return room
+
+
+def validate_room_seat(value: object) -> dict:
+    seat = _room_record(value, "roomSeat", "id room_id nickname node_id adapter_id workspace_id "
+                        "worktree_branch worktree_task_id thread_id permission_tier status is_starter epoch last_activity_at")
+    validate_node_id(seat["node_id"])
+    validate_adapter_id(seat["adapter_id"])
+    _text(seat["nickname"], "nickname", _NICKNAME)
+    _text(seat["workspace_id"], "workspace_id")
+    for field in ("worktree_branch", "worktree_task_id", "thread_id"):
+        if seat[field] is not None:
+            _text(seat[field], field)
+    if (type(seat["is_starter"]) is not bool
+            or seat["permission_tier"] not in ("read_only", "plan", "ask", "auto_edit", "full_access")
+            or seat["status"] not in ("idle", "busy", "waiting", "dormant", "removed")):
+        raise ValueError("invalid room seat")
+    return seat
+
+
+def validate_room_task(value: object) -> dict:
+    task = _room_record(value, "roomTask", "id room_id title description kind status owner_seat_id "
+                        "needs result_summary epoch updated_at")
+    if (task["kind"] not in ("work", "review") or task["status"] not in ("open", "doing", "need", "done", "cancelled")
+            or not isinstance(task["description"], str) or not isinstance(task["needs"], list)
+            or (task["result_summary"] is not None and not isinstance(task["result_summary"], str))):
+        raise ValueError("invalid room task")
+    for key in task["needs"]:
+        _text(key, "dependency", _ROOM_ID)
+    if task["id"] in task["needs"] or len(set(task["needs"])) != len(task["needs"]):
+        raise ValueError("invalid dependencies")
+    return task
+
+
+def validate_room_message(value: object) -> dict:
+    msg = _room_record(value, "roomMessage", "id room_id root_id from_seat_id to_seat_id reply_to_msg_id "
+                       "room_epoch kind head_line body char_len created_at")
+    _text(msg["root_id"], "root_id")
+    _counts(msg, "char_len")
+    for key in ("id", "reply_to_msg_id"):
+        if key == "reply_to_msg_id" and msg[key] is None:
+            continue
+        if type(msg[key]) is not int or msg[key] < 1:
+            raise ValueError(f"invalid {key}")
+    body = msg["body"]
+    if (msg["kind"] not in ("user", "peer", "question", "answer", "review", "system")
+            or not isinstance(body, str) or msg["char_len"] != len(body)
+            or msg["head_line"] != (body[:200].splitlines()[0] if body else "")):
+        raise ValueError("invalid room message")
+    return msg
 
 
 def validate_content_block(value: object) -> ContentBlock:

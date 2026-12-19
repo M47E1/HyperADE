@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "HyperADE room ledger records",
+  "oneOf": [
+    {"$ref": "#/$defs/room"},
+    {"$ref": "#/$defs/roomSeat"},
+    {"$ref": "#/$defs/roomTask"},
+    {"$ref": "#/$defs/roomMessage"}
+  ],
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9_-]+$"},
+    "nullableId": {"type": ["string", "null"], "pattern": "^[a-z0-9_-]+$"},
+    "epoch": {"type": "integer", "minimum": 1},
+    "title": {
+      "type": "string", "minLength": 1, "maxLength": 200,
+      "pattern": "\\S", "not": {"pattern": "[\\u0000-\\u001f\\u007f-\\u009f]"}
+    },
+    "room": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "title", "mode", "status", "lead_seat_id", "phase", "epoch",
+        "unassisted_turns", "max_turns", "created_at", "updated_at", "deleted_at"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/title"},
+        "mode": {"type": "string", "enum": ["divide", "independent"]},
+        "status": {"type": "string", "enum": ["active", "paused", "archived", "deleted"]},
+        "lead_seat_id": {"$ref": "#/$defs/nullableId"},
+        "phase": {"type": "string", "enum": ["idle", "running", "blind_collect", "synthesizing"]},
+        "epoch": {"$ref": "#/$defs/epoch"},
+        "unassisted_turns": {"type": "integer", "minimum": 0},
+        "max_turns": {"type": "integer", "minimum": 1, "maximum": 200, "default": 60},
+        "created_at": {"type": "number"},
+        "updated_at": {"type": "number"},
+        "deleted_at": {"type": ["number", "null"]}
+      },
+      "if": {"properties": {"status": {"const": "deleted"}}},
+      "then": {"properties": {"deleted_at": {"type": "number"}}},
+      "else": {"properties": {"deleted_at": {"type": "null"}}}
+    },
+    "roomSeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "room_id", "nickname", "node_id", "adapter_id", "workspace_id", "worktree_branch",
+        "worktree_task_id", "thread_id", "permission_tier", "status", "is_starter", "epoch", "last_activity_at"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "room_id": {"$ref": "#/$defs/id"},
+        "nickname": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"},
+        "node_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "adapter_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+        "workspace_id": {"type": "string", "minLength": 1},
+        "worktree_branch": {"type": ["string", "null"], "minLength": 1},
+        "worktree_task_id": {"type": ["string", "null"], "minLength": 1},
+        "thread_id": {"type": ["string", "null"], "minLength": 1},
+        "permission_tier": {"type": "string", "enum": ["read_only", "plan", "ask", "auto_edit", "full_access"], "default": "ask"},
+        "status": {"type": "string", "enum": ["idle", "busy", "waiting", "dormant", "removed"]},
+        "is_starter": {"type": "boolean"},
+        "epoch": {"$ref": "#/$defs/epoch"},
+        "last_activity_at": {"type": ["number", "null"]}
+      }
+    },
+    "roomTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "room_id", "title", "description", "kind", "status", "owner_seat_id",
+        "needs", "result_summary", "epoch", "updated_at"
+      ],
+      "properties": {
+        "id": {"$ref": "#/$defs/id"},
+        "room_id": {"$ref": "#/$defs/id"},
+        "title": {"$ref": "#/$defs/title"},
+        "description": {"type": "string"},
+        "kind": {"type": "string", "enum": ["work", "review"]},
+        "status": {"type": "string", "enum": ["open", "doing", "need", "done", "cancelled"]},
+        "owner_seat_id": {"$ref": "#/$defs/nullableId"},
+        "needs": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "result_summary": {"type": ["string", "null"]},
+        "epoch": {"$ref": "#/$defs/epoch"},
+        "updated_at": {"type": "number"}
+      }
+    },
+    "roomMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "room_id", "root_id", "from_seat_id", "to_seat_id", "reply_to_msg_id",
+        "room_epoch", "kind", "head_line", "body", "char_len", "created_at"
+      ],
+      "properties": {
+        "id": {"type": "integer", "minimum": 1},
+        "room_id": {"$ref": "#/$defs/id"},
+        "root_id": {"type": "string", "minLength": 1},
+        "from_seat_id": {"$ref": "#/$defs/nullableId"},
+        "to_seat_id": {"$ref": "#/$defs/nullableId"},
+        "reply_to_msg_id": {"type": ["integer", "null"], "minimum": 1},
+        "room_epoch": {"$ref": "#/$defs/epoch"},
+        "kind": {"type": "string", "enum": ["user", "peer", "question", "answer", "review", "system"]},
+        "head_line": {"type": "string", "maxLength": 200, "not": {"pattern": "[\\r\\n]"}},
+        "body": {"type": "string"},
+        "char_len": {"type": "integer", "minimum": 0, "description": "Unicode code points in body."},
+        "created_at": {"type": "number"}
+      }
+    }
+  }
+}

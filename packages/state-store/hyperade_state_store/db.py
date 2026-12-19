@@ -178,6 +178,70 @@ _MIGRATIONS = (
             p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL
         )""",
     ),
+    (
+        """CREATE TABLE rooms (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK(mode IN ('divide','independent')),
+            status TEXT NOT NULL CHECK(status IN ('active','paused','archived','deleted')) DEFAULT 'active',
+            lead_seat_id TEXT,
+            phase TEXT NOT NULL CHECK(phase IN ('idle','running','blind_collect','synthesizing')) DEFAULT 'idle',
+            epoch INTEGER NOT NULL DEFAULT 1,
+            unassisted_turns INTEGER NOT NULL DEFAULT 0,
+            max_turns INTEGER NOT NULL DEFAULT 60 CHECK(max_turns BETWEEN 1 AND 200),
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            deleted_at REAL
+        )""",
+        """CREATE TABLE room_seats (
+            id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            nickname TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            adapter_id TEXT NOT NULL,
+            workspace_id TEXT NOT NULL,
+            worktree_branch TEXT,
+            worktree_task_id TEXT,
+            thread_id TEXT,
+            permission_tier TEXT NOT NULL CHECK(permission_tier IN ('read_only','plan','ask','auto_edit','full_access')) DEFAULT 'ask',
+            status TEXT NOT NULL CHECK(status IN ('idle','busy','waiting','dormant','removed')) DEFAULT 'idle',
+            is_starter INTEGER NOT NULL DEFAULT 0,
+            epoch INTEGER NOT NULL DEFAULT 1,
+            last_activity_at REAL,
+            UNIQUE(room_id, nickname)
+        )""",
+        """CREATE TABLE room_tasks (
+            id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL CHECK(kind IN ('work','review')) DEFAULT 'work',
+            status TEXT NOT NULL CHECK(status IN ('open','doing','need','done','cancelled')) DEFAULT 'open',
+            owner_seat_id TEXT,
+            needs_json TEXT NOT NULL DEFAULT '[]',
+            result_summary TEXT,
+            epoch INTEGER NOT NULL DEFAULT 1,
+            updated_at REAL NOT NULL
+        )""",
+        """CREATE TABLE room_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            root_id TEXT NOT NULL,
+            from_seat_id TEXT,
+            to_seat_id TEXT,
+            reply_to_msg_id INTEGER REFERENCES room_messages(id),
+            room_epoch INTEGER NOT NULL,
+            kind TEXT NOT NULL CHECK(kind IN ('user','peer','question','answer','review','system')),
+            head_line TEXT NOT NULL,
+            body TEXT NOT NULL,
+            char_len INTEGER NOT NULL,
+            created_at REAL NOT NULL
+        )""",
+        "CREATE INDEX idx_room_messages_room_id ON room_messages(room_id, id)",
+        "CREATE INDEX idx_room_tasks_room_status ON room_tasks(room_id, status)",
+        """CREATE UNIQUE INDEX idx_room_review_once ON room_tasks(room_id)
+           WHERE kind='review' AND status IN ('open','doing','need')""",
+    ),
 )
 
 

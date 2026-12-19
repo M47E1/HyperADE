@@ -13,6 +13,7 @@ PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE))
 
 import hyperade_protocol as p
+from hyperade_protocol import validation
 from hyperade_protocol.listeners import BorrowedListener
 
 
@@ -76,7 +77,7 @@ class SchemaTests(unittest.TestCase):
                 for child in value:
                     walk(child, definitions)
 
-        names = ("nodes", "events", "drop", "mesh", "handoff")
+        names = ("nodes", "events", "drop", "mesh", "handoff", "room")
         self.assertEqual({f"{name}.schema.json" for name in names},
                          {path.name for path in (PACKAGE / "schemas").glob("*.json")})
         for name in names:
@@ -84,6 +85,58 @@ class SchemaTests(unittest.TestCase):
                 document = schema(name)
                 self.assertEqual(document["$schema"], "https://json-schema.org/draft/2020-12/schema")
                 walk(document, document.get("$defs", {}))
+
+    def test_room_schema_and_wire_records(self):
+        document = schema("room")
+        room = dict(id="r", title="Plan", mode="divide", status="active", lead_seat_id="s", phase="idle",
+                    epoch=1, unassisted_turns=0, max_turns=60, created_at=1, updated_at=1.5, deleted_at=None)
+        seat = dict(id="s", room_id="r", nickname="atlas-2", node_id="node-a", adapter_id="codex",
+                    workspace_id="ws", worktree_branch=None, worktree_task_id=None, thread_id=None,
+                    permission_tier="ask", status="idle", is_starter=True, epoch=1, last_activity_at=None)
+        task = dict(id="t", room_id="r", title="Check", description="", kind="review", status="doing",
+                    owner_seat_id="s", needs=["prev"], result_summary=None, epoch=2, updated_at=2)
+        message = dict(id=1, room_id="r", root_id="root", from_seat_id=None, to_seat_id="s",
+                       reply_to_msg_id=None, room_epoch=1, kind="user", head_line="界😀", body="界😀\r\nx",
+                       char_len=5, created_at=2)
+        cases = (
+            ("room", validation.validate_room, room, (
+                {"title": " "}, {"title": "a\nb"}, {"title": "x" * 201}, {"mode": "other"}, {"phase": "done"},
+                {"epoch": True}, {"max_turns": 201}, {"unassisted_turns": -1}, {"status": "deleted"},
+                {"updated_at": float("inf")},
+            )),
+            ("roomSeat", validation.validate_room_seat, seat, (
+                {"nickname": "Atlas"}, {"nickname": "a_b"}, {"permission_tier": "admin"}, {"is_starter": 1},
+                {"node_id": "bad/id"}, {"last_activity_at": False}, {"thread_id": []}, {"epoch": 0},
+            )),
+            ("roomTask", validation.validate_room_task, task, (
+                {"kind": "unknown"}, {"needs": "[]"}, {"needs": ["x", "x"]}, {"needs": ["t"]},
+                {"needs": [None]}, {"result_summary": []}, {"status": "idle"},
+            )),
+            ("roomMessage", validation.validate_room_message, message, (
+                {"id": True}, {"kind": "work"}, {"room_epoch": 0}, {"reply_to_msg_id": 0}, {"char_len": 6},
+                {"head_line": "界😀\r"}, {"body": "\ud800"}, {"from_seat_id": 1},
+            )),
+        )
+        self.assertEqual(document["oneOf"], [{"$ref": f"#/$defs/{name}"} for name, *_ in cases])
+        for name, validate, value, changes in cases:
+            shape = document["$defs"][name]
+            with self.subTest(record=name):
+                self.assertFalse(shape["additionalProperties"])
+                self.assertEqual(set(shape["required"]), set(value))
+                self.assertEqual(set(shape["properties"]), set(value))
+                self.assertIs(validate(value), value)
+                self.assertEqual(validate(p.decode_json(p.encode_json(value))), value)
+                with self.assertRaises(ValueError):
+                    validate({k: v for k, v in value.items() if k != "id"})
+                for field, spec in shape["properties"].items():
+                    for option in spec.get("enum", ()):
+                        record = dict(value, **{field: option})
+                        if name == "room" and option == "deleted":
+                            record["deleted_at"] = 3
+                        self.assertIs(validate(record), record)
+            for patch in (*changes, {"extra": True}):
+                with self.subTest(record=name, patch=patch), self.assertRaises(ValueError):
+                    validate(value | patch)
 
     def test_registry_and_events_contract(self):
         nodes = schema("nodes")
