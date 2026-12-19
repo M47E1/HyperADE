@@ -7,7 +7,7 @@ from pathlib import Path
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _PRIVATE = frozenset((".git", ".ssh", ".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
-                      ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json", "stt.json"))
+                      ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json", "stt.json", "automations-secrets.json"))
 _SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)

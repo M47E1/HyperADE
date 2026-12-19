@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 15)))
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 16)))
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":

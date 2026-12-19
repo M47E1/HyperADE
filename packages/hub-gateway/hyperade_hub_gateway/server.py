@@ -43,7 +43,7 @@ from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 from hyperade_qr import build_public_https_url
 
-from . import __version__
+from . import __version__, automations
 from .access import extract_access_jwt
 from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
@@ -522,8 +522,10 @@ class Handler(BaseHTTPRequestHandler):
                         self._body(max(APPROVAL_LIMIT, 16384))
                 return self._deny(405, "method_not_allowed")
             terminal = TERMINAL_ROUTE.fullmatch(path)
+            management = path == automations.ROOT or path.startswith(automations.ROOT + "/")
+            webhook = automations.WEBHOOK.fullmatch(path)
             if self.command != "POST" and content_length:
-                if terminal or path.startswith("/api/rooms/"):
+                if terminal or path.startswith("/api/rooms/") or management or webhook:
                     self._drain_reject()
                 return self._deny(400, "invalid_request")
             if ephemeral_only:
@@ -540,6 +542,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
                 or ROOM_DELETE.fullmatch(url.path)
+                or automations.ITEM.fullmatch(self.path)
                 or (terminal and terminal[2] and not terminal[3])
                 or EXTENSION_DELETE.fullmatch(self.path) or _PUSH_DELETE.fullmatch(self.path) or ssh
             ):
@@ -558,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
             sl_match = THREAD_SECOND_LOOK.fullmatch(url.path) if self.command == "POST" else None
             qt_body = exec_body = None
             composer = composer_route(path)
-            deferred_body = (quick_tunnel or ephem_exec or sl_match or composer) and self.command == "POST"
+            deferred_body = (quick_tunnel or ephem_exec or sl_match or composer or management or webhook) and self.command == "POST"
             export_body = self._body(1024) if self.command == "POST" and THREAD_EXPORT.fullmatch(url.path) else None
             peer = self._ingress(hub)
             made = MADE_ROUTE.fullmatch(path)
@@ -603,6 +606,16 @@ class Handler(BaseHTTPRequestHandler):
                         or (srv.borrowed and not tunnel) or (tunnel and self.command != "GET")):
                     self._drain_reject()
                     return self._deny(403, "forbidden")
+            if webhook:
+                # Only this literal POST can substitute provider authentication for Hub auth.
+                if (self.command != "POST" or url.query or url.path != path or self.path != path
+                        or self.requestline.split()[1] != path or not tunnel and not self._primary_local(peer)):
+                    self._drain_reject()
+                    return self._deny(403, "forbidden")
+                return self._send(automations.handle_webhook(self, hub, webhook[1], tunnel=tunnel, epoch=epoch))
+            if management and (not loop or not self._primary_local(peer) or "Authorization" in self.headers):
+                self._drain_reject()
+                return self._deny(403, "forbidden")
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if composer or FILES_ROUTE.fullmatch(path):
@@ -708,13 +721,15 @@ class Handler(BaseHTTPRequestHandler):
                             return self._deny(403, "forbidden")
                         return self._send(registry.dispatch("bot-bridge", "POST", "inbound", {}, self.headers, body))
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
-                    if sl_match or composer or terminal or room_route:
+                    if sl_match or composer or terminal or room_route or management:
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
             if room_route:
                 return self._send(handle_rooms(self, hub, path, url, epoch=epoch,
                                                owner_on_loopback=loop and self._primary_local(peer)))
+            if management:
+                return self._send(automations.handle_management(self, hub, path, url, scoped=scoped, epoch=epoch))
             if made:
                 if not loop or scoped is not None or self._mobile():
                     self._drain_reject()

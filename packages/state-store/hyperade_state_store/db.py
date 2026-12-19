@@ -271,6 +271,45 @@ _MIGRATIONS = (
             PRIMARY KEY(room_id, waiter_seat_id, msg_id)
         )""",
     ),
+    (
+        """CREATE TABLE automations (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            trigger_kind TEXT NOT NULL CHECK(trigger_kind IN ('interval','webhook')),
+            interval_s INTEGER CHECK(interval_s IS NULL OR interval_s >= 60),
+            webhook_mode TEXT CHECK(webhook_mode IS NULL OR webhook_mode IN ('custom_v2','github')),
+            allow_tunnel INTEGER NOT NULL DEFAULT 0,
+            target_kind TEXT NOT NULL CHECK(target_kind IN ('thread','room')),
+            target_json TEXT NOT NULL,
+            prompt_template TEXT NOT NULL,
+            cooldown_s INTEGER NOT NULL DEFAULT 60,
+            max_concurrent INTEGER NOT NULL DEFAULT 1,
+            max_runs_per_hour INTEGER NOT NULL DEFAULT 10,
+            timeout_s INTEGER NOT NULL DEFAULT 1800,
+            last_triggered_at REAL,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )""",
+        """CREATE TABLE automation_runs (
+            run_id TEXT PRIMARY KEY,
+            auto_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK(status IN ('running','ok','failed','timeout')) DEFAULT 'running',
+            worktree_task_id TEXT,
+            dedupe_key TEXT,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            summary TEXT
+        )""",
+        """CREATE TABLE webhook_nonces (
+            auto_id TEXT NOT NULL REFERENCES automations(id) ON DELETE CASCADE,
+            nonce TEXT NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY(auto_id, nonce)
+        )""",
+        "CREATE INDEX idx_automation_runs_auto_time ON automation_runs(auto_id, started_at)",
+        "CREATE INDEX idx_webhook_nonces_exp ON webhook_nonces(expires_at)",
+    ),
 )
 
 

@@ -58,6 +58,7 @@ from . import inbox_service
 from .access import AccessVerifier
 from .approvals import ExternalApprovalStore
 from .assets import AssetCache
+from .automations import Automations
 from .demo import DemoNode
 from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
@@ -338,7 +339,7 @@ class Gateway(SetupOnboarding):
     def __init__(self, *, data_dir="data", config=None, web_dist=None, demo=False, local_node=None,
                  discover=discover_peers, pair=pair_remote_node, ext_dirs=None, notify_transport=None,
                  lan_source_ip=_lan_source_ip, ephemeral_endpoint=None, clock=None,
-                 heartbeat_timeout_s=25.0, grace_period_s=120.0):
+                 heartbeat_timeout_s=25.0, grace_period_s=120.0, room_dispatch=None):
         self._started_at = datetime.now(timezone.utc)
         data = Path(os.path.abspath(data_dir))
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -398,6 +399,7 @@ class Gateway(SetupOnboarding):
                                           heartbeat_timeout_s=heartbeat_timeout_s, grace_period_s=grace_period_s,
                                           **({"clock": clock} if clock is not None else {}))
         self.notify_store = NotifyStore(data, transport=notify_transport)
+        self.automations = Automations(self, clock=clock, room_dispatch=room_dispatch)
         self.composer = ComposerStore(data)
         self.ssh_nodes = SshNodeManager(self)
         self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
@@ -412,6 +414,7 @@ class Gateway(SetupOnboarding):
                 self._restore_host()
                 self.ssh_nodes.restore()
                 self._start_reconciliation(pending)
+                self.automations.start()
         except BaseException:
             self.close()
             raise
@@ -1822,6 +1825,7 @@ class Gateway(SetupOnboarding):
                     if enabled:
                         self.room_runner.clear_runs()
                         self.room_broker.enter_demo()
+                        self.automations.stop()
                         if isinstance(self.local, EmbeddedNode):
                             local_terminals = self.local.app.terminals
                         self._recovery_pending = False
@@ -1879,6 +1883,7 @@ class Gateway(SetupOnboarding):
                         self._restore_mobile()
                         self._restore_cloudflare()
                         self._start_reconciliation(pending)
+                        self.automations.start()
                         self._recovery_pending = False
                         self.approvals.set_paused(False)
             if enabled:
@@ -2244,6 +2249,7 @@ class Gateway(SetupOnboarding):
             self._closing = True
             self._mode_cv.notify_all()
         self.ephemeral.begin_close()
+        self.automations.stop()
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()
