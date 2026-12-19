@@ -34,7 +34,7 @@ class NotifyDispatcher:
         self._poll = False
         self._seen = OrderedDict()
         self._last = OrderedDict()
-        self._active = self._closed = self._cancel_pending = False
+        self._active = self._closed = self._cancel_pending = self._push_dispatched = False
         self._stats = dict(enqueued=0, ignored=0, dropped=0, deduplicated=0,
                            rate_limited=0, sent=0, failed=0)
         self._worker = threading.Thread(target=self._run, name="hyperade-notify", daemon=True)
@@ -101,9 +101,16 @@ class NotifyDispatcher:
                 with self._cv:
                     if self._cancel_pending:
                         return False
-                if push and self._push_sender(index, message) is not True:
-                    self._inc("ignored")
-                    continue
+                if push:
+                    try:
+                        sent = self._push_sender(index, message) is True
+                    except Exception:
+                        self._push_dispatched = True
+                        raise
+                    if not sent:
+                        self._inc("ignored")
+                        continue
+                    self._push_dispatched = True
                 self._last[index] = now
                 self._last.move_to_end(index)
                 if len(self._last) > self._dedup_limit:
@@ -121,21 +128,29 @@ class NotifyDispatcher:
 
     def _deliver_pending(self, outbox):
         # Neither SQLite nor transport I/O may hold the condition needed by
-        # producers and close(). A retired worker leaves its row unconfirmed.
+        # producers and close(). A retired worker still settles a push request
+        # it actually dispatched before releasing the in-flight claim.
         delivery = outbox.next()
         if delivery is None:
             return
         row_id, event = delivery
-        with self._cv:
-            if self._closed or self.outbox is not outbox:
-                return
-            self._stats["enqueued"] += 1
-        success = self._deliver(normalize_agent_event(event), event["_channel"])
-        with self._cv:
-            if self._closed or self.outbox is not outbox:
-                return
-        outbox.finish(row_id, success, min_interval=self._interval)
-        self.wake()
+        release = getattr(outbox, "release", None)
+        try:
+            with self._cv:
+                if self._closed or self.outbox is not outbox:
+                    return
+                self._stats["enqueued"] += 1
+            self._push_dispatched = False
+            success = self._deliver(normalize_agent_event(event), event["_channel"])
+            with self._cv:
+                closed = self._closed or self.outbox is not outbox
+            if not closed or self._push_dispatched:
+                outbox.finish(row_id, success, min_interval=self._interval)
+            if not closed:
+                self.wake()
+        finally:
+            if release is not None:
+                release(row_id)
 
     def _run(self):
         while True:

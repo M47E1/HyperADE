@@ -5,7 +5,8 @@ from contextlib import ExitStack, nullcontext
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import time
+from threading import Event, Thread
+from time import monotonic, time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -326,3 +327,52 @@ class PushRoutes(unittest.TestCase):
             self.assertNotIn(b"Ready", request_data.body)
             with self.hub.store.transaction() as db:
                 self.assertIsNotNone(push.get(db, key)["last_used_at"])
+
+    def test_inflight_push_not_duplicated_across_channel_update(self):
+        self.enable()
+        channel = {"type": "webhook", "url": "https://example.test/hook"}
+        for tag, outcome in (("ok", 201), ("err", NotifyDeliveryError(status=503))):
+            with self.subTest(outcome=tag):
+                started, release, done = Event(), Event(), Event()
+                calls = []
+
+                def fake_send(*args):
+                    calls.append(args)
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                with patch("hyperade_hub_gateway.notify._save"), patch.object(webpush, "send", side_effect=fake_send):
+                    self.store.update({"channels": [channel], "enabled": False, "min_interval": 0})
+                    key = self.subscribe(tag)
+                    old = self.store._state[1]
+                    self.store.dispatch_event({"type": "turn.completed"})
+                    self.assertTrue(started.wait(5))
+                    updater = Thread(target=lambda: (self.store.update({"enabled": True}), done.set()))
+                    updater.start()
+                    deadline = monotonic() + 5
+                    while self.store._state[1] is old and monotonic() < deadline:
+                        done.wait(0.01)
+                    active = self.store._state[1]
+                    self.assertIsNot(active, old)
+                    self.assertTrue(active.flush())
+                    self.assertEqual(len(calls), 1)
+                    before = time()
+                    release.set()
+                    updater.join(5)
+                    self.assertTrue(done.is_set())
+                    self.assertTrue(old.close(5))
+                    self.assertTrue(active.flush())
+                    self.assertEqual(len(calls), 1)
+                    with self.hub.store.transaction() as db:
+                        rows = db.execute("SELECT attempts, status, next_retry_at FROM outbox WHERE kind=?",
+                                          ("webpush:" + key,)).fetchall()
+                    if outcome == 201:
+                        self.assertEqual(rows, [])
+                    else:
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual((rows[0]["attempts"], rows[0]["status"]), (1, "pending"))
+                        self.assertGreater(rows[0]["next_retry_at"], before)
+                    self.api("DELETE", SUB + "/" + key)

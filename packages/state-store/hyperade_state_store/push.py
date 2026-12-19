@@ -2,6 +2,7 @@
 
 import json
 import secrets
+from threading import Lock
 from time import time
 
 from .events import Outbox
@@ -58,9 +59,18 @@ class NotificationQueue(Outbox):
 
     push_ids = ()
 
-    def __init__(self, store, kind, channels, project):
+    def __init__(self, store, kind, channels, project, *, inflight=None, on_release=None):
         super().__init__(store, kind, channels)
         self.project = project
+        self._inflight_lock, self._inflight = inflight or (Lock(), set())
+        self._on_release = on_release
+
+    def release(self, row_id):
+        with self._inflight_lock:
+            removed = row_id in self._inflight
+            self._inflight.discard(row_id)
+        if removed and self._on_release is not None:
+            self._on_release()
 
     def put(self, db, event):
         if self.channels:
@@ -76,12 +86,24 @@ class NotificationQueue(Outbox):
             return super().next()
         kinds = (self.kind, *(_PREFIX + key for key in keys))
         slots = ",".join("?" for _ in kinds)
-        with self.store.transaction() as db:
-            row = db.execute(f"""SELECT id, kind, payload_json FROM outbox
-                                WHERE kind IN ({slots}) AND status='pending' AND next_retry_at<=?
-                                ORDER BY id LIMIT 1""", (*kinds, time())).fetchone()
-            if row:
-                item = json.loads(row["payload_json"])
-                if row["kind"] != self.kind:
-                    item["_channel"] = row["kind"].removeprefix(_PREFIX)
-                return row["id"], item
+        skip = set()
+        while True:
+            with self._inflight_lock:
+                skip.update(self._inflight)
+            extra = f" AND id NOT IN ({','.join('?' for _ in skip)})" if skip else ""
+            with self.store.transaction() as db:
+                row = db.execute(f"""SELECT id, kind, payload_json FROM outbox
+                                    WHERE kind IN ({slots}) AND status='pending' AND next_retry_at<=?{extra}
+                                    ORDER BY id LIMIT 1""", (*kinds, time(), *skip)).fetchone()
+            if not row:
+                return None
+            row_id = row["id"]
+            item = json.loads(row["payload_json"])
+            if row["kind"] != self.kind:
+                with self._inflight_lock:
+                    if row_id in self._inflight:
+                        skip.add(row_id)
+                        continue
+                    self._inflight.add(row_id)
+                item["_channel"] = row["kind"].removeprefix(_PREFIX)
+            return row_id, item

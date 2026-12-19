@@ -150,6 +150,7 @@ class NotifyStore:
         self._lock, self._closed = Lock(), False
         self._store = None
         self._push_ids = ()
+        self._inflight = (Lock(), set())
         self._vapid_path = self.root / ".hyperade-private" / "vapid.key"
         try:
             path = self.root / _FILENAME
@@ -191,6 +192,12 @@ class NotifyStore:
             active.outbox.push_ids = ids
             active.wake()
 
+    def _wake_active(self):
+        with self._lock:
+            active = None if self._closed else self._state[1]
+        if active is not None:
+            active.wake()
+
     def _bind_outbox(self, cfg, active):
         if active is not None:
             # Channel indices are meaningful only for this ordered subscription.
@@ -199,7 +206,8 @@ class NotifyStore:
             kind = "notify:" + destinations + ":" + ",".join(sorted(cfg["events"]))
             queue = None
             if self._store:
-                queue = push.NotificationQueue(self._store, kind, len(channels), _push_event)
+                queue = push.NotificationQueue(self._store, kind, len(channels), _push_event,
+                                               inflight=self._inflight, on_release=self._wake_active)
                 queue.push_ids = self._push_ids
             active.bind_outbox(queue)
 
