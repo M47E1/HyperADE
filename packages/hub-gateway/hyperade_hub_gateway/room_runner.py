@@ -30,6 +30,7 @@ from .local import EmbeddedNode, object_body
 from .remote import JSON, JSON_LIMIT, reply
 
 _LOG = logging.getLogger(__name__)
+_MAX_BRANCH_RETRIES = 16
 ROOM_DELETE = re.compile(r"/api/rooms/[a-z0-9_-]+(?:/seats/[a-z0-9_-]+)?")
 _ROUTE = re.compile(r"/api/rooms(?:/([a-z0-9_-]+)(?:/(archive|messages|message|tasks|pause|resume|seats)"
                     r"(?:/([a-z0-9_-]+))?)?)?")
@@ -61,13 +62,29 @@ def worktree_task_id(room_id, nickname, seat_epoch, max_nick=20, *, seat_id=None
 
 
 def _valid_receipt(data):
-    return (isinstance(data, dict) and data.get("accepted") is not False
-            and all(isinstance(data.get(k), str) and data[k].strip()
-                    and not re.search(r"[\x00-\x1f\x7f\ud800-\udfff]", data[k]) for k in ("thread_id", "turn_id")))
+    if not isinstance(data, dict) or data.get("accepted") is False:
+        return False
+    try:
+        rooms._identity(data.get("thread_id"))
+        rooms._identity(data.get("turn_id"))
+        rooms._optional_id(data.get("node_instance_id"))
+    except rooms.InvalidRoomInput:
+        return False
+    return all(v is None or type(v) is int and 0 <= v < 2**63
+               for v in (data.get("turn_seq"), data.get("epoch")))
 
 
 def _safe(text):
     return redact(strip_artifacts(re.sub(r"rmtok-[a-f0-9]{64}", "[REDACTED]", text)))
+
+
+def _overlaps(roots, node, path):
+    return any(n == node and (path.is_relative_to(r) or r.is_relative_to(path)) for n, r in roots)
+
+
+def _workspace_conflict():
+    return AdapterError(409, "workspace_conflict",
+                        "Use independent workspaces or enable worktree isolation for concurrent seats")
 
 
 def _fields(data, required="", optional=""):
@@ -248,6 +265,7 @@ class RoomRunner:
         self._running = {}  # (room, seat) -> _Turn; protected by hub.lock
         self._blind = {}
         self._retiring = set()
+        self._pending_advance = {}
         self._workers = ThreadPoolExecutor(max_workers=12, thread_name_prefix="room-start")
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="room-progress")
 
@@ -276,18 +294,19 @@ class RoomRunner:
 
     def blind_workspaces(self, db):
         """Keep the original IDs and effective checkout roots even after a participant leaves."""
-        hidden = {key for group in self._blind.values() for key in group.workspaces}
-        hidden.update(tuple(row) for row in db.execute("""
+        ids = {key for group in self._blind.values() for key in group.workspaces}
+        roots = {(t.origin[0], t.root_path) for group in self._blind.values() for t in group.participants}
+        ids.update(tuple(row) for row in db.execute("""
             SELECT s.node_id, s.adapter_id, s.workspace_id FROM room_seats s JOIN rooms r ON r.id=s.room_id
             WHERE r.status='active' AND r.phase='blind_collect' AND s.status NOT IN ('removed','dormant')"""))
 
         def isolated(task, root=None):
             node = task["node_id"]
             # IDs are adapter-scoped; a physical directory is not.
-            return ((node, task["adapter_id"], task["workspace_id"]) in hidden
-                    or root is not None and any(n == node and path == root for n, _, path in hidden))
+            return ((node, task["adapter_id"], task["workspace_id"]) in ids
+                    or root is not None and _overlaps(roots, node, root))
 
-        return isolated if hidden else None
+        return isolated if ids or roots else None
 
     def blind_task(self, db, task, root=None):
         hidden = self.blind_workspaces(db)
@@ -396,7 +415,7 @@ class RoomRunner:
             return matches[0], None, tree["path"]
         # Local and remote use the same node-owned create_worktree + registration.
         # Never adopt an existing branch just because a truncated slug matches.
-        for attempt in range(9):
+        for attempt in range(_MAX_BRANCH_RETRIES + 1):
             task = worktree_task_id(seat["room_id"], seat["nickname"], seat["epoch"],
                                     seat_id=seat["id"], attempt=attempt)
             try:
@@ -411,8 +430,8 @@ class RoomRunner:
                             (p / ".git").exists() for p in (root, *root.parents)):
                         return source, None, str(root)
                 # An existing branch without a checkout also rejects 'worktree add -b'.
-                if attempt == 8 or (exc.code != "worktree_exists" and not (
-                        exc.code == "git_failed" and exc.status == 409 and attempt == 0)):
+                if (attempt == _MAX_BRANCH_RETRIES or exc.status != 409
+                        or exc.code not in ("worktree_exists", "git_failed")):
                     raise
         wid = tree.get("workspace_id") if isinstance(tree, dict) else None
         if (not isinstance(wid, str) or not wid.strip() or wid == source
@@ -420,17 +439,11 @@ class RoomRunner:
             raise AdapterError(409, "worktree_isolation_required", "Unconfirmed worktree binding")
         return wid, dict(worktree_task_id=task, worktree_branch=tree["branch"]), tree.get("path")
 
-    def _prepare_workspace(self, turn, cleanup, *, resolve):
-        wid, created, path = self._workspace(turn)
-        if created:
-            cleanup.callback(self._delete_tree, turn.seat | created, node=turn.node, rollback=True)
-        turn.workspace_id, turn.created = wid, created
-        if not resolve:
-            return
+    def _workspace_root(self, seat, node, wid, path):
         if not path:
-            catalog = self._request(turn.seat, "GET", "workspaces", node=turn.node)
+            catalog = self._request(seat, "GET", "workspaces", node=node)
             paths = {w["path"] for w in catalog if isinstance(w, dict) and isinstance(w.get("path"), str)
-                     and (w.get("id") == wid or turn.seat["adapter_id"] == "codex" and w["path"] == wid)}
+                     and (w.get("id") == wid or seat["adapter_id"] == "codex" and w["path"] == wid)}
             if len(paths) != 1:
                 raise AdapterError(409, "workspace_unavailable", "Cannot resolve room workspace")
             path = paths.pop()
@@ -440,19 +453,38 @@ class RoomRunner:
         root = PureWindowsPath(path) if PureWindowsPath(path).drive else PurePosixPath(path)
         if not root.is_absolute() or ".." in root.parts:
             raise AdapterError(409, "workspace_unavailable", "Invalid room workspace root")
-        turn.root_path = Path(path).resolve() if isinstance(turn.node, EmbeddedNode) else root
+        return Path(path).resolve() if isinstance(node, EmbeddedNode) else root
 
-    def _prepare_batch(self, turns, cleanup):
-        roots = []
+    def _occupied(self, db, rid):
+        # A registered turn already owns its resolved root, even before /turns returns.
+        live = {sid: (t.origin[0], t.root_path) for (room, sid), t in self._running.items() if room == rid}
+        busy = [s for s in rooms.list_seats(db, rid) if s["status"] == "busy" and s["id"] not in live]
+        return list(live.values()), busy
+
+    def _prepare_batch(self, turns, cleanup, roots, busy):
+        # Resolve ledger-only busy seats without creating or changing any checkout.
+        for seat in busy:
+            node, _ = self._route(seat, "GET", "workspaces")
+            path = None
+            if seat["permission_tier"] != "read_only" and seat["worktree_task_id"]:
+                path = self._tree(seat, node=node).get("path")
+                if not path:
+                    raise _workspace_conflict()  # Never substitute the source for a busy checkout.
+            roots.append((seat["node_id"], self._workspace_root(seat, node, seat["workspace_id"], path)))
         for turn in turns:
-            self._prepare_workspace(turn, cleanup, resolve=True)
-            node, root = turn.seat["node_id"], turn.root_path
-            if any(n == node and (root.is_relative_to(r) or r.is_relative_to(root)) for n, r in roots):
-                raise AdapterError(409, "workspace_conflict",
-                                   "Use independent workspaces or enable worktree isolation for concurrent seats")
-            roots.append((node, root))
+            turn.workspace_id, turn.created, path = self._workspace(turn)
+            if turn.created:
+                cleanup.callback(self._delete_tree, turn.seat | turn.created, node=turn.node, rollback=True)
+            turn.root_path = self._workspace_root(turn.seat, turn.node, turn.workspace_id, path)
+            if _overlaps(roots, turn.origin[0], turn.root_path):
+                raise _workspace_conflict()
+            roots.append((turn.origin[0], turn.root_path))
 
-    def _adopt_batch(self, turns, prepared):
+    def _adopt_batch(self, db, turns, prepared, busy):
+        # No I/O here. New ledger-only bindings have no verified root: fail closed.
+        roots, current = self._occupied(db, prepared[0].key[0])
+        if any(s not in busy for s in current) or any(_overlaps(roots, t.origin[0], t.root_path) for t in prepared):
+            raise _workspace_conflict()
         if len(turns) != len(prepared):
             raise rooms.StaleEpoch()
         for turn, old in zip(turns, prepared):
@@ -546,6 +578,9 @@ class RoomRunner:
                             if seat["epoch"] == old["epoch"] and seat["worktree_task_id"] == old["worktree_task_id"]:
                                 rooms._change_seat(db, seat, time(), thread_id=None,
                                                    worktree_task_id=None, worktree_branch=None)
+                pending = self._pending_advance.pop(rid, None)
+                if pending and not self.hub.closed.is_set():
+                    self._callbacks.submit(self._progress, self.hub.mode_epoch(), rid, None, *pending)
 
     def retire(self, rid, *, delete=False):
         with self._retirement(rid, "delete" if delete else "archive") as (before, seats):
@@ -637,11 +672,12 @@ class RoomRunner:
             if action == "stop" and rid in self._blind:
                 self._blind[rid].stopped_seats.add(sid)
             retired = self._forget(rid, None if pause else sid)
+            deferred = rid in self._pending_advance
             for event in events:
                 self.hub._publish_room_event(event)
         self._stop(retired)
-        if room["phase"] != "idle" and (replace or action == "dormant"
-                                        or action == "stop" and not pause and room["mode"] == "independent"):
+        if not deferred and room["phase"] != "idle" and (
+                replace or action == "dormant" or action == "stop" and not pause and room["mode"] == "independent"):
             self.task_updated(rid, self.hub.mode_epoch())
         return seat
 
@@ -680,42 +716,52 @@ class RoomRunner:
             group = self._blind[rid] = _Collection(msg, turns, turns[0].owner, room["lead_seat_id"])
             for turn in turns:
                 turn.collection = group
-                group.workspaces.add((*turn.origin, turn.seat["workspace_id"]))
+                group.workspaces.update((*turn.origin, wid) for wid in (turn.seat["workspace_id"], turn.workspace_id))
         self._running.update((turn.key, turn) for turn in turns)
         if not msg:
             self.hub._publish_room_event(_event(room))
         return []
 
-    def _schedule(self, rid, plan, *, run_id=None):
+    def _schedule(self, rid, plan, *, run_id=None, advance=None):
         """For a fan-out, preview the plan, resolve checkouts unlocked, then replan and CAS before charging."""
         prepared = None
         with ExitStack() as cleanup:
             while True:
                 with self.hub.lock:
+                    if advance and rid in self._retiring:
+                        # Coalesce internal progress only. User messages must still fail while retiring.
+                        expected, owner, root = advance
+                        with self.hub.store.transaction() as db:
+                            current = _room(db, rid, active=True, expected=expected)
+                        self._pending_advance[rid] = current["epoch"], owner, root
+                        return current, None
                     with self._tx(rid) as (db, options):
                         room, turns, msg = plan(db)
                         for turn in turns:
                             rooms.assert_seat_dispatch_allowed(db, *turn.key, **turn.guards,
                                                                **self._context(turn.seat, turn.owner))
-                        preview = prepared is None and len(turns) > 1
+                        # A turn over budget can only trip the brake, never occupy a workspace.
+                        preview = prepared is None and bool(turns) and room["unassisted_turns"] < room["max_turns"]
                         if preview:
+                            roots, busy = self._occupied(db, rid)
                             # Roll back even the human budget reset and message on a conflicting batch.
                             db.rollback()
                             for turn in turns:
                                 turn.node, _ = self._route(turn.seat, "POST", "turns")
                                 turn.generation = self.hub._node_generation(turn.seat["node_id"])
                         else:
-                            if prepared:
-                                self._adopt_batch(turns, prepared)
+                            # A concurrent advancement may already have claimed the last task.
+                            if prepared and (turns or msg):
+                                self._adopt_batch(db, turns, prepared, busy)
                             brake = self._reserve(db, room, turns, options)
                             current = rooms.get_room(db, rid)
                     if not preview:
-                        if not brake:
+                        if turns:
                             cleanup.pop_all()  # The ledger now owns every newly created checkout.
                         retired = self._register(current, turns, msg, brake)
                         break
                 prepared = turns
-                self._prepare_batch(prepared, cleanup)
+                self._prepare_batch(prepared, cleanup, roots, busy)
         self._stop(retired)
         if brake and run_id is not None:
             raise rooms.RoomPaused()
@@ -758,7 +804,7 @@ class RoomRunner:
                   or any(s["status"] != "idle" for s in targets) or seats and not targets):
                 raise AdapterError(409, "room_busy", "Room turn still active")
             if run_id is None:
-                rooms.reset_unassisted_turns(db, rid, expected_room_epoch=room["epoch"])
+                room = rooms.reset_unassisted_turns(db, rid, expected_room_epoch=room["epoch"])
             root = "run-" + run_id if run_id is not None else "msg-" + token_hex(12)
             msg = rooms.append_message(db, rid, root_id=root, kind="system" if run_id is not None else "user",
                                        body=body, expected_room_epoch=room["epoch"])
@@ -834,6 +880,11 @@ class RoomRunner:
             if s["id"] not in group.answers and current["status"] in ("busy", "waiting"):
                 return []
             if current["status"] in ("idle", "waiting"):
+                try:
+                    rooms.assert_seat_dispatch_allowed(db, *participant.key, **participant.guards,
+                                                       **self._context(current, group.owner))
+                except rooms.FullAccessLocalOnly:
+                    continue
                 candidates.append(current)
         root = group.question["root_id"]
         if not candidates:
@@ -873,7 +924,7 @@ class RoomRunner:
             return room, turns, None
 
         with self.hub.write_scope():
-            return self._schedule(rid, plan)[0]
+            return self._schedule(rid, plan, advance=(expected_room_epoch, owner, root))[0]
 
     def _live(self, db, turn):
         if (self._running.get(turn.key) is not turn or self.hub.closed.is_set()
@@ -889,29 +940,15 @@ class RoomRunner:
 
     def _start(self, turn):
         with self.hub.write_scope():
-            node, target = self._route(turn.seat, "POST", "turns")
-            with ExitStack() as cleanup:
-                if turn.workspace_id is None:
-                    with self._tx(turn.key[0]) as (db, _):
-                        turn.node = node
-                        turn.generation = self.hub._node_generation(turn.seat["node_id"])
-                        self._live(db, turn)
-                    self._prepare_workspace(turn, cleanup, resolve=turn.collection is not None)
-                with self.hub.lock:
-                    with self._tx(turn.key[0]) as (db, _):
-                        self._live(db, turn)
-                        if turn.created and not turn.seat["worktree_task_id"]:
-                            turn.seat = rooms.seat_touch_activity(
-                                db, *turn.key, thread_id=None, **turn.created, **turn.guards,
-                                **self._context(turn.seat, turn.owner))
-                    cleanup.pop_all()  # The persisted binding owns the tree, even if /turns fails.
-                    turn.token = self.hub.room_broker.issue_seat_scope(
-                        *turn.key, turn.seat["epoch"], room_epoch=turn.room["epoch"])
-                    turn.since = self.hub.log.cursor()
-                    if turn.collection:
-                        turn.collection.pending.add((*turn.origin, turn.workspace_id))
-                        turn.collection.workspaces.update((*turn.origin, key)
-                                                          for key in (turn.workspace_id, turn.root_path))
+            _, target = self._route(turn.seat, "POST", "turns")
+            with self.hub.lock:
+                with self._tx(turn.key[0]) as (db, _):
+                    self._live(db, turn)
+                turn.token = self.hub.room_broker.issue_seat_scope(
+                    *turn.key, turn.seat["epoch"], room_epoch=turn.room["epoch"])
+                turn.since = self.hub.log.cursor()
+                if turn.collection:
+                    turn.collection.pending.add((*turn.origin, turn.workspace_id))
 
             tier = _TIERS[turn.seat["permission_tier"]]
             prompt = f"{_RULES}\n{tier}\n\n{turn.prompt}"
@@ -1122,16 +1159,16 @@ class RoomRunner:
             if not self.hub.closed.is_set():
                 self._callbacks.submit(self._progress, epoch, rid, None)
 
-    def _progress(self, epoch, rid, turn):
+    def _progress(self, epoch, rid, turn, expected_room_epoch=None, owner=False, root=None):
         try:
             with self.hub.write_scope(expected_epoch=epoch):
                 if turn:
                     self._complete(turn)
                 else:
                     with self.hub.store.transaction() as db:
-                        room = _room(db, rid, active=True)
+                        room = _room(db, rid, active=True, expected=expected_room_epoch)
                     if room["phase"] != "idle":
-                        self.advance_room(rid, expected_room_epoch=room["epoch"])
+                        self.advance_room(rid, expected_room_epoch=room["epoch"], owner=owner, root=root)
         except (rooms.StaleEpoch, rooms.RoomPaused, rooms.RoomArchived, rooms.RoomDeleted):
             pass
         except (AdapterError, rooms.RoomError, ValueError, OSError, HTTPException, sqlite3.Error):
@@ -1154,6 +1191,7 @@ class RoomRunner:
         # Only after commit, under hub.lock. The broker revokes its scopes separately.
         self._running.clear()
         self._blind.clear()
+        self._pending_advance.clear()
 
     def finalize_close(self):
         if self.hub.store is not None and not self.hub.demo_mode:

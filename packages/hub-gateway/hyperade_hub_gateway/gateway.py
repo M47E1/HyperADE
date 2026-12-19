@@ -270,13 +270,15 @@ class EventLog:
                 raise CursorReset()
             return self._stream(since, stop, self.floor, deadline, clock, allow_local)
 
-    def reset(self, store=None):
+    def reset(self, store=None, *, change=None):
         with self.ready:
             self.project()
             seq = self.seq + 1
             live = self.store or store
             if live is not None:
                 with live.transaction() as db:
+                    if change is not None:
+                        change(db)  # Publish neither the cancellations nor the new cursor on rollback.
                     seq = events.reset(db, seq)
             self.store = store
             self.floor = self.seq = seq
@@ -1797,16 +1799,17 @@ class Gateway(SetupOnboarding):
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
                 if enabled != self.demo_mode or (not enabled and self._recovery_pending):
                     was_demo = self.demo_mode
-                    if enabled and self.store is not None:
-                        with self.store.transaction() as db:
+                    if enabled:
+                        def cancel_live(db):
                             inbox.cancel_stale_mcp(db, reason="demo_mode_enabled")
                             inbox.cancel_stale_room(db, reason="demo_mode_enabled")
                             self.room_runner.enter_demo(db)
-                    if not enabled:
+
+                        self.log.reset(change=cancel_live)
+                    else:
                         pending = self._real()
-                    live = None if enabled else self.store
-                    self.log.reset(live)
-                    self.notify_store.bind_store(live)
+                        self.log.reset(self.store)
+                    self.notify_store.bind_store(None if enabled else self.store)
                     self._handoff_origins.clear()
                     if enabled:
                         self.approvals.set_paused(True)
