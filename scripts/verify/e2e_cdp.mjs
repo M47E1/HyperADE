@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // Node 22+. Example: node scripts/verify/e2e_cdp.mjs --out-dir dist/smoke --only s2,s3
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -23,7 +23,7 @@ const { values: args } = parseArgs({ options: {
 const timeout = Number(args.timeout);
 const concurrency = Number(args.concurrency);
 const dist = resolve(args['web-dist']);
-const out = resolve(args['out-dir']);
+const out = args['out-dir'];
 const hero = args['capture-commander-hero'];
 const cancelled = new AbortController();
 const { signal } = cancelled;
@@ -100,6 +100,9 @@ def shell(*args):
 
 terminal._spawn = shell
 demo = DemoNode(local.node_id, "Workstation", lambda event: hub._publish(event, demo=False))
+# Only this in-memory reviewer advertises hard read-only. Neither it nor the
+# prompt-only control has an OS tool or a real workspace writer.
+demo.adapters["agy-acp"].capabilities["read_only_enforced"] = True
 for adapter in demo.adapters.values():
     adapter.workspaces["sample-project"]["path"] = str(workspace)
 original_health = local.app.health
@@ -153,6 +156,25 @@ if not k.AssignProcessToJobObject(job, w.HANDLE(-1)):
     raise c.WinError(c.get_last_error())
 `;
 const pythonFlags = ['-I', '-B', '-S', '-X', 'utf8', '-u', '-c'];
+
+// Keep the original spelling (including '..') until the shared Python guard
+// checks existing components, Windows aliases and the destination itself.
+function output(dir, filename, input) {
+  assert(dir, 'Empty output directory');
+  const script = `
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from verify_release_bundle import builder, validate_output
+path = validate_output(Path(sys.argv[2]) / sys.argv[3], [sys.argv[4]])
+if sys.argv[5] == "write":
+    builder._atomic_write(path, sys.stdin.buffer.read())
+`;
+  const result = spawnSync(args.python, [...pythonFlags, script, join(root, 'scripts/verify'),
+    dir, filename, dist, input === undefined ? 'check' : 'write'], { input, windowsHide: true, timeout: 30000 });
+  if (result.error) throw result.error;
+  if (result.status !== 0) throw Error('Output rejected: ' + safe(result.stderr.toString().trim().split('\n').at(-1)));
+}
 
 async function environment(dir) {
   const keep = ['PATH', 'SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'ProgramFiles', 'ProgramFiles(x86)',
@@ -294,36 +316,120 @@ function observe(ctx, method, p) {
   }
   if (method === 'Network.requestWillBeSent') {
     const route = path(p.request.url);
-    ctx.requests.set(id, { route, method: p.request.method, pending: route.startsWith('/api/') });
-    if (ctx.probe && route === ctx.probe && p.request.method === 'POST' && !ctx.probeId) ctx.probeId = id;
+    const request = { id, method: p.request.method, route, action: ctx.action ?? ctx.name,
+      http: /^https?:/.test(p.request.url),
+      generation: ctx.documents + (p.type === 'Document' ? 1 : 0), order: ctx.requests.size,
+      finished: false, canceled: false, logs: [] };
+    ctx.requests.set(id, request);
+    if (ctx.probe?.route === route && request.method === 'POST' && !ctx.probe.request) {
+      request.probe = ctx.probe;
+      ctx.probe.request = request;
+    }
   }
-  if (method === 'Network.responseReceived' || method === 'Network.loadingFailed') {
-    const request = ctx.requests.get(id);
-    if (request) request.pending = false;
-  }
+  const request = ctx.requests.get(id ?? entry?.networkRequestId);
   if (method === 'Network.responseReceived') {
     const route = path(response.url);
-    if (response.status >= 400) {
-      if (response.status === 403 && id === ctx.probeId && route === ctx.probe && !ctx.blocked) {
-        ctx.blocked = true;
-        ctx.expected.push('403 ' + route);
-      } else fail('HTTP ' + response.status + ' ' + route);
+    if (request) {
+      request.status = response.status;
+      request.sse = response.mimeType === 'text/event-stream' && response.status === 200;
+      if (request.sse && route === '/api/events' && request.method === 'GET') request.stream = ++ctx.streams;
     }
-    if (route === '/api/events' && response.status === 200 && response.mimeType === 'text/event-stream') ctx.streams++;
+    if (response.status >= 400) {
+      if (response.status === 403 && request?.probe && route === request.route) request.blocked = true;
+      else fail('HTTP ' + response.status + ' ' + route);
+    }
+  }
+  if (method === 'Network.loadingFinished' && request) request.finished = true;
+  if (method === 'Network.dataReceived' && request?.chunks && p.data) {
+    request.chunks.push(Buffer.from(p.data, 'base64'));
   }
   if (method === 'Network.loadingFailed' || (method === 'Log.entryAdded' && entry.level === 'error')) {
-    const request = ctx.requests.get(id ?? entry?.networkRequestId);
     const route = request?.route ?? path(entry?.url);
     const message = p.errorText ?? entry.text;
+    const diagnostic = method + ' ' + route + ': ' + message;
     const network = !entry || entry.source === 'network';
-    if (entry && network && ctx.probeId && entry.networkRequestId === ctx.probeId && /\b403\b/.test(message)) return;
-    if (network && ctx.down && request?.method === 'GET' && ['/api/events', '/api/mesh/state'].includes(route) &&
+    if (!entry && request) {
+      Object.assign(request, { finished: true, failure: message, canceled: p.canceled === true,
+        failedAction: ctx.action ?? ctx.name });
+    }
+    if (network && ctx.name.startsWith('s6-') && ctx.down && request?.method === 'GET' &&
+        ['/api/events', '/api/mesh/state'].includes(route) &&
         /net::ERR_(CONNECTION_(?:REFUSED|CLOSED|RESET|ABORTED)|EMPTY_RESPONSE|INCOMPLETE_CHUNKED_ENCODING|FAILED)\b/.test(message)) {
       ctx.expected.push(route + ': ' + safe(message));
       return;
     }
-    fail(method + ' ' + route + ': ' + message);
+    // Log and Network events can arrive in either order. Pair by ID, never by time or URL alone.
+    if (entry && network && request && (!entry.url || path(entry.url) === request.route) &&
+        (/net::ERR_ABORTED\b/.test(message) || (request.probe && /\b403\b/.test(message)))) {
+      request.logs.push({ diagnostic, aborted: /net::ERR_ABORTED\b/.test(message) });
+    } else if (!entry && request?.canceled && message === 'net::ERR_ABORTED') {
+      request.abort = diagnostic;
+    } else fail(diagnostic);
   }
+}
+
+const sampleThread = '/api/nodes/local/agents/codex/threads/release-notes';
+
+function lifecycle(c, r) {
+  if (!r.canceled || r.failure !== 'net::ERR_ABORTED' || r.method !== 'GET') return;
+  if (c.name === 's4-room-automations-reload' && r.stream && r.route === '/api/events') {
+    if (r.action === 'enter-room' && r.failedAction === 'leave-room' && r === c.roomStream && r.unmounted) {
+      return 'room unmount';
+    }
+    if (r.failedAction === 'reload' && r === c.reloadStream && c.freshStream?.generation === r.generation + 1 &&
+        c.freshStream.stream > r.stream) return 'page reload';
+  }
+  if (!['s2-chat-diff-second-look', 'commander-hero'].includes(c.name) ||
+      !['sample', 'send', 'open-review'].includes(r.action) || r.failedAction !== r.action ||
+      r.route !== (r.action === 'open-review' ? c.reviewThread : sampleThread) + '/checkpoints') return;
+  const replacement = [...c.requests.values()].find(next => next.order > r.order && next.generation === r.generation &&
+    next.action === r.action && next.method === 'GET' && next.route === r.route && next.status === 200 &&
+    next.finished && !next.failure);
+  if (replacement) return 'TurnDiff replaced by HTTP 200 ' + replacement.id;
+}
+
+function finishNetwork(c) {
+  for (const r of c.requests.values()) {
+    const cause = r.abort && lifecycle(c, r);
+    if (cause) c.expected.push(r.id + ' ' + r.route + ': canceled=true, ' + cause);
+    else if (r.abort) c.errors.push(safe(r.abort + ' (canceled=true, no proven replacement or unmount)'));
+    const verified = r.blocked && r.probe.verified;
+    if (r.blocked && !verified) c.errors.push('HTTP 403 ' + r.route);
+    for (const log of r.logs) {
+      if (!(log.aborted ? cause : verified)) c.errors.push(safe(log.diagnostic));
+    }
+  }
+}
+
+// The Web UI reads a streaming fetch, not EventSource. Observe the actual page
+// subscription without opening a second stream or injecting frontend events.
+function currentStream(c) {
+  return [...c.requests.values()].find(r => r.stream === c.streams && r.generation === c.documents && !r.finished);
+}
+
+async function watchStream(c) {
+  const stream = currentStream(c);
+  assert(stream, 'No live page SSE subscription');
+  stream.chunks = [];
+  const { bufferedData } = await c.call('Network.streamResourceContent', { requestId: stream.id });
+  stream.chunks.unshift(Buffer.from(bufferedData, 'base64'));
+  return stream;
+}
+
+function frames(stream, secret) {
+  const raw = Buffer.concat(stream.chunks).toString('utf8');
+  const events = raw.split(/\r?\n/).slice(0, -1).filter(line => line.startsWith('data:'))
+    .map(line => JSON.parse(line.slice(5)));
+  if (secret) assert(!raw.includes(secret) && !JSON.stringify(events).includes(secret), 'Sensitive sample in SSE');
+  return events;
+}
+
+async function approvalEvent(c, stream, id, status, secret) {
+  return until(c, 'live approval.external ' + status, () => {
+    assert(currentStream(c) === stream, 'SSE subscription changed during approval');
+    return frames(stream, secret).find(e => e.type === 'approval.external' && e.payload.id === id &&
+      e.payload.status === status);
+  });
 }
 
 async function connect(ctx, endpoint) {
@@ -415,7 +521,7 @@ async function connect(ctx, endpoint) {
     assert.equal(png.readUInt32BE(0), 0x89504e47);
     assert.equal(png.readUInt32BE(16), ctx.width * ctx.scale, 'PNG width');
     assert.equal(png.readUInt32BE(20), ctx.height * ctx.scale, 'PNG height');
-    await writeFile(join(dir, filename), png);
+    output(dir, filename, png);
     ctx.screenshots.push(filename);
   };
 }
@@ -444,16 +550,22 @@ function newDocument(c, before) {
   return until(c, 'new main document ready', () => c.documents > before && c.domReady === c.documents);
 }
 
-// Wait for API headers before navigating or taking the Hub down. CDP may never
-// deliver loadingFinished for a stream or a response the app doesn't consume.
+// HTTP headers are not completion. Wait for a bounded quiet period with no
+// outstanding HTTP transfers, except established event streams.
 function settled(c) {
-  let quiet = false;
+  let idleSince, count;
   return until(c, 'pending page requests', () => {
-    const idle = ![...c.requests.values()].some(r => r.pending);
-    const done = idle && quiet;
-    quiet = idle;
-    return done;
-  });
+    if (count !== c.requests.size) {
+      count = c.requests.size;
+      idleSince = undefined;
+    }
+    if ([...c.requests.values()].some(r => r.http && !r.sse && !r.finished)) {
+      idleSince = undefined;
+      return false;
+    }
+    idleSince ??= Date.now();
+    return Date.now() - idleSince >= 150;
+  }, Math.min(timeout, 5000));
 }
 
 async function viewport(c, width, height, scale = 1, mobile = false) {
@@ -471,11 +583,13 @@ async function ready(c) {
 }
 
 async function chat(c) {
+  c.action = 'sample';
   await c.click('nav button[aria-label="Commander"]');
   await c.see('nav button[aria-label="Commander"][aria-current=page]');
   await openSample(c);
   await c.see('.cmd-row[aria-current="true"]', 'Prepare release notes');
   await c.see('.cmd-chat-title', 'Codex');
+  c.action = undefined;
 }
 
 async function openSample(c) {
@@ -487,6 +601,7 @@ async function openSample(c) {
 }
 
 async function send(c, text) {
+  c.action = 'send';
   await c.fill('.cmd-chat .cmd-input-wrap textarea', text);
   await c.click('.cmd-chat .compose-actions button[type=submit]');
   await c.see('.cmd-turns [data-role="user"]', text);
@@ -527,9 +642,15 @@ async function onboarding(c) {
 
 async function diff(c) {
   await chat(c);
+  const { adapters } = (await c.api('/api/mesh/state')).nodes.find(node => node.id === 'local');
+  assert(adapters.some(a => a.id === 'codex' && a.capabilities.read_only_enforced !== true) &&
+    adapters.some(a => a.id === 'agy-acp' && a.capabilities.read_only_enforced === true), 'Missing capability contrast');
+  const stream = await watchStream(c);
+  const turns = () => frames(stream).filter(e => e.type === 'turn.started');
   await send(c, 'Review the release checklist.');
   await c.see('.cmd-turns [data-role="assistant"]', 'Demo preview is ready.');
   await settled(c);
+  c.action = undefined;
   await c.click('.conversation-header button.war-mini-btn[aria-pressed]', 'Git changes');
   await c.see('dialog[open] .diff-file', 'app.py');
   await c.see('dialog .diff-cell[data-kind=delete] code', "status = 'draft'");
@@ -538,19 +659,78 @@ async function diff(c) {
   await c.click('dialog[open]:has(.diff-review) .dialog-heading button');
   await c.wait(gone, '.diff-review');
   await c.see('.cmd-turns [data-role="assistant"]:has(.war-mini-btn)', 'Demo preview is ready.');
-  await c.click('.cmd-turns [data-role="assistant"] .war-mini-btn', 'Second Look');
+  const open = () => c.click('.cmd-turns [data-role="assistant"] .war-mini-btn', 'Second Look');
+  const form = 'dialog[open] .cmd-handoff-form ';
+  const target = form + 'select:has(option[value="agy-acp"])';
+  const focus = 'Review the status transition';
+  const requests = () => [...c.requests.values()].filter(r => r.method === 'POST' &&
+    (r.route.endsWith('/second-look') || r.route.endsWith('/turns')));
+  await until(c, 'source turn on SSE', () => turns().length === 1);
+  const before = requests().length;
+  await open();
   await c.see('dialog[open] .dialog-heading', 'Second Look review');
-  await c.fill('dialog .cmd-handoff-form textarea[maxlength="1000"]', 'Review the status transition');
+  await c.select(target, 'codex');
+  await c.see(form + '.cmd-warn-banner strong', 'Prompt-only read-only');
+  await c.see(form + '.cmd-warn-banner', 'target may still modify files');
+  await c.select(target, 'agy-acp');
+  await c.see(form + '.badge', 'Hard read-only enforced');
+  await c.wait(gone, form + '.cmd-warn-banner');
+  await c.fill(form + 'textarea[maxlength="1000"]', focus);
   await c.click('dialog .cmd-handoff-flags input:checked');
   await c.see('dialog .cmd-handoff-flags input:not(:checked)');
   await c.click('dialog[open]:has(.cmd-handoff-form) .dialog-heading button');
   await c.wait(gone, 'dialog[open]');
   await c.see('.cmd-chat .cmd-input-wrap textarea');
+  await settled(c);
+  assert.equal(requests().length, before, 'Closing Second Look dispatched a write');
+  assert.equal(turns().length, 1, 'Closing Second Look started a turn');
+  await open();
+  await c.select(target, 'agy-acp');
+  await c.see(form + '.badge', 'Hard read-only enforced');
+  await c.fill(form + 'textarea[maxlength="1000"]', focus);
+  await c.click(form + '.cmd-handoff-flags input:checked');
+  await c.see(form + '.cmd-handoff-flags input:not(:checked)');
+  await c.click(form + 'button[type=submit]');
+  await c.see('dialog .cmd-handoff-preview strong', 'Antigravity');
+  await c.see('dialog .cmd-handoff-preview .badge:not(.warning)', 'Hard read-only enforced');
+  const id = await c.eval(() => document.querySelector('dialog .cmd-handoff-ref code').textContent);
+  assert.match(id, /^[a-f0-9]{20}$/);
+  c.reviewThread = '/api/nodes/local/agents/agy-acp/threads/' + id;
+  await until(c, 'completed review turn', () => frames(stream).some(e => e.type === 'turn.completed' &&
+    e.thread_id === id && e.adapter_id === 'agy-acp'));
+  assert(currentStream(c) === stream && turns().length === 2 && turns()[1].thread_id === id);
+  assert.deepEqual(requests().slice(before).map(r => [r.route, r.status]), [[sampleThread + '/second-look', 201]]);
+  const detail = await c.api(c.reviewThread);
+  assert.equal(detail.messages.length, 2);
+  assert(detail.messages[0].text.includes(focus) && detail.messages[0].text.includes('Demo preview is ready.') &&
+    detail.messages[0].text.includes('Hard read-only mode is enforced by your adapter.'));
+  assert(detail.messages[1].role === 'assistant' && detail.messages[1].text.startsWith('Demo preview is ready. Model: '));
+  c.action = 'open-review';
+  await c.click('dialog[open] button.primary', 'Open thread');
+  await c.wait(gone, 'dialog[open]');
+  await c.see('.cmd-chat-title', 'Antigravity');
+  await c.see('.cmd-turns [data-role="user"]', focus);
+  await c.see('.cmd-turns [data-role="assistant"]', detail.messages[1].text);
+  await c.shot(c.name + '-review.png');
+}
+
+async function blockedApproval(c, route, decision) {
+  const probe = c.probe = { route };
+  try {
+    const denied = await c.api(route, { decision }, 403);
+    assert.equal(denied.error, 'filtered_decision_blocked');
+    await until(c, 'filtered approval 403 observed by CDP', () => probe.request?.blocked);
+    probe.verified = true;
+    c.expected.push('403 ' + route);
+  } finally {
+    c.probe = null;
+  }
 }
 
 async function approvals(c) {
   const external = '/api/approvals/external';
   await settled(c);
+  const stream = await watchStream(c);
   const normal = await c.api(external, {
     title: 'Check release notes', summary: 'Review the staged changes once.', risk_level: 'low',
   }, 201);
@@ -563,26 +743,33 @@ async function approvals(c) {
   await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
   assert.equal((await c.api(external + '/' + normal.id)).status, 'approved');
   const sample = 'sk-live-' + 'testonly'.repeat(3);
+  c.redaction = { stream, sample };
   const filtered = await c.api(external, { title: 'Check input', summary: 'Use ' + sample, risk_level: 'high' }, 201);
   const inbox = await c.api('/api/inbox?status=pending');
   const item = inbox.items.find(row => row.request_id === filtered.id);
   assert(filtered.filtered && item?.filtered && !JSON.stringify([filtered, inbox]).includes(sample), 'Expected redaction');
+  const event = await approvalEvent(c, stream, filtered.id, 'pending', sample);
+  assert(event.payload.filtered && event.payload.summary === filtered.summary, 'Unfiltered approval SSE');
   await c.see('dialog[open] .inbox-card-filtered strong', filtered.title);
   const actions = 'dialog[open] .inbox-card-filtered .inbox-actions button';
   await c.see(actions + '.primary:disabled', 'Accept');
   await c.see(actions + ':enabled', 'Decline');
   assert(!await c.eval(t => document.body.innerText.includes(t), sample), 'Unredacted sensitive sample');
-  c.probe = '/api/inbox/' + item.id + '/resolve';
-  const denied = await c.api(c.probe, { decision: 'accept' }, 403);
-  assert.equal(denied.error, 'filtered_decision_blocked');
-  await until(c, 'filtered approval 403 observed by CDP', () => c.blocked);
-  c.probe = null;
-  assert.equal((await c.api(external + '/' + filtered.id)).status, 'pending');
+  assert.match(filtered.id, /^ext-[a-f0-9]{24}$/);
+  const url = external + '/' + filtered.id;
+  for (const [route, decision] of [['/api/inbox/' + item.id + '/resolve', 'accept'], [url + '/respond', 'approve']]) {
+    await blockedApproval(c, route, decision);
+    const saved = await c.api(url);
+    const pending = await c.api('/api/inbox?status=pending');
+    assert(saved.status === 'pending' && saved.filtered && !JSON.stringify([saved, pending]).includes(sample));
+    assert(pending.items.some(row => row.id === item.id && row.request_id === filtered.id && row.filtered));
+  }
   await c.shot();
   await c.click(actions, 'Decline');
   await c.wait(gone, '.inbox-card');
   await c.see('dialog[open] .notice', 'Nothing waiting for your decision.');
   assert.equal((await c.api(external + '/' + filtered.id)).status, 'denied');
+  await approvalEvent(c, stream, filtered.id, 'denied', sample);
   assert.equal((await c.api('/api/inbox')).pending_count, 0);
 }
 
@@ -597,13 +784,26 @@ async function persistence(c) {
   await c.click(form + 'button', 'Add seat');
   const seat = form + '.room-tile select:has(option[value=';
   for (const value of ['local', 'codex', 'sample-project']) await c.select(seat + value + '])', value);
+  const shellStream = currentStream(c);
+  assert(shellStream, 'Missing shell SSE before room creation');
+  c.action = 'enter-room';
   await c.click(create);
   await c.see('.room-layout header h2', title);
+  c.roomStream = await until(c, 'additional room SSE subscription', () => {
+    const stream = currentStream(c);
+    return stream?.action === 'enter-room' && stream !== shellStream && !shellStream.finished && stream;
+  });
   const [room] = (await c.api('/api/rooms?status=active')).rooms;
   assert.equal(room.title, title);
   await settled(c);
+  c.action = 'leave-room';
   await c.click('nav button[aria-label="Automations"]');
   await c.see('.room-ui .notice', 'No rules yet.');
+  await c.wait(gone, '.room-layout');
+  await until(c, 'room stream stopped on unmount', () => c.roomStream.finished);
+  assert(!shellStream.finished, 'Room unmount closed shell SSE');
+  c.roomStream.unmounted = true;
+  c.action = undefined;
   await c.click('.room-ui header button.primary', 'Create rule');
   await c.fill(form + 'input[required]:not([type=number])', name);
   await c.select(form + 'select:has(option[value=room])', 'room');
@@ -624,13 +824,19 @@ async function persistence(c) {
   };
   const id = await rule();
   await settled(c);
-  const before = c.documents;
+  const before = c.documents, streams = c.streams;
+  c.reloadStream = shellStream;
+  assert(!shellStream.finished, 'Missing shell SSE before reload');
+  c.action = 'reload';
   await c.call('Page.reload', { ignoreCache: true });
   await newDocument(c, before);
+  c.freshStream = await until(c, 'fresh SSE in reloaded document', () => c.streams > streams && currentStream(c));
+  assert.equal(c.freshStream.generation, before + 1);
   await c.see('.room-ui article h2', name);
   assert(await c.eval(() => performance.getEntriesByType('navigation')[0].type === 'reload'));
   await c.see(toggle + ':checked:enabled');
   assert.equal(await rule(), id);
+  c.action = undefined;
   await c.click('nav button[aria-label="Rooms"]');
   await c.see('.room-choice[aria-current=true]', title);
   await c.see('.room-layout header h2', title);
@@ -656,8 +862,9 @@ async function surfaces(c) {
   await cleanSurface(c);
   await c.shot(c.name + '-drop.png');
   await settled(c);
-  await c.click('button.shell-settings[aria-label=Settings]');
-  await c.click('.settings-sidebar a[href="#settings/extensions"]');
+  // Use App's direct route, not General (which requests optional Web Push crypto).
+  await c.eval(() => { location.hash = '#settings/extensions'; });
+  await c.see('.settings-sidebar a[href="#settings/extensions"][aria-current=page]');
   await c.see('.ext-hub [role=tab][aria-selected=true]', 'Installed');
   await c.see('.ext-hub [id$="-panel-installed"]', 'No external extensions loaded');
   await cleanSurface(c);
@@ -666,6 +873,7 @@ async function surfaces(c) {
   await c.wait(function catalog() {
     return document.querySelectorAll('.ext-hub [id$="-panel-catalog"] .ext-grid .ext-card').length === 11;
   });
+  assert(![...c.requests.values()].some(r => r.route === '/api/notify/webpush/key'), 'Unexpected General settings mount');
   await c.shot();
 }
 
@@ -693,10 +901,25 @@ async function recovery(c) {
   }, ticket), 'Session renewal failed');
   c.down = false;
   await c.call('Fetch.disable');
-  await until(c, 'automatic fresh SSE subscription', () => c.streams > streams);
+  await until(c, 'automatic fresh SSE subscription', () => c.streams > streams && currentStream(c));
   await ready(c);
   assert.equal(c.documents, documents, 'UI reloaded instead of recovering');
   await c.wait(gone, '#main .notice.danger');
+  await settled(c);
+  const stream = await watchStream(c);
+  await c.wait(gone, 'button.shell-inbox .inbox-badge');
+  const title = 'Recovered approval ' + Date.now();
+  const item = await c.api('/api/approvals/external', {
+    title, summary: 'Check delivery after restart.', risk_level: 'low',
+  }, 201);
+  await approvalEvent(c, stream, item.id, 'pending');
+  await until(c, 'live inbox.updated after restart', () => frames(stream).some(e =>
+    e.type === 'inbox.updated' && e.payload.pending_count === 1));
+  await c.see('button.shell-inbox .inbox-badge', '1');
+  await c.click('button.shell-inbox');
+  await c.see('dialog[open] .inbox-card strong', title);
+  assert.equal(c.documents, documents, 'Document changed during recovered delivery');
+  assert(currentStream(c) === stream, 'Recovered subscription interrupted');
   await c.shot();
 }
 
@@ -713,7 +936,7 @@ async function commanderHero(c) {
       await c.see('html[data-theme=' + preset + '] .theme-dot.' + preset + '[aria-pressed=true]:enabled');
       await c.see('.cmd-turns .approval button.primary:enabled');
       await c.call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 0, y: 0 });
-      await c.shot('hero-commander-' + preset + (lang === 'en' ? '' : '.zh-CN') + '.png', resolve(hero));
+      await c.shot('hero-commander-' + preset + (lang === 'en' ? '' : '.zh-CN') + '.png', hero);
     }
   }
 }
@@ -755,7 +978,6 @@ async function run(name, test, browser) {
     }
     await test(c);
     bodyCompleted = true;
-    await sleep(250, undefined, { signal });
     await cleanSurface(c);
     assert(c.screenshots.length, 'Missing screenshot');
   } catch (err) {
@@ -765,6 +987,10 @@ async function run(name, test, browser) {
       catch (captureError) { record(captureError); }
     }
   } finally {
+    if (c.call && !signal.aborted && !c.fatal && c.socket.readyState === WebSocket.OPEN) {
+      try { await settled(c); }
+      catch (err) { record(err); }
+    }
     c.closing = true;
     try { c.socket?.close(); }
     catch (err) { record(err); }
@@ -777,10 +1003,19 @@ async function run(name, test, browser) {
       catch (err) { record(err); }
     }
   }
+  finishNetwork(c);
+  if (c.redaction) {
+    try { frames(c.redaction.stream, c.redaction.sample); }
+    catch (err) { record(err); }
+  }
+  const networkFailures = [...c.requests.values()].filter(r => r.failure).map(r => ({
+    requestId: r.id, method: r.method, route: r.route, generation: r.generation, action: r.action,
+    failedAction: r.failedAction, errorText: r.failure, canceled: r.canceled,
+  }));
   const status = c.errors.length ? 'FAIL' : 'PASS';
   const ms = Date.now() - started;
   console.log(status + ' ' + name + ' (' + ms + ' ms)' + (c.errors.length ? ': ' + c.errors.join('; ') : ''));
-  return { name, status, bodyCompleted, ms, browser: c.browser, screenshots: c.screenshots,
+  return { name, status, bodyCompleted, ms, browser: c.browser, screenshots: c.screenshots, networkFailures,
     expected: c.expected, notes: c.notes, errors: c.errors };
 }
 
@@ -791,7 +1026,8 @@ async function main() {
     return;
   }
   const report = { results: [], status: 'FAIL' };
-  await mkdir(out, { recursive: true });
+  output(out, 'report.json');
+  if (hero !== undefined) output(hero, 'hero-commander-light.png');
   try {
     assert(Number(process.versions.node.split('.')[0]) >= 22 && typeof WebSocket === 'function', 'Node 22+ required');
     assert(Number.isInteger(concurrency) && concurrency > 0 && concurrency <= 15, 'Concurrency must be 1..15');
@@ -806,7 +1042,6 @@ async function main() {
     }))];
     assert(existsSync(join(dist, 'index.html')), 'Missing built Web UI: supply --web-dist (no automatic install)');
     const browser = findBrowsers();
-    if (hero) await mkdir(hero, { recursive: true });
     const queue = hero ? [['commander-hero', commanderHero]] : selected.map(key => [key, scenarios[key]]);
     async function worker() {
       while (queue.length && !signal.aborted) {
@@ -822,7 +1057,7 @@ async function main() {
     report.error = safe(err.message);
     console.error(report.error);
   }
-  await writeFile(join(out, 'report.json'), JSON.stringify(report, null, 2) + '\n');
+  output(out, 'report.json', JSON.stringify(report, null, 2) + '\n');
   const passed = report.results.filter(r => r.status === 'PASS').length;
   console.log(report.status + ': ' + passed + '/' + report.results.length + ' passed');
   if (report.status !== 'PASS') process.exitCode ||= 1;

@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from verify_release_bundle import validate_output, write_report  # noqa: E402
 
 # Immutable empty-schema DDL from 0be0341:packages/state-store/hyperade_state_store/db.py.
 # v0.5.0 itself predates SQLite. Do not synthesize these databases from today's migrations.
@@ -130,6 +132,8 @@ REGISTRY = {
                "public_key": "ed25519:" + "A" * 43 + "=", "adapters": ["codex"], "drop_enabled": True}],
 }
 MESSAGE = "releasecheck [attachment]"
+OLD_TOKEN = "a" * 32
+PEER_GENERATION = "b" * 32
 EVENT = {"node_id": "local", "adapter_id": "codex", "thread_id": "t1",
          "type": "turn.completed", "payload": {"text": "releasecheck"}}
 
@@ -180,13 +184,15 @@ def fixture(data, version):
         db.executemany("INSERT INTO schema_version VALUES (?)", [(i,) for i in range(1, version + 1)])
         db.execute("INSERT INTO search_threads(id,node_id,adapter_id,thread_id) VALUES (1,'local','codex','t1')")
         # v7 updates this body through messages_au even when the replacement is a no-op.
-        body = MESSAGE + ("a" * 32 if version == 6 else "")
+        body = MESSAGE + (OLD_TOKEN if version == 6 else "")
         db.execute("INSERT INTO messages_index(thread,slot,body) VALUES (1,'reply:1',?)", (body,))
         db.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at)
                       VALUES ('local','codex','t1','DONE',1,2)""")
         db.execute("""INSERT INTO events(ts,node_id,adapter_id,thread_id,type,payload_json)
                       VALUES (?,'local','codex','t1','turn.completed',?)""", (time(), json.dumps(EVENT)))
         require(match(db, "releasecheck") == [1], "fixture did not populate FTS")
+        if version == 6:
+            require(match(db, OLD_TOKEN) == [1], "old artifact token was not indexed before migration")
         require("node_generation" not in {c[1] for c in db.execute("PRAGMA table_info(events)")},
                 "not an early events schema")
         return logical_snapshot(db)
@@ -206,14 +212,30 @@ def check_current(db):
     require(not db.execute("PRAGMA foreign_key_check").fetchall(), "invalid references")
     versions = [r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")]
     require(versions == list(range(1, len(_MIGRATIONS) + 1)) and len(versions) >= 15, f"versions: {versions}")
+    require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_generations'").fetchone(),
+            "missing node_generations table")
+    for table, columns in (("node_generations", {"node_id", "generation"}),
+                           ("tasks", {"node_generation"}), ("events", {"node_generation"})):
+        require(columns <= {col[1] for col in db.execute(f"PRAGMA table_info({table})")},
+                f"missing generation schema in {table}")
+    for index, columns in {
+        "events_activity": ["node_id", "adapter_id", "thread_id", "node_generation", "ts"],
+        "tasks_recent": ["updated_at", "id"],
+        "decisions_pending_thread": ["node_id", "adapter_id", "thread_id"],
+        "decision_items_status_created": ["status", "created_at"],
+        "decision_items_node": ["node_id"],
+    }.items():
+        require([col[2] for col in db.execute(f"PRAGMA index_info({index})")] == columns,
+                f"missing or incorrect index: {index}")
     require(db.execute("SELECT node_instance_id FROM task_receipts").fetchall() == [], "unexpected receipts")
-    require(tuple(db.execute("SELECT state,revoked FROM tasks WHERE thread_id='t1'").fetchone()) == ("DONE", 0),
-            "original task lost or revoked")
+    task = db.execute("SELECT state,revoked,node_generation FROM tasks WHERE thread_id='t1'").fetchone()
+    require(task and tuple(task) == ("DONE", 0, ""), "original task lost, revoked or generation changed")
     event = db.execute("SELECT payload_json,node_generation FROM events WHERE seq=1").fetchone()
     require(event and json.loads(event[0]) == EVENT and event[1] == "", "event lost or generation changed")
     require(db.execute("SELECT body FROM messages_index WHERE id=1").fetchone()[0] == MESSAGE,
             "v7 artifact masking or text preservation failed")
     require(match(db, "releasecheck") == [1], "old message missing from FTS")
+    require(not match(db, OLD_TOKEN), "old artifact token still searchable after migration")
     db.execute("INSERT INTO messages_index(thread,slot,body) VALUES (1,'probe','beforeprobe')")
     require(match(db, "beforeprobe") == [2], "FTS insert trigger failed")
     db.execute("UPDATE messages_index SET body='afterprobe' WHERE slot='probe'")
@@ -232,7 +254,8 @@ def migrate(data, version, expected):
         if str(exc) != expected:
             raise
         with closing(sqlite3.connect(data / "state.db")) as db:
-            require(logical_snapshot(db) == before and match(db, "releasecheck") == [1],
+            require(logical_snapshot(db) == before and match(db, "releasecheck") == [1]
+                    and (version != 6 or match(db, OLD_TOKEN) == [1]),
                     "failed upgrade did not roll back")
         raise BaselineGap(f"v{version} StateStore: {type(exc).__name__}: {exc}; transaction rolled back") from exc
     with closing(store), store.transaction() as db:
@@ -245,14 +268,15 @@ def migrate(data, version, expected):
 def configs(data, custom_id):
     from hyperade_loopback_auth.fs import private_directory, write_private
 
-    preset = {"id": custom_id, "display_name": "Review bot", "command": "review-bot", "args": ["--acp"]}
-    settings = {"custom_acp": [preset], "host_node": {"enabled": False, "port": 19191}}
+    setup = {"id": custom_id, "display_name": "Review bot", "command": "review-bot", "args": ["--acp"]}
+    agent = dict(setup, display_name="Node reviewer", command="node-reviewer")
+    settings = {"custom_acp": [setup], "host_node": {"enabled": False, "port": 19191}}
     write_private(data / "nodes.json", json.dumps(REGISTRY).encode())
     for path, value in ((data / ".hyperade-private" / "setup.json", settings),
-                        (data / "local-node" / "agent-config.json", {"adapter_paths": {}, "custom_acp": [preset]})):
+                        (data / "local-node" / "agent-config.json", {"adapter_paths": {}, "custom_acp": [agent]})):
         with private_directory(path.parent, create=True):
             write_private(path, json.dumps(value).encode())
-    return preset
+    return setup, agent
 
 
 def boot(data):
@@ -269,7 +293,22 @@ def collision(data):
     from hyperade_node_agent.agents import read_agent_config
     from hyperade_protocol import validate_nodes_registry
 
-    preset = configs(data, "goose")
+    presets = configs(data, "goose")
+    setup = SetupStore(data)
+    agent = data / "local-node" / "agent-config.json"
+    readers = ((setup.path, lambda: setup.load()["custom_acp"]), (agent, lambda: read_agent_config(agent)[1]))
+
+    def persisted(hub):
+        require(hub.registry == REGISTRY and not hub._setup_error, "registry or setup not loaded")
+        values = []
+        for (path, read), preset, live in zip(readers, presets, (hub._setup["custom_acp"], hub.local.app._custom_acp)):
+            require(path.is_file(), f"{path.name} missing; fallback is not migration")
+            saved = read()
+            require(saved == live and len(saved) == 1 and saved[0]["id"] != "goose"
+                    and saved[0] == dict(preset, id=saved[0]["id"]), f"{path.name}: custom ACP lost or shadowed")
+            values.append(saved)
+        return values
+
     require(validate_nodes_registry(json.loads((data / "nodes.json").read_bytes())) == REGISTRY,
             "legacy registry rejected")
     before = snapshot(data)
@@ -279,36 +318,35 @@ def collision(data):
         if str(exc) != "Invalid or conflicting ACP preset":
             raise
         errors = []
-        for name, read in (("setup.json", SetupStore(data).load),
-                           ("agent-config.json", lambda: read_agent_config(data / "local-node" / "agent-config.json"))):
+        for path, read in readers:
+            require(path.is_file(), f"missing {path.name}")
             try:
                 read()
             except ValueError as issue:
                 if str(issue) != str(exc):
                     raise
-                errors.append(name)
-        require("agent-config.json" in errors, "startup failure not reproduced by node config reader")
+                errors.append(path.name)
+        require(len(errors) == 2, f"expected both readers to reproduce the conflict; got {errors}")
         after = snapshot(data)
         require(all(after.get(k) == v for k, v in before.items()), "legacy config lost during failed startup")
         raise BaselineGap(f"Gateway: goose in {', '.join(errors)}: {exc}; input files preserved") from exc
     with closing(hub):
-        require(hub.registry == REGISTRY and not hub._setup_error, "registry or setup not loaded")
-        source = hub._setup["custom_acp"]
-        require(source == hub.local.app._custom_acp, "inconsistent custom ACP remapping")
-        require(len(source) == 1 and source[0]["id"] != "goose" and
-                source[0] == dict(preset, id=source[0]["id"]), "custom ACP dropped or still shadowing built-in")
+        source = persisted(hub)
     with closing(boot(data)) as reopened:
-        require(reopened.registry == REGISTRY and not reopened._setup_error
-                and reopened._setup["custom_acp"] == reopened.local.app._custom_acp == source,
-                "ACP migration not stable on reopen")
+        require(persisted(reopened) == source, "ACP migration not stable on reopen")
     return "registry and both custom definitions preserved without a built-in collision"
 
 
-def missing_registry(data):
+def peer_state(data, *, present):
+    from hyperade_loopback_auth.fs import write_private
+    from hyperade_protocol import validate_nodes_registry
     from hyperade_state_store.db import StateStore
 
     registry = data / "nodes.json"
-    generation = "b" * 32
+    empty = json.dumps(validate_nodes_registry(dict(REGISTRY, nodes=[]))).encode()
+    if present:
+        write_private(registry, empty)
+    generation = PEER_GENERATION
     with closing(StateStore(data)) as store, store.transaction() as db:
         db.execute("INSERT INTO node_generations VALUES ('peer',?)", (generation,))
         db.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at,node_generation)
@@ -318,17 +356,26 @@ def missing_registry(data):
                    (time(), json.dumps(dict(EVENT, node_id="peer")), generation))
     with closing(boot(data)):
         pass
-    require(not registry.exists(), "missing registry overwritten")
+    require(registry.read_bytes() == empty if present else not registry.exists(), "registry overwritten")
     with closing(sqlite3.connect(data / "state.db")) as db:
         generations = db.execute("SELECT * FROM node_generations").fetchall()
-        tasks = db.execute("SELECT state,revoked FROM tasks WHERE node_id='peer'").fetchall()
-        events = db.execute("SELECT node_id,type,payload_json FROM events WHERE seq=1").fetchall()
+        tasks = db.execute("SELECT state,revoked,node_generation FROM tasks WHERE node_id='peer'").fetchall()
+        events = db.execute("SELECT node_id,type,payload_json,node_generation FROM events WHERE seq=1").fetchall()
         revoked = db.execute("SELECT * FROM revoked_generations").fetchall()
-    if (not generations and tasks == [("DONE", 1)] and events == [("", "_purged", "{}")]
-            and revoked == [("peer", generation)]):
+    return generations, tasks, events, revoked
+
+
+def missing_registry(data):
+    generation = PEER_GENERATION
+    purged = ([], [("DONE", 1, generation)], [("", "_purged", "{}", "")], [("peer", generation)])
+    control = data.parent / "empty-registry"
+    control.mkdir(mode=0o700)
+    require(peer_state(control, present=True) == purged, "valid empty registry did not clean up orphan peer")
+    state = peer_state(data, present=False)
+    if state == purged:
         raise BaselineGap("missing nodes.json treated as empty: generation deleted, peer task revoked, event _purged")
-    require(generations == [("peer", generation)] and not revoked and tasks == [("DONE", 0)]
-            and events == [("peer", "turn.completed", json.dumps(dict(EVENT, node_id="peer")))],
+    require(state == ([("peer", generation)], [("DONE", 0, generation)],
+                      [("peer", "turn.completed", json.dumps(dict(EVENT, node_id="peer")), generation)], []),
             "unexpected change to orphan peer state")
     return "no replacement registry, revocation or event purge"
 
@@ -353,24 +400,31 @@ def rollback(data):
     from hyperade_node_agent.agents import read_agent_config
 
     # Operator-managed, offline whole-directory backup; not a simulated database downgrade.
-    configs(data, "review-agent")
+    setup, agent = configs(data, "review-agent")
     fixture(data, 7)
     (data / "drop").mkdir()
     (data / "drop" / "notes.txt").write_bytes(b"release\x00notes")
     original = snapshot(data)
+    require({"state.db", "nodes.json", "drop/notes.txt", ".hyperade-private/setup.json",
+             "local-node/agent-config.json"} <= original.keys(), "incomplete pre-upgrade snapshot")
     backup = data.parent / "backup"
     clone(data, backup)
     require(snapshot(backup) == original, "incomplete backup")
     with closing(boot(data)) as hub, hub.store.transaction() as db:
         check_current(db)
         require(hub.registry == REGISTRY and hub._setup["host_node"]["port"] == 19191, "config not preserved")
-        require(hub.local.app._custom_acp == hub._setup["custom_acp"] != [], "node config not preserved")
-    require(snapshot(data)["state.db"] != original["state.db"], "upgrade did not change database")
+        require(hub.local.app._custom_acp == [agent] and hub._setup["custom_acp"] == [setup], "ACP config lost")
+    active = snapshot(data)
+    require(active["state.db"] != original["state.db"], "upgrade did not change database")
+    for path in original.keys() - {"state.db"}:
+        require(path in active and active[path] == original[path], f"upgrade changed or removed {path}")
     require(snapshot(backup) == original, "upgrade changed backup")
     data.rename(data.parent / "upgraded")
     clone(backup, data)
     require(snapshot(data) == original, "rollback directory or byte mismatch")
-    require(SetupStore(data).load()["custom_acp"] == read_agent_config(data / "local-node" / "agent-config.json")[1],
+    require(snapshot(backup) == original, "restore changed backup")
+    require(SetupStore(data).load()["custom_acp"] == [setup]
+            and read_agent_config(data / "local-node" / "agent-config.json")[1] == [agent],
             "restored private configurations unreadable")
     with closing(sqlite3.connect(data / "state.db")) as db:
         require(db.execute("SELECT max(version) FROM schema_version").fetchone() == (7,)
@@ -392,6 +446,11 @@ def main():
     parser.add_argument("--strict", action="store_true", help="Treat every remaining Track 2 gap as a failure")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args()
+    if args.json:
+        try:
+            validate_output(args.json)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     packages = ROOT / "packages"
     sys.path[:0] = [str(p) for base in (packages, packages / "adapters") for p in base.iterdir() if p.is_dir()]
     results = []
@@ -409,7 +468,7 @@ def main():
     failed = any(row["status"] == "FAIL" for row in results)
     if args.json:
         report = dict(strict=args.strict, results=results, failed=failed)
-        args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        write_report(args.json, report)
     return int(failed)
 
 
