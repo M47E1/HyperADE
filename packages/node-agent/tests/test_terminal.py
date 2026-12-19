@@ -13,7 +13,7 @@ from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from hyperade_adapter_base import AdapterError
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
@@ -221,6 +221,7 @@ class TerminalTests(unittest.TestCase):
         api.read.side_effect = BlockingIOError
         backend.exited = Mock(return_value=False)
         backend._pty_sid = Mock(return_value=None)
+        backend._flush_io = Mock()  # Never flush a host descriptor.
         # Patch only this module: never signal a host process, even on POSIX.
         fake = patch.multiple(term, os=api, sys=SimpleNamespace(platform=platform),
                               signal=SimpleNamespace(SIGTERM=15, SIGKILL=9), sleep=Mock())
@@ -228,6 +229,22 @@ class TerminalTests(unittest.TestCase):
         self.addCleanup(fake.stop)
         self.addCleanup(self.manager.close)  # Stop any pumps before restoring real OS calls.
         return backend, api
+
+    def test_posix_flushes_after_each_signal_and_retries_timed_out_wait_once(self):
+        backend, api = self.mock_posix()
+        del backend._flush_io
+        backend._groups = Mock(return_value=({backend.pid}, None))
+        api.attach_mock(term.sleep, "sleep")
+        api.attach_mock(backend.child, "child")
+        backend.child.wait.side_effect = [term.subprocess.TimeoutExpired("shell", 2), 7]
+        api.tcflush.side_effect = [None, None, OSError("already closed")]
+        with patch.dict(sys.modules, termios=Mock(TCIOFLUSH=2, tcflush=api.tcflush)):
+            self.assertEqual(backend.terminate(), 7)
+        self.assertEqual(api.mock_calls, [
+            call.killpg(100, 15), call.tcflush(42, 2), call.sleep(0.15),
+            call.killpg(100, 9), call.tcflush(42, 2), call.child.wait(timeout=2),
+            call.tcflush(42, 2), call.child.kill(), call.child.wait(timeout=2),
+        ])
 
     def test_linux_leaderless_group_and_sid_rechecked_before_kill(self):
         backend, api = self.mock_posix()
@@ -334,7 +351,7 @@ class TerminalTests(unittest.TestCase):
 
         def signal_group(group, sig):
             if group == 200:
-                raise PermissionError()
+                raise PermissionError("signal denied")
 
         api.killpg.side_effect = signal_group
         self.spawn.side_effect = [backend]
@@ -348,7 +365,9 @@ class TerminalTests(unittest.TestCase):
         backend.child.wait.assert_called_once()
         self.assertTrue(backend._draining.is_set())
         api.close.assert_called_once_with(backend.master)
-        self.assertTrue(session.done.is_set() and session.close_error)
+        self.assertTrue(session.done.is_set())
+        self.assertEqual(session.close_error, "PermissionError")
+        self.assertEqual(session._close_detail, "PermissionError: signal denied")
         self.assertFalse(session._reader.is_alive() or session._writer.is_alive())
         self.spawn.side_effect = PausedBackend
         others = [self.manager.get(self.create()) for _ in range(3)]
@@ -369,7 +388,9 @@ class TerminalTests(unittest.TestCase):
         session = self.manager.get(self.create())
         self.assertEqual(self.check_error(500, session.close), "terminal_close_failed")
         self.assertEqual(api.killpg.call_count, 4)
-        backend.child.wait.assert_called_once_with(timeout=2)
+        self.assertEqual(backend.child.wait.call_args_list, [call(timeout=2)] * 2)
+        backend.child.kill.assert_called_once_with()
+        self.assertEqual(session.close_error, "TimeoutExpired")
         self.assertTrue(backend._draining.is_set())
         self.assertFalse(session._reader.is_alive() or session._writer.is_alive())
         api.close.assert_called_once_with(backend.master)
@@ -571,16 +592,25 @@ class RealTerminalTests(unittest.TestCase):
                 self.assertTrue(peek(backend._out, None, 0, None, term.c.byref(available), None))
                 self.assertGreater(capacity.value, 0)
                 self.assertGreaterEqual(available.value, capacity.value)
-            result = []
-            worker = Thread(target=lambda: result.append(self.manager.request("DELETE", self.tid, None, {}, b"")),
-                            daemon=True)
+            result, errors = [], []
+
+            def delete():
+                try:
+                    result.append(self.manager.request("DELETE", self.tid, None, {}, b""))
+                except BaseException as exc:
+                    errors.append(exc)
+
+            worker = Thread(target=delete, daemon=True)
             worker.start()
             try:
-                self.assertTrue(closing.wait(3))
+                closing_started = closing.wait(3)
             finally:
                 drain.set()
             worker.join(10)
             self.assertFalse(worker.is_alive(), "console close deadlocked on output")
+            self.assertEqual(errors, [], f"close_error={self.session.close_error} "
+                             f"detail={getattr(self.session, '_close_detail', None)}")
+            self.assertTrue(closing_started, "console close did not start while output was paused")
             self.assertEqual(result[0][0], 200)
         self.assertTrue(self.shell_exited())
         self.assertTrue(child_exited())

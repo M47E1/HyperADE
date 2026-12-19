@@ -227,7 +227,7 @@ class _Terminal:
         self.ring, self._pending = ByteRing(), deque()
         self._cv, self._control = Condition(), Lock()
         self.stop, self.done, self.code = Event(), Event(), None
-        self.close_error = None
+        self.close_error = self._close_detail = None
         self._reader = Thread(target=self._read, daemon=True)
         self._writer = Thread(target=self._write, daemon=True)
         self.backend = _spawn(directory, cols, rows)
@@ -305,6 +305,7 @@ class _Terminal:
                         self._writer.join(0.25)
         except Exception as exc:
             self.close_error = type(exc).__name__
+            self._close_detail = f"{self.close_error}: {exc}"
         finally:
             with self._cv:
                 self.done.set()
@@ -522,6 +523,14 @@ class _PosixPTY:
                 else:
                     self.child.kill()
 
+    def _flush_io(self):
+        # A full PTY can stall the slave's final close while the reader is paused.
+        with suppress(ImportError, AttributeError, OSError):
+            import termios
+            # CPython also exposes a distinct termios.error on POSIX.
+            with suppress(vars(termios).get("error", OSError)):
+                termios.tcflush(self.master, termios.TCIOFLUSH)
+
     def terminate(self):
         failure = None
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -535,9 +544,20 @@ class _PosixPTY:
                     pass
                 except OSError as exc:
                     failure = exc
+            self._flush_io()
             if sig == signal.SIGTERM:
                 sleep(0.15)
-        code = self.child.wait(timeout=2)
+        try:
+            code = self.child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self._flush_io()
+            try:
+                self.child.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                failure = exc
+            code = self.child.wait(timeout=2)
         if failure is not None:
             raise failure
         return code
