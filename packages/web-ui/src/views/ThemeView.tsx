@@ -3,15 +3,15 @@ import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, writeTheme } from '../api';
 import { uploadTheme } from '../routeApi';
-import { AgentIcon, CheckIcon, UploadIcon } from '../openIcons';
+import { AgentIcon, CheckIcon, Files, UploadIcon } from '../openIcons';
 import { isNative } from '../native';
 import { getState, mutateTheme, useStore } from '../state';
-import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteModels } from '../types';
+import { commercial, presets, settingsSectionFromHash, spriteFamily, spriteModels, spriteUrl } from '../types';
 import type { Preset, SettingsSection, SpriteMood, ThemeConfig, ThemeUploadKind } from '../types';
 import type { SetupActions } from '../App';
 import { NodeIcon, Notice, PageHeading, themeAsset } from '../ui';
-import { Portrait } from '../hud';
-import { Files, Smartphone } from '../IconsExtra';
+import { Emblem } from '../hud';
+import { Smartphone } from '../IconsExtra';
 import { SetupPanel } from './SetupPanel';
 import { NotifyPanel } from './NotifyPanel';
 import { DesktopPreferences } from './DesktopPreferences';
@@ -32,6 +32,20 @@ const mcpConfigs = {
   }, null, 2),
 } as const;
 type McpMode = keyof typeof mcpConfigs;
+
+function PortraitImage({ src }: { src: string }) {
+  const [status, setStatus] = useState<'pending' | 'loaded' | 'failed'>('pending');
+  return <>{status !== 'loaded' && <Emblem/>}{status !== 'failed' && <img src={src} alt="" decoding="async"
+    hidden={status !== 'loaded'} onLoad={() => setStatus('loaded')} onError={() => setStatus('failed')}/>}</>;
+}
+
+function Portrait({ theme }: { theme: ThemeConfig }) {
+  const { sprite_enabled, sprite_model, sprite_mood } = theme;
+  const src = spriteUrl(sprite_enabled, sprite_model, sprite_mood === 'idle' ? 'smile' : sprite_mood);
+  return <span class="portrait preview-bust" style={{ '--unit': spriteFamily(sprite_model)[1] }} aria-hidden="true">
+    {src ? <PortraitImage key={src} src={src}/> : <Emblem/>}
+  </span>;
+}
 
 export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, onOpenPair }: Partial<SetupActions>) {
   const settingsNav: ReadonlyArray<readonly [SettingsSection, string]> = [
@@ -199,8 +213,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
           const choice = presets[id];
           return <button type="button" key={id} class="preset-card" aria-pressed={theme.preset === id}
             disabled={disabled} onClick={() => save({ preset: id })}>
-            <span class={`swatch ${id}`} style={{ '--swatch-bg': choice.bg, '--swatch-card': choice.card,
-              '--swatch-accent': choice.accent, '--swatch-second': choice.second }} aria-hidden="true"><i/><i/><i/></span>
+            <span class={`swatch ${id}`} style={{ '--swatch-bg': choice.bg }} aria-hidden="true"><i/><i/><i/></span>
             <span class="row spread"><strong>{t(choice.label)}</strong>{theme.preset === id && <CheckIcon/>}</span>
             <small>{id.toUpperCase()} {t('presetTag')}</small>
           </button>;
@@ -211,7 +224,7 @@ export default function ThemeView({ onAddCompute, onOpenColab, onAddPeripheral, 
       <section class="panel stack">
         <h2>{t('spritesTitle')}</h2>
         {commercial ? <Notice>{t('commercial')}</Notice> : <>
-        <div class="sprite-preview"><Portrait className="preview-bust"/></div>
+        <div class="sprite-preview"><Portrait theme={theme}/></div>
         <p class="muted">{t('standardPortraits')}<a href="/theme/sprites/LICENSE.md">{t('license')}</a></p>
         <label class="row toggle-label"><input type="checkbox" checked={theme.sprite_enabled} disabled={disabled || commercial}
           onChange={event => save({ sprite_enabled: event.currentTarget.checked })}/>{t('showPortrait')}</label>

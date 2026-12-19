@@ -7,7 +7,7 @@ const settle = async () => { await setImmediate(); await setImmediate(); };
 const event = (seq, type, payload = {}) => ({ seq, type, payload, node_id: 'local', adapter_id: 'codex', thread_id: 'thread' });
 const frame = (seq, type, payload) => `data: ${JSON.stringify(event(seq, type, payload))}\n\n`;
 const loadState = (name = '') => moduleUrl('state.ts', {
-  './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+  './api': apiUrl, './types': typesUrl,
 }, source => source + '\n// ' + name).then(url => import(url));
 
 function stream(signal) {

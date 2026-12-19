@@ -1,16 +1,16 @@
 import { language, t, withScope } from '../i18n';
-import { lazy, Suspense } from 'preact/compat';
+import { lazy } from '../kit';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiFetch, errorText } from '../api';
 import { Check } from '../icons';
 import { useStore } from '../state';
+import { DecisionInbox } from '../uiCore';
 import { commercial, presets, type Preset, type ThemeConfig } from '../types';
 import { autoCheckUpdates } from '../updatePreferences';
 import type { UpdateCheck } from './UpdateModal';
 import './update.css';
 
 const UpdateModal = lazy(() => withScope('modals', import('./UpdateModal')));
-const DecisionInbox = lazy(() => withScope('modals', import('./DecisionInbox')));
 
 export interface SwitchProps {
   disabled: boolean;
@@ -144,9 +144,9 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
       </svg>
       {!mobile && <span>{t('settings')}</span>}
     </button>
-    {canCheck && open && <Suspense fallback={null}><UpdateModal info={info} checking={busy}
-      error={error} recheck={() => void check(true)} close={() => setOpen(false)}/></Suspense>}
-    {!demo && inboxOpen && <Suspense fallback={null}><DecisionInbox revision={inboxRev}
-      onCount={setInboxCount} close={() => setInboxOpen(false)}/></Suspense>}
+    {canCheck && open && <UpdateModal info={info} checking={busy}
+      error={error} recheck={() => void check(true)} close={() => setOpen(false)}/>}
+    {!demo && inboxOpen && <DecisionInbox revision={inboxRev}
+      onCount={setInboxCount} close={() => setInboxOpen(false)}/>}
   </>;
 }

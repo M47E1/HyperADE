@@ -1,18 +1,16 @@
 import { t, withScope } from '../i18n';
-import { lazy, Suspense } from 'preact/compat';
-import { useEffect, useState, useMedia } from '../kit';
+import { lazy, lazyView, useEffect, useState, useMedia } from '../kit';
 import { Activity, LayoutGrid, ShieldCheck, Sparkles } from '../icons';
 import { useTopology } from '../topologyData';
 import { nodeRtt } from '../hud';
 import { focusFleetNode, useStore } from '../state';
-import { Notice } from '../uiCore';
+import { ColabModal, Notice, PairModal } from '../uiCore';
 
-const DesktopBoard = lazy(() => withScope('board', import('../DesktopBoard')).then(m => ({ default: m.DesktopBoard })));
-const DesktopCloud = lazy(() => withScope('mesh', import('../DesktopCloud')).then(m => ({ default: m.DesktopCloud })));
-const MobileHome = lazy(() => withScope('mesh', import('../MobileHome')).then(m => ({ default: m.MobileHome })));
+const loading = () => <Notice>{t('loadTopology')}</Notice>;
+const DesktopBoard = lazyView(() => withScope('board', import('../DesktopBoard')).then(m => m.DesktopBoard), loading);
+const DesktopCloud = lazyView(() => withScope('mesh', import('../DesktopCloud')).then(m => m.DesktopCloud), loading);
+const MobileHome = lazyView(() => withScope('mesh', import('../MobileHome')).then(m => m.MobileHome), loading);
 const QrModal = lazy(() => withScope('modals', import('./QrModal')));
-const PairModal = lazy(() => withScope('modals', import('./PairModal')));
-const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const ComputeModal = lazy(() => withScope('modals', import('./ComputeModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 
@@ -75,29 +73,27 @@ export default function TopologyView() {
       <Statusline online={data.online} running={activeCount} single={data.singleNode}/>
     </>}
     {notice && <Notice>{notice}</Notice>}
-    <Suspense fallback={<Notice>{t('loadTopology')}</Notice>}>
-      {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
-        {view === 'cloud'
-          ? <DesktopCloud {...props} onSelectHost={id => { focusFleetNode(id); setView('board'); }}/>
-          : <DesktopBoard {...props} onQr={() => setQrOpen(true)} onColab={() => setColabOpen(true)} onCompute={setComputeNode}
-            onManage={setAgentNode} pairOpen={discovering}/>}
-        <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label={t('topologyMode')}>
-          <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>{t('board')}</button>
-          <button type="button" aria-pressed={view === 'cloud'} onPointerEnter={() => void import('../DesktopCloud').catch(() => {})}
-            onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
-        </div><i class="rail-cap"/></div>
-      </div>}
-    </Suspense>
+    {mobile ? <MobileHome {...props}/> : <div class="view-deck" data-view={view}>
+      {view === 'cloud'
+        ? <DesktopCloud {...props} onSelectHost={id => { focusFleetNode(id); setView('board'); }}/>
+        : <DesktopBoard {...props} onQr={() => setQrOpen(true)} onColab={() => setColabOpen(true)} onCompute={setComputeNode}
+          onManage={setAgentNode} pairOpen={discovering}/>}
+      <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label={t('topologyMode')}>
+        <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>{t('board')}</button>
+        <button type="button" aria-pressed={view === 'cloud'} onPointerEnter={() => void import('../DesktopCloud').catch(() => {})}
+          onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
+      </div><i class="rail-cap"/></div>
+    </div>}
     {!mobile && <footer class="page-foot">
       <span><ShieldCheck size={13}/> {data.demo ? t('demoTag') : t('loopTag')}</span>
       <span>{t('meshTag')} {data.online}/{data.nodes.length} {t('onlineTag')}</span>
       <span>{t('footer')}</span>
     </footer>}
-    {discovering && <Suspense fallback={null}><PairModal close={() => setDiscovering(false)} onNotice={setNotice}
-      onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/></Suspense>}
-    {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setNotice}/></Suspense>}
-    {computeNode && <Suspense fallback={null}><ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/></Suspense>}
-    {agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
-    {qrOpen && <Suspense fallback={null}><QrModal close={() => setQrOpen(false)}/></Suspense>}
+    {discovering && <PairModal close={() => setDiscovering(false)} onNotice={setNotice}
+      onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/>}
+    {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={setNotice}/>}
+    {computeNode && <ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/>}
+    {agentNode && <AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/>}
+    {qrOpen && <QrModal close={() => setQrOpen(false)}/>}
   </section>;
 }

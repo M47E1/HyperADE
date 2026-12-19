@@ -9,7 +9,7 @@ import {
 } from '../extensionsApi';
 import '../extensionsHub.css';
 import { t, type Key } from '../i18n';
-import { RefreshCw } from '../IconsExtra';
+import { RefreshCw } from '../openIcons';
 import { RefreshButton } from '../RefreshButton';
 import { getState, refreshExtensions, subscribeState, useStore } from '../state';
 import type { ExtensionEntry, ExtensionFinding } from '../types';

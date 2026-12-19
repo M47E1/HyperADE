@@ -24,6 +24,11 @@ export const i18n = await import(i18nUrl);
 await i18n.setLocale('zh-CN');
 for (const scope of ['board', 'mesh', 'commander', 'drop', 'settings', 'modals']) await i18n.withScope(scope, Promise.resolve());
 
+export const kitUrl = await moduleUrl('kit.tsx', {
+  preact: import.meta.resolve('preact'), 'preact/hooks': import.meta.resolve('preact/hooks'),
+  'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
+});
+defaultImports['./kit'] = defaultImports['../kit'] = kitUrl;
 export const typesUrl = await moduleUrl('types.ts');
 export const fleetSeatsUrl = await moduleUrl('fleetSeats.ts', { './types': typesUrl });
 defaultImports['./fleetSeats'] = fleetSeatsUrl;

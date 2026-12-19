@@ -10,7 +10,8 @@ import type { ActiveContextProvider, AttachedContext, TriggerMatch } from '../ex
 let extApiPromise: Promise<typeof ExtensionsApi> | undefined;
 const loadExtApi = () => (extApiPromise ??= import('../extensionsApi').catch(err => { extApiPromise = undefined; throw err; }));
 import { Sparkles, Square, X } from '../icons';
-import { ArrowLeft, ArrowLeftRight, ArrowUp, ChevronDown, ChevronRight, Clock, FolderKanban, Network, Paperclip, Plus, RefreshCw, Route, Save, Search } from '../IconsExtra';
+import { ArrowLeftRight, ChevronDown, Network, Plus, Route } from '../IconsExtra';
+import { ArrowLeft, ArrowUp, ChevronRight, Clock, FolderKanban, Paperclip, RefreshCw, Save, Search } from '../openIcons';
 import { Art } from '../Art';
 import { ExtensionHost } from '../extensions';
 import { formatTtl, isEphemeralNode, transportBadge } from '../fleetSeats';
@@ -23,7 +24,7 @@ import { beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getComm
 import { agentDisplay, spriteFamily } from '../types';
 import type { Selection } from '../state';
 import type { AgentHealth, AgentTarget, Approval, ApprovalDecision, GitDiffResponse, MediaReceipt, MeshAdapter, Message, ModelCatalog, ThreadsPage, Workspace } from '../types';
-import { Notice } from '../uiCore';
+import { ColabModal, Notice, PairModal } from '../uiCore';
 import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
@@ -37,8 +38,6 @@ import UsageBadge from './UsageBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
-const PairModal = lazy(() => withScope('modals', import('./PairModal')));
-const ColabModal = lazy(() => withScope('modals', import('./ColabModal')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 const TerminalDrawer = lazy(() => import('./TerminalDrawer'));
@@ -2188,9 +2187,9 @@ export default function CommanderView() {
         onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
       : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
         {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} <a href="#topology">{t('topologyPage')}</a> {t('pairOther')}</div>}
-    {pairOpen && <Suspense fallback={null}><PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
-      onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/></Suspense>}
-    {colabOpen && <Suspense fallback={null}><ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/></Suspense>}
+    {pairOpen && <PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
+      onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/>}
+    {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/>}
     {agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
     {handoffSource && <Suspense fallback={null}><HandoffModal key={handoffSource.nodeId + ':' + handoffSource.adapterId + ':' + handoffSource.threadId}
       source={handoffSource} epoch={epoch} close={() => setHandoffSource(undefined)} onComplete={handleHandoffComplete}/></Suspense>}

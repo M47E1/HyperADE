@@ -37,7 +37,8 @@ const state = data(`
 `);
 const { store } = await import(state);
 const deps = {
-  ...jsx, 'preact/hooks': hooks, 'preact/compat': data('export const lazy = load => load, Suspense = "div";'), '../types': typesUrl, '../state': state,
+  ...jsx, 'preact/hooks': hooks, '../kit': data('export const lazy = load => load;'),
+  'preact/compat': data('export const lazy = load => load, Suspense = "div";'), '../types': typesUrl, '../state': state,
   '../ui': data('export const Modal = "dialog";'), '../icons': await moduleUrl('icons.tsx', jsx),
 };
 const { default: CommandPalette, commandsFor, matchCommands } = await import(await moduleUrl(
@@ -55,7 +56,7 @@ async function loadState(ctx) {
   globalThis.location = { hash: '', origin: 'https://unit.test' };
   ctx.after(() => { delete globalThis.location; });
   return import(await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, 'preact/compat': data('export const useSyncExternalStore = () => {};'),
+    './api': apiUrl, './types': typesUrl,
   }, source => source + '\nexport { applyEvent, applyMesh, recoverThreads }; // ' + ctx.name));
 }
 

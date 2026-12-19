@@ -484,12 +484,13 @@ def check_bundle(findings):
     if any(not require_safe(p) for p in dict.fromkeys((*raw_paths, *all_assets))):
         return
     sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in all_assets}
+    budget = 60 * 1024
     for label, assets in layouts:
         size = sum(sizes[p] for p in assets)
-        print(f"{label} JS + CSS (gzip): {size:,} bytes; soft budget < 61,440 (warning-only until v1.0.0).")
+        print(f"{label} JS + CSS (gzip): {size:,} bytes; hard budget < {budget:,} bytes.")
         print("  " + ", ".join(f"{p.name}: {sizes[p]:,}" for p in sorted(assets)))
-        if size >= 60 * 1024:
-            print(f"WARNING: packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes) exceeds 61,440-byte soft gzip budget")
+        if size >= budget:
+            findings.append(f"packages/web-ui/dist/index.html: {label} bundle ({size:,} bytes) must be < {budget:,} gzip bytes")
 
 
 def _is_secret_parts(parts):

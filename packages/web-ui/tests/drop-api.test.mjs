@@ -117,7 +117,7 @@ test('Demo blocks queued uploads and panel writes before fetch', async t => {
 test('Drop shares the shell SSE, filters nodes and unsubscribes without closing the stream', async t => {
   origin(t);
   const stateUrl = await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+    './api': apiUrl, './types': typesUrl,
   });
   const state = await import(stateUrl);
   const { watchDropUpdates } = await loadQueue(t, false, stateUrl);

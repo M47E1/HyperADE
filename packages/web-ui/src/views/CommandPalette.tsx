@@ -1,4 +1,4 @@
-import { lazy } from 'preact/compat';
+import { lazy } from '../kit';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { SetupActions } from '../App';
 import type { extensionSlots } from '../extensions';

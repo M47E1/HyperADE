@@ -108,7 +108,7 @@ const buildUrl = await moduleUrl('views/BuildWithAgentModal.tsx', {
 const { BuildWithAgentModal } = await import(buildUrl);
 const hubUrl = await moduleUrl('views/ExtensionsHub.tsx', {
   'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl, '../extensionsApi': extApiUrl, '../state': stateUrl, '../ui': uiUrl,
-  '../IconsExtra': data('export const RefreshCw = "i";'),
+  '../openIcons': data('export const RefreshCw = "i";'),
   '../RefreshButton': data('export const RefreshButton = "button";'),
   './BuildWithAgentModal': data('export const BuildWithAgentModal = "build-modal";'),
   './ExtensionConfigForm': data('export const ExtensionConfigForm = "config-modal";'),
@@ -121,11 +121,12 @@ const { AgentPane } = await import(await moduleUrl('views/CommanderView.tsx', {
   'preact/jsx-runtime': jsx, 'preact/hooks': hooksUrl,
   'preact/compat': data('export const lazy = () => "lazy", memo = f => f, Suspense = ({ children }) => children;'),
   '../api': apiUrl, '../commanderOpsApi': opsUrl, '../routeApi': routeApiUrl, '../state': stateUrl, '../types': typesUrl,
-  '../ui': uiUrl, '../uiCore': data('export const Notice = "notice";'),
+  '../ui': uiUrl, '../uiCore': data('export const Notice = "notice", PairModal = "lazy", ColabModal = "lazy";'),
   '../handoff': data('export const subscribeHandoffs = () => () => {}, takeHandoffs = () => [];'),
   '../extensionsApi': extApiUrl,
   '../icons': data('export const Sparkles = "i", Square = "i", X = "i";'),
-  '../IconsExtra': data('export const ArrowLeft="i",ArrowLeftRight="i",ArrowUp="i",ChevronDown="i",ChevronRight="i",Clock="i",FolderKanban="i",Network="i",Paperclip="i",Plus="i",RefreshCw="i",Route="i",Save="i",Search="i";'),
+  '../IconsExtra': data('export const ArrowLeftRight="i",ChevronDown="i",Network="i",Plus="i",Route="i";'),
+  '../openIcons': data('export const ArrowLeft="i",ArrowUp="i",ChevronRight="i",Clock="i",FolderKanban="i",Paperclip="i",RefreshCw="i",Save="i",Search="i";'),
   '../Art': data('export const Art = "i";'),
   '../extensions': data('export const ExtensionHost = "div";'),
   '../fleetSeats': fleetSeatsUrl,

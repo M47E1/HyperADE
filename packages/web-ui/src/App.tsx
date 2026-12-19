@@ -1,19 +1,18 @@
-import { t, setLocale, language, withScope } from './i18n';
+import { t, setLocale, language, withScope, type Key } from './i18n';
 import { Component } from 'preact';
-import type { ComponentChildren } from 'preact';
-import { lazy, Suspense } from 'preact/compat';
+import type { ComponentChildren, ComponentType } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { errorText, requestExtension, writeTheme } from './api';
 import { ExtensionHost, extensionSlots } from './extensions';
 import { Emblem } from './hud';
-import { useMedia } from './kit';
+import { lazy, useMedia } from './kit';
 import { native, titleMouse, WindowControls, post } from './native';
 import { Activity, ChatIcon, CmdIcon, FeedIcon, Send, TopoIcon } from './icons';
 import { connectEvents, getState, jumpToApproval, mutateTheme, refreshExtensions, refreshMesh, refreshTheme,
   selectCommander, syncTab, useStore, waitingElsewhere } from './state';
 import { presets, wallpaperFor } from './types';
 import type { Tab, ThemeConfig } from './types';
-import { Notice, themeAsset } from './uiCore';
+import { ColabModal, DecisionInbox, Notice, PairModal, themeAsset } from './uiCore';
 import { hasCompletedOnboarding, markOnboardingCompleted } from './onboarding';
 import './shellActions.css';
 import './style.css';
@@ -22,22 +21,25 @@ import TopbarTools from './views/TopbarTools';
 
 type NavSlot = ReturnType<typeof extensionSlots>[number];
 type RoomTab = 'rooms' | 'automations';
+
+function page(label: Key, short: Key, icon: ComponentType<{ active?: boolean }>,
+  load: () => Promise<{ default: ComponentType<SetupActions> }>) {
+  return { label, short, icon, view: lazy(load, () => <Notice>{t('loading', { page: t(label) })}</Notice>) };
+}
+
 const routes = {
-  topology: { label: 'topology', short: 'map', icon: TopoIcon, view: lazy(() => import('./views/TopologyView')) },
-  commander: { label: 'commander', short: 'commander', icon: CmdIcon, view: lazy(() => withScope('commander', import('./views/CommanderView'))) },
-  rooms: { label: 'rooms', short: 'rooms', icon: ChatIcon, view: lazy(() => withScope('room', import('./views/RoomView'))) },
-  automations: { label: 'automations', short: 'autoShort', icon: Activity, view: lazy(() => withScope('room', import('./views/AutomationsView'))) },
-  drop: { label: 'drop', short: 'files', icon: Send, view: lazy(() => withScope('drop', import('./views/DropView'))) },
-  theme: { label: 'settings', short: 'settings', icon: Emblem, view: lazy(() => withScope('settings', import('./views/ThemeView'))) },
+  topology: page('topology', 'map', TopoIcon, () => import('./views/TopologyView')),
+  commander: page('commander', 'commander', CmdIcon, () => withScope('commander', import('./views/CommanderView'))),
+  rooms: page('rooms', 'rooms', ChatIcon, () => withScope('room', import('./views/RoomView'))),
+  automations: page('automations', 'autoShort', Activity, () => withScope('room', import('./views/AutomationsView'))),
+  drop: page('drop', 'files', Send, () => withScope('drop', import('./views/DropView'))),
+  theme: page('settings', 'settings', Emblem, () => withScope('settings', import('./views/ThemeView'))),
 } as const;
 const OnboardingModal = lazy(() => withScope('modals', import('./views/OnboardingModal')));
 const AddComputeModal = lazy(() => withScope('modals', import('./views/AddComputeModal')));
-const ColabModal = lazy(() => withScope('modals', import('./views/ColabModal')));
-const PairModal = lazy(() => withScope('modals', import('./views/PairModal')));
 const SshModal = lazy(() => withScope('modals', import('./views/SshModal')));
 const HubConnection = lazy(() => import('./views/HubConnection'));
 const CommandPalette = lazy(() => withScope('commander', import('./views/CommandPalette')));
-const DecisionInbox = lazy(() => withScope('modals', import('./views/DecisionInbox')));
 
 function notifyCount(pending_count: number) {
   window.dispatchEvent(new CustomEvent('inbox.updated', { detail: { pending_count } }));
@@ -360,34 +362,30 @@ export default function App() {
             }}>{label}</button>)}
           </div>}
         </div>}
-        <Suspense fallback={<button type="button" onClick={openSettings}>{t('settings')}</button>}>
-          <TopbarTools preset={preset} mobile={mobile} disabled={!ready || switching || themeBusy}
-            inSettings={tab === 'theme'} openSettings={openSettings} chooseTheme={chooseTheme}/>
-        </Suspense>
+        <TopbarTools preset={preset} mobile={mobile} disabled={!ready || switching || themeBusy}
+          inSettings={tab === 'theme'} openSettings={openSettings} chooseTheme={chooseTheme}/>
       </div>
       <WindowControls/>
     </header>
-    {native && <Suspense fallback={null}><HubConnection/></Suspense>}
+    {native && <HubConnection/>}
     <main id="main" tabIndex={-1}>
         {waiting && !switching && <button class="approval-jump" type="button" onClick={() => jumpToApproval(waiting)}>{t('waiting')}</button>}
         {(modeError || themeError) && <Notice error>{modeError || themeError}</Notice>}
         {notice && !demo && <Notice>{notice}</Notice>}
         {meshError && <div class="row wrap"><Notice error>{meshError}</Notice><button type="button" onClick={() => void refreshMesh()}>{t('reconnect')}</button></div>}
         {switching ? <Notice>{t('switching')}</Notice> : opening ? null : <ViewBoundary key={`${tab}:${epoch}`}>
-          {Active ? <Suspense fallback={<Notice>{t('loading', { page: t(routes[tab as keyof typeof routes].label) })}</Notice>}><Active {...setupActions}/></Suspense>
+          {Active ? <Active {...setupActions}/>
             : navSlots.some(slot => slot.key === tab) ? <ExtensionHost kind="nav_tab" tab={tab} extensions={extensions}/>
             : <Notice>{t('tabUnavailable')}<a href="#topology">{t('backMap')}</a></Notice>}
         </ViewBoundary>}
     </main>
     {mobile && nav(true)}
-    {inbox && ready && !demo && !switching && <Suspense fallback={null}>
-      <DecisionInbox revision={pending} onCount={notifyCount} close={() => setInbox(false)}/>
-    </Suspense>}
-    {palette && !switching && <Suspense fallback={null}>
+    {inbox && ready && !demo && !switching &&
+      <DecisionInbox revision={pending} onCount={notifyCount} close={() => setInbox(false)}/>}
+    {palette && !switching &&
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
-        setup={canAdd ? setupActions : undefined} slots={navSlots}/>
-    </Suspense>}
-    {canAdd && <Suspense fallback={null}>
+        setup={canAdd ? setupActions : undefined} slots={navSlots}/>}
+    {canAdd && <>
       {!onboarded && <OnboardingModal open={!dialog && !inbox} onComplete={finishOnboarding} disabled={themeBusy} chooseTheme={chooseTheme}
         onAddCompute={setupActions.onAddCompute} onOpenPair={setupActions.onOpenPair}/>}
       {dialog === 'compute' && <AddComputeModal close={closeDialog} onOpenColab={setupActions.onOpenColab}
@@ -395,6 +393,6 @@ export default function App() {
       {dialog === 'pair' && <PairModal close={closeDialog} onNotice={setNotice} onOpenColab={setupActions.onOpenColab}/>}
       {dialog === 'colab' && <ColabModal close={closeDialog} onNotice={setNotice}/>}
       {dialog === 'ssh' && <SshModal close={closeDialog} onNotice={setNotice}/>}
-    </Suspense>}
+    </>}
   </div>;
 }

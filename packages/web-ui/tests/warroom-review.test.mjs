@@ -5,14 +5,17 @@ import { gzipSync } from 'node:zlib';
 import test from 'node:test';
 import ts from 'typescript';
 import postcss from 'postcss';
-import { apiUrl, i18n, moduleUrl, typesUrl } from './load.mjs';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { apiUrl, i18n, kitUrl, moduleUrl, typesUrl } from './load.mjs';
 
 const { requestExtension, writeTheme } = await import(apiUrl);
+const { lazyView, useSyncExternalStore } = await import(kitUrl);
 const preact = import.meta.resolve('preact');
 const hooks = import.meta.resolve('preact/hooks');
 const jsx = import.meta.resolve('preact/jsx-runtime');
 const loadState = name => moduleUrl('state.ts', {
-  './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+  './api': apiUrl, './types': typesUrl,
 }, source => source + '\n// ' + name).then(url => import(url));
 const runEffect = () => new Promise(resolve => setImmediate(resolve));
 const deferred = () => {
@@ -29,6 +32,58 @@ const setLocation = (t, hash = '') => {
   globalThis.location = { hash, origin: 'https://unit.test' };
   t.after(() => { delete globalThis.location; });
 };
+
+test('the PWA manifest uses browser session credentials', async () => {
+  const html = await readFile(new URL('../index.html', import.meta.url), 'utf8');
+  const link = html.match(/<link\b[^>]*\brel="manifest"[^>]*>/)?.[0] ?? '';
+  assert.match(link, /\shref="\/manifest\.webmanifest"/);
+  assert.match(link, /\scrossorigin="use-credentials"/);
+});
+
+// Render hook-only probes with Preact itself; no DOM nodes are created.
+function probeRoot(t) {
+  const root = {};
+  globalThis.document = {};
+  t.after(() => { render(null, root); delete globalThis.document; });
+  return node => act(() => render(node, root));
+}
+
+test('the store rechecks on subscribe, follows selector changes and unsubscribes', t => {
+  const mount = probeRoot(t);
+  const state = { a: 0, b: 10 }, values = [], listeners = new Set();
+  const subscribe = fn => {
+    state.a = 1; // Change between reading the first snapshot and attaching the listener.
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  };
+  function Probe({ field }) {
+    values.push(useSyncExternalStore(subscribe, () => state[field]));
+    return null;
+  }
+  const notify = () => act(() => listeners.forEach(fn => fn()));
+  mount(h(Probe, { field: 'a' }));
+  assert.deepEqual(values, [0, 1]);
+  notify();
+  state.a = 2; notify();
+  mount(h(Probe, { field: 'b' }));
+  state.a = 3; notify();
+  state.b = 11; notify();
+  assert.deepEqual(values, [0, 1, 2, 10, 11]);
+  mount(null);
+  assert.equal(listeners.size, 0);
+});
+
+test('a lazy view keeps the current fallback until it can render the latest props', async t => {
+  const mount = probeRoot(t), pending = deferred(), seen = [];
+  const Lazy = lazyView(() => pending.promise, ({ label }) => { seen.push('loading ' + label); return null; });
+  mount(h(Lazy, { label: 'one' }));
+  mount(h(Lazy, { label: 'two' }));
+  await act(async () => {
+    pending.resolve(({ label }) => { seen.push(label); return null; });
+    await runEffect();
+  });
+  assert.deepEqual(seen, ['loading one', 'loading two', 'two']);
+});
 
 test('node presence ignores cached adapter health; Drop defaults to a remote and preserves an explicit local choice', async t => {
   setLocation(t);
@@ -63,7 +118,7 @@ test('extension listing can retry a failed read, ignores delayed live responses 
   const state = await loadState('review: extension mode');
   const host = await import(await moduleUrl('extensions.tsx', {
     './api': apiUrl, './state': await moduleUrl('state.ts', {
-      './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+      './api': apiUrl, './types': typesUrl,
     }, source => source + '\n// review: extension mode'),
     'preact': preact, 'preact/hooks': hooks, 'preact/jsx-runtime': jsx,
   }));
@@ -490,7 +545,7 @@ test('probe state is scoped to node and adapter, aborts on unmount and ignores l
 test('explicit node or adapter offline vetoes stale running observations, including graph edges', async t => {
   setLocation(t);
   const stateUrl = await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+    './api': apiUrl, './types': typesUrl,
   }, source => source + '\n// review: offline topology');
   const state = await import(stateUrl);
   const fixtureStateUrl = dataModule('export * from ' + JSON.stringify(stateUrl) +
@@ -594,6 +649,8 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
   const topbar = result.output.find(chunk => chunk.type === 'chunk' &&
     Object.keys(chunk.modules).some(id => id.endsWith('/src/views/TopbarTools.tsx')));
   assert.ok(topbar && landing([]).has(topbar.fileName), 'count the always-mounted top bar');
+  const deferredChunks = result.output.filter(chunk => chunk.type === 'chunk' &&
+    Object.keys(chunk.modules).some(id => /\/preact\/compat\/|\/src\/openIcons\.tsx$/.test(id.replaceAll('\\', '/'))));
   const dictionaries = Object.keys(manifest).filter(key => key.startsWith('src/i18n/'));
   for (const scope of ['shell', 'board', 'mesh', 'shared', 'commander', 'drop', 'settings', 'modals']) {
     for (const locale of ['en', 'zh-CN']) {
@@ -612,12 +669,17 @@ test('desktop and mobile landing module graphs stay under the gzip budget withou
       const strings = [`src/i18n/shell/${locale}.ts`, `src/i18n/${scope}/${locale}.ts`];
       if (locale === 'zh-CN') strings.push(zh);
       const files = landing([view, ...strings]);
+      for (const chunk of deferredChunks) {
+        assert.ok(!files.has(chunk.fileName), `${locale} ${name} must not load preact/compat or deferred icons: ${chunk.fileName}`);
+      }
+      assert.equal([...files].some(file => file.endsWith('.css') && output.get(file).includes('.mobile-patch-grid')),
+        view === mobileHome, 'only the mobile landing should load the mobile patch bay');
       for (const key of dictionaries) assert.equal(files.has(manifest[key].file), strings.includes(key), key);
       if (scope === 'mesh') assert.ok([...files].some(file => /^assets\/meshGraph[-.]/.test(file)), 'count the shared graph dependency');
       for (const file of files) assert.doesNotMatch(file, /(?:rippleCore|ops|replyReader|replyText|setupApi|ThemeView|PairModal|QrModal)-/);
       const bytes = [...files].reduce((sum, file) => sum + gzipSync(output.get(file), { level: 6 }).length, 0);
       t.diagnostic(locale + ' ' + name + ' gzip (level 6): ' + bytes + ' bytes');
-      if (bytes >= 61_440) t.diagnostic('WARNING: ' + locale + ' ' + name + ': ' + bytes + ' >= 61440 (soft budget, warning-only until v1.0.0)');
+      assert.ok(bytes < 61_440, `${locale} ${name}: ${bytes} gzip bytes must be < 61,440`);
     }
   }
 });

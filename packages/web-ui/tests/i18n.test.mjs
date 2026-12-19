@@ -98,7 +98,7 @@ test('initial theme read retries a transient failure and applies the stored pref
   const fetch = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ locale: 'zh-CN', sprite_enabled: false }));
   fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 503 }));
   const { getState, refreshTheme } = await import(await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+    './api': apiUrl, './types': typesUrl,
   }));
   assert.equal(getState().theme.locale, 'auto');
   await refreshTheme();
@@ -116,7 +116,7 @@ test('shared switches send only the selected preference; minimal and commercial 
   for (const commercial of [false, true]) {
     const types = commercial ? await moduleUrl('types.ts', {}, s => 'const __COMMERCIAL__ = true;\n' + s) : typesUrl;
     const { ThemeSwitches } = await import(await moduleUrl('views/TopbarTools.tsx', {
-      ...jsx, 'preact/hooks': hooks, 'preact/compat': import.meta.resolve('preact/compat'),
+      ...jsx, 'preact/hooks': hooks, '../uiCore': await moduleUrl('uiCore.tsx', jsx),
       '../types': types, '../state': state, '../api': apiUrl, '../icons': await moduleUrl('icons.tsx', jsx),
       '../updatePreferences': await moduleUrl('updatePreferences.ts'),
     }, s => s.replace("import './update.css';", '')));
@@ -134,10 +134,21 @@ test('shared switches send only the selected preference; minimal and commercial 
     }
     const deps = { ...jsx, './types': types, './state': state, './kit': hooks, 'preact/hooks': hooks };
     const art = await import(await moduleUrl('Art.tsx', deps));
-    const hud = await import(await moduleUrl('hud.tsx', deps));
+    const hud = await moduleUrl('hud.tsx', jsx);
+    const { Emblem } = await import(hud);
+    const { Portrait } = await import(await moduleUrl('views/ThemeView.tsx', {
+      ...jsx, '../types': types, '../hud': hud, 'preact/hooks': hooks,
+    }, source => `import { useState } from 'preact/hooks'; import { Emblem } from '../hud';
+      import { spriteFamily, spriteUrl } from '../types';
+      ${source.slice(source.indexOf('function PortraitImage'), source.indexOf('export default function ThemeView'))}
+      export { Portrait };`));
     for (const className of ['character', 'war-watermark']) {
       assert.equal(art.Art({ family: 'codex', className }).type, art.Emblem);
     }
-    assert.equal(hud.Portrait({ className: 'preview-bust' }).props.children.type, hud.Emblem);
+    assert.equal(Portrait({ theme }).props.children.type, Emblem);
+    theme.sprite_enabled = true;
+    const preview = Portrait({ theme }).props.children;
+    if (commercial) assert.equal(preview.type, Emblem);
+    else assert.equal(preview.props.src, '/theme/sprites/gpt_smile.webp');
   }
 });

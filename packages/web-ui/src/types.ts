@@ -242,9 +242,9 @@ export interface DropStatus extends DropSession { ok: boolean; received: number;
 export interface DropReceipt { ok: boolean; node_id: string; name: string; size: number; saved_at: number }
 
 export const presets = {
-  dark: { label: 'dark', bg: '#231c33', card: '#3b2f56', accent: '#eb7ad9', second: '#c98eff' },
-  light: { label: 'light', bg: '#f3ecf0', card: '#ffffff', accent: '#e558a8', second: '#a875ff' },
-  geek: { label: 'geek', bg: '#142436', card: '#26415f', accent: '#5cd2ff', second: '#44e3c4' },
+  dark: { label: 'dark', bg: '#231c33' },
+  light: { label: 'light', bg: '#f3ecf0' },
+  geek: { label: 'geek', bg: '#142436' },
 } as const;
 export type Preset = keyof typeof presets;
 export const commercial = typeof __COMMERCIAL__ !== 'undefined' && __COMMERCIAL__;

@@ -2,8 +2,7 @@ import { t, type Key } from '../i18n';
 import { useEffect, useState } from 'preact/hooks';
 import { errorText } from '../api';
 import { readOnboardingQr } from '../routeApi';
-import { Copy } from '../icons';
-import { RefreshCw } from '../IconsExtra';
+import { Copy, RefreshCw } from '../openIcons';
 import type { OnboardingQrResponse } from '../types';
 import { Modal, Notice } from '../ui';
 import {

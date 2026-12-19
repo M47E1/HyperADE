@@ -114,16 +114,16 @@ class BundleBudgetTests(unittest.TestCase):
                 ("board-en.js", 54440, ["en DesktopBoard"]),
                 ("zh-CN.js", 53440, views[3:]),
                 ("meshGraph-hash.js", 54440, ["en MobileHome", "en DesktopCloud", "zh-CN MobileHome", "zh-CN DesktopCloud"]),
-                ("TopologyView.js", 58440, ["Default-route", *views])):
+                ("TopologyView.js", 58440, ["Default-route", *views]),
+                ("entry.js", 59440, ["Entry-only", "Default-route", *views])):
             with self.subTest(name=name, size=size):
                 path = self.dist / name
                 path.write_text(str(size), encoding="ascii")
-                findings, output = self.check()
-                self.assertEqual(findings, [])
-                warnings = [line for line in output.splitlines() if line.startswith("WARNING:")]
-                self.assertEqual(len(warnings), len(labels), warnings)
-                for label, warning in zip(labels, warnings):
-                    self.assertIn(label, warning)
+                findings, _ = self.check()
+                self.assertEqual(len(findings), len(labels), findings)
+                for label, finding in zip(labels, findings):
+                    self.assertIn(label, finding)
+                    self.assertIn("must be < 61,440 gzip bytes", finding)
                 path.write_text("1000", encoding="ascii")
 
     def test_missing_graph_is_not_a_smaller_budget(self):

@@ -1,5 +1,5 @@
 import { t } from './i18n';
-import { useSyncExternalStore } from 'preact/compat';
+import { useSyncExternalStore } from './kit';
 import { controlTurn, errorText, frameEvents, readExtensions, readMesh, readTheme, readThread, recoverSession, toggleDemo, watchEvents } from './api';
 import { loadFleetSeats, pickFleetSeat, reconcileFleetSeats, saveFleetSeats, swapFleetSeatsState, togglePinSeatState } from './fleetSeats';
 import type { FleetSeatsState } from './fleetSeats';

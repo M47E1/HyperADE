@@ -1,3 +1,68 @@
+:root[data-theme=geek] .ios-node{--accent:#eb7ad9;--accent-ink:#eb7ad9}
+.ios-node{position:relative;margin-top:clamp(6px,1vh,12px);padding:9px 12px 10px;text-align:left;border:0;
+ background:linear-gradient(112deg,color-mix(in srgb,var(--accent) 16%,var(--panel)),var(--panel) 72%);border-radius:0;clip-path:var(--chamfer-8)}
+.ios-node>small{display:block;font:bold 9px/1.2 var(--mono);letter-spacing:.9px;color:var(--muted)}
+.ios-heading{display:flex;align-items:center;gap:6px;margin-block:4px}
+.ios-heading>svg{color:var(--accent-ink)}.ios-heading h2{font:750 18px/1.1 var(--ui)}
+.ios-status{margin-left:auto;padding:2px 8px;border:0;background:color-mix(in srgb,var(--ink) 9%,transparent);font:10px/1.3 var(--ui);color:var(--muted);border-radius:0;clip-path:var(--chamfer-4)}
+.ios-node p{font:10px/1.35 var(--ui);color:var(--muted);overflow-wrap:anywhere}
+.ios-node:focus-visible{background:linear-gradient(112deg,color-mix(in srgb,var(--accent) 26%,var(--card)),var(--panel) 74%)}
+
+@media(max-width:890px){
+ /* v7.8 NODE MATRIX dotted constellation + Scrollable Full-Category Home */
+ .mobile-topology{display:flex;flex-direction:column;padding-bottom:14px}
+ .mobile-mesh{margin:0;background:transparent;background-image:radial-gradient(circle,var(--mesh-dot) 1px,transparent 1px);background-size:16px 16px;padding:2px 0 0;border-radius:0}
+ .mesh-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:0 14px;min-height:22px}
+ .mesh-head h2{font:750 12.5px var(--mono);letter-spacing:1.3px;color:var(--ink)}
+ .mesh-rings{display:flex;align-items:center;gap:10px}
+ .mesh-canvas{position:relative}
+ .mesh-canvas svg{width:100%;height:auto;display:block}
+ .mesh-idle line,.mesh-idle path{stroke:var(--mesh-dash);stroke-width:1.05;stroke-dasharray:3.2 3}
+ .mesh-halo{fill:none;stroke-width:.95;opacity:.32}
+ .mesh-dot{stroke-width:1.3}
+ .mesh-node text{font:650 7.4px var(--mono);fill:var(--mesh-ink);letter-spacing:.3px;paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round;pointer-events:none}
+ .mesh-node.is-live text,.mesh-node.is-host text{fill:var(--ink);font-weight:750}
+ /* Borderless floating node pill overlaid inside canvas bottom ONLY when tapped */
+ .mesh-float-pill{position:absolute;left:10px;right:10px;bottom:6px;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border:0;background:var(--card);box-shadow:0 8px 22px rgba(14,8,28,.45);z-index:4;border-radius:0;clip-path:var(--chamfer-8)}
+ .mesh-insp-copy{min-width:0;display:flex;flex-direction:column;gap:1px}
+ .mesh-insp-copy strong{font-size:12px;color:var(--ink)}
+ .mesh-insp-copy span{font-size:10.5px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .mesh-insp-act{display:flex;align-items:center;gap:5px;flex:none}
+ .mesh-insp-act button{border:0;padding:4px 8px;background:color-mix(in srgb,var(--accent) 18%,transparent);color:var(--ink);font-size:11px;font-weight:600;border-radius:0;clip-path:var(--chamfer-6)}
+ .mesh-insp-act .mesh-pill-close{width:24px;height:24px;padding:0;background:color-mix(in srgb,var(--ink) 8%,transparent);color:var(--muted)}
+
+ .mobile-section{padding:3px 14px 7px;display:flex;flex-direction:column;gap:9px}
+ .mobile-section .section-label{margin-top:2px}
+ .mobile-section .section-label i{opacity:.35}
+ /* Keep the shared chip-cmd and GPT portrait overrides ahead in specificity. */
+ :where(.mobile-section) .chip{border:0;background:color-mix(in srgb,var(--ink) 10%,var(--panel));padding:4px 10px;border-radius:0;clip-path:var(--chamfer-4)}
+ .mobile-section .strip .unit-copy{padding-right:86px}
+ .mobile-section .unit.strip{min-height:60px}
+ .mobile-section .unit.stage{min-height:132px}
+ .mobile-section .unit.stage .unit-copy{padding:11px 0 10px 14px}
+ .mobile-section .unit.stage h3{font-size:21px;line-height:1.18}
+ .mobile-section .unit>.unit-surface{background:radial-gradient(ellipse at 8% 45%,color-mix(in srgb,var(--unit) 22%,transparent),transparent 60%),linear-gradient(135deg,color-mix(in srgb,var(--card) 92%,transparent),color-mix(in srgb,var(--panel) 72%,transparent))}
+ .mobile-section .unit.stage>.unit-surface{background:radial-gradient(ellipse at 76% 68%,color-mix(in srgb,var(--unit) 34%,transparent),transparent 56%),linear-gradient(120deg,var(--panel),color-mix(in srgb,var(--card) 86%,var(--unit)))}
+ :where(.mobile-section) .unit.stage .character{top:-16px;bottom:0;height:calc(100% + 16px);right:1%;width:34%;max-width:130px;object-fit:cover;object-position:50% 0%}
+ .mobile-patch{display:flex;flex-direction:column;gap:8px;padding:12px 13px;border:0;background:linear-gradient(145deg,color-mix(in srgb,var(--panel) 92%,transparent),color-mix(in srgb,var(--bg) 52%,var(--panel)));border-radius:0;clip-path:var(--chamfer-12)}
+ .mobile-patch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+ .mobile-patch-title{display:flex;align-items:center;gap:8px;min-width:0}
+ .mobile-patch-title svg{color:var(--accent-ink);flex:none}
+ .mobile-patch-title strong{display:block;font-size:13px;color:var(--ink)}
+ .mobile-patch-title small{display:block;font-size:10px;color:var(--muted)}
+ .mobile-patch-route{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 9px;background:var(--card);font-size:11px;color:var(--muted);border-radius:0;clip-path:var(--chamfer-8)}
+ .mobile-patch-route svg{color:var(--accent-ink)}
+ .mobile-patch-route b{color:var(--ink)}
+ .mobile-patch-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}
+ .mobile-transit{display:flex;align-items:center;gap:7px;padding:9px 10px;border:0;background:var(--card);text-align:left;min-width:0;width:100%;border-radius:0;clip-path:var(--chamfer-8)}
+ .mobile-transit svg{color:var(--second-ink);flex:none}
+ .mobile-transit>div{min-width:0;flex:1}
+ .mobile-transit strong{display:block;font-size:11.5px;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .mobile-transit small{display:block;font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .mobile-ios-card{margin-top:0}
+}
+.app .mobile-section .unit.stage[data-family=gpt] .unit-status{right:calc(min(35%,138px) + 3% + 6px)}
+
 /* Mobile N>=3 fleet node strip (lazy loaded with MobileHome only; zero Left Accent Borders) */
 .mobile-topology{min-width:0;max-width:100%;overflow-x:hidden}
 .mobile-fleet-strip{width:100%;max-width:100%;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:6px;padding:4px 14px 6px;overflow-x:auto;scrollbar-width:none;white-space:nowrap}

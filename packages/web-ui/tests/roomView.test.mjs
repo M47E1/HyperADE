@@ -89,8 +89,10 @@ test('shell and room dictionaries match exactly; views, modal, styles and room s
     }
   }
   const app = await read('App.tsx');
+  assert.match(app, /function page\([\s\S]*?view: lazy\(load,/);
   for (const name of ['RoomView', 'AutomationsView']) {
-    assert.ok(app.includes("lazy(() => withScope('room', import('./views/" + name + "')))"));
+    assert.ok(app.split('\n').some(line => line.includes(': page(')
+      && line.includes("() => withScope('room', import('./views/" + name + "')))")));
   }
   assert.match(await read('views/RoomView.tsx'), /lazy\(\(\) => import\('\.\/RoomCreateModal'\)/);
   const fresh = await import(i18nUrl + '#room-scope');

@@ -1,9 +1,8 @@
 import { t } from './i18n';
-import {Component,options,type ComponentType,type JSX} from 'preact'
-import {useEffect,useState} from 'preact/hooks'
-export {Component}
+import {Component,options,type ComponentChildren,type ComponentType,type JSX} from 'preact'
+import {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks'
+export {Component,useEffect,useLayoutEffect,useMemo,useRef,useState}
 export type {ComponentChildren as ReactNode,JSX} from 'preact'
-export {useEffect,useLayoutEffect,useMemo,useRef,useState} from 'preact/hooks'
 
 // Match React DOM semantics for boolean data-*/aria-* and camelCase SVG presentation attrs (zero compat bundle cost).
 const SVG_ATTR=/^(?:stroke|fill|text|font|letter)[A-Z]/
@@ -43,7 +42,28 @@ export function useMedia(query:string){
  return on
 }
 
-export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>):ComponentType<P>{
+export function useSyncExternalStore<T>(subscribe:(notify:()=>void)=>()=>void,getSnapshot:()=>T):T{
+ const value=getSnapshot()
+ const [,redraw]=useState(0)
+ const check=()=>{if(!Object.is(value,getSnapshot()))redraw(n=>n+1)}
+ // Inline selectors can change without replacing the subscription.
+ const latest=useRef(check)
+ latest.current=check
+ useLayoutEffect(()=>{
+  const unsubscribe=subscribe(()=>latest.current())
+  latest.current()
+  return unsubscribe
+ },[subscribe])
+ return value
+}
+
+type Fallback<P>=(props:P)=>ComponentChildren
+
+export function lazy<P extends object>(loader:()=>Promise<{default:ComponentType<P>}>,fallback?:Fallback<P>){
+ return lazyView(()=>loader().then(m=>m.default),fallback)
+}
+
+export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>,fallback?:Fallback<P>):ComponentType<P>{
  let loaded:ComponentType<P>|null=null
  let pending:Promise<ComponentType<P>>|null=null
  return function Lazy(props:P){
@@ -60,6 +80,6 @@ export function lazyView<P extends object>(loader:()=>Promise<ComponentType<P>>)
   },[attempt])
   if(Comp)return <Comp {...props}/>
   if(failed)return <div className="empty-note" role="alert">{t('moduleError')} <button type="button" onClick={()=>retry(n=>n+1)}>{t('retry')}</button></div>
-  return null
+  return fallback?.(props)??null
  }
 }

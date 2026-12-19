@@ -20,7 +20,8 @@ THEME_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp", ".svg": "image/svg+xml"}
 HASHED = re.compile(r"[-.](?:[a-f0-9]{8,64}|(?=[a-zA-Z0-9_-]*[A-Z0-9])[a-zA-Z0-9_-]{8,16})\.[a-zA-Z0-9.]+$")
 TEXT_TYPES = {".html": "text/html", ".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css",
-              ".json": "application/json", ".svg": "image/svg+xml", ".txt": "text/plain"}
+              ".json": "application/json", ".webmanifest": "application/manifest+json",
+              ".svg": "image/svg+xml", ".txt": "text/plain"}
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 

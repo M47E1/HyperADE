@@ -1,5 +1,26 @@
 import type { ComponentChildren } from 'preact';
 import type { AdapterId } from './types';
+import { ic } from './icons';
+
+// Only used by lazy pages and dialogs.
+export const Archive = ic('M2 4h20v5H2ZM4 9v11h16V9M10 13h4');
+export const ArrowLeft = ic('M19 12H5M12 19l-7-7 7-7');
+export const ArrowUp = ic('M12 19V5M5 12l7-7 7 7');
+export const ChevronRight = ic('m9 18 6-6-6-6');
+export const Clock = ic('M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20ZM12 6v6l4 2');
+export const Copy = ic('M8 8h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2M4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2');
+export const FileText = ic('M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8ZM14 2v6h6M8 13h8M8 17h8M8 9h2');
+export const Files = ic('M15 2H9a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V7ZM15 2v5h5M4 7v13a2 2 0 0 0 2 2h10');
+export const Film = ic('M2 4h20v16H2ZM7 4v16M17 4v16M2 8h5M2 12h20M2 16h5M17 8h5M17 16h5');
+export const FolderKanban = ic('M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9l-2-2H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2ZM8 10v4M12 10v2M16 10v6');
+export const FolderOpen = ic('M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v2H2ZM2 10h20l-2 9a2 2 0 0 1-2 1H6a2 2 0 0 1-2-1Z');
+export const ImageIcon = ic('M3 3h18v18H3ZM9 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM21 15l-5-5L5 21');
+export const Music = ic('M9 18V5l12-2v13M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6ZM18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z');
+export const Paperclip = ic('m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.6 5.6l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5');
+export const RefreshCw = ic('M21 12a9 9 0 0 0-15.4-6.4L3 8M3 3v5h5M3 12a9 9 0 0 0 15.4 6.4L21 16M16 16h5v5');
+export const Save = ic('M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2ZM17 21v-8H7v8M7 3v5h8');
+export const Search = ic('M11 3a8 8 0 1 0 0 16 8 8 0 0 0 0-16ZM21 21l-4.3-4.3');
+export const UploadCloud = ic('M16 16l-4-4-4 4M12 12v9M20.4 18.4A5 5 0 0 0 18 9h-1.3A8 8 0 1 0 3 16.3');
 
 function Icon({ children, size }: { children: ComponentChildren; size?: number }) {
   return <svg class="icon" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65"

@@ -312,6 +312,23 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(request(port, "POST", "/api/demo/toggle", {"enabled": False},
                                      {"Origin": "https://wrong.example"})[0], 403)
 
+    def test_manifest_requires_session_and_serves_exact_mime(self):
+        path = "/manifest.webmanifest"
+        manifest = b'{"name":"HyperADE"}'
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "manifest.webmanifest").write_bytes(manifest)
+            with self.hub(web_dist=directory) as (port, _, hub):
+                status, headers, data = hub.assets.get(path, {})
+                self.assertEqual((status, headers["Content-Type"], data), (200, "application/manifest+json", manifest))
+                self.assertEqual(request(port, "GET", path, auth=False)[0], 401)
+                ticket = request(port, "POST", "/api/browser/ticket")[2].decode("ascii")
+                cookie = request(port, "GET", "/?ticket=" + ticket, auth=False)[1]["Set-Cookie"].split(";", 1)[0]
+                status, headers, data = request(port, "GET", path, auth=False,
+                                                headers={"Cookie": cookie, "Accept-Encoding": "gzip"})
+                self.assertEqual((status, headers["Content-Type"], headers["Content-Encoding"]),
+                                 (200, "application/manifest+json", "gzip"))
+                self.assertEqual(gzip.decompress(data), manifest)
+
     def test_static_precompression_etag_and_spa(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

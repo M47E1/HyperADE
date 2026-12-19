@@ -13,7 +13,7 @@ const data = code => 'data:text/javascript;base64,' + Buffer.from(code).toString
 const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
 const opsUrl = await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl });
 const loadState = label => moduleUrl('state.ts', {
-  './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+  './api': apiUrl, './types': typesUrl,
 }, source => source + '\nexport { applyEvent }; // ' + label).then(url => import(url));
 const hooks = data(`
   let slots, cursor;

@@ -5,7 +5,8 @@ import { createWorktree, deleteWorktree, readWorktrees, type CreatedTree, type W
 import type { HandoffSource } from '../handoffApi';
 import { t } from '../i18n';
 import { Square, X } from '../icons';
-import { ArrowLeftRight, ArrowUp, FolderKanban, RefreshCw } from '../IconsExtra';
+import { ArrowLeftRight } from '../IconsExtra';
+import { ArrowUp, FolderKanban, RefreshCw } from '../openIcons';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { answerApproval, readAgent, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
 import { matchesPaneEvent, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';

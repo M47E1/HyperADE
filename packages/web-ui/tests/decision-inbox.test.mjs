@@ -45,7 +45,8 @@ test('DecisionInbox stays lazy, inert, free of left accent borders, and has no b
   assert.doesNotMatch(inboxSrc, /approve\s*all|batch[-_ ]?approve|always allow in this room/i);
   assert.doesNotMatch(inboxCss, /border-(?:left|inline-start)|border-l\b/i);
   assert.doesNotMatch(updateCss, /border-(?:left|inline-start)|border-l\b/i);
-  assert.match(topbarSrc, /lazy\(\(\) => withScope\('modals', import\('\.\/DecisionInbox'\)\)\)/);
+  assert.match(await read('../uiCore.tsx'), /DecisionInbox = lazy\(\(\) => withScope\('modals', import\('\.\/views\/DecisionInbox'\)\)\)/);
+  assert.match(topbarSrc, /import \{ DecisionInbox \} from '\.\.\/uiCore'/);
   assert.match(topbarSrc, /disabled=\{demo \|\| disabled\}/);
 });
 
@@ -131,7 +132,7 @@ test('inbox.updated passes the SSE allowlist and dispatches only from Hub in liv
   Object.assign(globalThis, { window: win, location: { hash: '#topology', origin: 'http://example.test' } });
   t.after(() => { delete globalThis.window; delete globalThis.location; });
   const state = await import(await moduleUrl('state.ts', {
-    './api': apiUrl, './types': typesUrl, 'preact/compat': import.meta.resolve('preact/compat'),
+    './api': apiUrl, './types': typesUrl,
   }));
   const encoder = new TextEncoder();
   let controller;

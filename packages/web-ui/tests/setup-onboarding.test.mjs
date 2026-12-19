@@ -60,7 +60,8 @@ test('new and legacy hash routes open the right settings section; first-run pers
   const app = await source('App.tsx');
   assert.match(app, /state\.mesh\?\.local_setup === true[\s\S]+const canAdd = ready && localSetup && !demo && !switching/);
   assert.match(app, /\{canAdd && <div class="add-menu-wrap"/);
-  assert.match(app, /canAdd && <Suspense fallback=\{null\}>\s*\{!onboarded && <OnboardingModal/);
+  assert.match(app, /const OnboardingModal = lazy\(\(\) => withScope\('modals', import\('\.\/views\/OnboardingModal'\)\)\)/);
+  assert.match(app, /canAdd && <>\s*\{!onboarded && <OnboardingModal/);
   assert.match(app, /\(event.ctrlKey \|\| event.metaKey\)[\s\S]+event.key === ','[\s\S]+openSettings\(\)/);
   assert.match(app, /onAddPeripheral: openExtensionSetup[\s\S]+\[t\('addPlugin'\), setupActions.onAddPeripheral\]/);
 });
@@ -154,8 +155,7 @@ test('QR modal defaults to Cloudflare, switches tabs, and opens the offline five
     'preact/hooks': dataModule('export const useState = value => globalThis.qrHarness.useState(value), useEffect = () => {};'),
     'preact/jsx-runtime': dataModule('export const jsx = (type, props) => ({type, props}), jsxs = jsx, Fragment = "fragment";'),
     '../api': apiUrl,
-    '../icons': dataModule('export const Copy = () => {};'),
-    '../IconsExtra': dataModule('export const RefreshCw = () => {};'),
+    '../openIcons': dataModule('export const Copy = () => {}, RefreshCw = () => {};'),
     '../ui': dataModule('export const Modal = "modal", Notice = "notice";'),
     './setupApi': await moduleUrl('views/setupApi.ts', { '../api': apiUrl }),
   });

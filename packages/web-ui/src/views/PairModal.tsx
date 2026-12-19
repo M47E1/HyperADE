@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from '../kit';
 import { errorText } from '../api';
 import { discoverMesh, pairPeer, unpairPeer } from '../routeApi';
 import { RefreshButton } from '../RefreshButton';
-import { RefreshCw } from '../IconsExtra';
+import { RefreshCw } from '../openIcons';
 import { beginWrite, getState, refreshMesh, subscribePeerPaired, useStore, type PairedPeer } from '../state';
 import type { DiscoveredPeer, Discovery, PairResponse } from '../types';
 import { Modal, NodeIcon, Notice } from '../ui';

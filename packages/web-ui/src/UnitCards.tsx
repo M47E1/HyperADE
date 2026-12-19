@@ -1,7 +1,5 @@
 import { t, withScope } from './i18n';
-
-import { lazy, Suspense } from 'preact/compat';
-import { useLayoutEffect, useRef, useState } from './kit';
+import { lazy, useLayoutEffect, useRef, useState } from './kit';
 import { errorText } from './api';
 import { Card } from './Effects';
 import { ArrowUpRight, ScanLine } from './IconsExtra';
@@ -13,7 +11,8 @@ import type { AgentTarget, MeshAdapter } from './types';
 import { agentDescription } from './agentDescription';
 import { useStore } from './state';
 
-const InlineDescription = lazy(() => withScope('shared', import('./views/InlineDescription')));
+const InlineDescription = lazy(() => withScope('shared', import('./views/InlineDescription')),
+  ({ fallback }) => <p>{fallback}</p>);
 
 export function ProbeButton({ target }: { target: AgentTarget }) {
   // Each node/adapter pair owns its result and request lifetime, including in popovers.
@@ -67,9 +66,9 @@ export function AgentCard({ node, agent, active, simulated, demo, code }: {
   return <Card id={cardId(node, agent)} family={agent.id} title={agentDisplay(agent.id, agent.display_name)} code={code}
     sub={sub} active={running} status={state} onOpen={() => openCommander(target)}
     extra={!demo && <button type="button" class="chip" title={t('editDesc')} aria-label={t('editDesc')} disabled={editing} onClick={() => setEditing(true)}>✎</button>}
-    subEditor={!demo && editing ? <Suspense fallback={<p>{sub}</p>}>
-      <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
-    </Suspense> : undefined}>
+    subEditor={!demo && editing
+      ? <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
+      : undefined}>
     {running && <div class="agent-brief"><i/><span>{simulated ? t('simBrief') : t('liveBrief')}</span></div>}
     <div class="chips">{!demo && <ProbeButton target={target}/>}
       {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>{t('openCmd')}</button>}</div>

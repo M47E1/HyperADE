@@ -3,7 +3,7 @@ import { lazy, Suspense } from 'preact/compat';
 import { useEffect, useState } from 'preact/hooks';
 import { defaultAgentDescription, describedAdapters } from '../agentDescription';
 import { errorText, writeTheme } from '../api';
-import { RefreshCw } from '../IconsExtra';
+import { RefreshCw } from '../openIcons';
 import { RefreshButton } from '../RefreshButton';
 import { mutateTheme, refreshExtensions, refreshMesh, useStore } from '../state';
 import { agentDisplay, probeLabel } from '../types';

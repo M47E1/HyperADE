@@ -1,7 +1,7 @@
 import { t } from './i18n';
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import type { Artifact } from './types';
-import { FileText } from './IconsExtra';
+import { FileText } from './openIcons';
 import { X } from './icons';
 
 export function artifactKind(url: string, node: string) {
