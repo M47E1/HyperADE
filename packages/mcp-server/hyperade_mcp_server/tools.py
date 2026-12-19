@@ -34,6 +34,7 @@ from . import room_tools
 MAX_HANDOFF_BYTES = 17 << 20
 MAX_PATCH_BYTES = 16 << 20
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "::1", "localhost"))
+_ROOM_EPOCH_PATHS = frozenset(room_tools.ROOM_MCP + op for op in ("peers", "send", "wait", "read", "work"))
 _TASK_STATES = frozenset(("IDLE", "RUNNING", "WAITING_APPROVAL", "DONE", "ABORTED"))
 _RISK_LEVELS = frozenset(("low", "medium", "high", "critical"))
 _APPROVAL_LIMITS = {"title": 200, "summary": 4000, "command": 2000}
@@ -181,8 +182,9 @@ class HubClient:
         room_request = (isinstance(room_token, str) and method == "POST" and path.startswith(room_tools.ROOM_MCP)
                         and re.fullmatch(r"[!-~]{1,128}", room_token) is not None)
         if seat_epoch is not None or room_epoch is not None:
-            if not room_request:
+            if not room_request or path not in _ROOM_EPOCH_PATHS:
                 raise ValueError("Epochs require a Room MCP request with a Room token")
+            room_tools.validate_room_token(room_token)
             _check_epochs(seat_epoch, room_epoch)
         if cancel_event is not None and cancel_event.is_set():
             raise _Cancelled()

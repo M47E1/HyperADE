@@ -11,23 +11,55 @@ from .room_tools import load_room_token
 from .server import McpServer, parse_http_bind, serve_http, serve_stdio
 from .tools import HubClient, ToolRegistry, validate_loopback_host
 
+_LEGACY_ROOM_FLAGS = ("--r", "--ro", "--roo", "--room", "--room-")
+
+
+class _UsageError(Exception):
+    pass
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # Ambiguous options can include the raw value and bypass exit_on_error=False.
+        raise _UsageError from None
+
+
+class _RoomValue(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        # --room-only may come last. Only the manual CLI can keep the last of repeated files.
+        if option_string in _LEGACY_ROOM_FLAGS or getattr(namespace, self.dest) is not None:
+            namespace.room_only_conflict = True
+        setattr(namespace, self.dest, values)
+
+
+def _positive_epoch(value: str) -> int:
+    epoch = int(value)
+    if epoch < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return epoch
+
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="hyperade mcp",
         description="Run the zero-dependency HyperADE MCP server (stdio by default).",
-        exit_on_error=False,
     )
+    parser.set_defaults(room_only_conflict=False)
     parser.add_argument("--host", default=DEFAULT_HOST, help="Loopback host (127.0.0.1, ::1, or localhost)")
     parser.add_argument("--http", metavar="HOST:PORT", help="Serve JSON-RPC over loopback HTTP instead of stdio")
     parser.add_argument("--hub-host", default=DEFAULT_HOST, help=f"Local Hub loopback host (default: {DEFAULT_HOST})")
     parser.add_argument("--hub-port", type=int, default=DEFAULT_PORT, help=f"Local Hub port (default: {DEFAULT_PORT})")
     parser.add_argument("--token-file", help="Path to the Hub loopback token file (default: standard token path)")
-    parser.add_argument("--room-token-file", help="Private seat token file (otherwise HYPERADE_ROOM_TOKEN)")
+    parser.add_argument("--room-token-file", action=_RoomValue,
+                        help="Private seat token file (otherwise HYPERADE_ROOM_TOKEN)")
+    # Exact aliases let argparse handle option values, '=' and '--' without rescanning argv.
+    parser.add_argument(*_LEGACY_ROOM_FLAGS, dest="room_token_file", action=_RoomValue, help=argparse.SUPPRESS)
     parser.add_argument("--room-only", action="store_true",
                         help="Expose only Room tools over stdio; requires --room-token-file")
-    parser.add_argument("--seat-epoch", type=int, help="Positive seat epoch for --room-only")
-    parser.add_argument("--room-epoch", type=int, help="Positive room epoch for --room-only")
+    parser.add_argument("--seat-epoch", action=_RoomValue, type=_positive_epoch,
+                        help="Positive seat epoch for --room-only")
+    parser.add_argument("--room-epoch", action=_RoomValue, type=_positive_epoch,
+                        help="Positive room epoch for --room-only")
     parser.add_argument("--allow-spawn", action="store_true", help="Enable hyperade_spawn_worker (disabled by default)")
     return parser
 
@@ -36,13 +68,16 @@ def main(argv=None) -> int:
     # Consume even on --help, parse errors or rejected startup options.
     env_token = os.environ.pop("HYPERADE_ROOM_TOKEN", None)
     try:
-        args, extra = build_parser().parse_known_args(argv)
-        if extra:
-            raise ValueError("Unexpected arguments; see --help")
-        if args.room_only and not args.room_token_file:
-            raise ValueError("--room-only requires --room-token-file")
-        if args.room_only and (args.http is not None or args.allow_spawn):
-            raise ValueError("--room-only forbids --http and --allow-spawn")
+        args = build_parser().parse_args(argv)
+        if args.room_only:
+            if args.room_only_conflict:
+                raise _UsageError
+            if not (args.room_token_file or "").strip():
+                raise ValueError("--room-only requires --room-token-file")
+            if args.http is not None or args.allow_spawn:
+                raise ValueError("--room-only forbids --http and --allow-spawn")
+        elif args.seat_epoch is not None or args.room_epoch is not None:
+            raise ValueError("--seat-epoch and --room-epoch require --room-only")
         validate_loopback_host(args.host)
         hub_host = validate_loopback_host(args.hub_host)
         if not 1 <= args.hub_port <= 65535:
@@ -75,9 +110,8 @@ def main(argv=None) -> int:
             httpd.server_close()
     except KeyboardInterrupt:
         pass
-    except argparse.ArgumentError as exc:
-        # argparse's default diagnostic can echo the raw argument.
-        print(f"hyperade mcp: invalid or missing value for {exc.argument_name}", file=sys.stderr)
+    except _UsageError:
+        print("hyperade mcp: invalid arguments; see --help", file=sys.stderr)
         return 2
     except (OSError, ValueError) as exc:
         print(f"hyperade mcp: {exc}", file=sys.stderr)

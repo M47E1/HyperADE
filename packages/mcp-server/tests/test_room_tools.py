@@ -19,6 +19,8 @@ from hyperade_mcp_server.server import McpHttpServer
 from test_mcp_server import ServerCase, frame, sized, tool
 
 ROOM_TOKEN = "rmtok-" + "e" * 64
+CLI = [sys.executable, "-B", "-X", "utf8", "-S", "-m", "hyperade_mcp_server"]
+ROOM_FILE_PREFIXES = ("--r", "--ro", "--roo", "--room", "--room-")
 HEADER = "X-HyperADE-Room-Token"
 SEAT_EPOCH = "X-HyperADE-Seat-Epoch"
 ROOM_EPOCH = "X-HyperADE-Room-Epoch"
@@ -165,6 +167,23 @@ class RoomToolsTests(ServerCase):
                 registry.call("hyperade_room_peers", {})
                 self.assertEqual(call.call_args.kwargs["room_token"], ROOM_TOKEN)
 
+    def test_manual_cli_preserves_room_file_prefixes_and_last_value(self):
+        with TemporaryDirectory() as folder, patch.object(cli, "serve_stdio") as serve:
+            path = str(Path(folder).resolve() / "seat.token")
+            write_private(path, ROOM_TOKEN.encode())
+            for flag in ROOM_FILE_PREFIXES:
+                for args in ([flag, path], [f"{flag}={path}"]):
+                    with self.subTest(flag=flag, joined=len(args) == 1):
+                        self.assertEqual(cli.main(args), 0)
+                        self.assertEqual(len(serve.call_args.args[0].registry.list_tools()), 11)
+            for first, last in (("--room-token-file", "--room-token-file"), ("--room", "--room-token-file"),
+                                ("--room-token-file", "--room")):
+                self.assertEqual(cli.main([first, "", last, path]), 0)
+            # Option-like text inside a value is not a mode switch or a legacy option.
+            self.assertEqual(cli.main(["--token-file=--room-only", "--room", path]), 0)
+            self.assertEqual(cli.main(["--token-file=--room=unused", "--room-token-file", path, "--room-only"]), 0)
+            self.assertEqual(serve.call_args.args[0].registry.hub._token_file, "--room=unused")
+
     def test_agent_paths_rejected_before_reading_room_token(self):
         error = "^Could not read private Room token file$"
         with (TemporaryDirectory() as folder, patch.dict(os.environ, HYPERADE_ROOM_TOKEN=ROOM_TOKEN),
@@ -236,7 +255,7 @@ class RoomOnlyTests(ServerCase):
     def test_epochs_fail_closed_at_both_boundaries(self):
         client = HubClient()
         path = "/api/rooms/mcp/peers"
-        with patch.object(client, "_connect") as connect:
+        with patch.object(client, "_connect", side_effect=AssertionError("Unexpected Hub connection")) as connect:
             for key in ("seat_epoch", "room_epoch"):
                 with self.assertRaises(ValueError):
                     ToolRegistry(client, room_token=ROOM_TOKEN, **{key: 1})
@@ -250,7 +269,21 @@ class RoomOnlyTests(ServerCase):
                                              ("POST", "/api/tasks", ROOM_TOKEN), ("GET", "/api/tasks", None)):
                     with self.subTest(key=key, method=method, route=route), self.assertRaises(ValueError):
                         client.request_json(method, route, room_token=token, **{key: 1})
+                for token in ("opaque", ROOM_TOKEN[:-1], ROOM_TOKEN[:-1] + "A", ROOM_TOKEN + "x"):
+                    with self.assertRaises(ValueError):
+                        client.request_json("POST", path, room_token=token, **{key: 1})
+                for op in ("", "unknown", "peers/", "send?x=1", "wait#x", "read/../work"):
+                    with self.subTest(key=key, op=op), self.assertRaises(ValueError):
+                        client.request_json("POST", "/api/rooms/mcp/" + op, room_token=ROOM_TOKEN, **{key: 1})
             connect.assert_not_called()
+
+    def test_unversioned_room_requests_keep_legacy_transport_validation(self):
+        hub = self.listener()
+        hub.client.request_json("POST", "/api/rooms/mcp/legacy", room_token="opaque")
+        headers = hub.reply.call_args.args[2]
+        self.assertEqual(headers.get_all(HEADER), ["opaque"])
+        self.assertNotIn(SEAT_EPOCH, headers)
+        self.assertNotIn(ROOM_EPOCH, headers)
 
     def test_epochs_are_independent_and_only_sent_after_listener_proof(self):
         hub = self.listener()
@@ -274,17 +307,26 @@ class RoomOnlyTests(ServerCase):
             for name in (HEADER, SEAT_EPOCH, ROOM_EPOCH):
                 self.assertNotIn(name, probe)
 
-    def assert_cli_rejected(self, *args, token_file=None):
+    def assert_cli_rejected(self, *args, token_file=None, expect_load=False):
         if token_file is not None:
             args = (*args, "--room-token-file", str(token_file))
         with (patch.dict(os.environ, HYPERADE_ROOM_TOKEN=ROOM_TOKEN), redirect_stderr(StringIO()) as err,
+              patch.object(cli, "load_room_token", wraps=load_room_token) as load,
+              patch.object(cli, "HubClient") as hub, patch.object(cli, "McpServer") as server,
               patch.object(cli, "serve_stdio") as stdio, patch.object(cli, "serve_http") as http):
             self.assertEqual(cli.main(list(args)), 2)
+            if expect_load:
+                load.assert_called_once()
+            else:
+                load.assert_not_called()
+            hub.assert_not_called()
+            server.assert_not_called()
             stdio.assert_not_called()
             http.assert_not_called()
             self.assertNotIn("HYPERADE_ROOM_TOKEN", os.environ)
             self.assertTrue(err.getvalue().strip())
             self.assertNotIn(ROOM_TOKEN, err.getvalue())
+            self.assertNotIn("private-seat.token", err.getvalue())
             if token_file:
                 self.assertNotIn(str(token_file), err.getvalue())
 
@@ -292,6 +334,7 @@ class RoomOnlyTests(ServerCase):
         self.assert_cli_rejected("--room-only")
         self.assert_cli_rejected("--room-only", "--room-token-file")
         self.assert_cli_rejected("--room-only", token_file="")
+        self.assert_cli_rejected("--room-only", token_file="   ")
         self.assert_cli_rejected("--room-only", ROOM_TOKEN)
         self.assert_cli_rejected("--hub-host", "example.test")
         with TemporaryDirectory() as folder:
@@ -305,6 +348,49 @@ class RoomOnlyTests(ServerCase):
                     with self.subTest(flag=flag, bad=bad):
                         self.assert_cli_rejected("--room-only", flag, bad, token_file=path)
             self.assertTrue(path.exists())
+
+    def test_cli_rejects_repeated_room_options_in_either_order(self):
+        with TemporaryDirectory() as folder:
+            path = str(Path(folder).resolve() / "private-seat.token")
+            write_private(path, ROOM_TOKEN.encode())
+            self.assert_cli_rejected("--room-token-file", path, token_file="", expect_load=True)
+            for first, last in (("", path), (path, ""), (path, path)):
+                files = ("--room-token-file", first, "--room-token-file", last)
+                self.assert_cli_rejected("--room-only", *files)
+                self.assert_cli_rejected(*files, "--room-only")
+            for flag in ("--seat-epoch", "--room-epoch"):
+                for first, last in (("0", "2"), ("-1", "3"), ("2", "0"), ("3", "-1"), ("1", "2")):
+                    with self.subTest(flag=flag, first=first, last=last):
+                        self.assert_cli_rejected("--room-only", flag, first, flag, last, token_file=path)
+                self.assert_cli_rejected(f"{flag}=1", "--room-only", f"{flag}=1", token_file=path)
+
+    def test_cli_rejects_ambiguous_options_without_echoing_values(self):
+        secret = f"{ROOM_TOKEN}/private-seat.token"
+        for flag in ROOM_FILE_PREFIXES:
+            with self.subTest(flag=flag):
+                self.assert_cli_rejected("--room-only", f"{flag}={secret}")
+                self.assert_cli_rejected(flag, secret, "--room-only")
+                self.assert_cli_rejected(f"{flag}={secret}", "--room-epoch", "1")
+        self.assert_cli_rejected(f"--hu={secret}")
+        self.assert_cli_rejected("--", f"--room={secret}")
+
+    def test_cli_subprocess_redacts_parse_errors_and_preserves_help(self):
+        with TemporaryDirectory() as folder:
+            path = str(Path(folder).resolve() / "private-seat.token")
+            write_private(path, ROOM_TOKEN.encode())
+            room = ["--room-only", "--room-token-file", path]
+            for args in ([f"--unknown={ROOM_TOKEN}"], [f"--hu={path}"], ["--room-only", f"--room={path}"],
+                         [*room, f"--room-token-file={path}"], [*room, "--seat-epoch=1", "--seat-epoch=2"],
+                         [*room, f"--room-epoch={ROOM_TOKEN}"]):
+                with self.subTest(option=args[-1].partition("=")[0]):
+                    proc = subprocess.run(CLI + args, input=b"", capture_output=True, timeout=10)
+                    self.assertEqual((proc.returncode, proc.stdout), (2, b""))
+                    self.assertTrue(proc.stderr.strip())
+                    self.assertNotIn(b"rmtok-", proc.stderr)
+                    self.assertNotIn(b"private-seat.token", proc.stderr)
+        help_proc = subprocess.run(CLI + ["--help"], input=b"", capture_output=True, timeout=10)
+        self.assertEqual((help_proc.returncode, help_proc.stderr), (0, b""))
+        self.assertIn(b"--room-only", help_proc.stdout)
 
     def test_cli_forwards_epochs_and_caps_wait(self):
         with (TemporaryDirectory() as folder, patch.dict(os.environ, HYPERADE_ROOM_TOKEN="ignored"),
@@ -326,8 +412,7 @@ class RoomOnlyTests(ServerCase):
             path = Path(folder).resolve() / "seat.token"
             data = ROOM_TOKEN.encode() + b"\r\n"
             write_private(path, data)
-            cmd = [sys.executable, "-B", "-X", "utf8", "-S", "-m", "hyperade_mcp_server",
-                   "--room-only", "--room-token-file", str(path)]
+            cmd = CLI + ["--room-only", "--room-token-file", str(path)]
             seat, room = ["--seat-epoch", "7"], ["--room-epoch", "12"]
             for flags in ([], seat, room, seat + room):
                 with self.subTest(flags=flags):
@@ -342,12 +427,12 @@ class RoomOnlyTests(ServerCase):
         token = ROOM_TOKEN.encode()
         with TemporaryDirectory() as folder:
             path = Path(folder).resolve() / "private-seat.token"
-            self.assert_cli_rejected("--room-only", token_file=path)
-            self.assert_cli_rejected("--room-only", token_file=path.parent)
+            self.assert_cli_rejected("--room-only", token_file=path, expect_load=True)
+            self.assert_cli_rejected("--room-only", token_file=path.parent, expect_load=True)
             for data in (b"", b"other-" + token[6:], token[:-1] + b"g", token + b" ", token + b"junk",
                          b"\t" + token, token + b"\xff", token + b"\n" * 59):
                 write_private(path, data)
-                self.assert_cli_rejected("--room-only", token_file=path)
+                self.assert_cli_rejected("--room-only", token_file=path, expect_load=True)
                 self.assertEqual(path.read_bytes(), data)
 
     def test_unsafe_paths_rejected_before_resolution_or_read(self):
@@ -374,14 +459,14 @@ class RoomOnlyTests(ServerCase):
             except (OSError, NotImplementedError):
                 link = patch.object(Path, "is_symlink", return_value=True)
             with link, patch.object(Path, "resolve") as resolve:
-                self.assert_cli_rejected("--room-only", token_file=alias)
+                self.assert_cli_rejected("--room-only", token_file=alias, expect_load=True)
                 resolve.assert_not_called()
             if os.name == "nt":
                 error = PermissionError(f"Unsafe DACL: {path} {ROOM_TOKEN}")
                 with patch("hyperade_mcp_server.room_tools.read_private", side_effect=error) as read:
-                    self.assert_cli_rejected("--room-only", token_file=path)
+                    self.assert_cli_rejected("--room-only", token_file=path, expect_load=True)
                     read.assert_called_once_with(path, max_bytes=128)
             else:
                 path.chmod(0o644)
-                self.assert_cli_rejected("--room-only", token_file=path)
+                self.assert_cli_rejected("--room-only", token_file=path, expect_load=True)
             self.assertEqual(path.read_bytes(), ROOM_TOKEN.encode())
