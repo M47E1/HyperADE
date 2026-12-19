@@ -165,7 +165,14 @@ GOLDENS = {
                                                  mutual=True, reverse_peer=PEER, transport="tailscale")),
         "handshakeRequest": (HELLO, dict(HELLO, timestamp="1700000000", nonce="ab" * 16)),
         "handshakeResponse": (REPLY, dict(REPLY, ttl_seconds=1800)),
-        # Add handshakeV2Request and handshakeV2Response pairs here after B6-01.
+        "handshakeV2Request": (
+            dict(HELLO, version=2, ciphers=["chacha20-poly1305"]),
+            dict(HELLO, version=2, timestamp="1700000000", nonce="ab" * 16, ciphers=["chacha20-poly1305"]),
+        ),
+        "handshakeV2Response": (
+            dict(REPLY, version=2, cipher="chacha20-poly1305"),
+            dict(REPLY, version=2, ttl_seconds=1800, cipher="chacha20-poly1305"),
+        ),
     },
     "nodes": {
         "$": (dict(schema=1, hub=HUB, nodes=[]), dict(schema=1, hub=FULL_HUB, nodes=[FULL_NODE])),
@@ -359,6 +366,9 @@ class V1CompatibilityTests(unittest.TestCase):
             ("mesh", "handshakeRequest", dict(HELLO, timestamp=1)),
             ("mesh", "handshakeRequest", dict(HELLO, nonce="z" * 32)),
             ("mesh", "handshakeResponse", dict(REPLY, ttl_seconds=0)),
+            ("mesh", "handshakeV2Request", dict(HELLO, version=1, ciphers=["chacha20-poly1305"])),
+            ("mesh", "handshakeV2Request", dict(HELLO, version=2, ciphers=["aes-256-gcm"])),
+            ("mesh", "handshakeV2Response", dict(REPLY, version=2, cipher="aes-256-gcm")),
             ("nodes", "$", dict(schema=2, hub=HUB, nodes=[])),
             ("nodes", "$", dict(schema=1, hub=HUB, nodes=[dict(NODE, port=65536)])),
             ("nodes", "$", dict(schema=1, hub=HUB, nodes=[dict(NODE, adapters=["bad/id"])])),
