@@ -149,33 +149,43 @@ def _task_run(db, key, generation):
     ).fetchone()
 
 
+_EVIDENCE_INTS = ("epoch", "turn_seq", "turn_count", "room_epoch", "seat_epoch")
+_EVIDENCE_IDS = ("turn_id", "turnId", "node_instance_id")
+_UNSET = object()
+
+
+def turn_evidence(payload, turn_count=None):
+    """Validate optional wire fields once; return a canonical hashable vector, or None."""
+    if (any(k in payload and type(payload[k]) is not int for k in _EVIDENCE_INTS)
+            or turn_count and payload.get("epoch", turn_count) != turn_count
+            or any(k in payload and (not isinstance(payload[k], str) or not payload[k].strip()) for k in _EVIDENCE_IDS)
+            or "turn_id" in payload and "turnId" in payload and payload["turn_id"] != payload["turnId"]):
+        return None
+    gen = payload.get("node_generation", _UNSET)
+    if gen is not _UNSET and not isinstance(gen, str):  # Local: "".
+        return None
+    tid = payload["turn_id"] if "turn_id" in payload else payload.get("turnId", _UNSET)
+    return (tid, payload.get("turn_seq", _UNSET), payload.get("node_instance_id", _UNSET),
+            payload.get("epoch", _UNSET), payload.get("turn_count", _UNSET),
+            payload.get("room_epoch", _UNSET), payload.get("seat_epoch", _UNSET), gen)
+
+
 def valid_turn_evidence(payload, turn_count=None):
     """Validate optional wire fields before coalescing IDs or merging approval filters."""
-    for key in ("epoch", "turn_seq", "turn_count", "room_epoch", "seat_epoch"):
-        if key in payload and type(payload[key]) is not int:
-            return False
-    # Inbox epoch is the task's turn count, not a room or seat epoch.
-    if turn_count and payload.get("epoch", turn_count) != turn_count:
-        return False
-    for key in ("turn_id", "turnId", "node_instance_id"):
-        if key in payload and (not isinstance(payload[key], str) or not payload[key].strip()):
-            return False
-    if "turn_id" in payload and "turnId" in payload and payload["turn_id"] != payload["turnId"]:
-        return False
-    return "node_generation" not in payload or isinstance(payload["node_generation"], str)  # Local: "".
+    return turn_evidence(payload, turn_count) is not None
 
 
 def _matches_run(run, payload):
-    if not valid_turn_evidence(payload, run["turn_count"] if run is not None else None):
+    ev = turn_evidence(payload, run["turn_count"] if run is not None else None)
+    if ev is None:
         return False
     if run is None:
         return True
-    turn = payload.get("turn_id") or payload.get("turnId")
-    instance = payload.get("node_instance_id")
-    seq = payload.get("turn_seq", run["turn_seq"])
+    tid, seq, instance = ev[:3]
+    seq = run["turn_seq"] if seq is _UNSET else seq
     return not (
-        (turn is not None and run["turn_id"] and turn != run["turn_id"])
-        or (instance is not None and run["node_instance_id"] and instance != run["node_instance_id"])
+        (tid is not _UNSET and run["turn_id"] and tid != run["turn_id"])
+        or (instance is not _UNSET and run["node_instance_id"] and instance != run["node_instance_id"])
         # Native steer advances the node sequence without starting a new turn.
         or type(seq) is not int or seq < run["turn_seq"]
     )
@@ -225,12 +235,12 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
         kind = "question"
     if not isinstance(name, str) or not name.strip():
         name = "Question" if kind == "question" else "Tool approval"
-    filtered = filtered or turn.prompt_overflow or req_id in turn.filtered_prompts or blocked_prompt(payload)
+    filtered = filtered or turn.is_filtered(req_id) or blocked_prompt(payload)
 
     def forward(item, decision, reason, answer):
         def check_filter():
             with hub.lock:
-                if (turn.prompt_overflow or req_id in turn.filtered_prompts) and _blocked_when_filtered(
+                if turn.is_filtered(req_id) and _blocked_when_filtered(
                         decision, reason, answer, item.get("_structured_decision", False)):
                     raise AdapterError(403, "filtered_decision_blocked", "Filtered Room decision")
 

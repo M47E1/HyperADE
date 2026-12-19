@@ -2270,6 +2270,132 @@ class RoomRunnerTests(unittest.TestCase):
         self.finish(self.calls[-1], "late")
         self.assertNotIn("late", [m["body"] for m in self.messages()])
 
+    def test_canonical_fence_and_evidence_positive_contract(self):
+        self.room(READER)
+        prompt = dict(request_id="canon", title="ExitPlanMode", summary="Sensitive detail")
+
+        def early(*args):
+            receipt = self.start(*args)
+            call = self.calls[-1]
+            self.publish(call, "turn.approval_required", filtered=True, **prompt)
+            self.hub._publish(dict(
+                type="turn.approval_required", ts=utc_now(), node_id="local", adapter_id="codex",
+                seq=next(self.seq), thread_id=receipt["thread_id"],
+                payload=dict(turnId=receipt["turn_id"], **prompt)), demo=False)
+            bucket, = self.runner._early_prompts
+            self.assertEqual(len(self.runner._early_prompts[bucket]), 1)
+            entry, = self.runner._early_prompts[bucket].values()
+            self.assertEqual(len(entry), 3)
+            self.assertFalse(any(isinstance(part, dict) for part in entry))
+            return receipt
+
+        self.app.start_turn.side_effect = early
+        self.send()
+        item, = self.hub.list_inbox({})["items"]
+        self.assertEqual((item["source"], item["filtered"], item["summary"]), ("room", True, "[redacted]"))
+        self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"}, 403)
+        self.app.answer_approval.side_effect = [AdapterError(409, "thread_busy", "Retry"), {"ok": True}]
+        retry = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"}, 409)
+        self.assertEqual((retry["error"], retry["status"]), ("thread_busy", "pending"))
+        done = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"})
+        self.assertEqual(done["status"], "declined")
+        self.assertEqual(self.app.answer_approval.call_count, 2)
+
+    def test_fence_lattice_monotonicity_and_concurrent_release_safety(self):
+        from hyperade_hub_gateway.inbox_service import turn_evidence
+        from hyperade_hub_gateway.room_runner import _FENCE_ALIAS, _FENCE_ALL, _FENCE_NONE
+
+        bad = (
+            dict(epoch=True), dict(epoch=1.0), dict(epoch=None), dict(turn_seq=False),
+            dict(room_epoch="1"), dict(seat_epoch=1.5), dict(turn_id=""), dict(turn_id="  "),
+            dict(turn_id=False), dict(turn_id="a", turnId="b"), dict(turn_id="a", turnId=None),
+            dict(node_instance_id=None), dict(node_generation=0), dict(node_generation=None),
+        )
+        for sample in bad:
+            self.assertIsNone(turn_evidence(sample), sample)
+        self.assertIsNone(turn_evidence({"epoch": 2}, turn_count=1))
+        self.assertEqual(turn_evidence({"turn_id": "t1"}), turn_evidence({"turnId": "t1"}))
+
+        a, b, x = "lat-a", "lat-b", "lat-x"
+        prompt = dict(request_id="late", title="Edit", summary="Private", options=[{"name": "Choice"}])
+
+        def overflow(call):
+            self.publish(call, "turn.approval_required", filtered=True, **prompt)
+
+        first, _, _ = self._concurrent_at_capacity(8, a, b, x, overflow)
+        turn = next(t for t in self.runner._running.values() if a in t.aliases)
+        self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALIAS, False, True))
+        turn.remember(a)
+        self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALIAS, False, True))
+        with self.hub.store.transaction() as db:
+            run = db.execute(
+                """SELECT t.id AS task_id, c.turn_id, r.request_id AS dispatch_id FROM tasks t
+                   JOIN task_runs c ON c.task_id=t.id LEFT JOIN task_receipts r ON r.task_id=t.id
+                   WHERE t.thread_id=?""", (a,),
+            ).fetchone()
+        with self.hub.lock:
+            for invalid in ({"turn_id": None}, {"turn_id": ""}):
+                with self.assertRaises(rooms.StaleEpoch):
+                    self.runner.decision_turn(("local", "codex", a), "", run, invalid)
+
+        self.publish(first, "turn.approval_required", **prompt)
+        item, = (i for i in self.hub.list_inbox({})["items"] if i["thread_id"] == a)
+        entered, release = Event(), Event()
+        native = ({}, dict(first[1], thread_id=x))
+
+        def blocked_decline(*_):
+            self.publish(native, "thread.updated", initial_thread_id=a)
+            entered.set()
+            self.assertTrue(release.wait(5))
+            raise AdapterError(409, "thread_busy", "Retry later")
+
+        with patch.object(self.app, "answer_approval", side_effect=blocked_decline) as attempt:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                first_call = pool.submit(
+                    self.api, "POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"}, 409)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    second_call = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"})
+                    self.assertEqual((second_call["already_settled"], second_call["status"]), (True, "resolving"))
+                finally:
+                    release.set()
+                retry = first_call.result(timeout=5)
+            attempt.assert_called_once()
+        self.assertEqual((retry["error"], retry["status"]), ("thread_busy", "pending"))
+        self.assertEqual((turn._fence, turn.prompt_overflow, turn.alias_overflow), (_FENCE_ALL, True, False))
+        # Monotonicity: once fenced at _FENCE_ALL, re-arming _FENCE_ALIAS never regresses.
+        self.assertEqual(max(turn._fence, _FENCE_ALIAS), _FENCE_ALL)
+        self.assertNotEqual((turn.prompt_overflow, turn.alias_overflow), (True, True))
+        self.assertGreaterEqual(turn._fence, _FENCE_NONE)
+        blocked = self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "accept"}, 403)
+        self.assertEqual(blocked["error"], "filtered_decision_blocked")
+        self.app.answer_approval.return_value = {"ok": True}
+        self.assertEqual(
+            self.api("POST", "/api/inbox/" + item["id"] + "/resolve", {"decision": "decline"})["status"],
+            "declined",
+        )
+        self.app.answer_approval.assert_called_once_with("codex", a, "late", "decline")
+
+    def test_normal_prompt_and_alias_fidelity(self):
+        self.room(READER)
+        self.send()
+        call, = self.calls
+        summary = "Update auth module docs and check config keys"
+        options = [{"optionId": "once", "kind": "allow_once", "name": "Run once"}]
+        self.publish(call, "turn.approval_required", request_id="normal", title="Edit",
+                     summary=summary, options=options, node_generation="", turn_seq=call[1]["turn_seq"])
+        item, = self.hub.list_inbox({})["items"]
+        self.assertEqual((item["filtered"], item["title"], item["summary"], item["options"]),
+                         (False, "Edit", summary, options))
+        alias = "project-alpha/feature-1"
+        self.publish(({}, dict(call[1], thread_id=alias)), "thread.updated",
+                     initial_thread_id=call[1]["thread_id"], node_generation="")
+        self.app.answer_approval.return_value = {"ok": True}
+        result = self.api("POST", "/api/inbox/" + item["id"] + "/resolve",
+                          {"decision": "accept", "answer": {"optionId": "once"}})
+        self.assertEqual(result["status"], "accepted")
+        self.app.answer_approval.assert_called_once_with("codex", alias, "normal", {"optionId": "once"})
+
 
 if __name__ == "__main__":
     unittest.main()
