@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ 纯标准库" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="零 Docker 零 Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="全平台支持" /></a>
-  <a href="docs/smoke-checklist.md"><img src="https://img.shields.io/badge/Target-v0.6.1-2563eb" alt="目标版本 v0.6.1" /></a>
+  <a href="CHANGELOG.md#unreleased"><img src="https://img.shields.io/badge/Target-v1.0.0-2563eb" alt="目标版本 v1.0.0，尚未发布" /></a>
 </p>
 
 <p align="center">
@@ -51,43 +51,54 @@
 - **零产品遥测，不依赖 HyperADE 云端：** 本机运行、通过你的 Tailscale 私网配对设备，无统计埋点、无云端中转与留存。
 - **桌面与手机共用一套指挥台：** 跟进多机会话、审阅改动、处理 CLI 提供的审批。高危请求绝不因超时放行。Git 写操作仅向本机桌面的所有者开放。
 - **私有组网与 100 GiB Drop v2：** Tailscale 上 1-RTT Ed25519 + X25519 互认；分块流式互传支持断点续传、原子不覆盖落盘、HTML/图片沙箱预览及 Drop → Commander 媒体交接。
-- **轻量运行时：** Python 3.10+ 纯标准库（`python -S`，0 个必装 pip 包）与 Windows WPF/WebView2 桌面壳。Windows Lite 压缩包体积目标为 `< 2.5 MiB`，不含系统运行时。
+- **轻量运行时：** Python 3.10+ 核心（`dependencies = []`）与 Windows WPF/WebView2 桌面壳。Lite ZIP 体积目标为 `< 2.5 MiB`，不含系统运行时。Lite 可用 `python -S` 运行，零第三方 Python 依赖。Web Push 和 LAN AEAD v2 需可选增强依赖 `hyperade[crypto]`（`cryptography>=42,<45`）。
 
 ### 主流方案客观对照
 
-| 维度 | HyperADE（目标版本 `v0.6.1`） | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
+| 维度 | HyperADE（目标版本 `v1.0.0`） | Orca（`stablyai/orca`） | T3 Code（`pingdotgg/t3code`） | OpenHands（`All-Hands-AI/OpenHands`） |
 | :--- | :--- | :--- | :--- | :--- |
 | **运行时与资源占用** | Python 3.10+ 标准库、Web UI 与可选 WPF/WebView2 桌面壳；零 Electron、零 Docker | Electron 桌面应用（含内置终端 PTY 与浏览器预览） | Electron 桌面应用 + 本地服务与 Web 前端 | Docker 沙箱微服务运行时 + Web GUI（Agent Canvas）及 K8s/云端部署 |
 | **多机协同与移动端** | 对称式 Hub + Node Agent，Tailscale 自动发现 + 6 位码双向配对（Ed25519/X25519 + HMAC-SHA256）+ 手机 PWA（Tailscale / Cloudflare Access） | SSH worktrees 接远端主机 + 原生 iOS/Android 伴侣 App | T3 Connect（Cloudflare 隧道）、LAN、Tailscale HTTPS、SSH + Web/移动客户端 | Web 优先的多机控制面（Docker/K8s/VPC；无独立原生手机伴侣 App） |
 | **Agent 接入方式** | 无侵入复用本地既有 CLI（Codex、Claude Code、`agy-acp`、通用 ACP 预设、Pi RPC、DSH、自定义 ACP），严禁读写 CLI 凭据库 | 包装本地既有 CLI（Claude Code / Codex / Gemini 等）并在隔离 Git worktree 并行运行 | 包装本地既有 CLI，支持会话中途切换代理 | 内置 CodeActAgent + LiteLLM 运行时，亦支持通过 ACP 接入外部 CLI |
 | **遥测与隐私边界** | 严格零遥测、本地优先 ZDR；无统计 SDK 或云端中继 | 收集匿名使用遥测数据 | 默认开启产品遥测（PostHog/Axiom 链路，需通过环境变量 `DO_NOT_TRACK=1` 关闭） | 支持自托管与企业 VPC，提供 OpenTelemetry 导出 |
 | **跨设备大文件传输** | 内置 **Drop v2** 私网分块流式传输（最高 `100 GiB`、断点续传、原子落盘、沙箱预览、Commander 交接） | 依托本地目录与 SSH worktree，无独立大文件流式传输引擎 | 文件停留在宿主机，无独立大文件流式传输协议 | 文件在 Docker 沙箱容器或挂载目录内读写 |
-| **分发与开源许可** | 项目源码 MIT，Windows/macOS/Linux 的 `-commercial` 构建排除非商用立绘并保留第三方声明 | MIT 开源 + 商业企业版 | MIT 开源 | MIT 核心 + 商业云/企业版 |
+| **分发与开源许可** | 项目源码 MIT，`-commercial` 构建排除非商用立绘并保留第三方声明 | MIT 开源 + 商业企业版 | MIT 开源 | MIT 核心 + 商业云/企业版 |
 
 ## 零遥测与本地优先 ZDR
 
 - **不做产品分析，不集成遥测 SDK。** Hub、Node Agent 和 WebView2 桌面壳不主动回传数据，也不在后台跟踪使用情况。
-- **通过受支持的 CLI 接口操作，不碰宿主凭据和私有存储。** HyperADE 调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），严格禁止读写 `~/.claude.json`、`~/.codex/auth.json` 和 `state_*.sqlite*`。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory) 也会拦截敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
-- **仅有三项只读例外。** [`scripts/audit_compliance.py`](scripts/audit_compliance.py) 的 `ZI_LEGACY_READONLY_HOME` 白名单允许用 `.claude/local` 发现 CLI（可用 `cli_path` 跳过）、用 `.claude/projects` 读取会话投影（可用 `projects_dir=` 改路径）、用 `.codex/.codex-global-state.json` 读取工作区信息（可用 `CODEX_HOME` 或 `codex_home=` 指定其他目录）。这些例外不允许写入，也不允许访问上面列出的禁用文件。
+- **通过受支持的 CLI 接口操作，不碰宿主凭据和私有存储。** HyperADE 调用本地 CLI（`codex`、`claude`、ACP、Pi RPC、`dsh`），不改第三方 CLI 配置，不读写其凭据或私有状态数据库。[产物沙箱](docs/architecture.md#artifact-sandbox-grant-a-file-never-a-directory)也会拦截敏感路径，包括 `state_5.sqlite*`、`.env` 与 `.env.*`、`.key`/`.pem`/`.pfx` 文件、`.ssh` 和 `nodes.json`。
+- **仅有三项只读例外。** [合规白名单](scripts/audit_compliance.py)允许发现 Claude Code（可用 `cli_path` 跳过）、读取其会话投影（`projects_dir=`）及读取 Codex 工作区投影（`CODEX_HOME` 或 `codex_home=`）。这些例外不允许写入或访问凭据。
 - **不经 HyperADE 云中转，不在云端留存。** Hub 默认绑定 `127.0.0.1:18089`。已配对设备经你的 Tailscale 私网通信，使用 1-RTT Ed25519 + X25519 握手和分方向 HMAC-SHA256 验签。Drop v2 在设备间流式传输，不经云存储。配对密钥、配置和收件留在你自己的设备上（默认归 `--data-dir` 管理）。Hub 将任务、快捷剪贴和有界 SSE 回放保存在[本机 state.db](packages/state-store/README.md)。
-- **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成不在此承诺范围内。
+- **CLI 和模型服务由你选择。** HyperADE 不收集、不留存、不上传产品遥测。模型请求由本地 CLI 直接发往你选的模型服务商，受你自己的账号和服务商的 ZDR 策略约束。主动配置的外部集成另计：BYO STT 将音频发往你指定的服务，Web Push 经浏览器的推送服务送达。
 
-## v0.6.1 能力矩阵
+## v0.6.1 → v1.0.0 能力矩阵
 
-表中 v0.6.0 是已合入的能力，v0.6.1 是本次发布目标，不表示最新下载包已包含这些功能或已通过[真机烟雾检查](docs/smoke-checklist.md)。
+下表从 v0.6.0 基础能力列起，版本号表示开发里程碑，不代表已发布标签。标为**待集成**的功能超出 SQLite v13 基线，使用前请核对所用构建。[v1.0.0 仍待最终审批发布](CHANGELOG.md#unreleased)。
 
 | 版本 | 工作流 | 能力与边界 |
 | --- | --- | --- |
 | v0.6.0 | Commander 与可写 Git Diff | 搜索会话、导出脱敏 Markdown/HTML、查看检查点、使用隔离工作树。暂存、取消暂存、丢弃与撤销、提交、合并、推送和创建 PR 仅限本机桌面主回环入口，手机和隧道不可写。 |
 | v0.6.0 | Handoff 交接、分屏与赛马 | 预览脱敏的任务和可选补丁，再交给另一个 Agent。`patch_sha256` 用于完整性校验，不证明发送者身份。桌面支持 2–3 栏分屏；主动发起赛马（Fan-out）时，2–3 个目标在独立工作树执行同一提示，各自消耗额度。 |
-| v0.6.0 | [扩展系统 v1.2](docs/extension-agent-guide.md) | 6 类 UI 槽位、配置、热重载和上下文提供器。[5 个示范模块](modules/README.md)按需安装，例如 `hyperade ext install local-rag`。核对扫描结果并信任目录哈希，启用后用 `@rag` 引用上下文。 |
+| v0.6.0 | [扩展系统 v1.2](docs/extension-agent-guide.md) | 6 类 UI 槽位、配置、热重载和上下文提供器。[可选模块](modules/README.md)按需安装，例如 `hyperade ext install local-rag`。核对扫描结果并信任目录哈希，启用后用 `@rag` 引用上下文。 |
 | v0.6.0 | SSH 与临时算力 | 通过 OpenSSH 连接已核对主机密钥、具备 Python 3.10+ 的远端，或邀请 Colab / RunPod 工作节点。Quick Tunnel 可选，执行命令需显式开启。 |
 | v0.6.0 | [内置 MCP Server](packages/mcp-server/README.md) | `hyperade mcp` 默认使用 stdio，也可启用需认证的回环 HTTP。支持列出节点与任务、准备或应用 Handoff、发送 Drop 和请求审批；默认不开启派生工作进程。 |
 | v0.6.0 | 双向 Drop v2 | 上传可断点续传，共享发件箱支持限时下载。`64 KiB` 指 Drop 引擎读写缓冲，**不代表 Hub 全链路内存上限**。 |
-| v0.6.1 | 统一「等你决定」收件箱 | 在一处处理适配器审批、提问与外部 MCP 请求。被过滤的敏感项不可批准或回答。MCP 断连后取消待决请求，重启不复活。 |
+| v0.6.1 | 统一「等你决定」收件箱 | 在一处处理适配器审批、提问与外部 MCP 审批请求。被过滤的敏感项不可批准或回答。MCP 断连后取消待决请求，重启不复活。 |
 | v0.6.1 | 单聊 Second Look | 请另一位 Agent 复核最新一条已完成回复，可附带差异。跨节点或目标跳过权限检查需确认，差异中疑似含敏感内容时还要单独确认。只读保障见下表。 |
-| v0.6.1 | 任务三段摘要与 `made` 产出物白名单 | 只列出明确登记的本机产出物，每个任务最多 12 条、每项最多 2 MiB；下载时复核 SHA-256。 |
+| v0.6.1 | 任务三段摘要与 `made` 产出物白名单 | 摘要分列进展、卡住的任务和待决事项。本机 `made` 接口只列出明确登记的产出物，每个任务最多 12 条、每项最多 2 MiB；下载时复核 SHA-256。 |
 | v0.6.1 | 环境诊断与 SSH/WSL 加固 | CLI 探测区分未找到程序、超时、非零退出等原因。Windows 防火墙探测免提权、只读，不代表端口一定可达。SSH 固定远端解释器并限制 `.pyz` 回滚；WSL 仅列出运行中的发行版，不冷启动已停止的虚拟机。 |
+| v0.7.0 | Commander 输入 | `CommanderView` 已内置拖拽上传和图片粘贴。用 `@file` 补全工作区路径，用 `/review` 等斜杠模板展开提示词，也可接入自选语音转写服务（BYO STT）。 |
+| v0.7.0 | PWA 与本机终端 | 安装 `hyperade[crypto]` 后，可在安全上下文中授权浏览器订阅 RFC 8291 Web Push。Windows ConPTY / POSIX PTY 终端按需加载，仅限本机桌面主回环入口的所有者，手机和隧道不可用。 |
+| v0.7.0 | 桌面入口与模块 | Windows 提供 Full / Lite 安装器；macOS 与 Linux 通过桌面快捷方式打开浏览器。原有 5 个可选模块之外增加 `quota-panel`、`bot-bridge`。 |
+| v0.8.0 | 多 Agent 任务室 | 独立账本记录席位、任务、消息和实时输出。权限检查与轮次上限约束无人干预时的执行。 |
+| v0.8.0 · 待集成 | 任务室协作 | 每个席位使用独立的 `git worktree`。`divide` 分工实现与复核，`independent` 独立盲答后合成。[Room MCP](docs/architecture.md#room-mcp) 的 5 个 stdio 工具支持轻量互问和任务回写，限制提问次数并检测多跳循环等待。 |
+| v0.8.0 · 待集成 | 自动化 | 支持定时 `interval` ≥ 60s 和 `custom_v2` / `github` Webhook，使用 HMAC-SHA256 验签。仅显式开启后才脱敏注入本机工作区的 `SOUL.md` / `MEMORY.md`（合计最多 16 KiB）。不自动推送或合并。 |
+| v0.9.0 · 待集成 | SVG 地图与 Chronicle 脉络 | 地图显示席位互动；Chronicle 将已加载的里程碑按 5 分钟（5m）分组，结束超过 30 分钟（30m）的组默认折叠。 |
+| v0.9.0 · 待集成 | 11 个官方可选模块 | 加入 `design-picker`、`issue-tracker`、`cloud-vm-recipes`、`model-gateway` 后共 11 个，均按需安装、默认关闭。 |
+| v0.9.0 · 待集成 | LAN AEAD v2 | 两端启用 `hyperade[crypto]` 后，以 RFC 8439 ChaCha20-Poly1305 加密 Mesh 请求和响应的消息体。LAN 连接禁止静默降级到 v1。 |
+
+**混部升级：启用 `hyperade[crypto]` 时请先升级 Node，再升级 Hub。** 旧节点对 `/handshake/v2` 的错误响应若不是 `404` 或 `405`，可能阻塞握手。即便收到这两种状态，也仅在传输受保护且未强制加密时允许回退。详见 [Mesh 协商规则](docs/architecture.md#aead-v2-message-body-encryption)。
 
 **一键极简模式：** 标准版顶栏的 EN/ZH 开关旁可将立绘切换为几何纹章。此操作只改变显示，不会从安装包移除立绘。
 
@@ -105,7 +116,7 @@ flowchart LR
 
 ## 30 秒快速上手
 
-官方预构建产物内置 `web-dist/`——**无需安装 Node.js，也无需 `pip install`**。追加 `--commercial`（macOS/Linux）或 `-Commercial`（Windows）获取排除非商用立绘、保留第三方声明的构建。一键安装脚本会在解包前自动按 `SHA256SUMS.txt` 校验下载的文件；手动下载时，请计算文件的 SHA-256 并对照清单中的同名条目（见[校验说明](docs/packaging.md#check-the-download-before-extracting-or-running-it)）。
+官方预构建产物内置 `web-dist/`——**运行核心无需安装 Node.js，也无需 `pip install`**。追加 `--commercial`（macOS/Linux）或 `-Commercial`（Windows）获取排除非商用立绘、保留第三方声明的构建。一键安装脚本会在解包前自动按 `SHA256SUMS.txt` 校验下载的文件；手动下载时，请计算文件的 SHA-256 并对照清单中的同名条目（见[校验说明](docs/packaging.md#check-the-download-before-extracting-or-running-it)）。
 
 ### 方式一：macOS / Linux 一键便携安装（免 Node.js）
 
@@ -123,6 +134,8 @@ installer=$(curl -fsSL https://raw.githubusercontent.com/M47E1/HyperADE/main/scr
 ```
 
 *支持参数：`--standard`、`--commercial`、`--version <tag>`。*
+
+有 Python 3.10+ 即可用 `hyperade desktop install` 创建 Linux 菜单入口或 macOS `.command` 脚本。`hyperade up --app` 优先使用应用窗口，不可用时回退到浏览器。[用户服务可选](docs/packaging.md#desktop-entry-and-optional-user-service)。macOS / Linux 原生壳与第 3–6 种界面语言暂缓至后续版本；目前界面支持英语和简体中文。
 
 ### 方式二：Windows 一键安装或手动下载
 
@@ -165,7 +178,7 @@ python3 scripts/hyperade.py up --open
 ### 方式四：可选，让 AI Agent 帮你配置
 
 <details>
-<summary>复制提示词给 Codex、Claude Code 或 Antigravity</summary>
+<summary>复制提示词给 Codex、Claude Code 或 AGY ACP</summary>
 
 ```text
 我在 HyperADE 源码仓库里。请运行 python3 scripts/hyperade.py doctor
@@ -215,7 +228,7 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 
 | 验证层级 | 适配器 |
 | --- | --- |
-| 已做真实 CLI 联调 | Codex（`codex`）、Claude Code（`claude-code`）、Antigravity（`agy-acp`） |
+| 已做真实 CLI 联调 | Codex（`codex`）、Claude Code（`claude-code`）、AGY ACP（`agy-acp`） |
 | 仅做协议和契约验证 | OpenCode（`opencode`）、Gemini CLI（`gemini-cli`）、Pi RPC（`pi-rpc`）、DeepSeek Harness（`dsh`） |
 | 实验性 ACP 预设 | Kimi Code（`kimi-code`）、Qwen Code（`qwen-code`）、Goose（`goose`）、Augment Code（`auggie`）、Cline（`cline`）、GitHub Copilot（`copilot`） |
 
@@ -226,22 +239,13 @@ python3 scripts/hyperade.py --build-ui up --open，必要时使用脚本绝对�
 | `enforced` | 目标适配器明确强制只读，且未启用跳过权限检查。 |
 | `prompt_only` | 仅通过提示词要求复核、不修改，目标仍可能写文件。内置适配器未明确报告强制只读时，按这一档处理。 |
 
-**欢迎社区提交适配器实测 PR：** 请在临时工作区使用真实 CLI，注明适配器 ID、系统、CLI 与 HyperADE 版本，提供探测、发起一轮、恢复会话、停止和审批的复现步骤及脱敏结果。不支持和未测试的动作请分别标注。需要时附回归用例，不要上传凭据、私有路径或原始会话记录。
+**欢迎[提交适配器实测 Issue](https://github.com/M47E1/HyperADE/issues/new?template=adapter-live-test.yml)**，也可用 PR 补充回归用例。请在临时工作区使用真实 CLI，注明适配器 ID、系统、Python、CLI 和 HyperADE 版本及连接方式，提供探测、发起一轮、恢复会话、停止和审批的复现步骤及脱敏结果。不支持和未测的动作请分别标注，勿上传凭据、私有路径或原始会话记录。
 
 [适配器指南](docs/adapter-guide.md)介绍预设和自定义配置。HyperADE 面向**个人或受信任的单一操作者**，不面向公网直开或多租户托管。各代理沿用自身权限策略；能读取桌面端历史，不等于能接管桌面端正在运行的那一轮。演示模式只是模拟，不代表适配器联调结果。
 
 ## 验证与实测数据
 
-候选构建需按 [v0.6.1 真机烟雾清单](docs/smoke-checklist.md)逐项验证。Web UI 的 60 KiB gzip 预算在 v1.0.0 前仅告警。下表是历史结果，不是 v0.6.1 实测值。
-
-| 维度 | 结果 | 基线 |
-| --- | --- | --- |
-| 后端验证 | **19 套纯标准库测试**（`python -S`）；Python 3.10+ 运行时 **0 个必装 pip 包** | 历史数据（`01f76bc`） |
-| Web UI 单测 | **77/77 通过** | 历史数据（`01f76bc`） |
-| Web UI 体积（gzip） | 入口 JS + CSS **41.55 KiB** · 默认路由 **52.79 KiB** · 手机拓扑 **58.79 KiB** · 桌面云状 **58.46 KiB** | 历史数据（`01f76bc`） |
-| 组网控制面握手 | Ed25519 + X25519 **1-RTT** 前向保密握手 **13.56 ms** | 历史数据（`184a09c`） |
-| 组网数据面验签 | 标准库 HMAC-SHA256 **15.5 µs/次**，是微基准，不是端到端耗时 | 历史数据（`184a09c`） |
-| Drop v2 大文件互传 | 本地 64 MiB 流式测试 **2,409 MiB/s** | 历史数据（`184a09c`） |
+候选构建需按 [v0.6.1 真机烟雾清单](docs/smoke-checklist.md)逐项验证，该清单不覆盖 v1.0.0 的全部范围。Web UI 首屏 gzip 预算在 v1.0.0 前仅告警。历史测试与体积记录（`01f76bc`）及 Mesh / Drop 微基准（`184a09c`）不是本次候选构建的实测值。如需新数据，请在包含该脚本的构建中运行 `scripts/bench_baseline.py` 实测，并记录提交和环境。
 
 ## 开源许可与可选立绘说明
 

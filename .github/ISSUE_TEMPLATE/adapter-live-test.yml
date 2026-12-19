@@ -1,0 +1,92 @@
+name: "Adapter live test / 适配器实测"
+description: "Report a real CLI run in a disposable workspace / 在临时工作区记录真实 CLI 联调结果。"
+title: "[Adapter live test] "
+labels: ["adapter-live-test"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use a real CLI and a disposable repository. Demo sessions and mock responses are not live tests.
+        请用真实 CLI 和临时仓库测试，不要用演示或模拟结果代替实测。此报告将公开，请先脱敏。
+  - type: dropdown
+    id: adapter
+    attributes:
+      label: "Adapter / 适配器"
+      options:
+        - Claude Code
+        - Codex
+        - ACP
+        - AGY ACP
+        - DSH
+        - Pi RPC
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: "Operating system / 操作系统"
+      description: "Include version and architecture for both Hub and Node if different / 若两端不同，请分别写明版本与架构。"
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: "Python version / Python 版本"
+      description: "Report the runtime used by HyperADE, or mark it as bundled if unknown / 内置版本不详时请注明。"
+    validations:
+      required: true
+  - type: input
+    id: hyperade
+    attributes:
+      label: "HyperADE version or commit / HyperADE 版本或提交"
+      description: "List both versions if testing a mixed deployment / 混部时请分别注明 Hub 和 Node 版本。"
+    validations:
+      required: true
+  - type: input
+    id: cli
+    attributes:
+      label: "CLI name and version / CLI 名称与版本"
+      description: "For ACP or Other, include the adapter ID or preset / ACP 或其他适配器请注明 ID 或预设。"
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: "Connection / 连接方式"
+      options:
+        - Local
+        - SSH
+        - WSL
+        - Mesh
+        - Reverse Tunnel
+    validations:
+      required: true
+  - type: checkboxes
+    id: coverage
+    attributes:
+      label: "Checks attempted / 测试清单"
+      description: "Check what you tried, even if it failed. Record outcomes below / 勾选已尝试的项目，不代表通过。"
+      options:
+        - label: "Installation detection / 安装检测"
+        - label: "Session creation and streaming reply / 创建会话与流式回复"
+        - label: "Approvals and cancellation / 审批与取消"
+        - label: "Workspace Diff and Git worktree / 工作区差异与工作树"
+        - label: "Room seat collaboration, if applicable / 任务室席位协作（如适用）"
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: "Steps to reproduce and results / 复现步骤与结果"
+      description: "Give minimal steps and expected vs. actual results. Distinguish failed, unsupported and untested actions / 逐项写明预期与实际结果，区分失败、不支持、未测。"
+      placeholder: |
+        1. Setup and connection / 准备与连接
+        2. Actions, including resume and stop if supported / 操作（如支持，含恢复和停止）
+        3. Expected vs. observed per check / 各项预期与实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Redacted logs (optional) / 脱敏日志（可选）"
+      description: "Before pasting, remove tokens, keys, cookies, local usernames and paths. Never post raw transcripts. 粘贴前移除 token、密钥、Cookie、本地用户名和路径，不要上传原始对话。"
+      render: text
