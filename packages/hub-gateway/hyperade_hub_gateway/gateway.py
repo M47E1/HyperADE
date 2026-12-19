@@ -358,6 +358,7 @@ class Gateway(SetupOnboarding):
         self._instance_lock = instance_lock(data / INSTANCE_LOCK)
         try:
             with self._hold_instance():
+                self._instance_lock.verify_dir(self.data)
                 self._start(notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s,
                             room_dispatch)
         except BaseException:
@@ -436,15 +437,56 @@ class Gateway(SetupOnboarding):
             self.close()
             raise
 
+    def _verify_store(self, store):
+        lock = self._instance_lock
+        lock.verify_dir(self.data)
+        # Check SQLite's actual main filename as well as the StateStore path.
+        # An lstat relative to the locked fd is independent of the directory name.
+        with store.transaction() as db:
+            main = next(row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main")
+        try:
+            info = lock.file_stat("state.db")
+            opened = os.lstat(main)
+            reported = store.path.lstat()
+        except OSError as exc:
+            raise PermissionError("Cannot verify Hub database") from exc
+        if not all(os.path.samestat(info, item) for item in (opened, reported, self._store_identity)):
+            raise PermissionError("Hub database changed during startup")
+        lock.verify_dir(self.data)
+
+    def _verify_instance(self, store=None):
+        if store is None:
+            store = self.store
+        if store is None:
+            self._instance_lock.verify_dir(self.data)
+            return
+        try:
+            self._verify_store(store)
+        except BaseException:
+            if self.store is store:
+                self.store = None
+            store.close()
+            raise
+
     def _real(self):
         # Both initial startup and the entire mode transition hold an instance reference.
         with self._setup_lock, self.lock:
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
+        self._verify_instance()
         self._load_setup()
         fresh = self.store is None
+        lock = self._instance_lock
         if fresh:
-            self.store = StateStore(self.data)
+            lock.verify_dir(self.data)
+            self._store_identity = lock.file_stat("state.db", reserve=True)
+            directory = lock.anchored_dir()
+            lock.verify_dir(self.data)
+            store = StateStore(directory)
+            self._verify_instance(store)
+            self.store = store
+        else:
+            self._verify_instance()
         if self.closed.is_set():
             raise AdapterError(503, "hub_closing", "Hub is shutting down")
         try:
@@ -475,7 +517,15 @@ class Gateway(SetupOnboarding):
             self.notify_store.bind_store(self.store)
         inbox_service.discard_decision_handlers(self, cancelled_room)
         if self.local is None:
-            self.local = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
+            node = create_local_node(self.data, custom_acp=self._setup["custom_acp"])
+            # A timed close may already have passed the local-node cleanup point.
+            with self._mode_cv:
+                closing = self._closing or self.closed.is_set()
+                if not closing:
+                    self.local = node
+            if closing:
+                node.close()
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if isinstance(self.local, EmbeddedNode):
             self.local.app.set_mesh_callbacks(on_mutual_pair=self.on_mutual_pair, on_peer_revoked=self.on_peer_revoked,
                                               on_pair_confirmed=self.on_pair_confirmed,

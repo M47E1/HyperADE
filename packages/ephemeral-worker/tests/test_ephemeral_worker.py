@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,74 @@ class WorkerTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join(timeout=2)
+
+    def test_signal_interrupts_tcp_connect_for_poll_and_reply(self):
+        for op in ("poll", "reply"):
+            worker = self.worker()
+            worker.sid, worker.key = "a" * 32, bytes(32)
+            worker.drop = drop = MagicMock()
+            interrupted = Event()
+            sock = MagicMock()
+            sock.shutdown.side_effect = lambda *_: interrupted.set()
+            address = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 10000))
+
+            def stall(*_):
+                worker._on_signal(w.signal.SIGTERM, None)
+                if not interrupted.wait(4):
+                    raise TimeoutError()
+                raise ConnectionAbortedError()
+
+            sock.connect.side_effect = stall
+            if op == "reply":
+                worker.poll_once = MagicMock(return_value={"task": {}})
+                worker.task = MagicMock(return_value={"status": 200})
+            with (self.subTest(op=op), patch.object(worker, "telemetry", return_value={}),
+                  patch.object(socket, "getaddrinfo", side_effect=([address], [])),
+                  patch.object(socket, "socket", return_value=sock)):
+                start = time.monotonic()
+                worker.run()
+                self.assertLess(time.monotonic() - start, 1.5)
+                sock.shutdown.assert_called_once_with(socket.SHUT_RDWR)
+                self.assertTrue(sock.close.called)
+                self.assertTrue(worker.stopping.is_set())
+                self.assertIsNone(worker.sid)
+                drop.close.assert_called_once()
+
+    def test_signal_interrupts_real_tls_handshake_before_worker_authentication(self):
+        worker = self.worker()
+        worker.drop = drop = MagicMock()
+        hello, stopped = Event(), Event()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            worker.endpoint = w.urlsplit(f"https://127.0.0.1:{listener.getsockname()[1]}")
+
+            def stall_tls():
+                with listener.accept()[0] as peer:
+                    peer.settimeout(4)
+                    if peer.recv(1) == b"\x16":  # TLS handshake record; deliberately no ServerHello.
+                        hello.set()
+                        worker._on_signal(w.signal.SIGINT, None)
+                        try:
+                            while peer.recv(4096):
+                                pass
+                        except ConnectionResetError:
+                            pass
+                        stopped.set()
+
+            thread = Thread(target=stall_tls, daemon=True)
+            thread.start()
+            start = time.monotonic()
+            worker.run()
+            self.assertTrue(hello.is_set())
+            self.assertTrue(stopped.wait(1))
+            self.assertLess(time.monotonic() - start, 2)
+            thread.join(timeout=1)
+        self.assertFalse(worker._connecting)
+        self.assertTrue(worker.stopping.is_set())
+        self.assertIsNone(worker.sid)
+        drop.close.assert_called_once()
 
     def test_missing_gpu_probe_is_safe(self):
         with patch.object(w.subprocess, "run", side_effect=FileNotFoundError) as run:

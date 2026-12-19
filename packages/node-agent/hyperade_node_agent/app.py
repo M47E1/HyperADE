@@ -282,8 +282,10 @@ class NodeApp(AgentManagement):
             allowed_roots = (self.data_dir / "artifacts",)
         allowed_roots = (allowed_roots,) if isinstance(allowed_roots, (str, os.PathLike)) else tuple(allowed_roots)
         ext_dirs = tuple(ext_dirs or ())
-        for root in (*allowed_roots, *ext_dirs):
+        for root in allowed_roots:
             startup_path(root)
+        for root in ext_dirs:
+            startup_path(root, extension_root=True)
         self._media = self.data_dir / "media"
         for directory in (self.data_dir, self._media):
             ensure_state_dir(directory)

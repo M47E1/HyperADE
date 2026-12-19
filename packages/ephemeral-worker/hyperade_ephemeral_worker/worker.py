@@ -18,8 +18,8 @@ import subprocess
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack
+from concurrent.futures import Future
+from contextlib import ExitStack, closing
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -1050,34 +1050,79 @@ class Worker:
 
     def _http(self, method, path, raw, headers, *, timeout, limit):
         factory = http.client.HTTPSConnection if self.endpoint.scheme == "https" else http.client.HTTPConnection
-        conn = factory(self.endpoint.hostname, self.endpoint.port, timeout=timeout)
         deadline = time.monotonic() + timeout
+        cancelled = threading.Event()
+        result = Future()
+        active = None
 
-        def receive():
-            with conn.getresponse() as response:
-                if response.status != 200:
-                    raise TunnelRejected(response.status)
-                return _object(_bounded(response, limit, deadline))
+        def check_cancelled():
+            if cancelled.is_set():
+                raise InterruptedError("Worker request cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Worker request timed out")
+            return remaining
 
-        try:
-            conn.request(method, self.endpoint.path.rstrip("/") + path, raw, headers)
-            if path != API + "poll":
-                return receive()
-            # A stalled tunnel need not return even the first header. Keep the main
-            # thread responsive without shortening the budget for a large task body.
-            sock = conn.sock  # getresponse() can detach it on Connection: close.
-            with ThreadPoolExecutor(max_workers=1) as reader:
-                pending = reader.submit(receive)
-                while not wait((pending,), timeout=0.1).done:
-                    if self._stopped():
-                        try:
-                            sock.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass  # The response may have just closed the socket.
-                        break
-                return pending.result()
-        finally:
-            conn.close()
+        def dial(address, timeout, source_address):
+            # HTTPConnection's per-connection socket factory. Publish the socket
+            # before connect, and retain a duplicate through TLS and response detach.
+            nonlocal active
+            error = OSError("No endpoint address")
+            for family, kind, proto, _, target in socket.getaddrinfo(*address, type=socket.SOCK_STREAM):
+                check_cancelled()
+                try:
+                    active = socket.socket(family, kind, proto)
+                    active.settimeout(check_cancelled())
+                    active.connect(target)
+                    active.settimeout(check_cancelled())
+                    return active.dup()
+                except OSError as exc:
+                    error = exc
+                    if active is not None:
+                        active.close()
+            raise error
+
+        def exchange():
+            try:
+                with closing(factory(self.endpoint.hostname, self.endpoint.port, timeout=timeout)) as conn:
+                    conn._create_connection = dial
+                    conn.connect()
+                    conn.auto_open = 0
+                    check_cancelled()
+                    conn.request(method, self.endpoint.path.rstrip("/") + path, raw, headers)
+                    with conn.getresponse() as response:
+                        if response.status != 200:
+                            raise TunnelRejected(response.status)
+                        body = _object(_bounded(response, limit, deadline))
+                result.set_result(body)
+            except BaseException as exc:
+                result.set_exception(exc)
+            finally:
+                if active is not None:
+                    active.close()
+
+        # DNS may block before there is any socket to interrupt. Never join an
+        # uncancellable resolver indefinitely or let it send a late request.
+        thread = threading.Thread(target=exchange, daemon=True)
+        thread.start()
+        while thread.is_alive():
+            stopping = path != API + "disconnect" and self._stopped()
+            remaining = deadline - time.monotonic()
+            if stopping or remaining <= 0:
+                cancelled.set()
+                sock = active
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    sock.close()
+                thread.join(0.1)
+                if stopping:
+                    raise InterruptedError("Worker request cancelled")
+                raise TimeoutError("Worker request timed out")
+            thread.join(min(0.1, remaining))
+        return result.result()
 
     def _post(self, op, data, *, signed=True, timeout=6, limit=65536):
         path = API + op
@@ -1381,7 +1426,11 @@ class Worker:
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     previous[sig] = signal.signal(sig, self._on_signal)
             if not self.sid and not self._stopped():
-                self.connect()
+                try:
+                    self.connect()
+                except InterruptedError:
+                    if not self._stopped():
+                        raise
             last_probe, telemetry = float("-inf"), None
             while not self._stopped():
                 try:

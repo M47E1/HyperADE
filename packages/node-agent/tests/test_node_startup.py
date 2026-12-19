@@ -15,6 +15,27 @@ from hyperade_node_agent import NodeApp, __main__ as cli
 
 
 class NodeStartupTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 startup preflight")
+    def test_short_agent_alias_in_drop_root_precedes_node_state_creation(self):
+        from hyperade_loopback_auth import _windows
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            alias = root / "AGENT~1"
+            alias.mkdir()
+            original = _windows._long_child
+
+            def expand(handle, child):
+                actual = original(handle, child)
+                return actual.with_name("." + "codex") if child == alias else actual
+
+            with (patch.object(_windows, "_long_child", side_effect=expand),
+                  patch("hyperade_node_agent.app.ensure_state_dir") as mkdir,
+                  self.assertRaisesRegex(PermissionError, "Protected startup")):
+                NodeApp(data_dir=root / "node", drop_dir=alias / "drop")
+            mkdir.assert_not_called()
+            self.assertFalse((alias / "drop").exists())
+
     def test_node_rejects_protected_locations_before_creating_state_or_reading_identity(self):
         with (TemporaryDirectory() as temp, patch("hyperade_node_agent.app.ensure_state_dir") as mkdir,
               patch("hyperade_node_agent.app._node_seed") as seed):

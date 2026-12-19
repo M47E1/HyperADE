@@ -72,11 +72,12 @@ def _check_startup(conn, authority, token, demo, settings):
     _pinned(conn, sock, fd)
     epoch = health.get("mode_epoch") if isinstance(health, dict) else None
     if type(epoch) is int and epoch >= 0 and health.get("demo_mode") is demo:
-        expected = startup_id(token, **settings, demo=demo, mode_epoch=epoch)
+        expected = startup_id(token, **settings, demo=demo, mode_epoch=epoch,
+                              address=(conn.host, conn.port), loopback_only=True)
         if accepts(expected, health.get("startup")):
             return expected
-    raise _HubModeMismatch("Cannot reuse the existing Hub: data directory or configuration mismatch. "
-                           "Check --data-dir, --config, --web-dist, --ext-dir and --demo.")
+    raise _HubModeMismatch("Cannot reuse the existing Hub: listener, data directory or configuration mismatch. "
+                           "Check --listen, --data-dir, --config, --web-dist, --ext-dir and --demo.")
 
 
 def mint_loopback_ticket(host, port, token, *, timeout=2.0, expected_demo=None, expected_startup=None) -> str:

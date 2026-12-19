@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import sys
@@ -8,7 +9,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from hyperade_loopback_auth import fs
+from hyperade_loopback_auth import create, current, fs
 
 
 class ReservedNames(unittest.TestCase):
@@ -35,6 +36,90 @@ class ReservedNames(unittest.TestCase):
 
 
 class StateDirectory(unittest.TestCase):
+    def test_unsupported_directory_flock_never_falls_back_to_marker(self):
+        released = []
+
+        @contextmanager
+        def parent(*args, **kwargs):
+            try:
+                yield 42
+            finally:
+                released.append(42)
+
+        posix = SimpleNamespace(name="posix", open=Mock(), fstat=lambda _: SimpleNamespace(st_dev=3, st_ino=5))
+        for code in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+            api = SimpleNamespace(flock=Mock(side_effect=OSError(code, "unsupported")), LOCK_EX=2, LOCK_NB=4)
+            with (self.subTest(error=code), patch.dict(sys.modules, fcntl=api),
+                  patch.object(fs, "_posix_parent", parent), patch.object(fs, "Path", PurePosixPath),
+                  patch.object(fs, "os", posix), self.assertRaisesRegex(PermissionError, "directory flock")):
+                fs.instance_lock("/state/.hub.lock")
+            api.flock.assert_called_once_with(42, 6)
+            posix.open.assert_not_called()
+            self.assertEqual(released, [42])
+            released.clear()
+
+    def test_shared_credential_entrypoints_refuse_protected_parents(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for agent in ("CODEX", "claude"):
+                protected = Path(temp).resolve() / ("." + agent)
+                with patch.dict(os.environ, LOCALAPPDATA=str(protected), XDG_STATE_HOME=str(protected)):
+                    for operation in (create, current):
+                        with self.assertRaisesRegex(PermissionError, "Protected startup"):
+                            operation()
+                    with self.assertRaisesRegex(PermissionError, "Protected startup"):
+                        fs.ensure_state_dir(fs.default_token_path().parent)
+                self.assertFalse(protected.exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows normalized handle names")
+    def test_short_agent_alias_denied_before_mkdir_lock_and_credential_io(self):
+        from hyperade_loopback_auth import _windows
+
+        with tempfile.TemporaryDirectory() as temp:
+            alias = Path(temp).resolve() / "AGENT~1"
+            alias.mkdir()
+            original = _windows._long_child
+
+            def expand(handle, child):
+                actual = original(handle, child)
+                return actual.with_name("." + "codex") if child == alias else actual
+
+            with (patch.object(_windows, "_long_child", side_effect=expand),
+                  patch.object(_windows, "_mkdir_private") as mkdir,
+                  patch.object(_windows, "_open", wraps=_windows._open) as opened,
+                  patch.dict(os.environ, LOCALAPPDATA=str(alias))):
+                for operation, args in ((fs.ensure_state_dir, (alias / "new",)),
+                                        (fs.instance_lock, (alias / ".hub.lock",)),
+                                        (create, ()), (current, ()), (create, (alias / "explicit",))):
+                    with self.subTest(operation=operation), self.assertRaisesRegex(PermissionError, "Protected"):
+                        operation(*args)
+                mkdir.assert_not_called()
+                self.assertFalse(any(alias in call.args[0].parents for call in opened.call_args_list))
+                self.assertEqual(list(alias.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows short directory names")
+    def test_native_short_name_enforces_long_component_policy_and_allows_safe_alias(self):
+        import ctypes as c
+
+        with tempfile.TemporaryDirectory() as temp:
+            long = Path(temp).resolve() / "HyperADE long alias fixture"
+            long.mkdir()
+            buf = c.create_unicode_buffer(32768)
+            size = c.windll.kernel32.GetShortPathNameW(str(long), buf, len(buf))
+            if not 0 < size < len(buf) or Path(buf.value).name == long.name:
+                self.skipTest("8.3 name creation disabled on this volume")
+            short = Path(buf.value)
+            with patch.object(fs, "_PROTECTED", fs._PROTECTED | {long.name.casefold()}):
+                with self.assertRaisesRegex(PermissionError, "Protected startup"):
+                    fs.ensure_state_dir(short / "child")
+                with self.assertRaisesRegex(PermissionError, "Protected startup"):
+                    fs.instance_lock(short / ".hub.lock")
+                self.assertEqual(list(long.iterdir()), [])
+            with fs.instance_lock(short / ".hub.lock") as lock:
+                lock.verify_dir(short)
+            path = short / "private"
+            fs.write_private(path, b"test")
+            self.assertEqual(fs.read_private(path, max_bytes=8), b"test")
+
     @unittest.skipUnless(os.name == "nt", "Windows protected DACL")
     def test_new_parents_are_private_and_existing_parents_untouched(self):
         from hyperade_loopback_auth import _windows

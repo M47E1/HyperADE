@@ -213,13 +213,18 @@ class Directory(ExitStack):
                 _, actual = _win_verify(handle, path, single=True, expand=True)
                 if actual.name.casefold() != name.casefold():
                     raise _unsafe()
-                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
             except BaseException:
                 _close(handle)
                 raise
         else:
             fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=self.fd)
-        with os.fdopen(fd, "rb", buffering=0) as stream:
+        try:
+            stream = os.fdopen(fd, "rb", buffering=0)
+        except BaseException:
+            os.close(fd)  # The CRT owns the HANDLE after open_osfhandle succeeds.
+            raise
+        with stream:
             info = os.fstat(fd)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or not os.path.samestat(info, self.file_stat(name))):

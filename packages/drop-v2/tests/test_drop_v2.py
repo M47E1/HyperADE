@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,6 +18,7 @@ from hyperade_drop import (
     CHUNK_SIZE, HEADER_OFFSET, HEADER_SESSION, MAX_CHUNK, MAX_FILE,
     ChunkInput, DropError, DropSessionStore, is_plain_local, recent_files,
 )
+from hyperade_drop import fs
 from hyperade_drop.protocol import (
     BUFFER_SIZE, TEMP_PREFIX,
     clean_drop_name, validate_chunk_headers, validate_init, validate_session_id,
@@ -43,6 +45,27 @@ class DropTests(unittest.TestCase):
         with self.assertRaises(DropError) as raised:
             func(*args)
         self.assertEqual(raised.exception.status, status)
+
+    def test_open_read_fdopen_failure_closes_only_the_transferred_fd(self):
+        name = "read.txt"
+        (self.root / name).write_bytes(b"content")
+        with fs.Directory(self.root) as directory:
+            with ExitStack() as mocks:
+                if os.name == "nt":
+                    crt = fs.msvcrt
+                    convert = mocks.enter_context(patch.object(crt, "open_osfhandle", wraps=crt.open_osfhandle))
+                    close_handle = mocks.enter_context(patch.object(fs, "_close", wraps=fs._close))
+                wrap = mocks.enter_context(patch.object(os, "fdopen", side_effect=OSError("fdopen failed")))
+                close = mocks.enter_context(patch.object(os, "close", wraps=os.close))
+                with self.assertRaisesRegex(OSError, "fdopen failed"), directory.open_read(name):
+                    self.fail("a failed fdopen must not yield a stream")
+                close.assert_called_once_with(wrap.call_args.args[0])
+                if os.name == "nt":
+                    self.assertTrue(convert.call_args.args[1] & os.O_NOINHERIT)
+                    close_handle.assert_not_called()
+            with directory.open_read(name) as stream:
+                self.assertEqual(stream.read(), b"content")
+            self.assertTrue(stream.closed)
 
     def start(self, name="file.txt", size=4):
         status, receipt = self.store.init({"name": name, "size": size})

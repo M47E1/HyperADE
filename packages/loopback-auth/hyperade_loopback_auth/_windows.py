@@ -7,8 +7,9 @@ import re
 import secrets
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes as w
+from pathlib import Path
 
-from .fs import _read_fd, _safe_stat
+from .fs import _check_location, _read_fd, _safe_stat
 
 _K = c.WinDLL("kernel32", use_last_error=True)
 _A = c.WinDLL("advapi32", use_last_error=True)
@@ -46,6 +47,7 @@ _create_file = _api(_K, "CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
                     c.POINTER(_SecurityAttributes), w.DWORD, w.DWORD, w.HANDLE)
 _create_directory = _api(_K, "CreateDirectoryW", w.BOOL, w.LPCWSTR, c.POINTER(_SecurityAttributes))
 _info = _api(_K, "GetFileInformationByHandle", w.BOOL, w.HANDLE, c.POINTER(_FileInfo))
+_final = _api(_K, "GetFinalPathNameByHandleW", w.DWORD, w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
 _volume_info = _api(_K, "GetVolumeInformationByHandleW", w.BOOL, w.HANDLE,
                     w.LPWSTR, w.DWORD, _PTR, _PTR, c.POINTER(w.DWORD), w.LPWSTR, w.DWORD)
 _file_type = _api(_K, "GetFileType", w.DWORD, w.HANDLE)
@@ -83,6 +85,21 @@ def _inspect(handle, *, directory=False):
     if (info.attributes & 0x400 or bool(info.attributes & 0x10) != directory
             or _file_type(handle) != 1 or (not directory and info.links != 1)):
         raise PermissionError("unsafe token file or directory handle")
+    return info.volume, info.index_hi, info.index_lo
+
+
+def _long_child(handle, path):
+    # FILE_NAME_NORMALIZED expands 8.3 names on the already pinned, non-reparse handle.
+    size = _final(handle, None, 0, 0)
+    if not 0 < size <= 32768:
+        raise PermissionError("Cannot verify Windows path")
+    buf = c.create_unicode_buffer(size)
+    if not 0 < _final(handle, buf, size, 0) < size or not buf.value.startswith("\\\\?\\"):
+        raise PermissionError("Cannot verify Windows path")
+    actual = Path(buf.value[4:])
+    if actual.parent != path.parent:
+        raise PermissionError("Windows path parent changed")
+    return actual
 
 
 def _user_sid():
@@ -165,49 +182,79 @@ def _mkdir_private(path, security):
             raise c.WinError(error)
 
 
+def _walk(stack, path, *, create=False, preflight=None, extension_root=False):
+    current = Path(path.anchor)
+    security = None
+    for name in ("", *path.parts[1:]):
+        child = current / name
+        try:
+            info = child.lstat()
+        except FileNotFoundError:
+            if preflight is not None:
+                return
+            if not create or not name:
+                raise
+            if security is None:
+                security = stack.enter_context(_security())
+            _mkdir_private(child, security)
+            info = child.lstat()
+        if extension_root and preflight is not None and info.st_file_attributes & 0x400:
+            # Never follow the link; let the extension loader report unsafe_directory.
+            return
+        directory = preflight is None or bool(info.st_file_attributes & 0x10)
+        _safe_stat(info, directory=directory)
+        handle = _open(child, 0x80, 3, _OPEN, _REPARSE | _BACKUP)
+        stack.callback(_close, handle)
+        _inspect(handle, directory=directory)
+        current = _long_child(handle, child)
+        if name:
+            _check_location(current.name)
+            if preflight is not None:
+                preflight(current.name)
+    return handle, current
+
+
+def check_existing_path(path, check, *, extension_root=False):
+    """Preflight even a partly missing startup path, without creating components."""
+    if not path.is_absolute() or len(path.drive) != 2 or not path.drive.endswith(":"):
+        raise PermissionError("Expected a local Windows startup path")
+    with ExitStack() as stack:
+        _walk(stack, path, preflight=check, extension_root=extension_root)
+
+
 @contextmanager
 def _parent_handles(path, *, create):
     with ExitStack() as stack:
-        security = None
-        for directory in reversed(path.parents):
-            try:
-                info = directory.lstat()
-            except FileNotFoundError:
-                if not create or directory.parent == directory:
-                    raise
-                if security is None:
-                    security = stack.enter_context(_security())
-                _mkdir_private(directory, security)
-                info = directory.lstat()
-            _safe_stat(info, directory=True)
-            # Deny deletion/rename while walking the remaining components.
-            handle = _open(directory, 0x80, 3, _OPEN, _REPARSE | _BACKUP)
-            stack.callback(_close, handle)
-            _inspect(handle, directory=True)
+        handle, directory = _walk(stack, path.parent, create=create)
         if create:
             flags = w.DWORD()
             _check(_volume_info(handle, None, 0, None, None, c.byref(flags), None, 0))
             if not flags.value & 0x8:  # FILE_PERSISTENT_ACLS
                 raise PermissionError("token volume must support persistent ACLs")
-        yield
+        yield handle, directory / path.name
 
 
 @contextmanager
 def private_directory(path, *, create):
-    with _parent_handles(path, create=False), _security() as security:
+    with _parent_handles(path, create=False) as (_, path), _security() as security:
         if create:
-            _mkdir_private(path, security)
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                _mkdir_private(path, security)
         handle = _open(path, _READ, 3, _OPEN, _REPARSE | _BACKUP)
         try:
             _inspect(handle, directory=True)
+            _check_location(_long_child(handle, path).name)
             _check_private(handle, security)
             yield
         finally:
             _close(handle)
 
 
+@contextmanager
 def exclusive_file(path):
-    with _parent_handles(path, create=False), _security() as security:
+    with _parent_handles(path, create=False) as (parent, path), _security() as security:
         # OPEN_ALWAYS + FILE_SHARE_READ: exactly one writer, no replacement.
         # Read-only directory snapshots can still inspect the empty marker.
         handle = _open(path, _READ | _WRITE, 1, 4, _REPARSE, c.byref(security))
@@ -219,17 +266,20 @@ def exclusive_file(path):
             _close(handle)
             raise
         try:
-            return os.fdopen(fd, "r+b", buffering=0)
+            stream = os.fdopen(fd, "r+b", buffering=0)
         except BaseException:
             os.close(fd)  # open_osfhandle transferred ownership to the CRT.
             raise
+        with stream:
+            yield parent
 
 
 def read_private(path, *, max_bytes=None):
-    with _parent_handles(path, create=False):
+    with _parent_handles(path, create=False) as (_, path):
         handle = _open(path, _READ, 1, _OPEN, _REPARSE)
         try:
             _inspect(handle)
+            _check_location(_long_child(handle, path).name)
             with _security() as security:
                 _check_private(handle, security)
             fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
@@ -240,11 +290,18 @@ def read_private(path, *, max_bytes=None):
 
 
 def write_private(path, data):
-    with _parent_handles(path, create=True):
+    with _parent_handles(path, create=True) as (_, path):
         try:
             _safe_stat(path.lstat())
         except FileNotFoundError:
             pass
+        else:
+            handle = _open(path, 0x80, 3, _OPEN, _REPARSE)
+            try:
+                _inspect(handle)
+                _check_location(_long_child(handle, path).name)
+            finally:
+                _close(handle)
         temp = path.with_name(".token-" + secrets.token_hex(16))
         with _security() as security:
             handle = _open(temp, _WRITE | 0x10000, 0, _CREATE, _REPARSE, c.byref(security))  # DELETE

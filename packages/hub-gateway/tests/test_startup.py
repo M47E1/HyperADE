@@ -2,21 +2,22 @@
 
 import http.client
 import io
+import os
 import subprocess
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr
+from contextlib import closing, nullcontext, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import __main__ as cli
 from hyperade_hub_gateway import gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.server import GatewayServer
-from hyperade_loopback_auth import HEADER_TOKEN
+from hyperade_loopback_auth import HEADER_TOKEN, fs
 from hyperade_loopback_auth.fs import InstanceBusy
 from test_hub_gateway import TOKEN, request, running
 
@@ -26,6 +27,113 @@ class InstanceTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.data = Path(temp.name).resolve() / "hub"
+
+    def test_direct_server_rejects_protected_shared_credential_root(self):
+        protected = self.data.parent / ("." + "claude")
+        with (closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub,
+              patch.dict(os.environ, LOCALAPPDATA=str(protected), XDG_STATE_HOME=str(protected)),
+              patch("hyperade_hub_gateway.server.create") as create):
+            with self.assertRaisesRegex(PermissionError, "Protected startup"):
+                GatewayServer(("127.0.0.1", 0), hub, token=None)
+            create.assert_not_called()
+            self.assertFalse(protected.exists())
+            self.assertTrue(hub._instance_lock.closed)
+
+    @unittest.skipUnless(os.name == "nt", "Windows 8.3 startup preflight")
+    def test_config_short_alias_checked_before_even_creating_safe_hub_data(self):
+        from hyperade_loopback_auth import _windows
+
+        alias = self.data.parent / "AGENT~1"
+        alias.mkdir()
+        original = _windows._long_child
+
+        def expand(handle, child):
+            actual = original(handle, child)
+            return actual.with_name("." + "claude") if child == alias else actual
+
+        with (patch.object(_windows, "_long_child", side_effect=expand),
+              patch.object(gateway, "ensure_state_dir") as mkdir,
+              patch.object(gateway, "instance_lock") as lock,
+              self.assertRaisesRegex(PermissionError, "Protected startup")):
+            gateway.Gateway(data_dir=self.data, config=alias / "nodes.json")
+        mkdir.assert_not_called()
+        lock.assert_not_called()
+
+    def test_demo_live_rejects_renamed_data_before_and_during_open(self):
+        def movable_lock(path):
+            if os.name != "nt":
+                return fs.instance_lock(path)
+            # NT normally denies the rename itself. Retain its real file ID but
+            # let go of the deny-delete handles to exercise the POSIX race here.
+            from hyperade_loopback_auth import _windows
+            lock = fs._InstanceLock(path)
+            with _windows._parent_handles(path, create=False) as (handle, _):
+                lock.identity = _windows._inspect(handle, directory=True)
+            return lock
+
+        for stage in ("before", "during"):
+            data = self.data / stage
+            store = Mock()
+
+            def replace():
+                data.rename(data.with_name(stage + "-original"))
+                data.mkdir(mode=0o700)
+
+            def construct(_):
+                replace()
+                return store
+
+            with (self.subTest(stage=stage), patch.object(gateway, "instance_lock", side_effect=movable_lock),
+                  closing(gateway.Gateway(data_dir=data, demo=True)) as hub,
+                  patch.object(gateway, "StateStore", side_effect=construct) as opened,
+                  patch.object(hub.automations, "reconcile_stale_runs") as recover,
+                  patch.object(gateway.inbox, "cancel_stale_mcp") as cancel):
+                if stage == "before":
+                    replace()
+                with self.assertRaisesRegex(PermissionError, "data directory changed"):
+                    hub.toggle_demo(False)
+                self.assertEqual(opened.call_count, int(stage == "during"))
+                self.assertEqual(store.close.call_count, int(stage == "during"))
+                self.assertIsNone(hub.store)
+                self.assertTrue(hub.demo_mode)
+                recover.assert_not_called()
+                cancel.assert_not_called()
+                self.assertFalse((data / "state.db").exists())
+
+    def test_live_start_validates_sqlite_main_not_just_store_path(self):
+        other = gateway.StateStore(self.data.parent / "other")
+        self.addCleanup(other.close)
+        self.data.mkdir(mode=0o700)
+        other.path = self.data / "state.db"
+        other.path.touch(mode=0o600)
+        with (patch.object(gateway, "StateStore", return_value=other),
+              patch.object(other, "close", wraps=other.close) as close_store,
+              patch.object(gateway.Automations, "reconcile_stale_runs") as recover,
+              self.assertRaisesRegex(PermissionError, "database changed")):
+            gateway.Gateway(data_dir=self.data)
+        close_store.assert_called_once()
+        recover.assert_not_called()
+        with closing(gateway.Gateway(data_dir=self.data, demo=True)):
+            pass
+
+    def test_replaced_new_database_rejected_even_if_both_paths_match(self):
+        store = Mock()
+        store.path = self.data / "state.db"
+        db = Mock()
+        db.execute.return_value = [(0, "main", str(store.path))]
+        store.transaction.return_value = nullcontext(db)
+
+        def substitute(_):
+            store.path.rename(self.data / "original")
+            store.path.touch(mode=0o600)
+            return store
+
+        with (patch.object(gateway, "StateStore", side_effect=substitute),
+              patch.object(gateway.Automations, "reconcile_stale_runs") as recover,
+              self.assertRaisesRegex(PermissionError, "database changed")):
+            gateway.Gateway(data_dir=self.data)
+        store.close.assert_called_once()
+        recover.assert_not_called()
 
     def test_duplicate_gateway_and_hub_cli_never_enter_live_recovery(self):
         with (closing(gateway.Gateway(data_dir=self.data, local_node=UnavailableNode())) as hub,
@@ -137,6 +245,48 @@ class InstanceTests(unittest.TestCase):
                 closed.assert_called_once()
             with closing(gateway.Gateway(data_dir=self.data, demo=True)):
                 pass
+
+    def test_timed_close_reclaims_late_local_node_before_releasing_instance(self):
+        creating, resume, cleaning, finish = (Event() for _ in range(4))
+        node = gateway.create_local_node(self.data, adapters={})
+        self.addCleanup(node.app.close)
+
+        def create(*args, **kwargs):
+            creating.set()
+            self.assertTrue(resume.wait(5))
+            return node
+
+        def cleanup():
+            cleaning.set()
+            self.assertTrue(finish.wait(5))
+            node.app.close()
+
+        node.close = Mock(side_effect=cleanup)
+        with (closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub,
+              patch.object(gateway, "create_local_node", side_effect=create),
+              patch.object(node.app._drops, "close", wraps=node.app._drops.close) as close_drops,
+              ThreadPoolExecutor(2) as pool):
+            switch = pool.submit(hub.toggle_demo, False)
+            try:
+                self.assertTrue(creating.wait(3))
+                pool.submit(hub.close, timeout=0.01).result(timeout=2)
+                resume.set()
+                self.assertTrue(cleaning.wait(2))
+                self.assertIsNone(hub.local)
+                with self.assertRaises(InstanceBusy):
+                    gateway.Gateway(data_dir=self.data, demo=True)
+            finally:
+                resume.set()
+                finish.set()
+            with self.assertRaises(gateway.AdapterError) as error:
+                switch.result(timeout=2)
+            self.assertEqual(error.exception.code, "hub_closing")
+            node.close.assert_called_once_with()
+            self.assertTrue(node.app._closed.is_set())
+            close_drops.assert_called_once()
+            self.assertTrue(hub._instance_lock.closed)
+        with closing(gateway.Gateway(data_dir=self.data, demo=True)):
+            pass
 
     def test_sse_quota_leaves_health_available_and_releases_on_error_and_disconnect(self):
         with (closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub,

@@ -25,6 +25,7 @@ from hyperade_loopback_auth import (
     BrowserSessions,
     accepts,
     create,
+    default_token_path,
     proof,
 )
 from hyperade_mesh_auth import HEADER_MAC, HEADER_NONCE as MESH_NONCE, HEADER_SESSION_ID, HEADER_TIMESTAMP
@@ -32,6 +33,7 @@ from hyperade_notify import webpush
 from hyperade_ephemeral_worker.worker import (
     API as EPHEMERAL_API, CHAT_LIMIT, CHUNK_LIMIT, EXEC_REQUEST_LIMIT, endpoint_parts,
 )
+from hyperade_ops_dx import startup_path
 from hyperade_ops_dx.export_thread import export_thread
 from hyperade_ops_dx.second_look import SECOND_LOOK_LIMIT
 from hyperade_ops_dx.task_handoff import (
@@ -149,6 +151,9 @@ class GatewayServer(BorrowedListener, ThreadingHTTPServer):
         if not self.borrowed:
             gateway.port, gateway.bound_host = self.server_port, address[0]
             try:
+                gateway._verify_instance()
+                if token is None and not isolated_token:
+                    startup_path(default_token_path().parent)
                 self.token = token if token is not None else create(isolated=isolated_token)
                 gateway.attach_primary(self)
             except BaseException:
@@ -360,7 +365,8 @@ class Handler(BaseHTTPRequestHandler):
         # Caller holds the registry and mode locks, in that order.
         hub = self.server.gateway
         return startup_id(self.server.token, hub.data, hub.config, hub.registry, hub._startup_ext_dirs,
-                          hub.web_dist, hub.demo_mode, hub._mode_epoch)
+                          hub.web_dist, hub.demo_mode, hub._mode_epoch,
+                          self.server.server_address, self.server.loopback_only)
 
     def _issue_ticket(self):
         expected = self._one(STARTUP_HEADER)
@@ -369,7 +375,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.server.browser.issue()
         hub = self.server.gateway
         with hub.lock, hub._mode_cv:
-            if (self.server.borrowed or hub._mode_switching or hub._closing or hub.closed.is_set()
+            if (self.server.borrowed or not self.server.loopback_only
+                    or hub._mode_switching or hub._closing or hub.closed.is_set()
                     or not accepts(probed, expected) or not accepts(self._startup_id(), expected)):
                 raise AdapterError(409, "startup_changed", "Hub mode or configuration changed")
             return self.server.browser.issue()

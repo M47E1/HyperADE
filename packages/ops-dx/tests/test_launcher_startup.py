@@ -17,7 +17,7 @@ from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.paths import STARTUP_HEADER, default_data_dir
 from hyperade_hub_gateway.server import GatewayServer
-from hyperade_loopback_auth import ENV_TOKEN
+from hyperade_loopback_auth import ENV_TOKEN, HEADER_TOKEN
 from hyperade_ops_dx import launcher
 
 
@@ -149,6 +149,28 @@ class StartupTests(unittest.TestCase):
                     issue.assert_not_called()
             browse.assert_not_called()
 
+    def test_launcher_checks_bound_interface_and_port_without_changing_plain_tickets(self):
+        with self.running() as server, patch.object(launcher, "_browse") as browse:
+            port = server.server_port
+            # Keep the real test listener private while modelling the server's bind scope.
+            for address in (("0.0.0.0", port), ("127.0.0.2", port), ("127.0.0.1", port - 1)):
+                with (self.subTest(address=address), patch.object(server, "server_address", address),
+                      patch.object(server.browser, "issue") as issue):
+                    for option in ("--open", "--app"):
+                        text = self.invoke(*self.args, option, "--listen", f"127.0.0.1:{port}", status=2)
+                        self.assertIn("--listen", text)
+                    issue.assert_not_called()
+            browse.assert_not_called()
+            with patch.object(server, "server_address", ("0.0.0.0", port)):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.request("POST", "/api/browser/ticket", headers={HEADER_TOKEN: TOKEN})
+                    with conn.getresponse() as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(len(response.read()), 64)
+                finally:
+                    conn.close()
+
     def test_auto_selected_web_and_startup_extension_environment_must_match(self):
         dist = self.root / "auto-web"
         dist.mkdir()
@@ -171,7 +193,9 @@ class StartupTests(unittest.TestCase):
             if method == "POST" and path == "/api/browser/ticket":
                 self.assertIn(STARTUP_HEADER, kwargs["headers"])
                 hub = server.gateway
-                if change == "registry":
+                if change == "listener":
+                    server.server_address = ("0.0.0.0", server.server_port)
+                elif change == "registry":
                     with hub.lock:
                         hub.registry["hub"]["listen"] = "127.0.0.1:6215"
                 elif change == "missing":
@@ -187,7 +211,7 @@ class StartupTests(unittest.TestCase):
             statuses.append(response.status)
             return response
 
-        for change in ("mode", "roundtrip", "registry", "missing"):
+        for change in ("mode", "roundtrip", "registry", "listener", "missing"):
             statuses = []
             with (self.subTest(change=change), self.running(demo=False) as server,
                   patch.object(launcher, "_browse") as browse, patch.object(server.browser, "issue") as issue,

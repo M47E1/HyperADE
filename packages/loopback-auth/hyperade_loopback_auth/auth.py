@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 
-from .fs import default_token_path, read_private, write_private
+from .fs import _path, default_token_path, read_private, write_private
 
 HEADER_TOKEN = "X-HyperADE-Token"
 HEADER_NONCE = "X-HyperADE-Nonce"
@@ -37,13 +37,14 @@ def create(path=None, *, isolated=False) -> str:
             raise ValueError("isolated tokens cannot be published")
         token = os.environ.get(ENV_TOKEN)
         return secrets.token_hex(32) if token is None else checked(token)
+    path = _path(path)
     token = secrets.token_hex(32)
     write_private(path, token.encode("ascii"))
     return token
 
 
 def current(path=None) -> str:
-    return checked(read_private(path).decode("ascii"))
+    return checked(read_private(_path(path)).decode("ascii"))
 
 
 def proof(token: str, nonce: str, *, prefix: str = _PROOF_PREFIX) -> str:
