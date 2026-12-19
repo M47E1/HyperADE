@@ -716,7 +716,9 @@ export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt
     if (detail.running !== undefined && readAt >= (old.runningVersion ?? 0)) {
       // Even a continuous replay can start behind the newly read snapshot.
       if (snapshotFloor && old.version === snapshotFloor && old.turnSeq !== next.turnSeq) Object.assign(next, resetTurn);
-      if (detail.running && !next.turn) next.turn = inferredTurn(detail, next.approvals);
+      const staleSeq = typeof next.turnSeq === 'number' && typeof old.turnSeq === 'number' && next.turnSeq < old.turnSeq;
+      const detailTurn = detail.running && !staleSeq ? inferredTurn(detail, next.approvals) : undefined;
+      if (detailTurn) next.turn = detailTurn;
       setRunning(next, detail.running, readAt);
     }
   }

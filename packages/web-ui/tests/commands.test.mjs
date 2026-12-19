@@ -535,20 +535,48 @@ test('stale camelCase turnId and detail-restored turns ignore late turn.stopped 
   const key2 = threadKey(selection, 'restored');
   saveDetail(key2, {
     id: 'restored', title: 'Restored', updated_at: new Date().toISOString(), running: true,
+    turn_seq: 4, node_instance_id: 'inst-2', messages: [],
+    pending_approvals: [{ request_id: 'req-a', turnId: 'A' }],
+  }, eventVersion(), getState().epoch);
+  saveDetail(key2, {
+    id: 'restored', title: 'Restored', updated_at: new Date().toISOString(), running: true,
     turn_seq: 5, node_instance_id: 'inst-2', messages: [],
     pending_approvals: [{ request_id: 'req-c', turnId: 'C' }],
   }, eventVersion(), getState().epoch);
   const live2 = () => getState().threads.get(key2);
-  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'A', message: 'Old' } },
+  applyEvent({ type: 'turn.started', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'C' } },
+    false, selection, 'restored', key2);
+  applyEvent({ type: 'turn.approval_required', seq: ++seq, ts: new Date().toISOString(), payload: { request_id: 'req-c', turnId: 'C' } },
+    false, selection, 'restored', key2);
+  // Reset back via a pure consecutive detail refresh (no turn.started for D) to exercise detail-only A -> D advancement.
+  saveDetail(key2, {
+    id: 'restored', title: 'Restored', updated_at: new Date().toISOString(), running: true,
+    turn_seq: 6, node_instance_id: 'inst-2', messages: [],
+    pending_approvals: [{ request_id: 'req-d', turnId: 'D' }],
+  }, eventVersion(), getState().epoch);
+  assert.equal(live2().turn, 'D');
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'A', message: 'Old A' } },
+    false, selection, 'restored', key2);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'C', message: 'Old C' } },
     false, selection, 'restored', key2);
   applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_seq: 4 } },
     false, selection, 'restored', key2);
-  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { node_instance_id: 'inst-1' } },
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { node_instance_id: 'inst-1', turn_id: 'D' } },
     false, selection, 'restored', key2);
   assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [true, 1, 0, '']);
-  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'C', message: 'Stopped C' } },
+  assert.equal([...getState().usage.entries()].filter(([id, r]) => id.includes('"D"') && r.openThread === key2).length, 0);
+  // Stale seq/instance on a turn with an open usage entry must not close it.
+  saveDetail(key, {
+    id: selection.thread, title: 'B', updated_at: new Date().toISOString(), running: true,
+    turn_seq: 5, node_instance_id: 'inst-2', messages: [],
+    pending_approvals: [{ request_id: 'req-b', turn_id: 'B' }],
+  }, eventVersion(), getState().epoch);
+  emit('turn.stopped', { turn_seq: 4 });
+  emit('turn.stopped', { node_instance_id: 'other', turn_id: 'B' });
+  assert.equal([...getState().usage.entries()].filter(([id, r]) => id.includes('"B"') && r.openThread === key).length, 1);
+  applyEvent({ type: 'turn.stopped', seq: ++seq, ts: new Date().toISOString(), payload: { turn_id: 'D', message: 'Stopped D' } },
     false, selection, 'restored', key2);
-  assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [false, 0, 1, 'Stopped C']);
+  assert.deepEqual([live2().running, live2().approvals.length, live2().revision, live2().error], [false, 0, 1, 'Stopped D']);
 });
 
 test('turn-less failures only finish in-flight turns; replays never clobber completed metrics', async ctx => {
