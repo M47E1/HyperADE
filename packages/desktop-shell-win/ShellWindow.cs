@@ -24,6 +24,7 @@ internal sealed class ShellWindow : Window
     private TrayIcon? tray;
     private nint hwnd;
     private bool allowExit;
+    private bool cleanedUp;
     private readonly ShellPrefs prefs = ShellPrefs.Load();
     private bool hubOperation;
     private bool updateOperation;
@@ -80,14 +81,36 @@ internal sealed class ShellWindow : Window
                 }
                 return;
             }
-            stopping.Cancel();
-            backend.HubExited -= OnHubExited;
-            tray?.Dispose();
-            web.Dispose();
+            Cleanup();
         };
+        Closed += (_, _) => Cleanup();
+        if (Application.Current is { } app) app.SessionEnding += OnSessionEnding;
         Loaded += Start;
         backend.HubExited += OnHubExited;
         if (silent) Loaded += (_, _) => { if (tray?.Available == true) Hide(); else ActivateShell(); };
+    }
+
+    private void OnSessionEnding(object? sender, SessionEndingCancelEventArgs e) => allowExit = true;
+
+    private bool IsStopping => cleanedUp || stopping.IsCancellationRequested ||
+        Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished;
+
+    // Closing can re-enter through a modal dialog. A failed exit step must not skip the others.
+    private static void TryOnExit(Action action)
+    {
+        try { action(); }
+        catch (Exception) { }
+    }
+
+    private void Cleanup()
+    {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        TryOnExit(stopping.Cancel);
+        TryOnExit(() => { if (Application.Current is { } app) app.SessionEnding -= OnSessionEnding; });
+        TryOnExit(() => backend.HubExited -= OnHubExited);
+        TryOnExit(() => tray?.Dispose());
+        TryOnExit(web.Dispose);
     }
 
     internal void ExitShell()
@@ -112,9 +135,7 @@ internal sealed class ShellWindow : Window
         Loaded -= Start;
         try
         {
-            var backendReady = backend.StartAsync(stopping.Token);
-            var browserReady = InitializeBrowserAsync();
-            await Task.WhenAll(backendReady, browserReady);
+            await StartBackendAndBrowserAsync();
             if (stopping.IsCancellationRequested) return;
             var session = await backend.BrowserSessionAsync(stopping.Token);
             if (stopping.IsCancellationRequested) return;
@@ -124,11 +145,50 @@ internal sealed class ShellWindow : Window
         }
         catch (Exception ex)
         {
-            if (stopping.IsCancellationRequested) return;
-            ActivateShell();
-            MessageBox.Show(this, ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Error);
-            Application.Current.Shutdown(1);
+            allowExit = true;
+            TryOnExit(() => ShowStartupError(ex));
+            TryOnExit(() =>
+            {
+                if (!IsStopping && Application.Current is { } app &&
+                    !app.Dispatcher.HasShutdownStarted && !app.Dispatcher.HasShutdownFinished)
+                    app.Shutdown(1);
+            });
+            Cleanup();
         }
+    }
+
+    private void ShowStartupError(Exception ex)
+    {
+        if (IsStopping) return;
+        ActivateShell();
+        if (IsStopping) return;
+        if (ex is not WebView2RuntimeNotFoundException)
+        {
+            MessageBox.Show(this, ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        const string url = "https://developer.microsoft.com/microsoft-edge/webview2/";
+        const string message = "未找到 Microsoft Edge WebView2 Evergreen Runtime，HyperADE 无法启动。\n\n" +
+            "请下载并运行 Evergreen Bootstrapper（在线安装程序），安装完成后重新打开 HyperADE。\n\n" +
+            "现在打开微软官方下载页吗？\n" + url;
+        var result = MessageBox.Show(this, message, Title, MessageBoxButton.YesNo, MessageBoxImage.Error,
+            MessageBoxResult.No);
+        if (!IsStopping && result == MessageBoxResult.Yes) OpenHttps(url);
+    }
+
+    private async Task StartBackendAndBrowserAsync()
+    {
+        using var startup = CancellationTokenSource.CreateLinkedTokenSource(stopping.Token);
+        var backendReady = backend.StartAsync(startup.Token);
+        try { await InitializeBrowserAsync(); }
+        catch
+        {
+            startup.Cancel();
+            // Observe the backend task without masking the browser failure.
+            await backendReady.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            throw;
+        }
+        await backendReady;
     }
 
     private async Task InitializeBrowserAsync()

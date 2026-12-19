@@ -1,5 +1,6 @@
 """Shared subprocess framing and safe Windows launcher arguments."""
 
+from collections.abc import Sequence
 import os
 from pathlib import Path
 import re
@@ -11,21 +12,37 @@ from .protocol import AdapterError
 
 
 def windows_command(argv, system=None):
+    if not isinstance(argv, Sequence) or isinstance(argv, (str, bytes, bytearray)) or not argv:
+        raise AdapterError(400, "invalid_request", "Expected a non-empty argument sequence")
+    try:
+        cli, *args = argv
+        cli = os.fsdecode(cli)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise AdapterError(400, "invalid_request", "Invalid launcher path") from exc
+    if any(not isinstance(arg, str) for arg in args):
+        raise AdapterError(400, "invalid_request", "Expected string arguments")
     if system is None:
         if os.name != "nt":
             return argv
         system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    cli, *args = argv
-    suffix = Path(cli).suffix.lower()
+    if not cli.strip() or not cli.isprintable():
+        raise AdapterError(400, "invalid_request", "Unsafe Windows launcher path")
+    suffix = Path(cli.rstrip(" .")).suffix.lower()
     if suffix not in (".cmd", ".bat", ".ps1"):
         return argv
-    if any(not re.fullmatch(r"[\w.:/\\@+\[\]= -]+", arg, re.ASCII) or not arg.strip() for arg in args):
-        raise AdapterError(400, "invalid_request", "Unsafe argument for a Windows launcher")
-    if suffix == ".ps1":
+    batch = suffix != ".ps1"
+    path = re.sub(r"^[A-Za-z]:", "", cli)
+    if (re.search(r'["<>|*?:]', path) or any(part.endswith((" ", ".")) for part in re.split(r"[/\\]", path))
+            or (batch and re.search(r"[%!^&]", cli))):
+        raise AdapterError(400, "invalid_request", "Unsafe Windows launcher path")
+    for arg in args:
+        # Only raw batch quoting risks escaping the closing quote.
+        if (not arg.isprintable() or not arg.strip() or not re.fullmatch(r"[\w.:/\\@+\[\]= -]+", arg)
+                or (batch and " " in arg and arg.endswith("\\"))):
+            raise AdapterError(400, "invalid_request", "Unsafe argument for a Windows launcher")
+    if not batch:
         return [str(system / "WindowsPowerShell/v1.0/powershell.exe"), "-NoProfile",
                 "-ExecutionPolicy", "Bypass", "-File", cli, *args]
-    if re.search(r'["%!^&|<>\x00-\x1f]', cli):
-        raise AdapterError(400, "invalid_request", "Unsafe Windows batch launcher path")
     # cmd parses a raw command line, not Windows CRT argv quoting.
     quoted = " ".join(f'"{arg}"' if " " in arg else arg for arg in args)
     return f'{subprocess.list2cmdline([str(system / "cmd.exe")])} /d /v:off /s /c ""{cli}" {quoted}"'

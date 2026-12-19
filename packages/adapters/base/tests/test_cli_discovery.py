@@ -1,11 +1,13 @@
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from hyperade_adapter_base import discovery
 from hyperade_adapter_base.discovery import (
     cli_fallbacks, find_cli, launch_executable, plain_executable, running_wsl_distros,
 )
@@ -71,7 +73,7 @@ class DiscoveryTests(unittest.TestCase):
             self.assertTrue(os.path.samefile(long_path, short_path))
 
     @unittest.skipUnless(os.name == "nt", "Windows reparse point policy")
-    def test_reparse_ancestor_is_rejected_without_creating_links(self):
+    def test_windows_link_and_reparse_checks_without_creating_links(self):
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             exe = root / "tool.exe"
@@ -79,13 +81,20 @@ class DiscoveryTests(unittest.TestCase):
             exe.chmod(0o700)
             stat_path = Path.lstat
 
-            def pretend_reparse(path):
-                info = stat_path(path)
-                return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=0x400) if path == root else info
+            def pretend_link(path):
+                if path != linked:
+                    return stat_path(path)
+                if kind == "symlink":
+                    return SimpleNamespace(st_mode=stat.S_IFLNK | 0o755)
+                return SimpleNamespace(st_mode=stat_path(path).st_mode, st_file_attributes=0x400)
 
             self.assertEqual(find_cli("tool", exe), str(exe))
-            with patch.object(Path, "lstat", pretend_reparse):
-                self.assertIsNone(find_cli("tool", exe))
+            for linked in (root, exe):
+                for kind in ("symlink", "reparse"):
+                    with self.subTest(linked=linked, kind=kind), patch.object(Path, "lstat", pretend_link):
+                        self.assertIsNone(plain_executable(exe, allow_links=True))
+                        self.assertIsNone(find_cli("tool", exe))
+                        self.assertIsNone(launch_executable(str(exe), str(exe)))
 
     def test_well_known_fallback_and_path_priority(self):
         with TemporaryDirectory() as folder:
@@ -128,6 +137,7 @@ class DiscoveryTests(unittest.TestCase):
             except OSError:
                 self.skipTest("File symlinks not permitted")
             self.assertIsNone(find_cli("tool", link))
+            self.assertIsNone(launch_executable(str(link), str(link)))
             with patch.dict(os.environ, PATH=str(root / "empty")):
                 self.assertIsNone(find_cli("tool", fallback_paths=[link]))
 
@@ -143,8 +153,8 @@ class DiscoveryTests(unittest.TestCase):
             link = root / "link"
             link.symlink_to(first.name)
             self.assertEqual(plain_executable(link, allow_links=True), str(link))
-            self.assertIsNone(find_cli("tool", link))
-            self.assertIsNone(launch_executable(str(link), str(link)))
+            self.assertEqual(find_cli("tool", link), str(link))
+            self.assertEqual(launch_executable(str(link), str(link)), str(link))
             with patch.dict(os.environ, PATH=str(root / "empty")):
                 self.assertEqual(find_cli("tool", fallback_paths=[link]), str(link))
             with patch.dict(os.environ, PATH=str(root)):
@@ -161,3 +171,120 @@ class DiscoveryTests(unittest.TestCase):
             self.assertIsNone(plain_executable(link, allow_links=True))
             exe.mkdir()
             self.assertIsNone(plain_executable(link, allow_links=True))
+
+
+class PosixLinkTests(unittest.TestCase):
+    link = "/opt/homebrew/bin/codex"
+    target = "/opt/homebrew/Cellar/codex/1/bin/codex"
+
+    def check_link(self, *, accepted, link=link, target=target, links=None, modes=None, executable=True, missing=False):
+        # Keep path syntax and filesystem calls local to discovery, even on Windows.
+        if links is None:
+            links = {link: target}
+        entries = {name: stat.S_IFLNK | 0o777 for name in links}
+        entries[target] = stat.S_IFREG | 0o755
+        entries.update(modes or {})
+        for name in tuple(entries):
+            for parent in PurePosixPath(name).parents:
+                entries.setdefault(str(parent), stat.S_IFDIR | 0o755)
+
+        class PosixPath(PurePosixPath):
+            def lstat(self):
+                mode = entries.get(str(self))
+                if mode is None:
+                    raise FileNotFoundError
+                if isinstance(mode, OSError):
+                    raise mode
+                return SimpleNamespace(st_mode=mode)
+
+        def readlink(path):
+            destination = links[str(path)]
+            if isinstance(destination, OSError):
+                raise destination
+            return destination
+
+        def access(path, mode):
+            self.assertEqual((str(path), mode), (target, os.X_OK))
+            return executable
+
+        posix = SimpleNamespace(name="posix", fsdecode=os.fsdecode, readlink=readlink,
+                                access=access, X_OK=os.X_OK)
+        with patch.object(discovery, "Path", PosixPath), patch.object(discovery, "os", posix):
+            self.assertIsNone(plain_executable(link))
+            rejected = set()
+            expected = link if accepted else None
+            self.assertEqual(find_cli("tool", link, rejected=rejected), expected)
+            self.assertEqual(rejected, set() if accepted or missing else {"unsafe_permissions"})
+            self.assertEqual(launch_executable(link, link), expected)
+
+    def test_explicit_homebrew_and_local_links_preserve_launcher_path(self):
+        self.check_link(accepted=True)
+        self.check_link(accepted=True, link="/usr/local/bin/claude", target="/usr/local/lib/claude/cli")
+
+    def test_broken_and_looping_links_are_not_permission_rejections(self):
+        for links in ({self.link: "missing"}, {self.link: "codex"}, {self.link: "/other", "/other": self.link}):
+            with self.subTest(links=links):
+                self.check_link(accepted=False, links=links, missing=True)
+
+    def test_hop_limit_includes_all_file_links(self):
+        links = {f"/bin/tool{i}": f"tool{i + 1}" for i in range(39)}
+        links["/bin/tool39"] = self.target
+        self.check_link(accepted=True, link="/bin/tool0", links=links)
+        links[self.link] = "/bin/tool0"
+        self.check_link(accepted=False, links=links, missing=True)
+
+    def test_permission_denied_is_distinct_from_broken_links(self):
+        for path in ("/opt/homebrew/bin", self.link, "/opt/homebrew/Cellar", self.target):
+            with self.subTest(path=path):
+                self.check_link(accepted=False, modes={path: PermissionError()})
+        self.check_link(accepted=False, links={self.link: PermissionError()})
+
+    def test_cross_directory_file_links_check_each_hop(self):
+        links = {self.link: "/usr/local/bin/wrapper", "/usr/local/bin/wrapper": "../../.." + self.target}
+        self.check_link(accepted=True, links=links)
+        self.check_link(accepted=False, links=links, modes={"/usr/local/bin": stat.S_IFDIR | 0o777})
+
+    def test_directory_link_cannot_hide_an_unsafe_parent(self):
+        links = {"/opt/shared/bin": "/usr/local/bin", "/usr/local/bin/tool": self.target}
+        self.check_link(accepted=True, link="/opt/shared/bin/tool", links=links)
+        self.check_link(accepted=False, link="/opt/shared/bin/tool", links=links,
+                        modes={"/opt/shared": stat.S_IFDIR | 0o777})
+
+    def test_dot_dot_does_not_skip_a_traversed_directory(self):
+        links = {self.link: "/opt/cache/../homebrew/Cellar/codex/1/bin/codex"}
+        self.check_link(accepted=True, links=links, modes={"/opt/cache": stat.S_IFDIR | 0o755})
+        self.check_link(accepted=False, links=links, modes={"/opt/cache": stat.S_IFDIR | 0o777})
+
+    def test_virtual_roots_are_forbidden_even_when_a_later_hop_leaves_them(self):
+        for root in ("/proc", "/sys", "/dev"):
+            with self.subTest(root=root):
+                intermediate = root + "/bin/wrapper"
+                self.check_link(accepted=False, links={self.link: intermediate, intermediate: self.target})
+                self.check_link(accepted=False, links={self.link: root + "/.." + self.target})
+
+    def test_target_must_be_a_regular_executable(self):
+        self.check_link(accepted=False, modes={self.target: stat.S_IFDIR | 0o755})
+        self.check_link(accepted=False, modes={self.target: stat.S_IFREG | 0o644}, executable=False)
+        self.check_link(accepted=False, executable=False)
+
+    def test_target_and_ancestors_must_be_safe(self):
+        for path, mode in ((self.target, stat.S_IFREG | 0o777),
+                           (self.target, stat.S_IFREG | 0o1777),
+                           ("/opt/homebrew/Cellar", stat.S_IFDIR | 0o777)):
+            with self.subTest(path=path, mode=oct(mode)):
+                self.check_link(accepted=False, modes={path: mode})
+        self.check_link(accepted=True, modes={"/opt/homebrew/Cellar": stat.S_IFDIR | 0o1777})
+
+    def test_resolved_link_parent_and_ancestors_require_sticky_bit_if_world_writable(self):
+        links = {"/tmp": "/private/tmp", "/private/tmp/bin/tool": self.target}
+        for directory in ("/private/tmp/bin", "/private/tmp"):
+            for mode in (0o777, 0o1777):
+                with self.subTest(directory=directory, mode=oct(mode)):
+                    self.check_link(accepted=mode == 0o1777, link="/tmp/bin/tool", links=links,
+                                    modes={directory: stat.S_IFDIR | mode})
+
+    def test_rejects_virtual_roots_and_invalid_resolved_paths(self):
+        for target in ("/proc/self/exe", "/sys/bin/tool", "/dev/fd/1", "/opt/bad;name"):
+            with self.subTest(target=target):
+                self.check_link(accepted=False, target=target)
+        self.check_link(accepted=True, target="/devices/bin/tool")

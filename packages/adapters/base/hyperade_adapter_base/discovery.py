@@ -5,6 +5,7 @@ import re
 import shutil
 import stat
 import subprocess
+from collections import deque
 from pathlib import Path
 
 from .protocol import AdapterError
@@ -61,7 +62,7 @@ def local_executable_path(raw):
 
 
 def plain_executable(raw, *, allow_links=False, rejected=None):
-    """Check a local executable. Only automatic discovery opts into POSIX links."""
+    """Keep the original launcher path after checking every component, including opt-in POSIX link hops."""
     def unsafe():
         if rejected is not None:
             rejected.add("unsafe_permissions")
@@ -69,16 +70,39 @@ def plain_executable(raw, *, allow_links=False, rejected=None):
 
     if (path := local_executable_path(raw)) is None:
         return None
+    posix = os.name != "nt"
+    follow = posix and allow_links
+    root = target = Path(path.anchor)
+    pending = deque(path.parts[1:])
+    hops = 0
     try:
-        target = Path(os.path.realpath(path, strict=True)) if allow_links and os.name != "nt" else path
-        for item in (*reversed(target.parents), target):
-            info = item.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        while True:
+            if follow and target.parent == root and target.name in ("proc", "sys", "dev"):
                 return unsafe()
-            if os.name != "nt" and info.st_mode & stat.S_IWOTH and (
-                item == target or not info.st_mode & stat.S_ISVTX
-            ):
+            info = target.lstat()
+            if getattr(info, "st_file_attributes", 0) & 0x400:
                 return unsafe()
+            if stat.S_ISLNK(info.st_mode):
+                if not follow:
+                    return unsafe()
+                if hops >= 40:
+                    return None  # Like ELOOP, not a permissions rejection.
+                hops += 1
+                link = os.readlink(target)
+                target = root if link.startswith("/") else target.parent
+                # Expand in place: collapsing ".." early could hide a writable directory.
+                pending.extendleft(reversed(link.lstrip("/").split("/")))
+            else:
+                if posix and info.st_mode & stat.S_IWOTH and (not pending or not info.st_mode & stat.S_ISVTX):
+                    return unsafe()
+                if not pending:
+                    break
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+            part = pending.popleft()
+            target = target.parent if part == ".." else target / part
+        if follow and local_executable_path(target) is None:
+            return unsafe()
         return str(path) if stat.S_ISREG(info.st_mode) and os.access(target, os.X_OK) else unsafe()
     except PermissionError:
         return unsafe()
@@ -88,7 +112,9 @@ def plain_executable(raw, *, allow_links=False, rejected=None):
 
 def launch_executable(cached, explicit):
     """Revalidate a saved override at use time, without falling back to PATH."""
-    return plain_executable(cached) if cached and explicit is not None else cached
+    if cached and explicit is not None:
+        return plain_executable(cached, allow_links=(os.name != "nt"))
+    return cached
 
 
 def require_launch_executable(cached, explicit, message, *, code="offline"):
@@ -129,7 +155,7 @@ def cli_fallbacks(name, *, rejected=None):
 def find_cli(name, explicit=None, *, windows_suffixes=None, fallback_paths=(), rejected=None):
     """Resolve as usual; diagnostics may collect rejection codes, never candidate paths."""
     if explicit is not None:
-        return plain_executable(explicit, rejected=rejected)
+        return plain_executable(explicit, allow_links=(os.name != "nt"), rejected=rejected)
     if os.name != "nt":
         for entry in os.get_exec_path():
             if not os.path.isabs(entry):
