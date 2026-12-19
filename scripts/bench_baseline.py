@@ -16,6 +16,7 @@ from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
 
 from audit_compliance import EntryAssets
+from build_modules import _atomic_write, _canon_path, _reject_protected_path, _reject_sensitive_path
 from hyperade import add_package_paths
 from package_portable import _read as open_regular, build_portable
 
@@ -172,27 +173,58 @@ def measure_package(output, web_dist):
     }
 
 
+def _validate_out(path: Path) -> None:
+    from hyperade_artifact_sandbox.policy import sensitive_segment
+    _reject_protected_path(path, "--out")
+    _reject_sensitive_path(path, "--out")
+    for candidate in (Path(os.path.abspath(os.fspath(path))), Path(_canon_path(path))):
+        for part in candidate.parts:
+            folded = part.casefold()
+            if folded in {".git", ".ssh", ".gnupg", ".hyperade-private"}:
+                raise ValueError(f"--out must not target protected directory segment: {part!r}")
+        name = candidate.name.casefold()
+        if (name in {"automations-secrets.json", "stt.json", "peers.json", "workspaces.json",
+                     "setup.json", "nodes.json"} or sensitive_segment(candidate.name)
+                or name.startswith("state.db") or name.endswith((".token", ".pfx", ".sqlite", ".db", ".db-wal", ".db-shm"))):
+            raise ValueError(f"--out must not target a sensitive file: {candidate.name!r}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Enforce Lite size, dataset counts and nonzero hits")
     parser.add_argument("--out", type=Path, help="Also write the report to this file")
     parser.add_argument("--web-dist", type=Path, help="Prebuilt Web UI directory containing index.html")
     args = parser.parse_args(argv)
+    if args.out is not None:
+        try:
+            _validate_out(args.out)
+        except (ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     report = {"python_version": platform.python_version(), "platform": sys.platform}
-    with TemporaryDirectory() as folder:
-        root = Path(folder).resolve()
-        home = root / "home"
-        home.mkdir()
-        isolated = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME",
-                                  "XDG_CONFIG_HOME"), str(home))
-        with patch.dict(os.environ, isolated, HYPERADE_EXT_DIRS="", HYPERADE_EPHEMERAL_ENDPOINT=""):
-            report.update(measure_hub(root))
-        report.update(measure_package(root / "lite", args.web_dist))
+    try:
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            home = root / "home"
+            home.mkdir()
+            isolated = dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME",
+                                      "XDG_CONFIG_HOME"), str(home))
+            with patch.dict(os.environ, isolated, HYPERADE_EXT_DIRS="", HYPERADE_EPHEMERAL_ENDPOINT=""):
+                report.update(measure_hub(root))
+            report.update(measure_package(root / "lite", args.web_dist))
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     data = json.dumps(report, indent=2) + "\n"
+    if args.out is not None:
+        try:
+            _validate_out(args.out)
+            _atomic_write(args.out, data.encode("utf-8"))
+        except (ValueError, OSError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
     sys.stdout.write(data)
-    if args.out:
-        args.out.write_text(data, encoding="utf-8")
     return int(args.check and (not report["within_budget"] or report["dataset"] != EXPECTED
                                or report["search_query_ms"]["total_hits"] == 0))
 
