@@ -138,6 +138,22 @@ class BundleBuilderTests(unittest.TestCase):
         with patch.object(audit, "ROOT", self.root), patch.object(Path, "read_text", guarded_read_text):
             audit.check_bundle(findings)
         self.assertTrue(any("forbidden secret/runtime file in bundle" in item and "auth.json" in item for item in findings), findings)
+        # Entry asset matching SECRET must not be read by gzip sizing either.
+        secret_file.unlink()
+        secret_name = "state.db.js"
+        (dist / secret_name).write_text("secret", encoding="utf-8")
+        (dist / "index.html").write_text(f'<script src="/{secret_name}"></script><link rel="stylesheet" href="/a.css">', encoding="utf-8")
+        orig_read_bytes = Path.read_bytes
+
+        def guarded_read_bytes(path_self, *args, **kwargs):
+            if path_self.name.lower() == secret_name:
+                raise AssertionError("check_bundle read secret asset bytes")
+            return orig_read_bytes(path_self, *args, **kwargs)
+
+        findings2 = []
+        with patch.object(audit, "ROOT", self.root), patch.object(Path, "read_bytes", guarded_read_bytes):
+            audit.check_bundle(findings2)
+        self.assertTrue(any(secret_name in item for item in findings2), findings2)
 
     def test_owned_private_files_and_legacy_issue_tracker_migration(self):
         from types import SimpleNamespace
@@ -164,7 +180,7 @@ class BundleBuilderTests(unittest.TestCase):
         # Unsafe legacy file fails closed without silent fallback or deleting legacy file.
         priv2, leg_bad = self.root / "priv2", self.root / "leg_bad"
         with private_directory(priv2, create=True), private_directory(leg_bad, create=True):
-            (leg_bad / "tracker.json").write_bytes(b"x" * 70000)
+            write_private(leg_bad / "tracker.json", b"x" * 70000)
             with self.assertRaises(RuntimeError) as exc:
                 _migrate_legacy_private(leg_bad, priv2, "tracker.json")
             self.assertIn("manual migration", str(exc.exception))

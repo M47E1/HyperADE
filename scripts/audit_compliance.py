@@ -377,10 +377,24 @@ class EntryAssets(HTMLParser):
 
 def check_bundle(findings):
     dist = ROOT / "packages/web-ui/dist"
-    if not (dist / "index.html").is_file():
-        raise ValueError("packages/web-ui/dist/index.html not built")
+    index = dist / "index.html"
+    try:
+        index.lstat()
+    except FileNotFoundError:
+        raise ValueError("packages/web-ui/dist/index.html not built") from None
+
+    def require_safe(target):
+        rel = target.relative_to(ROOT)
+        if (_is_secret_parts(rel.parts) or _is_linked(target, len(rel.parts))
+                or not target.is_file() or _is_secret_disk(target)):
+            findings.append(f"{rel}: forbidden secret/runtime or linked file in bundle")
+            return False
+        return True
+
+    if not require_safe(index):
+        return
     parser = EntryAssets()
-    parser.feed((dist / "index.html").read_text(encoding="utf-8-sig"))
+    parser.feed(index.read_text(encoding="utf-8-sig"))
     parser.close()
     paths = set()
     for ref in parser.refs:
@@ -393,7 +407,10 @@ def check_bundle(findings):
         paths.add(path)
     if not any(p.suffix == ".css" for p in paths) or not any(p.suffix in {".js", ".mjs"} for p in paths):
         raise ValueError("built index must reference both entry JS and CSS")
-    manifest = json.loads((dist / ".vite/manifest.json").read_text(encoding="utf-8"))
+    manifest_path = dist / ".vite/manifest.json"
+    if not require_safe(manifest_path):
+        return
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or not all(isinstance(c, dict) for c in manifest.values()):
         raise ValueError("invalid Vite manifest")
 
@@ -453,8 +470,10 @@ def check_bundle(findings):
             continue
         if disk.suffix.lower() in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
             check_text(rel, disk.read_text(encoding="utf-8-sig"), findings)
-    sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0))
-             for p in set().union(*(assets for _, assets in layouts))}
+    all_assets = sorted(set().union(*(assets for _, assets in layouts)))
+    if any(not require_safe(p) for p in all_assets):
+        return
+    sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in all_assets}
     for label, assets in layouts:
         size = sum(sizes[p] for p in assets)
         print(f"{label} JS + CSS (gzip): {size:,} bytes; soft budget < 61,440 (warning-only until v1.0.0).")
