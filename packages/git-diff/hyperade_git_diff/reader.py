@@ -2,6 +2,7 @@
 
 import codecs
 import difflib
+import hashlib
 import json
 import math
 import os
@@ -13,17 +14,15 @@ import threading
 import time
 from bisect import bisect_left
 from collections import Counter, defaultdict
+from functools import cached_property
 from pathlib import Path
 from typing import NamedTuple
 
 from .policy import is_sensitive_path, relative_path, target_info, workspace_path
+from .provenance import CONTENT_LIMIT, Origins, index_entries, inherited_sources, recent_checkpoint
 
 _METADATA_LIMIT = 16 * 1024 * 1024
 _UNTRACKED_LIMIT = 1024 * 1024
-_GRAM = 8
-_GRAM_LIMIT = 16384
-_GRAM_SCAN_LIMIT = 1024
-_CHUNK = 64
 # Leave space below 1 MiB for the node's workspace fields, well below the Hub's 4 MiB.
 _JSON_LIMIT = (1 << 20) - (64 << 10)
 _CONFLICT = frozenset(("DD", "AU", "UD", "UA", "DU", "AA", "UU"))
@@ -38,11 +37,16 @@ class GitReadError(RuntimeError):
     """Git could not safely complete the read."""
 
 
+class _OutputLimit(GitReadError):
+    """A complete result would exceed the caller's cap."""
+
+
 class _Git:
     def __init__(self, root, timeout):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("Invalid Git timeout")
         self.root = root
+        self.changes = {}
         self.deadline = time.monotonic() + timeout
         executable = shutil.which("git.exe" if os.name == "nt" else "git")
         self.available = bool(executable)
@@ -101,7 +105,7 @@ class _Git:
         except OSError:
             raise GitReadError("Git read failed") from None
         if overflow and not prefix:
-            raise GitReadError("Git metadata exceeded its safety limit")
+            raise _OutputLimit("Git metadata exceeded its safety limit")
         if read_error or code not in codes:
             raise GitReadError("Git read failed")
         return code, bytes(out), overflow
@@ -128,6 +132,16 @@ class _Git:
             self.command += ["-c", key + ("=false" if key.endswith(".required") else "=")]
         return True
 
+    def changes_for(self, rev):
+        if rev not in self.changes:
+            self.changes[rev] = {p: c for p, _, c in _raw_changes(self, rev)}
+        return self.changes[rev]
+
+    @cached_property
+    def workspace(self):
+        return _Workspace(self)
+
+    @cached_property
     def head(self):
         _, raw, _ = self.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1))
         return raw.strip().decode("ascii") or None
@@ -214,7 +228,7 @@ def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
                   unborn=False, dirty=False, counts=counts, files=[], truncated=False)
     if not repo:
         return result
-    head = git.head()
+    head = git.head
     branch, entries = _status(git)
     result.update(branch=branch, head=head, unborn=head is None, dirty=bool(entries),
                   truncated=len(entries) > max_files)
@@ -230,13 +244,10 @@ def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
     if remaining < 0:
         result.update(branch=None, head=None, truncated=True)
         return result
-    untracked_paths = [path for path, _, x, y, unsafe in entries[:max_files]
-                       if x + y == "??" and unsafe is None and _safe(git, path)]
-    untracked_hits = _untracked_restricted_hits(git, untracked_paths, head) if untracked_paths else set()
     for path, old, x, y, unsafe in entries[:max_files]:
-        redacted = (not _safe(git, path) if unsafe is None else unsafe) or (
-            x + y == "??" and path in untracked_hits
-        )
+        redacted = not _safe(git, path) if unsafe is None else unsafe
+        if not redacted:
+            redacted = git.workspace.hidden(path, working=y in "AM?" or x == "?")[0]
         row = dict(path=path, orig_path=old, index_status=x, worktree_status=y, redacted=redacted)
         remaining -= _json_size(row) + 1
         if remaining < 0:
@@ -303,7 +314,7 @@ def _exact_moves(git, rev, added, deleted, unsafe):
     if unsafe and len(rev) == 1 and "--cached" not in rev:
         working = {name for name, c in added.items() if not c.new_oid.strip(b"0")}
         if working:
-            for name, _, change in _raw_changes(git, ("--cached",)):
+            for name, change in git.changes_for(("--cached",)).items():
                 if name in working and change.new_oid in sources and (
                         name in unsafe or unsafe.intersection(sources[change.new_oid])):
                     targets[change.new_oid].append(name)
@@ -337,201 +348,133 @@ def _similar_moves(git, rev, added, deleted):
     return moves
 
 
-def _similarity(first, second):
-    """Score how much of restricted source `first` appears in `second`."""
-    if not first or not second:
-        return 0.0
-    src_len, dst_len = len(first), len(second)
-    max_len = max(src_len, dst_len)
-    # Very short sources (< _GRAM bytes) use symmetric ratio to avoid matching
-    # tiny boilerplate lines inside unrelated large files.
-    denom = src_len if src_len >= _GRAM else max_len
-    left_lines = Counter(first.splitlines(keepends=True))
-    right_lines = Counter(second.splitlines(keepends=True))
-    ratio = sum(len(part) * n for part, n in (left_lines & right_lines).items()) / denom
-    if ratio >= 0.5 or min(src_len, dst_len) < _GRAM:
-        return ratio
-    if max_len <= _GRAM_LIMIT:
-        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
-        right = Counter(second[i:i + _GRAM] for i in range(dst_len - _GRAM + 1))
-        return max(ratio, sum((left & right).values()) / (src_len - _GRAM + 1))
-    if src_len <= _GRAM_SCAN_LIMIT:
-        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
-        gram_ratio = sum(n for gram, n in left.items() if gram in second) / (src_len - _GRAM + 1)
-        if gram_ratio >= 0.5:
-            return gram_ratio
-        ratio = max(ratio, gram_ratio)
-    left = Counter(first[i:i + _CHUNK] for i in range(0, src_len, _CHUNK))
-    right = Counter(second[i:i + _CHUNK] for i in range(0, dst_len, _CHUNK))
-    return max(ratio, sum(len(part) * n for part, n in (left & right).items()) / denom)
+def _restricted(path, change):
+    return (is_sensitive_path(path)
+            or any(mode in (b"120000", b"160000") for mode in (change.old_mode, change.new_mode)))
 
 
-def _restricted_moves(git, rev, added, deleted, allowed):
-    """Match unmatched restricted deletions to public additions without passing private paths to Git diff."""
-    if not added or not deleted:
-        return {}, set()
-    blobs = {}
+def _checkpoint_sources(git, removed):
+    # No history scan: use the last capture on this checkout's lineage.
+    def run(args, codes=(0,)):
+        return git.run(*args, codes=codes)[1]
 
-    def read(oid, path=None):
-        key = (oid, path) if path is not None and not oid.strip(b"0") else oid
-        if key not in blobs:
-            blobs[key] = _blob(git, rev, oid, path)
-        return blobs[key]
-
-    sources = []
-    for old, change in deleted.items():
-        if change.old_mode not in (b"100644", b"100755", b"120000") or not change.old_oid.strip(b"0"):
-            continue
-        data = read(change.old_oid)
-        if data:
-            sources.append((old, data))
-    if not sources:
-        return {}, set()
-    dest_hits, src_hits = defaultdict(list), defaultdict(list)
-    blocked = set()
-    for path, change in added.items():
-        if not allowed(path):
-            continue
-        data = read(change.new_oid, path)
-        if data is None:
-            blocked.add(path)
-            continue
-        if not data:
-            continue
-        for old, src_data in sources:
-            if _similarity(src_data, data) >= 0.5:
-                dest_hits[path].append(old)
-                src_hits[old].append(path)
-    blocked.update(dest_hits)
-    moves = {path: olds[0] for path, olds in dest_hits.items()
-             if len(olds) == 1 and len(src_hits[olds[0]]) == 1}
-    return moves, blocked
+    _, previous = recent_checkpoint(git.root, git.head, run)
+    prior = previous.get("head")
+    if prior and prior != git.head:
+        # A move committed since that capture no longer has a HEAD deletion.
+        for path, change in git.changes_for(("--cached", prior)).items():
+            if change.status == b"D" and _restricted(path, change):
+                yield path, change.old_oid
+    known = set(previous.get("staged", ())) | {path for path, _ in previous.get("removed", ())}
+    if known:
+        indexed = index_entries(run(("ls-files", "--stage", "-z")))
+        present = {p: oid for p, (mode, oid) in indexed
+                   if p in known and p not in removed and (mode == "120000" or is_sensitive_path(p))}
+        for path, oid in inherited_sources(previous, present, run):
+            yield path, oid.encode("ascii")
 
 
-def _find_moves(git, rev, changes, unsafe, directories, allowed):
+class _Workspace:
+    """Observe both index transitions once. Never consume a source on a match."""
+
+    def __init__(self, git):
+        self.git = git
+        self.staged = git.changes_for(("--cached",))
+        self.working = git.changes_for(())
+        layers = self.staged, self.working
+        removed = {p for layer in layers for p, c in layer.items()
+                   if c.status == b"D" and _restricted(p, c)}
+        # An edited index entry can disappear from disk. Keep both its HEAD
+        # and its indexed bytes, including on an unborn branch.
+        sources = [(p, layer[p].old_oid) for p in removed for layer in layers
+                   if p in layer and layer[p].old_mode in (b"100644", b"100755", b"120000")]
+        sources.extend(_checkpoint_sources(git, removed))
+
+        def stored(oid):
+            try:
+                return git.run("cat-file", "blob", oid.decode("ascii"), cap=CONTENT_LIMIT)[1]
+            except _OutputLimit:
+                return None
+
+        self.origins = Origins(sources, stored)
+        self.index_hits = {}
+        if sources:
+            for path, change in self.staged.items():
+                if change.status in (b"A", b"M") and not _restricted(path, change):
+                    hidden, old = self.origins.match(change.new_oid)
+                    if hidden:
+                        self.index_hits[path] = old
+
+    def hidden(self, path, *, working, change=None):
+        # Index provenance also covers minus hunks and complete working rewrites.
+        if path in self.index_hits:
+            return True, self.index_hits[path]
+        change = change or self.staged.get(path) or self.working.get(path)
+        if (change and change.old_mode.startswith(b"100") and change.old_oid.strip(b"0")
+                and self.origins.match(change.old_oid)[0]):
+            return True, None  # The old side can disclose a retained value too.
+        if working:
+            return self.origins.match(load=lambda: _regular_file(self.git, path, limit=CONTENT_LIMIT))
+        return False, None
+
+
+def _find_moves(git, rev, changes, unsafe, directories, allowed, private):
     added = {p: c for p, c in changes.items() if c.status == b"A"}
     deleted = {p: c for p, c in changes.items() if c.status == b"D"}
     if not added or not deleted:
+        unsafe.update(private)
         return {}
     exact_moves = _exact_moves(git, rev, added, deleted, unsafe)
     moves = dict(exact_moves)
-    if unsafe and len(rev) == 1 and "--cached" not in rev:
-        working = {p for p in added.keys() - moves.keys() - unsafe if not added[p].new_oid.strip(b"0")}
-        if working:
-            staged_moves, staged_blocked = _staged_restricted_moves(git, working)
-            unsafe.update(staged_blocked)
-            used = set(moves.values())
-            for path, old in staged_moves.items():
-                if old in deleted and old not in used and path in added and path not in moves:
-                    moves[path] = old
-                    used.add(old)
-    restricted_d = {p: deleted[p] for p in deleted.keys() - set(moves.values()) if p in unsafe}
-    candidate_a = {p: added[p] for p in added.keys() - moves.keys() - unsafe}
-    if restricted_d and candidate_a:
-        restricted_moves, restricted_blocked = _restricted_moves(git, rev, candidate_a, restricted_d, allowed)
-        unsafe.update(restricted_blocked)
-        moves.update(restricted_moves)
+    # Protection is many-to-many. Display only unambiguous rename pairs,
+    # leaving partial fields and competing copies as independent changes.
+    unsafe.update(private)
+    counts = Counter(private.values())
+    used = set(moves.values())
+    for path, old in private.items():
+        if path in added and old in deleted and counts[old] == 1 and path not in moves and old not in used:
+            moves[path] = old
     public_a = {p: added[p] for p in added.keys() - moves.keys() - unsafe}
     public_d = {p: deleted[p] for p in deleted.keys() - set(moves.values()) - unsafe}
-    exact_restricted_d = {old: deleted[old] for old in set(exact_moves.values()) if old in unsafe}
     if not public_a:
         return moves
     if public_d:
-        # Apply Git's inexact search limit to the entire unmatched matrix, not
-        # to the filtered subset or a single command-line batch.
+        # Checkpoint stats compare projected public trees. Live Git instead
+        # charges the full unmatched matrix, never a single command-line batch.
         _, raw, _ = git.run("config", "--type=int", "--get", "diff.renameLimit", codes=(0, 1))
         limit = int(raw or 1000)
         exact = sum(bool(added[p].new_oid.strip(b"0")) for p in exact_moves)
-        if not (limit and (len(added) - exact) * (len(deleted) - exact) > limit * limit):
+        pairs = len(public_a) * len(public_d) if len(rev) == 2 else (len(added) - exact) * (len(deleted) - exact)
+        if not limit or pairs <= limit * limit:
             if directories:
                 moves.update(_collision_moves(git, rev, public_a, public_d, directories, allowed))
             leaves_a = {p for p in public_a.keys() - directories if allowed(p)}
             leaves_d = {p for p in public_d.keys() - directories if allowed(p)}
             if leaves_a and leaves_d:
                 moves.update(_similar_moves(git, rev, leaves_a, leaves_d))
-    # Also check still-unmatched public additions against exact-matched restricted
-    # sources so a verbatim copy cannot shield an edited copy from redaction.
-    unmatched_a = {p: added[p] for p in public_a.keys() - moves.keys() - unsafe}
-    if exact_restricted_d and unmatched_a:
-        _, extra_blocked = _restricted_moves(git, rev, unmatched_a, exact_restricted_d, allowed)
-        unsafe.update(extra_blocked)
     return moves
 
 
-def _restricted(path, change):
-    return (is_sensitive_path(path)
-            or any(mode in (b"120000", b"160000") for mode in (change.old_mode, change.new_mode)))
-
-
-def _untracked_restricted_hits(git, untracked_paths, head=None):
-    """Identify untracked files matching or derived from deleted tracked restricted entries."""
-    if not untracked_paths:
-        return set()
-    revs = [("--cached",), ()]
-    if head is not None:
-        revs.insert(0, (head,))
-    restricted_d, seen = {}, set()
-    for rev in revs:
-        for path, _, change in _raw_changes(git, rev):
-            if (change.status == b"D" and _restricted(path, change)
-                    and change.old_mode in (b"100644", b"100755", b"120000")
-                    and change.old_oid.strip(b"0")):
-                key = (change.old_oid, path)
-                if key not in seen:
-                    seen.add(key)
-                    restricted_d[f"{len(seen)}:{path}"] = change
-    if not restricted_d:
-        return set()
-    added = {path: _Change(b"000000", b"100644", b"0" * 40, b"0" * 40, b"A") for path in untracked_paths}
-    _, blocked = _restricted_moves(git, (head,) if head is not None else (), added, restricted_d,
-                                   lambda p: _safe(git, p))
-    return blocked
-
-
-def _staged_restricted_moves(git, paths):
-    """Match staged restricted deletions to added paths without similarity reads in Git."""
-    sources, added, restricted_d = defaultdict(list), {}, {}
-    for path, _, change in _raw_changes(git, ("--cached",)):
-        if change.status == b"D" and _restricted(path, change) and change.old_oid.strip(b"0"):
-            sources[change.old_oid].append(path)
-            restricted_d[path] = change
-        elif change.status == b"A" and path in paths:
-            added[path] = change
-    # If several destinations share a restricted source blob, protect them all.
-    blocked = {path for path, change in added.items() if change.new_oid in sources}
-    exact_targets = defaultdict(list)
-    for path in blocked:
-        exact_targets[added[path].new_oid].append(path)
-    moves = {}
-    for oid, names in exact_targets.items():
-        originals = sources[oid]
-        if len(originals) == len(names) == 1:
-            moves[names[0]] = originals[0]
-    unmatched_a = {p: c for p, c in added.items() if p not in blocked and not _restricted(p, c)}
-    if unmatched_a and restricted_d:
-        # Keep exact-matched restricted sources so a verbatim copy cannot shield an edited copy.
-        similar, extra = _restricted_moves(git, ("--cached",), unmatched_a, restricted_d, lambda _: True)
-        blocked.update(extra)
-        used = set(moves.values())
-        for path, old in similar.items():
-            if old not in used:
-                moves[path] = old
-                used.add(old)
-    return moves, blocked
-
-
-def _candidates(git, rev, *, safe=None):
+def _candidates(git, rev, *, safe=None, private=None, removed_sources=None):
     """Classify both endpoints before similarity, selection, stats or patch reads."""
-    changes, unsafe = {}, set()
-    for path, _, change in _raw_changes(git, rev):
-        changes[path] = change
-        if _restricted(path, change) or safe is not None and not safe(path):
-            unsafe.add(path)
-    if rev == () and changes:
-        unsafe.update(_staged_restricted_moves(git, changes)[1])
-
-    # Even a literal pathspec includes descendants. Include private names here.
+    changes = git.changes_for(rev)
+    # Even omitted names matter: a literal pathspec includes descendants.
     names = sorted(changes)
+    if removed_sources is not None:
+        # Comparing raw HEAD to a filtered snapshot produces synthetic D rows.
+        # Even an exact OID match must not pair one with a public addition.
+        changes = {p: c for p, c in changes.items()
+                   if not (c.status == b"D" and _restricted(p, c) and (p, c.old_oid) not in removed_sources)}
+    unsafe = {p for p, c in changes.items() if _restricted(p, c) or safe is not None and not safe(p)}
+    if private is None:
+        private = {}
+        for path, change in changes.items():
+            if path not in unsafe:
+                working = "--cached" not in rev and change.status in (b"A", b"M")
+                hidden, old = git.workspace.hidden(path, working=working, change=change)
+                if hidden:
+                    private[path] = old
+
     directories = set()
     for name in names:
         i = bisect_left(names, name + "/")
@@ -546,7 +489,7 @@ def _candidates(git, rev, *, safe=None):
         removed = name in directories and changes[name].status == b"D"
         return _safe(git, name, allow_directory=removed, replaced_by=replaced_by)
 
-    moves = _find_moves(git, rev, changes, unsafe, directories, allowed)
+    moves = _find_moves(git, rev, changes, unsafe, directories, allowed, private)
     candidates, collisions = {}, {}
     sources = set(moves.values())
     for path, change in changes.items():
@@ -677,7 +620,7 @@ def _blob(git, rev, oid, path=None):
     return _regular_file(git, path)
 
 
-def _regular_file(git, path):
+def _read_regular(git, path, read):
     if is_sensitive_path(path):
         return None
     try:
@@ -693,18 +636,70 @@ def _regular_file(git, path):
             if (current is None or not stat.S_ISREG(actual.st_mode)
                     or not os.path.samestat(expected, actual) or not os.path.samestat(current, actual)):
                 raise ValueError
-            return stream.read(_UNTRACKED_LIMIT + 1)
+            return read(stream)
     except (OSError, ValueError):
         return None
+
+
+def _regular_file(git, path, *, limit=_UNTRACKED_LIMIT):
+    return _read_regular(git, path, lambda stream: stream.read(limit + 1))
+
+
+def _retains_staged_blob(git, path):
+    """A zero working OID can be an append. Verify the whole prefix, not a preview."""
+    staged = git.changes_for(("--cached",)).get(path)
+    if not staged or not staged.new_mode.startswith(b"100"):
+        return False
+    oid = staged.new_oid.decode("ascii")
+    size = int(git.run("cat-file", "-s", oid)[1])
+
+    def matches(stream):
+        # The staged size counts canonical bytes. Try raw bytes first (also
+        # covers binary), then a text-only CRLF checkout of that same blob.
+        for normalize in (False, True):
+            digest = hashlib.new("sha1" if len(oid) == 40 else "sha256", b"blob %d\0" % size)
+            remaining = size
+            while remaining:
+                block = stream.read(min(remaining, 1 << 20))
+                if not block or time.monotonic() >= git.deadline:
+                    return False
+                if normalize:
+                    if b"\0" in block:
+                        return False
+                    if block.endswith(b"\r") and stream.peek(1).startswith(b"\n"):
+                        block = block[:-1]  # LF is counted in the next block.
+                    block = block.replace(b"\r\n", b"\n")
+                digest.update(block)
+                remaining -= len(block)
+            if digest.hexdigest() == oid:
+                return True
+            stream.seek(0)
+        return False
+
+    return size > 0 and _read_regular(git, path, matches)
 
 
 def _collision_moves(git, rev, added, deleted, directories, allowed):
     """A prefix cannot be given to Git, even for inexact rename detection.
 
-    For a move into/out of that directory, compare only validated single
-    blobs. Count common line bytes, not a quadratic matrix of line pairs.
+    Ask for stored rename metadata without pathspecs, independently of the
+    patch read cap. Never apply an index score to a working replacement.
     """
     moves = {}
+    if rev and added and deleted:
+        source = (("diff-tree", "-r", "--no-commit-id", *rev) if len(rev) == 2
+                  else ("diff-index", "--cached", "HEAD"))
+        _, raw, _ = git.run(*source, "--no-ext-diff", "--no-textconv", "-M",
+                            "--diff-filter=R", "--name-status", "-z", "--")
+        fields = iter(_fields(raw))
+        for _, old, path in zip(fields, fields, fields, strict=True):
+            old, path = os.fsdecode(old), os.fsdecode(path)
+            if (old in deleted and path in added and (old in directories or path in directories)
+                    and allowed(path) and allowed(old, path)
+                    and (added[path].new_oid.strip(b"0") or _retains_staged_blob(git, path))):
+                moves[path] = old
+                del added[path], deleted[old]
+    # Working blobs may not exist in the object database.
     for parent in sorted(directories & (added.keys() | deleted.keys())):
         into = parent in deleted
         children = added if into else deleted
@@ -765,6 +760,7 @@ def _lines(data):
 
 def _whole_file_patch(data, entry, context, budget, *, mode, deleted=False, old_data=None, old_mode=None):
     path = entry["path"]
+    # Rename and mode changes are independent of whether a hunk can be shown.
     header = b""
     if old_data is not None:
         old = entry["orig_path"]
@@ -772,29 +768,20 @@ def _whole_file_patch(data, entry, context, budget, *, mode, deleted=False, old_
         if old_mode is not None and old_mode != mode:
             header += b"old mode %s\nnew mode %s\n" % (old_mode, mode)
         header += f"rename from {old}\nrename to {path}\n".encode()
+        entry["diff"], entry["truncated"] = _clip(header, budget)
     if b"\0" in data or old_data is not None and b"\0" in old_data:
         entry["binary"] = True
-        if header:
-            diff, truncated = _clip(header, budget, len(header) > budget)
-            entry.update(diff=diff, truncated=truncated)
         return
     if len(data) > _UNTRACKED_LIMIT or old_data is not None and len(old_data) > _UNTRACKED_LIMIT:
         entry["truncated"] = True
-        if header:
-            diff, _ = _clip(header, budget, True)
-            entry.update(diff=diff, truncated=True)
         return
     try:
         lines = _lines(data)
         original = _lines(old_data) if old_data is not None else []
     except UnicodeDecodeError:
         entry["binary"] = True
-        if header:
-            diff, truncated = _clip(header, budget, len(header) > budget)
-            entry.update(diff=diff, truncated=truncated)
         return
     if old_data is not None:
-        old = entry["orig_path"]
         patch = difflib.unified_diff(original, lines, f"a/{old}", f"b/{path}", n=context)
     else:
         if deleted:
@@ -889,7 +876,7 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
         add(selected, redacted=True)
     else:
         rev = () if scope == "unstaged" else ("--cached",) if scope == "staged" else (
-            git.head() or git.run("hash-object", "-t", "tree", "--stdin")[1].strip().decode("ascii"),
+            git.head or git.run("hash-object", "-t", "tree", "--stdin")[1].strip().decode("ascii"),
         )
         candidates, collisions = _candidates(git, rev)
         if selected is not None:
@@ -918,13 +905,11 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
             read_patch(entry, _tracked_patch, git, rev, collisions)
         if not result["truncated"] and (include_untracked or selected is not None):
             _, entries = _status(git, renames=False)
-            untracked_paths = [path for path, _, x, y, _ in entries
-                               if x + y == "??" and (selected is None or path == selected) and _safe(git, path)]
-            untracked_hits = _untracked_restricted_hits(git, untracked_paths, git.head()) if untracked_paths else set()
             for path, _, x, y, _ in entries:
                 if x + y != "??" or selected is not None and path != selected:
                     continue
-                entry = add(path, redacted=not _safe(git, path) or path in untracked_hits, untracked=True)
+                entry = add(path, redacted=not _safe(git, path) or git.workspace.hidden(path, working=True)[0],
+                            untracked=True)
                 if entry is None:
                     break
                 if not entry["redacted"]:

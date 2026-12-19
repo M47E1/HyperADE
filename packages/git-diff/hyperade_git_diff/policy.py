@@ -14,7 +14,7 @@ _PRIVATE = frozenset((".git", ".ssh", ".gnupg", "node_modules", ".scratch", ".hy
                       ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json", "stt.json",
                       "automations-secrets.json", ".gitconfig", "bridge.json", "tracker.json", "channels.json",
                       *AGENT_DIRS, *_IDENTITY))
-_SECRETS = (".key", ".pem", ".token", ".pfx", ".db", ".db-wal", ".db-shm", ".lock")
+_SECRETS = (".key", ".pem", ".token", ".pfx", ".p12", ".part", ".db", ".db-wal", ".db-shm", ".lock")
 _INVALID = re.compile(r'[<>:"|?*\x00-\x1f\x7f-\x9f\ud800-\udfff]')
 _DEVICE = re.compile(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]|CONIN\$|CONOUT\$", re.I)
 

@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 from time import monotonic
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -184,12 +184,18 @@ def _discard_refs(git):
     return ref, ref.replace(cp._PREFIX, cp._BASES)
 
 
+def _absent_digest(names):
+    # A tree cannot distinguish selected, absent paths from unselected ones.
+    return sha256(b"\0".join(name.encode() for name in sorted(names))).hexdigest()
+
+
 def _protect(git, saved):
     with cp._index(git):
         _pathspec(git, ("add", "-f"), [p for p in saved if saved[p]])
         tree = git._write(("write-tree",)).decode().strip()
     meta = dict(kind="pre_discard", tree=tree)
-    commit = git._write(("commit-tree", tree, "-m", json.dumps(meta))).decode().strip()
+    absent = _absent_digest(name for name, info in saved.items() if info is None)
+    commit = git._write(("commit-tree", tree, "-m", json.dumps(dict(meta, absent=absent)))).decode().strip()
     ref, receipt = _discard_refs(git)
     cp._feed(git, ("update-ref", "--no-deref", "--stdin"), f"update {ref} {commit}\ndelete {receipt}\n".encode())
     return dict(commit=commit, **meta)
@@ -292,29 +298,6 @@ def _parse_receipt(raw):
         raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt") from None
 
 
-def _extra_matches_index(workspace, extra, after):
-    # Extra paths were absent from the pre-discard snapshot; unlink only if the
-    # current index entry still checks out to the recorded post-discard bytes.
-    worktree = _git(workspace)
-    probe = _probe(worktree)
-    _worktree_config(worktree, probe)
-    _check_filters(worktree, probe, extra)
-    mismatched = []
-    with TemporaryDirectory() as tmp:
-        prefix = Path(tmp).as_posix() + "/"
-        cp._feed(worktree, ("checkout-index", "-f", "-z", "--prefix=" + prefix, "--stdin"),
-                 b"".join(name.encode() + b"\0" for name in extra))
-        for name in extra:
-            staged = Path(tmp) / name
-            try:
-                info = staged.lstat()
-                if not stat.S_ISREG(info.st_mode) or _fingerprint(staged, info)[1] != after[name][1]:
-                    mismatched.append(name)
-            except (OSError, GitOpError):
-                mismatched.append(name)
-    return mismatched
-
-
 def undo_discard(workspace, checkpoint_id=None, *, check=None):
     if checkpoint_id is not None and (not isinstance(checkpoint_id, str) or not cp._OID.fullmatch(checkpoint_id)):
         _invalid("Invalid discard checkpoint")
@@ -331,8 +314,19 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
     if unverified or not after:
         raise GitOpError(409, "checkpoint_conflict", "Discard not verified; protection checkpoint preserved",
                          checkpoint_id=commit, unverified_paths=unverified)
-    tree = _rev(git, commit + "^{tree}")
+    # Check the set of checkouts missing from the tree independently
+    # of today's index. Older protection commits only recorded kind and tree.
+    try:
+        tree, subject = git._exec(("show", "-s", "--format=%T %s", commit)).decode().split(" ", 1)
+        meta = json.loads(subject)
+        if not isinstance(meta, dict) or meta.get("kind") != "pre_discard" or meta.get("tree") != tree:
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise GitOpError(409, "invalid_checkpoint", "Invalid discard protection") from None
     before = cp._entries(git, tree)
+    absent = meta.get("absent")
+    if absent is not None and absent != _absent_digest(after.keys() - before.keys()):
+        raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt")
     # An unlinked file must have saved bytes. Validate the entire plan before restoring any path.
     if any(expected is None and name not in before for name, expected in after.items()):
         raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt")
@@ -350,27 +344,40 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
             raise GitOpError(409, "checkpoint_conflict",
                              "Discard receipt is missing removed files; protection checkpoint preserved",
                              checkpoint_id=commit, unverified_paths=missing_untracked)
-    # Only checkout of a locally deleted index entry can create an unsaved file.
-    extra = sorted(after.keys() - before.keys())
-    if extra:
-        index = _index_entries(git, extra)
-        for name in extra:
+    # Every non-null fingerprint came from checkout, including files we
+    # would overwrite rather than unlink. Validate the whole plan first.
+    changed = GitOpError(409, "checkpoint_conflict", "Discarded files have since changed", checkpoint_id=commit)
+    tracked = [name for name, expected in after.items() if expected is not None]
+    if tracked:
+        index = _index_entries(git, tracked)
+        for name in tracked:
             match index.get(name):
                 case [[tag, "100644" | "100755", _, "0"]] if tag != "S":
                     continue
+                case None:
+                    # Unstaging a new file can remove its index entry entirely.
+                    raise changed
                 case _:
                     raise GitOpError(409, "invalid_checkpoint", "Invalid discard receipt")
-    changed = GitOpError(409, "checkpoint_conflict", "Discarded files have since changed")
     saved = {}
     for name, expected in after.items():
         info = _file(git.root, name, check)
         saved[name] = cp._eligible(git.root, name) if info else None
         if _fingerprint(git.root / name, info) != expected:
             raise changed
-    if extra and (mismatched := _extra_matches_index(git.root, extra, after)):
-        raise GitOpError(409, "checkpoint_conflict",
-                         "Discarded files no longer match the index; protection checkpoint preserved",
-                         checkpoint_id=commit, unverified_paths=mismatched)
+    if tracked:
+        # Unstage can turn identical checkout bytes into the user's only
+        # copy. Compare content under checkout rules, not the raw restore
+        # configuration. The fingerprint above already covers the live mode.
+        worktree = copy(git)
+        worktree.command = git.command.copy()
+        worktree.env = git.env.copy()
+        _worktree_config(worktree, _probe(git))
+        mismatched = worktree._exec(("-c", "core.filemode=false", "diff", "--name-only", "-z", "--no-renames",
+                                     "--no-ext-diff", "--no-textconv", "--", *tracked))
+        if mismatched:
+            raise GitOpError(409, "checkpoint_conflict", "Checkout differs from index; protection checkpoint preserved",
+                             checkpoint_id=commit, unverified_paths=mismatched.decode().rstrip("\0").split("\0"))
     # Use raw bytes and only restore paths actually changed by this discard.
     restore = before.keys() & after.keys()
     if restore:
@@ -379,7 +386,7 @@ def undo_discard(workspace, checkpoint_id=None, *, check=None):
             if any(cp._eligible(git.root, p) != saved[p] for p in restore):
                 raise changed
             cp._feed(git, ("checkout-index", "-f", "-z", "--stdin"), b"".join(p.encode() + b"\0" for p in restore))
-    for name in extra:
+    for name in sorted(after.keys() - before.keys()):
         if cp._eligible(git.root, name) != saved[name]:
             raise changed
         _plain(git.root / name).unlink()

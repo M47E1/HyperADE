@@ -1,38 +1,25 @@
 """Parentless snapshots in private refs. Never check out a branch or use the real index."""
 
-from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from hashlib import sha1, sha256
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
-import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
-from time import monotonic
 
+from .provenance import (CHECKPOINT_KINDS as _KINDS, CHECKPOINT_PREFIX as _PREFIX, CONTENT_LIMIT,
+                         OID as _OID, Origins, checkpoint_scope as _scope, index_entries,
+                         inherited_sources, recent_checkpoint)
 from .runner import AGENT_DIRS, Git, GitOpError
 from .worktree import _plain, _protected as _identity
 
-_PREFIX = "refs/hyperade/checkpoints/"
 _BASES = "refs/hyperade/checkpoint-bases/"
 _KEEP = 30
-_BLOB_LIMIT = 1024 * 1024
-_GRAM = 8
-_GRAM_LIMIT = 16384
-_GRAM_SCAN_LIMIT = 1024
-_CHUNK = 64
-_OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-_KINDS = ("before", "after", "pre_restore")
 _STATS = ("files_changed", "additions", "deletions")
-
-
-def _scope(root):
-    # One hash component, with a worktree prefix for cleanup across all adapters.
-    return _PREFIX + sha256(os.fsencode(os.path.normcase(root))).hexdigest()[:24]
 
 
 def _prefix(root, thread_id):
@@ -88,7 +75,8 @@ def _protected(name):
         part = part.rstrip(" .")
         if (part in (".gnupg", "node_modules", ".scratch", ".hyperade-private", "receipts",
                      ".env", "nodes.json", "ssh-nodes.json", "notify.json", "setup.json", "secrets.json")
-                or part.startswith((".env.", ".token-", "id_rsa", "id_ed25519"))
+                or part.startswith((".env.", ".token-", "id_rsa", "id_ed25519", "state.db"))
+                or any(part.startswith(agent + "-") for agent in AGENT_DIRS)
                 or part.endswith((".key", ".pem", ".token", ".pfx", ".p12", ".db", ".db-wal",
                                   ".db-shm", ".lock", ".part"))):
             return True
@@ -113,9 +101,9 @@ def _feed(git, args, data):
         git._write(args, stdin=stream)
 
 
-def _tree_entries(git, ref):
+def _tree_entries(git, ref, codes=(0,)):
     entries = {}
-    for record in git._exec(("ls-tree", "-rz", ref)).decode().split("\0"):
+    for record in git._exec(("ls-tree", "-rz", ref), codes).decode().split("\0"):
         if record:
             meta, path = record.split("\t", 1)
             mode, kind, oid = meta.split(" ", 2)
@@ -124,56 +112,15 @@ def _tree_entries(git, ref):
     return entries
 
 
-def _restricted_source_match(first, second):
-    """Return True when a substantial portion of restricted source `first` appears in `second`."""
-    if not first or not second:
-        return False
-    src_len, dst_len = len(first), len(second)
-    max_len = max(src_len, dst_len)
-    denom = src_len if src_len >= _GRAM else max_len
-    left_lines = Counter(first.splitlines(keepends=True))
-    right_lines = Counter(second.splitlines(keepends=True))
-    if sum(len(part) * n for part, n in (left_lines & right_lines).items()) / denom >= 0.5:
-        return True
-    if min(src_len, dst_len) < _GRAM:
-        return False
-    if max_len <= _GRAM_LIMIT:
-        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
-        right = Counter(second[i:i + _GRAM] for i in range(dst_len - _GRAM + 1))
-        return sum((left & right).values()) / (src_len - _GRAM + 1) >= 0.5
-    if src_len <= _GRAM_SCAN_LIMIT:
-        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
-        if sum(n for gram, n in left.items() if gram in second) / (src_len - _GRAM + 1) >= 0.5:
-            return True
-    left = Counter(first[i:i + _CHUNK] for i in range(0, src_len, _CHUNK))
-    right = Counter(second[i:i + _CHUNK] for i in range(0, dst_len, _CHUNK))
-    return sum(len(part) * n for part, n in (left & right).items()) / denom >= 0.5
-
-
-def _read_blob_prefix(git, oid):
-    remaining = git.deadline - monotonic()
-    if remaining <= 0:
-        raise GitOpError(504, "git_timeout", "Git operation timed out")
+def _blob(git, oid):
+    # Content comparison uses object handles only. Never open a protected
+    # worktree path, pass bytes on the command line or create a candidate blob.
     try:
-        with subprocess.Popen([*git.command, "cat-file", "blob", oid], cwd=git.root, env=git.env,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as proc:
-            data = proc.stdout.read(_BLOB_LIMIT + 1)
-            if len(data) > _BLOB_LIMIT:
-                proc.kill()
-            try:
-                code = proc.wait(timeout=max(0, git.deadline - monotonic()))
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise
-    except subprocess.TimeoutExpired:
-        raise GitOpError(504, "git_timeout", "Git operation timed out") from None
-    except OSError:
+        return git._exec(("cat-file", "blob", oid), limit=CONTENT_LIMIT)
+    except GitOpError as exc:
+        if exc.code != "git_output_limit":
+            raise
         return None
-    if len(data) <= _BLOB_LIMIT and code != 0:
-        return None
-    return data
 
 
 def _read_live_prefix(root, name, expected):
@@ -181,87 +128,94 @@ def _read_live_prefix(root, name, expected):
         path = _plain(root / name)
         with path.open("rb") as stream:
             actual = os.fstat(stream.fileno())
+            # Windows fstat and lstat can report distinct ctimes for the
+            # very same handle. Compare that field only between like probes.
             if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
-                    or (actual.st_dev, actual.st_ino, actual.st_mode, actual.st_size,
-                        actual.st_mtime_ns, actual.st_ctime_ns) != expected):
+                    or (actual.st_dev, actual.st_ino) != expected[:2]
+                    or _eligible(root, name) != expected):
                 return None
-            return stream.read(_BLOB_LIMIT + 1)
+            return stream.read(CONTENT_LIMIT + 1)
     except (OSError, GitOpError):
         return None
 
 
-def _dirty_paths(git):
-    dirty = set()
-    raw = git._exec(("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"))
-    for record in raw.decode().split("\0"):
-        if record:
-            dirty.add(record[3:])
-    return dirty
+def _restricted(entries):
+    return {path: oid for path, (mode, oid) in entries.items() if mode == "120000" or _protected(path)}
 
 
-def _filter_restricted_destinations(git, paths, *, head=None, dirty=(), base_tree=None, base_heads=()):
-    """Exclude eligible paths matching or derived from tracked restricted sources before git add."""
-    if not paths:
-        return paths
-    commits = []
-    for commit in (head, *base_heads):
-        if commit and _OID.fullmatch(commit) and commit not in commits:
-            commits.append(commit)
-    if not commits:
-        return paths
-    head_entries = _tree_entries(git, head) if head else {}
-    base_entries = _tree_entries(git, base_tree) if base_tree else None
-    restricted_oids = {}
-    for commit in commits:
-        tree = git.run("rev-parse", "--verify", "--quiet", commit + "^{tree}", codes=(0, 1)).decode().strip()
-        if not tree:
-            continue
-        entries = head_entries if commit == head else _tree_entries(git, tree)
-        for path, (mode, oid) in entries.items():
-            if mode in ("100644", "100755", "120000") and (_protected(path) or mode == "120000"):
-                restricted_oids.setdefault(oid, mode)
-    if not restricted_oids:
-        return paths
-    candidates = [
-        name for name in paths
-        if name not in head_entries
-        or name in dirty
-        or (base_entries is not None and base_entries.get(name) != head_entries.get(name))
-    ]
-    if not candidates:
-        return paths
-    restricted_blobs = [data for oid in restricted_oids if (data := _read_blob_prefix(git, oid))]
-    kept = dict(paths)
-    for name in candidates:
-        data = _read_live_prefix(git.root, name, paths[name])
-        if data is None:
-            kept.pop(name, None)
-            continue
-        if len(data) <= _BLOB_LIMIT:
-            blob_oid = sha1(b"blob %d\0" % len(data) + data).hexdigest()
-            if blob_oid in restricted_oids:
-                kept.pop(name, None)
+def _metadata(git, row):
+    return json.loads(git._exec(("show", "-s", "--format=%s", row["commit"])))
+
+
+def _previous(git, history, base, head):
+    for entry in history:
+        if entry["tree"] == base:
+            return base, _metadata(git, entry)
+    return recent_checkpoint(git.root, head, git._exec)
+
+
+class _Lineage:
+    """Resolve the real index and displaced sources before switching indexes."""
+
+    def __init__(self, git, base=None, history=()):
+        self.head = _current_head(git)
+        self.entries = _tree_entries(git, self.head) if self.head else {}
+        prior_tree, previous = _previous(git, history, base, self.head)
+        self.before = _tree_entries(git, base or prior_tree) if base or prior_tree else self.entries
+        self.hidden = previous.get("private", {})
+        prior = previous.get("head")
+        self.index = dict(index_entries(git._exec(("ls-files", "--stage", "-z"))))
+        raw = git._exec(("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"))
+        self.dirty = {r[3:]: r[:2] for r in raw.decode().split("\0") if r}
+        indexed = _restricted(self.index)
+        # Remember an index-only source even when the public tree deduplicates.
+        self.staged = {p: oid for p, oid in indexed.items() if self.entries.get(p) != self.index[p]}
+        candidates = set(indexed.items()) | set(_restricted(self.entries).items())
+        if prior and prior != self.head and _OID.fullmatch(prior):
+            candidates.update(_restricted(_tree_entries(git, prior, codes=(0, 128))).items())
+        candidates.update(_restricted(self.before).items())
+        present = {p: oid for p, oid in indexed.items() if self.dirty.get(p, "  ")[1] != "D"}
+        self.removed = {(p, oid) for p, oid in candidates if p not in present}
+        self.removed.update(inherited_sources(previous, present, git._exec))
+        self.origins = Origins(self.removed, lambda oid: _blob(git, oid))
+
+    def filter(self, git, paths):
+        kept = {}
+        for name, info in paths.items():
+            indexed = self.index.get(name)
+            if indexed and indexed[0] == "120000":
                 continue
-        if data and any(_restricted_source_match(src, data) for src in restricted_blobs):
-            kept.pop(name, None)
-    return kept
+            # An unchanged HEAD file may itself be a committed destination
+            # omitted from the last public snapshot.
+            entry = self.entries.get(name)
+            before = self.before.get(name)
+            if not self.removed or (entry and name not in self.dirty and name not in self.hidden and before == entry):
+                kept[name] = info
+                continue
+            if (indexed and (indexed != entry or before != indexed or name in self.hidden)
+                    and self.origins.match(indexed[1])[0]):
+                continue
+            if not self.origins.match(load=lambda: _read_live_prefix(git.root, name, info))[0]:
+                kept[name] = info
+        return kept
 
 
-def _snapshot(git, *, base_tree=None, base_heads=()):
-    # Collect status against the real index before switching to the temporary snapshot index.
-    head = _current_head(git)
-    dirty = _dirty_paths(git) if (head or base_heads) else set()
+def _remove_paths(git, names):
+    if names:
+        _feed(git, ("update-index", "--force-remove", "-z", "--stdin"),
+              b"".join(p.encode() + b"\0" for p in names))
+
+
+def _snapshot(git, lineage=None):
+    lineage = lineage or _Lineage(git)
+    head = lineage.head
     with _index(git):
         # Enumerate before reading HEAD: ignorecase would hide case-only renames.
         paths = {p: info for p in _names(git, "--others") if (info := _eligible(git.root, p))}
-        paths = _filter_restricted_destinations(git, paths, head=head, dirty=dirty,
-                                                base_tree=base_tree, base_heads=base_heads)
+        paths = lineage.filter(git, paths)
         if head:
             git._write(("read-tree", "HEAD"))
-            removed = _names(git, "--cached") - paths.keys()
-            if removed:
-                _feed(git, ("update-index", "--force-remove", "-z", "--stdin"),
-                      b"".join(p.encode() + b"\0" for p in removed))
+            _remove_paths(git, _names(git, "--cached") - paths.keys())
         if paths:
             _feed(git, ("add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"),
                   b"".join(p.encode() + b"\0" for p in paths))
@@ -312,20 +266,57 @@ def _clear_checkpoints(git, root):
         _feed(git, ("update-ref", "--no-deref", "--stdin"), "".join(deletes).encode())
 
 
-def _stats(git, base, tree):
+def _tree_private(git, base, tree, removed):
+    """Resolve provenance once, before Git can assign a public rename or template."""
+    if base == tree:
+        return {}
+    before, after = _tree_entries(git, base), _tree_entries(git, tree)
+    old, new = _restricted(before), _restricted(after)
+    # Absence from a policy-filtered tree is not a deletion. Only lineage
+    # observed against the real index and checkout can supply displaced blobs.
+    sources = {(p, oid) for p, oid in removed if new.get(p) != oid}
+    private = {p: None for p in old.keys() | new.keys() if before.get(p) != after.get(p)}
+    # An exact move into a protected name also hides its public minus side.
+    incoming = {new[p] for p in new.keys() - before.keys()}
+    for path in before.keys() - after.keys():
+        if before[path][1] in incoming:
+            private[path] = None
+    if sources:
+        origins = Origins(sources, lambda oid: _blob(git, oid))
+        for path in before.keys() | after.keys():
+            if path in private or before.get(path) == after.get(path):
+                continue
+            if path in before and origins.match(before[path][1])[0]:
+                private[path] = None
+            elif path in after:
+                hidden, origin = origins.match(after[path][1])
+                if hidden:
+                    private[path] = origin
+    return private
+
+
+def _stats(git, base, tree, private):
     if base == tree:
         return dict.fromkeys(_STATS, 0)
+    # Filtering already paired numstat rows cannot recover a public rename
+    # displaced by a private match. Run Git's matcher on the public pair.
+    if private:
+        with _index(git):
+            def public(ref):
+                git._write(("read-tree", ref))
+                _remove_paths(git, private)
+                return git._write(("write-tree",)).decode().strip()
+
+            base, tree = public(base), public(tree)
     git.env["GIT_ATTR_SOURCE"] = tree
-    raw = git._exec(("diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", "--find-renames",
-                     base, tree, "--"))
+    raw = git._exec(("diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv",
+                     "--find-renames", base, tree, "--"))
     files = additions = deletions = 0
-    records = iter(raw.rstrip(b"\0").split(b"\0") if raw else ())
+    records = iter(raw.removesuffix(b"\0").split(b"\0") if raw else ())
     for record in records:
         added, removed, name = record.split(b"\t", 2)
-        # Consume both -z rename fields before testing either path.
-        names = (name,) if name else (next(records), next(records))
-        if any(_protected(path.decode(errors="replace")) for path in names):
-            continue
+        if not name:
+            next(records), next(records)  # -z rename: two separately terminated paths
         files += 1
         if added != b"-":
             additions += int(added)
@@ -333,35 +324,34 @@ def _stats(git, base, tree):
     return dict(files_changed=files, additions=additions, deletions=deletions)
 
 
-def _recorded_head(git, entry):
-    subject = git._exec(("show", "-s", "--format=%s", entry["commit"])).decode().strip()
-    try:
-        recorded = json.loads(subject).get("head")
-    except (ValueError, AttributeError):
-        return None
-    return recorded if isinstance(recorded, str) and _OID.fullmatch(recorded) else None
-
-
 def _current_head(git):
     value = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
     return value if _OID.fullmatch(value) else None
 
 
-def _store(git, prefix, history, kind, tree, base):
+def _store(git, prefix, history, kind, tree, base, lineage=None):
     last = history[0] if history else None
-    head = _current_head(git)
+    base = base or (last["tree"] if last else tree)
+    lineage = lineage or _Lineage(git, base, history)
+    # Removing only a protected file can leave both HEAD and the public
+    # tree unchanged. Do not deduplicate away the sole record of that move.
+    removed = [list(pair) for pair in sorted(lineage.removed)]
     if last and tree == last["tree"] and kind != "pre_restore":
-        # Preserve a fresh checkpoint when HEAD moved so a new committed restricted file is not lost.
-        if head is None or _recorded_head(git, last) == head:
+        previous = _metadata(git, last)
+        if (previous.get("head") == lineage.head and previous.get("staged", {}) == lineage.staged
+                and previous.get("removed", []) == removed):
             return None
     seq = last["seq"] + 1 if last else 1
-    base = base or (last["tree"] if last else tree)
+    private = _tree_private(git, base, tree, lineage.removed)
     meta = dict(kind=kind, base_tree=base, ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                **_stats(git, base, tree))
-    commit_meta = dict(meta)
-    if head is not None:
-        commit_meta["head"] = head
-    commit = git._write(("commit-tree", tree, "-m", json.dumps(commit_meta, separators=(",", ":")))).decode().strip()
+                **_stats(git, base, tree, private))
+    # The public API never includes provenance. Persist decisions alongside
+    # the exact tree pair so later reads need neither private blobs nor live paths.
+    commit_meta = dict(meta, head=lineage.head, staged=lineage.staged, removed=removed, private=private)
+    with TemporaryFile() as stream:
+        stream.write(json.dumps(commit_meta, separators=(",", ":")).encode())
+        stream.seek(0)
+        commit = git._write(("commit-tree", tree, "-F", "-"), stdin=stream).decode().strip()
     # A hash in JSON is not a GC root. Pin only the base tree, not its whole history.
     bases = prefix.replace(_PREFIX, _BASES)
     changes = [f"create {prefix}{seq} {commit}\n", f"create {bases}{seq} {base}\n"]
@@ -378,9 +368,9 @@ def create_checkpoint(workspace, thread_id, kind="before", *, tree=None, base_tr
     prefix = _prefix(git.root, thread_id)
     history = _history(git, prefix)
     effective_base = base_tree or (history[0]["tree"] if history else None)
-    base_heads = _base_heads(git, history, effective_base) if effective_base else ()
-    captured = tree or _snapshot(git, base_tree=effective_base, base_heads=base_heads)[0]
-    return _store(git, prefix, history, kind, captured, base_tree)
+    lineage = _Lineage(git, effective_base, history)
+    captured = tree or _snapshot(git, lineage)[0]
+    return _store(git, prefix, history, kind, captured, base_tree, lineage)
 
 
 def _target(history, seq):
@@ -477,98 +467,6 @@ def restore_checkpoint(workspace, thread_id, seq):
     return dict(ok=True, seq=seq, pre_restore=protection)
 
 
-def _base_heads(git, history, base_tree, *, max_seq=None):
-    heads = []
-    current = _current_head(git)
-    if current:
-        heads.append(current)
-    for entry in history:
-        if max_seq is not None and entry["seq"] > max_seq:
-            continue
-        if entry["tree"] != base_tree and entry["seq"] != max_seq:
-            continue
-        recorded = _recorded_head(git, entry)
-        if recorded and recorded not in heads:
-            heads.append(recorded)
-    return heads
-
-
-def _redact_from_heads(git, source, history, row, visible, reader, safe, remaining):
-    """Redact checkpoint additions derived from tracked restricted files stripped out of base_tree."""
-    heads = _base_heads(git, history, row["base_tree"], max_seq=row["seq"])
-    if not heads:
-        return remaining
-    present = set(_tree_entries(git, row["base_tree"]))
-    sources, by_oid = {}, {}
-    origins = {}
-    for commit in heads:
-        tree = git.run("rev-parse", "--verify", "--quiet", commit + "^{tree}", codes=(0, 1)).decode().strip()
-        if not tree:
-            continue
-        for path, (mode, oid) in _tree_entries(git, tree).items():
-            if mode not in ("100644", "100755", "120000") or path in present:
-                continue
-            if not safe(path) or mode == "120000":
-                key = f"{oid}:{path}"
-                if key in origins:
-                    continue
-                oid_b, mode_b = oid.encode("ascii"), mode.encode("ascii")
-                sources[key] = reader._Change(mode_b, b"000000", oid_b, b"0" * 40, b"D")
-                origins[key] = path
-                by_oid.setdefault(oid_b, []).append(path)
-    if not sources:
-        return remaining
-    after_entries = {
-        path: (mode.encode("ascii"), oid.encode("ascii"))
-        for path, (mode, oid) in _tree_entries(git, row["tree"]).items()
-        if mode in ("100644", "100755")
-    }
-    added, pair_by_path = {}, {}
-    for pair in visible:
-        path, _ = pair
-        info = after_entries.get(path)
-        if info is None:
-            continue
-        mode_b, oid_b = info
-        added[path] = reader._Change(b"000000", mode_b, b"0" * 40, oid_b, b"A")
-        pair_by_path[path] = pair
-    if not added:
-        return remaining
-    blocked = set()
-    matched_origin = {}
-    for path, change in added.items():
-        if change.new_oid in by_oid:
-            blocked.add(path)
-            names = set(by_oid[change.new_oid])
-            if len(names) == 1:
-                matched_origin[path] = next(iter(names))
-    unmatched = {path: change for path, change in added.items() if path not in blocked}
-    if unmatched:
-        # Keep exact-matched restricted sources so a verbatim copy cannot shield an edited copy.
-        moves, extra = reader._restricted_moves(source, (row["base_tree"], row["tree"]),
-                                                unmatched, sources, lambda _: True)
-        blocked.update(extra)
-        for path, key in moves.items():
-            matched_origin[path] = origins[key]
-    for path in blocked:
-        pair = pair_by_path[path]
-        entry = visible.pop(pair)
-        entry.update(redacted=True, diff="", additions=0, deletions=0, binary=False, truncated=False)
-        origin = matched_origin.get(path)
-        if origin is not None:
-            delta = reader._json_size(origin) - reader._json_size(entry["orig_path"])
-            if delta <= remaining:
-                entry["orig_path"] = origin
-                remaining -= delta
-            elif entry["orig_path"] is not None:
-                remaining += reader._json_size(entry["orig_path"]) - reader._json_size(None)
-                entry["orig_path"] = None
-        elif entry["orig_path"] is not None:
-            remaining += reader._json_size(entry["orig_path"]) - reader._json_size(None)
-            entry["orig_path"] = None
-    return remaining
-
-
 def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
     """The node supplies git-diff's reader; git-ops stays standalone."""
     git = _git(workspace)
@@ -593,7 +491,15 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
     try:
         # Check historical paths against both policies before similarity reads.
         # File/directory swaps in these trees need not match the live checkout.
-        candidates, collisions = reader._candidates(source, rev, safe=safe)
+        meta = _metadata(git, row)
+        private = meta.get("private")
+        removed = meta.get("removed")
+        if private is None:  # Legacy checkpoints predate stored per-tree decisions.
+            lineage = _Lineage(git, rev[0], [r for r in history if r["seq"] < seq])
+            removed = lineage.removed
+            private = _tree_private(git, *rev, removed)
+        sources = {(p, oid.encode("ascii")) for p, oid in removed} if removed is not None else None
+        candidates, collisions = reader._candidates(source, rev, safe=safe, private=private, removed_sources=sources)
         for (path, old), indirect in candidates.items():
             redacted = indirect or any(not safe(p) for p in (path, old) if p)
             entry = dict(path=path, orig_path=old, additions=0, deletions=0, diff="", binary=False,
@@ -606,8 +512,6 @@ def checkpoint_diff(workspace, thread_id, seq, *, reader, max_bytes=262144):
             result["files"].append(entry)
             if not redacted:
                 visible[path, old] = entry
-        if visible:
-            remaining = _redact_from_heads(git, source, history, row, visible, reader, safe, remaining)
         reader._tracked_stats(source, rev, visible, collisions)
         for entry in visible.values():
             reader._tracked_patch(source, rev, collisions, entry, 3, min(budget, remaining // 2))

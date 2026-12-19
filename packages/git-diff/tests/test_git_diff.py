@@ -431,6 +431,255 @@ class GitDiffTests(unittest.TestCase):
         self.assertEqual((direct["redacted"], direct["diff"], direct["additions"]), (True, "", 0))
         self.assertNotIn("sk-unborn", direct["diff"])
 
+    def test_structured_moves_survive_formatting_trimming_and_index_replacement(self):
+        self.init()
+        public = "DEBUG=1\n" + "# shared defaults\n" * 40
+        cases = {
+            "secrets.json": ("pretty.json", '{"api_key":"fixture"}', '{\n  "api_key": "fixture"\n}\n'),
+            ".env": ("settings.ini", "API_KEY=fixture-env\n", "API_KEY = fixture-env\n"),
+            ".env.local": ("short.txt", public + "ACCESS_TOKEN=fixture-short\n", "fixture-short\n"),
+            "service.key": ("last.ini", public + "PASSWORD=fixture-last\n", "PASSWORD=fixture-last\n"),
+        }
+        for name, (_, source, _) in cases.items():
+            self.write(name, source)
+        self.snapshot()
+        for name, (dest, _, edited) in cases.items():
+            (self.root / name).rename(self.root / dest)
+            self.write(dest, edited)
+        self.write("defaults.ini", public)
+        targets = {dest for dest, _, _ in cases.values()}
+
+        def verify(scope):
+            result = self.diff(scope=scope, include_untracked=True)
+            rows = {f["path"]: f for f in result["files"]}
+            self.assertNotIn("fixture", str(result))
+            for dest in targets:
+                self.assertTrue(rows[dest]["redacted"])
+                direct = self.diff(dest, scope=scope)
+                self.assertEqual((direct["redacted"], direct["diff"], direct["additions"], direct["deletions"]),
+                                 (True, "", 0, 0))
+            if "defaults.ini" in rows:
+                self.assertFalse(rows["defaults.ini"]["redacted"])
+                self.assertIn("+DEBUG=1", rows["defaults.ini"]["diff"])
+
+        verify("all")  # Untracked OS moves, before git add.
+        self.git("add", "-A")
+        summary = {f["path"]: f["redacted"] for f in self.summary()["files"]}
+        self.assertTrue(all(summary[p] for p in targets))
+        self.assertFalse(summary["defaults.ini"])
+        verify("staged")
+        verify("all")
+        for dest in targets:
+            self.write(dest, "replacement\n")
+        verify("unstaged")
+        verify("all")
+
+    def test_public_git_pair_and_exact_copy_do_not_consume_restricted_evidence(self):
+        self.init()
+        template = "template\n" * 80
+        key = "API_KEY=fixture-pair\n"
+        self.write(".env", key)
+        self.write("public-old", template)
+        self.write("existing", "before\n")
+        self.snapshot()
+        self.git("mv", ".env", "exact")
+        self.git("mv", "public-old", "edited")
+        self.write("edited", template + key)
+        self.write("existing", "before\n" + key)
+        self.git("add", "-A")
+        self.assertIn("public-old\tedited", self.git("diff", "--cached", "-M", "--name-status"))
+        for scope in ("staged", "all", "unstaged"):
+            if scope == "unstaged":
+                for name in ("exact", "edited", "existing"):
+                    self.write(name, "new\n")
+            result = self.diff(scope=scope)
+            self.assertNotIn("fixture-pair", str(result))
+            rows = {f["path"]: f for f in result["files"]}
+            for name in ("exact", "edited", "existing"):
+                self.assertEqual((rows[name]["redacted"], rows[name]["diff"]), (True, ""))
+
+    def test_index_only_source_protects_a_tracked_edit_and_an_untracked_move(self):
+        self.init()
+        self.write("existing", "before\n")
+        self.snapshot()
+        self.write(".env", "API_KEY=index-fixture\n")
+        self.git("add", ".env")
+        (self.root / ".env").rename(self.root / "untracked")
+        self.write("existing", "API_KEY = index-fixture\n")
+        self.write("untracked", "index-fixture\n")
+        for result in (self.summary(), self.diff(include_untracked=True),
+                       self.diff(scope="unstaged", include_untracked=True)):
+            rows = {f["path"]: f for f in result["files"]}
+            self.assertTrue(rows["untracked"]["redacted"] and rows["existing"]["redacted"])
+            self.assertNotIn("index-fixture", str(result))
+
+    def test_collision_rename_metadata_survives_binary_and_oversized_content(self):
+        self.init()
+        self.git("config", "core.filemode", "false")
+        cases = {"bin": b"\0binary fixture\n", "large": b"large fixture\n" * 82000, "invalid": b"\xff\n"}
+        for name, data in cases.items():
+            self.write(name, data)
+        self.snapshot()
+        for name in cases:
+            self.git("mv", name, "moving")
+            (self.root / name).mkdir()
+            self.git("mv", "moving", name + "/file")
+            if name == "large":
+                self.write(name + "/file", cases[name] + b"edited\n")
+                self.git("add", name + "/file")
+            self.git("update-index", "--chmod=+x", "--", name + "/file")
+        for name in cases:
+            with self.subTest(name=name):
+                path = name + "/file"
+                expected = (f"diff --git a/{name} b/{path}\nold mode 100644\nnew mode 100755\n"
+                            f"rename from {name}\nrename to {path}\n")
+                result = self.diff(path, scope="staged")
+                row, = result["files"]
+                self.assertEqual((row["redacted"], row["orig_path"], row["diff"]), (False, name, expected))
+                self.assertEqual((result["binary"], result["truncated"]), (name != "large", name == "large"))
+                self.assertEqual((result["additions"], result["deletions"], result["diff"]), (0, 0, expected))
+                clipped = self.diff(name, scope="staged", max_bytes=19)
+                self.assertEqual((clipped["truncated"], clipped["diff"]), (True, expected[:19]))
+
+    def test_collision_rename_with_working_append_keeps_staged_identity_not_replacements(self):
+        self.init()
+        self.git("config", "core.filemode", "false")
+        cases = {"cfg": b"x\0y", "large": b"large fixture\n" * 82000}
+        for name, data in cases.items():
+            self.write(name, data)
+        self.snapshot()
+        for name, data in cases.items():
+            path = name + "/file"
+            self.git("mv", name, "moving")
+            (self.root / name).mkdir()
+            self.git("mv", "moving", path)
+            self.git("update-index", "--chmod=+x", "--", path)
+            self.write(path, data + b"appended\n")
+        for name in cases:
+            with self.subTest(name=name):
+                path = name + "/file"
+                row, = self.diff(path, scope="all")["files"]
+                self.assertEqual((row["orig_path"], row["redacted"]), (name, False))
+                self.assertEqual(row["diff"], f"diff --git a/{name} b/{path}\nold mode 100644\nnew mode 100755\n"
+                                              f"rename from {name}\nrename to {path}\n")
+                self.assertEqual((row["binary"], row["truncated"]), (name == "cfg", name == "large"))
+                self.write(path, b"unrelated replacement\n")
+                row, = self.diff(path, scope="all")["files"]
+                self.assertIsNone(row["orig_path"])
+                self.assertIn("+unrelated replacement", row["diff"])
+
+    def test_structured_credentials_do_not_claim_public_endpoints_or_placeholders(self):
+        self.init()
+        header = "-----BEGIN PRIVATE KEY-----"
+        endpoint = "https://public.example.invalid/docs"
+        dsn = "postgres://user:pass@host/db"
+        placeholder = "${PLACEHOLDER}"
+        self.write(".env", f"SERVICE_URL={endpoint}\nBACKEND={dsn}\nTOKEN={placeholder}\n"
+                           f"JWT_SIGNING=fixture-sign\nTLS_CERT=fixture-cert\n{header}\n")
+        self.snapshot()
+        (self.root / ".env").unlink()
+        self.write("guide.ini", f"LINK={endpoint}\nTEMPLATE={placeholder}\n")
+        for name, value in (("db", dsn), ("sign", "fixture-sign"), ("cert", "fixture-cert"), ("pem", header)):
+            self.write(name, value + "\n")
+        self.git("add", "-A")
+        diff = self.diff(scope="staged")
+        files = {row["path"]: row["redacted"] for row in diff["files"]}
+        self.assertEqual(files, {".env": True, "db": True, "sign": True, "cert": True, "pem": True, "guide.ini": False})
+        self.assertIn(endpoint, diff["diff"])
+        self.assertNotIn(dsn, diff["diff"])
+
+    def test_crlf_collision_append_verifies_the_entire_normalized_staged_prefix(self):
+        self.init()
+        self.git("config", "core.autocrlf", "true")
+        self.git("config", "core.filemode", "false")
+        # The first 1 MiB block ends between CR and LF.
+        data = b"X" + b"123456\r\n" * 160000
+        self.write("cfg", data)
+        self.snapshot()
+        self.git("mv", "cfg", "moving")
+        (self.root / "cfg").mkdir()
+        self.git("mv", "moving", "cfg/file")
+        self.git("update-index", "--chmod=+x", "--", "cfg/file")
+        self.assertEqual(int(self.git("cat-file", "-s", ":cfg/file")), len(data.replace(b"\r\n", b"\n")))
+        self.write("cfg/file", data + b"append\r\n")
+        row, = self._diff_without_prefix_pathspec("cfg/file", scope="all")["files"]
+        self.assertEqual((row["orig_path"], row["redacted"], row["truncated"]), ("cfg", False, True))
+        self.assertEqual(row["diff"], "diff --git a/cfg b/cfg/file\nold mode 100644\nnew mode 100755\n"
+                                      "rename from cfg\nrename to cfg/file\n")
+        self.write("cfg/file", data[:-8] + b"different tail\r\n")
+        self.assertIsNone(self.diff("cfg/file")["files"][0]["orig_path"])
+
+    def test_schema_keys_and_generic_words_do_not_protect_unrelated_fields(self):
+        self.init()
+        keys = ("primary", "foreign", "cache", "partition", "group", "order", "index")
+        fields = ["name", "email", "type", "id", "key"] + [key + "-column" for key in keys]
+        self.write(".env", "SORT_KEY=name\nACCESS_TOKEN=type\nAPI_KEY=fixture\n" +
+                   "".join(f"{key.upper()}_KEY={key}-column\n" for key in keys))
+        self.snapshot()
+        (self.root / ".env").unlink()
+        self.write("fields.json", json.dumps({"columns": fields}))
+        self.write("actual.txt", "fixture\n")
+        self.git("add", "-A")
+        for view in (self.summary(), self.diff(scope="staged")):
+            flags = {row["path"]: row["redacted"] for row in view["files"]}
+            self.assertEqual(flags, {".env": True, "fields.json": False, "actual.txt": True})
+            self.assertNotIn("fixture", str(view))
+        self.assertIn("columns", self.diff("fields.json")["diff"])
+
+    def test_untracked_evidence_extends_beyond_patch_preview(self):
+        self.init()
+        self.write(".env", "API_KEY=fixture\n")
+        self.snapshot()
+        (self.root / ".env").unlink()
+        prefix = b"#" + b"x" * (1 << 20) + b"\n"
+        self.write("retained.ini", prefix + b"API_KEY = fixture\n")
+        self.write("public.ini", prefix + b"DEBUG=1\n")
+        self.write("oversized", b"x" * ((16 << 20) + 1))
+        for result in (self.summary(), self.diff(include_untracked=True)):
+            files = {row["path"]: row["redacted"] for row in result["files"]}
+            self.assertEqual(files, {".env": True, "retained.ini": True, "public.ini": False, "oversized": True})
+        self.assertTrue(self.diff("retained.ini")["redacted"])
+
+    def test_partial_private_move_distinguishes_equal_stats_and_follows_the_index(self):
+        self.init()
+        key, debug = b"API_KEY=fixture\n", b"DEBUG=1\n"
+        public = b"service_name=example\nrequest_timeout=30\nfeature_enabled=true\nlog_level=information\n"
+        self.assertEqual((len(key + debug), len(key + public), len(public.splitlines())), (24, 99, 4))
+        self.write(".env", key + debug)
+        self.snapshot()
+        self.git("mv", ".env", "settings.ini")
+        self.write("settings.ini", key + public)
+        self.write("example.ini", debug + public)
+        self.git("add", "-A")
+        self.assertEqual(self.git("diff", "--cached", "-M25%", "--name-status").splitlines(),
+                         ["D\t.env", "A\texample.ini", "A\tsettings.ini"])
+        # Both files retain one line, add four and delete one. Only one retains the private field.
+        for name in ("settings.ini", "example.ini"):
+            self.assertEqual(self.git("diff", "--numstat", "HEAD:.env", ":" + name, "--").split()[:2], ["4", "1"])
+        summary = {f["path"]: f["redacted"] for f in self.summary()["files"]}
+        self.assertEqual(summary, {".env": True, "settings.ini": True, "example.ini": False})
+
+        def verify(scope):
+            result = self.diff(scope=scope)
+            rows = {f["path"]: f for f in result["files"]}
+            direct = self.diff("settings.ini", scope=scope)
+            self.assertEqual(direct["files"], [rows["settings.ini"]])
+            for item in (rows["settings.ini"], direct):
+                self.assertEqual((item["redacted"], item["diff"], item["additions"], item["deletions"]),
+                                 (True, "", 0, 0))
+            self.assertNotIn("API_KEY", str(result))
+            self.assertFalse(rows["example.ini"]["redacted"])
+            self.assertEqual(result["diff"], rows["example.ini"]["diff"])
+            self.assertIn("+DEBUG=", result["diff"])
+            self.assertEqual((result["additions"], result["deletions"]), (1, 1) if scope == "unstaged" else (5, 0))
+
+        verify("all")
+        verify("staged")
+        self.write("settings.ini", public)
+        self.write("example.ini", b"DEBUG=0\n" + public)
+        verify("unstaged")
+        verify("all")
+
     def test_collision_rename_binary_and_oversized_preserve_metadata_and_normal_fidelity(self):
         self.init()
         # Binary collision rename with mode change.

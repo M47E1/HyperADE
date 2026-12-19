@@ -382,6 +382,67 @@ class GitActions(unittest.TestCase):
         self.assertEqual(self.file.read_bytes(), b"saved")
         self.assertFalse(extra.exists())
 
+    def test_undo_checks_index_before_overwriting_any_checkout(self):
+        self.save(b"A\n")
+        self.file.write_bytes(b"B\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.write_bytes(b"C\n")
+        draft = self.repo / "draft"
+        draft.write_bytes(b"saved draft")
+        oid = ops.discard(self.repo, ["draft", "tracked"])["checkpoint_id"]
+        ops.unstage(self.repo, ["tracked"])
+        self.error("checkpoint_conflict", ops.undo_discard, self.repo)
+        self.assertEqual(self.file.read_bytes(), b"B\n")
+        self.assertFalse(draft.exists())
+        self.assertEqual(git(self.repo, "show", oid + ":tracked"), "C")
+
+    def test_overwrite_conflict_preserves_receipt_and_allows_verified_retry(self):
+        self.save(b"A\n")
+        self.file.write_bytes(b"B\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.write_bytes(b"C\n")
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        refs = actions._discard_refs(actions.Git(self.repo))
+        protected = git(self.repo, "rev-parse", *refs)
+        ops.unstage(self.repo, ["tracked"])
+        error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual((error.status, error.details["checkpoint_id"]), (409, oid))
+        self.assertEqual(git(self.repo, "rev-parse", *refs), protected)
+        self.assertEqual((self.file.read_bytes(), git(self.repo, "show", ":tracked")), (b"B\n", "A"))
+        ops.stage(self.repo, ["tracked"])
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertEqual((self.file.read_bytes(), git(self.repo, "show", ":tracked")), (b"C\n", "B"))
+        self.assertEqual(git(self.repo, "for-each-ref", *refs), "")
+
+    def test_undo_refuses_overwrite_after_unstaging_a_new_file(self):
+        self.file.write_bytes(b"B\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.write_bytes(b"C\n")
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        ops.unstage(self.repo, ["tracked"])
+        error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual((error.status, error.details["checkpoint_id"]), (409, oid))
+        self.assertEqual(self.file.read_bytes(), b"B\n")
+        self.assertEqual(git(self.repo, "show", oid + ":tracked"), "C")
+
+    def test_undo_conflict_after_unstaging_a_checkout_missing_from_protection_tree(self):
+        self.file.write_bytes(b"B\n")
+        ops.stage(self.repo, ["tracked"])
+        self.file.unlink()
+        oid = ops.discard(self.repo, ["tracked"])["checkpoint_id"]
+        self.assertEqual(self.file.read_bytes(), b"B\n")
+        ops.unstage(self.repo, ["tracked"])
+        self.assertEqual(git(self.repo, "ls-files"), "")
+        refs = actions._discard_refs(actions.Git(self.repo))
+        protected = git(self.repo, "rev-parse", *refs)
+        error = self.error("checkpoint_conflict", ops.undo_discard, self.repo, oid)
+        self.assertEqual((error.status, error.details), (409, dict(checkpoint_id=oid)))
+        self.assertEqual(self.file.read_bytes(), b"B\n")
+        self.assertEqual(git(self.repo, "rev-parse", *refs), protected)
+        ops.stage(self.repo, ["tracked"])
+        self.assertTrue(ops.undo_discard(self.repo, oid)["ok"])
+        self.assertFalse(self.file.exists())
+
     def test_undo_discard_preserves_unstaged_file_after_unstage(self):
         self.save(b"version-a\n")
         other = self.repo / "other"
