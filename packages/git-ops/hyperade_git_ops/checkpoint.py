@@ -1,15 +1,18 @@
 """Parentless snapshots in private refs. Never check out a branch or use the real index."""
 
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from hashlib import sha256
+from hashlib import sha1, sha256
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
 
 from .runner import AGENT_DIRS, Git, GitOpError
 from .worktree import _plain, _protected as _identity
@@ -17,6 +20,11 @@ from .worktree import _plain, _protected as _identity
 _PREFIX = "refs/hyperade/checkpoints/"
 _BASES = "refs/hyperade/checkpoint-bases/"
 _KEEP = 30
+_BLOB_LIMIT = 1024 * 1024
+_GRAM = 8
+_GRAM_LIMIT = 16384
+_GRAM_SCAN_LIMIT = 1024
+_CHUNK = 64
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _KINDS = ("before", "after", "pre_restore")
 _STATS = ("files_changed", "additions", "deletions")
@@ -105,11 +113,149 @@ def _feed(git, args, data):
         git._write(args, stdin=stream)
 
 
-def _snapshot(git):
+def _tree_entries(git, ref):
+    entries = {}
+    for record in git._exec(("ls-tree", "-rz", ref)).decode().split("\0"):
+        if record:
+            meta, path = record.split("\t", 1)
+            mode, kind, oid = meta.split(" ", 2)
+            if kind == "blob":
+                entries[path] = (mode, oid)
+    return entries
+
+
+def _restricted_source_match(first, second):
+    """Return True when a substantial portion of restricted source `first` appears in `second`."""
+    if not first or not second:
+        return False
+    src_len, dst_len = len(first), len(second)
+    max_len = max(src_len, dst_len)
+    denom = src_len if src_len >= _GRAM else max_len
+    left_lines = Counter(first.splitlines(keepends=True))
+    right_lines = Counter(second.splitlines(keepends=True))
+    if sum(len(part) * n for part, n in (left_lines & right_lines).items()) / denom >= 0.5:
+        return True
+    if min(src_len, dst_len) < _GRAM:
+        return False
+    if max_len <= _GRAM_LIMIT:
+        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
+        right = Counter(second[i:i + _GRAM] for i in range(dst_len - _GRAM + 1))
+        return sum((left & right).values()) / (src_len - _GRAM + 1) >= 0.5
+    if src_len <= _GRAM_SCAN_LIMIT:
+        left = Counter(first[i:i + _GRAM] for i in range(src_len - _GRAM + 1))
+        if sum(n for gram, n in left.items() if gram in second) / (src_len - _GRAM + 1) >= 0.5:
+            return True
+    left = Counter(first[i:i + _CHUNK] for i in range(0, src_len, _CHUNK))
+    right = Counter(second[i:i + _CHUNK] for i in range(0, dst_len, _CHUNK))
+    return sum(len(part) * n for part, n in (left & right).items()) / denom >= 0.5
+
+
+def _read_blob_prefix(git, oid):
+    remaining = git.deadline - monotonic()
+    if remaining <= 0:
+        raise GitOpError(504, "git_timeout", "Git operation timed out")
+    try:
+        with subprocess.Popen([*git.command, "cat-file", "blob", oid], cwd=git.root, env=git.env,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as proc:
+            data = proc.stdout.read(_BLOB_LIMIT + 1)
+            if len(data) > _BLOB_LIMIT:
+                proc.kill()
+            try:
+                code = proc.wait(timeout=max(0, git.deadline - monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+    except subprocess.TimeoutExpired:
+        raise GitOpError(504, "git_timeout", "Git operation timed out") from None
+    except OSError:
+        return None
+    if len(data) <= _BLOB_LIMIT and code != 0:
+        return None
+    return data
+
+
+def _read_live_prefix(root, name, expected):
+    try:
+        path = _plain(root / name)
+        with path.open("rb") as stream:
+            actual = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(actual.st_mode) or actual.st_nlink != 1
+                    or (actual.st_dev, actual.st_ino, actual.st_mode, actual.st_size,
+                        actual.st_mtime_ns, actual.st_ctime_ns) != expected):
+                return None
+            return stream.read(_BLOB_LIMIT + 1)
+    except (OSError, GitOpError):
+        return None
+
+
+def _dirty_paths(git):
+    dirty = set()
+    raw = git._exec(("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--"))
+    for record in raw.decode().split("\0"):
+        if record:
+            dirty.add(record[3:])
+    return dirty
+
+
+def _filter_restricted_destinations(git, paths, *, head=None, dirty=(), base_tree=None, base_heads=()):
+    """Exclude eligible paths matching or derived from tracked restricted sources before git add."""
+    if not paths:
+        return paths
+    commits = []
+    for commit in (head, *base_heads):
+        if commit and _OID.fullmatch(commit) and commit not in commits:
+            commits.append(commit)
+    if not commits:
+        return paths
+    head_entries = _tree_entries(git, head) if head else {}
+    base_entries = _tree_entries(git, base_tree) if base_tree else None
+    restricted_oids = {}
+    for commit in commits:
+        tree = git.run("rev-parse", "--verify", "--quiet", commit + "^{tree}", codes=(0, 1)).decode().strip()
+        if not tree:
+            continue
+        entries = head_entries if commit == head else _tree_entries(git, tree)
+        for path, (mode, oid) in entries.items():
+            if mode in ("100644", "100755", "120000") and (_protected(path) or mode == "120000"):
+                restricted_oids.setdefault(oid, mode)
+    if not restricted_oids:
+        return paths
+    candidates = [
+        name for name in paths
+        if name not in head_entries
+        or name in dirty
+        or (base_entries is not None and base_entries.get(name) != head_entries.get(name))
+    ]
+    if not candidates:
+        return paths
+    restricted_blobs = [data for oid in restricted_oids if (data := _read_blob_prefix(git, oid))]
+    kept = dict(paths)
+    for name in candidates:
+        data = _read_live_prefix(git.root, name, paths[name])
+        if data is None:
+            kept.pop(name, None)
+            continue
+        if len(data) <= _BLOB_LIMIT:
+            blob_oid = sha1(b"blob %d\0" % len(data) + data).hexdigest()
+            if blob_oid in restricted_oids:
+                kept.pop(name, None)
+                continue
+        if data and any(_restricted_source_match(src, data) for src in restricted_blobs):
+            kept.pop(name, None)
+    return kept
+
+
+def _snapshot(git, *, base_tree=None, base_heads=()):
+    # Collect status against the real index before switching to the temporary snapshot index.
+    head = _current_head(git)
+    dirty = _dirty_paths(git) if (head or base_heads) else set()
     with _index(git):
         # Enumerate before reading HEAD: ignorecase would hide case-only renames.
         paths = {p: info for p in _names(git, "--others") if (info := _eligible(git.root, p))}
-        head = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1))
+        paths = _filter_restricted_destinations(git, paths, head=head, dirty=dirty,
+                                                base_tree=base_tree, base_heads=base_heads)
         if head:
             git._write(("read-tree", "HEAD"))
             removed = _names(git, "--cached") - paths.keys()
@@ -187,10 +333,27 @@ def _stats(git, base, tree):
     return dict(files_changed=files, additions=additions, deletions=deletions)
 
 
-def _store(git, prefix, history, kind, tree, base, *, head=None):
-    last = history[0] if history else None
-    if last and tree == last["tree"] and kind != "pre_restore":
+def _recorded_head(git, entry):
+    subject = git._exec(("show", "-s", "--format=%s", entry["commit"])).decode().strip()
+    try:
+        recorded = json.loads(subject).get("head")
+    except (ValueError, AttributeError):
         return None
+    return recorded if isinstance(recorded, str) and _OID.fullmatch(recorded) else None
+
+
+def _current_head(git):
+    value = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
+    return value if _OID.fullmatch(value) else None
+
+
+def _store(git, prefix, history, kind, tree, base):
+    last = history[0] if history else None
+    head = _current_head(git)
+    if last and tree == last["tree"] and kind != "pre_restore":
+        # Preserve a fresh checkpoint when HEAD moved so a new committed restricted file is not lost.
+        if head is None or _recorded_head(git, last) == head:
+            return None
     seq = last["seq"] + 1 if last else 1
     base = base or (last["tree"] if last else tree)
     meta = dict(kind=kind, base_tree=base, ts=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -213,11 +376,11 @@ def create_checkpoint(workspace, thread_id, kind="before", *, tree=None, base_tr
         raise GitOpError(400, "invalid_request", "Invalid checkpoint options")
     git = _git(workspace)
     prefix = _prefix(git.root, thread_id)
-    head = None
-    if kind == "before":
-        value = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
-        head = value if _OID.fullmatch(value) else None
-    return _store(git, prefix, _history(git, prefix), kind, tree or _snapshot(git)[0], base_tree, head=head)
+    history = _history(git, prefix)
+    effective_base = base_tree or (history[0]["tree"] if history else None)
+    base_heads = _base_heads(git, history, effective_base) if effective_base else ()
+    captured = tree or _snapshot(git, base_tree=effective_base, base_heads=base_heads)[0]
+    return _store(git, prefix, history, kind, captured, base_tree)
 
 
 def _target(history, seq):
@@ -314,46 +477,36 @@ def restore_checkpoint(workspace, thread_id, seq):
     return dict(ok=True, seq=seq, pre_restore=protection)
 
 
-def _base_heads(git, history, base_tree):
+def _base_heads(git, history, base_tree, *, max_seq=None):
     heads = []
-    current = git.run("rev-parse", "--verify", "--quiet", "HEAD", codes=(0, 1)).decode().strip()
-    if _OID.fullmatch(current):
+    current = _current_head(git)
+    if current:
         heads.append(current)
     for entry in history:
-        if entry["tree"] != base_tree or entry["kind"] != "before":
+        if max_seq is not None and entry["seq"] > max_seq:
             continue
-        subject = git._exec(("show", "-s", "--format=%s", entry["commit"])).decode().strip()
-        try:
-            recorded = json.loads(subject).get("head")
-        except (ValueError, AttributeError):
+        if entry["tree"] != base_tree and entry["seq"] != max_seq:
             continue
-        if isinstance(recorded, str) and _OID.fullmatch(recorded) and recorded not in heads:
+        recorded = _recorded_head(git, entry)
+        if recorded and recorded not in heads:
             heads.append(recorded)
     return heads
 
 
 def _redact_from_heads(git, source, history, row, visible, reader, safe, remaining):
     """Redact checkpoint additions derived from tracked restricted files stripped out of base_tree."""
-    heads = _base_heads(git, history, row["base_tree"])
+    heads = _base_heads(git, history, row["base_tree"], max_seq=row["seq"])
     if not heads:
         return remaining
-    present = {
-        record.split("\t", 1)[1]
-        for record in git._exec(("ls-tree", "-rz", row["base_tree"])).decode().split("\0")
-        if record
-    }
+    present = set(_tree_entries(git, row["base_tree"]))
     sources, by_oid = {}, {}
     origins = {}
     for commit in heads:
         tree = git.run("rev-parse", "--verify", "--quiet", commit + "^{tree}", codes=(0, 1)).decode().strip()
         if not tree:
             continue
-        for record in git._exec(("ls-tree", "-rz", tree)).decode().split("\0"):
-            if not record:
-                continue
-            meta, path = record.split("\t", 1)
-            mode, kind, oid = meta.split(" ", 2)
-            if kind != "blob" or mode not in ("100644", "100755", "120000") or path in present:
+        for path, (mode, oid) in _tree_entries(git, tree).items():
+            if mode not in ("100644", "100755", "120000") or path in present:
                 continue
             if not safe(path) or mode == "120000":
                 key = f"{oid}:{path}"
@@ -365,14 +518,11 @@ def _redact_from_heads(git, source, history, row, visible, reader, safe, remaini
                 by_oid.setdefault(oid_b, []).append(path)
     if not sources:
         return remaining
-    after_entries = {}
-    for record in git._exec(("ls-tree", "-rz", row["tree"])).decode().split("\0"):
-        if not record:
-            continue
-        meta, path = record.split("\t", 1)
-        mode, kind, oid = meta.split(" ", 2)
-        if kind == "blob" and mode in ("100644", "100755"):
-            after_entries[path] = (mode.encode("ascii"), oid.encode("ascii"))
+    after_entries = {
+        path: (mode.encode("ascii"), oid.encode("ascii"))
+        for path, (mode, oid) in _tree_entries(git, row["tree"]).items()
+        if mode in ("100644", "100755")
+    }
     added, pair_by_path = {}, {}
     for pair in visible:
         path, _ = pair

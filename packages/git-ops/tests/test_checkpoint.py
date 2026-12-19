@@ -401,13 +401,19 @@ class CheckpointTests(unittest.TestCase):
                 if committed:
                     self.git("commit", "-m", "rename secret")
                 after = create_checkpoint(self.repo, thread, "after", base_tree=base)
-                self.assertNotIn("secrets.json", self.git("ls-tree", "-r", "--name-only", after["tree"]).splitlines())
+                after_names = self.git("ls-tree", "-r", "--name-only", after["tree"]).splitlines()
+                for forbidden in ("secrets.json", "verbatim.json", "edited.json"):
+                    self.assertNotIn(forbidden, after_names)
+                for line in self.git("ls-tree", "-rz", after["tree"]).split("\0"):
+                    if line:
+                        blob = line.split("\t", 1)[0].split(" ", 2)[2]
+                        self.assertNotIn(b"sk-123456", subprocess.check_output(
+                            ["git", "cat-file", "blob", blob], cwd=self.repo, env=self.env, timeout=10))
                 self.assertEqual(list_checkpoints(self.repo, thread)[0], after)
                 result = checkpoints.checkpoint_diff(self.repo, thread, after["seq"], reader=reader)
                 files = {entry["path"]: entry for entry in result["files"]}
                 for name in ("verbatim.json", "edited.json"):
-                    self.assertEqual((files[name]["redacted"], files[name]["diff"],
-                                      files[name]["additions"], files[name]["deletions"]), (True, "", 0, 0))
+                    self.assertNotIn(name, files)
                 self.assertEqual((files["normal-new.txt"]["orig_path"], files["normal-new.txt"]["redacted"],
                                   files["normal-new.txt"]["additions"], files["normal-new.txt"]["deletions"]),
                                  ("normal-old.txt", False, 1, 1))
@@ -417,6 +423,102 @@ class CheckpointTests(unittest.TestCase):
                     self.git("reset", "--hard", "HEAD~1")
                 else:
                     self.git("reset", "--hard", "HEAD")
+
+        # Unstaged filesystem rename+edit (never git-added) must not leak into after.tree or .git/objects.
+        edited_unstaged = b'{"api_key": "sk-1234567890abcdef", "region": "test-unstaged-west-1"}\n'
+        thread = f"{THREAD}-unstaged"
+        base = snapshot_tree(self.repo)
+        create_checkpoint(self.repo, thread, "before", tree=base)
+        (self.repo / "secrets.json").rename(self.repo / "edited.json")
+        (self.repo / "edited.json").write_bytes(edited_unstaged)
+        (self.repo / "normal-old.txt").rename(self.repo / "normal-new.txt")
+        (self.repo / "normal-new.txt").write_bytes(public + b"after\n")
+        after = create_checkpoint(self.repo, thread, "after", base_tree=base)
+        after_names = self.git("ls-tree", "-r", "--name-only", after["tree"]).splitlines()
+        self.assertNotIn("edited.json", after_names)
+        self.assertNotIn("secrets.json", after_names)
+        raw = b"blob %d\0" % len(edited_unstaged) + edited_unstaged
+        digest = sha1(raw).hexdigest()
+        self.assertFalse((self.repo / ".git" / "objects" / digest[:2] / digest[2:]).exists())
+        result = checkpoints.checkpoint_diff(self.repo, thread, after["seq"], reader=reader)
+        self.assertNotIn("sk-123456", result["diff"])
+        self.assertIn("-before\n+after\n", result["diff"])
+
+    def test_deduped_consecutive_turns_keep_restricted_redaction_and_clean_trees(self):
+        package = Path(__file__).resolve().parents[2] / "git-diff" / "hyperade_git_diff"
+        spec = spec_from_file_location("fixture_git_diff_dedup", package / "__init__.py")
+        diff = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: diff}):
+            spec.loader.exec_module(diff)
+        reader = diff.reader
+
+        secret = b'{"api_key": "sk-1234567890abcdef"}\n'
+        edited = b'{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n'
+        public = "".join(f"public-line-{i}\n" for i in range(10)).encode()
+        (self.repo / "secrets.json").write_bytes(secret)
+        (self.repo / "normal-old.txt").write_bytes(public + b"before\n")
+        (self.repo / "notes.txt").write_bytes(b"turn-0\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "initial")
+
+        # Turn 1 edits only an ordinary file and stores `after`.
+        base1 = snapshot_tree(self.repo)
+        (self.repo / "notes.txt").write_bytes(b"turn-1\n")
+        after1 = create_checkpoint(self.repo, THREAD, "after", base_tree=base1)
+        # Turn 2 `before` matches Turn 1 `after.tree` and HEAD, so `_store` deduplicates it to None.
+        base2 = snapshot_tree(self.repo)
+        self.assertEqual(base2, after1["tree"])
+        self.assertIsNone(create_checkpoint(self.repo, THREAD, "before", tree=base2))
+        (self.repo / "secrets.json").unlink()
+        (self.repo / "verbatim.json").write_bytes(secret)
+        (self.repo / "edited.json").write_bytes(edited)
+        (self.repo / "normal-old.txt").rename(self.repo / "normal-new.txt")
+        (self.repo / "normal-new.txt").write_bytes(public + b"after\n")
+        self.git("add", "-A")
+        self.git("commit", "-m", "turn 2 rename and commit")
+        after2 = create_checkpoint(self.repo, THREAD, "after", base_tree=base2)
+        after2_names = self.git("ls-tree", "-r", "--name-only", after2["tree"]).splitlines()
+        for forbidden in ("secrets.json", "verbatim.json", "edited.json"):
+            self.assertNotIn(forbidden, after2_names)
+        result = checkpoints.checkpoint_diff(self.repo, THREAD, after2["seq"], reader=reader)
+        files = {entry["path"]: entry for entry in result["files"]}
+        self.assertEqual((files["normal-new.txt"]["orig_path"], files["normal-new.txt"]["redacted"],
+                          files["normal-new.txt"]["additions"], files["normal-new.txt"]["deletions"]),
+                         ("normal-old.txt", False, 1, 1))
+        self.assertNotIn("sk-123456", result["diff"])
+
+        # Even if a legacy tree already contained verbatim/edited copies after a deduped before,
+        # checkpoint_diff still traces HEAD from Turn 1's `after` checkpoint and redacts both.
+        legacy = create_checkpoint(self.repo, THREAD, "after", base_tree=base2, tree=self.git("write-tree"))
+        legacy_result = checkpoints.checkpoint_diff(self.repo, THREAD, legacy["seq"], reader=reader)
+        legacy_files = {entry["path"]: entry for entry in legacy_result["files"]}
+        for name in ("verbatim.json", "edited.json"):
+            self.assertEqual((legacy_files[name]["redacted"], legacy_files[name]["diff"],
+                              legacy_files[name]["additions"], legacy_files[name]["deletions"]), (True, "", 0, 0))
+        self.assertNotIn("sk-123456", legacy_result["diff"])
+
+        # Committing a new restricted file between Turn 1 and Turn 2 without changing public tree
+        # must preserve Turn 2's HEAD so renaming it away still stays clean and redacted.
+        secret2 = b'{"token": "tok-abcdef0123456789"}\n'
+        edited2 = b'{"token": "tok-abcdef0123456789", "region": "test-us-west-2"}\n'
+        thread2 = THREAD + "-new-secret"
+        b1 = snapshot_tree(self.repo)
+        (self.repo / "notes.txt").write_bytes(b"turn-1b\n")
+        a1 = create_checkpoint(self.repo, thread2, "after", base_tree=b1)
+        (self.repo / "secrets.json").write_bytes(secret2)
+        self.git("add", "--", "secrets.json")
+        self.git("commit", "-m", "add new secret")
+        b2 = snapshot_tree(self.repo)
+        self.assertEqual(b2, a1["tree"])
+        self.assertIsNotNone(create_checkpoint(self.repo, thread2, "before", tree=b2))
+        (self.repo / "secrets.json").unlink()
+        (self.repo / "moved2.json").write_bytes(edited2)
+        self.git("add", "-A")
+        self.git("commit", "-m", "rename new secret")
+        a2 = create_checkpoint(self.repo, thread2, "after", base_tree=b2)
+        self.assertNotIn("moved2.json", self.git("ls-tree", "-r", "--name-only", a2["tree"]).splitlines())
+        res2 = checkpoints.checkpoint_diff(self.repo, thread2, a2["seq"], reader=reader)
+        self.assertNotIn("tok-abcdef", res2["diff"])
 
     def test_restore_fails_closed_on_conflict_or_failed_protection(self):
         self.initial()

@@ -230,9 +230,14 @@ def workspace_summary(workspace, *, max_files=200, timeout=3.0) -> dict:
     if remaining < 0:
         result.update(branch=None, head=None, truncated=True)
         return result
+    untracked_paths = [path for path, _, x, y, unsafe in entries[:max_files]
+                       if x + y == "??" and unsafe is None and _safe(git, path)]
+    untracked_hits = _untracked_restricted_hits(git, untracked_paths, head) if untracked_paths else set()
     for path, old, x, y, unsafe in entries[:max_files]:
-        row = dict(path=path, orig_path=old, index_status=x, worktree_status=y,
-                   redacted=not _safe(git, path) if unsafe is None else unsafe)
+        redacted = (not _safe(git, path) if unsafe is None else unsafe) or (
+            x + y == "??" and path in untracked_hits
+        )
+        row = dict(path=path, orig_path=old, index_status=x, worktree_status=y, redacted=redacted)
         remaining -= _json_size(row) + 1
         if remaining < 0:
             result["truncated"] = True
@@ -456,6 +461,31 @@ def _find_moves(git, rev, changes, unsafe, directories, allowed):
 def _restricted(path, change):
     return (is_sensitive_path(path)
             or any(mode in (b"120000", b"160000") for mode in (change.old_mode, change.new_mode)))
+
+
+def _untracked_restricted_hits(git, untracked_paths, head=None):
+    """Identify untracked files matching or derived from deleted tracked restricted entries."""
+    if not untracked_paths:
+        return set()
+    revs = [("--cached",), ()]
+    if head is not None:
+        revs.insert(0, (head,))
+    restricted_d, seen = {}, set()
+    for rev in revs:
+        for path, _, change in _raw_changes(git, rev):
+            if (change.status == b"D" and _restricted(path, change)
+                    and change.old_mode in (b"100644", b"100755", b"120000")
+                    and change.old_oid.strip(b"0")):
+                key = (change.old_oid, path)
+                if key not in seen:
+                    seen.add(key)
+                    restricted_d[f"{len(seen)}:{path}"] = change
+    if not restricted_d:
+        return set()
+    added = {path: _Change(b"000000", b"100644", b"0" * 40, b"0" * 40, b"A") for path in untracked_paths}
+    _, blocked = _restricted_moves(git, (head,) if head is not None else (), added, restricted_d,
+                                   lambda p: _safe(git, p))
+    return blocked
 
 
 def _staged_restricted_moves(git, paths):
@@ -888,10 +918,13 @@ def workspace_diff(workspace, rel_path=None, *, scope="all", context_lines=3, ma
             read_patch(entry, _tracked_patch, git, rev, collisions)
         if not result["truncated"] and (include_untracked or selected is not None):
             _, entries = _status(git, renames=False)
+            untracked_paths = [path for path, _, x, y, _ in entries
+                               if x + y == "??" and (selected is None or path == selected) and _safe(git, path)]
+            untracked_hits = _untracked_restricted_hits(git, untracked_paths, git.head()) if untracked_paths else set()
             for path, _, x, y, _ in entries:
                 if x + y != "??" or selected is not None and path != selected:
                     continue
-                entry = add(path, redacted=not _safe(git, path), untracked=True)
+                entry = add(path, redacted=not _safe(git, path) or path in untracked_hits, untracked=True)
                 if entry is None:
                     break
                 if not entry["redacted"]:

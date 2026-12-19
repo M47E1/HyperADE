@@ -387,6 +387,50 @@ class GitDiffTests(unittest.TestCase):
                          (None, False, 0, 11))
         self.assertNotIn("sk-123456", result["diff"])
 
+    def test_unstaged_filesystem_rename_edit_is_redacted_for_untracked_and_single_file(self):
+        self.init()
+        secret = '{"api_key": "sk-1234567890abcdef"}\n'
+        edited = '{"api_key": "sk-1234567890abcdef", "region": "test-us-east-1"}\n'
+        self.write("secrets.json", secret)
+        self.snapshot()
+        (self.root / "secrets.json").rename(self.root / "edited.json")
+        self.write("edited.json", edited)
+        self.write("notes.txt", "ordinary draft\n")
+
+        summary = {row["path"]: row for row in self.summary()["files"]}
+        self.assertTrue(summary["edited.json"]["redacted"])
+        self.assertFalse(summary["notes.txt"]["redacted"])
+        for scope in ("all", "unstaged", "staged"):
+            direct = self.diff("edited.json", scope=scope)
+            row, = direct["files"]
+            self.assertEqual((row["untracked"], row["redacted"], row["diff"],
+                              row["additions"], row["deletions"]), (True, True, "", 0, 0))
+            self.assertTrue(direct["redacted"])
+            self.assertNotIn("sk-123456", direct["diff"])
+        for scope in ("all", "unstaged"):
+            full = self.diff(scope=scope, include_untracked=True)
+            rows = {row["path"]: row for row in full["files"]}
+            self.assertEqual((rows["edited.json"]["untracked"], rows["edited.json"]["redacted"],
+                              rows["edited.json"]["diff"], rows["edited.json"]["additions"],
+                              rows["edited.json"]["deletions"]), (True, True, "", 0, 0))
+            self.assertEqual((rows["notes.txt"]["untracked"], rows["notes.txt"]["redacted"],
+                              rows["notes.txt"]["additions"]), (True, False, 1))
+            self.assertIn("+ordinary draft\n", full["diff"])
+            self.assertNotIn("sk-123456", full["diff"])
+        notes = self.diff("notes.txt")
+        self.assertEqual((notes["redacted"], notes["additions"]), (False, 1))
+        self.assertIn("+ordinary draft\n", notes["diff"])
+
+    def test_unborn_unstaged_rename_from_staged_restricted_is_redacted(self):
+        self.init()
+        self.write("secrets.json", '{"api_key": "sk-unborn-1234567890"}\n')
+        self.git("add", "--", "secrets.json")
+        (self.root / "secrets.json").rename(self.root / "edited.json")
+        self.write("edited.json", '{"api_key": "sk-unborn-1234567890", "region": "test-us-east-1"}\n')
+        direct = self.diff("edited.json")
+        self.assertEqual((direct["redacted"], direct["diff"], direct["additions"]), (True, "", 0))
+        self.assertNotIn("sk-unborn", direct["diff"])
+
     def test_collision_rename_binary_and_oversized_preserve_metadata_and_normal_fidelity(self):
         self.init()
         # Binary collision rename with mode change.
