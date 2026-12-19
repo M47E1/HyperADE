@@ -1,14 +1,23 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, apiFetch, errorText, post, segment } from '../api';
 import { t, type Key } from '../i18n';
 import { Modal, Notice } from '../ui';
 import './decisionInbox.css';
 
-export interface DecisionQuestionOption {
+interface AnswerField {
+  isSecret?: boolean;
+  secret?: boolean;
+  type?: string;
+}
+
+function answerType(field: AnswerField) {
+  return field.isSecret || field.secret || field.type === 'password' ? 'password' : 'text';
+}
+
+export interface DecisionQuestionOption extends AnswerField {
   id: string;
   question?: string;
   header?: string;
-  isSecret?: boolean;
 }
 
 export interface DecisionChoiceOption {
@@ -17,7 +26,7 @@ export interface DecisionChoiceOption {
   kind?: string;
 }
 
-export interface DecisionItem {
+export interface DecisionItem extends AnswerField {
   id: string;
   source: 'adapter' | 'mcp' | 'room';
   kind: 'approval' | 'question';
@@ -116,7 +125,7 @@ export function buildAnswerPayload(
 }
 
 export function DecisionItemCard({
-  item, busy, reason, freeAnswer, answersById, note,
+  item, busy, reason, freeAnswer, answersById, note, canCancel = true,
   onReason, onFreeAnswer, onQuestionAnswer, onSubmit,
 }: {
   item: DecisionItem;
@@ -125,6 +134,7 @@ export function DecisionItemCard({
   freeAnswer: string;
   answersById: Record<string, string>;
   note?: string;
+  canCancel?: boolean;
   onReason: (value: string) => void;
   onFreeAnswer: (value: string) => void;
   onQuestionAnswer: (id: string, value: string) => void;
@@ -153,12 +163,12 @@ export function DecisionItemCard({
       {item.kind === 'question' && !filtered && (questions.length > 0 ? questions.map(q =>
         <label class="field" key={q.id}>
           <span>{q.question || q.header || q.id}</span>
-          <input type="text" autoComplete="off" disabled={busy}
+          <input type={answerType(q)} autoComplete="off" disabled={busy}
             value={answerFor(answersById, q.id)}
             placeholder={t('inboxAnswerPlaceholder')}
             onInput={event => onQuestionAnswer(q.id, event.currentTarget.value)}/>
         </label>
-      ) : <input type="text" autoComplete="off" disabled={busy}
+      ) : <input type={answerType(item)} autoComplete="off" disabled={busy}
         value={freeAnswer}
         placeholder={t('inboxAnswerPlaceholder')}
         onInput={event => onFreeAnswer(event.currentTarget.value)}/>)}
@@ -169,38 +179,33 @@ export function DecisionItemCard({
     </div>
     {note && <Notice>{note}</Notice>}
     <div class="row wrap inbox-actions">
-      {item.kind === 'question' ? <>
+      {item.kind === 'question' ?
         <button type="button" class="primary" disabled={busy || filtered || !answerPayload}
           onClick={() => { if (!filtered && answerPayload) onSubmit('answer', answerPayload); }}>
           {t('inboxAnswer')}
         </button>
-        <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
-        <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>
-      </> : !filtered && item.options?.length ? <>
-        {choices.map(opt => <button type="button" key={opt.optionId}
+        : !filtered && item.options?.length ? choices.map(opt => <button type="button" key={opt.optionId}
           class={opt.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
           onClick={() => onSubmit('answer', { optionId: opt.optionId })}>
           {opt.name && opt.name.trim() ? opt.name : opt.optionId}
-        </button>)}
-        <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
-        <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>
-      </> : <>
-        <button type="button" class="primary" disabled={busy || filtered}
+        </button>) : <button type="button" class="primary" disabled={busy || filtered}
           onClick={() => { if (!filtered) onSubmit('accept'); }}>
           {t('inboxAccept')}
-        </button>
-        <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
-        <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>
-      </>}
+        </button>}
+      <button type="button" disabled={busy} onClick={() => onSubmit('decline')}>{t('inboxDecline')}</button>
+      {canCancel && <button type="button" disabled={busy} onClick={() => onSubmit('cancel')}>{t('inboxCancel')}</button>}
     </div>
   </article>;
 }
 
-export default function DecisionInbox({ revision, onCount, close }: {
+export default function DecisionInbox({ revision, onCount, close, localSetup = false }: {
   revision: number;
+  localSetup?: boolean;
   onCount: (count: number) => void;
   close: () => void;
 }) {
+  const localSetupRef = useRef(localSetup);
+  localSetupRef.current = localSetup;
   const [items, setItems] = useState<DecisionItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -232,7 +237,7 @@ export default function DecisionInbox({ revision, onCount, close }: {
   }, [revision, localRev, onCount]);
 
   async function submit(item: DecisionItem, decision: DecisionAction, explicitAnswer?: string | Record<string, unknown>) {
-    if (busyId !== null) return;
+    if (busyId !== null || (item.source === 'mcp' && decision === 'cancel' && !localSetupRef.current)) return;
     if (item.filtered && (decision === 'accept' || decision === 'answer')) return;
     const trimmedReason = (reasons[item.id] ?? '').trim();
     const payload: Record<string, unknown> = { decision };
@@ -272,6 +277,7 @@ export default function DecisionInbox({ revision, onCount, close }: {
       {!loading && items.length === 0 && !error && <Notice>{t('inboxEmpty')}</Notice>}
       {items.length > 0 && <div class="stack inbox-list">
         {items.map(item => <DecisionItemCard key={item.id} item={item} busy={busyId === item.id}
+          canCancel={item.source !== 'mcp' || localSetup}
           reason={reasons[item.id] ?? ''}
           freeAnswer={freeAnswers[item.id] ?? ''}
           answersById={questionAnswers.get(item.id) ?? emptyAnswers}

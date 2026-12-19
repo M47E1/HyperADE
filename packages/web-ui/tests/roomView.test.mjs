@@ -11,10 +11,12 @@ const api = await import(roomApi);
 const dataModule = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
 const shellUrl = await moduleUrl('App.tsx', {}, source =>
   ts.createSourceFile('App.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX).statements
-    .filter(row => ['viewTab', 'homeHash', 'pushTarget', 'navLayout'].includes(row.name?.text)).map(row => row.getText()).join('\n'));
+    .filter(row => ['viewTab', 'homeHash', 'pushTarget', 'navLayout', 'roomNavTabs', 'isMobileClient'].includes(row.name?.text))
+    .map(row => row.getText()).join('\n'));
 const stateUrl = dataModule(`
   export const state = { mesh: { event_cursor: 10 }, demo: false, nodes: [], epoch: 1, recovery: 0 };
   export const getState = () => state;
+  export const markRoomsUnavailable = () => { state.roomsUnavailable = true; };
   export const useStore = f => f(state);
   export const selectCommander = selection => { state.selection = selection; };
   export const beginWrite = () => { if (state.demo) throw Error('unexpected write'); return () => {}; };
@@ -37,6 +39,7 @@ const view = async (file, expose = '') => import(await moduleUrl('views/' + file
   'preact/compat': import.meta.resolve('preact/compat'), 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime'),
   'preact/hooks': hooks, '../api': apiUrl, '../roomApi': roomApi, '../types': typesUrl,
   '../App': shellUrl, '../state': stateUrl, '../ui': ui, '../uiCore': ui,
+  '../kit': dataModule('export const useMedia = () => false;'),
 }, src => src.replace("import './room.css';", '') + '\n' + expose));
 const rooms = await view('RoomView', 'export { RoomHeader, MessageFeed, SeatCard };');
 const modal = await view('RoomCreateModal', 'export { SeatFields };');
@@ -78,7 +81,31 @@ test('navigation keeps the legacy fallback and Commander placement with and with
   const extra = { key: 'ext/demo/0' };
   assert.deepEqual(navLayout(['rooms', 'automations', extra], false), ['topology', 'commander', 'rooms', 'automations', extra, 'drop']);
   assert.deepEqual(navLayout(['rooms', 'automations'], true), ['topology', 'rooms', 'commander', 'automations', 'drop']);
-  assert.match(await read('App.tsx'), /navLayout\(\['rooms', 'automations', \.\.\.navSlots\]/);
+  const app = await read('App.tsx');
+  assert.match(app, /const tabs = roomNavTabs\(compact, \{ mobileClient: isMobileClient\(\), ready, demo, canCheck, roomsUnavailable \}\);\s*const items = navLayout\(\[\.\.\.tabs, \.\.\.navSlots\], compact\)/);
+  assert.match(app, /compact && id === 'commander' \? 'is-center-cmd'/);
+});
+
+test('T4: room navigation respects mobile hints, compact layout, primary desktop and denied remote reads', async () => {
+  const { navLayout, roomNavTabs, isMobileClient } = await import(shellUrl);
+  for (const userAgent of ['Mobile', 'android', 'iPhone', 'IPAD']) {
+    assert.equal(isMobileClient({ userAgent, userAgentData: { mobile: false } }), true);
+  }
+  assert.equal(isMobileClient({ userAgentData: { mobile: true } }), true);
+  assert.equal(isMobileClient({ userAgent: 'desktop' }), false);
+  const primary = { ready: true, canCheck: true, demo: false, mobileClient: false, roomsUnavailable: false };
+  const remote = { ...primary, canCheck: false };
+  const demo = { ...remote, demo: true };
+  for (const opts of [primary, demo]) {
+    assert.deepEqual(navLayout(roomNavTabs(false, opts), false), ['topology', 'commander', 'rooms', 'automations', 'drop']);
+  }
+  for (const opts of [primary, remote, demo]) {
+    assert.deepEqual(navLayout(roomNavTabs(true, opts), true), ['topology', 'commander', 'drop']);
+    assert.deepEqual(roomNavTabs(false, { ...opts, mobileClient: true }), []);
+  }
+  assert.deepEqual(roomNavTabs(false, remote), ['rooms']);
+  assert.deepEqual(roomNavTabs(false, { ...remote, roomsUnavailable: true }), []);
+  assert.deepEqual(roomNavTabs(false, { ...remote, ready: false }), []);
 });
 
 test('shell and room dictionaries match exactly; views, modal, styles and room scope are lazy', async () => {

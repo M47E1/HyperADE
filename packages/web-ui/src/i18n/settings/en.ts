@@ -239,6 +239,8 @@ export default {
   "extCfgSave": "Save",
   "extCfgSaving": "Saving…",
   "extCfgSaved": "Saved configuration for {name}.",
+  "extCfgSavedSecretsCleared": "Saved configuration for {name}. The service origin changed, so stored secrets were cleared. Enter new credentials if needed.",
+  "extCfgOriginChanged": "The service origin changed. Saving will clear this stored secret unless you enter a replacement.",
   "extCfgConfigured": "Configured (leave blank to keep)",
   "extCfgWillClear": "Will clear on save",
   "extCfgUndoClear": "Undo",

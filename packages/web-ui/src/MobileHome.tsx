@@ -75,7 +75,8 @@ export function MobileHome({ data, onPair }: TopologyProps) {
             node.compute?.tok_s != null && `${node.compute.tok_s.toFixed(1)} tok/s`,
             formatTtl(node.ephemeral?.expires_at)].filter(Boolean).join(' · ') || t('managedCompute')}</span>
         </div> : <>
-          {node.adapters.map((agent, j) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} code={String(j + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}
+          {node.adapters.map((agent, j) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
+            code={String(j + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}
             active={data.running(node, agent)} simulated={data.simulated(node, agent)}/>)}
           {!node.adapters.length && <p className="empty-note">{t('noAgents')}</p>}
         </>}

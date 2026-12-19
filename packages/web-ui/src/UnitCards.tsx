@@ -50,8 +50,8 @@ function AgentProbe({ target }: { target: AgentTarget }) {
   return <><button type="button" class="chip" onClick={() => void probe()} disabled={busy}><ScanLine size={12}/>{busy ? t('probing') : t('probe')}</button>
     {result && <small role="status">{result}</small>}</>;
 }
-export function AgentCard({ node, agent, active, simulated, demo, code }: {
-  node: TopologyNode; agent: MeshAdapter; active: boolean; simulated: boolean; demo: boolean; code: string;
+export function AgentCard({ node, agent, active, simulated, demo, code, canProbe = true }: {
+  node: TopologyNode; agent: MeshAdapter; active: boolean; simulated: boolean; demo: boolean; code: string; canProbe?: boolean;
 }) {
   const target = { node: node.id, adapter: agent.id };
   const descriptions = useStore(state => state.theme.agent_descriptions);
@@ -70,12 +70,14 @@ export function AgentCard({ node, agent, active, simulated, demo, code }: {
       ? <InlineDescription descKey={node.id + ':' + agent.id} fallback={sub} close={() => setEditing(false)}/>
       : undefined}>
     {running && <div class="agent-brief"><i/><span>{simulated ? t('simBrief') : t('liveBrief')}</span></div>}
-    <div class="chips">{!demo && <ProbeButton target={target}/>}
+    <div class="chips">{!demo && canProbe && <ProbeButton target={target}/>}
       {running && <button type="button" class="chip chip-cmd" onClick={() => openCommander(target)}><ArrowUpRight size={12}/>{t('openCmd')}</button>}</div>
   </Card>;
 }
 
-export function MicroAgentCard({ node, agent, demo, active }: { node: TopologyNode; agent: MeshAdapter; demo: boolean; active?: boolean }) {
+export function MicroAgentCard({ node, agent, demo, active, canProbe = true }: {
+  node: TopologyNode; agent: MeshAdapter; demo: boolean; active?: boolean; canProbe?: boolean;
+}) {
   const target = { node: node.id, adapter: agent.id };
   const offline = node.online === false || agent.online === false;
   const state = node.online === false ? t('offline') : demo ? t('idle')
@@ -90,6 +92,6 @@ export function MicroAgentCard({ node, agent, demo, active }: { node: TopologyNo
       <strong><i class={'micro-dot' + (offline ? ' off' : '')}/>{name}</strong>
       <small>{state}</small>
     </div>
-    {!demo && <div class="micro-ops"><ProbeButton target={target}/></div>}
+    {!demo && canProbe && <div class="micro-ops"><ProbeButton target={target}/></div>}
   </article>;
 }

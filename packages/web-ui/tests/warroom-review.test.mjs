@@ -567,17 +567,17 @@ test('the shell and every topology view omit default empty cartridges', async ()
 });
 
 test('AgentCard returns its flex card directly for both idle and running agents', async () => {
-  const { AgentCard } = await import(await moduleUrl('UnitCards.tsx', {
+  const { AgentCard, MicroAgentCard } = await import(await moduleUrl('UnitCards.tsx', {
     './Effects': dataModule('export function Card() {}'),
     './types': typesUrl,
     './agentDescription': await moduleUrl('agentDescription.ts'),
     'preact/jsx-runtime': jsx,
   }, source => {
     const tree = ts.createSourceFile('UnitCards.tsx', source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-    const agent = tree.statements.find(node => node.name?.text === 'AgentCard');
-    return "import { t } from './i18n'; import { Card } from './Effects'; import { agentDisplay, probeLabel } from './types'; import { agentDescription } from './agentDescription';\n"
+    const cards = tree.statements.filter(node => ['AgentCard', 'MicroAgentCard'].includes(node.name?.text));
+    return "import { t } from './i18n'; import { Card } from './Effects'; import { agentDisplay, probeLabel, spriteFamily } from './types'; import { agentDescription } from './agentDescription';\n"
       + "const cardId = (node, agent) => node.id + '/' + agent.id, useStore = select => select({ theme: {} }), useState = value => [value, () => {}], openCommander = () => {}, ProbeButton = () => {}, ArrowUpRight = () => {};\n"
-      + agent.getText(tree);
+      + cards.map(card => card.getText(tree)).join('\n');
   }));
   for (const active of [false, true]) {
     const node = { id: 'local', name: 'Local node', online: true };
@@ -589,6 +589,12 @@ test('AgentCard returns its flex card directly for both idle and running agents'
     assert.equal(card.props.status, active ? '工作中' : '已连通');
     assert.equal(card.props.sub, 'OpenAI · 代码执行终端');
     assert.equal(card.props.extra.props['aria-label'], '编辑描述');
+    const hasProbe = n => Array.isArray(n) ? n.some(hasProbe) : n?.type?.name === 'ProbeButton' || !!n?.props && hasProbe(n.props.children);
+    for (const Card of [AgentCard, MicroAgentCard]) {
+      for (const [demo, canProbe, expected] of [[false, undefined, true], [false, false, false], [false, true, true], [true, true, false]]) {
+        assert.equal(hasProbe(Card({ node, agent, active, code: 'A.01', demo, canProbe })), expected);
+      }
+    }
     for (const [probe_status, label] of [['needs_login', '待登录'], ['error', '启动异常'],
       ['not_installed', '未安装'], ['unverified', '检测中']]) {
       assert.equal(AgentCard({ node, agent: { ...agent, probe_status }, active, code: 'A.01', demo: false }).props.status, label);
@@ -666,7 +672,7 @@ test('narrow Commander keeps the add shortcut outside the shrinkable engine trac
     'white-space': 'nowrap', overflow: 'hidden', 'text-overflow': 'ellipsis',
   });
   assert.match(src, /<SegmentedSwitch kind="engine"[\s\S]*?title=\{name\}[\s\S]*?<span>\{name\}<\/span>[\s\S]*?<\/SegmentedSwitch>/);
-  assert.match(src, /<\/SegmentedSwitch> : <div class="cmd-pill-strip is-engine"[\s\S]*?<\/div>\}\s*<button type="button" class="cmd-slot-add"[^>]+onClick=\{onManage\}/);
+  assert.match(src, /<\/SegmentedSwitch> : <div class="cmd-pill-strip is-engine"[\s\S]*?<\/div>\}\s*\{mesh\?\.local_setup === true && !demo && <button type="button" class="cmd-slot-add"[^>]+onClick=\{onManage\}/);
   assert.equal(declarations('.cmd-slot-add').flex, 'none');
   assert.equal(declarations('.cmd-slot-add')['min-width'], '26px');
 });

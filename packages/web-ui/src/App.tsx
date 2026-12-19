@@ -111,6 +111,18 @@ function ExtensionTabBadge({ extId, endpoint }: { extId: string; endpoint: strin
   return count > 0 ? <b class="nav-count" aria-label={t('unread', { count })}>{count}</b> : null;
 }
 
+export function isMobileClient(client: { userAgentData?: { mobile?: boolean }; userAgent?: string } = navigator) {
+  return client.userAgentData?.mobile === true || /Mobile|Android|iPhone|iPad/i.test(client.userAgent ?? '');
+}
+
+export function roomNavTabs(compact: boolean, opts: {
+  mobileClient: boolean; ready: boolean; demo: boolean; canCheck: boolean; roomsUnavailable: boolean;
+}): RoomTab[] {
+  if (compact || opts.mobileClient) return [];
+  if (opts.demo || opts.canCheck) return ['rooms', 'automations'];
+  return opts.ready && !opts.roomsUnavailable ? ['rooms'] : [];
+}
+
 export function navLayout(slots: readonly (NavSlot | RoomTab)[], compact: boolean) {
   return compact
     ? ['topology', ...slots.slice(0, 1), 'commander', ...slots.slice(1, 2), 'drop', ...slots.slice(2)] as const
@@ -137,6 +149,8 @@ export default function App() {
   }, [theme.locale]);
   const ready = useStore(state => Boolean(state.mesh));
   const localSetup = useStore(state => state.mesh?.local_setup === true);
+  const canCheck = useStore(state => state.mesh?.can_check_update === true);
+  const roomsUnavailable = useStore(state => state.roomsUnavailable);
   const demo = useStore(state => state.demo);
   const connection = useStore(state => state.connection);
   const switching = useStore(state => state.switching);
@@ -312,7 +326,8 @@ export default function App() {
   }, [mobile]);
 
   const nav = (compact = false) => {
-    const items = navLayout(['rooms', 'automations', ...navSlots], compact);
+    const tabs = roomNavTabs(compact, { mobileClient: isMobileClient(), ready, demo, canCheck, roomsUnavailable });
+    const items = navLayout([...tabs, ...navSlots], compact);
     return <nav class={compact ? 'mobile-tabs' : undefined}
       style={compact ? { '--tab-count': items.length } : undefined} aria-label={t('mainNav')}>
       {items.map(item => {
@@ -381,7 +396,7 @@ export default function App() {
     </main>
     {mobile && nav(true)}
     {inbox && ready && !demo && !switching &&
-      <DecisionInbox revision={pending} onCount={notifyCount} close={() => setInbox(false)}/>}
+      <DecisionInbox revision={pending} localSetup={localSetup} onCount={notifyCount} close={() => setInbox(false)}/>}
     {palette && !switching &&
       <CommandPalette close={() => setPalette(false)} chooseTheme={chooseTheme} disabled={!ready || themeBusy}
         setup={canAdd ? setupActions : undefined} slots={navSlots}/>}

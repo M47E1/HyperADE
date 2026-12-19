@@ -73,7 +73,7 @@ export function useTopology(compact = false) {
     : pairHasEphemeral ? (t('reverse') + (ephemeralPeer?.ephemeral?.expires_at ? ' · ' + formatTtl(ephemeralPeer.ephemeral.expires_at) : ''))
     : pairedOnline.length ? ((transportBadge(seatRight ?? pairedOnline[0], false) === 'LAN' ? 'LAN · ' : 'P2P · ') + nodeRtt((seatRight && nodeIsOnline(seatRight) ? seatRight : pairedOnline.find(n => nodeRtt(n.rtt_ms) !== '—'))?.rtt_ms))
     : remotes.length ? t('noOnline') : t('waitPair');
-  return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), extensions: state.extensions,
+  return { nodes, local, remotes, online, demo, ready: Boolean(state.mesh), localSetup: state.mesh?.local_setup === true, extensions: state.extensions,
     icons: state.theme.node_icons, observedCount: working.size, tsLink, running, simulated,
     singleNode, fleetMode, fleetSeats: state.fleetSeats, seatLeft, seatRight, pairHasEphemeral,
     meshOnline: demo ? online > 1 : singleNode ? Boolean(local && nodeIsOnline(local)) : pairedOnline.length > 0 && Boolean(local && nodeIsOnline(local)) };

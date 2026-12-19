@@ -1,5 +1,5 @@
 import type { ComponentType } from 'preact';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
 import { createWorktree, deleteWorktree, readWorktrees, type CreatedTree, type Worktree } from '../commanderOpsApi';
 import type { HandoffSource } from '../handoffApi';
@@ -9,7 +9,7 @@ import { ArrowLeftRight } from '../IconsExtra';
 import { ArrowUp, FolderKanban, RefreshCw } from '../openIcons';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { answerApproval, readAgent, readThreads, readWorkspaces, startTurn, turnConflict } from '../routeApi';
-import { matchesPaneEvent, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
+import { matchesPaneEvent, migrateDiffSessions, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
 import {
   beginWrite, controlSelectedTurn, dismissApproval, eventVersion, getCommanderBusy,
   getListRevision, getState, getThreadState, observeThreadList, observedRunning,
@@ -17,6 +17,7 @@ import {
 } from '../state';
 import { agentDisplay, spriteFamily, type AgentHealth, type AgentTarget, type Approval, type ApprovalDecision, type Message, type Thread, type Workspace } from '../types';
 import { Modal, Notice } from '../ui';
+import type { DiffSession } from './GitDiffModal';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, type DiffRequest } from './MessageBlocks';
 import { isolationHint, useRepository } from './WorktreeBadge';
 
@@ -40,6 +41,8 @@ export interface PaneLocalState {
   treeTask?: { id: string; source: string; targetKey?: string };
 }
 
+export type ReviewStore = { sessions: Map<string, DiffSession> };
+
 export interface SplitDiffRequest {
   paneId: string;
   epoch: number;
@@ -51,6 +54,23 @@ export interface SplitDiffRequest {
   thread: string;
   tree?: Worktree;
   request?: DiffRequest;
+}
+
+export interface PaneStatus extends PaneIdentity {
+  workspaceId: string;
+  offline: boolean;
+  primaryId?: string;
+  tree?: Worktree;
+  openingPrimary?: boolean;
+  reviewReady?: boolean;
+  sendReady?: boolean;
+  openReady?: boolean;
+}
+
+export interface SplitDiffActions {
+  fill: (text: string) => boolean;
+  send: (text: string, delivered: () => void, report: (message: string) => void) => void;
+  openPrimary: (workspace: string, prompt: string, current: () => boolean) => Promise<boolean>;
 }
 
 export function RaceBar({
@@ -289,7 +309,7 @@ type ApprovalViewProps = {
 export default function SplitAgentPane({
   pane, epoch, focused, canClose, nodes, demo, isolated, initialLocal, ApprovalView,
   onFocus, onChange, onClose, onOpenDiff, onNotice, onOpenHandoff, onSetIsolated,
-  onSendingChange, onLocalChange, onStatusChange, onClearRetry,
+  onSendingChange, onLocalChange, onStatusChange, onClearRetry, diffActions, activeDiff, reviews,
 }: {
   pane: SplitPaneState;
   epoch: number;
@@ -309,7 +329,10 @@ export default function SplitAgentPane({
   onSetIsolated: (enabled: boolean) => void;
   onSendingChange?: (sending: boolean) => void;
   onLocalChange?: (local: PaneLocalState) => void;
-  onStatusChange?: (status: { workspaceId: string; offline: boolean }) => void;
+  onStatusChange?: (status: PaneStatus) => void;
+  diffActions?: Map<string, SplitDiffActions>;
+  activeDiff?: SplitDiffRequest;
+  reviews?: ReviewStore;
   onClearRetry?: (expected: PaneIdentity) => void;
 }) {
   // Never fall back to nodes[0] or adapters[0] when a pane's target disappears.
@@ -354,6 +377,9 @@ export default function SplitAgentPane({
   const [refreshTick, setRefreshTick] = useState(0);
   const [wsRefresh, setWsRefresh] = useState(0);
   const [draft, setDraft] = useState(() => initialLocal?.draft ?? '');
+  const draftSeqRef = useRef(0);
+  const openPrimarySeqRef = useRef(0);
+  const statusRef = useRef<PaneStatus>();
   const [rawCreated, setCreated] = useState<(CreatedTree & { thread?: string; targetKey?: string }) | undefined>(() => initialLocal?.created);
   const created = targetKey && rawCreated?.targetKey === targetKey ? rawCreated : undefined;
   const [sending, setSending] = useState(false);
@@ -376,6 +402,9 @@ export default function SplitAgentPane({
     versionRef.current++;
   }
   const feed = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const pendingReview = useRef<{ targetKey: string; thread: string; workspace: string; prompt: string }>();
+  const pendingRedirect = useRef<{ nodeId: string; adapterId: string; from: string; to: string }>();
   const pinned = useRef(true);
   const artifact = useArtifactPreview(nodeId);
 
@@ -395,6 +424,7 @@ export default function SplitAgentPane({
     onLocalChangeRef.current?.(localRef.current);
   }, []);
   const updateDraft = useCallback((value: string) => {
+    draftSeqRef.current++;
     setDraft(value);
     syncLocal({ draft: value });
   }, [syncLocal]);
@@ -421,13 +451,6 @@ export default function SplitAgentPane({
 
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
-
-  // Follow adapter-issued thread ID redirects without touching global selection.
-  useEffect(() => {
-    if (live.redirect && live.redirect !== pane.threadId) {
-      onChangeRef.current({ threadId: live.redirect }, { nodeId: pane.nodeId, adapterId: pane.adapterId, threadId: pane.threadId });
-    }
-  }, [live.redirect, pane.nodeId, pane.adapterId, pane.threadId]);
 
   useEffect(() => {
     setWorkspaceError('');
@@ -484,23 +507,6 @@ export default function SplitAgentPane({
       });
     return () => abort.abort();
   }, [targetKey, target, listRevision, recovery, refreshTick, epoch]);
-
-  const prevScopeRef = useRef(scopeKey);
-  useEffect(() => {
-    if (prevScopeRef.current === scopeKey) return;
-    prevScopeRef.current = scopeKey;
-    pinned.current = true;
-    const keepTree = targetKey && pane.threadId && localRef.current.created?.thread === pane.threadId
-      && localRef.current.created?.targetKey === targetKey ? localRef.current.created : undefined;
-    updateRetry(undefined);
-    updateDraft('');
-    updateCreated(keepTree);
-    updateTreeTask(undefined);
-    artifact.close();
-    setActionError('');
-    setPaneNotice('');
-    setDetailError('');
-  }, [scopeKey, pane.threadId, targetKey, artifact.close, updateRetry, updateDraft, updateCreated, updateTreeTask]);
 
   useEffect(() => {
     if (targetMissing || !pane.threadId || !nodeId || !adapterId) {
@@ -576,14 +582,30 @@ export default function SplitAgentPane({
   const isolate = showIsolation && isolated && !draftTree;
   const hint = isolate && !workspaceMissing ? isolationHint(source, repo) : '';
   const primaryId = repo?.primaryPath && workspaces.find(w => (w.path || w.id) === repo.primaryPath)?.id;
-  const canSend = !blocked && !hint && !workspaceMissing && Boolean(draft.trim()) && (running
+  const raceTree = useMemo(() => pane.raceMeta && { task_id: pane.raceMeta.taskId, branch: pane.raceMeta.branch }, [pane.raceMeta]);
+  const tree = raceTree ?? draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree);
+  const ready = !blocked && !hint && !workspaceMissing && (running
     ? steer && canControl
     : (pane.threadId ? Boolean(live.detail) : workspacesReady));
+  const canSend = ready && !statusRef.current?.openingPrimary && Boolean(draft.trim());
+  const reviewReady = ready && !demo && !isolate && !restart && !live.redirect && !!activeWorkspaceId;
+  const sendReady = reviewReady && Boolean(pane.threadId || !draft);
+  const openReady = reviewReady && threadsReady && !draft;
   const gitDisabled = blocked || running || demo || (pane.threadId !== '' && !live.detail);
 
-  useEffect(() => {
-    onStatusChangeRef.current?.({ workspaceId: activeWorkspaceId, offline: unavailable });
-  }, [activeWorkspaceId, unavailable, pane.paneId]);
+  const publishStatus = useCallback((status: PaneStatus) => {
+    statusRef.current = status;
+    onStatusChangeRef.current?.(status);
+  }, []);
+  // A new diff, even on the same thread, owns a separate switch and lock.
+  useLayoutEffect(() => () => {
+    openPrimarySeqRef.current++;
+    statusRef.current = undefined;
+  }, [activeDiff, triple, activeWorkspaceId, recovery]);
+  useLayoutEffect(() => {
+    publishStatus({ ...identity, workspaceId: activeWorkspaceId, offline: unavailable, primaryId, tree,
+      reviewReady, sendReady, openReady, openingPrimary: !!statusRef.current?.openingPrimary });
+  }, [activeDiff, triple, identity, activeWorkspaceId, recovery, unavailable, primaryId, tree, reviewReady, sendReady, openReady, publishStatus]);
 
   const openDiff = useCallback((request: DiffRequest = {}) => {
     if (targetMissing || !activeWorkspaceId) return;
@@ -596,12 +618,123 @@ export default function SplitAgentPane({
       root: activeWorkspace?.path,
       primaryId,
       thread: pane.threadId,
-      tree: pane.raceMeta
-        ? { task_id: pane.raceMeta.taskId, branch: pane.raceMeta.branch }
-        : (draftTree ?? (sessionTree?.workspace_id === activeWorkspaceId ? sessionTree : repo?.tree)),
+      tree,
       request,
     });
-  }, [targetMissing, activeWorkspaceId, pane.paneId, epoch, target, activeWorkspace?.name, activeWorkspace?.path, primaryId, pane.threadId, pane.raceMeta, draftTree, sessionTree, repo?.tree, onOpenDiff]);
+  }, [targetMissing, activeWorkspaceId, pane.paneId, epoch, target, activeWorkspace?.name, activeWorkspace?.path, primaryId, pane.threadId, tree, onOpenDiff]);
+
+  const prevScopeRef = useRef({ key: scopeKey, thread: pane.threadId });
+  useEffect(() => {
+    const previous = prevScopeRef.current;
+    if (previous.key === scopeKey) return;
+    prevScopeRef.current = { key: scopeKey, thread: pane.threadId };
+    pinned.current = true;
+    const redirect = pendingRedirect.current;
+    pendingRedirect.current = undefined;
+    const followed = !!targetKey && redirect?.nodeId === nodeId && redirect.adapterId === adapterId &&
+      redirect.from === previous.thread && redirect.to === pane.threadId;
+    const localTree = localRef.current.created;
+    const keepTree = targetKey && pane.threadId && localTree?.targetKey === targetKey &&
+      (localTree.thread === pane.threadId || (followed && localTree.thread === previous.thread))
+      ? { ...localTree, thread: pane.threadId } : undefined;
+    const pending = pendingReview.current;
+    pendingReview.current = undefined;
+    const review = pending?.targetKey === targetKey && pending.thread === pane.threadId &&
+      pending.workspace === pane.workspaceId && live.detail?.workspace_id === pending.workspace
+      ? pending : undefined;
+    updateRetry(undefined);
+    if (!followed) updateDraft(review?.prompt ?? '');
+    if (review && !review.prompt) openDiff();
+    updateCreated(keepTree);
+    updateTreeTask(undefined);
+    artifact.close();
+    setActionError('');
+    setPaneNotice('');
+    setDetailError('');
+  }, [scopeKey, nodeId, adapterId, pane.threadId, pane.workspaceId, targetKey, live.detail, openDiff, artifact.close, updateRetry, updateDraft, updateCreated, updateTreeTask]);
+
+  // A receipt may identify the canonical thread before (or instead of) thread.updated.
+  const stageRedirect = useCallback((from: string, to: string) => {
+    pendingRedirect.current = { nodeId: target.node, adapterId: target.adapter, from, to };
+    if (reviews) reviews.sessions = migrateDiffSessions(reviews.sessions, target, from, to);
+  }, [target, reviews]);
+
+  // Consume the previous hop before following another redirect in the same logical conversation.
+  useEffect(() => {
+    if (targetKey && pane.threadId && live.redirect && live.redirect !== pane.threadId) {
+      stageRedirect(pane.threadId, live.redirect);
+      onChangeRef.current({ threadId: live.redirect }, identity);
+    }
+  }, [targetKey, pane.threadId, live.redirect, identity, stageRedirect]);
+
+  // Keep callbacks current without putting drafts or closures in the parent render state.
+  useLayoutEffect(() => {
+    if (!diffActions || !reviewReady) return;
+    diffActions.set(pane.paneId, {
+      fill(text) {
+        if (statusRef.current?.openingPrimary || sendingRef.current) return false;
+        const previous = localRef.current.draft;
+        updateDraft(previous ? previous + '\n\n' + text : text);
+        onFocus();
+        requestAnimationFrame(() => { if (tripleRef.current === triple) composer.current?.focus(); });
+        return true;
+      },
+      send,
+      async openPrimary(workspace, prompt, stillCurrent) {
+        const status = statusRef.current;
+        if (!status?.openReady || status.openingPrimary || sendingRef.current ||
+          localRef.current.draft || !stillCurrent()) return false;
+        const dest = threads.find(row => row.workspace_id === workspace && row.id !== pane.threadId);
+        if (!dest) return false;
+        const reqSeq = ++openPrimarySeqRef.current;
+        const startDraftSeq = draftSeqRef.current;
+        const startRecovery = getState().recovery;
+        const version = versionRef.current;
+        publishStatus({ ...status, openingPrimary: true });
+        try {
+          const signal = AbortSignal.timeout(10_000);
+          const read = (id: string) => getThreadState(getState(), threadKey(target, id));
+          const detailAlias = (id: string, reported: unknown) =>
+            typeof reported === 'string' && reported && reported !== id ? reported : undefined;
+          let resolvedId = dest.id;
+          // Verify the listed thread, then at most one canonical destination under the same lock.
+          for (;;) {
+            const before = read(resolvedId).detailVersion ?? 0;
+            const detail = await refreshThread(target, resolvedId, epoch, signal);
+            const state = getState();
+            if (!mountedRef.current || versionRef.current !== version || state.epoch !== epoch || state.recovery !== startRecovery ||
+              openPrimarySeqRef.current !== reqSeq || draftSeqRef.current !== startDraftSeq || !stillCurrent()) return false;
+            const refreshed = read(resolvedId);
+            const listed = read(dest.id);
+            if (!detail || refreshed.detail !== detail || (refreshed.detailVersion ?? 0) <= before ||
+              detail.workspace_id !== workspace || listed.detail?.workspace_id !== workspace || read(pane.threadId).redirect) return false;
+            // Recheck both sources after the second read: a conflicting SSE may have arrived meanwhile.
+            const alias = detailAlias(dest.id, listed.detail.id);
+            if (alias && listed.redirect && alias !== listed.redirect) return false;
+            const next = alias ?? resolveRedirectThread(target, dest.id, (_node, _adapter, id) => read(id).redirect);
+            if (next === pane.threadId || read(next).redirect) return false;
+            if (next === resolvedId) {
+              if (detailAlias(resolvedId, detail.id)) return false;
+              break;
+            }
+            if (resolvedId !== dest.id) return false;
+            resolvedId = next;
+          }
+          pendingReview.current = { targetKey, thread: resolvedId, workspace, prompt };
+          onFocus();
+          onChangeRef.current({ threadId: resolvedId, workspaceId: workspace, raceMeta: undefined }, identity);
+          return true;
+        } catch {
+          return false;
+        } finally {
+          if (mountedRef.current && openPrimarySeqRef.current === reqSeq && statusRef.current) {
+            publishStatus({ ...statusRef.current, openingPrimary: false });
+          }
+        }
+      },
+    });
+    return () => { diffActions.delete(pane.paneId); };
+  });
 
   async function syncAfterControl(reqTarget: AgentTarget, reqThreadId: string, reqEpoch: number, stillSame: () => boolean): Promise<boolean> {
     if (!reqThreadId) return true;
@@ -616,11 +749,11 @@ export default function SplitAgentPane({
     }
   }
 
-  async function send() {
-    if (sendingRef.current || !canSend || workspaceMissing || targetMissing || !nodeId || !adapterId) return;
+  async function send(text = draft.trim(), delivered?: () => void, report?: (message: string) => void) {
+    if (sendingRef.current || statusRef.current?.openingPrimary || !ready || !text.trim() ||
+      !nodeId || !adapterId || (delivered && !sendReady)) return;
     const reqTarget: AgentTarget = { node: nodeId, adapter: adapterId };
     if (getCommanderBusy(getState(), reqTarget)) return;
-    const text = draft.trim();
     const reqPaneId = pane.paneId;
     const reqThreadId = pane.threadId;
     const reqKey = key;
@@ -647,10 +780,11 @@ export default function SplitAgentPane({
       end = beginWrite(reqEpoch);
       if (reqRunning) {
         await controlSelectedTurn(reqTarget, reqThreadId, 'steer', text);
+        delivered?.();
         if (samePane()) {
           updateRetry(undefined);
-          updateDraft('');
-        } else if (!mountedRef.current && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget)) {
+          if (!delivered) updateDraft('');
+        } else if (!delivered && !mountedRef.current && getState().epoch === reqEpoch && targetExistsInMesh(reqTarget)) {
           onChangeRef.current({ threadId: reqThreadId }, reqExpected);
         }
         const synced = await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
@@ -703,20 +837,26 @@ export default function SplitAgentPane({
       if (getState().epoch !== reqEpoch) return;
       // Save under the immutable original target whenever the epoch still matches.
       const id = saveReceipt(reqTarget, receipt, text, requestId, readAt);
+      delivered?.();
       const patch: Partial<SplitPaneState> = prepared ? { threadId: id, workspaceId: prepared.workspace_id } : { threadId: id };
       if (!samePane()) {
         // Forward only if unmounted (e.g. promoted to primary) and caller verifies matching identity.
-        if (!mountedRef.current && reqPaneId && targetExistsInMesh(reqTarget)) onChangeRef.current(patch, reqExpected);
+        if ((!delivered || id !== reqThreadId) && !mountedRef.current && reqPaneId && targetExistsInMesh(reqTarget)) {
+          onChangeRef.current(patch, reqExpected);
+        }
         return;
       }
       if (prepared) updateCreated({ ...prepared, thread: id, targetKey: reqTargetKey });
       updateRetry(undefined);
-      updateDraft('');
-      if (id !== reqThreadId) onChangeRef.current(patch, reqExpected);
+      if (!delivered) updateDraft('');
+      if (id !== reqThreadId) {
+        if (reqThreadId || delivered) stageRedirect(reqThreadId, id);
+        onChangeRef.current(patch, reqExpected);
+      }
     } catch (err) {
       const conflict = turnConflict(err);
       if (samePane()) {
-        setActionError(conflict || errorText(err));
+        (report ?? setActionError)(conflict || errorText(err));
         if (conflict) {
           updateRetry(undefined);
           await syncAfterControl(reqTarget, reqThreadId, reqEpoch, samePane);
@@ -933,7 +1073,7 @@ export default function SplitAgentPane({
       <form onSubmit={e => { e.preventDefault(); void send(); }}>
         <div class="cmd-input-wrap">
           <div class="cmd-input-mirror" aria-hidden="true">{(draft || ' ') + (draft.endsWith('\n') ? ' ' : '')}</div>
-          <textarea rows={1} value={draft} aria-label={t('prompt')}
+          <textarea ref={composer} rows={1} value={draft} aria-label={t('prompt')}
             placeholder={targetMissing ? t('splitTargetUnavailable') : running ? (steer ? t('steerHint') : t('noSteer')) : t('sendHint', { node: node?.name ?? nodeId, label })}
             aria-describedby={restart ? restartHintId : undefined}
             disabled={blocked || (running && !steer)}

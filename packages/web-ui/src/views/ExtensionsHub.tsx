@@ -686,10 +686,10 @@ export function ExtensionsHub({ ready, localSetup, demo, epoch }: ExtensionsHubP
     {configTarget && <ExtensionConfigForm key={`${configTarget.id}:${epoch}`}
       ext={configTarget} epoch={epoch} localSetup={localSetup} demo={demo}
       close={() => setConfigTarget(undefined)}
-      onSaved={() => {
+      onSaved={result => {
         const name = configTarget.name;
         setConfigTarget(undefined);
-        setNotice({ text: t('extCfgSaved', { name }) });
+        setNotice({ text: t(result?.clearedSecrets?.length ? 'extCfgSavedSecretsCleared' : 'extCfgSaved', { name }) });
         void syncStoreExtensions();
       }}/>}
 

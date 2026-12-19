@@ -37,6 +37,7 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
   openSettings: () => void;
 }) {
   const canCheck = useStore(state => state.mesh?.can_check_update === true && !state.switching);
+  const localSetup = useStore(state => state.mesh?.local_setup === true);
   const demo = useStore(state => state.demo === true || state.mesh?.demo_mode === true);
   const inboxReady = useStore(state => Boolean(state.mesh) && state.demo !== true && state.mesh?.demo_mode !== true && !state.switching);
   const [open, setOpen] = useState(false);
@@ -146,7 +147,7 @@ export default function TopbarTools({ preset, mobile, disabled, inSettings, open
     </button>
     {canCheck && open && <UpdateModal info={info} checking={busy}
       error={error} recheck={() => void check(true)} close={() => setOpen(false)}/>}
-    {!demo && inboxOpen && <DecisionInbox revision={inboxRev}
+    {!demo && inboxOpen && <DecisionInbox revision={inboxRev} localSetup={localSetup}
       onCount={setInboxCount} close={() => setInboxOpen(false)}/>}
   </>;
 }

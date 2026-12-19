@@ -28,11 +28,10 @@ import { ColabModal, Notice, PairModal } from '../uiCore';
 import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
-import type { DiffSession } from './GitDiffModal';
 import type { HandoffSource } from '../handoffApi';
 import type { SecondLookSource } from './SecondLookModal';
 import { clampExtraPanes, isSplitDiffValid, maxSplitColumns, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
-import type { PaneLocalState, PaneRetryState, SplitDiffRequest } from './SplitAgentPane';
+import type { PaneLocalState, PaneRetryState, PaneStatus, ReviewStore, SplitDiffActions, SplitDiffRequest } from './SplitAgentPane';
 import { isolationHint, useIsolation, useRepository, WorktreeBadge } from './WorktreeBadge';
 import UsageBadge from './UsageBadge';
 
@@ -53,7 +52,6 @@ const canonicalThread = (state: ReturnType<typeof getState>, dest: AgentTarget, 
   resolveRedirectThread(dest, id, (nodeId, adapterId, tid) =>
     getThreadState(state, threadKey({ node: nodeId, adapter: adapterId }, tid)).redirect);
 type PromotedState = PaneLocalState & { paneId: string; scope: string; seq: number };
-type PaneStatus = { workspaceId: string; offline: boolean };
 const modelKey = ({ node, adapter }: AgentTarget) => `hyperade:model:${node}:${adapter}`;
 type ModelChoice = { model: string; effort: string };
 const modelFallback = new Map<string, ModelChoice>();
@@ -168,16 +166,20 @@ export function ModelPicker({ catalog, model, effort, disabled, change }: ModelC
 
 export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Approval; busy: boolean; confirm?: boolean; answer: (decision: ApprovalDecision) => void }) {
   const input = approval.method === 'item/tool/requestUserInput' || Boolean(approval.questions?.length);
+  const filtered = Boolean(approval.filtered);
   const command = Array.isArray(approval.command) ? approval.command.join(' ') : approval.command;
   const title = input ? t('agentAsks') : approval.method === 'item/commandExecution/requestApproval' ? t('runCommand')
     : approval.method === 'item/fileChange/requestApproval' ? t('editFiles') : t('requestApproval');
   return <form class="approval stack" onSubmit={event => {
     event.preventDefault();
-    if (!input || !approval.questions?.length) return;
+    if (busy || filtered || !input || !approval.questions?.length) return;
     const values = new FormData(event.currentTarget);
     answer(Object.fromEntries(approval.questions.map(q => [q.id, { answers: [String(values.get(q.id) ?? '')] }])));
   }}>
-    <div class="row wrap"><span class="badge warning">{t('decide')}</span><strong>{title}</strong></div>
+    <div class="row wrap"><span class="badge warning">{t('decide')}</span><strong>{title}</strong>
+      {filtered && <span class="badge danger">{t('filteredApproval')}</span>}
+    </div>
+    {filtered && <p role="alert">{t('filteredApprovalWarning')}</p>}
     {typeof approval.summary === 'string' && <p>{approval.summary}</p>}
     {approval.reason && <p>{approval.reason}</p>}
     {approval.message && <p>{approval.message}</p>}
@@ -188,24 +190,30 @@ export function ApprovalCard({ approval, busy, answer, confirm }: { approval: Ap
     {input ? <>
       {approval.questions?.map(question => <label class="field" key={question.id}>
         <span>{question.question || question.header || question.id}</span>
-        {question.options?.length && !question.isOther ? <select name={question.id} required defaultValue="" disabled={busy}>
+        {question.options?.length && !question.isOther ? <select name={question.id} required defaultValue="" disabled={busy || filtered}>
           <option value="" disabled>{t('select')}</option>
           {question.options.map(option => <option key={option.label} value={option.label}>{option.label}{option.description ? ` — ${option.description}` : ''}</option>)}
-        </select> : <input required name={question.id} type={question.isSecret ? 'password' : 'text'} disabled={busy}
+        </select> : <input required name={question.id} type={question.isSecret ? 'password' : 'text'} disabled={busy || filtered}
           autoComplete="off" placeholder={question.options?.map(option => option.label).join(' / ')}/>}
       </label>)}
-      <button type="submit" class="primary" disabled={busy || !approval.questions?.length}>{t('submitAnswer')}</button>
+      <button type="submit" class="primary" disabled={busy || filtered || !approval.questions?.length}>{t('submitAnswer')}</button>
+      {filtered && <button type="button" disabled={busy} onClick={() => answer('decline')}>{t('decline')}</button>}
     </> : <div class="row wrap">
-      {Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
+      {!filtered && Array.isArray(approval.options) && approval.options.length ? approval.options.map(option =>
         typeof option?.optionId === 'string' && option.optionId &&
         !['allow_always', 'allow_forever', 'always'].includes(option.kind ?? '') && <button type="button" key={option.optionId}
           class={option.kind === 'allow_once' ? 'primary' : undefined} disabled={busy}
           onClick={() => answer({ optionId: option.optionId })}>{typeof option.name === 'string' && option.name ? option.name : option.optionId}</button>) : <>
-        <button type="button" class="primary" disabled={busy} onClick={() => answer('accept')}>{confirm ? t('yes') : t('once')}</button>
+        <button type="button" class="primary" disabled={busy || filtered} onClick={() => { if (!busy && !filtered) answer('accept'); }}>{confirm ? t('yes') : t('once')}</button>
         <button type="button" disabled={busy} onClick={() => answer('decline')}>{confirm ? t('no') : t('decline')}</button>
       </>}
     </div>}
   </form>;
+}
+
+function matchingSplitStatus(status: PaneStatus | undefined, diff: SplitDiffRequest) {
+  if (status && status.nodeId === diff.target.node && status.adapterId === diff.target.adapter &&
+    status.threadId === diff.thread && status.workspaceId === diff.workspaceId) return status;
 }
 
 function AgentPane({ target, selection, epoch, offline, agent, node, roster, computeOnly, onAddNode, onManage, reviews,
@@ -214,7 +222,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   onToggleIndex, onToggleSplit, onAddPane, onClosePrimary, onFocusPane, onUpdatePane, onClosePane,
   onPaneSending, onPaneLocal, onPaneStatus, onClearPaneRetry, onConsumePromoted, registerRetryClear,
   onOpenHandoff, onOpenSecondLook, onOpenFanout, onOpenSplitDiff, onCloseSplitDiff, onClearPrimaryRace, onNotice }: {
-  reviews: Map<string, DiffSession>;
+  reviews: ReviewStore;
   target: AgentTarget; selection: Selection; epoch: number; offline: boolean; agent?: MeshAdapter;
   node: ReturnType<typeof getState>['nodes'][number];
   roster: ReturnType<typeof getState>['nodes'];
@@ -740,6 +748,9 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const runGit: GitAction = (write, report) => {
     if (!gitDisabled && isCurrent()) void act('git', write, report);
   };
+  const splitActions = useRef(new Map<string, SplitDiffActions>());
+  const splitStatus = splitDiff && matchingSplitStatus(paneStatus[splitDiff.paneId], splitDiff);
+  const splitRepo = splitStatus?.primaryId && splitStatus.tree ? splitStatus : splitDiff;
   const splitDiffKey = splitDiff ? threadKey(splitDiff.target, splitDiff.thread) : '';
   const splitDiffBusy = useStore(state => (splitDiff ? getCommanderBusy(state, splitDiff.target) : undefined));
   const splitDiffRunning = useStore(state => (splitDiff?.thread ? Boolean(observedRunning(state, splitDiffKey)) : false));
@@ -747,20 +758,30 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const splitDiffNode = splitDiff ? roster.find(r => r.id === splitDiff.target.node) : undefined;
   const splitDiffAgent = splitDiffNode?.adapters.find(a => a.id === splitDiff?.target.adapter);
   const splitDiffOffline = !splitDiffNode || splitDiffNode.online === false || !splitDiffAgent
-    || splitDiffAgent.online === false || Boolean(splitDiff && paneStatus[splitDiff.paneId]?.offline);
+    || splitDiffAgent.online === false || !splitStatus || splitStatus.offline;
   const splitDiffSending = Boolean(splitDiff && sendingPanes.includes(splitDiff.paneId));
-  const splitDiffDisabled = !splitDiff || demo || splitDiffOffline || Boolean(splitDiffBusy) || splitDiffSending
+  const splitBusy = Boolean(splitDiffBusy || splitDiffSending || splitStatus?.openingPrimary);
+  const splitDiffDisabled = !splitDiff || demo || splitDiffOffline || splitBusy
     || splitDiffRunning || (splitDiff.thread !== '' && !splitDiffLive?.detail);
+  // A running turn may accept steering even though Git mutations are locked.
+  const reviewReady = splitDiff && splitStatus?.reviewReady && !demo && !switching && !splitDiffOffline
+    && !splitBusy && isSplitDiffCurrent(splitDiff);
+  function currentSplitActions() {
+    if (!splitDiff || !mountedRef.current || !isSplitDiffCurrent(splitDiff) || isPaneSending(splitDiff.paneId)
+      || isSplitPaneOffline(splitDiff.paneId)) return;
+    const state = getState();
+    if (getCommanderBusy(state, splitDiff.target)) return;
+    if (splitDiff.thread && Boolean(observedRunning(state, splitDiffKey)) !== splitDiffRunning) return;
+    return splitActions.current.get(splitDiff.paneId);
+  }
   const runSplitGit: GitAction = (write, report) => {
-    if (!splitDiff) return;
+    if (!splitDiff || splitBusy) return;
     const snap = splitDiff;
     const state = getState();
     if (state.demo || state.epoch !== epoch || snap.epoch !== epoch) return;
     if (!isSplitDiffCurrent(snap)) { onCloseSplitDiff(); return; }
     const splitTarget = snap.target;
-    const sNode = state.nodes.find(r => r.id === splitTarget.node);
-    const sAgent = sNode?.adapters.find(a => a.id === splitTarget.adapter);
-    if (!sNode || sNode.online === false || !sAgent || sAgent.online === false || isSplitPaneOffline(snap.paneId)) return;
+    if (isSplitPaneOffline(snap.paneId)) return;
     if (getCommanderBusy(state, splitTarget) || isPaneSending(snap.paneId)) return;
     const sKey = threadKey(splitTarget, snap.thread);
     if (snap.thread && (observedRunning(state, sKey) || !getThreadState(state, sKey).detail)) return;
@@ -1241,7 +1262,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
                   <i aria-hidden="true"/>{shortAdapter(id, display_name)}
                 </button>)}
               </div>}
-              <button type="button" class="cmd-slot-add" disabled={demo || offline} onClick={onManage}>{t('addAgent')}</button>
+              {mesh?.local_setup === true && !demo && <button type="button" class="cmd-slot-add" disabled={offline} onClick={onManage}>{t('addAgent')}</button>}
             </div>
             <div class="cmd-switch-group cmd-host-row">
               <span class="cmd-switch-label" aria-hidden="true">{t('machine')}</span>
@@ -1628,7 +1649,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         </div>
       </article>
       {extraPanes.map(pane => <Suspense key={pane.paneId} fallback={<article class="cmd-chat cmd-split-pane"/>}>
-        <SplitAgentPane pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId}
+        <SplitAgentPane pane={pane} epoch={epoch} focused={focusedPaneId === pane.paneId} diffActions={splitActions.current}
+          activeDiff={splitDiff?.paneId === pane.paneId ? splitDiff : undefined} reviews={reviews}
           canClose={cols > 1} nodes={roster} demo={demo} isolated={isolated}
           initialLocal={getPaneLocal(pane.paneId)} ApprovalView={ApprovalCard}
           onFocus={() => onFocusPane(pane.paneId)}
@@ -1662,7 +1684,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <GitDiffModal key={JSON.stringify([diffScope, patch.seq])}
           target={target} workspaceId={activeWorkspaceId} workspaceName={activeWorkspaceName} root={activeWorkspace?.path}
           primaryId={primaryId} openPrimary={openPrimary}
-          thread={thread} request={patch} readCheckpoint={readCheckpointDiff} tree={tree} sessions={reviews}
+          thread={thread} request={patch} readCheckpoint={readCheckpointDiff} tree={tree} sessions={reviews.sessions}
           demo={demo} revision={live.detailVersion} isolating={isolate}
           disabled={gitDisabled} busy={!!busy} run={runGit} close={() => setPatch(undefined)}
           fill={!blocked && !demo && !isolate ? fillPrompt : undefined}
@@ -1671,17 +1693,17 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       {!diffOpen && splitDiff && <Suspense fallback={null}>
         <GitDiffModal key={'split:' + JSON.stringify([splitDiff.paneId, splitDiff.target.node, splitDiff.target.adapter, splitDiff.workspaceId, splitDiff.thread, splitDiff.request?.seq])}
           target={splitDiff.target} workspaceId={splitDiff.workspaceId} workspaceName={splitDiff.workspaceName} root={splitDiff.root}
-          primaryId={splitDiff.primaryId} thread={splitDiff.thread} request={splitDiff.request} readCheckpoint={readCheckpointDiff}
-          tree={splitDiff.tree} sessions={reviews} demo={demo} revision={splitDiffLive?.detailVersion}
+          primaryId={splitRepo?.primaryId} thread={splitDiff.thread} request={splitDiff.request} readCheckpoint={readCheckpointDiff}
+          fill={reviewReady ? text => currentSplitActions()?.fill(text) ?? false : undefined}
+          send={reviewReady && splitStatus.sendReady ? (text, delivered, report) => currentSplitActions()?.send(text, delivered, report) : undefined}
+          openPrimary={reviewReady && splitStatus.openReady ? async (workspace, prompt) =>
+            currentSplitActions()?.openPrimary(workspace, prompt, () => !!currentSplitActions()) ?? false : undefined}
+          tree={splitRepo?.tree} sessions={reviews.sessions} demo={demo} revision={splitDiffLive?.detailVersion}
           disabled={splitDiffDisabled}
-          busy={Boolean(splitDiffBusy) || splitDiffSending}
+          busy={splitBusy}
           stillValid={() => {
             if (!mountedRef.current || !isSplitDiffCurrent(splitDiff) || isSplitPaneOffline(splitDiff.paneId) || isPaneSending(splitDiff.paneId)) return false;
-            const state = getState();
-            const sNode = state.nodes.find(r => r.id === splitDiff.target.node);
-            const sAgent = sNode?.adapters.find(a => a.id === splitDiff.target.adapter);
-            if (!sNode || sNode.online === false || !sAgent || sAgent.online === false) return false;
-            return !(splitDiff.thread && observedRunning(state, threadKey(splitDiff.target, splitDiff.thread)));
+            return !(splitDiff.thread && observedRunning(getState(), splitDiffKey));
           }}
           run={runSplitGit} close={onCloseSplitDiff}/>
       </Suspense>}
@@ -1730,6 +1752,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
 
 export default function CommanderView() {
   const nodes = useStore(state => state.nodes);
+  const canManage = useStore(state => state.mesh?.local_setup === true && !state.demo);
   const selection = useStore(state => state.selection);
   const mru = useStore(state => state.fleetSeats?.mru);
   const epoch = useStore(state => state.epoch);
@@ -1737,7 +1760,7 @@ export default function CommanderView() {
   const wide2 = useMedia('(min-width:1280px)');
   const wide3 = useMedia('(min-width:1720px)');
   const maxCols = maxSplitColumns(wide3 ? 1720 : wide2 ? 1280 : mobile ? 890 : 1024);
-  const reviews = useMemo(() => new Map<string, DiffSession>(), [epoch]);
+  const reviews = useMemo<ReviewStore>(() => ({ sessions: new Map() }), [epoch]);
   const [pairOpen, setPairOpen] = useState(false);
   const [colabOpen, setColabOpen] = useState(false);
   const [agentNode, setAgentNode] = useState('');
@@ -1846,21 +1869,20 @@ export default function CommanderView() {
   }, [focusedPaneId, visibleExtras, primaryPaneId]);
 
   const isSplitDiffCurrent = useCallback((req: SplitDiffRequest) => {
-    if (!viewMountedRef.current) return false;
+    // Each open creates a new request, even when reopening the exact same pane and diff.
+    if (!viewMountedRef.current || splitDiffRef.current !== req) return false;
     const state = getState();
-    if (state.demo || state.epoch !== epochRef.current) return false;
+    if (state.demo || state.switching || state.epoch !== epochRef.current) return false;
+    const status = matchingSplitStatus(paneStatusRef.current[req.paneId], req);
+    if (!status) return false;
     const curExtras = clampExtraPanes(visibleExtrasRef.current, maxColsRef.current);
-    const active = splitDiffRef.current;
-    if (!active || active.paneId !== req.paneId || active.workspaceId !== req.workspaceId
-      || active.epoch !== req.epoch || active.target.node !== req.target.node
-      || active.target.adapter !== req.target.adapter || active.thread !== req.thread
-      || active.request?.seq !== req.request?.seq) return false;
-    if (!state.nodes.some(r => r.id === req.target.node && r.adapters.some(a => a.id === req.target.adapter))) return false;
+    if (!state.nodes.some(r => r.id === req.target.node && r.online !== false &&
+      r.adapters.some(a => a.id === req.target.adapter && a.online !== false))) return false;
     return isSplitDiffValid(
       { paneId: req.paneId, epoch: req.epoch, nodeId: req.target.node, adapterId: req.target.adapter, threadId: req.thread, workspaceId: req.workspaceId },
       curExtras,
       epochRef.current,
-      paneStatusRef.current[req.paneId]?.workspaceId,
+      status.workspaceId,
     );
   }, []);
 
@@ -1874,7 +1896,7 @@ export default function CommanderView() {
     : undefined;
 
   useEffect(() => {
-    if (splitDiff && !splitDiffCurrent) {
+    if (splitDiff && !splitDiffCurrent && splitDiffRef.current === splitDiff) {
       splitDiffRef.current = undefined;
       setSplitDiff(undefined);
     }
@@ -2135,14 +2157,21 @@ export default function CommanderView() {
   }, []);
   const handlePaneStatus = useCallback((paneId: string, status: PaneStatus) => {
     const prev = paneStatusRef.current[paneId];
-    if (prev && prev.workspaceId === status.workspaceId && prev.offline === status.offline) return;
+    if (prev && prev.nodeId === status.nodeId && prev.adapterId === status.adapterId && prev.threadId === status.threadId &&
+      prev.workspaceId === status.workspaceId && prev.offline === status.offline &&
+      prev.tree === status.tree && prev.openingPrimary === status.openingPrimary &&
+      prev.primaryId === status.primaryId && prev.reviewReady === status.reviewReady &&
+      prev.sendReady === status.sendReady && prev.openReady === status.openReady) return;
     paneStatusRef.current = { ...paneStatusRef.current, [paneId]: status };
     setPaneStatus(paneStatusRef.current);
   }, []);
   const handleOpenSplitDiff = useCallback((req: SplitDiffRequest) => {
     const prev = paneStatusRef.current[req.paneId];
-    if (!prev || prev.workspaceId !== req.workspaceId) {
-      paneStatusRef.current = { ...paneStatusRef.current, [req.paneId]: { workspaceId: req.workspaceId, offline: prev?.offline ?? false } };
+    if (!matchingSplitStatus(prev, req)) {
+      paneStatusRef.current = { ...paneStatusRef.current, [req.paneId]: {
+        nodeId: req.target.node, adapterId: req.target.adapter, threadId: req.thread,
+        workspaceId: req.workspaceId, offline: prev?.offline ?? false,
+      } };
       setPaneStatus(paneStatusRef.current);
     }
     splitDiffRef.current = req;
@@ -2185,12 +2214,14 @@ export default function CommanderView() {
         onOpenHandoff={setHandoffSource} onOpenSecondLook={setSecondLookSource} onOpenFanout={setFanoutContext}
         onOpenSplitDiff={handleOpenSplitDiff} onCloseSplitDiff={closeSplitDiff} onClearPrimaryRace={clearPrimaryRace}
         onNotice={setPairNotice} onAddNode={() => setPairOpen(true)} onManage={() => setAgentNode(node.id)}/>
-      : <div class="empty panel"><button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
-        {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} <a href="#topology">{t('topologyPage')}</a> {t('pairOther')}</div>}
+      : <div class="empty panel">{canManage && <>
+        <button type="button" onClick={() => setAgentNode(nodes[0]?.id ?? 'local')}>{t('addAgent')}</button>
+        {t('also')}<a href="#settings/agents">{t('setupLocal')}</a>{t('orOpen')} </>}
+        <a href="#topology">{t('topologyPage')}</a> {t('pairOther')}</div>}
     {pairOpen && <PairModal close={() => setPairOpen(false)} onNotice={setPairNotice}
       onOpenColab={() => { setPairOpen(false); setColabOpen(true); }}/>}
     {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={setPairNotice}/>}
-    {agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
+    {canManage && agentNode && <Suspense fallback={null}><AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/></Suspense>}
     {handoffSource && <Suspense fallback={null}><HandoffModal key={handoffSource.nodeId + ':' + handoffSource.adapterId + ':' + handoffSource.threadId}
       source={handoffSource} epoch={epoch} close={() => setHandoffSource(undefined)} onComplete={handleHandoffComplete}/></Suspense>}
     {secondLookSource && <Suspense fallback={null}><SecondLookModal key={secondLookSource.nodeId + ':' + secondLookSource.adapterId + ':' + secondLookSource.threadId}

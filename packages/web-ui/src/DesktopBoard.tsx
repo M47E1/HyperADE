@@ -79,7 +79,7 @@ function ComputeStage({ node, nodes, onColab, onCompute }: {
 }
 
 export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage, pairOpen }: TopologyProps & {
-  onManage: (id: string) => void;
+  onManage?: (id: string) => void;
   pairOpen: boolean; onQr?: () => void; onColab?: () => void; onCompute?: (id: string) => void;
 }) {
   const tone = useThemeTone();
@@ -151,21 +151,21 @@ export function DesktopBoard({ data, onPair, onQr, onColab, onCompute, onManage,
       const promotedIds = new Set(promoted.map(a => a.id));
       const rest = node.adapters.filter(a => !promotedIds.has(a.id));
       return <>
-        {promoted.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
+        {promoted.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
           active simulated={data.simulated(node, agent)} code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
         {rest.length > 0 && <div class="idle-grid-2">
-          {rest.map(agent => <MicroAgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} active={data.running(node, agent)}/>)}
+          {rest.map(agent => <MicroAgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup} active={data.running(node, agent)}/>)}
         </div>}
       </>;
     }
     return <>
-      {node.adapters.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo}
+      {node.adapters.map((agent, i) => <AgentCard key={cardId(node, agent)} node={node} agent={agent} demo={data.demo} canProbe={data.localSetup}
         active={data.running(node, agent)} simulated={data.simulated(node, agent)}
         code={prefix + String(i + 1).padStart(2, '0') + ' / ' + agent.id.toUpperCase()}/>)}
       {!node.adapters.length && <p class="empty-note">{t('noAgents')}</p>}
     </>;
   };
-  const manage = (node: TopologyNode) => !data.demo && node.online !== false &&
+  const manage = (node: TopologyNode) => data.localSetup && !data.demo && onManage && node.online !== false &&
     <button class="chip" type="button" onClick={() => onManage(node.id)}>{t('addAgent')}</button>;
 
   const column = (node: TopologyNode, side: 'left' | 'right') => {

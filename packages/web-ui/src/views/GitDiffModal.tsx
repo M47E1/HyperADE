@@ -274,13 +274,13 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   }
 
   function insert(text: string) {
-    if (!fill?.(text)) return false;
+    if (busy || !fill?.(text)) return false;
     if (!matchMedia(desktop).matches) close();
     return true;
   }
 
   async function continueMerge() {
-    if (!source) return;
+    if (busy || !source) return;
     const prompt = unresolved ? t('diffResolvePrompt', { branch: source, files: conflicts.join('\n') }) : '';
     const opened = branch ? primaryId && await openPrimary?.(primaryId, prompt)
       : thread ? insert(prompt) : await openPrimary?.(workspaceId, prompt);
@@ -303,6 +303,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
       </div>
       {!!comments.length && <div class="row wrap diff-feedback">
         <button type="button" class="primary" disabled={!send || busy} onClick={() => {
+          if (busy) return;
           setError('');
           send?.(commentsMarkdown(comments), () => change((session.comments ?? []).filter(note => !comments.includes(note))), setError);
         }}>{t('diffSend', { count: comments.length })}</button>
@@ -336,7 +337,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
           <button type="button" disabled={locked} onClick={() => write(async () => {
             await api.abort(source); setReported(undefined);
           }, '', base || workspace)}>{t('diffAbort')}</button>
-          {(unresolved || branch) && <button type="button" disabled={busy || demo} onClick={continueMerge}>
+          {(unresolved || branch) && <button type="button" disabled={busy || demo || (branch || !thread ? !openPrimary : !fill)} onClick={continueMerge}>
             {t(unresolved ? 'diffResolve' : 'diffOpenPrimary')}
           </button>}
         </div>

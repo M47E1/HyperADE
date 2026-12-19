@@ -77,7 +77,7 @@ export default function TopologyView() {
       {view === 'cloud'
         ? <DesktopCloud {...props} onSelectHost={id => { focusFleetNode(id); setView('board'); }}/>
         : <DesktopBoard {...props} onQr={() => setQrOpen(true)} onColab={() => setColabOpen(true)} onCompute={setComputeNode}
-          onManage={setAgentNode} pairOpen={discovering}/>}
+          onManage={data.localSetup ? setAgentNode : undefined} pairOpen={discovering}/>}
       <div class="mode-rail"><i class="rail-cap"/><div class="topo-mode-switch" role="group" aria-label={t('topologyMode')}>
         <button type="button" aria-pressed={view === 'board'} onClick={() => setView('board')}><LayoutGrid size={14}/>{t('board')}</button>
         <button type="button" aria-pressed={view === 'cloud'} onClick={() => setView('cloud')}><Sparkles size={14}/>{t('cloud')}</button>
@@ -92,7 +92,7 @@ export default function TopologyView() {
       onOpenColab={() => { setDiscovering(false); setColabOpen(true); }}/>}
     {colabOpen && <ColabModal close={() => setColabOpen(false)} onNotice={setNotice}/>}
     {computeNode && <ComputeModal nodeId={computeNode} close={() => setComputeNode('')}/>}
-    {agentNode && <AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/>}
+    {data.localSetup && agentNode && <AgentManagerModal nodeId={agentNode} close={() => setAgentNode('')}/>}
     {qrOpen && <QrModal close={() => setQrOpen(false)}/>}
   </section>;
 }

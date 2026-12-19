@@ -188,6 +188,28 @@ export function resolveRedirectThread(
   return current;
 }
 
+// GitDiffModal keys a session by [node, adapter, workspace, thread, checkpoint].
+// Preserve session identity (including in-flight callbacks), and leave both sides of a collision intact.
+export function migrateDiffSessions<T>(
+  reviews: Map<string, T>, target: { node: string; adapter: string }, fromThread: string, toThread: string,
+) {
+  if (!fromThread || !toThread || fromThread === toThread) return reviews;
+  let next = reviews;
+  for (const [key, session] of reviews) {
+    let parts: unknown;
+    try { parts = JSON.parse(key); } catch { continue; }
+    if (!Array.isArray(parts) || parts.length !== 5 ||
+      parts[0] !== target.node || parts[1] !== target.adapter || parts[3] !== fromThread) continue;
+    parts[3] = toThread;
+    const destination = JSON.stringify(parts);
+    if (next.has(destination)) continue;
+    if (next === reviews) next = new Map(reviews);
+    next.delete(key);
+    next.set(destination, session);
+  }
+  return next;
+}
+
 export function isSplitDiffValid(
   diff: { paneId: string; epoch: number; nodeId: string; adapterId: string; threadId: string; workspaceId: string } | undefined,
   visibleExtras: readonly SplitPaneState[],

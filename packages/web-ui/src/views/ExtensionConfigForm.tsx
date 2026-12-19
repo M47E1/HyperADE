@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { extErrorText, readExtensionConfig, saveExtensionConfig } from '../extensionsApi';
+import { extErrorText, readExtensionConfig, saveExtensionConfig, type ExtensionConfigResponse } from '../extensionsApi';
 import { t } from '../i18n';
 import { getState } from '../state';
 import type { ExtensionConfigField, ExtensionConfigOption, ExtensionEntry } from '../types';
@@ -11,8 +11,10 @@ export interface ConfigFormProps {
   localSetup: boolean;
   demo: boolean;
   close: () => void;
-  onSaved: () => void;
+  onSaved: (result?: { saved: ExtensionConfigResponse; secretConfigured: Record<string, boolean>; clearedSecrets: string[] }) => void;
 }
+
+type FormValues = Record<string, string | boolean | undefined>;
 
 function optionValue(opt: ExtensionConfigOption): string {
   return typeof opt === 'string' ? opt : opt.value;
@@ -22,51 +24,95 @@ function optionLabel(opt: ExtensionConfigOption): string {
   return typeof opt === 'string' ? opt : opt.label;
 }
 
-function isValidHttpUrl(raw: string): boolean {
-  if (/[\s\\\x00-\x1f\x7f]/.test(raw)) return false;
-  try {
-    const parsed = new URL(raw);
-    return (
-      (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
-      Boolean(parsed.hostname) &&
-      parsed.username === '' &&
-      parsed.password === '' &&
-      parsed.port !== '0'
-    );
-  } catch {
-    return false;
+const addressKeys = new Set(['url', 'uri', 'endpoint', 'host', 'origin', 'server', 'address', 'backend']);
+
+function serviceUrl(value: unknown) {
+  if (typeof value !== 'string' || /[\s\\\x00-\x1f\x7f\x85]/.test(value)) return;
+  const address = /^(?:(https?):)?\/\/([^/?#]+)/i.exec(value);
+  if (!address || address[2].includes('@')) return;
+  const authority = /^(\[[^\[\]]+\]|[^\[\]:]+)(?::(\d*))?$/.exec(address[2]);
+  if (!authority) return;
+  const [, host, rawPort] = authority;
+  const port = rawPort ? Number(rawPort) : null;
+  if (port !== null && (port === 0 || port > 65535)) return;
+  const bracketed = host.startsWith('[');
+  const name = bracketed ? host.slice(1, -1) : host;
+  if (/[/?#@:]/.test(name.replaceAll(':', '').normalize('NFKC'))) return;
+  let hostname: string;
+  // Check IPvFuture's lowercase 'v' before case folding. Only IPv6 goes through WHATWG URL.
+  if (bracketed && !/^v[0-9a-fA-F]+\..+$/.test(name)) {
+    const ipv6 = /^([0-9a-fA-F:.]+)(%[^%]+)?$/.exec(name);
+    if (!ipv6 || !ipv6[1].includes(':')) return;
+    try {
+      hostname = new URL('http://[' + ipv6[1] + ']').hostname.slice(1, -1) + (ipv6[2] ?? '');
+    } catch { return; }
+  } else {
+    // urlsplit preserves everything from the first '%' onward, even outside IPv6 zone IDs.
+    hostname = name.replace(/^[^%]+/, prefix => prefix.toLowerCase());
+  }
+  const scheme = address[1]?.toLowerCase();
+  return scheme ? [scheme, hostname, port ?? (scheme === 'https' ? 443 : 80)] : ['//', hostname, port];
+}
+
+// save_config overlays submitted non-secret keys; omitted optional fields retain their saved values.
+function normalValues(
+  schema: readonly ExtensionConfigField[], values: Record<string, unknown>, base: Record<string, unknown> = {},
+) {
+  const normal = { ...base };
+  for (const { key, type } of schema) {
+    if (type !== 'secret' && Object.hasOwn(values, key)) normal[key] = values[key];
+  }
+  return normal;
+}
+
+// Compare the same per-field bindings as the hub, including added/removed services and mixed selectors.
+function serviceOrigins(schema: readonly ExtensionConfigField[], values: Record<string, unknown>) {
+  const origins: Record<string, unknown> = {};
+  for (const field of schema) {
+    const { key, type } = field;
+    const addressString = type === 'string' && addressKeys.has(key.slice(key.lastIndexOf('_') + 1));
+    if (type !== 'url' && type !== 'select' && !addressString) continue;
+    const value = values[key] ?? field.default;
+    const origin = serviceUrl(value);
+    if (type === 'url' || origin || serviceUrl(field.default) || field.options?.some(opt => serviceUrl(optionValue(opt)))) {
+      origins[key] = origin ?? ['opaque', value ?? null];
+    }
+  }
+  return JSON.stringify(origins);
+}
+
+function configuredFlag(value: unknown) {
+  if (value && typeof value === 'object' && 'configured' in value && typeof value.configured === 'boolean') {
+    return value.configured;
   }
 }
 
+function fieldValue(field: ExtensionConfigField, value: unknown) {
+  if (field.type === 'boolean') {
+    return typeof value === 'boolean' ? value : typeof field.default === 'boolean' ? field.default : undefined;
+  }
+  if (field.type === 'number') return typeof value === 'number' && Number.isFinite(value) ? String(value) : '';
+  return typeof value === 'string' ? value : '';
+}
+
 function initialFormState(schema: readonly ExtensionConfigField[], rawValues: Record<string, unknown>) {
-  const values: Record<string, string | boolean> = {};
+  const values: FormValues = {};
   const secretConfigured: Record<string, boolean> = {};
-  const hadInitial: Record<string, boolean> = {};
   for (const field of schema) {
-    const has = Object.prototype.hasOwnProperty.call(rawValues, field.key);
-    const val = has ? rawValues[field.key] : field.default;
+    const { key } = field;
     if (field.type === 'secret') {
-      values[field.key] = '';
-      secretConfigured[field.key] = Boolean(
-        has && val && typeof val === 'object' && (val as { configured?: unknown }).configured === true,
-      );
-      continue;
-    }
-    hadInitial[field.key] = has;
-    if (field.type === 'boolean') {
-      values[field.key] = val === true;
-    } else if (field.type === 'number') {
-      values[field.key] = typeof val === 'number' && Number.isFinite(val) ? String(val) : '';
+      values[key] = '';
+      secretConfigured[key] = configuredFlag(rawValues[key]) === true;
     } else {
-      values[field.key] = typeof val === 'string' ? val : '';
+      values[key] = fieldValue(field, Object.hasOwn(rawValues, key) ? rawValues[key] : field.default);
     }
   }
-  return { values, secretConfigured, hadInitial };
+  return { values, secretConfigured };
 }
 
 export function buildConfigPayload(
   schema: readonly ExtensionConfigField[],
-  values: Readonly<Record<string, string | boolean>>,
+  values: Readonly<FormValues>,
   secretConfigured: Readonly<Record<string, boolean>>,
   secretClear: Readonly<Record<string, boolean>>,
 ): { payload: Record<string, unknown>; errors: Record<string, string> } {
@@ -89,7 +135,8 @@ export function buildConfigPayload(
       continue;
     }
     if (type === 'boolean') {
-      payload[key] = values[key] === true;
+      if (typeof values[key] === 'boolean') payload[key] = values[key];
+      else if (required) errors[key] = t('extCfgRequired');
       continue;
     }
     const raw = typeof values[key] === 'string' ? values[key] : '';
@@ -106,7 +153,7 @@ export function buildConfigPayload(
       const trimmed = raw.trim();
       if (trimmed === '') {
         if (required) errors[key] = t('extCfgRequired');
-      } else if (!isValidHttpUrl(trimmed)) {
+      } else if (trimmed.startsWith('//') || !serviceUrl(trimmed)) {
         errors[key] = t('extCfgUrlInvalid');
       } else {
         payload[key] = trimmed;
@@ -129,11 +176,15 @@ export function buildConfigPayload(
 
 export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSaved }: ConfigFormProps) {
   const [schema, setSchema] = useState<ExtensionConfigField[]>(() => ext.config_schema ?? []);
-  const [values, setValues] = useState<Record<string, string | boolean>>(() =>
+  const [values, setValues] = useState<FormValues>(() =>
     initialFormState(ext.config_schema ?? [], {}).values,
   );
   const [secretConfigured, setSecretConfigured] = useState<Record<string, boolean>>({});
   const [secretClear, setSecretClear] = useState<Record<string, boolean>>({});
+  const savedNormal = useRef<Record<string, unknown>>({});
+  const { payload, errors } = buildConfigPayload(schema, values, secretConfigured, secretClear);
+  const effective = normalValues(schema, payload, savedNormal.current);
+  const originChanged = serviceOrigins(schema, savedNormal.current) !== serviceOrigins(schema, effective);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -177,6 +228,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         const nextSchema = Array.isArray(res?.schema) ? res.schema : (ext.config_schema ?? []);
         const raw = res?.values && typeof res.values === 'object' ? res.values : {};
         const init = initialFormState(nextSchema, raw);
+        savedNormal.current = normalValues(nextSchema, raw);
         setSchema(nextSchema);
         setValues(init.values);
         setSecretConfigured(init.secretConfigured);
@@ -209,7 +261,6 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
 
   async function submit() {
     if (saving || loading || demo || !localSetup) return;
-    const { payload, errors } = buildConfigPayload(schema, values, secretConfigured, secretClear);
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) return;
     const startEpoch = epoch;
@@ -219,11 +270,34 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
     setSaving(true);
     setSaveError('');
     try {
-      await saveExtensionConfig(ext.id, payload, abort.signal);
+      const saved = await saveExtensionConfig(ext.id, payload, abort.signal);
       const state = getState();
       if (abort.signal.aborted || !mountedRef.current || state.epoch !== startEpoch ||
         state.demo || state.mesh?.local_setup !== true) return;
-      onSaved();
+      const returned = saved?.values ?? {};
+      const nextValues = { ...values };
+      const nextSecretConfigured = { ...secretConfigured };
+      const nextClear = { ...secretClear };
+      const clearedSecrets: string[] = [];
+      for (const field of schema) {
+        const { key } = field;
+        if (!Object.hasOwn(returned, key)) continue;
+        if (field.type !== 'secret') {
+          nextValues[key] = fieldValue(field, returned[key]);
+          continue;
+        }
+        const configured = configuredFlag(returned[key]);
+        if (configured === undefined) continue;
+        if (secretConfigured[key] && !secretClear[key] && !configured) clearedSecrets.push(key);
+        nextSecretConfigured[key] = configured;
+        nextClear[key] = false;
+        nextValues[key] = '';
+      }
+      savedNormal.current = normalValues(schema, returned, effective);
+      setValues(nextValues);
+      setSecretConfigured(nextSecretConfigured);
+      setSecretClear(nextClear);
+      onSaved({ saved, secretConfigured: nextSecretConfigured, clearedSecrets });
     } catch (err) {
       const state = getState();
       if (!abort.signal.aborted && mountedRef.current && state.epoch === startEpoch && !state.demo) {
@@ -248,9 +322,12 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         const err = fieldErrors[field.key];
         const labelText = field.required ? `${field.label} *` : field.label;
         if (field.type === 'boolean') {
+          const value = values[field.key];
           return <div class="field" key={field.key}>
             <label class="row toggle-label">
-              <input type="checkbox" checked={values[field.key] === true} disabled={saving}
+              <input type="checkbox" checked={value === true} disabled={saving}
+                aria-checked={value === undefined ? 'mixed' : value === true}
+                ref={el => { if (el) el.indeterminate = value === undefined; }}
                 onChange={e => setValue(field.key, e.currentTarget.checked)}/>
               <span>{labelText}</span>
             </label>
@@ -261,7 +338,8 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         if (field.type === 'secret') {
           const configured = secretConfigured[field.key] === true;
           const clearing = secretClear[field.key] === true;
-          const placeholder = clearing ? t('extCfgWillClear') : configured ? t('extCfgConfigured') : '';
+          const warn = configured && originChanged && !clearing;
+          const placeholder = clearing || warn ? t('extCfgWillClear') : configured ? t('extCfgConfigured') : '';
           return <div class="field" key={field.key}>
             <label class="field">
               <span>{labelText}</span>
@@ -281,6 +359,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
               </div>
             </label>
             {clearing && <small class="ext-field-hint" role="status">{t('extCfgWillClear')}</small>}
+            {warn && <small class="ext-field-hint" role="status">{t('extCfgOriginChanged')}</small>}
             {field.description && <small class="ext-field-hint">{field.description}</small>}
             {err && <small class="ext-field-err" role="alert">{err}</small>}
           </div>;

@@ -239,6 +239,8 @@ export default {
   "extCfgSave": "保存",
   "extCfgSaving": "保存中…",
   "extCfgSaved": "已保存 {name} 的配置。",
+  "extCfgSavedSecretsCleared": "已保存 {name} 的配置。服务地址的协议、主机或端口发生变化，已清除原有密钥。请按需重新填写。",
+  "extCfgOriginChanged": "服务地址的协议、主机或端口发生变化。若不填写新密钥，保存时将清除原有密钥。",
   "extCfgConfigured": "已配置（留空则保持不变）",
   "extCfgWillClear": "保存时将清除",
   "extCfgUndoClear": "撤销",

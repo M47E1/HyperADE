@@ -1,4 +1,6 @@
 export default {
+  "filteredApproval": "已过滤",
+  "filteredApprovalWarning": "部分请求内容已隐藏。你可以拒绝，但不能批准或回答。",
   "suggestTemplates": "提示词模板",
   "suggestFiles": "工作区文件",
   "suggestFailed": "无法读取建议。",

@@ -198,9 +198,13 @@ test('room panel starts on the feed, lazily selects either projection and scopes
   }
   for (const name of ['RoomMap', 'RoomChronicle']) assert.ok(source.includes("lazy(() => import('./" + name + "'))"));
   assert.match(source, /<RoomPanel key=\{id\}/);
-  const stubs = dataModule('export const pushTarget = null, beginWrite = null, getState = null, selectCommander = null, useStore = null, Notice = null;');
+  // Keep this RoomPanel-only fixture independent of the shell's global aria string conversion.
+  const stubs = dataModule(`
+    export const isMobileClient = null, pushTarget = null, beginWrite = null, getState = null,
+      markRoomsUnavailable = null, selectCommander = null, useStore = null, useMedia = null, Notice = null;
+  `);
   const view = await import(await moduleUrl('views/RoomView.tsx', {
-    ...imports, 'preact/compat': import.meta.resolve('preact/compat'), '../api': apiUrl,
+    ...imports, 'preact/compat': import.meta.resolve('preact/compat'), '../api': apiUrl, '../kit': stubs,
     '../roomApi': await moduleUrl('roomApi.ts', { './api': apiUrl }), '../App': stubs, '../state': stubs, '../uiCore': stubs,
   }, src => src.replace("import './room.css';", '') + '\nexport { RoomPanel, MessageFeed, RoomMap, RoomChronicle };'));
   reset(detail, { messages: traffic });

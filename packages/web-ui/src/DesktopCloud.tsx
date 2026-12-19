@@ -104,7 +104,10 @@ export const DesktopCloud = memo(function DesktopCloud({ data, onPair, onSelectH
         <div><strong>{selectedNode.label}</strong><span>{selectedNode.sub}</span></div>
         <div className="cloud-pop-act">
           {selectedNode.hostId && onSelectHost && <button type="button" onClick={() => onSelectHost(selectedNode.hostId!)}>{t('seatNode')}</button>}
-          {selectedNode.agent && <><ProbeButton target={selectedNode.agent}/><button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>{t('commander')}</button></>}
+          {selectedNode.agent && <>
+            {!data.demo && data.localSetup && <ProbeButton target={selectedNode.agent}/>}
+            <button type="button" onClick={() => openCommander(selectedNode.agent!)}><Terminal size={12}/>{t('commander')}</button>
+          </>}
           {selectedNode.id === 'ts' && <button type="button" disabled={!data.ready || data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
           <button type="button" aria-label={t('closeNode')} onClick={() => setSelected(null)}><X size={13}/></button>
         </div>

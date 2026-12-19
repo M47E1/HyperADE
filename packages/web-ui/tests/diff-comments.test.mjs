@@ -346,7 +346,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
         const selection = { workspace: 'w' }, workspaces = [{ id: 'w' }], useRepository = () => [{ git: true }];
         const demo = false, blocked = false, uploading = false, running = false, restart = false, busy = '';
         const treeTask = {}, recovery = 0, isolationHint = () => '', created = undefined;
-        const live = { detail: { workspace_id: 'w' } }, GitDiffModal = 'panel', reviews = new Map(), patch = {};
+        const live = { detail: { workspace_id: 'w' } }, GitDiffModal = 'panel', reviews = { sessions: new Map() }, patch = {};
         const noop = () => {}, composer = {}, busyForTarget = () => busy, pinned = {}, retryId = {}, batch = {}, stagedDraftRef = {}, scope = '';
         const choose = noop, runGit = noop, gitDisabled = false, isCurrent = () => true, setDraft = fn => { draft = fn(draft); };
         const epoch = 1, getState = () => ({ epoch }), newId = () => 'id', expectedSeq = () => 2, eventVersion = noop;
@@ -364,6 +364,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
   assert.equal(isolated.fill, undefined);
   assert.equal(isolated.send, undefined);
   const base = bind(target, false);
+  assert.ok(base.sessions instanceof Map);
   assert.equal(typeof base.send, 'function');
   assert.ok(base.fill('Review staged files'));
   assert.equal(base.draft(), 'Review staged files');

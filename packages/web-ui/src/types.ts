@@ -198,6 +198,7 @@ export interface ApprovalQuestion {
 }
 export interface Approval {
   request_id: string;
+  filtered?: boolean;
   method?: string;
   reason?: string;
   command?: string | string[];

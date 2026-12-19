@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
-import { apiUrl, i18nUrl, localeUrl, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
+import { apiUrl, i18n, i18nUrl, localeUrl, moduleUrl, routeApiUrl, typesUrl } from './load.mjs';
 
 const { controlTurn } = await import(apiUrl);
 const { answerApproval, readModels, createWorkspace, startTurn, turnConflict, unpairPeer, uploadMedia, MAX_MEDIA_SIZE } = await import(routeApiUrl);
@@ -86,6 +86,32 @@ test('ACP buttons render the summary and post exact option IDs; Pi and Codex ret
   assert.deepEqual(buttons(ApprovalCard({ approval: { request_id: 'pi' }, confirm: true, answer })).map(n => n.props.children), ['是', '否']);
   const codex = ApprovalCard({ approval: { request_id: 'q', questions: [{ id: 'q', question: 'Prompt?' }] }, answer });
   assert.equal(buttons(codex)[0].props.type, 'submit');
+});
+
+test('T4: filtered approvals allow only decline, including ACP options and input forms', () => {
+  for (const fields of [
+    {}, { options: [{ optionId: 'once', kind: 'allow_once' }, { optionId: 'reject', kind: 'reject_once' }] },
+    { questions: [{ id: 'q1' }, { id: 'q2', options: [{ label: 'one' }] }] },
+    { method: 'item/tool/requestUserInput', questions: [] },
+  ]) {
+    const sent = [];
+    const props = { approval: { ...fields, filtered: true }, answer: action => sent.push(action) };
+    const card = ApprovalCard({ ...props, busy: false });
+    const rows = nodes(card);
+    assert.ok(rows.some(n => n.props.class === 'badge danger' && n.props.children === i18n.t('filteredApproval')));
+    assert.ok(rows.some(n => n.props.role === 'alert' && n.props.children === i18n.t('filteredApprovalWarning')));
+    const inputs = rows.filter(n => ['input', 'select'].includes(n.type));
+    assert.equal(inputs.length, fields.questions?.length ?? 0);
+    assert.ok(inputs.every(n => n.props.disabled));
+    const actions = buttons(card).map(n => n.props);
+    assert.deepEqual(actions.map(b => b.children), [i18n.t(fields.questions ? 'submitAnswer' : 'once'), i18n.t('decline')]);
+    assert.deepEqual(actions.map(b => b.disabled), [true, false]);
+    card.props.onSubmit({ preventDefault() {} });
+    actions[0].onClick?.();
+    actions[1].onClick();
+    assert.deepEqual(sent, ['decline']);
+    assert.ok(buttons(ApprovalCard({ ...props, busy: true })).every(n => n.props.disabled));
+  }
 });
 
 test('approval paths, decision labels and retry hint survive missing Commander dictionaries', async () => {

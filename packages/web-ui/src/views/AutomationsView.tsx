@@ -166,6 +166,7 @@ function RuleEditor({ rule, disabled, error, save, close }: {
 export default function AutomationsView() {
   const demo = useStore(s => s.demo);
   const ready = useStore(s => !!s.mesh && !s.switching);
+  const local = useStore(s => s.mesh?.can_check_update === true);
   const epoch = useStore(s => s.epoch);
   const recovery = useStore(s => s.recovery);
   const [rules, setRules] = useState<Automation[]>();
@@ -173,20 +174,20 @@ export default function AutomationsView() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
-  const disabled = demo || !ready || busy;
+  const disabled = demo || !ready || !local || busy;
 
   useEffect(() => {
-    if (!ready || demo || busy) return;
+    if (disabled) return;
     const controller = new AbortController();
     const { signal } = controller;
     void listAutomations(signal).then(result => {
       if (!signal.aborted) setRules(result.automations);
     }).catch(err => { if (!signal.aborted) setError(errorText(err)); });
     return () => controller.abort();
-  }, [ready, demo, revision, recovery, busy]);
+  }, [disabled, revision, recovery]);
 
   async function write(operation: () => Promise<{ automation: Automation } | { removed: string }>) {
-    if (disabled || getState().demo) return;
+    if (disabled || getState().demo || getState().mesh?.can_check_update !== true) return;
     let end;
     setBusy(true); setError('');
     try {
@@ -213,7 +214,7 @@ export default function AutomationsView() {
         <button class="primary" disabled={disabled} onClick={() => { setError(''); setEditor('new'); }}>{t('autoCreate')}</button>
       </div>
     </header>
-    {demo ? <Notice>{t('roomDemo')}</Notice> : <>
+    {demo ? <Notice>{t('roomDemo')}</Notice> : !local ? <Notice>{t(ready ? 'autoLocalOnly' : 'readingData')}</Notice> : <>
       {error && !editor && <Notice error>{error}</Notice>}
       {!error && !rules?.length && <Notice>{t(rules ? 'autoEmpty' : 'readingData')}</Notice>}
       {rules?.map(rule => <article key={rule.id} class="panel stack">

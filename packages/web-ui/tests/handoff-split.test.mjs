@@ -9,7 +9,7 @@ const hUrl = await moduleUrl('splitHelpers.ts');
 const {
   clampExtraPanes, clampSplitPanes, eligibleHostNodes, filterPaneEvents, formatPatchSummary,
   HANDOFF_MAX_ITEMS, HANDOFF_MAX_ITEM_CHARS, HANDOFF_MAX_NEXT_CHARS, handoffErrorKey, isSplitDiffValid,
-  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, parseHandoffLines, resolveRedirectThread,
+  makeRaceTaskId, matchesPaneEvent, maxSplitColumns, migrateDiffSessions, parseHandoffLines, resolveRedirectThread,
   sliceCodePoints, summarizeFanoutResults,
 } = await import(hUrl);
 const handoffUrl = await moduleUrl('handoffApi.ts', { './api': apiUrl, './splitHelpers': hUrl });
@@ -224,6 +224,7 @@ const hooks = data(`
     useMemo(() => { prev?.cleanup?.(); return fn(); }, deps);
     slots[i].cleanup = slots[i].value;
   }
+  export const useLayoutEffect = useEffect;
 `);
 const { fixture } = await import(hooks);
 const opsUrl = await moduleUrl('commanderOpsApi.ts', { './api': apiUrl, './routeApi': routeApiUrl });
@@ -280,7 +281,15 @@ const stateUrl = data(`
   };
   export const refreshThread = async (target, id, epoch) => {
     log.refreshes.push({ target, id, epoch });
-    if (hooks.refresh) return hooks.refresh(target, id, epoch);
+    const recovery = state.recovery;
+    const result = await hooks.refresh?.(target, id, epoch);
+    if (result !== undefined) return result;
+    if (state.epoch !== epoch || state.recovery !== recovery) return;
+    const row = state.threads.get(threadKey(target, id));
+    if (row?.detail) {
+      row.detailVersion = (row.detailVersion ?? 0) + 1;
+      return row.detail;
+    }
   };
 `);
 const mockState = await import(stateUrl);
@@ -306,13 +315,8 @@ const splitDeps = {
 };
 const { default: SplitAgentPane } = await import(await moduleUrl('views/SplitAgentPane.tsx', splitDeps));
 const gitActionsUrl = await moduleUrl('gitActionsApi.ts', { './api': apiUrl });
-// Exercise the real race controls and redirect effect without mounting the chat feed.
-const { RaceBar, follow } = await import(await moduleUrl('views/SplitAgentPane.tsx', deps, source => `
-  ${source.slice(0, source.indexOf('type ApprovalViewProps')).replace("import('../gitActionsApi')", `import(${JSON.stringify(gitActionsUrl)})`)}
-  export function follow(pane, live, onChange) {
-    ${source.slice(source.indexOf('  const onChangeRef ='), source.indexOf('  useEffect(', source.indexOf('live.redirect')))}
-  }
-`));
+const { RaceBar } = await import(await moduleUrl('views/SplitAgentPane.tsx', deps, source =>
+  source.slice(0, source.indexOf('type ApprovalViewProps')).replace("import('../gitActionsApi')", `import(${JSON.stringify(gitActionsUrl)})`)));
 const nodes = v => Array.isArray(v) ? v.flatMap(nodes) : v?.props ? [v, ...nodes(v.props.children)] : [];
 const find = (v, type) => nodes(v).filter(n => n.type === type).map(n => n.props);
 const button = (v, key, params) => {
@@ -837,8 +841,16 @@ test('Commander preserves sibling panes on promotion, guards busy sidebar pick a
 });
 
 test('live redirects update just the pane thread, ignoring absent and self redirects', ctx => {
-  const changes = [], live = {};
-  const render = fixture(ctx, () => follow(pane, live, (patch, expected) => changes.push({ patch, expected })));
+  mockState.resetState();
+  ctx.after(() => mockState.resetState());
+  mockFetch(ctx, path => path.endsWith('/workspaces') ? [] : { threads: [] });
+  const changes = [], live = { approvals: [], artifacts: [], revision: 0 };
+  const state = mockState.getState();
+  state.threads.set(mockState.threadKey({ node: pane.nodeId, adapter: pane.adapterId }, pane.threadId), live);
+  const render = fixture(ctx, () => SplitAgentPane({
+    pane: { ...pane, paneId: 'p1', workspaceId: '' }, epoch: state.epoch, nodes: state.nodes,
+    onChange: (patch, expected) => changes.push({ patch, expected }),
+  }));
   render();
   live.redirect = pane.threadId;
   render();
@@ -1177,9 +1189,13 @@ test('SplitAgentPane checks live mesh in samePane, persists paused worktree on u
 });
 
 const diffParserUrl = await moduleUrl('diffParser.ts');
+const diffPaneUrl = await moduleUrl('views/DiffPane.tsx', {
+  ...deps, 'preact/compat': data('export const memo = f => f;'), '../diffParser': diffParserUrl,
+});
+const { default: DiffPane } = await import(diffPaneUrl);
 const { default: GitDiffModal } = await import(await moduleUrl('views/GitDiffModal.tsx', {
   ...deps, '../gitActionsApi': gitActionsUrl, '../diffParser': diffParserUrl,
-  './DiffPane': data('export default "div";'),
+  './DiffPane': diffPaneUrl,
 }, src => src.replace("import './diff.css';", '')));
 
 test('GitDiffModal aborts push and PR when stillValid() flips false after readGitSummary resolves', async ctx => {
@@ -1276,6 +1292,708 @@ const { default: CommanderView, AgentPane } = await import(await moduleUrl('view
     .replace("import '../replyReader.css';", '')
     .replace("import('../extensionsApi')", `import(${JSON.stringify(extApiStubUrl)})`),
 ));
+
+test('T4: Commander management buttons and an open manager disappear without local setup', ctx => {
+  mockState.resetState();
+  const state = mockState.getState();
+  ctx.after(() => { delete state.mesh; mockState.resetState(); });
+  patchGlobal(ctx, 'localStorage', { getItem: () => null });
+  ctx.mock.method(cmdControl, 'mediaMatches', () => false);
+  mockFetch(ctx, path => path.endsWith('/workspaces') ? [] : { threads: [] });
+  const commander = fixture(ctx, CommanderView);
+  let props;
+  const primary = fixture(ctx, () => AgentPane(props));
+  const check = (local_setup, demo) => {
+    state.mesh = { local_setup };
+    state.demo = demo;
+    props = nodes(commander()).find(n => n.type === AgentPane).props;
+    const add = find(primary(), 'button').find(b => b.class === 'cmd-slot-add');
+    assert.equal(!!add, local_setup && !demo);
+    return add;
+  };
+  check(false, false);
+  check(true, true);
+  check(true, false).onClick();
+  const manager = () => find(commander(), 'lazy').some(p => p.nodeId === 'desk');
+  assert.equal(manager(), true);
+  check(false, false);
+  assert.equal(manager(), false);
+  state.nodes = [];
+  for (const local_setup of [false, true]) {
+    state.mesh = { local_setup };
+    assert.equal(find(commander(), 'button').some(b => b.children === i18n.t('addAgent')), local_setup);
+  }
+});
+
+// Render both sides of the imperative bridge, including the actual lazy modal's props.
+async function reviewFixture(ctx, threadId = 'feature', worktreesReady, initialLocal) {
+  mockState.resetState();
+  const state = mockState.getState();
+  const oldIsolation = cmdControl.isolated;
+  ctx.after(() => { mockState.resetState(); cmdControl.isolated = oldIsolation; });
+  cmdControl.isolated = false;
+  patchGlobal(ctx, 'localStorage', { getItem: () => null });
+  patchGlobal(ctx, 'requestAnimationFrame', fn => fn());
+  ctx.mock.method(cmdControl, 'mediaMatches', q => q === '(min-width:1280px)');
+  const target = { node: 'desk', adapter: 'other' };
+  const agent = state.nodes[0].adapters[1];
+  agent.capabilities = { steer: true };
+  const receipt = { thread_id: 'feature' };
+  const threads = [{ id: 'feature', workspace_id: 'wt' }, { id: 'base-thread', workspace_id: 'base' }];
+  for (const detail of threads) state.threads.set(mockState.threadKey(target, detail.id),
+    { approvals: [], artifacts: [], revision: 1, detail: { ...detail, messages: [], turn_seq: 4 } });
+  const calls = mockFetch(ctx, (path, method, body) => {
+    if (path.endsWith('/workspaces')) return [{ id: 'base', path: '/repo' }, { id: 'wt', path: '/wt' }];
+    if (path.endsWith('/threads')) return { threads };
+    if (path.includes('/git/summary')) return path.endsWith('workspace_id=base')
+      ? { git_available: true, is_git_repo: true, branch: 'main', merging: true, merge_source: 'hyperade/review',
+          counts: { conflicted: 1 }, files: [{ path: 'src/app.ts', index_status: 'U', worktree_status: 'U' }] }
+      : { git_available: true, is_git_repo: true, branch: 'hyperade/review' };
+    if (path.includes('/git/diff') || /\/checkpoints\/\d+\/diff$/.test(path)) {
+      return { files: [{ path: 'src/app.ts', diff: '@@ -1 +1 @@\n-old\n+new' }] };
+    }
+    if (path.includes('/worktrees?')) return Promise.resolve(worktreesReady).then(() => [
+      { path: '/repo', branch: 'main' }, { path: '/wt', branch: 'hyperade/review', is_hyperade: true, task_id: 'review' },
+    ]);
+    if (path.endsWith('/turns')) return body.prompt === 'fail' ? failure(500, 'send failed') : receipt;
+    return { online: true };
+  });
+  const commander = fixture(ctx, CommanderView);
+  const props = () => nodes(commander()).find(n => n.type === AgentPane).props;
+  props().onToggleSplit();
+  const { paneId } = props().extraPanes[0];
+  props().onUpdatePane(paneId, { threadId, workspaceId: 'wt' });
+  if (initialLocal) props().onPaneLocal(paneId, initialLocal);
+  let primaryProps, splitProps;
+  const primary = fixture(ctx, () => AgentPane(primaryProps));
+  const split = fixture(ctx, () => SplitAgentPane(splitProps));
+  function parent() {
+    primaryProps = props();
+    return primary();
+  }
+  function child() {
+    splitProps = find(parent(), 'lazy').find(p => p.pane?.paneId === paneId);
+    return split();
+  }
+  const modal = () => {
+    child();
+    return find(parent(), 'lazy').find(p => p.stillValid);
+  };
+  child();
+  await setImmediate();
+  child();
+  await setImmediate();
+  button(child(), 'raceDiff').onClick();
+  return { state, calls, target, agent, props, paneId, child, modal, split, receipt };
+}
+
+test('T4: split diff fills/focuses the correct pane, sends or steers without consuming its draft and reports errors', async ctx => {
+  const { state, calls, target, props, paneId, child, modal } = await reviewFixture(ctx);
+  const input = () => nodes(child()).find(n => n.type === 'textarea');
+  input().props.onInput({ currentTarget: { value: 'my draft' } });
+  let focused = 0, delivered = 0;
+  const errors = [];
+  const send = text => modal().send(text, () => { delivered++; }, err => errors.push(err));
+  input().ref.current = { focus: () => focused++ };
+  props().onFocusPane('primary');
+  assert.equal(modal().fill('comment'), true);
+  assert.equal(focused, 1);
+  assert.equal(props().focusedPaneId, paneId);
+  const draft = 'my draft\n\ncomment';
+  assert.equal(input().props.value, draft);
+  await send('review');
+  const turn = calls.find(([path]) => path.endsWith('/turns'));
+  assert.equal(turn[0], '/api/nodes/desk/agents/other/turns');
+  assert.deepEqual(turn[2], { prompt: 'review', workspace_id: 'wt', thread_id: 'feature', expected_turn_seq: 4, request_id: turn[2].request_id });
+  assert.equal(mockState.log.receipts[0].prompt, 'review');
+  await send('fail');
+  assert.deepEqual(errors, ['send failed']);
+  assert.equal(delivered, 1);
+  assert.equal(input().props.value, draft);
+  state.running.set(mockState.threadKey(target, 'feature'), true);
+  await send('steer review');
+  assert.deepEqual(mockState.log.controls, [{ target, id: 'feature', action: 'steer', text: 'steer review' }]);
+  assert.equal(delivered, 2);
+  assert.equal(input().props.value, draft);
+  assert.deepEqual(mockState.log.selections, []);
+});
+
+const reviewTree = { thread: 'feature', targetKey: JSON.stringify(['desk', 'other']), workspace_id: 'wt',
+  task_id: 'review', branch: 'hyperade/review', workspace: { id: 'wt', path: '/wt' } };
+
+test('T4: a new receipt ID without SSE carries the draft, worktree, inline draft and checkpoint comments', async ctx => {
+  const { receipt, state, target, props, paneId, child, modal } = await reviewFixture(ctx, 'feature', undefined,
+    { draft: 'unsent', created: reviewTree });
+  const review = modal();
+  const checkpoint = { seq: 7 };
+  const history = await reviewEditor(ctx, { ...review, request: checkpoint });
+  const note = { path: 'src/app.ts', line: 1, side: 'old', snippet: 'old', comment: 'keep checkpoint comment' };
+  history.file().change([note]);
+  history.close();
+  const original = await reviewEditor(ctx, review);
+  original.file().change([{ ...note, comment: 'send only this' }]);
+  original.draft('unfinished inline draft');
+  receipt.thread_id = 'canonical';
+  button(original.panel(), 'diffSend', { count: 1 }).onClick();
+  await setImmediate();
+  assert.match(mockState.log.receipts.at(-1).prompt, /send only this/);
+  assert.equal(state.threads.get(mockState.threadKey(target, 'feature')).redirect, undefined);
+  assert.equal(props().extraPanes[0].threadId, 'canonical');
+  original.close();
+  child();
+  assert.equal(find(child(), 'textarea')[0].value, 'unsent');
+  assert.deepEqual(props().getPaneLocal(paneId).created, { ...reviewTree, thread: 'canonical' });
+  button(child(), 'raceDiff').onClick();
+  const reopened = modal();
+  assert.equal(reopened.thread, 'canonical');
+  const current = await reviewEditor(ctx, reopened);
+  assert.deepEqual(current.file().comments, [], 'delivered comments stay cleared');
+  assert.equal(find(current.editor(), 'textarea')[0]?.value, 'unfinished inline draft');
+  current.close();
+  const restored = await reviewEditor(ctx, { ...reopened, request: checkpoint });
+  assert.deepEqual(restored.file().comments, [note]);
+  assert.equal(restored.file().drafts.size, 0);
+});
+
+test('T4: delayed thread.updated after a split review receipt retains the draft and created worktree only across redirects', async ctx => {
+  const { state, target, props, paneId, child, modal } = await reviewFixture(ctx, 'feature', undefined, { draft: '', created: reviewTree });
+  const key = id => mockState.threadKey(target, id);
+  const input = () => find(child(), 'textarea')[0];
+  input().onInput({ currentTarget: { value: 'do not send' } });
+  let delivered = 0;
+  await modal().send('review only', () => delivered++, assert.fail);
+  assert.equal(delivered, 1);
+  assert.equal(mockState.log.receipts.at(-1).receipt.thread_id, 'feature');
+  assert.equal(input().value, 'do not send');
+  input().onInput({ currentTarget: { value: 'newer draft' } });
+  const original = state.threads.get(key('feature'));
+  // The store projects thread.updated(initial_thread_id=A) as A.redirect = B.
+  state.threads.set(key('moved'), { ...original, redirect: 'final' });
+  state.threads.set(key('final'), { ...original });
+  original.redirect = 'moved';
+  for (const id of ['moved', 'final']) {
+    child();
+    assert.equal(props().extraPanes[0].threadId, id);
+  }
+  child();
+  assert.equal(input().value, 'newer draft');
+  assert.deepEqual(props().getPaneLocal(paneId).created, { ...reviewTree, thread: 'final' });
+  assert.deepEqual(mockState.log.selections, []);
+  find(child(), 'select').find(s => s.class === 'cmd-split-thread').onChange({ currentTarget: { value: 'base-thread' } });
+  child();
+  assert.equal(input().value, '');
+  assert.equal(props().getPaneLocal(paneId).created, undefined);
+});
+
+test('T4: diff session migration respects node, adapter, workspace, checkpoint and existing destination sessions', () => {
+  const target = { node: 'desk', adapter: 'other' };
+  const key = (thread, workspace = 'wt', seq = null, node = target.node, adapter = target.adapter) =>
+    JSON.stringify([node, adapter, workspace, thread, seq]);
+  const keys = [key('A'), key('A', 'other/worktree', 7), key('A', 'wt', 0), key('B', 'wt', 0),
+    key('A', 'wt', null, 'peer'), key('A', 'wt', null, 'desk', 'codex'), key('unrelated'),
+    JSON.stringify(['desk', 'other', 'wt', 'A']), 'unrecognized'];
+  const sessions = new Map(keys.map(k => [k, { drafts: new Map(), message: k }]));
+  const moved = migrateDiffSessions(sessions, target, 'A', 'B');
+  assert.deepEqual([...sessions.keys()], keys, 'migration must not mutate its input');
+  assert.equal(moved.size, keys.length);
+  assert.equal(moved.get(key('B')), sessions.get(keys[0]));
+  assert.equal(moved.get(key('B', 'other/worktree', 7)), sessions.get(keys[1]));
+  assert.ok(!moved.has(keys[0]) && !moved.has(keys[1]));
+  for (const k of keys.slice(2)) assert.equal(moved.get(k), sessions.get(k), k);
+});
+
+async function reviewEditor(ctx, review) {
+  const panel = fixture(ctx, () => GitDiffModal(review));
+  panel();
+  await setImmediate();
+  const file = () => find(panel(), DiffPane)[0];
+  const editor = fixture(ctx, () => DiffPane(file()));
+  function draft(value) {
+    find(editor(), 'button').filter(b => b.class === 'diff-number').at(-1).onClick();
+    find(editor(), 'textarea')[0].onInput({ currentTarget: { value } });
+  }
+  return { panel, file, editor, draft, close: () => { editor.unmount(); panel.unmount(); } };
+}
+
+for (const action of ['redirect', 'redirect during openPrimary', 'composer receipt', 'manual switch']) {
+  test('T4: unsent split Diff comments and editor drafts follow only a verified redirect: ' + action, async ctx => {
+    const { target, state, props, child, modal, receipt } = await reviewFixture(ctx);
+    const review = modal();
+    const original = await reviewEditor(ctx, review);
+    const note = { path: 'src/app.ts', line: 1, side: 'old', snippet: 'old', comment: 'please keep this' };
+    original.file().change([note]);
+    original.draft('unfinished comment');
+    const drafts = original.file().drafts;
+    assert.equal(drafts.get(note.path).text, 'unfinished comment');
+    const gate = Promise.withResolvers();
+    const opening = action === 'redirect during openPrimary';
+    if (opening) mockState.hooks.refresh = () => gate.promise;
+    const pending = opening && review.openPrimary('base', 'must not replace my draft');
+    const key = id => mockState.threadKey(target, id);
+    const source = state.threads.get(key('feature'));
+    state.threads.set(key('moved'), { ...source, detail: { ...source.detail, id: 'moved' } });
+    const manual = action === 'manual switch';
+    if (manual) find(child(), 'select').find(s => s.class === 'cmd-split-thread').onChange({ currentTarget: { value: 'moved' } });
+    else if (action === 'composer receipt') {
+      receipt.thread_id = 'moved';
+      review.close();
+      find(child(), 'textarea')[0].onInput({ currentTarget: { value: 'ordinary message' } });
+      await submit(child());
+    } else {
+      source.redirect = 'moved';
+      child();
+    }
+    assert.equal(props().extraPanes[0].threadId, 'moved');
+    original.close();
+    child();
+    gate.resolve();
+    if (opening) assert.equal(await pending, false);
+    assert.equal(find(child(), 'textarea')[0].value, '');
+    button(child(), 'raceDiff').onClick();
+    const reopened = modal();
+    assert.equal(reopened.thread, 'moved');
+    assert.equal(reopened.workspaceId, 'wt');
+    const current = await reviewEditor(ctx, reopened);
+    const oldKey = JSON.stringify([target.node, target.adapter, 'wt', 'feature', null]);
+    assert.equal(reopened.sessions.has(oldKey), manual);
+    assert.deepEqual(current.file().comments, manual ? [] : [note]);
+    assert.equal(current.file().drafts === drafts, !manual);
+    assert.equal(find(current.editor(), 'textarea')[0]?.value, manual ? undefined : 'unfinished comment');
+    if (manual) assert.equal(reopened.sessions.get(oldKey).drafts, drafts);
+  });
+}
+
+test('T4: refreshThread returns only its own adopted detail, never a snapshot discarded by recovery or a newer read', async ctx => {
+  let reply = { id: 'base-thread', workspace_id: 'base', messages: [] };
+  mockApi(ctx, () => reply);
+  location.hash = '#commander';
+  const store = await import(await moduleUrl('state.ts', {
+    './api': apiUrl, './types': typesUrl,
+    // This store-only test must not install the shell's global aria attribute conversion.
+    './kit': data('export const useSyncExternalStore = (_, read) => read();'),
+  }, src => src + '\nexport { applyMesh, recoverThreads };'));
+  const target = { node: 'desk', adapter: 'other' };
+  store.applyMesh({ nodes: [{ id: target.node, adapters: [target.adapter] }] });
+  const { epoch } = store.getState();
+  const { signal } = new AbortController();
+  const refresh = () => store.refreshThread(target, 'base-thread', epoch, signal);
+  const row = () => store.getThreadState(store.getState(), store.threadKey(target, 'base-thread'));
+  const accepted = await refresh();
+  assert.equal(accepted, row().detail);
+  assert.equal(accepted.workspace_id, 'base');
+  const version = row().detailVersion;
+  const first = Promise.withResolvers();
+  reply = first.promise;
+  const stale = refresh();
+  await store.recoverThreads(signal);
+  first.resolve({ ...accepted, workspace_id: 'stale' });
+  assert.equal(await stale, undefined);
+  assert.equal(row().detailVersion, version);
+  assert.equal(row().detail, accepted);
+  const second = Promise.withResolvers();
+  reply = second.promise;
+  const superseded = refresh();
+  reply = { ...accepted, title: 'newest' };
+  const newest = await refresh();
+  second.resolve(accepted);
+  assert.equal(await superseded, undefined);
+  assert.equal(row().detail, newest);
+  assert.equal(newest.title, 'newest');
+});
+
+test('T4: split openPrimary cannot rely on the cached workspace across recovery, even after a fresh reconnect read', async ctx => {
+  const { state, target, props, child, modal } = await reviewFixture(ctx);
+  const dest = state.threads.get(mockState.threadKey(target, 'base-thread'));
+  dest.detailVersion = 4;
+  const gate = Promise.withResolvers();
+  mockState.hooks.refresh = () => gate.promise;
+  const pending = modal().openPrimary('base', 'stale review');
+  state.recovery++;
+  gate.resolve();
+  assert.equal(await pending, false, 'snapshotFloor dropped the old request');
+  assert.equal(dest.detailVersion, 4);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(modal().busy, false);
+  mockState.hooks.refresh = (_, id) => {
+    if (id !== 'base-thread') return;
+    state.recovery++;
+    dest.detailVersion++;
+    return dest.detail;
+  };
+  assert.equal(await modal().openPrimary('base', 'also stale'), false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(find(child(), 'textarea')[0].value, '');
+  const late = Promise.withResolvers();
+  mockState.hooks.refresh = () => late.promise;
+  const waiting = modal().openPrimary('base', 'never insert');
+  state.recovery++;
+  assert.equal(modal().busy, false, 'reconnect invalidates the lock immediately');
+  find(child(), 'textarea')[0].onInput({ currentTarget: { value: 'draft after reconnect' } });
+  late.resolve();
+  assert.equal(await waiting, false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(find(child(), 'textarea')[0].value, 'draft after reconnect');
+});
+
+test('T4: split openPrimary rejects an unchanged version and a response superseded by another matching detail', async ctx => {
+  const { state, target, props, modal } = await reviewFixture(ctx);
+  const dest = state.threads.get(mockState.threadKey(target, 'base-thread'));
+  dest.detailVersion = 7;
+  mockState.hooks.refresh = () => dest.detail;
+  assert.equal(await modal().openPrimary('base', 'same version'), false);
+  mockState.hooks.refresh = () => {
+    dest.detailVersion++;
+    return { ...dest.detail };
+  };
+  assert.equal(await modal().openPrimary('base', 'different snapshot'), false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+});
+
+for (const source of ['redirect', 'detail.id', 'both']) {
+  test('T4: split openPrimary confirms the uncached canonical thread reported by ' + source, async ctx => {
+    const { state, target, props, child, modal } = await reviewFixture(ctx);
+    const key = id => mockState.threadKey(target, id);
+    const gate = Promise.withResolvers();
+    const requested = [];
+    const dest = state.threads.get(key('base-thread'));
+    mockState.hooks.refresh = async (_, id) => {
+      requested.push(id);
+      if (id === 'base-thread') {
+        if (source !== 'detail.id') dest.redirect = 'fresh';
+        if (source !== 'redirect') dest.detail = { ...dest.detail, id: 'fresh' };
+      }
+      if (id === 'fresh') {
+        await gate.promise;
+        state.threads.set(key(id), { approvals: [], artifacts: [], revision: 0, detail: { id, workspace_id: 'base', messages: [] } });
+      }
+    };
+    const pending = modal().openPrimary('base', 'fresh prompt');
+    await setImmediate();
+    assert.deepEqual(requested, ['base-thread', 'fresh']);
+    if (source === 'detail.id') assert.equal(dest.redirect, undefined);
+    assert.equal(props().extraPanes[0].threadId, 'feature');
+    assert.ok(modal().busy);
+    gate.resolve();
+    assert.equal(await pending, true);
+    assert.equal(props().extraPanes[0].threadId, 'fresh');
+    child();
+    assert.equal(find(child(), 'textarea')[0].value, 'fresh prompt');
+  });
+}
+
+test('T4: split openPrimary rejects conflicting detail.id and SSE before following either target', async ctx => {
+  const { state, target, props, child, modal } = await reviewFixture(ctx);
+  const key = id => mockState.threadKey(target, id);
+  const dest = state.threads.get(key('base-thread'));
+  const requested = [];
+  mockState.hooks.refresh = (_, id) => {
+    requested.push(id);
+    dest.redirect = 'from-event';
+    dest.detail = { ...dest.detail, id: 'from-detail' };
+  };
+  assert.equal(await modal().openPrimary('base', 'ambiguous'), false);
+  assert.deepEqual(requested, ['base-thread']);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(find(child(), 'textarea')[0].value, '');
+  assert.equal(modal().busy, false);
+});
+
+for (const conflict of ['recovery', 'epoch', 'draft', 'redirect', 'workspace', 'detail.id', 'late SSE', 'back-reference']) {
+  test('T4: canonical refresh cannot switch the split pane after a conflicting ' + conflict + ' change', async ctx => {
+    const { state, target, props, child, modal } = await reviewFixture(ctx);
+    const key = id => mockState.threadKey(target, id);
+    const dest = state.threads.get(key('base-thread'));
+    const canonical = { ...dest, detail: { ...dest.detail, id: 'canonical' } };
+    state.threads.set(key('canonical'), canonical);
+    const gate = Promise.withResolvers();
+    mockState.hooks.refresh = (_, id) => {
+      if (id === 'base-thread') {
+        if (conflict === 'late SSE' || conflict === 'back-reference') dest.detail = { ...dest.detail, id: 'canonical' };
+        else dest.redirect = 'canonical';
+      }
+      if (id === 'canonical') return gate.promise;
+    };
+    const pending = modal().openPrimary('base', 'stale prompt');
+    await setImmediate();
+    assert.equal(mockState.log.refreshes.at(-1).id, 'canonical');
+    if (conflict === 'draft') find(child(), 'textarea')[0].onInput({ currentTarget: { value: 'keep me' } });
+    else if (conflict === 'redirect' || conflict === 'late SSE') dest.redirect = 'another';
+    else if (conflict === 'workspace') canonical.detail.workspace_id = 'foreign';
+    else if (conflict === 'detail.id') canonical.detail.id = 'another';
+    else if (conflict === 'back-reference') canonical.detail.id = 'base-thread';
+    else state[conflict]++;
+    gate.resolve();
+    assert.equal(await pending, false);
+    if (conflict === 'epoch') state.epoch--; // Inspect the original pane before Commander discards the old epoch.
+    assert.equal(props().extraPanes[0].threadId, 'feature');
+    assert.equal(find(child(), 'textarea')[0].value, conflict === 'draft' ? 'keep me' : '');
+  });
+}
+
+test('T4: split openPrimary follows the verified canonical ID after a redirect during refresh', async ctx => {
+  const { state, target, props, child, modal } = await reviewFixture(ctx);
+  const key = id => mockState.threadKey(target, id);
+  const gate = Promise.withResolvers();
+  mockState.hooks.refresh = () => gate.promise;
+  const pending = modal().openPrimary('base', 'verified review');
+  const dest = state.threads.get(key('base-thread'));
+  dest.redirect = 'intermediate';
+  state.threads.set(key('intermediate'), { ...dest, redirect: 'canonical' });
+  state.threads.set(key('canonical'), { ...dest, redirect: undefined, detail: { ...dest.detail, id: 'canonical' } });
+  gate.resolve();
+  assert.equal(await pending, true);
+  assert.deepEqual(mockState.log.refreshes.slice(-2).map(r => r.id), ['base-thread', 'canonical']);
+  assert.equal(props().extraPanes[0].threadId, 'canonical');
+  child();
+  assert.equal(find(child(), 'textarea')[0].value, 'verified review');
+  assert.deepEqual(mockState.log.selections, []);
+});
+
+test('T4: split openPrimary rejects missing, cyclic or wrong-workspace redirects without staging a prompt', async ctx => {
+  const { state, target, props, paneId, child, modal } = await reviewFixture(ctx);
+  const key = id => mockState.threadKey(target, id);
+  const dest = state.threads.get(key('base-thread'));
+  const review = modal();
+  mockState.hooks.refresh = () => { dest.redirect = 'canonical'; };
+  assert.equal(await review.openPrimary('base', 'missing'), false);
+  const resolved = { ...dest, redirect: undefined, detail: { ...dest.detail, id: 'canonical', workspace_id: 'foreign' } };
+  state.threads.set(key('canonical'), resolved);
+  assert.equal(await review.openPrimary('base', 'wrong destination'), false);
+  resolved.detail.workspace_id = 'base';
+  dest.detail.workspace_id = 'foreign';
+  assert.equal(await review.openPrimary('base', 'wrong origin'), false);
+  dest.detail.workspace_id = 'base';
+  resolved.redirect = 'base-thread';
+  assert.equal(await review.openPrimary('base', 'cycle'), false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  resolved.redirect = undefined;
+  props().onUpdatePane(paneId, { threadId: 'canonical', workspaceId: 'base' });
+  child();
+  assert.equal(find(child(), 'textarea')[0].value, '');
+});
+
+for (const prompt of ['resolve these conflicts', '']) {
+  test('T4: split openPrimary verifies target workspace and ' + (prompt ? 'stages prompt' : 'reopens the diff'), async ctx => {
+    const { state, target, props, child, modal } = await reviewFixture(ctx);
+    const dest = state.threads.get(mockState.threadKey(target, 'base-thread')).detail;
+    const review = modal();
+    assert.equal(review.primaryId, 'base');
+    assert.equal(await review.openPrimary('wt', 'same thread'), false);
+    dest.workspace_id = 'wrong';
+    assert.equal(await review.openPrimary('base', 'wrong workspace'), false);
+    assert.equal(props().extraPanes[0].threadId, 'feature');
+    dest.workspace_id = 'base';
+    assert.equal(await review.openPrimary('base', prompt), true);
+    assert.deepEqual(mockState.log.refreshes.at(-1), { target, id: 'base-thread', epoch: 1 });
+    assert.equal(props().extraPanes[0].workspaceId, 'base');
+    assert.equal(props().extraPanes[0].threadId, 'base-thread');
+    child();
+    assert.equal(find(child(), 'textarea')[0].value, prompt);
+    if (prompt) assert.equal(modal(), undefined);
+    else assert.equal(modal().thread, 'base-thread');
+    assert.equal(review.fill('stale'), false);
+    assert.deepEqual(mockState.log.selections, []);
+  });
+}
+
+test('T4: split openPrimary locks even stale review callbacks and preserves comments and intervening draft edits', async ctx => {
+  patchGlobal(ctx, 'matchMedia', () => ({ matches: true }));
+  const { props, paneId, child, modal, calls } = await reviewFixture(ctx);
+  const review = modal();
+  let current = review;
+  const panel = fixture(ctx, () => GitDiffModal(current));
+  panel();
+  await setImmediate();
+  const session = [...review.sessions.values()][0];
+  const notes = [{ path: 'src/app.ts', line: 3, side: 'new', snippet: 'fn()', comment: 'keep my review' }];
+  session.comments = notes;
+  const oldFill = button(panel(), 'diffFill');
+  assert.equal(oldFill.disabled, false);
+  const gate = Promise.withResolvers();
+  mockState.hooks.refresh = () => gate.promise;
+  const pending = review.openPrimary('base', 'resolve');
+  // Old handlers can still fire before the next render. A refused fill must not consume the comments.
+  oldFill.onClick();
+  assert.deepEqual(session.comments, notes);
+  assert.equal(review.fill('conflicting fill'), false);
+  review.send('conflicting send', () => assert.fail('unexpected delivery'), assert.fail);
+  const duplicate = review.openPrimary('base', 'duplicate');
+  assert.equal(mockState.log.refreshes.filter(r => r.id === 'base-thread').length, 1);
+  assert.equal(props().paneStatus[paneId].openingPrimary, true);
+  current = modal();
+  assert.equal(current.busy, true);
+  for (const key of ['fill', 'send', 'openPrimary']) assert.equal(current[key], undefined, key);
+  for (const key of ['diffFill', 'diffClear', 'diffResolve']) assert.equal(button(panel(), key).disabled, true, key);
+  assert.equal(button(panel(), 'diffSend', { count: 1 }).disabled, true);
+  const input = () => find(child(), 'textarea')[0];
+  assert.equal(input().value, '');
+  assert.equal(input().disabled, false);
+  input().onInput({ currentTarget: { value: 'new unsent draft' } });
+  gate.resolve();
+  assert.deepEqual(await Promise.all([pending, duplicate]), [false, false]);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(input().value, 'new unsent draft');
+  assert.deepEqual(session.comments, notes);
+  assert.ok(!calls.some(([path]) => path.endsWith('/turns')));
+  current = modal();
+  assert.equal(current.busy, false);
+  assert.equal(current.openPrimary, undefined, 'do not switch away from an unsent draft');
+  assert.equal(button(panel(), 'diffFill').disabled, false);
+  assert.equal(await review.openPrimary('base', 'do not overwrite'), false);
+  assert.equal(input().value, 'new unsent draft');
+});
+
+test('T4: split openPrimary rejects an edit even if the draft is restored before refresh completes', async ctx => {
+  const { props, child, modal } = await reviewFixture(ctx);
+  const gate = Promise.withResolvers();
+  mockState.hooks.refresh = () => gate.promise;
+  const pending = modal().openPrimary('base', 'stale');
+  for (const value of ['typed', '']) find(child(), 'textarea')[0].onInput({ currentTarget: { value } });
+  gate.resolve();
+  assert.equal(await pending, false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(modal().busy, false);
+  assert.equal(await modal().openPrimary('base', 'retry'), true);
+});
+
+test('T4: stale split refresh cannot release the lock of a newer openPrimary on the same pane', async ctx => {
+  const { props, child, modal } = await reviewFixture(ctx);
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  mockState.hooks.refresh = () => first.promise;
+  const old = modal();
+  const stale = old.openPrimary('base', 'old');
+  old.close();
+  button(child(), 'raceDiff').onClick();
+  mockState.hooks.refresh = () => second.promise;
+  const reopened = modal();
+  const active = reopened.openPrimary('base', 'latest');
+  first.resolve();
+  assert.equal(await stale, false);
+  assert.equal(modal().busy, true);
+  assert.equal(reopened.fill('must not interfere'), false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  second.resolve();
+  assert.equal(await active, true);
+  child();
+  assert.equal(find(child(), 'textarea')[0].value, 'latest');
+});
+
+test('T4: failed split refresh releases the lock; a retry finishing in a different epoch cannot switch', async ctx => {
+  const { state, props, modal } = await reviewFixture(ctx);
+  mockState.hooks.refresh = async () => { throw new Error('offline'); };
+  assert.equal(await modal().openPrimary('base', 'fail'), false);
+  assert.equal(modal().busy, false);
+  const gate = Promise.withResolvers();
+  mockState.hooks.refresh = () => gate.promise;
+  const pending = modal().openPrimary('base', 'stale');
+  state.epoch++;
+  gate.resolve();
+  assert.equal(await pending, false);
+  state.epoch--;
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+});
+
+test('T4: a split diff opened before repository discovery receives its live tree and can resolve on primary', async ctx => {
+  const worktrees = Promise.withResolvers();
+  const { props, paneId, child, modal } = await reviewFixture(ctx, 'feature', worktrees.promise);
+  let current = modal();
+  const panel = fixture(ctx, () => GitDiffModal(current));
+  const original = props().splitDiff;
+  assert.equal(current.tree, undefined);
+  assert.equal(current.primaryId, undefined);
+  panel();
+  await setImmediate();
+  assert.ok(!find(panel(), 'button').some(b => b.children === i18n.t('diffResolve')));
+  worktrees.resolve();
+  await setImmediate();
+  current = modal();
+  assert.equal(props().splitDiff, original, 'metadata should not reopen the review');
+  assert.equal(original.tree, undefined);
+  assert.equal(current.tree?.branch, 'hyperade/review');
+  assert.equal(current.tree.task_id, 'review');
+  assert.equal(current.tree, props().paneStatus[paneId].tree);
+  assert.equal(current.primaryId, 'base');
+  panel();
+  await setImmediate();
+  const resolve = button(panel(), 'diffResolve');
+  assert.equal(resolve.disabled, false);
+  await resolve.onClick();
+  assert.equal(props().extraPanes[0].threadId, 'base-thread');
+  child();
+  assert.match(find(child(), 'textarea')[0].value, /src\/app\.ts/);
+});
+
+test('T4: split diff prefers one live primary/tree pair and falls back to one snapshot during rediscovery', async ctx => {
+  const { props, paneId, modal } = await reviewFixture(ctx);
+  const original = modal();
+  const status = props().paneStatus[paneId];
+  const tree = { task_id: 'fresh', branch: 'hyperade/fresh' };
+  props().onPaneStatus(paneId, { ...status, primaryId: 'fresh-base', tree });
+  const live = modal();
+  assert.equal(live.primaryId, 'fresh-base');
+  assert.equal(live.tree, tree);
+  props().onPaneStatus(paneId, { ...status, primaryId: undefined, tree: undefined });
+  const fallback = modal();
+  assert.equal(fallback.primaryId, original.primaryId);
+  assert.equal(fallback.tree, original.tree);
+});
+
+test('T4: split diff never borrows a live tree from a mismatched target, thread or workspace', async ctx => {
+  const { props, paneId, modal } = await reviewFixture(ctx, 'feature', new Promise(() => {}));
+  const old = modal();
+  assert.equal(typeof old.openPrimary, 'function');
+  const status = props().paneStatus[paneId];
+  const foreign = { tree: { task_id: 'foreign', branch: 'hyperade/foreign' }, primaryId: 'other-base' };
+  for (const key of ['nodeId', 'adapterId', 'threadId', 'workspaceId']) {
+    props().onPaneStatus(paneId, { ...status, ...foreign, [key]: 'other-scope' });
+    const current = modal();
+    assert.equal(current?.tree, undefined, key);
+    assert.equal(current?.primaryId, undefined, key);
+    assert.equal(current?.openPrimary, undefined, key);
+    assert.equal(old.fill('stale'), false, key);
+  }
+});
+
+test('T4: split review actions disappear on offline, busy, restart, demo, unmount and stale async switches', async ctx => {
+  const { state, agent, props, child, modal, target, split } = await reviewFixture(ctx);
+  const review = modal();
+  const locked = () => {
+    const current = modal();
+    for (const key of ['fill', 'send', 'openPrimary']) assert.equal(current[key], undefined, key);
+    assert.equal(review.fill('stale'), false);
+  };
+  agent.online = false; locked(); agent.online = true;
+  mockState.setCommanderBusy(1, target, 'git'); locked(); mockState.setCommanderBusy(1, target);
+  state.running.set(mockState.threadKey(target, 'feature'), true);
+  agent.steer_mode = 'restart'; locked();
+  state.running.clear();
+  state.demo = true; locked(); state.demo = false;
+  let release;
+  mockState.hooks.refresh = () => new Promise(resolve => { release = resolve; });
+  const current = modal();
+  const pending = current.openPrimary('base', 'stale review');
+  current.close();
+  button(child(), 'raceDiff').onClick();
+  const reopened = modal();
+  release();
+  assert.equal(await pending, false);
+  assert.equal(props().extraPanes[0].threadId, 'feature');
+  assert.equal(current.fill('stale'), false);
+  assert.equal(reopened.fill('new'), true);
+  split.unmount();
+  assert.equal(reopened.fill('late'), false);
+});
+
+test('T4: new split draft blocks review send and creating an isolated worktree blocks all review actions', async ctx => {
+  const { child, modal } = await reviewFixture(ctx, '');
+  assert.equal(typeof modal().send, 'function');
+  find(child(), 'textarea')[0].onInput({ currentTarget: { value: 'pending' } });
+  assert.equal(modal().send, undefined);
+  assert.equal(typeof modal().fill, 'function');
+  cmdControl.isolated = true;
+  const locked = modal();
+  for (const key of ['fill', 'send', 'openPrimary']) assert.equal(locked[key], undefined, key);
+});
 
 test('AgentPane compares race diffs concurrently, isolates results, aborts reads on close and opens the selected full diff', async ctx => {
   mockState.resetState();
@@ -1567,7 +2285,7 @@ test('CommanderView closes projectDialog and resets S2 state on target switch, i
     target, selection, epoch: 1, offline: false,
     node: roster.find(r => r.id === target.node),
     agent: roster.find(r => r.id === target.node).adapters.find(a => a.id === target.adapter),
-    roster, computeOnly: [], reviews: new Map(),
+    roster, computeOnly: [], reviews: { sessions: new Map() },
     maxCols: 2, primaryPaneId, promotedState, extraPanes: [], focusedPaneId: 'primary', indexCollapsed: false,
     workspaceTick: 0, sendingPanes: [], paneStatus: {},
     isPaneSending: () => false, isSplitPaneOffline: () => false, isSplitDiffCurrent: () => false,

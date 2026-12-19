@@ -1,4 +1,6 @@
 export default {
+  "filteredApproval": "Filtered",
+  "filteredApprovalWarning": "Some request details are hidden. You can decline, but cannot approve or answer.",
   "suggestTemplates": "Prompt templates",
   "suggestFiles": "Workspace files",
   "suggestFailed": "Could not load suggestions.",

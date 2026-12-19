@@ -83,6 +83,7 @@ interface State {
   threadLists: ReadonlyMap<string, number>;
   runningLists: ReadonlyMap<string, RunningObservation>;
   recovery: number;
+  roomsUnavailable: boolean;
 }
 
 function locationTab(): Tab {
@@ -91,7 +92,7 @@ function locationTab(): Tab {
 
 function modeState(epoch: number) {
   return {
-    epoch, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
+    epoch, roomsUnavailable: false, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
     commanderBusy: new Map(), threads: new Map(), usage: new Map(), threadLists: new Map(), runningLists: new Map(),
   };
 }
@@ -591,6 +592,13 @@ function applyEvent(event: AgentEvent, replay: boolean, target: AgentTarget, id:
   putThreads([[key, next]], refreshList ? target : undefined, usage);
 }
 
+// Borrowed and tunnel listeners advertise the same flags. Remember a denied read only for this connection.
+export function markRoomsUnavailable(epoch: number, recovery: number) {
+  if (current.epoch === epoch && current.recovery === recovery && current.mesh?.can_check_update !== true) {
+    update({ roomsUnavailable: true });
+  }
+}
+
 async function recoverThreads(signal: AbortSignal, continuous = false) {
   if (signal.aborted) return;
   const epoch = current.epoch;
@@ -605,7 +613,7 @@ async function recoverThreads(signal: AbortSignal, continuous = false) {
     const stream = continuous && row.running && row.turn ? { messages: [] } : resetTurn;
     threads.set(key, { ...row, ...stream, version: reset, artifacts: [] });
   }
-  update({ threads, runningLists: new Map(), recovery: current.recovery + 1 });
+  update({ threads, runningLists: new Map(), recovery: current.recovery + 1, roomsUnavailable: false });
   const queue = reads.values();
   await Promise.all(Array.from({ length: Math.min(6, reads.size) }, async () => {
     for (const key of queue) {
@@ -630,7 +638,7 @@ export const deferredListeners = new Set<(event: AgentEvent) => void>();
 export function connectEvents(epoch: number) {
   const active = () => current.epoch === epoch && !current.switching;
   const abort = new AbortController();
-  const replayReads = new Map<string, Promise<void>>();
+  const replayReads = new Map<string, Promise<ThreadDetail | void>>();
   let disconnects = 0;
   const close = watchEvents((event, replay) => {
     if (!active()) return;
@@ -696,10 +704,13 @@ export async function refreshThread(target: AgentTarget, id: string, epoch: numb
   signal.throwIfAborted();
   const readAt = eventVersion();
   const detail = await readThread(target, id, signal);
-  if (!signal.aborted && current.nodes.some(node => node.id === target.node)
-      && saveDetail(threadKey(target, id), detail, readAt, epoch) && retry < 2) {
+  if (signal.aborted || !current.nodes.some(node => node.id === target.node)) return;
+  const key = threadKey(target, id);
+  if (saveDetail(key, detail, readAt, epoch) && retry < 2) {
     void refreshThread(target, id, epoch, signal, retry + 1).catch(() => {});
   }
+  // A completed request may have lost to a newer detail or the reconnect snapshot floor.
+  if (getThreadState(current, key).detailVersion === readAt) return detail;
 }
 
 export function saveDetail(key: string, detail: ThreadDetail | undefined, readAt: number, epoch: number): boolean | void {

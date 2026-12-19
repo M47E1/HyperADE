@@ -71,7 +71,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard}:Topo
     </div>
     <div className="mesh-insp-act">
      {focusedNode.agent&&<><button type="button" onClick={()=>openCommander(focusedNode.agent!)}><Terminal size={12}/>{t('commander')}</button>
-       <ProbeButton target={focusedNode.agent}/></>}
+       {!data.demo && data.localSetup && <ProbeButton target={focusedNode.agent}/>}</>}
      {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
      {focusedNode.cardId&&onJumpCard&&
       <button type="button" aria-label={t('locate')} onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>{t('card')}</button>}

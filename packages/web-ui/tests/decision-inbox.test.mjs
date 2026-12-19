@@ -55,6 +55,19 @@ const mod = await import(await moduleUrl('views/DecisionInbox.tsx', {
   '../api': apiUrl, '../ui': 'data:text/javascript,export function Modal(p){return p;}export function Notice(p){return {type:"Notice",props:p};}',
 }, src => src.replace("import './decisionInbox.css';", '')));
 
+test('T4: structured and free-text answers honor secret metadata without masking the optional reason', () => {
+  for (const flag of [{ isSecret: true }, { secret: true }, { type: 'password' }, {}]) {
+    const type = Object.keys(flag).length ? 'password' : 'text';
+    for (const fields of [flag, { options: [{ id: 'first', ...flag }, { id: 'second' }] }]) {
+      const item = { ...baseItem, kind: 'question', ...fields };
+      const inputs = walk(mod.DecisionItemCard({ item, busy: false, answersById: {}, reason: '', freeAnswer: '' }))
+        .filter(n => n.type === 'input');
+      assert.deepEqual(inputs.map(n => n.props.type), fields.options ? [type, 'text', 'text'] : [type, 'text']);
+      assert.ok(inputs.every(n => n.props.autoComplete === 'off'));
+    }
+  }
+});
+
 test('question IDs matching prototype keys require own string answers and survive JSON submission', () => {
   const ids = ['constructor', 'toString', '__proto__'];
   const item = { ...baseItem, kind: 'question', options: ids.map(id => ({ id })) };
