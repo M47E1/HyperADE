@@ -7,9 +7,14 @@ import { apiUrl, i18n, moduleUrl } from './load.mjs';
 const read = file => readFile(new URL('../src/' + file, import.meta.url), 'utf8');
 const dataModule = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64');
 const hooks = dataModule(`
-  let state, index;
+  let state, index, nextId = 0;
   export function reset(...values) { state = values; }
   export function render(fn) { index = 0; return fn(); }
+  export function useId() {
+    const key = index++;
+    if (!(key in state)) state[key] = 'id-' + (++nextId);
+    return state[key];
+  }
   export function useState(value) {
     const key = index++;
     if (!(key in state)) state[key] = value;
@@ -102,8 +107,14 @@ test('SVG has styled arrows, a keyboard equivalent and a room-scoped selection w
   const svg = props(tree, 'svg').find(node => node.role === 'img');
   assert.ok(svg['aria-label']);
   assert.equal(new Set(props(tree, 'line').map(p => p['stroke-dasharray'])).size, 4);
-  assert.deepEqual(props(tree, 'line').map(p => p['marker-end']), props(tree, 'marker').map(p => 'url(#' + p.id + ')'));
-  const buttons = props(tree, 'button');
+  const firstIds = props(tree, 'marker').map(p => p.id);
+  assert.deepEqual(props(tree, 'line').map(p => p['marker-end']), firstIds.map(id => 'url(#' + id + ')'));
+  reset();
+  const second = show();
+  const secondIds = props(second, 'marker').map(p => p.id);
+  assert.deepEqual(props(second, 'line').map(p => p['marker-end']), secondIds.map(id => 'url(#' + id + ')'));
+  assert.equal(firstIds.filter(id => secondIds.includes(id)).length, 0);
+  const buttons = props(second, 'button');
   assert.deepEqual(buttons.map(p => p['aria-pressed']), [true, false, false, false]);
   buttons[1].onClick();
   assert.deepEqual(props(show(), 'p').map(p => p.children.at(-1)), ['Build', snapshot.text_buf]);

@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useId, useState } from 'preact/hooks';
 import { t } from '../i18n';
 import type { RoomDetail, RoomMessage, RoomSeat } from '../roomApi';
 
@@ -53,11 +53,12 @@ export function layoutRoomMap({ room, seats }: RoomDetail, messages: RoomMessage
 }
 
 export default function RoomMap({ detail, messages }: { detail: RoomDetail; messages: RoomMessage[] }) {
+  const instanceId = useId();
   const [selected, select] = useState('');
   const { nodes, edges, blind, width, viewBox } = layoutRoomMap(detail, messages);
   const seat = nodes.find(node => node.id === selected) ?? nodes[0];
   const kinds = [...new Set(edges.map(edge => edge.kind))];
-  const arrow = (kind: Link['kind']) => `room-${detail.room.id}-${kind}`;
+  const arrow = (kind: Link['kind']) => `room-${instanceId}-${kind}`;
   const tasks = detail.tasks.filter(task => task.room_id === detail.room.id && task.owner_seat_id === seat?.id && task.status === 'doing');
   const snapshot = detail.active_snapshots.filter(row => row.room_id === detail.room.id && row.seat_id === seat?.id && row.text_buf.trim())
     .sort((a, b) => b.updated_at - a.updated_at)[0];
