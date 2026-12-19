@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -23,7 +24,7 @@ import audit_compliance as policy  # noqa: E402
 import build_modules as builder  # noqa: E402
 from hyperade_ops_dx import ext_cli  # noqa: E402
 from hyperade_protocol import decode_json  # noqa: E402
-from package_portable import _read as open_regular  # noqa: E402
+from package_portable import _excluded as portable_excluded, _read as open_regular  # noqa: E402
 
 PYTHON = [sys.executable, "-I", "-S", "-B", "-X", "utf8"]
 NODE = "hyperade-node.pyz"
@@ -187,7 +188,7 @@ def private_text(text):
 
 def safe_name(name):
     # Use the same rules on all hosts, including NTFS aliases, alternate streams and device names.
-    parts = name.replace("\\", "/").split("/")
+    parts = name.split("/")
     for part in parts:
         lower = part.casefold()
         require(builder.plain_segment(part) and part.isprintable(), "unsafe archive or checksum path")
@@ -196,6 +197,22 @@ def safe_name(name):
                 "forbidden file/directory: " + part)
     require(not private_text(name), "machine-local or private path")
     return Path(*parts)
+
+
+class WindowsFullBlocked(Exception):
+    """The host cannot authenticate or execute a Windows Full runtime."""
+
+
+def windows_layout(name):
+    match = re.fullmatch(r"HyperADE-(?:v[^/]+-)?win-x64-(commercial-)?(lite|full)\.zip", name)
+    if not match:
+        return None, None
+    commercial, edition = match.groups()
+    if edition == "full" and os.name != "nt":
+        raise WindowsFullBlocked("Windows Full requires Windows for Authenticode verification "
+                                 "and execution of the bundled python/python.exe")
+    kind = (commercial or "") + edition
+    return (WIN_ROOT if kind == "lite" else WIN_ROOT + "-" + kind), edition
 
 
 def runtime_declarations(root):
@@ -225,8 +242,6 @@ def runtime_declarations(root):
 
 def runtime_assets(root, binaries):
     """Identify signed win-x64 runtime-pack files, never project or NuGet assets."""
-    if os.name != "nt":
-        return set()  # Without Windows trust verification the strict scanner applies.
     try:
         declared = runtime_declarations(root)
     except (ValueError, TypeError, KeyError, AttributeError):
@@ -302,30 +317,50 @@ def scan(path, problems=None, label="", *, runtime=False):
         problems.append(f"absolute path in {label}")
 
 
+def module_stream(path, entry):
+    """Apply the installer's download and extraction limits before our independent audit."""
+    with open_regular(path) as source:
+        data = source.read(ext_cli.MAX_ARCHIVE_BYTES + 1)
+    require(len(data) <= ext_cli.MAX_ARCHIVE_BYTES,
+            f"module exceeds compressed archive size limit ({ext_cli.MAX_ARCHIVE_BYTES} bytes)")
+    require(hashlib.sha256(data).hexdigest() == entry["sha256"], "module SHA-256 differs from registry")
+    with tempfile.TemporaryDirectory(prefix="module-") as tmp:
+        dest = Path(tmp).resolve()
+        try:
+            ext_cli.safe_extract(data, path.name, dest, ext_id=entry["id"])
+        except ext_cli.ExtCliError as exc:
+            raise ValueError(f"module extraction: {exc.code}: {exc}") from exc
+        require((dest / "extension.json").is_file(), "missing installed extension.json")
+    return io.BytesIO(data)  # Inspect the exact bytes consumed above, including the original wrapper.
+
+
 @contextmanager
-def extract(archive, problems=None, *, module=False):
-    """Never delegate path handling, special files or link creation to an extractor."""
+def extract(archive, problems=None, *, module: dict | None = None):
+    """Audit raw archive members independently of the module installer's extraction."""
+    folder, edition = windows_layout(archive.name)
     with tempfile.TemporaryDirectory(prefix="extract-") as tmp:
         dest = Path(tmp).resolve()
         seen = set()
         total = 0
         zipped = archive.suffix.lower() in {".zip", ".pyz"}
-        full = re.fullmatch(r"HyperADE-(?:v[^/]+-)?win-x64-(commercial-)?full\.zip", archive.name)
+        full = edition == "full"
         embedded = {}
         binaries = []
         if full:
-            app = dest / (WIN_ROOT + "-" + (full[1] or "") + "full")
-        with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, "r:gz")) as src:
+            app = dest / folder
+        stream = module_stream(archive, module) if module is not None else None
+        with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, "r:gz", fileobj=stream)) as src:
             for item in (src.infolist() if zipped else src):
                 if zipped:
-                    name, directory, size = item.orig_filename, item.is_dir(), item.file_size
+                    name, directory, size = item.orig_filename.replace("\\", "/"), item.is_dir(), item.file_size
                     mode = stat.S_IFMT(item.external_attr >> 16)
                     require(mode in (0, stat.S_IFDIR if directory else stat.S_IFREG), "non-regular ZIP entry")
                 else:
                     name, directory, size = item.name, item.isdir(), item.size
+                    require("\\" not in name, "backslash in tar member name")
                     # install.sh accepts only files. Only catalog modules publish directory entries.
-                    require(item.isfile() or (module and directory), "non-regular tar entry")
-                rel = safe_name(name.rstrip("/\\") if directory else name)
+                    require(item.isfile() or (module is not None and directory), "non-regular tar entry")
+                rel = safe_name(name.rstrip("/") if directory else name)
                 key = rel.as_posix().casefold()
                 require(key not in seen, f"duplicate archive entry: {rel}")
                 seen.add(key)
@@ -440,17 +475,18 @@ def stage(work, args, report, web=None):
     env = isolated_env(work)
     if args.include_win:
         stage_windows(work, dest, env)
+        web = work / "build/dist" / WIN_ROOT / "web-dist"
     portable = work / "portable"
     cmd = [*PYTHON, ROOT / "scripts/package_portable.py", portable, "--archive", "tar.gz"]
     if web is not None:
-        web.same_location()
-        require(builder.is_plain_local(web.path / "index.html", file=True), "missing plain Web UI index.html")
-        cmd.extend(["--web-dist", web.path])
-    elif args.include_win:
-        cmd.extend(["--web-dist", work / "build/dist" / WIN_ROOT / "web-dist"])
-    elif args.allow_demo_only:
-        cmd.append("--allow-demo-only")
-    run(cmd, work, env)
+        with input_root(web) as source:
+            inventory(source, web=True)
+            require(builder.is_plain_local(source.path / "index.html", file=True), "missing plain Web UI index.html")
+            run([*cmd, "--web-dist", source.path], work, env)
+    else:
+        if args.allow_demo_only:
+            cmd.append("--allow-demo-only")
+        run(cmd, work, env)
     shutil.copyfile(portable / "HyperADE-portable.tar.gz", dest / "HyperADE-portable.tar.gz")
     catalog = work / "modules"
     run([*PYTHON, ROOT / "scripts/build_modules.py", "--modules-dir", ROOT / "modules",
@@ -466,7 +502,7 @@ def stage(work, args, report, web=None):
     return dest, catalog
 
 
-def inventory(root):
+def inventory(root, *, web=False):
     files = {}
 
     def walk(folder, prefix):
@@ -474,14 +510,18 @@ def inventory(root):
             for entry in entries:
                 name = prefix + entry.name
                 safe_name(name)
+                if web:
+                    # Reject even entries that the portable packager would silently omit.
+                    builder._reject_sensitive_filename(entry.name, "Web UI input")
+                    require(not portable_excluded(entry.name), f"excluded Web UI input: {name}")
                 info = folder.file_stat(entry.name)
-                require(not builder._is_link_or_reparse(info), "linked release entry")
+                require(not builder._is_link_or_reparse(info), f"linked input entry: {name}")
                 path = folder.path / entry.name
                 if stat.S_ISDIR(info.st_mode):
                     with builder.Directory(path) as child:
                         walk(child, name + "/")
                 else:
-                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "not a plain release file")
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, f"not a plain single-link file: {name}")
                     files[name] = path
         folder.same_location()
 
@@ -508,10 +548,11 @@ def checksums(files, partial):
 
 
 def read_catalog(path):
-    # Use the installer's schema, URL and byte limits without a network transport.
+    # Pin the official origin even when the host has configured a private mirror.
+    url = ext_cli.RELEASES + "/latest/download/registry.json"
     with open_regular(path) as source:
         try:
-            return ext_cli.fetch_catalog(fetch=lambda _url, limit: source.read(limit + 1))
+            return ext_cli.fetch_catalog(registry_url=url, fetch=lambda _url, limit: source.read(limit + 1))
         except ext_cli.ExtCliError as exc:
             raise ValueError(f"registry.json: {exc.code}") from exc
 
@@ -538,7 +579,6 @@ def registry(files):
 
 
 def check_module(path, root, row):
-    require(row["sha256"] == sha(path), "module SHA-256 differs from registry")
     reject_nested_archives(root)
     directory = root / row["id"]
     require(list(root.iterdir()) == [directory], "module root mismatch")
@@ -581,13 +621,11 @@ def app_root(name, directory):
         require({"manifest.json", "hyperade", "hyperade.py"} <= {p.name for p in directory.iterdir() if p.is_file()},
                 "portable root must contain manifest.json, hyperade and hyperade.py")
         return directory, "portable"
-    match = re.fullmatch(r"HyperADE-(?:v[^/]+-)?win-x64-(commercial-)?(lite|full)\.zip", name)
-    require(match, "unexpected Windows archive name")
-    kind = (match[1] or "") + match[2]
-    folder = WIN_ROOT if kind == "lite" else WIN_ROOT + "-" + kind
+    folder, edition = windows_layout(name)
+    require(folder, "unexpected Windows archive name")
     require([p.name for p in directory.iterdir()] == [folder] and (directory / folder).is_dir(),
             f"expected exactly one Windows root: {folder}/")
-    return directory / folder, match[2]
+    return directory / folder, edition
 
 
 def read_manifest(root, edition):
@@ -687,7 +725,7 @@ def verify_app(name, root, row, problems, demo_only):
             with extract(nested, problems) as (inner, _):
                 reject_nested_archives(inner)
                 require(all(p.suffix == ".py" for p in inner.rglob("*") if p.is_file()), "non-source Lite adapter")
-    embedded = root / "python/python.exe" if edition == "full" and os.name == "nt" else None
+    embedded = root / "python/python.exe" if edition == "full" else None
     cold_start(root, "hub", embedded=embedded)
     row["imports"] = "PASS"
     if len(nodes) == 1:
@@ -744,13 +782,17 @@ def verify(root, catalog, args, report):
         report["artifacts"].append(row)
         prior = len(problems)
         try:
-            with extract(path, problems, module=path.name in entries) as (directory, size):
+            entry = entries.get(path.name)
+            with extract(path, problems, module=entry) as (directory, size):
                 row["extracted_bytes"] = size
-                if path.name in entries:
+                if entry is not None:
                     row["edition"] = "module"
-                    check_module(path, directory, entries[path.name])
+                    check_module(path, directory, entry)
                 else:
                     verify_app(name, directory, row, problems, args.allow_demo_only)
+        except WindowsFullBlocked as exc:
+            row.update(status="BLOCKED", edition="full", commercial="-commercial-" in name, reason=str(exc))
+            continue
         except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile,
                 subprocess.SubprocessError) as exc:
             problems.append(f"{name}: {type(exc).__name__}: {exc}")
@@ -814,12 +856,20 @@ def check_release(args, inputs):
         print("NOTE:", note)
     for problem in report["errors"]:
         print("FAIL:", problem)
-    report["status"] = "FAIL" if report["errors"] else "DEMO_ONLY" if report.get("demo_only") else "PASS"
+    blocked = [row for row in report["artifacts"] if row.get("status") == "BLOCKED"]
+    for row in blocked:
+        print(f"BLOCKED: {row['archive']}: {row['reason']}")
+    if report["errors"]:
+        report["status"] = "FAIL"
+    elif blocked:
+        report["status"] = "BLOCKED"
+    else:
+        report["status"] = "DEMO_ONLY" if report.get("demo_only") else "PASS"
     print(f"{report['status']}: {len(report['artifacts'])} archives, {report.get('checksums') or 0} checksums, "
-          f"{len(report['errors'])} errors")
+          f"{len(report['errors'])} errors, {len(blocked)} blocked")
     if args.json:
         write_report(args.json, report, inputs)
-    return int(bool(report["errors"]))
+    return int(report["status"] in {"FAIL", "BLOCKED"})
 
 
 if __name__ == "__main__":
