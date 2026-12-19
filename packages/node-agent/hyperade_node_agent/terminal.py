@@ -195,18 +195,26 @@ class TerminalManager:
             sessions = tuple(self._sessions.items())
         for _, session in sessions:
             session.stop.set()
-        for _, session in sessions:
-            with suppress(AdapterError):  # A failed DELETE must not interrupt node shutdown.
+        closed, error = [], None
+        for tid, session in sessions:
+            try:
                 session.close()
+            except AdapterError as exc:
+                if error is None:
+                    error = exc
+            else:
+                closed.append((tid, session))
         with self._cv:
             if permanent:
                 self._cv.wait_for(lambda: not self._starting)
                 self._sessions.clear()
             else:
-                for tid, session in sessions:
+                for tid, session in closed:
                     if self._sessions.get(tid) is session:
                         self._sessions.pop(tid, None)
                 self._cv.notify_all()
+        if not permanent and error is not None:
+            raise error
 
 
 def _frame(kind, **fields):

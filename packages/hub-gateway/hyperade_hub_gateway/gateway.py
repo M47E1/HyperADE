@@ -1705,6 +1705,8 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
+                        if isinstance(self.local, EmbeddedNode):
+                            local_terminals = self.local.app.terminals
                         self._recovery_pending = False
                         self._agent_setup_cancel.set()
                         self._stop_cloudflare()
@@ -1712,8 +1714,6 @@ class Gateway(SetupOnboarding):
                         self._stop_host()
                         self.ephemeral.enter_demo()
                         self._reload_extensions()
-                        if isinstance(self.local, EmbeddedNode):
-                            local_terminals = self.local.app.terminals
                     else:
                         self._recovery_pending = True
                         self._agent_setup_cancel = Event()
@@ -1766,10 +1766,13 @@ class Gateway(SetupOnboarding):
                         self.approvals.set_paused(False)
             if enabled:
                 self.ssh_nodes.pause(demo=True)
-                if local_terminals is not None:
-                    local_terminals.close(permanent=False)
                 self.ephemeral.stop_quick_tunnel(demo=True)
         finally:
+            if enabled and local_terminals is not None:
+                try:
+                    local_terminals.close(permanent=False)
+                except AdapterError:
+                    logger.warning("Could not reclaim local terminal when entering demo mode")
             if enabled and not committed and cancelled_setup is not None and not (self._closing or self.closed.is_set()):
                 got = self._setup_lock.acquire(timeout=0.5)
                 try:

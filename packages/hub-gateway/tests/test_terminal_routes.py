@@ -254,3 +254,25 @@ class TerminalRouteTests(unittest.TestCase):
         self.call("DELETE", BASE + "/" + first["terminal_id"], 404)
         for _ in range(terminal.MAX_TERMINALS):
             self.call("POST", BASE, 201, CREATE)
+
+    def test_toggle_demo_retains_failed_terminal_and_closes_healthy_one(self):
+        from hyperade_adapter_base import AdapterError
+        self.app.extensions = None
+        stuck = self.call("POST", BASE, 201, CREATE)["terminal_id"]
+        healthy = self.call("POST", BASE, 201, CREATE)["terminal_id"]
+        stuck_session = self.app.terminals.get(stuck)
+        healthy_session = self.app.terminals.get(healthy)
+        err = OSError("busy")
+        with patch.object(stuck_session.backend, "close", side_effect=err), \
+                self.assertLogs("hyperade_hub_gateway.gateway", level="WARNING"):
+            self.hub.toggle_demo(True)
+        self.assertTrue(healthy_session.done.is_set())
+        self.assertFalse(stuck_session.reclaimed)
+        with self.assertRaises(AdapterError):
+            self.app.terminals.close(permanent=False)
+        self.hub.toggle_demo(False)
+        self.call("DELETE", BASE + "/" + healthy, 404)
+        self.assertIs(self.app.terminals.get(stuck), stuck_session)
+        for _ in range(terminal.MAX_TERMINALS - 1):
+            self.call("POST", BASE, 201, CREATE)
+        self.call("POST", BASE, 409, CREATE)
