@@ -360,7 +360,7 @@ class _Turn:
             tid = data.get("turn_id") or data.get("turnId")
             if (tid is not None and tid != receipt["turn_id"]
                     or "turn_seq" in data and (type(data["turn_seq"]) is not int or data["turn_seq"] != seq)
-                    or data.get("node_instance_id") is not None and data["node_instance_id"] != instance
+                    or "node_instance_id" in data and data["node_instance_id"] != instance
                     or not self.matches_scope(data)):
                 return False
             if tid or (instance and data.get("node_instance_id") == instance
@@ -502,11 +502,13 @@ class RoomRunner:
             raise AdapterError(502, "invalid_node_response", "Invalid Room node response")
         return value
 
-    def _request(self, seat, method, suffix, body=None, *, node=None, **query):
+    def _request(self, seat, method, suffix, body=None, *, node=None, before_send=None, **query):
         current, target = self._route(seat, method, suffix, **query)
         if node is not None and current is not node:
             raise rooms.StaleEpoch()
         data = encode_json(body) if body is not None else None
+        if before_send is not None:
+            before_send()  # Routing may have waited for an alias update. No lock spans the request.
         return self._result(current.request(method, target, {"Content-Type": JSON} if data else {}, data))
 
     def _tree(self, seat, *, node=None):
@@ -1676,10 +1678,21 @@ class RoomRunner:
         if turn.aliases.isdisjoint(ids):
             return False
         if event["type"] == "thread.updated":
+            if not valid_turn_evidence(payload):
+                return False  # A malformed rename cannot activate a deferred approval fence.
             for tid in ids:
                 turn.remember(tid)
             return False
         return turn.receipt["turn_id"] == (payload.get("turn_id") or payload.get("turnId"))
+
+    def renamed_prompt_ids(self, event, generation):
+        """Under hub.lock, apply late alias fences in the inbox transaction preceding observe()."""
+        for turn in self._running.values():
+            if (turn.generation == generation and turn.token and turn.receipt and turn.decisions
+                    and turn.alias_overflow and not turn.prompt_overflow):
+                self._matches(turn, event)
+                if turn.prompt_overflow:
+                    yield from turn.decisions.values()
 
     def observe(self, event, generation=None):
         """Called only for newly committed frames under hub.lock. Never block the node pump."""

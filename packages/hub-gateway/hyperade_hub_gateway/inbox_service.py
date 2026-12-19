@@ -1,6 +1,6 @@
 """Hub-side decision inbox filtering, ingestion, and two-phase settlement."""
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 import json
 import logging
 import sqlite3
@@ -151,17 +151,18 @@ def _task_run(db, key, generation):
 
 def valid_turn_evidence(payload, turn_count=None):
     """Validate optional wire fields before coalescing IDs or merging approval filters."""
-    epoch = payload.get("epoch")  # Inbox epoch is the task's turn count, not a room or seat epoch.
-    if epoch is not None and (type(epoch) is not int or turn_count and epoch != turn_count):
-        return False
-    tid, native = payload.get("turn_id"), payload.get("turnId")
-    for value in (tid, native, payload.get("node_instance_id")):
-        if value is not None and (not isinstance(value, str) or not value.strip()):
+    for key in ("epoch", "turn_seq", "turn_count", "room_epoch", "seat_epoch"):
+        if key in payload and type(payload[key]) is not int:
             return False
-    if tid is not None and native is not None and tid != native:
+    # Inbox epoch is the task's turn count, not a room or seat epoch.
+    if turn_count and payload.get("epoch", turn_count) != turn_count:
         return False
-    generation = payload.get("node_generation")
-    return generation is None or isinstance(generation, str)  # The local generation is "".
+    for key in ("turn_id", "turnId", "node_instance_id"):
+        if key in payload and (not isinstance(payload[key], str) or not payload[key].strip()):
+            return False
+    if "turn_id" in payload and "turnId" in payload and payload["turn_id"] != payload["turnId"]:
+        return False
+    return "node_generation" not in payload or isinstance(payload["node_generation"], str)  # Local: "".
 
 
 def _matches_run(run, payload):
@@ -196,6 +197,24 @@ def _upsert_adapter(db, key, epoch, req_id, payload, *, filtered=False):
     )
 
 
+def _redact_room_prompts(db, item_ids):
+    """Mask only this dispatch's pending rows; never replace their registered handlers."""
+    tools = rooms.ALWAYS_ASK_TOOLS
+    names = ",".join("?" for _ in tools)
+    return db.executemany(
+        f"""UPDATE decision_items SET filtered=1, summary='[redacted]', options_json='[]',
+                   title=CASE WHEN title IN ({names}) THEN title ELSE 'Filtered approval' END
+            WHERE id=? AND source='room' AND status='pending' AND filtered=0""",
+        ((*tools, item_id) for item_id in item_ids),
+    ).rowcount > 0
+
+
+def _blocked_when_filtered(decision, reason, answer, structured):
+    has_answer = answer is not None and answer != "" and answer != {}
+    return (decision in ("accept", "answer") or structured or has_answer
+            or bool(reason and inbox.contains_sensitive(reason, extra_redact=redact)))
+
+
 def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
     """Register after the ingestion transaction closes. Keep native IDs off the Room ledger."""
     kind, title, summary, options, _ = _extract_fields(payload)
@@ -209,6 +228,13 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
     filtered = filtered or turn.prompt_overflow or req_id in turn.filtered_prompts or blocked_prompt(payload)
 
     def forward(item, decision, reason, answer):
+        def check_filter():
+            with hub.lock:
+                if (turn.prompt_overflow or req_id in turn.filtered_prompts) and _blocked_when_filtered(
+                        decision, reason, answer, item.get("_structured_decision", False)):
+                    raise AdapterError(403, "filtered_decision_blocked", "Filtered Room decision")
+
+        check_filter()
         wire = _map_adapter_decision(item, decision, answer)
         terminal = _adapter_terminal(item, wire, decision)
         # The guard just reverified the receipt; the native thread may have been renamed since registration.
@@ -217,7 +243,7 @@ def _room_prompt(hub, turn, key, req_id, payload, *, filtered=False):
         # Do not recurse through task_request: the Room item already owns the claim.
         with hub.log.command((live_key, req_id)) as since:
             hub.room_runner._request(turn.seat, "POST", target, {"request_id": req_id, "decision": wire},
-                                     node=turn.node)
+                                     node=turn.node, before_send=check_filter)
 
             def project(db):
                 run = _task_run(db, live_key, turn.generation)
@@ -350,7 +376,8 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                                                      filtered or blocked_prompt(payload), payload,
                                                      db=db, run=run, require_identity=False)
                     return
-            if not _matches_run(run, payload):
+            matches = _matches_run(run, payload)
+            if not matches and kind != "thread.updated":
                 return
             epoch = _current_epoch(run, payload)
             if kind in _APPROVAL_EVENTS:
@@ -373,16 +400,22 @@ def observe_published(hub, event, node_generation, *, filtered=False):
                 if inbox.cancel_missing_adapter(db, *key, epoch, kind):
                     count = inbox.pending_count(db)
             else:
-                resolved = payload.get("resolved_approval_id")
+                # The new ID can have its own provisional task. Match the rename to the original Room turn.
+                if payload.get("initial_thread_id") and _redact_room_prompts(
+                        db, hub.room_runner.renamed_prompt_ids(event, node_generation)):
+                    count = inbox.pending_count(db)
+                resolved = payload.get("resolved_approval_id") if matches else None
                 if isinstance(resolved, str) and resolved:
-                    bound = hub.room_runner.decision_turn(key, node_generation, run, payload)
-                    if bound:
-                        cancelled_room = bound.cancel_prompts(db, [resolved], "resolved_upstream")
-                    if inbox.cancel_by_request(
-                        db, "adapter", node_id, adapter_id, thread_id, resolved,
-                        reason="resolved_upstream", epoch=epoch, include_resolving=False,
-                    ) or cancelled_room:
-                        count = inbox.pending_count(db)
+                    # A stale resolution on the same frame must not roll back the alias redaction.
+                    with suppress(rooms.StaleEpoch):
+                        bound = hub.room_runner.decision_turn(key, node_generation, run, payload)
+                        if bound:
+                            cancelled_room = bound.cancel_prompts(db, [resolved], "resolved_upstream")
+                        if inbox.cancel_by_request(
+                            db, "adapter", node_id, adapter_id, thread_id, resolved,
+                            reason="resolved_upstream", epoch=epoch, include_resolving=False,
+                        ) or cancelled_room:
+                            count = inbox.pending_count(db)
         discard_decision_handlers(hub, cancelled_room)
         if room_turn:
             _room_prompt(hub, room_turn, key, req_id, payload, filtered=filtered)
@@ -545,7 +578,7 @@ def _adapter_terminal(item, wire, decision):
     return "declined" if kind == "deny" or (isinstance(kind, str) and kind.startswith("reject")) else "accepted"
 
 
-def _release(hub, item, handler=None):
+def _release(hub, item, handler=None, *, redact_room=False):
     item_id = item["id"]
     try:
         # A new claimant must not pop the handler between rollback and restoration.
@@ -555,6 +588,8 @@ def _release(hub, item, handler=None):
                 return False
             with hub.store.transaction() as db:
                 released = inbox.release_claim(db, item_id)
+                if released and redact_room:
+                    _redact_room_prompts(db, (item_id,))
             if released and handler is not None:
                 hub._decision_handlers[item_id] = handler
             return released
@@ -579,8 +614,11 @@ def _finish(hub, item_id, status, reason):
 
 
 def _dispatch_error(hub, item, status, code, reason, handler=None):
-    if status in (400, 403, 409, 422) and _release(hub, item, handler):
+    blocked = item["source"] == "room" and code == "filtered_decision_blocked"
+    if status in (400, 403, 409, 422) and _release(hub, item, handler, redact_room=blocked):
         state = "pending"
+        if blocked:
+            broadcast_inbox_updated(hub)
     elif status == 404 and item["source"] == "adapter":
         state = _finish(hub, item["id"], "cancelled", "approval_not_found")
     else:
@@ -815,11 +853,9 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                         return reply({"error": "invalid_request"}, 400)
                     if decision == "cancel" and not owner_on_loopback:
                         return reply({"error": "local_approvals_only"}, 403)
-                if existing["filtered"]:
-                    has_answer = answer is not None and answer != "" and answer != {}
-                    if (decision in ("accept", "answer") or isinstance(raw_decision, dict) or has_answer
-                            or (reason and inbox.contains_sensitive(reason, extra_redact=redact))):
-                        return reply({"error": "filtered_decision_blocked"}, 403)
+                if existing["filtered"] and _blocked_when_filtered(
+                        decision, reason, answer, isinstance(raw_decision, dict)):
+                    return reply({"error": "filtered_decision_blocked"}, 403)
                 if existing["source"] == "adapter":
                     if raw_decision is None:
                         wire_decision = _map_adapter_decision(existing, decision, answer)
@@ -839,6 +875,8 @@ def resolve_decision(hub, item_id, decision, *, reason="", answer=None, expected
                     raw_body=raw_body, node=node, target=target, headers=headers,
                     allow_legacy_response=allow_legacy_response,
                 )
+            if item["source"] == "room" and isinstance(raw_decision, dict):
+                item["_structured_decision"] = True  # Preserve only the wire shape across the handler guard.
             return _settle_local_source(hub, item, decision, terminal, reason, answer,
                                         owner_on_loopback=owner_on_loopback)
         except Exception as exc:
