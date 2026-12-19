@@ -1046,6 +1046,24 @@ class NodeAgentTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "health boom"):
             app2._attach("codex", bad)
 
+    def test_legacy_adapter_approval_passthrough_rejects_bound_or_secret_details(self):
+        from hyperade_node_agent.app import _check_approval
+        for detail in (
+            {"id": "t1", "messages": [], "turn_id": "turn-1"},
+            {"id": "t1", "messages": [], "turn_seq": 2},
+            {"id": "t1", "messages": [], "questions": [{"id": "q1", "question": "token", "isSecret": True}]},
+            {"id": "t1", "messages": [], "tool_call": {"toolCallId": "x"}},
+            {"id": "t1", "messages": [], "nested": {"isSecret": True}},
+        ):
+            stub = Mock()
+            stub.get_thread.return_value = detail
+            with self.subTest(detail=detail), self.assertRaises(AdapterError) as exc:
+                _check_approval(stub, "t1", "r1")
+            self.assertEqual((exc.exception.status, exc.exception.code), (403, "filtered_decision_blocked"))
+        bare = Mock()
+        bare.get_thread.return_value = {"id": "t1", "messages": []}
+        _check_approval(bare, "t1", "r1")
+
 
 if __name__ == "__main__":
     unittest.main()

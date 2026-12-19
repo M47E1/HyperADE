@@ -8,7 +8,7 @@ from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
-from hyperade_adapter_codex.approvals import blocked_prompt, has_prompt_content
+from hyperade_adapter_codex.approvals import blocked_prompt, has_prompt_content, has_secret
 from hyperade_protocol import decode_json, encode_json
 from hyperade_state_store import inbox, rooms, tasks
 
@@ -631,8 +631,14 @@ def resolve_approve_route(hub, node_id, node, target, headers, body, request, *,
         row, _ = lookup(detail)
         if row is None and ("pending_approvals" in detail or detail.get("id", key[2]) != key[2]):
             return reply({"error": "not_found"}, 404)
+        # NodeApp.get_thread always adds envelope turn_seq/node_instance_id; NodeApp._check_approval
+        # inspects raw adapter.get_thread() for adapter-level turn_seq without blocking legacy stubs.
+        meta = {k: v for k, v in detail.items() if k != "messages"}
+        bound_turn = bool(detail.get("turn_id") or detail.get("turnId"))
+        native_or_flag = any(detail.get(k) for k in (
+            "filtered", "truncated", "has_secret", "questions", "method", "command", "tool_call", "options"))
         if (row is None and raw_decision not in ("decline", "cancel")
-                and _native_prompt(detail) and blocked_prompt(detail)):
+                and (bound_turn or has_secret(meta) or native_or_flag or (_native_prompt(detail) and blocked_prompt(detail)))):
             return reply({"error": "filtered_decision_blocked"}, 403)
     if row is None:
         if isinstance(raw_decision, dict) and "optionId" in raw_decision:

@@ -67,9 +67,17 @@ def has_prompt_content(payload):
             and (method != "item/tool/requestUserInput" or _text(q.get("id"))) for q in questions
         )
     fields = ("summary", "message", "reason", "text", "body", "title", "grantRoot")
-    return (_text(command) or any(_text(payload.get(k)) for k in fields)
-            or (isinstance(payload.get("tool_call"), dict) and bool(payload["tool_call"]))
-            or (isinstance(payload.get("options"), list) and any(payload["options"])))
+    if method == "item/fileChange/requestApproval":
+        return any(_text(payload.get(k)) for k in ("reason", "grantRoot", "summary", "message"))
+    tool_call = payload.get("tool_call")
+    has_tool = isinstance(tool_call, dict) and any(
+        _text(tool_call.get(k)) for k in ("title", "command", "summary", "description", "message", "reason", "path")
+    )
+    options = payload.get("options")
+    has_option = isinstance(options, list) and any(
+        isinstance(opt, dict) and any(_text(opt.get(k)) for k in ("name", "label", "title", "kind")) for opt in options
+    )
+    return _text(command) or any(_text(payload.get(k)) for k in fields) or has_tool or has_option
 
 
 def blocked_prompt(payload):

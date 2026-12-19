@@ -65,7 +65,7 @@ def _checkpoint_id(key):
 
 
 def _check_approval(adapter, thread_id, request_id):
-    from hyperade_adapter_codex.approvals import require_reviewable
+    from hyperade_adapter_codex.approvals import has_secret, require_reviewable
 
     # Consult the adapter, never the caller or a size-limited HTTP projection.
     if hasattr(type(adapter), "get_pending_approval"):
@@ -73,7 +73,12 @@ def _check_approval(adapter, thread_id, request_id):
     detail = adapter.get_thread(thread_id)
     if not isinstance(detail, dict) or detail.get("id", thread_id) != thread_id:
         raise AdapterError(404, "not_found", "Unknown approval thread")
-    if "pending_approvals" not in detail and not any(detail.get(k) for k in ("filtered", "truncated", "has_secret")):
+    meta = {k: v for k, v in detail.items() if k != "messages"}
+    bound_turn = bool(detail.get("turn_id") or detail.get("turnId")
+                      or (type(detail.get("turn_seq")) is int and detail["turn_seq"] > 0))
+    native_or_flag = any(detail.get(k) for k in (
+        "filtered", "truncated", "has_secret", "questions", "method", "command", "tool_call", "options"))
+    if "pending_approvals" not in detail and not bound_turn and not native_or_flag and not has_secret(meta):
         return  # Legacy adapters without a pending-list contract own the lookup.
     pending = detail.get("pending_approvals")
     if not isinstance(pending, list):

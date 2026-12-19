@@ -533,3 +533,26 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         adapter.start_turn(TurnRequest("refresh"))
         adapter.list_threads(limit=1)
         self.assertEqual(sum(m.get("method") == "thread/list" for m in self.fake.received), 3)
+
+    def test_identifier_only_file_change_and_option_prompts_are_blocked(self):
+        from hyperade_adapter_codex.approvals import has_prompt_content, require_reviewable
+        for prompt in (
+            {"method": "item/fileChange/requestApproval", "itemId": "i", "tool_call": {"toolCallId": "i"}},
+            {"method": "item/fileChange/requestApproval", "options": [{"optionId": "a", "name": "Allow"}]},
+            {"tool_call": {"toolCallId": "i"}},
+            {"options": [{"optionId": "x"}]},
+            {"options": [{"optionId": "x", "name": "   "}]},
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(has_prompt_content(prompt))
+                with self.assertRaises(AdapterError) as exc:
+                    require_reviewable(prompt)
+                self.assertEqual((exc.exception.status, exc.exception.code), (403, "filtered_decision_blocked"))
+        for ok in (
+            {"method": "item/fileChange/requestApproval", "reason": "Update config"},
+            {"method": "item/fileChange/requestApproval", "grantRoot": "/repo"},
+            {"options": [{"optionId": "a", "kind": "allow_once"}]},
+            {"tool_call": {"toolCallId": "i", "title": "Write report.md"}},
+        ):
+            with self.subTest(ok=ok):
+                self.assertTrue(has_prompt_content(ok))
