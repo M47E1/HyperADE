@@ -1,11 +1,12 @@
 """Owner HTTP policy, signed admission, lifecycle and isolated dispatch."""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 import hmac
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Barrier, Event
@@ -14,13 +15,15 @@ import unittest
 from unittest.mock import Mock, patch
 
 import hyperade_git_ops as git_ops
+from hyperade_adapter_base import AdapterError
 from hyperade_artifact_sandbox.policy import sensitive_segment
 from hyperade_git_diff.policy import is_sensitive_path
+from hyperade_hub_gateway import automations
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode
 from hyperade_hub_gateway.remote import reply
 from hyperade_hub_gateway.server import GatewayServer, Handler
-from hyperade_loopback_auth.fs import read_private
+from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_node_agent import NodeApp
 from hyperade_ops_dx.memory_files import load_workspace_memory
 from hyperade_state_store import StateStore, db as store_db, rooms
@@ -137,6 +140,22 @@ class AutomationTests(unittest.TestCase):
     def tick(self):
         self.hub.automations.tick(self.hub.mode_epoch())
 
+    @contextmanager
+    def reject_commit(self):
+        # Fail SQLite's COMMIT itself, after the DML and any pending file write.
+        def deny(action, arg, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with self.hub.store.transaction() as db:
+            db.set_authorizer(deny)
+        try:
+            yield
+        finally:
+            with self.hub.store.transaction() as db:
+                db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)  # Also works on Python 3.10.
+
     def test_secret_lifecycle_defaults_and_delete(self):
         path = self.root / ".hyperade-private" / "automations-secrets.json"
 
@@ -175,6 +194,77 @@ class AutomationTests(unittest.TestCase):
         self.hook(status=403)
         self.api("GET", ITEM + "/runs", status=404)
         self.api("DELETE", ITEM, status=404)
+
+    def test_secret_commit_failure_restores_update_and_delete(self):
+        created = self.create()
+        path = self.hub.automations.path
+        for method, body in (("POST", {"secret": KEY + "-new", "enabled": False}), ("DELETE", None)):
+            with self.subTest(method=method), self.reject_commit(), \
+                    patch.object(automations, "write_private", wraps=write_private) as save:
+                self.api(method, ITEM, body, status=503)
+                pending = json.loads(save.call_args_list[0].args[1])["pending"][AUTO]
+                self.assertEqual(pending["prev"], KEY)
+                self.assertEqual(pending["deleted"], method == "DELETE")
+                self.assertEqual(json.loads(read_private(path, max_bytes=4096)), {AUTO: KEY})
+            self.assertEqual(self.api("GET", ROOT)["automations"], [created])
+        self.hook(custom(self.now, key=KEY + "-new"), status=401)
+        self.hook()
+        self.finished()
+
+    def test_pending_secret_reconciles_after_restart_and_fails_closed(self):
+        def interrupt_cleanup(path, raw):
+            if "pending" not in json.loads(raw):
+                raise OSError("interrupted cleanup")
+            write_private(path, raw)
+
+        def saved():
+            return json.loads(read_private(self.hub.automations.path, max_bytes=4096))
+
+        created = self.create()
+        rotated = KEY + "-rotated"
+        with patch.object(automations, "write_private", side_effect=interrupt_cleanup):
+            changed = self.api("POST", ITEM, {"secret": rotated})
+            self.assertGreater(changed["updated_at"], created["updated_at"])
+            self.assertEqual(saved()["pending"][AUTO]["expected_updated_at"], changed["updated_at"])
+            self.hook(custom(self.now, key=rotated), status=403)
+            self.assertEqual(self.count(), 0)
+        self.start()
+        self.hook(status=401)
+        self.assertEqual(saved(), {AUTO: rotated})
+
+        for method, body in (("POST", {"secret": KEY}), ("DELETE", None)):
+            with self.reject_commit(), patch.object(automations, "write_private", side_effect=interrupt_cleanup):
+                self.api(method, ITEM, body, status=503)
+            self.assertEqual(saved()["pending"][AUTO]["prev"], rotated)
+            self.start()
+            self.hook(status=401)
+            self.assertEqual(saved(), {AUTO: rotated})
+        self.hook(custom(self.now, key=rotated))
+        self.finished()
+        with patch.object(automations, "write_private", side_effect=interrupt_cleanup):
+            self.api("DELETE", ITEM)
+        self.assertTrue(saved()["pending"][AUTO]["deleted"])
+        self.start()
+        self.assertEqual(self.api("GET", ROOT)["automations"], [])
+        self.assertEqual(saved(), {})
+
+    def test_running_map_changes_only_after_commit(self):
+        service = self.hub.automations
+        service.stop()
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None)
+        self.now += 60
+        with self.reject_commit(), self.assertRaises(sqlite3.Error):
+            service._reserve(AUTO, None, b"", False)
+        self.assertEqual(service._running, {})
+        self.assertEqual(self.runs(), [])
+        run, _, _ = service._reserve(AUTO, None, b"", False)
+        with self.reject_commit(), self.assertRaises(sqlite3.Error):
+            service._finish(run, "ok")
+        self.assertIs(service._running[run.run_id], run)
+        self.assertEqual(self.runs()[0]["status"], "running")
+        service._finish(run, "ok")
+        self.assertEqual(service._running, {})
+        self.finished()
 
     def test_validate_before_enable_or_rotate(self):
         for patch_data in (
@@ -321,6 +411,36 @@ class AutomationTests(unittest.TestCase):
         self.assertNotIn(KEY, text)
         self.assertLess(len(text.encode()), 2200)
 
+    def test_oversized_webhook_closes_before_verification_and_bounds_drain(self):
+        self.create(secret=None)
+        deny = Handler._deny
+        closed = []
+
+        def observe(handler, status, code):
+            closed.append((handler.close_connection, handler._body_read))
+            return deny(handler, status, code)
+
+        with patch.object(Handler, "_deny", observe), patch.object(automations, "_verify") as verify, \
+                patch.object(self.hub.automations, "submit") as submit:
+            for size in (512 << 10, (512 << 10) + 1):
+                body = b"x" * size
+                result = self.hook(custom(self.now, body=body), body=body, status=413)
+                self.assertEqual(result["error"], "payload_too_large")
+            self.assertEqual(closed, [(True, True), (True, True)])
+            verify.assert_not_called()
+            submit.assert_not_called()
+        self.assertEqual((self.count(), self.count("automation_runs")), (0, 0))
+        handler = Mock(close_connection=False)
+        handler.rfile.read1.side_effect = lambda size: b"x" * size
+        with patch.object(automations, "monotonic", side_effect=[0, 0.25, 0.75, 1.0]):
+            automations._drain_overflow(handler, 512 << 10)
+        self.assertTrue(handler.close_connection)
+        self.assertEqual([c.args[0] for c in handler.rfile.read1.call_args_list], [16384, 16384])
+        self.assertEqual([c.args[0] for c in handler.connection.settimeout.call_args_list], [0.75, 0.25])
+        handler.rfile.read1.reset_mock()
+        automations._drain_overflow(handler, 2 << 20)
+        self.assertEqual([c.args[0] for c in handler.rfile.read1.call_args_list], [16384] * 32)
+
     def test_concurrent_replay_has_one_winner(self):
         self.create(cooldown_s=60)
         barrier = Barrier(8)
@@ -423,6 +543,95 @@ class AutomationTests(unittest.TestCase):
         self.assertTrue(stop.is_set())
         self.assertEqual(self.finished("failed")["summary"], "hub_restarted")
 
+    def test_remote_thread_rejected_on_create_update_and_legacy_dispatch(self):
+        self.hub.automations.stop()
+        target = dict(node_id="remote", workspace_id="original", adapter_id="codex")
+        expected = "remote_thread_automation_unsupported"
+        with patch.object(self.hub, "route_node") as route, patch.object(self.hub, "task_request") as send:
+            error = self.api("POST", ROOT, RULE | dict(target_kind="thread", target=target), status=400)
+            self.assertEqual(error["error"], expected)
+            self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None,
+                        target_kind="thread", target=target | {"node_id": self.hub.local_id})
+            error = self.api("POST", ITEM, {"target": target | {"inject_memory": True}}, status=400)
+            self.assertEqual(error["error"], expected)
+            with self.hub.store.transaction() as db:
+                db.execute("UPDATE automations SET target_json=? WHERE id=?", (json.dumps(target), AUTO))
+            self.now += 60
+            with self.assertRaises(AdapterError) as refused:
+                self.hub.automations.submit(AUTO, self.hub.mode_epoch())
+            self.assertEqual((refused.exception.status, refused.exception.code), (400, expected))
+            self.assertIn(expected, self.finished("failed")["summary"])
+            route.assert_not_called()
+            send.assert_not_called()
+
+    def test_existing_thread_rejected_before_worktree_even_if_workspace_changes(self):
+        self.hub.automations.stop()
+        repo = self.root / "workspace"
+        repo.mkdir()
+        target = dict(workspace_id="original", adapter_id="codex", thread_id="existing")
+        expected = "thread_id_incompatible_with_worktree"
+        with (patch.object(self.hub.local, "workspace_path", create=True, return_value=repo),
+              patch.object(automations, "is_plain_local", side_effect=lambda path: path == repo),
+              patch.object(self.hub.local, "app", create=True) as app, patch.object(self.hub, "task_request") as send):
+            self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None,
+                        target_kind="thread", target=target)
+            (repo / ".git").mkdir()
+            error = self.api("POST", ROOT, RULE | dict(id="other", target_kind="thread", target=target), status=400)
+            self.assertEqual(error["error"], expected)
+            self.assertEqual(self.api("POST", ITEM, {"target": target}, status=400)["error"], expected)
+            self.now += 60
+            self.tick()
+            self.assertIn(expected, self.finished("failed")["summary"])
+            app.worktrees.assert_not_called()
+            send.assert_not_called()
+
+    def test_demo_pause_keeps_live_receipt_until_completion(self):
+        service = self.hub.automations
+        service.stop()
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None,
+                    target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        with patch.object(self.hub.local, "request", return_value=reply({"thread_id": "existing", "turn_id": "one"})):
+            self.now += 60
+            self.tick()
+            run_id = self.runs()[0]["run_id"]
+            binding = self.wait_for(lambda: service._running[run_id].task)
+        with patch.object(service, "reconcile_stale_runs", wraps=service.reconcile_stale_runs) as recover:
+            self.hub.toggle_demo(True)
+            self.assertTrue(service.stop_event.is_set())
+            self.hub.toggle_demo(False)
+            recover.assert_not_called()
+        self.assertIs(service._running[run_id].task, binding)
+        self.assertEqual(self.runs()[0]["status"], "running")
+        self.hub._publish(dict(node_id="local", adapter_id="codex", thread_id="existing",
+                               type="turn.completed", payload={"turn_id": "one"}), demo=False)
+        self.tick()
+        self.assertEqual(self.finished()["run_id"], run_id)
+
+    def test_completed_turn_survives_new_turn_before_tick_with_or_without_id(self):
+        service = self.hub.automations
+        service.stop()
+        self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None,
+                    target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        scope = dict(node_id="local", adapter_id="codex", thread_id="existing")
+        for i, tag in enumerate(({"turn_id": "one"}, {})):
+            with self.subTest(tag=tag), patch.object(self.hub.local, "request", side_effect=[
+                    reply(dict(thread_id="existing", **tag)), reply(dict(thread_id="existing", turn_id=f"next-{i}"))]):
+                # Neither old events nor another thread's matching turn ID is evidence.
+                self.hub._publish(dict(scope, type="turn.failed", payload=tag), demo=False)
+                self.now += 60
+                self.tick()
+                run_id = self.runs()[0]["run_id"]
+                self.wait_for(lambda: service._running[run_id].task)
+                self.hub._publish(dict(scope, thread_id="other", type="turn.failed", payload=tag), demo=False)
+                self.hub._publish(dict(scope, type="turn.completed", payload=tag), demo=False)
+                body = json.dumps(dict(thread_id="existing", prompt="next", request_id=f"manual-{i}")).encode()
+                self.hub.task_request("local", self.hub.local, "/node/v1/agents/codex/turns", {}, body)
+                with self.hub.store.transaction() as db:
+                    task = db.execute("SELECT turn_count,state FROM tasks WHERE thread_id='existing'").fetchone()
+                    self.assertEqual(tuple(task), (2 * (i + 1), "RUNNING"))
+                self.tick()
+                self.assertEqual(self.finished()["run_id"], run_id)
+
     def test_interval_existing_thread_tracks_exact_turn_and_timeout(self):
         self.create(trigger_kind="interval", interval_s=60, webhook_mode=None, secret=None, timeout_s=10,
                     target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
@@ -506,6 +715,10 @@ class AutomationTests(unittest.TestCase):
         with (patch.object(git_ops, "push") as push, patch.object(git_ops, "merge") as merge,
               patch.object(git_ops, "snapshot_tree", return_value=None),
               patch.object(git_ops, "create_worktree", wraps=git_ops.create_worktree) as create):
+            adapter.get_thread.return_value["workspace_id"] = str(repo)
+            error = self.api("POST", ITEM, {"target": {"thread_id": "rev", "adapter_id": "codex"}}, status=400)
+            self.assertEqual(error["error"], "thread_id_incompatible_with_worktree")
+            create.assert_not_called()
             for i, event in enumerate(("turn.completed", "turn.failed"), 1):
                 result = self.hook(custom(self.now, nonce=NONCE + str(i)))
                 self.wait_for(lambda: len(adapter._captured) == i or self.runs()[0]["status"] == "failed", timeout=25)

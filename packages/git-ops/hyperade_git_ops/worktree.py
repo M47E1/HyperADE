@@ -14,7 +14,8 @@ from .runner import AGENT_DIRS, PROTECTED_PATH, Git, GitOpError
 _TASK = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 _PREFIX = "hyperade/"
 _COPY_LIMIT = 16 << 20
-_PRIVATE = {".git", ".ssh", ".gitconfig", "secrets.json", *AGENT_DIRS}
+_PRIVATE = {".git", ".ssh", ".gitconfig", "secrets.json", ".hyperade-private",
+            "automations-secrets.json", "stt.json", *AGENT_DIRS}
 _IDENTITY = ("auth.json", ".credentials.json", "credentials.json", "oauth_creds.json",
              *(name + ".json" for name in AGENT_DIRS))
 

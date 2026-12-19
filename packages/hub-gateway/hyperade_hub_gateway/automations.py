@@ -1,12 +1,15 @@
 """Owner-managed automations. Signed input can trigger a rule, never select its target."""
 
+from contextlib import suppress
 from dataclasses import dataclass
 import hmac
+import json
+import math
 import re
 import secrets
 import sqlite3
-from threading import Event, Thread
-from time import time
+from threading import Event, Lock, Thread
+from time import monotonic, time
 from urllib.parse import quote
 
 from hyperade_adapter_base import AdapterError
@@ -50,6 +53,18 @@ def _integer(value, low, high=2**63 - 1):
     return type(value) is int and low <= value <= high
 
 
+class _InvalidThreadTarget(AdapterError):
+    """Only these local validation codes may appear in a run summary."""
+
+    def __init__(self, code):
+        super().__init__(400, code, code)
+
+
+def _require_local(target, local_id):
+    if target.get("node_id") != local_id:
+        raise _InvalidThreadTarget("remote_thread_automation_unsupported")
+
+
 def _validate(rule, local_id):
     if (not isinstance(rule.get("name"), str) or not rule["name"].strip()
             or len(rule["name"]) > 200 or _CONTROL.search(rule["name"])
@@ -77,11 +92,11 @@ def _validate(rule, local_id):
             raise ValueError("Invalid room target")
     elif rule.get("target_kind") == "thread":
         validate_node_id(target.setdefault("node_id", local_id))
+        _require_local(target, local_id)
         validate_adapter_id(target.get("adapter_id"))
         if (target.keys() - {"node_id", "adapter_id", "workspace_id", "thread_id", "model", "effort", "inject_memory"}
                 or not (target.get("thread_id") or target.get("workspace_id"))
-                or type(target.get("inject_memory", False)) is not bool
-                or target.get("inject_memory") and target["node_id"] != local_id):
+                or type(target.get("inject_memory", False)) is not bool):
             raise ValueError("Invalid thread target")
         for key in ("workspace_id", "thread_id", "model", "effort"):
             value = target.get(key)
@@ -90,6 +105,7 @@ def _validate(rule, local_id):
     else:
         raise ValueError("Invalid target kind")
     rule["target_json"] = encode_json(target).decode()
+    return target
 
 
 def _public(row, keys):
@@ -135,12 +151,21 @@ def _render(rule, body, key):
     return _PLACEHOLDER.sub(lambda match: values[match[1]], rule["prompt_template"])
 
 
+@dataclass(frozen=True)
+class _Turn:
+    task_id: int
+    turn_count: int
+    thread_id: str
+    turn_id: str | None
+    start_seq: int
+
+
 @dataclass
 class _Run:
     run_id: str
     worktree_task_id: str
     deadline: float
-    task: tuple | None = None
+    task: _Turn | None = None
 
 
 class Automations:
@@ -156,9 +181,10 @@ class Automations:
         self.room_dispatch = room_dispatch
         self.path = hub.data / ".hyperade-private" / "automations-secrets.json"
         self.stop_event = Event()
-        self._running = {}  # Only accessed under StateStore.transaction(), never holds input or secrets.
+        self._lock = Lock()  # Hold across SQLite commit and file/map finalization, never across dispatch.
+        self._running = {}
 
-    def _secrets(self):
+    def _secrets(self, db):
         try:
             self.path.parent.lstat()
             with private_directory(self.path.parent):
@@ -166,8 +192,32 @@ class Automations:
         except FileNotFoundError:
             return {}
         keys = decode_json(raw, max_bytes=_SECRET_LIMIT)
+        pending = {}
+        # The normal format is still {id: secret} (including IDs "keys" and "pending").
+        if isinstance(keys, dict) and isinstance(keys.get("keys"), dict):
+            keys, pending = keys["keys"], keys.get("pending")
+            if not isinstance(pending, dict):
+                raise ValueError("Invalid pending secrets")
         if not isinstance(keys, dict) or any(not re.fullmatch(_ID, k) or not _valid_secret(v) for k, v in keys.items()):
             raise ValueError("Invalid automation secrets")
+        for auto_id, entry in pending.items():
+            if (not re.fullmatch(_ID, auto_id) or not isinstance(entry, dict)
+                    or entry.keys() != {"prev", "expected_updated_at", "deleted"}):
+                raise ValueError("Invalid pending secret")
+            prev, expected, deleted = entry["prev"], entry["expected_updated_at"], entry["deleted"]
+            if (prev is not None and not _valid_secret(prev) or type(deleted) is not bool
+                    or deleted and (expected is not None or auto_id in keys)
+                    or not deleted and type(expected) not in (int, float)):
+                raise ValueError("Invalid secret revision")
+            row = db.execute("SELECT updated_at FROM automations WHERE id=?", (auto_id,)).fetchone()
+            committed = row is None if deleted else row is not None and row[0] == expected
+            if not committed:
+                if prev is None:
+                    keys.pop(auto_id, None)
+                else:
+                    keys[auto_id] = prev
+        if pending:
+            self._save(keys)  # No verification against an unresolved journal.
         return keys
 
     def _save(self, keys):
@@ -182,7 +232,7 @@ class Automations:
         item = ITEM.fullmatch(path)
         if query and not runs:
             raise ValueError("Unexpected query")
-        with self.hub.store.transaction() as db:
+        with self._lock, self.hub.store.transaction() as db:
             if method == "GET" and runs:
                 args = extension_query(query)
                 limit, offset = args.get("limit", "50"), args.get("offset", "0")
@@ -196,14 +246,12 @@ class Automations:
                                   (runs[1], int(limit), int(offset)))
                 return reply({"runs": [dict(row) for row in rows]})
             if method == "GET" and path == ROOT:
-                keys = self._secrets()
+                keys = self._secrets(db)
                 rows = db.execute("SELECT * FROM automations ORDER BY created_at DESC, id")
                 return reply({"automations": [_public(row, keys) for row in rows]})
             if not (method == "POST" and (item or path == ROOT) or method == "DELETE" and item):
                 raise _error(405, "method_not_allowed")
 
-            # Serialize secret rotation/deletion with webhook verification and admission.
-            db.execute("BEGIN IMMEDIATE")
             auto_id = item[1] if item else patch.pop("id", secrets.token_hex(12))
             if not isinstance(auto_id, str) or not re.fullmatch(_ID, auto_id):
                 raise ValueError("Invalid automation ID")
@@ -212,40 +260,74 @@ class Automations:
                 raise _error(404, "not_found")
             if not item and old:
                 raise _error(409, "automation_exists")
-            if method == "DELETE":
-                keys = self._secrets()
-                db.execute("DELETE FROM automations WHERE id=?", (auto_id,))
-                if keys.pop(auto_id, None) is not None:
-                    self._save(keys)
-                return reply({"ok": True})
+        if method == "DELETE":
+            self._change(auto_id, old, None, None)
+            return reply({"ok": True})
 
-            supplied = patch.pop("secret", "")
-            if supplied not in (None, "") and not _valid_secret(supplied):
-                raise ValueError("Invalid webhook secret")
-            if "target" in patch and "target_json" not in patch:
-                patch["target_json"] = patch.pop("target")
-            if patch.keys() - set(_FIELDS):
-                raise ValueError("Unexpected automation fields")
-            now = self.clock()
-            rule = dict(old) if old else dict(_DEFAULTS, id=auto_id, created_at=now, last_triggered_at=None)
-            rule.update(patch, updated_at=now)
-            _validate(rule, self.hub.local_id)
-            keys = self._secrets()
-            if old:
-                assignments = ", ".join(f"{k}=:{k}" for k in _FIELDS)
-                db.execute(f"UPDATE automations SET {assignments}, updated_at=:updated_at WHERE id=:id", rule)
-            else:
-                columns = ("id", *_FIELDS, "created_at", "updated_at")
-                db.execute(f"INSERT INTO automations ({','.join(columns)}) VALUES (:{',:'.join(columns)})", rule)
-            if supplied is None or not old and supplied == "":
-                if keys.pop(auto_id, None) is not None:
+        supplied = patch.pop("secret", "")
+        if supplied not in (None, "") and not _valid_secret(supplied):
+            raise ValueError("Invalid webhook secret")
+        if "target" in patch and "target_json" not in patch:
+            patch["target_json"] = patch.pop("target")
+        if patch.keys() - set(_FIELDS):
+            raise ValueError("Unexpected automation fields")
+        now = self.clock()
+        rule = dict(old) if old else dict(_DEFAULTS, id=auto_id, created_at=now, last_triggered_at=None)
+        # A pending revision must differ from its predecessor even with a frozen/backwards clock.
+        rule.update(patch, updated_at=max(now, math.nextafter(old["updated_at"], math.inf)) if old else now)
+        target = _validate(rule, self.hub.local_id)
+        if rule["target_kind"] == "thread" and target.get("thread_id"):
+            self._thread_target(target)  # May read the Node and project a thread; no store lock here.
+        keys = self._change(auto_id, old, rule, supplied)
+        return reply(_public(rule, keys), 200 if old else 201)
+
+    def _change(self, auto_id, old, rule, supplied):
+        with self._lock:
+            staged = False
+            try:
+                with self.hub.store.transaction() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
+                    if current != old:
+                        raise _error(409, "automation_changed" if old else "automation_exists")
+                    before = self._secrets(db)
+                    keys = before.copy()
+                    if supplied is None or not old and supplied == "":
+                        keys.pop(auto_id, None)
+                    elif supplied != "":
+                        keys[auto_id] = supplied
+                    if keys != before:
+                        entry = dict(prev=before.get(auto_id), deleted=rule is None,
+                                     expected_updated_at=rule["updated_at"] if rule else None)
+                        self._save({"keys": keys, "pending": {auto_id: entry}})
+                        staged = True
+                    if rule is None:
+                        db.execute("DELETE FROM automations WHERE id=?", (auto_id,))
+                    elif old:
+                        assignments = ", ".join(f"{k}=:{k}" for k in _FIELDS)
+                        db.execute(f"UPDATE automations SET {assignments}, updated_at=:updated_at WHERE id=:id", rule)
+                    else:
+                        columns = ("id", *_FIELDS, "created_at", "updated_at")
+                        db.execute(f"INSERT INTO automations ({','.join(columns)}) VALUES (:{',:'.join(columns)})", rule)
+            except BaseException:
+                if staged:
+                    self._save(before)
+                raise
+            if staged:
+                # Already committed. On an interrupted cleanup the next reader consults SQLite.
+                with suppress(OSError, ValueError):
                     self._save(keys)
-            elif supplied != "":
-                keys[auto_id] = supplied
-                self._save(keys)
-            return reply(_public(rule, keys), 200 if old else 201)
+            return keys
 
     def _reserve(self, auto_id, headers, body, tunnel):
+        with self._lock:
+            admitted = self._admit(auto_id, headers, body, tunnel)
+            if admitted:
+                run = admitted[0]
+                self._running[run.run_id] = run
+            return admitted
+
+    def _admit(self, auto_id, headers, body, tunnel):
         with self.hub.store.transaction() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT * FROM automations WHERE id=?", (auto_id,)).fetchone()
@@ -256,8 +338,8 @@ class Automations:
                         or tunnel and row["allow_tunnel"] != 1):
                     raise _error(403, "forbidden")
                 try:
-                    key = self._secrets().get(auto_id)
-                except (OSError, ValueError):
+                    key = self._secrets(db).get(auto_id)
+                except (OSError, ValueError, sqlite3.Error):
                     raise _error(403, "forbidden") from None
                 if not key:
                     raise _error(403, "forbidden")
@@ -298,7 +380,6 @@ class Automations:
             db.execute("UPDATE automations SET last_triggered_at=? WHERE id=?", (now, auto_id))
             db.execute("""INSERT INTO automation_runs(run_id,auto_id,worktree_task_id,dedupe_key,started_at)
                           VALUES (?,?,?,?,?)""", (run_id, auto_id, run.worktree_task_id, nonce, now))
-            self._running[run_id] = run
         return run, row, key
 
     def submit(self, auto_id, epoch, *, headers=None, body=b"", tunnel=False):
@@ -313,10 +394,15 @@ class Automations:
                 self._finish(run, "failed", "room_runner_unavailable")
                 raise _error(501, "room_runner_unavailable")
             try:
-                prompt = _render(rule, body, key)
                 target = decode_json(rule["target_json"])
+                if not room:
+                    _require_local(target, self.hub.local_id)  # Reject legacy remote rules before acknowledging.
+                prompt = _render(rule, body, key)
                 Thread(target=self._execute, args=(run, epoch, target, prompt, dispatch),
                        name="hyperade-automation-run", daemon=True).start()
+            except _InvalidThreadTarget as exc:
+                self._finish(run, "failed", exc.code)
+                raise
             except Exception:
                 self._finish(run, "failed")
                 raise _error(503, "dispatch_failed") from None
@@ -333,49 +419,59 @@ class Automations:
                               (run.run_id,)).fetchone():
                 raise _error(409, "run_cancelled")
 
-    def _thread(self, run, epoch, target, prompt):
+    def _thread_target(self, target):
         hub = self.hub
+        _require_local(target, hub.local_id)
         node_id, adapter = target["node_id"], target["adapter_id"]
         base = f"/api/nodes/{node_id}/agents/{adapter}"
         node, path = hub.route_node("POST", base + "/turns", "")
         if node is None:
             raise _error(404, "target_unavailable")
+        workspace = target.get("workspace_id")
+        if not workspace and isinstance(node, EmbeddedNode):
+            detail_path = path.removesuffix("/turns") + "/threads/" + quote(target["thread_id"], safe="")
+            _, detail = hub.read_agent(node_id, node, detail_path)
+            if not detail:
+                raise _error(404, "thread_not_found")
+            workspace = detail.get("workspace_id")
+            if not workspace and node.app.list_workspaces(adapter):
+                # Never let an adapter silently fall back to a default checkout.
+                raise _error(409, "workspace_required")
+        root, git = None, False
+        if workspace:
+            root = node.workspace_path(workspace) if hasattr(node, "workspace_path") else None
+            if not root or not is_plain_local(root):
+                raise _error(404, "workspace_not_found")
+            with suppress(FileNotFoundError):
+                (root / ".git").lstat()
+                git = True
+            if git and target.get("thread_id"):
+                raise _InvalidThreadTarget("thread_id_incompatible_with_worktree")
+        return node, path, workspace, root, git
+
+    def _thread(self, run, epoch, target, prompt):
+        hub = self.hub
+        node, path, workspace, root, git = self._thread_target(target)
+        node_id, adapter = target["node_id"], target["adapter_id"]
         args = {k: target[k] for k in ("thread_id", "workspace_id", "model", "effort") if target.get(k)}
-        if node_id == hub.local_id:
-            workspace = args.get("workspace_id")
-            if not workspace and isinstance(node, EmbeddedNode):
-                detail_path = path.removesuffix("/turns") + "/threads/" + quote(args["thread_id"], safe="")
-                _, detail = hub.read_agent(node_id, node, detail_path)
-                if not detail:
-                    raise _error(404, "thread_not_found")
-                workspace = detail.get("workspace_id")
-                if not workspace and node.app.list_workspaces(adapter):
-                    # Never let an adapter silently fall back to a default checkout.
-                    raise _error(409, "workspace_required")
-            if workspace:
-                root = node.workspace_path(workspace)
-                if not root or not is_plain_local(root):
-                    raise _error(404, "workspace_not_found")
-                args["workspace_id"] = workspace
-                memory = load_workspace_memory(root, inject_memory=target.get("inject_memory", False))
-                if memory:
-                    prompt += "\n\n" + memory
-                try:
-                    (root / ".git").lstat()
-                except FileNotFoundError:
-                    pass
-                else:
-                    self._guard(run)
-                    # NodeApp calls create_worktree(root, data_dir, task_id=...) and registers
-                    # the result with this adapter. Never fall back to the source on failure.
-                    tree = node.app.worktrees(adapter, workspace, "create", task_id=run.worktree_task_id)
-                    if not tree.get("workspace_id") or tree["workspace_id"] == workspace:
-                        raise _error(409, "worktree_unavailable")
-                    args["workspace_id"] = tree["workspace_id"]
+        if workspace:
+            args["workspace_id"] = workspace
+            memory = load_workspace_memory(root, inject_memory=target.get("inject_memory", False))
+            if memory:
+                prompt += "\n\n" + memory
+            if git:
+                self._guard(run)
+                # NodeApp calls create_worktree(root, data_dir, task_id=...) and registers
+                # the result with this adapter. Never fall back to the source on failure.
+                tree = node.app.worktrees(adapter, workspace, "create", task_id=run.worktree_task_id)
+                if not tree.get("workspace_id") or tree["workspace_id"] == workspace:
+                    raise _error(409, "worktree_unavailable")
+                args["workspace_id"] = tree["workspace_id"]
         self._guard(run)
         request_id = "automation-" + run.run_id
         raw = encode_json(dict(args, prompt=prompt, request_id=request_id))
         headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
+        start_seq = hub.log.cursor()
         status, _, data = hub.task_request(node_id, node, path, headers, raw, expected_epoch=epoch)
         if status in (408, 504):
             raise TimeoutError
@@ -390,13 +486,14 @@ class Automations:
         # The receipt is NOT a completion. Pin this exact turn, not the next
         # command sent to the same thread. Task IDs survive thread.updated aliases.
         with hub.store.transaction() as db:
-            binding = db.execute("""SELECT r.task_id, r.turn_count FROM task_receipts r
+            binding = db.execute("""SELECT r.task_id, r.turn_count, r.turn_id FROM task_receipts r
                                     JOIN tasks t ON t.id=r.task_id
                                     WHERE t.node_id=? AND t.adapter_id=? AND r.request_id=?""",
                                  (node_id, adapter, request_id)).fetchone()
             if not binding:
                 raise _error(502, "unconfirmed_receipt")
-            run.task = tuple(binding)
+            run.task = _Turn(binding["task_id"], binding["turn_count"], receipt["thread_id"],
+                             binding["turn_id"], start_seq)
 
     def _execute(self, run, epoch, target, prompt, room_dispatch):
         try:
@@ -415,18 +512,20 @@ class Automations:
         except Exception as exc:
             if not self.hub.closed.is_set():
                 timeout = isinstance(exc, TimeoutError) or getattr(exc, "status", None) in (408, 504)
-                self._finish(run, "timeout" if timeout else "failed")
+                reason = exc.code if isinstance(exc, _InvalidThreadTarget) else None
+                self._finish(run, "timeout" if timeout else "failed", reason)
 
     def _finish(self, run, status, reason=None):
         # Never persist adapter output, exceptions, prompts or incoming headers.
-        with self.hub.store.transaction() as db:
-            now = self.clock()
-            if now >= run.deadline:
-                status, reason = "timeout", None
-            summary = f"Automation {run.run_id}: {reason or status}"
-            changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
-                                    WHERE run_id=? AND status='running'""",
-                                 (status, now, summary, run.run_id)).rowcount
+        with self._lock:
+            with self.hub.store.transaction() as db:
+                now = self.clock()
+                if now >= run.deadline:
+                    status, reason = "timeout", None
+                summary = f"Automation {run.run_id}: {reason or status}"
+                changed = db.execute("""UPDATE automation_runs SET status=?, finished_at=?, summary=?
+                                        WHERE run_id=? AND status='running'""",
+                                     (status, now, summary, run.run_id)).rowcount
             self._running.pop(run.run_id, None)
         if changed and not self.hub.demo_mode and not self.hub.closed.is_set():
             try:
@@ -442,27 +541,57 @@ class Automations:
         with self.hub.store.transaction() as db:
             db.execute("""UPDATE automation_runs SET status='failed', finished_at=?, summary='hub_restarted'
                           WHERE status='running'""", (self.clock(),))
-            self._running.clear()
+
+    @staticmethod
+    def _turn_status(db, run):
+        turn = run.task
+        row = db.execute("""SELECT t.node_id, t.node_generation, t.adapter_id, t.thread_id, t.state, t.turn_count,
+                                   r.turn_id, r.node_instance_id, tr.started_seq
+                            FROM tasks t JOIN task_receipts r ON r.task_id=t.id
+                            JOIN task_runs tr ON tr.task_id=t.id
+                            WHERE t.id=? AND r.turn_count=? AND t.revoked=0 AND r.request_id=?""",
+                         (turn.task_id, turn.turn_count, "automation-" + run.run_id)).fetchone()
+        if not row:
+            return "failed"
+        advanced = row["turn_count"] != turn.turn_count
+        turn_id = turn.turn_id or row["turn_id"]  # The first event can supply a missing ID.
+        if turn_id or advanced:
+            # tasks projects only the newest turn. The receipt pins the original task,
+            # including its thread.updated alias; an untagged turn ends at the next start.
+            events = db.execute("""SELECT seq, type, payload_json FROM events
+                                   WHERE node_id=? AND node_generation=? AND adapter_id=? AND thread_id IN (?,?) AND seq>?
+                                   AND type IN ('turn.completed','turn.failed','turn.stopped') ORDER BY seq""",
+                                (row["node_id"], row["node_generation"], row["adapter_id"],
+                                 turn.thread_id, row["thread_id"], turn.start_seq))
+            for event in events:
+                if not turn_id and row["started_seq"] is not None and event["seq"] > row["started_seq"]:
+                    break
+                payload = json.loads(event["payload_json"]).get("payload", {})
+                if turn_id and (payload.get("turn_id") or payload.get("turnId")) != turn_id:
+                    continue
+                if (row["node_instance_id"] and payload.get("node_instance_id")
+                        and row["node_instance_id"] != payload["node_instance_id"]):
+                    continue
+                failed = event["type"] != "turn.completed" or payload.get("status") in (
+                    "failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
+                if not advanced and not failed and row["state"] in ("ABORTED", "WAITING_APPROVAL"):
+                    break  # A completion cannot override a denied or still-pending approval.
+                return "failed" if failed else "ok"
+        if not advanced:
+            return {"ABORTED": "failed", "DONE": "ok"}.get(row["state"])
 
     def tick(self, epoch=None):
         if epoch is None:
             epoch = self.hub.mode_epoch()
         finished = []
         with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
-            with self.hub.store.transaction() as db:
+            with self._lock, self.hub.store.transaction() as db:
                 now = self.clock()
                 for run in self._running.values():
                     if now >= run.deadline:
                         finished.append((run, "timeout"))
-                    elif run.task:
-                        row = db.execute("""SELECT t.state FROM tasks t JOIN task_receipts r
-                                            ON r.task_id=t.id AND r.turn_count=t.turn_count
-                                            WHERE t.id=? AND t.turn_count=? AND t.revoked=0 AND r.request_id=?""",
-                                         (*run.task, "automation-" + run.run_id)).fetchone()
-                        if not row or row[0] == "ABORTED":
-                            finished.append((run, "failed"))
-                        elif row[0] == "DONE":
-                            finished.append((run, "ok"))
+                    elif run.task and (status := self._turn_status(db, run)):
+                        finished.append((run, status))
                 due = db.execute("""SELECT id FROM automations WHERE enabled=1 AND trigger_kind='interval'
                                     AND coalesce(last_triggered_at, created_at)+interval_s <= ?""", (now,)).fetchall()
             for run, status in finished:
@@ -475,7 +604,6 @@ class Automations:
 
     def start(self, *, stop_event=None):
         self.stop()
-        self.reconcile_stale_runs()
         epoch = self.hub.mode_epoch()
         stop = self.stop_event = stop_event or Event()
 
@@ -492,6 +620,26 @@ class Automations:
 
     def stop(self):
         self.stop_event.set()
+
+
+def _drain_overflow(handler, size):
+    handler._body_read = True  # The generic rejection path must not try a second read.
+    handler.close_connection = True
+    # Discard at most a bounded prefix even for larger declarations. Closing with
+    # a full receive buffer can otherwise reset the TCP stream before the 413.
+    size = min(size, 512 << 10)
+    deadline = monotonic() + 1.0
+    with suppress(OSError):
+        while size:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                break
+            handler.connection.settimeout(remaining)
+            # At most one socket read before checking the absolute deadline again.
+            chunk = handler.rfile.read1(min(size, 16 << 10))
+            if not chunk:
+                break
+            size -= len(chunk)
 
 
 def handle_webhook(handler, hub, auto_id, *, tunnel, epoch):
@@ -511,10 +659,9 @@ def handle_webhook(handler, hub, auto_id, *, tunnel, epoch):
                                         AND enabled=1 AND (?=0 OR allow_tunnel=1)""", (auto_id, tunnel)).fetchone()
         if not allowed or tunnel and handler._tunnel_exp(handler.server.tunnel_access) is None:
             raise _error(403, "forbidden")
-        if handler._length() > WEBHOOK_LIMIT:
-            # Drain modest overflows without waiting on an arbitrarily large declared body.
-            handler.connection.settimeout(0.5)
-            handler._drain_reject(WEBHOOK_LIMIT * 2)
+        size = handler._length()
+        if size > WEBHOOK_LIMIT:
+            _drain_overflow(handler, size)
             raise _error(413, "payload_too_large")
         expected = _CUSTOM if allowed[0] == "custom_v2" else _GITHUB
         mixed = any(values for name, values in raw.items() if name not in expected)

@@ -140,6 +140,20 @@ class WorktreeTests(unittest.TestCase):
         self.error(403, "unmanaged_worktree", self.remove, force=True)
         self.assertTrue((path / "tracked").is_file())
 
+    def test_includes_never_copy_private_directory_or_secret_files(self):
+        denied = [".hyperade-private/automations-secrets.json", "local/.HyperADE-Private/config",
+                  "local/Automations-Secrets.JSON", "STT.json"]
+        for name in [*denied, "local/ok"]:
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        (self.repo / ".worktreeinclude").write_text("\n".join([*denied, "local/ok"]))
+        result = self.create(allow_env_include=True)
+        self.assertEqual(result["skipped_files"], denied)
+        self.assertEqual(result["copied_files"], ["local/ok"])
+        for name in denied:
+            self.assertFalse((Path(result["path"]) / name).exists(), name)
+
     def test_includes_and_ignored_edit_or_deletion(self):
         local = self.repo / "local"
         local.mkdir()

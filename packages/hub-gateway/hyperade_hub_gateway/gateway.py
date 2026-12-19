@@ -428,6 +428,8 @@ class Gateway(SetupOnboarding):
         if fresh:
             self.store = StateStore(self.data)
         try:
+            if fresh:
+                self.automations.reconcile_stale_runs()  # First live boot only, never a resume from demo.
             with self.lock:
                 self._load_mesh_generations()
             with self.store.transaction() as db:
