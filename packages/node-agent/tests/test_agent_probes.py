@@ -2,6 +2,7 @@ import json
 import stat
 import subprocess
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, RLock
@@ -19,12 +20,51 @@ from hyperade_adapter_claude_code import ClaudeCodeAdapter
 from hyperade_adapter_codex import CodexAdapter
 from hyperade_adapter_dsh import DshAdapter
 from hyperade_adapter_pi_rpc import PiRpcAdapter
+from hyperade_loopback_auth.fs import write_private
 from hyperade_node_agent import NodeApp
 from hyperade_node_agent.agents import _has_probe
+from hyperade_node_agent.discovery import acp_presets
 from probe_fixture import cli
 
 
 class AgentProbeTests(unittest.TestCase):
+    def test_legacy_acp_collisions_are_inactive_and_individually_removable(self):
+        custom = dict(id="extra", display_name="Extra", command="extra-cli", args=["--extra"])
+        conflicts = [dict(custom, id=aid, command="legacy-" + aid, args=["--mode", aid])
+                     for aid in ("goose", "auggie", "cline", "copilot")]
+        rows = [custom, *conflicts]
+        for on_disk in (False, True):
+            with self.subTest(on_disk=on_disk), TemporaryDirectory() as tmp, \
+                    patch.object(NodeApp, "_discover_adapters"), \
+                    patch("hyperade_node_agent.discovery._locate", return_value=(False, "not_in_path")):
+                path = Path(tmp) / "agent-config.json"
+                if on_disk:
+                    write_private(path, json.dumps(dict(adapter_paths={}, custom_acp=rows)).encode())
+                options = dict(data_dir=tmp, adapters={}, auto_probe=False, drop_enabled=False)
+                with closing(NodeApp(custom_acp=[] if on_disk else rows, **options)) as app:
+                    state = app.setup_state()
+                    self.assertEqual(state["custom_acp_conflicts"], conflicts)
+                    self.assertEqual(app._custom_acp, [custom])
+                    presets = acp_presets(app._custom_acp)
+                    self.assertEqual(presets["extra"], custom)
+                    for row in conflicts:
+                        self.assertEqual(presets[row["id"]]["command"], row["id"])
+                        with self.assertRaises(ValueError):
+                            app.update_custom_acp(dict(action="add", **row))
+                    self.assertEqual(path.exists(), on_disk)
+                    app.set_adapter_path("codex", None)
+                    self.assertEqual(json.loads(path.read_bytes())["custom_acp"], [custom])
+                    with self.assertRaises(ValueError):
+                        app._save_agents({}, rows)
+                    remaining = app.update_custom_acp(dict(action="remove", id="goose"))
+                    self.assertEqual(remaining["custom_acp_conflicts"], conflicts[1:])
+                with closing(NodeApp(**options)) as app:
+                    self.assertEqual(app.setup_state()["custom_acp_conflicts"], conflicts[1:])
+                    for row in conflicts[1:]:
+                        app.update_custom_acp(dict(action="remove", id=row["id"]))
+                    self.assertEqual(app.setup_state()["custom_acp_conflicts"], [])
+                    self.assertEqual(json.loads(path.read_bytes()), dict(adapter_paths={}, custom_acp=[custom]))
+
     def management_fixture(self, adapters=()):
         app = NodeApp.__new__(NodeApp)
         app._lock, app._discovery_lock, app._workspace_lock, app._closed = Lock(), RLock(), Lock(), Event()

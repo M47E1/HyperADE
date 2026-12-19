@@ -185,8 +185,12 @@ def register_hub(ctx):
         public = folder / "config.json"
         private = folder / "secrets.json"
         self.assertTrue(sensitive_segment(private.name.upper()))
-        self.assertEqual(json.loads(read_private(public, max_bytes=2048)), {k: v for k, v in values.items() if k != "key"})
-        self.assertEqual(json.loads(read_private(private, max_bytes=2048)), {"key": "fixture-value"})
+        normal = json.loads(read_private(public, max_bytes=2048))
+        generation = normal["_generation"]
+        self.assertRegex(generation, r"^[0-9a-f]{32}$")
+        self.assertEqual(normal, {k: v for k, v in values.items() if k != "key"} | {"_generation": generation})
+        self.assertEqual(json.loads(read_private(private, max_bytes=2048)),
+                         {"key": "fixture-value", "_generation": generation})
         for patch_value in ({"extra": 1}, {"count": True}, {"live": 0}, {"name": []}, {"plan": "wrong"},
                             {"host": "file:///tmp"}, {"key": False}, {"key": "replacement", "count": "2"}):
             self.api("POST", path, patch_value, 400)
@@ -201,7 +205,91 @@ def register_hub(ctx):
         changed = dict(MANIFEST, config_schema=[dict(SCHEMA[-1], type="string")])
         self.assertNotIn("replacement", str(store.public_config("example", changed)))
         self.assertEqual(self.api("POST", path, {"key": None})["values"]["key"], {"configured": False})
-        self.assertEqual(json.loads(read_private(private, max_bytes=2048)), {})
+        cleared = json.loads(read_private(public, max_bytes=2048))["_generation"]
+        self.assertNotEqual(cleared, generation)
+        self.assertEqual(json.loads(read_private(private, max_bytes=2048)), {"_generation": cleared})
+
+    def test_service_origin_changes_require_fresh_secrets(self):
+        store = ExtensionStateStore(self.data)
+        for ext_id, key in (("api-connector", "base_url"), ("local-rag", "endpoint_url"),
+                            ("openai-compute", "base_url")):
+            with self.subTest(ext_id=ext_id):
+                path = Path(__file__).resolve().parents[3] / "modules" / ext_id / "extension.json"
+                manifest = validate_extension_manifest(json.loads(path.read_bytes()))
+                def save(values):
+                    return store.save_config(ext_id, manifest, values)["values"]
+
+                save({key: "https://first.test/v1", "api_key": "first"})
+                save({key: "https://FIRST.test:443/v2?query=1", "api_key": ""})
+                save({"timeout_sec": 9})
+                self.assertEqual(store.get_config(ext_id, manifest)["api_key"], "first")
+                self.assertEqual(save({key: "https://other.test"})["api_key"], {"configured": False})
+                self.assertNotIn("api_key", store.get_config(ext_id, manifest))
+                self.assertEqual(save({"api_key": "second", key: "https://new.test"})["api_key"], {"configured": True})
+                self.assertEqual(store.get_config(ext_id, manifest)["api_key"], "second")
+                self.assertEqual(save({key: "https://new.test:8443", "api_key": ""})["api_key"], {"configured": False})
+                save({"api_key": "third"})
+                self.assertEqual(save({key: "http://new.test:8443"})["api_key"], {"configured": False})
+
+    def test_string_endpoint_is_origin_bound_but_boolean_switch_is_not(self):
+        store = ExtensionStateStore(self.data)
+        manifest = dict(MANIFEST, config_schema=[dict(SCHEMA[1], key="service_endpoint"),
+                                                 dict(SCHEMA[3], key="use_endpoint"), SCHEMA[-1]])
+        store.save_config("example", manifest, {"service_endpoint": "http://example.test", "key": "original"})
+        store.save_config("example", manifest, {"service_endpoint": "http://example.test:80/path", "use_endpoint": True})
+        self.assertEqual(store.get_config("example", manifest)["key"], "original")
+        store.save_config("example", manifest, {"service_endpoint": "http://other.test"})
+        self.assertNotIn("key", store.get_config("example", manifest))
+
+    def test_default_origin_and_multiple_secrets(self):
+        store = ExtensionStateStore(self.data)
+        manifest = dict(MANIFEST, config_schema=[*SCHEMA, dict(SCHEMA[-1], key="other")])
+        store.save_config("example", manifest, {"key": "first", "other": "second"})
+        same = store.save_config("example", manifest, {"host": "https://example.test/path"})
+        self.assertEqual(same["values"]["key"], {"configured": True})
+        store.save_config("example", manifest, {"host": "http://example.test", "key": "new"})
+        values = store.get_config("example", manifest)
+        self.assertEqual(values["key"], "new")
+        self.assertNotIn("other", values)
+
+    def test_mixed_config_generations_never_republish_stale_secrets(self):
+        store = ExtensionStateStore(self.data)
+        normal, private = store._config_paths("example")
+        store.save_config("example", MANIFEST, {"host": "https://first.test", "key": "stale"})
+        old = read_private(private, max_bytes=2048)
+        store.save_config("example", MANIFEST, {"host": "https://new.test", "key": "fresh"})
+        for stale in (old, b'{"key":"legacy"}'):
+            with self.subTest(stale=stale), self.assertLogs(hub_extensions.__name__, "WARNING") as logs:
+                write_private(private, stale)
+                self.assertNotIn("key", store.get_config("example", MANIFEST))
+                public = store.public_config("example", MANIFEST)["values"]
+                self.assertEqual(public["key"], {"configured": False})
+                self.assertEqual(public["host"], "https://new.test")
+                store.save_config("example", MANIFEST, {"count": 9})
+                self.assertNotIn("key", store.get_config("example", MANIFEST))
+                self.assertNotIn("stale", str(logs.output))
+        store.save_config("example", MANIFEST, {"key": "reentered"})
+        write_private(normal, b'{"host":"https://legacy.test"}')
+        with self.assertLogs(hub_extensions.__name__, "WARNING"):
+            self.assertNotIn("key", store.get_config("example", MANIFEST))
+
+    def test_legacy_non_url_config_keeps_secret_and_hides_generation(self):
+        store = ExtensionStateStore(self.data)
+        manifest = dict(MANIFEST, config_schema=SCHEMA[1:])
+        normal, private = store._config_paths("example")
+        write_private(normal, b'{"count":4}')
+        write_private(private, b'{"key":"legacy"}')
+        self.assertEqual(store.get_config("example", manifest)["key"], "legacy")
+        saved = store.save_config("example", manifest, {"name": "updated", "key": ""})
+        self.assertNotIn("_generation", saved["values"])
+        self.assertEqual(saved["values"]["key"], {"configured": True})
+        actual = store.get_config("example", manifest)
+        self.assertEqual((actual["name"], actual["count"], actual["key"]), ("updated", 4, "legacy"))
+        self.assertNotIn("_generation", actual)
+        self.assertEqual(json.loads(read_private(normal, max_bytes=2048))["_generation"],
+                         json.loads(read_private(private, max_bytes=2048))["_generation"])
+        with self.assertRaises(ValueError):
+            store.save_config("example", manifest, {"_generation": "forged"})
 
     def test_secret_write_failure_rolls_back_public_patch(self):
         store = ExtensionStateStore(self.data)

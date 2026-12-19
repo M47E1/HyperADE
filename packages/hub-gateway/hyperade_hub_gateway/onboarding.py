@@ -55,9 +55,11 @@ class SetupOnboarding:
         if write and self._setup_error:
             raise AdapterError(409, "setup_invalid", self._setup_error)
 
-    def _save_setup(self, **changes):
+    def _save_setup(self, *, remove_acp=None, **changes):
+        # Incremental settings edits must not discard unresolved presets.
+        keep = {row["id"] for row in self.setup_store.custom_acp_conflicts} - {remove_acp}
         try:
-            self._setup = self.setup_store.save(dict(self._setup, **changes))
+            self._setup = self.setup_store.save(dict(self._setup, **changes), keep_conflicts=keep)
         except ValueError:
             raise AdapterError(400, "invalid_setup", "配置格式不正确、存在重复 ID 或已超过大小限制。") from None
         except OSError:
@@ -189,7 +191,10 @@ class SetupOnboarding:
         with self._setup_lock:
             self._live_setup()
             app = self.local.app if isinstance(self.local, EmbeddedNode) else None
-            return {**(app.setup_state() if app else {"diagnostics": [], "custom_acp": [], "adapter_paths": {}}),
+            conflicts = self.setup_store.custom_acp_conflicts
+            agents = app.setup_state(setup_conflicts=conflicts) if app else {
+                "diagnostics": [], "custom_acp": [], "adapter_paths": {}, "custom_acp_conflicts": deepcopy(conflicts)}
+            return {**agents,
                     "ext_dirs": list(self._setup["ext_dirs"]),
                     "fixed_ext_dirs": [path for path in merge_dirs(resolve_ext_dirs(self._ext_dirs))
                                        if Path(path).is_absolute()],
@@ -239,7 +244,8 @@ class SetupOnboarding:
             if cancel.is_set():
                 raise AdapterError(409, "setup_interrupted", "网关已退出本次 Agent 管理")
             with app._discovery_lock:
-                self._save_setup(custom_acp=app._custom_acp)
+                self._save_setup(custom_acp=app._custom_acp,
+                                 remove_acp=payload["id"] if payload["action"] == "remove" else None)
         result = self.setup_rescan()
         with self._setup_lock:
             self._live_setup()

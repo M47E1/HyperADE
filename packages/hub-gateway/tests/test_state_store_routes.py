@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from hyperade_adapter_base import utc_now
+from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
 from hyperade_hub_gateway.remote import CursorReset, PREFIX, RemoteNode, reply
@@ -242,6 +242,55 @@ class StateRoutes(unittest.TestCase):
             with hub.store.transaction() as db:
                 self.assertEqual(db.execute("SELECT body FROM messages_index").fetchone()[0], "word " * 128 + "before tail")
                 self.assertFalse(db.execute("SELECT * FROM search_fragments").fetchall())
+
+    def test_missing_registry_preserves_history_until_restored_or_explicitly_removed(self):
+        peer = dict(id="desk", name="Desk", tailscale_ip="100.64.0.9", port=18090,
+                    public_key="ed25519:" + "A" * 43, adapters=["codex"], drop_enabled=False)
+        registry = dict(schema=1, hub={"ingress_mode": "tailscale-direct"}, nodes=[peer])
+        config = self.root / "nodes.json"
+        with closing(StateStore(self.root)) as store, store.transaction() as db:
+            db.execute("INSERT INTO node_generations VALUES ('desk','original')")
+            events.append(db, dict(turn("started", turn_id="one"), node_id="desk"), node_generation="original")
+            search.index_thread(db, "desk", "codex", dict(id="thread", title="preserved"))
+
+        def check_history(hub):
+            with hub.store.transaction() as db:
+                self.assertEqual(dict(db.execute("SELECT * FROM node_generations")), {"desk": "original"})
+                self.assertEqual(tasks.list_tasks(db, node_id="desk")[0]["state"], "RUNNING")
+                self.assertEqual(search.query(db, "preserved")[0]["node_id"], "desk")
+                self.assertEqual(events.replay(db, 0)[0]["type"], "turn.started")
+            self.assertIn(b'"node_id":"desk"', next(hub.log.read(0, Event())))
+
+        for path in (config, self.root / "alternate" / "nodes.json"):
+            with self.subTest(path=path), self.assertLogs("hyperade_hub_gateway.gateway", "WARNING") as logs:
+                with closing(Gateway(data_dir=self.root, config=path, local_node=UnavailableNode())) as hub:
+                    self.assertIn("nodes.json", hub.registry_warning)
+                    self.assertIn(hub.registry_warning, "\n".join(logs.output))
+                    self.assertEqual(hub.pair_node(dict(peer=peer, code="123456"))[0], 503)
+                    with self.assertRaises(AdapterError) as blocked:
+                        hub._install_mesh_row(peer, registry)
+                    self.assertEqual(blocked.exception.code, "mesh_registry_unavailable")
+                    self.assertFalse(path.exists())
+                    self.assertFalse(hub.remote)
+                    check_history(hub)
+
+        config.write_text(json.dumps(registry), encoding="utf-8")
+        with patch("hyperade_hub_gateway.gateway.current", return_value="11" * 32), \
+                patch.object(Gateway, "_connect") as connect, \
+                closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub:
+            connect.assert_called_once_with(peer)
+            self.assertIsNone(hub.registry_warning)
+            self.assertEqual(hub._node_generation("desk"), "original")
+            check_history(hub)
+
+        config.write_text(json.dumps(dict(registry, nodes=[])), encoding="utf-8")
+        with closing(Gateway(data_dir=self.root, local_node=UnavailableNode())) as hub, hub.store.transaction() as db:
+            self.assertIsNone(hub.registry_warning)
+            self.assertFalse(db.execute("SELECT * FROM node_generations").fetchall())
+            self.assertEqual(events.replay(db, 0)[0]["type"], events.PURGED_TYPE)
+            self.assertFalse(tasks.list_tasks(db, node_id="desk"))
+            self.assertEqual(dict(db.execute("SELECT * FROM revoked_generations")), {"desk": "original"})
+            self.assertFalse(search.query(db, "preserved"))
 
     def test_only_paired_nodes_searchable_before_limit_and_removal_purges_index(self):
         with self.hub() as hub, patch.object(hub, "_save_registry"):

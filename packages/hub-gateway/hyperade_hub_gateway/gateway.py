@@ -370,7 +370,8 @@ class Gateway(SetupOnboarding):
         data, demo = self.data, self.demo_mode
         self.theme.mkdir(mode=0o700, exist_ok=True)
         self.theme_store = ThemeStore(self.theme)
-        self.registry = read_registry(self.config)
+        self.registry_warning = None
+        self.registry, self._registry_authoritative = read_registry(self.config, with_presence=True)
         cfg = self.registry["hub"]
         self.networks = tuple(map(ipaddress.ip_network, cfg.get("allowed_cidrs", DEFAULT_ALLOWED_CIDRS)))
         self._lan_networks = tuple(map(ipaddress.ip_network, cfg.get("lan_pair_cidrs", ())))
@@ -588,6 +589,14 @@ class Gateway(SetupOnboarding):
                     tasks.bind_node_generation(db, node_id, gen)
                 self._mesh_generations[node_id] = gen
             orphans = [(nid, gen) for nid, gen in stored.items() if nid not in peer_ids and nid != self.local_id]
+        if not self._registry_authoritative:
+            # Only a fresh installation can treat the fallback registry as an empty one.
+            if orphans:
+                self.registry_warning = (f"nodes.json missing at startup; preserved history for {len(orphans)} "
+                                         "remote node(s). Restore the registry and restart the Hub before pairing.")
+                logger.warning(self.registry_warning)
+                return
+            self._registry_authoritative = True
         for node_id, old_gen in orphans:
             try:
                 ssh_owned = ssh_err or node_id in ssh_ids
@@ -1445,6 +1454,8 @@ class Gateway(SetupOnboarding):
                 return reply({"error": "local_setup_only"}, 403)
             if self.demo_mode:
                 return reply({"error": "pairing_disabled_in_demo"}, 409)
+            if not self._registry_authoritative:
+                return reply({"error": "mesh_registry_unavailable"}, 503)
             if self.ssh_nodes.load_error:
                 return reply({"error": "ssh_registry_unavailable"}, 503)
             if type(mutual) is not bool:
@@ -1609,6 +1620,9 @@ class Gateway(SetupOnboarding):
         return validate_nodes_registry(dict(self.registry, nodes=[*nodes, row]))
 
     def _install_mesh_row(self, row, registry):
+        # A partial registry created by a new (including mutual) pairing would revoke old peers next boot.
+        if not self._registry_authoritative:
+            raise AdapterError(503, "mesh_registry_unavailable", self.registry_warning)
         node_id = row["id"]
         if self.ssh_nodes.load_error:
             raise AdapterError(503, "ssh_registry_unavailable", "SSH registry is unavailable")

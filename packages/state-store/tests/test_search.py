@@ -1,14 +1,16 @@
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_state_store import events, search, tasks
-from hyperade_state_store.db import _MIGRATIONS, _migrate
+from hyperade_state_store import StateStore, artifacts, events, search, tasks
+from hyperade_state_store.db import _MIGRATIONS, _configure_search, _migrate
 
 
 class WithoutFts(sqlite3.Connection):
@@ -28,11 +30,12 @@ class SearchTests(unittest.TestCase):
             _migrate(db)
         return db
 
-    def legacy_store(self, current):
-        db = sqlite3.connect(":memory:")
+    def legacy_store(self, current, factory=sqlite3.Connection):
+        db = sqlite3.connect(":memory:", factory=factory)
         self.addCleanup(db.close)
         db.row_factory = sqlite3.Row
         db.create_function("strip_artifacts", 1, search.strip_artifacts)
+        db.create_function("strip_event", 1, artifacts.strip_event)
         with db:
             db.execute("CREATE TABLE schema_version(version INTEGER PRIMARY KEY)")
             for version, statements in enumerate(_MIGRATIONS[:current], 1):
@@ -40,6 +43,73 @@ class SearchTests(unittest.TestCase):
                     db.execute(sql)
                 db.execute("INSERT INTO schema_version VALUES (?)", (version,))
         return db
+
+    def upgrade_on_disk(self, legacy):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with closing(sqlite3.connect(Path(tmp.name) / "state.db")) as disk:
+            legacy.backup(disk)
+        store = StateStore(tmp.name)
+        self.addCleanup(store.close)
+        return store
+
+    def test_v6_live_fts_triggers_rebuilt_after_attachment_upgrade(self):
+        legacy = self.legacy_store(6)
+        if not any(row[0] == "fts5" for row in legacy.execute("PRAGMA module_list")):
+            self.skipTest("SQLite build has no FTS5")
+        triggers = {"messages_ai", "messages_ad", "messages_au"}
+        grant = "a" * 32
+        with legacy:
+            legacy.create_function("fts_text", 1, search.fts_text)
+            _configure_search(legacy)
+            self.assertEqual({r[0] for r in legacy.execute("SELECT name FROM sqlite_master WHERE type='trigger'")},
+                             triggers)
+            legacy.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id) VALUES ('desk','codex','t')")
+            legacy.execute("INSERT INTO messages_index(thread, slot, body) VALUES (1, '0', ?)",
+                           ("report [attachment]" + grant,))
+            self.assertTrue(legacy.execute("SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?", (grant,)).fetchone())
+        with self.upgrade_on_disk(legacy).transaction() as db:
+            self.assertEqual(db.execute("SELECT max(version) FROM schema_version").fetchone()[0], 15)
+            self.assertEqual({r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE tbl_name='messages_index' "
+                                                     "AND type='trigger'")}, triggers)
+            self.assertEqual(search.query(db, "report")[0]["snippet"], "report [attachment]")
+            self.assertFalse(search.query(db, grant))
+            db.execute("UPDATE messages_index SET body='changed'")
+            self.assertFalse(search.query(db, "report"))
+            self.assertEqual(search.query(db, "changed")[0]["thread_id"], "t")
+
+    def test_v6_missing_fts_module_does_not_run_legacy_update_trigger(self):
+        db = self.legacy_store(6, WithoutFts)
+        with db:
+            db.execute("INSERT INTO search_threads(node_id, adapter_id, thread_id) VALUES ('desk','codex','t')")
+            db.execute("INSERT INTO messages_index(thread, slot, body) VALUES (1, '0', 'report [attachment]')")
+            # An inaccessible FTS table must not be referenced by a migration or later writes.
+            db.execute("""CREATE TRIGGER messages_au AFTER UPDATE OF body ON messages_index BEGIN
+                          INSERT INTO messages_fts(rowid, body) VALUES (new.id, fts_text(new.body)); END""")
+        with db:
+            _migrate(db)
+            self.assertFalse(db.execute("SELECT name FROM sqlite_master WHERE tbl_name='messages_index' "
+                                        "AND type='trigger'").fetchall())
+            db.execute("UPDATE messages_index SET body='fallback'")
+            self.assertEqual(search.query(db, "fallback")[0]["thread_id"], "t")
+
+    def test_early_v8_repaired_before_activity_index(self):
+        legacy = self.legacy_store(7)
+        with legacy:
+            # 0be0341 marked v8 after only the five tasks columns.
+            for sql in _MIGRATIONS[7][:5]:
+                legacy.execute(sql)
+            legacy.execute("INSERT INTO schema_version VALUES (8)")
+            legacy.execute("INSERT INTO events(ts, type, payload_json) VALUES (1, 'heartbeat', '{}')")
+            legacy.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at,
+                              node_generation,revoked) VALUES ('desk','codex','t','DONE',1,2,'old',1)""")
+        with self.upgrade_on_disk(legacy).transaction() as db:
+            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 16)))
+            self.assertEqual(db.execute("SELECT node_generation FROM events").fetchone()[0], "")
+            self.assertIn("node_generation", [r[2] for r in db.execute("PRAGMA index_info(events_activity)")])
+            self.assertIn("node_instance_id", [r[1] for r in db.execute("PRAGMA table_info(task_receipts)")])
+            self.assertEqual(dict(db.execute("SELECT * FROM revoked_generations")), {"desk": "old"})
+            self.assertFalse(db.execute("SELECT * FROM node_generations").fetchall())
 
     def test_existing_v3_store_migrates_in_place(self):
         db = self.legacy_store(3)

@@ -1,5 +1,6 @@
 """Private node-owned executable preferences and bounded probe scheduling."""
 
+from copy import deepcopy
 from threading import Lock, Thread
 from time import monotonic
 
@@ -10,7 +11,7 @@ from hyperade_adapter_base.probe import (
 )
 from hyperade_loopback_auth.fs import read_private, write_private
 from hyperade_protocol import decode_json, encode_json, validate_adapter_id
-from hyperade_protocol.acp import validate_custom_acp
+from hyperade_protocol.acp import partition_stored_acp, validate_custom_acp
 
 from .discovery import _PROFILES, acp_presets
 
@@ -26,8 +27,8 @@ def read_agent_config(path, initial=()):
         path.lstat()
         value = decode_json(read_private(path, max_bytes=LIMIT), max_bytes=LIMIT)
     except FileNotFoundError:
-        return {}, validate_custom_acp(list(initial))
-    if not isinstance(value, dict) or value.keys() != {"adapter_paths", "custom_acp"}:
+        return {}, *partition_stored_acp(list(initial), [])
+    if not isinstance(value, dict) or value.keys() - {"custom_acp_conflicts"} != {"adapter_paths", "custom_acp"}:
         raise ValueError("Invalid agent config")
     paths = value["adapter_paths"]
     if (not isinstance(paths, dict) or len(paths) > 32 or paths.keys() - _PROFILES.keys()
@@ -35,10 +36,12 @@ def read_agent_config(path, initial=()):
         raise ValueError("Invalid adapter paths")
     # A previously approved executable can disappear. Discovery revalidates it
     # before launching; keep the saved preference visible for repair or clearing.
-    return paths, validate_custom_acp(value["custom_acp"])
+    return paths, *partition_stored_acp(value["custom_acp"], value.get("custom_acp_conflicts", []))
 
 
 class AgentManagement:
+    _custom_acp_conflicts = ()
+
     def _require_agent_setup(self):
         if self._closed.is_set():
             raise AdapterError(503, "closing", "节点正在关闭")
@@ -53,8 +56,13 @@ class AgentManagement:
         if not self._closed.is_set():
             self.events.publish("system", AgentEvent(0, utc_now(), self.node_id, "system", "mesh.updated", {}))
 
-    def _save_agents(self, paths, custom):
-        raw = encode_json(dict(adapter_paths=paths, custom_acp=custom))
+    def _save_agents(self, paths, custom, *, remove_id=None):
+        custom = validate_custom_acp(custom)
+        conflicts = [row for row in self._custom_acp_conflicts if row["id"] != remove_id]
+        config = dict(adapter_paths=paths, custom_acp=custom)
+        if conflicts:
+            config["custom_acp_conflicts"] = conflicts
+        raw = encode_json(config)
         if len(raw) > LIMIT:
             raise AdapterError(400, "invalid_request", "Agent 配置过大")
         try:
@@ -62,11 +70,19 @@ class AgentManagement:
         except OSError:
             raise AdapterError(503, "agent_config_write_failed", "无法保存 Agent 配置，请检查节点数据目录权限") from None
         self._adapter_paths, self._custom_acp = paths, custom
+        self._custom_acp_conflicts = conflicts
 
-    def setup_state(self):
+    def setup_state(self, *, setup_conflicts=()):
         with self._discovery_lock:
+            conflicts = list(self._custom_acp_conflicts)
+            conflicts.extend(row for row in setup_conflicts if row not in conflicts)
+            custom = [{k: row[k] for k in ("id", "display_name", "command")} for row in self._custom_acp]
+            # Existing setup clients render the removal action from this display list only.
+            for aid, row in {row["id"]: row for row in conflicts}.items():
+                custom.append(dict(id=aid, display_name=f'{row["display_name"]}（内置 ID 冲突，已停用）',
+                                   command=row["command"], conflict=True))
             return {"diagnostics": self.diagnose_adapters(), "adapter_paths": self._adapter_paths.copy(),
-                    "custom_acp": [{k: row[k] for k in ("id", "display_name", "command")} for row in self._custom_acp]}
+                    "custom_acp": custom, "custom_acp_conflicts": deepcopy(conflicts)}
 
     def _schedule_probes(self, *, clear_status=False):
         with self._lock:
@@ -233,7 +249,7 @@ class AgentManagement:
                 else:
                     raise ValueError("Invalid ACP action")
                 self._require_agent_setup()
-                self._save_agents(self._adapter_paths, rows)
+                self._save_agents(self._adapter_paths, rows, remove_id=aid if action == "remove" else None)
                 self._discover_adapters(self._skip_agy_permissions, rows)
                 if result is not None and (adapter := self._adapters.get(aid)) is not None:
                     self._record_probe(aid, adapter, result)

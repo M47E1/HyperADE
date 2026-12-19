@@ -5,6 +5,7 @@ import errno
 import gzip
 import hmac
 import json
+import logging
 import os
 import re
 import stat
@@ -14,9 +15,10 @@ from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from secrets import token_hex
 from threading import Lock, RLock, local
 from types import MappingProxyType
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
@@ -45,6 +47,7 @@ EXTENSION_DELETE = re.compile(r"/api/extensions/([a-z0-9][a-z0-9_-]{0,31})")
 _SETTINGS = re.compile(EXTENSION_DELETE.pattern + r"/(config|toggle|scan)")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _EMPTY_SNAPSHOT = MappingProxyType({})
+_GENERATION = "_generation"  # Manifest field keys must start with a letter.
 _DENY_TREE_NAMES = frozenset({"notify.json", "ssh-nodes.json", "auth.json", ".git" + "config"})
 
 
@@ -131,6 +134,31 @@ def _private_bytes(value):
     if len(raw) > DEFAULT_MAX_JSON_BYTES:
         raise ValueError("Extension settings too large")
     return raw
+
+
+def _same_generation(manifest, normal, secrets):
+    if _GENERATION not in normal and _GENERATION not in secrets:
+        return True  # Legacy pair.
+    generation = normal.get(_GENERATION)
+    if isinstance(generation, str) and generation and generation == secrets.get(_GENERATION):
+        return True
+    logging.getLogger(__name__).warning("Config generation mismatch for %s; ignoring secrets", manifest.get("id"))
+    return False
+
+
+def _service_origin(value):
+    if isinstance(value, str):
+        try:
+            url = urlsplit(value)
+            if url.hostname:
+                port = url.port
+                if port is None:
+                    port = {"http": 80, "https": 443}.get(url.scheme)
+                return url.scheme, url.hostname, port
+        except ValueError:
+            pass
+    # A string-valued endpoint may not be a parseable URL. Only trust an exact match.
+    return value
 
 
 def _remove_contents(root):
@@ -475,6 +503,8 @@ class ExtensionStateStore:
 
     @staticmethod
     def _merged(manifest, normal, secrets):
+        if not _same_generation(manifest, normal, secrets):
+            secrets = {}
         values = {}
         for field in manifest.get("config_schema", []):
             key = field["key"]
@@ -502,31 +532,44 @@ class ExtensionStateStore:
         fields = {f["key"]: f for f in manifest.get("config_schema", [])}
         if not isinstance(values, dict) or values.keys() - fields.keys():
             raise ValueError("Unknown configuration key")
-        with self._lock:
+        with self.lock(), self._lock:
             config_path, secret_path = self._config_paths(ext_id)
             old_normal, old_secrets = _read_private_object(config_path), _read_private_object(secret_path)
-            normal, secrets = old_normal.copy(), old_secrets.copy()
+            normal = old_normal.copy()
+            matched = _same_generation(manifest, normal, old_secrets)
+            # Discard all old credentials before applying any newly supplied ones, in either key order.
+            secrets = old_secrets.copy() if matched else {}
+            for key, value in values.items():
+                field = fields[key]
+                if field["type"] == "secret":
+                    continue
+                normal[key] = validate_config_value(field, value)
+                if field["type"] == "url" or (isinstance(value, str) and
+                                              key.rsplit("_", 1)[-1] in ("url", "endpoint", "origin")):
+                    previous = old_normal.get(key, field.get("default"))
+                    if _service_origin(previous) != _service_origin(value):
+                        secrets.clear()
             for key, value in values.items():
                 field = fields[key]
                 if field["type"] != "secret":
-                    normal[key] = validate_config_value(field, value)
-                elif value is None:
+                    continue
+                if value is None:
                     secrets.pop(key, None)
                 elif value != "":
                     secrets[key] = validate_config_value(field, value)
+            if matched and _GENERATION in old_normal and normal == old_normal and secrets == old_secrets:
+                return self.public_config(ext_id, manifest)
             # Validate both documents before either atomic replacement.
+            normal[_GENERATION] = secrets[_GENERATION] = token_hex(16)
             self._merged(manifest, normal, secrets)
             config_raw, secret_raw = _private_bytes(normal), _private_bytes(secrets)
             previous = _private_bytes(old_normal)
-            if config_raw != previous:
-                write_private(config_path, config_raw)
-            if secrets != old_secrets:
-                try:
-                    write_private(secret_path, secret_raw)
-                except (OSError, ValueError):
-                    if config_raw != previous:
-                        write_private(config_path, previous)
-                    raise
+            write_private(config_path, config_raw)
+            try:
+                write_private(secret_path, secret_raw)
+            except (OSError, ValueError):
+                write_private(config_path, previous)
+                raise
             return self.public_config(ext_id, manifest)
 
 

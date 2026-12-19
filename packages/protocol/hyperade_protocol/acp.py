@@ -7,14 +7,29 @@ from .constants import ADAPTER_IDS
 from .validation import validate_adapter_id
 
 _RESERVED = frozenset(ADAPTER_IDS)
+_NEW_BUILTINS = frozenset(("goose", "auggie", "cline", "copilot"))
 _ARG = re.compile(r"[\w.:/@+\[\]\\=-]+", re.ASCII)
 _COMMAND = re.compile(r"[\w.:/\\+@ -]+", re.ASCII)
 
 
 def validate_custom_acp(rows):
+    return _validate(rows, _RESERVED)
+
+
+def partition_stored_acp(rows, conflicts):
+    """Only persisted presets predating the new built-ins may collide with them."""
+    presets = _validate(rows, _RESERVED - _NEW_BUILTINS)
+    saved = _validate(conflicts, {row["id"] for row in presets})
+    if any(row["id"] not in _NEW_BUILTINS for row in saved):
+        raise ValueError("Invalid ACP conflict")
+    active = [row for row in presets if row["id"] not in _NEW_BUILTINS]
+    return active, [row for row in presets if row["id"] in _NEW_BUILTINS] + saved
+
+
+def _validate(rows, reserved):
     if not isinstance(rows, list) or len(rows) > 32:
         raise ValueError("Expected a list of up to 32 ACP presets")
-    result, seen = [], set(_RESERVED)
+    result, seen = [], set(reserved)
     for row in rows:
         if not isinstance(row, dict) or row.keys() != {"id", "display_name", "command", "args"}:
             raise ValueError("Invalid ACP preset fields")

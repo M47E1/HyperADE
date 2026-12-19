@@ -6,7 +6,7 @@ from pathlib import Path
 from hyperade_drop.protocol import plain_segment
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_protocol import decode_json, encode_json
-from hyperade_protocol.acp import validate_custom_acp
+from hyperade_protocol.acp import partition_stored_acp, validate_custom_acp
 from hyperade_qr import build_public_https_url
 
 SETUP_LIMIT = 64 << 10
@@ -75,6 +75,7 @@ class SetupStore:
     def __init__(self, data):
         self.path = data / ".hyperade-private" / "setup.json"
         self.legacy_path = data / "setup.json"
+        self.custom_acp_conflicts = []
 
     def load(self):
         try:
@@ -86,15 +87,25 @@ class SetupStore:
             try:
                 self.legacy_path.lstat()
             except FileNotFoundError:
+                self.custom_acp_conflicts = []
                 return validate_setup({})
             raw = read_private(self.legacy_path, max_bytes=SETUP_LIMIT)
-        return validate_setup(decode_json(raw, max_bytes=SETUP_LIMIT))
-
-    def save(self, value):
+        value = decode_json(raw, max_bytes=SETUP_LIMIT)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid setup fields")
+        value["custom_acp"], conflicts = partition_stored_acp(
+            value.get("custom_acp", []), value.pop("custom_acp_conflicts", []))
         value = validate_setup(value)
-        raw = encode_json(value)
+        self.custom_acp_conflicts = conflicts
+        return value
+
+    def save(self, value, *, keep_conflicts=()):
+        value = validate_setup(value)
+        conflicts = [row for row in self.custom_acp_conflicts if row["id"] in keep_conflicts]
+        raw = encode_json(dict(value, custom_acp_conflicts=conflicts) if conflicts else value)
         if len(raw) > SETUP_LIMIT:
             raise ValueError("Setup exceeds size limit")
         with private_directory(self.path.parent, create=True):
             write_private(self.path, raw)
+        self.custom_acp_conflicts = conflicts
         return value

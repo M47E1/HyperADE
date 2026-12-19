@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from email.message import Message
 from ipaddress import ip_address, ip_network
 from pathlib import Path
@@ -21,7 +22,7 @@ from hyperade_hub_gateway.setup import SETUP_LIMIT, SetupStore, validate_setup
 from hyperade_loopback_auth.fs import private_directory, read_private, write_private
 from hyperade_mesh_auth import ClientHandshake, ServerHello, SessionStore, parse_public_key
 from hyperade_node_agent import NodeApp, NodeServer
-from hyperade_protocol import DEFAULT_ALLOWED_CIDRS
+from hyperade_protocol import ADAPTER_IDS, DEFAULT_ALLOWED_CIDRS
 from hyperade_protocol.listeners import BorrowedListener
 from test_hub_gateway import TOKEN, directory_link, request, running
 
@@ -190,6 +191,49 @@ class SetupOnboardingTests(unittest.TestCase):
         self.assertTrue(store.load()["mobile_tailscale"]["enabled"])
         self.assertEqual(read_private(store.legacy_path, max_bytes=SETUP_LIMIT),
                          b'{"host_node":{"enabled":true}}')
+
+    def test_legacy_acp_conflicts_survive_setup_edits_and_can_be_resolved(self):
+        store = SetupStore(self.data)
+        for aid in ADAPTER_IDS:
+            invalid = {"custom_acp": [dict(CUSTOM, id=aid)]}
+            with self.subTest(aid=aid), self.assertRaises(ValueError):
+                validate_setup(invalid)
+            with self.assertRaises(ValueError):
+                store.save(invalid)
+        conflicts = [dict(CUSTOM, id=aid, command="legacy-" + aid, args=["--acp", aid])
+                     for aid in ("goose", "auggie", "cline", "copilot")]
+        raw = json.dumps(dict(custom_acp=[*conflicts, CUSTOM], host_node={"port": 19090})).encode()
+        write_private(store.legacy_path, raw)
+        self.assertEqual(store.load()["custom_acp"], [CUSTOM])
+        self.assertEqual(store.custom_acp_conflicts, conflicts)
+        with patch.object(NodeApp, "_discover_adapters"), patch.object(NodeApp, "_schedule_probes"), \
+                patch("hyperade_node_agent.discovery._locate", return_value=(False, "not_in_path")), \
+                patch("hyperade_hub_gateway.onboarding.running_wsl_distros", return_value=[]):
+            with closing(Gateway(data_dir=self.data)) as hub:
+                state = hub.setup_state()
+                self.assertNotIn("error", state)
+                self.assertEqual(state["host_node"]["port"], 19090)
+                self.assertEqual(state["custom_acp_conflicts"], conflicts)
+                self.assertEqual(hub.local.app._custom_acp, [CUSTOM])
+                self.assertEqual([r["id"] for r in state["custom_acp"] if r.get("conflict")],
+                                 [r["id"] for r in conflicts])
+                self.assertFalse(store.path.exists())
+                hub._save_setup(host_node={"port": 19091})
+                with self.assertRaises(ValueError):
+                    hub.setup_custom_acp(dict(action="add", **conflicts[0]))
+                renamed = dict(conflicts[0], id="my-goose")
+                hub.setup_custom_acp(dict(action="add", **renamed))
+                result = hub.setup_custom_acp(dict(action="remove", id="goose"))
+                self.assertEqual(result["custom_acp_conflicts"], conflicts[1:])
+            with closing(Gateway(data_dir=self.data)) as hub:
+                self.assertEqual(hub.setup_state()["custom_acp_conflicts"], conflicts[1:])
+                for row in conflicts[1:]:
+                    hub.setup_custom_acp(dict(action="remove", id=row["id"]))
+                self.assertEqual(hub.setup_state()["custom_acp_conflicts"], [])
+        self.assertEqual(store.load()["custom_acp"], [CUSTOM, renamed])
+        self.assertEqual(store.custom_acp_conflicts, [])
+        self.assertNotIn("custom_acp_conflicts", json.loads(store.path.read_bytes()))
+        self.assertEqual(store.legacy_path.read_bytes(), raw)
 
     @unittest.skipIf(os.name == "nt", "POSIX directory modes")
     def test_existing_0755_data_directory_is_not_tightened(self):

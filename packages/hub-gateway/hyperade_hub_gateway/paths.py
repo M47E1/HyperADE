@@ -25,17 +25,21 @@ def startup_paths(data_dir, config, ext_dirs, web_dist, *, shared_token=False):
     return data, config, extensions, startup_path(web_dist or DEFAULT_WEB)
 
 
-def read_registry(config):
+def read_registry(config, *, with_presence=False):
+    """Report absence from the anchored read itself, never a separate path check."""
     try:
         with Directory(config.parent) as parent:
             startup_path(parent.path)  # Windows may have expanded a short directory name.
             with parent.open_read(config.name) as stream:
                 registry = decode_json(stream.read((1 << 20) + 1))
+        present = True
     except FileNotFoundError:
+        present = False
         registry = {"schema": 1, "hub": {"ingress_mode": "tailscale-direct"}, "nodes": []}
     except OSError:
         raise PermissionError("Cannot safely read Hub configuration. Check --config.") from None
-    return validate_nodes_registry(registry)
+    registry = validate_nodes_registry(registry)
+    return (registry, present) if with_presence else registry
 
 
 def startup_id(token, data, config, registry, ext_dirs, web_dist, demo, mode_epoch, address, loopback_only):

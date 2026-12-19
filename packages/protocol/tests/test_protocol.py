@@ -14,6 +14,7 @@ sys.path.insert(0, str(PACKAGE))
 
 import hyperade_protocol as p
 from hyperade_protocol import validation
+from hyperade_protocol.acp import partition_stored_acp, validate_custom_acp
 from hyperade_protocol.listeners import BorrowedListener
 
 
@@ -289,6 +290,23 @@ class CodecTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_only_stored_v1_acp_collisions_can_be_quarantined(self):
+        preset = dict(id="custom", display_name="Custom", command="custom-cli", args=["--mode", "acp"])
+        for aid in p.ADAPTER_IDS:
+            row = dict(preset, id=aid)
+            with self.subTest(aid=aid), self.assertRaises(ValueError):
+                validate_custom_acp([row])
+            if aid in ("goose", "auggie", "cline", "copilot"):
+                self.assertEqual(partition_stored_acp([row, preset], []), ([preset], [row]))
+            else:
+                with self.assertRaises(ValueError):
+                    partition_stored_acp([row], [])
+        legacy = dict(preset, id="goose")
+        for rows, conflicts in (([legacy, legacy], []), ([legacy], [legacy]), ([], [preset]),
+                                ([dict(legacy, args=["--bad;arg"])], [])):
+            with self.assertRaises(ValueError):
+                partition_stored_acp(rows, conflicts)
+
     def test_node_id_boundaries(self):
         for value in ("0", "node-a", "a" * 32, "laptop_2"):
             self.assertEqual(p.validate_node_id(value), value)

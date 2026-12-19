@@ -434,14 +434,26 @@ def _apply_v8(db):
         db.execute(statement)
 
 
+def _drop_search_triggers(db):
+    for name in ("messages_ai", "messages_ad", "messages_au"):
+        db.execute("DROP TRIGGER IF EXISTS " + name)
+
+
 def _migrate(db):
     db.create_function("strip_artifacts", 1, artifacts.strip_artifacts)
     db.create_function("strip_event", 1, artifacts.strip_event)
+    db.create_function("fts_text", 1, search.fts_text)
     db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
     current = db.execute("SELECT coalesce(max(version), 0) FROM schema_version").fetchone()[0]
     if current > len(_MIGRATIONS):
         raise ValueError("State database requires a newer Hub")
+    if current < 7:
+        # v7 rewrites indexed bodies. Detach old triggers even on builds without FTS5.
+        _drop_search_triggers(db)
+    if current >= 8:
+        # Early v8 stores lack events.node_generation, required by the v10 index.
+        _apply_v8(db)
     for version, statements in enumerate(_MIGRATIONS[current:], current + 1):
         if version == 8:
             _apply_v8(db)
@@ -451,25 +463,19 @@ def _migrate(db):
         if version == 7:
             _migrate_artifact_streams(db)
         db.execute("INSERT INTO schema_version VALUES (?)", (version,))
-    if current >= 8:
-        _apply_v8(db)
     _configure_search(db)
 
 
 def _configure_search(db):
     # Keep the ordinary table authoritative if a database moves between SQLite builds.
-    available = any(row[0] == "fts5" for row in db.execute("PRAGMA module_list"))
-    if available:
-        db.create_function("fts_text", 1, search.fts_text)
-    installed = db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone()
-    if available == bool(installed):
+    if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
+        _drop_search_triggers(db)
         return
-    if not available:
-        for name in ("messages_ai", "messages_ad", "messages_au"):
-            db.execute("DROP TRIGGER " + name)
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='messages_ai'").fetchone():
         return
     db.execute("DROP TABLE IF EXISTS messages_fts")
-    db.execute("""CREATE VIEW IF NOT EXISTS search_content AS
+    db.execute("DROP VIEW IF EXISTS search_content")
+    db.execute("""CREATE VIEW search_content AS
                   SELECT id, fts_text(body) AS body FROM messages_index""")
     db.execute("""CREATE VIRTUAL TABLE messages_fts
                   USING fts5(body, content='search_content', content_rowid='id', tokenize='unicode61')""")

@@ -337,7 +337,8 @@ class NodeApp(AgentManagement):
         self._adapters, self._health, self._lock, self._closing, self._closed = {}, {}, Lock(), Event(), Event()
         self._discovery_lock = RLock()
         self._agent_config = self.data_dir / "agent-config.json"
-        self._adapter_paths, self._custom_acp = read_agent_config(self._agent_config, custom_acp)
+        self._adapter_paths, self._custom_acp, self._custom_acp_conflicts = read_agent_config(
+            self._agent_config, custom_acp)
         self._auto_probe, self._skip_agy_permissions = auto_probe, False
         self._probe_locks = WeakValueDictionary()
         self._probe_generation, self._probe_thread = 0, None
