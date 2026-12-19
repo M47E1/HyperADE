@@ -300,9 +300,15 @@ CREDENTIAL = re.compile(
     r"|://[^:/\s@]+:[^/\s@]+@|\b(?:password|api[_-]?key|(?:access[_-]?)?token|secret)\s*[:=]\s*[\w.-]{8,}")
 
 
-def binary_private(text, runtime):
+_APPHOST_PDB = re.compile(
+    r"(?i)d:\\a\\_work\\\d+\\s\\artifacts\\obj\\win-x64\.Release\\corehost\\apphost\\standalone\\apphost\.pdb")
+
+
+def binary_private(text, runtime, *, apphost=False):
     if CREDENTIAL.search(text):
         return True
+    if apphost and _APPHOST_PDB.fullmatch(text):
+        return False
     flagged = private_text(text)
     if not runtime or not flagged:
         return bool(flagged)
@@ -332,9 +338,11 @@ def scan(path, problems=None, label="", *, runtime=False):
         text = raw.decode("utf-16")
     elif b"\0" in raw and path.suffix.lower() in {".exe", ".dll", ".pyd", ".webp", ".png", ".ico", ".woff2"}:
         # Inspect string literals rather than interpreting random bytes as file paths.
+        is_apphost = path.name.casefold() == "hyperadeshell.exe"
         for pattern, encoding in ((rb"[ -~]{5,}", "ascii"), (rb"(?:[ -~]\x00){5,}", "utf-16-le")):
             for match in re.finditer(pattern, raw):
-                require(not binary_private(match[0].decode(encoding), runtime), f"local or private text in {path.name}")
+                require(not binary_private(match[0].decode(encoding), runtime, apphost=is_apphost),
+                        f"local or private text in {path.name}")
         return
     else:
         text = raw.decode("utf-8-sig", errors="replace")
