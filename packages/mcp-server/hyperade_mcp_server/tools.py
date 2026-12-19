@@ -29,6 +29,8 @@ from hyperade_protocol import (
     validate_node_id,
 )
 
+from . import room_tools
+
 MAX_HANDOFF_BYTES = 17 << 20
 MAX_PATCH_BYTES = 16 << 20
 _LOOPBACK_HOSTS = frozenset(("127.0.0.1", "::1", "localhost"))
@@ -169,7 +171,7 @@ class HubClient:
         return conn, token
 
     def request_json(self, method: str, path: str, *, body=None, max_bytes: int = DEFAULT_MAX_JSON_BYTES,
-                     timeout: float | None = None, cancel_event: Event | None = None):
+                     timeout: float | None = None, cancel_event: Event | None = None, room_token: str | None = None):
         if cancel_event is not None and cancel_event.is_set():
             raise _Cancelled()
         payload = encode_json(body) if body is not None else None
@@ -181,6 +183,11 @@ class HubClient:
             sock = conn.sock
             fd = sock.fileno() if sock is not None else -1
             headers = {"Host": self.authority, HEADER_TOKEN: token, "Connection": "close"}
+            if room_token is not None:
+                if (method != "POST" or not path.startswith(room_tools.ROOM_MCP)
+                        or not re.fullmatch(r"[!-~]{1,128}", room_token)):
+                    raise ToolError(400, "invalid_request", "Invalid Room request")
+                headers["X-HyperADE-Room-Token"] = room_token
             if payload is not None:
                 headers["Content-Type"] = "application/json"
                 headers["Content-Length"] = str(len(payload))
@@ -512,17 +519,24 @@ _SPAWN_SCHEMA = {
 
 
 class ToolRegistry:
-    """Dispatches the 7 HyperADE MCP tools against a verified HubClient."""
+    """Dispatch baseline tools and optional seat-bound Room tools via a verified HubClient."""
 
-    def __init__(self, hub: HubClient, *, allow_spawn: bool = False, approval_timeout: float | None = None):
+    def __init__(self, hub: HubClient, *, allow_spawn: bool = False, approval_timeout: float | None = None,
+                 room_token: str | None = None):
         self.hub = hub
+        self._room_token = room_token
         self.allow_spawn = bool(allow_spawn)
         self.approval_timeout = approval_timeout
         self._lock = Lock()
         self._active_approvals: set[str] = set()
 
     def list_tools(self) -> list[dict]:
-        return [*_TOOL_SCHEMAS, _SPAWN_SCHEMA] if self.allow_spawn else list(_TOOL_SCHEMAS)
+        tools = list(_TOOL_SCHEMAS)
+        if self.allow_spawn:
+            tools.append(_SPAWN_SCHEMA)
+        if self._room_token:
+            tools.extend(room_tools.TOOLS.values())
+        return tools
 
     def _expect_ok(self, status: int, data) -> dict:
         if not 200 <= status < 300:
@@ -542,6 +556,21 @@ class ToolRegistry:
             self._cancel_on_hub(aid)
 
     def call(self, name: str, arguments: dict, *, cancel_event: Event | None = None) -> dict:
+        if self._room_token and name in room_tools.TOOLS:
+            schema = room_tools.TOOLS[name]["inputSchema"]
+            _check_keys(arguments, schema["required"], schema["properties"])
+            path = room_tools.ROOM_MCP + name.removeprefix("hyperade_room_")
+            try:
+                status, data = self.hub.request_json(
+                    "POST", path, body=arguments, room_token=self._room_token, cancel_event=cancel_event,
+                    **room_tools.request_options(name, arguments))
+            except ValueError as exc:
+                raise ToolError(400, "invalid_arguments", "Invalid Room arguments; check types and required epochs") from exc
+            except _Cancelled:
+                raise ToolError(499, "cancelled", "Room request cancelled") from None
+            if status == 501 and isinstance(data, dict) and data.get("error") == "use_drop_v2_or_handoff":
+                raise ToolError(status, data["error"], "Use Drop v2 or handoff for remote artifacts")
+            return self._expect_ok(status, data)
         if name == "hyperade_spawn_worker":
             if not self.allow_spawn:
                 raise ToolError(403, "forbidden", "hyperade_spawn_worker is disabled; pass --allow-spawn to enable")

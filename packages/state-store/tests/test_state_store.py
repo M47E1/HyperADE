@@ -56,7 +56,7 @@ class StoreTests(unittest.TestCase):
                 for name, value in (("journal_mode", "wal"), ("synchronous", 1), ("foreign_keys", 1),
                                     ("busy_timeout", 5000)):
                     self.assertEqual(db.execute("PRAGMA " + name).fetchone()[0], value)
-                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 14)))
+                self.assertEqual([row[0] for row in db.execute("SELECT version FROM schema_version")], list(range(1, 15)))
             for suffix in ("", "-wal", "-shm"):
                 path = self.root / ("state.db" + suffix)
                 if os.name == "nt":
@@ -64,6 +64,28 @@ class StoreTests(unittest.TestCase):
                 else:
                     self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             self.restart()
+
+    def test_v13_upgrade_room_budget_and_wait_edge_lifetime(self):
+        from unittest.mock import patch
+        from hyperade_state_store import db as store_db, rooms
+
+        with patch.object(store_db, "_MIGRATIONS", store_db._MIGRATIONS[:13]):
+            legacy = StateStore(self.root / "v13")
+            self.addCleanup(legacy.close)
+            with legacy.transaction() as db:
+                rooms.create_room(db, "Existing", "divide", room_id="room")
+            legacy.close()
+        upgraded = StateStore(self.root / "v13")
+        self.addCleanup(upgraded.close)
+        with upgraded.transaction() as db:
+            self.assertEqual(rooms.get_room(db, "room")["title"], "Existing")
+            db.execute("INSERT INTO room_budgets(root_id,room_id,updated_at) VALUES ('root','room',1)")
+            self.assertEqual(tuple(db.execute("SELECT used_count,max_count FROM room_budgets").fetchone()), (0, 20))
+            db.execute("INSERT INTO room_wait_edges VALUES ('room','a','b',1,10)")
+            db.execute("DELETE FROM rooms WHERE id='room'")
+            self.assertFalse(db.execute("SELECT 1 FROM room_budgets").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM room_wait_edges").fetchone())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_push_v10_upgrade_limit_and_rotation(self):
         from unittest.mock import patch

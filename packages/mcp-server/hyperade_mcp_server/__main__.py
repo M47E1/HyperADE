@@ -6,6 +6,7 @@ from threading import Thread
 
 from hyperade_loopback_auth import DEFAULT_HOST, DEFAULT_PORT
 
+from .room_tools import load_room_token
 from .server import McpServer, parse_http_bind, serve_http, serve_stdio
 from .tools import HubClient, ToolRegistry, validate_loopback_host
 
@@ -20,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hub-host", default=DEFAULT_HOST, help=f"Local Hub loopback host (default: {DEFAULT_HOST})")
     parser.add_argument("--hub-port", type=int, default=DEFAULT_PORT, help=f"Local Hub port (default: {DEFAULT_PORT})")
     parser.add_argument("--token-file", help="Path to the Hub loopback token file (default: standard token path)")
+    parser.add_argument("--room-token-file", help="Private seat token file (otherwise HYPERADE_ROOM_TOKEN)")
     parser.add_argument("--allow-spawn", action="store_true", help="Enable hyperade_spawn_worker (disabled by default)")
     return parser
 
@@ -34,7 +36,7 @@ def main(argv=None) -> int:
             raise ValueError("--hub-port must be in 1..65535")
         bind = parse_http_bind(args.http) if args.http is not None else None
         hub = HubClient(host=hub_host, port=args.hub_port, token_file=args.token_file)
-        mcp = McpServer(ToolRegistry(hub, allow_spawn=args.allow_spawn))
+        mcp = McpServer(ToolRegistry(hub, allow_spawn=args.allow_spawn, room_token=load_room_token(args.room_token_file)))
         if bind is None:
             serve_stdio(mcp)
             return 0

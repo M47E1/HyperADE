@@ -36,7 +36,7 @@ class MigrationTests(unittest.TestCase):
                 for first in (True, False):
                     with closing(StateStore(folder)) as store, store.transaction() as db:
                         versions = [r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")]
-                        self.assertEqual(versions, list(range(1, 14)))
+                        self.assertEqual(versions, list(range(1, len(store_db._MIGRATIONS) + 1)))
                         self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
                         indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'idx_room_%'")}

@@ -56,6 +56,7 @@ from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, FILES_ROUTE, GIT_ACTIO
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
+from .room_broker import ROOM_MCP, handle_room_mcp
 from .setup import SETUP_LIMIT
 from .ssh_nodes import SSH_ROOT
 from .stt import composer_route, handle_composer_route
@@ -576,6 +577,20 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith(UPDATE):
                 return self._update_route(path, url, peer, epoch=epoch)
             loop = peer.is_loopback and not tunnel
+            if path.startswith(ROOM_MCP):
+                deferred_body = True
+                if not loop or self._mobile() or "Authorization" in self.headers:
+                    raise AdapterError(403, "forbidden", "Room MCP requires local loopback")
+                if hub.demo_mode:
+                    raise AdapterError(409, "room_disabled_in_demo", "Room MCP is disabled in demo mode")
+                if not self._primary_local(peer):
+                    raise AdapterError(403, "forbidden", "Room MCP requires the primary local listener")
+                if self.command != "POST":
+                    raise AdapterError(405, "method_not_allowed", "Expected POST")
+                if self.path != path:
+                    raise ValueError("Unexpected Room MCP path or query")
+                return self._send(handle_room_mcp(self, hub, path[len(ROOM_MCP):], epoch=epoch,
+                                                  owner=accepts(srv.token, self._one(HEADER_TOKEN))))
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if composer or FILES_ROUTE.fullmatch(path):

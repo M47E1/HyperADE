@@ -254,6 +254,23 @@ _MIGRATIONS = (
             PRIMARY KEY(room_id, seat_id, stream_key)
         )""",
     ),
+    (
+        """CREATE TABLE room_budgets (
+            root_id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            used_count INTEGER NOT NULL DEFAULT 0,
+            max_count INTEGER NOT NULL DEFAULT 20,
+            updated_at REAL NOT NULL
+        )""",
+        """CREATE TABLE room_wait_edges (
+            room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+            waiter_seat_id TEXT NOT NULL,
+            target_seat_id TEXT NOT NULL,
+            msg_id INTEGER NOT NULL,
+            expires_at REAL NOT NULL,
+            PRIMARY KEY(room_id, waiter_seat_id, msg_id)
+        )""",
+    ),
 )
 
 

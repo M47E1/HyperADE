@@ -49,11 +49,25 @@ def _workspace(local, task):
     aid, wid = task["adapter_id"], task["workspace_id"]
     if not wid or aid not in local.adapters:
         raise made.BindingChanged()
-    # Workspace IDs are adapter-scoped. Codex also accepts a path as the ID,
-    # but only when that path is present in this adapter's current catalog.
-    roots = {row["path"] for row in local.app.list_workspaces(aid)
-             if isinstance(row.get("path"), str) and row["path"]
-             and (row.get("id") == wid or aid == "codex" and Path(row["path"]) == Path(wid))}
+    if task.get("worktree_task_id") is not None:
+        # Never fall back to the main workspace if the managed checkout disappeared.
+        try:
+            from hyperade_git_ops import GitOpError
+        except ModuleNotFoundError:
+            raise AdapterError(503, "git_ops_unavailable", "Git operations are unavailable") from None
+        try:
+            rows = local.app.worktrees(aid, wid, "list")
+        except (GitOpError, AdapterError):
+            raise made.BindingChanged() from None
+        roots = {row["path"] for row in rows if row.get("is_hyperade") is True
+                 and row.get("task_id") == task["worktree_task_id"]
+                 and (not task["worktree_branch"] or row.get("branch") == task["worktree_branch"])}
+    else:
+        # Workspace IDs are adapter-scoped. Codex also accepts a path as the ID,
+        # but only when that path is present in this adapter's current catalog.
+        roots = {row["path"] for row in local.app.list_workspaces(aid)
+                 if isinstance(row.get("path"), str) and row["path"]
+                 and (row.get("id") == wid or aid == "codex" and Path(row["path"]) == Path(wid))}
     if len(roots) != 1:
         raise made.BindingChanged()
     root = Path(roots.pop())
@@ -75,6 +89,33 @@ def _read(root, rel_path):
     stamp = checked_read(path, made.MAX_BYTES)
     data = checked_read(path, made.MAX_BYTES, expected=stamp)
     return relative, data, (len(data), sha256(data).hexdigest())
+
+
+def _fingerprints(root, paths):
+    files = {}
+    for name in paths:
+        path, _, fingerprint = _read(root, name)
+        files[path] = fingerprint
+    return files
+
+
+def prepare_room_artifacts(local, seat, task_id, paths):
+    """Check files outside DB/Hub locks; the caller rechecks the seat at commit."""
+    if not isinstance(paths, list) or not 1 <= len(paths) <= made.MAX_ITEMS:
+        raise ValueError("Expected a bounded artifact list")
+    paths = dict.fromkeys(map(_relative, paths))
+    try:
+        root = _workspace(local, seat)
+        with Directory(root) as directory:
+            files = _fingerprints(root, paths)
+            if _workspace(local, seat) != root:
+                raise made.BindingChanged()
+            directory.same_location()
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise AdapterError(413, "artifact_too_large", "Artifact too large") from None
+        raise AdapterError(400, "unsafe_artifact", "Unsafe artifact") from None
+    return made.Binding(task_id, seat["node_id"], seat["adapter_id"], str(root), scope="room_task"), files
 
 
 def _item(items, artifact_id):
@@ -118,10 +159,7 @@ def _serve(hub, task_id, artifact_id, paths):
             if path != item["rel_path"] or fingerprint != (item["size_bytes"], item["sha256"]):
                 raise AdapterError(409, "artifact_changed", "Artifact changed")
         else:
-            files = {}
-            for name in paths:
-                path, _, fingerprint = _read(root, name)
-                files[path] = fingerprint
+            files = _fingerprints(root, paths)
         if local is not hub.local or str(_workspace(local, task)) != binding.workspace_root_real:
             raise made.BindingChanged()
         directory.same_location()

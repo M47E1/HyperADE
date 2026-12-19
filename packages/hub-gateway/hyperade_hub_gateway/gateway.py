@@ -66,6 +66,7 @@ from .notify import NotifyStore
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
+from .room_broker import RoomBroker
 from .ssh_nodes import SshNodeManager
 from .stt import ComposerStore
 from .tailscale import TAILNET, discover_peers
@@ -397,6 +398,7 @@ class Gateway(SetupOnboarding):
         self.composer = ComposerStore(data)
         self.ssh_nodes = SshNodeManager(self)
         self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
+        self.room_broker = RoomBroker(self)
         self._init_setup()
         try:
             if not demo:
@@ -1792,6 +1794,7 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
+                        self.room_broker.enter_demo()
                         if isinstance(self.local, EmbeddedNode):
                             local_terminals = self.local.app.terminals
                         self._recovery_pending = False
@@ -2217,6 +2220,7 @@ class Gateway(SetupOnboarding):
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()
+        self.room_broker.close()
         with self._decision_handlers_lock:
             self._decision_handlers.clear()
         acquired = []

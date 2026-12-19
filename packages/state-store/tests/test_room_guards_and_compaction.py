@@ -40,7 +40,7 @@ class SnapshotMigrationTests(unittest.TestCase):
             for first in (True, False):
                 with closing(StateStore(folder)) as store, store.transaction() as db:
                     self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")],
-                                     list(range(1, 14)))
+                                     list(range(1, len(store_db._MIGRATIONS) + 1)))
                     self.assertEqual(rooms.get_room(db, ROOM), room)
                     self.assertEqual(rooms.list_seats(db, ROOM), seats)
                     if first:
