@@ -396,12 +396,17 @@ def check_bundle(findings):
     parser = EntryAssets()
     parser.feed(index.read_text(encoding="utf-8-sig"))
     parser.close()
-    paths = set()
+    paths, raw_paths = set(), []
     for ref in parser.refs:
         url = urlsplit(ref or "")
         if not url.path or url.netloc or url.scheme:
             raise ValueError(f"non-local or empty bundle entry: {ref!r}")
-        path = (dist / unquote(url.path).lstrip("/")).resolve()
+        rel_ref = Path(unquote(url.path).lstrip("/"))
+        if rel_ref.is_absolute() or ".." in rel_ref.parts:
+            raise ValueError(f"invalid bundle entry: {ref!r}")
+        raw = dist / rel_ref
+        raw_paths.append(raw)
+        path = raw.resolve()
         if not path.is_relative_to(dist.resolve()) or path.suffix.lower() not in {".js", ".mjs", ".css"}:
             raise ValueError(f"invalid bundle entry: {ref!r}")
         paths.add(path)
@@ -434,7 +439,12 @@ def check_bundle(findings):
             if not chunk or not chunk.get("file"):
                 raise ValueError(f"missing build chunk: {key}")
             for ref in [chunk["file"], *chunk.get("css", [])]:
-                path = (dist / ref).resolve()
+                rel_ref = Path(ref)
+                if rel_ref.is_absolute() or ".." in rel_ref.parts:
+                    raise ValueError(f"invalid route asset: {ref}")
+                raw = dist / rel_ref
+                raw_paths.append(raw)
+                path = raw.resolve()
                 if not path.is_relative_to(dist.resolve()) or path.suffix not in {".js", ".mjs", ".css"}:
                     raise ValueError(f"invalid route asset: {ref}")
                 assets.add(path)
@@ -471,7 +481,7 @@ def check_bundle(findings):
         if disk.suffix.lower() in {".html", ".js", ".mjs", ".css", ".json", ".svg", ".webmanifest", ".md", ".txt"}:
             check_text(rel, disk.read_text(encoding="utf-8-sig"), findings)
     all_assets = sorted(set().union(*(assets for _, assets in layouts)))
-    if any(not require_safe(p) for p in all_assets):
+    if any(not require_safe(p) for p in dict.fromkeys((*raw_paths, *all_assets))):
         return
     sizes = {p: len(gzip.compress(p.read_bytes(), compresslevel=6, mtime=0)) for p in all_assets}
     for label, assets in layouts:

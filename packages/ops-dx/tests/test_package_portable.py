@@ -151,9 +151,22 @@ class BundleBuilderTests(unittest.TestCase):
             return orig_read_bytes(path_self, *args, **kwargs)
 
         findings2 = []
-        with patch.object(audit, "ROOT", self.root), patch.object(Path, "read_bytes", guarded_read_bytes):
+        with patch.object(audit, "ROOT", self.root), patch.object(Path, "read_bytes") as rb:
             audit.check_bundle(findings2)
+            rb.assert_not_called()
         self.assertTrue(any(secret_name in item for item in findings2), findings2)
+        # An in-dist link (HTML entry or manifest asset) is rejected before .resolve() deduplication or gzip reads.
+        (dist / "index.html").write_text('<script src="/a.js"></script><link rel="stylesheet" href="/a.css">', encoding="utf-8")
+        (dist / secret_name).unlink()
+        orig_indirect = audit.indirect
+        for linked_name in ("a.js", "TopologyView.js"):
+            findings3 = []
+            with (patch.object(audit, "ROOT", self.root),
+                  patch.object(audit, "indirect", side_effect=lambda p, n=linked_name: p.name == n or orig_indirect(p)),
+                  patch.object(Path, "read_bytes") as rb):
+                audit.check_bundle(findings3)
+                rb.assert_not_called()
+            self.assertTrue(any(linked_name in item for item in findings3), findings3)
 
     def test_owned_private_files_and_legacy_issue_tracker_migration(self):
         from types import SimpleNamespace
