@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import { extErrorText, readExtensionConfig, saveExtensionConfig, type ExtensionConfigResponse } from '../extensionsApi';
+import {
+  extErrorText, preflightExtensionConfig, readExtensionConfig, saveExtensionConfig,
+  type ExtensionConfigPreflight, type ExtensionConfigResponse,
+} from '../extensionsApi';
 import { t } from '../i18n';
 import { getState } from '../state';
 import type { ExtensionConfigField, ExtensionConfigOption, ExtensionEntry } from '../types';
@@ -24,62 +27,7 @@ function optionLabel(opt: ExtensionConfigOption): string {
   return typeof opt === 'string' ? opt : opt.label;
 }
 
-const addressKeys = new Set(['url', 'uri', 'endpoint', 'host', 'origin', 'server', 'address', 'backend']);
-
-function serviceUrl(value: unknown) {
-  if (typeof value !== 'string' || /[\s\\\x00-\x1f\x7f\x85]/.test(value)) return;
-  const address = /^(?:(https?):)?\/\/([^/?#]+)/i.exec(value);
-  if (!address || address[2].includes('@')) return;
-  const authority = /^(\[[^\[\]]+\]|[^\[\]:]+)(?::(\d*))?$/.exec(address[2]);
-  if (!authority) return;
-  const [, host, rawPort] = authority;
-  const port = rawPort ? Number(rawPort) : null;
-  if (port !== null && (port === 0 || port > 65535)) return;
-  const bracketed = host.startsWith('[');
-  const name = bracketed ? host.slice(1, -1) : host;
-  if (/[/?#@:]/.test(name.replaceAll(':', '').normalize('NFKC'))) return;
-  let hostname: string;
-  // Check IPvFuture's lowercase 'v' before case folding. Only IPv6 goes through WHATWG URL.
-  if (bracketed && !/^v[0-9a-fA-F]+\..+$/.test(name)) {
-    const ipv6 = /^([0-9a-fA-F:.]+)(%[^%]+)?$/.exec(name);
-    if (!ipv6 || !ipv6[1].includes(':')) return;
-    try {
-      hostname = new URL('http://[' + ipv6[1] + ']').hostname.slice(1, -1) + (ipv6[2] ?? '');
-    } catch { return; }
-  } else {
-    // urlsplit preserves everything from the first '%' onward, even outside IPv6 zone IDs.
-    hostname = name.replace(/^[^%]+/, prefix => prefix.toLowerCase());
-  }
-  const scheme = address[1]?.toLowerCase();
-  return scheme ? [scheme, hostname, port ?? (scheme === 'https' ? 443 : 80)] : ['//', hostname, port];
-}
-
-// save_config overlays submitted non-secret keys; omitted optional fields retain their saved values.
-function normalValues(
-  schema: readonly ExtensionConfigField[], values: Record<string, unknown>, base: Record<string, unknown> = {},
-) {
-  const normal = { ...base };
-  for (const { key, type } of schema) {
-    if (type !== 'secret' && Object.hasOwn(values, key)) normal[key] = values[key];
-  }
-  return normal;
-}
-
-// Compare the same per-field bindings as the hub, including added/removed services and mixed selectors.
-function serviceOrigins(schema: readonly ExtensionConfigField[], values: Record<string, unknown>) {
-  const origins: Record<string, unknown> = {};
-  for (const field of schema) {
-    const { key, type } = field;
-    const addressString = type === 'string' && addressKeys.has(key.slice(key.lastIndexOf('_') + 1));
-    if (type !== 'url' && type !== 'select' && !addressString) continue;
-    const value = values[key] ?? field.default;
-    const origin = serviceUrl(value);
-    if (type === 'url' || origin || serviceUrl(field.default) || field.options?.some(opt => serviceUrl(optionValue(opt)))) {
-      origins[key] = origin ?? ['opaque', value ?? null];
-    }
-  }
-  return JSON.stringify(origins);
-}
+type Check = { draft: string; result?: ExtensionConfigPreflight; error?: string };
 
 function configuredFlag(value: unknown) {
   if (value && typeof value === 'object' && 'configured' in value && typeof value.configured === 'boolean') {
@@ -115,6 +63,7 @@ export function buildConfigPayload(
   values: Readonly<FormValues>,
   secretConfigured: Readonly<Record<string, boolean>>,
   secretClear: Readonly<Record<string, boolean>>,
+  originStatus?: ExtensionConfigPreflight['origin_status'],
 ): { payload: Record<string, unknown>; errors: Record<string, string> } {
   const payload: Record<string, unknown> = {};
   const errors: Record<string, string> = {};
@@ -153,7 +102,7 @@ export function buildConfigPayload(
       const trimmed = raw.trim();
       if (trimmed === '') {
         if (required) errors[key] = t('extCfgRequired');
-      } else if (trimmed.startsWith('//') || !serviceUrl(trimmed)) {
+      } else if (originStatus?.[key] === 'invalid') {
         errors[key] = t('extCfgUrlInvalid');
       } else {
         payload[key] = trimmed;
@@ -181,10 +130,12 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
   );
   const [secretConfigured, setSecretConfigured] = useState<Record<string, boolean>>({});
   const [secretClear, setSecretClear] = useState<Record<string, boolean>>({});
-  const savedNormal = useRef<Record<string, unknown>>({});
-  const { payload, errors } = buildConfigPayload(schema, values, secretConfigured, secretClear);
-  const effective = normalValues(schema, payload, savedNormal.current);
-  const originChanged = serviceOrigins(schema, savedNormal.current) !== serviceOrigins(schema, effective);
+  const [checked, setChecked] = useState<Check>();
+  // Key the verdict by the submitted patch, never by password input or the order of replies.
+  const normal = buildConfigPayload(schema.filter(f => f.type !== 'secret'), values, {}, {}).payload;
+  const draft = JSON.stringify(normal);
+  const check = checked?.draft === draft ? checked : undefined;
+  const { payload, errors } = buildConfigPayload(schema, values, secretConfigured, secretClear, check?.result?.origin_status);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -228,7 +179,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         const nextSchema = Array.isArray(res?.schema) ? res.schema : (ext.config_schema ?? []);
         const raw = res?.values && typeof res.values === 'object' ? res.values : {};
         const init = initialFormState(nextSchema, raw);
-        savedNormal.current = normalValues(nextSchema, raw);
+        setChecked(undefined);
         setSchema(nextSchema);
         setValues(init.values);
         setSecretConfigured(init.secretConfigured);
@@ -249,6 +200,25 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
     };
   }, [ext.id, epoch, demo, localSetup, reloadTick]);
 
+  useEffect(() => {
+    if (loading || loadError || saving || demo || !localSetup || check) return;
+    const abort = new AbortController();
+    function accept(next: Check) {
+      const state = getState();
+      if (!abort.signal.aborted && mountedRef.current && state.epoch === epoch &&
+        !state.demo && state.mesh?.local_setup === true) setChecked(next);
+    }
+    const timer = setTimeout(() => {
+      void preflightExtensionConfig(ext.id, normal, abort.signal)
+        .then(result => accept({ draft, result }))
+        .catch(err => accept({ draft, error: extErrorText(err) }));
+    }, 150);
+    return () => {
+      clearTimeout(timer);
+      abort.abort();
+    };
+  }, [draft, check, loading, loadError, saving, ext.id, epoch, demo, localSetup]);
+
   function setValue(key: string, next: string | boolean) {
     setValues(prev => ({ ...prev, [key]: next }));
     setFieldErrors(prev => {
@@ -260,7 +230,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
   }
 
   async function submit() {
-    if (saving || loading || demo || !localSetup) return;
+    if (saving || loading || demo || !localSetup || !check?.result) return;
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) return;
     const startEpoch = epoch;
@@ -293,7 +263,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         nextClear[key] = false;
         nextValues[key] = '';
       }
-      savedNormal.current = normalValues(schema, returned, effective);
+      setChecked(undefined);
       setValues(nextValues);
       setSecretConfigured(nextSecretConfigured);
       setSecretClear(nextClear);
@@ -318,6 +288,9 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
       </div>
     </div> : <form class="ext-config-form" noValidate onSubmit={event => { event.preventDefault(); void submit(); }}>
       {saveError && <Notice error>{saveError}</Notice>}
+      {check?.error !== undefined && <Notice error>
+        {check.error} <button type="button" onClick={() => setChecked(undefined)}>{t('retry')}</button>
+      </Notice>}
       {schema.map(field => {
         const err = fieldErrors[field.key];
         const labelText = field.required ? `${field.label} *` : field.label;
@@ -338,7 +311,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         if (field.type === 'secret') {
           const configured = secretConfigured[field.key] === true;
           const clearing = secretClear[field.key] === true;
-          const warn = configured && originChanged && !clearing;
+          const warn = configured && check?.result?.origin_changed && !clearing && !values[field.key];
           const placeholder = clearing || warn ? t('extCfgWillClear') : configured ? t('extCfgConfigured') : '';
           return <div class="field" key={field.key}>
             <label class="field">
@@ -395,7 +368,7 @@ export function ExtensionConfigForm({ ext, epoch, localSetup, demo, close, onSav
         </div>;
       })}
       <div class="row wrap">
-        <button type="submit" class="primary" disabled={saving || !localSetup || demo}>
+        <button type="submit" class="primary" disabled={saving || !localSetup || demo || !check?.result}>
           {saving ? t('extCfgSaving') : t('extCfgSave')}
         </button>
         <button type="button" disabled={saving} onClick={close}>{t('cancel')}</button>

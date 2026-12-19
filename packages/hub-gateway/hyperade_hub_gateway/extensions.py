@@ -166,11 +166,15 @@ def _secrets_match(manifest, normal, secrets, origins):
 def _service_field(field, value):
     if field["type"] == "url":
         return True
-    if field["type"] not in ("select", "string"):
+    if field["type"] == "string":
+        # Address syntax signals intent, not validity. Bind malformed and non-HTTP targets
+        # by exact value, but not display labels, plain modes or URLs embedded in prose.
+        return field["key"].rsplit("_", 1)[-1] in _ADDRESS_KEYS and any(
+            isinstance(v, str) and re.match(r"(?:[a-z][a-z0-9+.-]*:(?!\s)|//)", v.strip(), re.I)
+            for v in (value, field.get("default")))
+    if field["type"] != "select":
         return False
-    # Free text can be a display label. Selectors declare their own possible targets.
-    if field["type"] == "string" and field["key"].rsplit("_", 1)[-1] not in _ADDRESS_KEYS:
-        return False
+    # A selector declares a service only if it offers a usable URL.
     options = [opt if isinstance(opt, str) else opt["value"] for opt in field.get("options", ())]
     return any(_service_url(v) is not None for v in (value, field.get("default"), *options))
 
@@ -210,6 +214,25 @@ def _service_origins(manifest, normal):
         if _service_field(field, value):
             origins[key] = _service_origin(value)
     return origins
+
+
+def _normal_patch(fields, previous, values, *, preflight=False):
+    if not isinstance(values, dict) or values.keys() - fields.keys():
+        raise ValueError("Unknown configuration key")
+    normal, invalid = previous.copy(), {}
+    for key, value in values.items():
+        field = fields[key]
+        if field["type"] == "secret":
+            if preflight:
+                raise ValueError("Preflight accepts only non-secret settings")
+            continue
+        try:
+            normal[key] = validate_config_value(field, value)
+        except ValueError:
+            if not preflight or field["type"] != "url":
+                raise
+            invalid[key] = "invalid"
+    return normal, invalid
 
 
 def _remove_contents(root):
@@ -596,20 +619,24 @@ class ExtensionStateStore:
                 values[key] = {"configured": bool(values.get(key))}
         return {"values": values, "schema": schema}
 
+    def preflight_config(self, ext_id, manifest, values):
+        """Compare the actual save overlay without reading secrets or returning addresses or hashes."""
+        fields = {f["key"]: f for f in manifest.get("config_schema", [])}
+        with self._lock:
+            previous = _read_private_object(self._config_paths(ext_id)[0])
+        normal, invalid = _normal_patch(fields, previous, values, preflight=True)
+        origins = _service_origins(manifest, normal)
+        return {"origin_changed": not invalid and origins != _service_origins(manifest, previous),
+                "origin_status": {key: origin[0] for key, origin in origins.items()} | invalid}
+
     def save_config(self, ext_id, manifest, values):
         fields = {f["key"]: f for f in manifest.get("config_schema", [])}
-        if not isinstance(values, dict) or values.keys() - fields.keys():
-            raise ValueError("Unknown configuration key")
         with self.lock(), self._lock:
             config_path, secret_path = self._config_paths(ext_id)
             old_normal, old_secrets = _read_private_object(config_path), _read_private_object(secret_path)
-            normal = old_normal.copy()
+            normal, _ = _normal_patch(fields, old_normal, values)
             previous_origins = _service_origins(manifest, old_normal)
             matched = _secrets_match(manifest, old_normal, old_secrets, previous_origins)
-            for key, value in values.items():
-                field = fields[key]
-                if field["type"] != "secret":
-                    normal[key] = validate_config_value(field, value)
             # Discard stale credentials before applying explicit replacements, in either key order.
             origins = _service_origins(manifest, normal)
             secrets = old_secrets.copy() if matched and previous_origins == origins else {}
@@ -921,6 +948,9 @@ class _LoadPolicy:
         _, manifest = self.lookup(ext_id)
         if values is None:
             return self.store.public_config(ext_id, manifest)
+        # Leading underscores are forbidden in manifest keys, so existing flat patches stay unambiguous.
+        if isinstance(values, dict) and values.keys() == {"_preflight"}:
+            return self.store.preflight_config(ext_id, manifest, values["_preflight"])
         return self.store.save_config(ext_id, manifest, values)
 
     def toggle(self, ext_id, payload, reload):

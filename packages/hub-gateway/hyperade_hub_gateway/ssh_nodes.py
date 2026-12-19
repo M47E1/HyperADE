@@ -647,7 +647,7 @@ class SshNodeManager:
             return False
         node_id, reg = spec["id"], spec["registration_id"]
         stamp = self._search_stamp(spec)
-        if not stamp or self._search_owners.get(node_id) == stamp:
+        if not stamp or node_id in self.hub._unowned_search_ids or self._search_owners.get(node_id) == stamp:
             return False
         # Under the Hub lock, before publishing the connection. Never adopt existing projections.
         with self.hub.store.transaction() as db:
@@ -754,8 +754,7 @@ class SshNodeManager:
                 cancelled_inbox = inbox.cancel_node(db, node_id)
             inbox_service.discard_decision_handlers(self.hub, cancelled_room)
             self.hub.log.purge_node(node_id)
-            if node_id not in self.hub._unowned_search_ids:
-                search.update(self.hub.store, search.purge_nodes, {node_id})
+            search.update(self.hub.store, search.purge_nodes, {node_id})
             self.hub.log.reset(self.hub.store)
             if cancelled_inbox or cancelled_room:
                 inbox_service.broadcast_inbox_updated(self.hub)

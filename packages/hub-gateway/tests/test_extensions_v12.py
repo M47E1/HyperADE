@@ -263,6 +263,114 @@ def register_hub(ctx):
         store.save_config("example", manifest, {"service_endpoint": "//b.test"})
         self.assertNotIn("key", store.get_config("example", manifest))
 
+    def test_config_preflight_is_read_only_and_matches_save(self):
+        fields = [SCHEMA[0], SCHEMA[-1], dict(SCHEMA[1], key="service_endpoint"),
+                  dict(SCHEMA[1], key="provider_label"),
+                  dict(SCHEMA[4], key="region", default="local", options=[
+                      "local", "manual", "//node.1", {"value": "https://one.test", "label": "One"},
+                      "https://ONE.test:443/path", "https://two.test"]),
+                  dict(SCHEMA[4], key="caption", options=["full", "ftp://two.test", "https://a.test:bad"])]
+        self.start(fixture(self.root, "example", backend=BACKEND, config_schema=fields))
+        path = BASE + "/config"
+        saved = self.api("POST", path, {"key": "keep-private", "region": "https://one.test",
+                                         "service_endpoint": "http://node.1/v1"})
+        files = ExtensionStateStore(self.data)._config_paths("example")
+        before = [f.read_bytes() for f in files]
+        status = dict(host="https", service_endpoint="http", region="https")
+        for patch_value, changed, overrides in (
+                ({}, False, {}),
+                (dict(provider_label="https://two.test", caption="ftp://two.test"), False, {}),
+                (dict(host="https://EXAMPLE.test:443/path?x=1#part", region="https://ONE.test:443/path",
+                      service_endpoint="HTTP://NODE.1:00080/v2"), False, {}),
+                (dict(region="https://two.test"), True, {}),
+                (dict(region="manual"), True, dict(region="opaque")),
+                (dict(region="//node.1"), True, dict(region="//")),
+                (dict(service_endpoint="ftp://node.1"), True, dict(service_endpoint="opaque")),
+                (dict(host="https://[v1.fe80]:65535"), True, {}),
+                *((dict(host=url), False, dict(host="invalid")) for url in (
+                    "https://[v1.fe80]:0", "https://[v1.fe80]:65536", "https://[v1.fe80]:bad",
+                    "http://@node.1", "ftp://node.1", "//node.1", "not a url"))):
+            with self.subTest(patch=patch_value):
+                self.assertEqual(self.api("POST", path, {"_preflight": patch_value}),
+                                 {"origin_changed": changed, "origin_status": status | overrides})
+        for invalid in (None, [], {"key": "never-preview"}, {"unknown": "value"}, {"region": "missing"}):
+            self.api("POST", path, {"_preflight": invalid}, 400)
+        self.assertEqual([f.read_bytes() for f in files], before)
+        self.assertEqual(self.api("GET", path), saved)
+        same = self.api("POST", path, {"values": {"region": "https://ONE.test:443/path"}})
+        self.assertEqual(same["values"]["key"], {"configured": True})
+        changed = self.api("POST", path, {"region": "https://two.test"})
+        self.assertEqual(changed["values"]["key"], {"configured": False})
+
+    def test_form_origin_fixtures_match_preflight_and_real_save(self):
+        cases = Path(__file__).resolve().parents[2] / "web-ui/tests/extension-origin-cases.json"
+        store = ExtensionStateStore(self.data)
+        for i, case in enumerate(json.loads(cases.read_bytes())):
+            field = dict(case["field"], label="Service")
+            key = field["key"]
+            manifest = validate_extension_manifest(dict(MANIFEST, config_schema=[field, SCHEMA[-1]]))
+            initial = {key: case["initial"]} if "initial" in case else {}
+            for j, (value, changed, status) in enumerate(case["probes"]):
+                with self.subTest(case=case["title"], value=value):
+                    ext_id = f"probe-{i}-{j}"
+                    store.save_config(ext_id, manifest, dict(initial, key="bound"))
+                    submitted = value.strip() if field["type"] == "url" else value
+                    patch_value = {key: submitted} if submitted or field["type"] == "string" else {}
+                    self.assertEqual(store.preflight_config(ext_id, manifest, patch_value), {
+                        "origin_changed": changed, "origin_status": {key: status} if status else {}})
+                    if status == "invalid":
+                        with self.assertRaises(ValueError):
+                            store.save_config(ext_id, manifest, patch_value)
+                    else:
+                        store.save_config(ext_id, manifest, patch_value)
+                    self.assertEqual(store.get_config(ext_id, manifest).get("key"), None if changed else "bound")
+
+    def test_anomalous_string_addresses_bind_opaque_without_a_valid_default(self):
+        store = ExtensionStateStore(self.data)
+        manifest = dict(MANIFEST, config_schema=[dict(key="service_endpoint", type="string"), SCHEMA[-1]])
+        store.save_config("example", manifest, {"key": "keep"})
+        for text in ("local", "manual", "See https://docs.test for details"):
+            self.assertEqual(store.save_config("example", manifest, {"service_endpoint": text})["values"]["key"],
+                             {"configured": True})
+        for value in ("//host.test:bad", "https://[broken", "ftp://other.test", "https:/missing", "http://a/\\b"):
+            with self.subTest(value=value):
+                patch_value = {"service_endpoint": value}
+                status = {"service_endpoint": "opaque"}
+                self.assertEqual(store.preflight_config("example", manifest, patch_value),
+                                 {"origin_changed": True, "origin_status": status})
+                store.save_config("example", manifest, patch_value)
+                self.assertNotIn("key", store.get_config("example", manifest))
+                store.save_config("example", manifest, {"key": "fresh"})
+                self.assertEqual(store.preflight_config("example", manifest, patch_value),
+                                 {"origin_changed": False, "origin_status": status})
+                self.assertEqual(store.save_config("example", manifest, patch_value)["values"]["key"], {"configured": True})
+
+    def test_ipvfuture_preflight_tracks_the_running_protocol_validator(self):
+        lower, upper = "https://[v1.fe80]/v1", "https://[V1.fe80]/v1"
+        same = "https://[v1.FE80]:443/v2"
+        store = ExtensionStateStore(self.data)
+        try:
+            hub_extensions.validate_config_value({"type": "url"}, upper)
+            accepted = True
+        except ValueError:
+            accepted = False
+        for field in (dict(type="string"), dict(type="select", options=[lower, same, upper]), dict(type="url")):
+            with self.subTest(kind=field["type"]):
+                manifest = dict(MANIFEST, config_schema=[dict(field, key="endpoint"), SCHEMA[-1]])
+                store.save_config("example", manifest, {"endpoint": lower, "key": "bound"})
+                self.assertEqual(store.preflight_config("example", manifest, {"endpoint": same}),
+                                 {"origin_changed": False, "origin_status": {"endpoint": "https"}})
+                invalid = not accepted and field["type"] == "url"
+                status = "https" if accepted else "invalid" if invalid else "opaque"
+                self.assertEqual(store.preflight_config("example", manifest, {"endpoint": upper}),
+                                 {"origin_changed": not accepted and not invalid, "origin_status": {"endpoint": status}})
+                if invalid:
+                    with self.assertRaises(ValueError):
+                        store.save_config("example", manifest, {"endpoint": upper})
+                else:
+                    updated = store.save_config("example", manifest, {"endpoint": upper})
+                    self.assertEqual(updated["values"]["key"], {"configured": accepted})
+
     def test_default_origin_drift_hides_secrets_and_never_rebinds_them(self):
         store = ExtensionStateStore(self.data)
         start = dict(MANIFEST, config_schema=[*SCHEMA, dict(SCHEMA[-1], key="second")])

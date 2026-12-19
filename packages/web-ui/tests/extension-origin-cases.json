@@ -1,0 +1,199 @@
+[
+  {
+    "title": "service select compares URL origins even when its key is not an address",
+    "field": {"key":"region","type":"select","options":["https://one.test/a","https://ONE.test:443/b",{"value":"https://two.test/a","label":"Two"},"local"]},
+    "initial": "https://one.test/a",
+    "probes": [
+      ["https://ONE.test:443/b", false, "https"],
+      ["https://two.test/a", true, "https"],
+      ["local", true, "opaque"],
+      ["https://one.test/a", false, "https"]
+    ]
+  },
+  {
+    "title": "a URL option binds opaque choices by exact value",
+    "field": {"key":"mode","type":"select","options":["local","manual",{"value":"//api.test","label":"API"}]},
+    "initial": "local",
+    "probes": [
+      ["manual", true, "opaque"],
+      ["local", false, "opaque"],
+      ["//api.test", true, "//"]
+    ]
+  },
+  {
+    "title": "credentials, missing hosts, zero ports, whitespace and backslashes do not make a service select",
+    "field": {"key":"data_origin","type":"select","options":["local","https://user:pass@host.test","http://@host.test","http:///path","https://host.test:0","https://host.test:bad","http://a.test/ has spaces","https://a.test/\\path","http://a.test/\u0001"]},
+    "initial": "local",
+    "probes": [
+      ["https://user:pass@host.test", false, null],
+      ["http://@host.test", false, null],
+      ["http:///path", false, null],
+      ["https://host.test:0", false, null],
+      ["https://host.test:bad", false, null],
+      ["http://a.test/ has spaces", false, null],
+      ["https://a.test/\\path", false, null],
+      ["http://a.test/\u0001", false, null]
+    ]
+  },
+  {
+    "title": "address-suffixed strings track changed or removed origins and distinguish network paths from HTTP",
+    "field": {"key":"service_endpoint","type":"string"},
+    "initial": "//one.test/api",
+    "probes": [
+      ["//ONE.test/path", false, "//"],
+      ["//one.test:80/path", true, "//"],
+      ["http://one.test/path", true, "http"],
+      ["//two.test/path", true, "//"],
+      ["local", true, null],
+      [" //one.test/api ", true, "opaque"]
+    ]
+  },
+  {
+    "title": "an ordinary string becomes a service binding on its first valid endpoint",
+    "field": {"key":"model_service_uri","type":"string"},
+    "initial": "local",
+    "probes": [
+      ["manual", false, null],
+      ["https://one.test/api", true, "https"],
+      ["local", false, null]
+    ]
+  },
+  {
+    "title": "an unset string endpoint binds anomalous addresses and numeric DNS suffixes without WHATWG host coercion",
+    "field": {"key":"service_endpoint","type":"string"},
+    "probes": [
+      ["http://name@node.1", true, "opaque"],
+      ["http://@node.1", true, "opaque"],
+      ["http://:80", true, "opaque"],
+      ["http://node.1:0", true, "opaque"],
+      ["http://node.1:65536", true, "opaque"],
+      ["http://node.1:abc", true, "opaque"],
+      ["http://node.1:1:2", true, "opaque"],
+      ["http://node.1/a b", true, "opaque"],
+      ["ftp://node.1", true, "opaque"],
+      ["http://node.1/v1", true, "http"],
+      ["//node.1:65535/api", true, "//"],
+      ["", false, null]
+    ]
+  },
+  {
+    "title": "invalid typed URLs cannot replace an unset URL",
+    "field": {"key":"endpoint","type":"url"},
+    "probes": [
+      ["http://name@node.1", false, "invalid"],
+      ["http://@node.1", false, "invalid"],
+      ["http://:80", false, "invalid"],
+      ["http://node.1:0", false, "invalid"],
+      ["http://node.1:65536", false, "invalid"],
+      ["http://node.1:abc", false, "invalid"],
+      ["http://node.1:1:2", false, "invalid"],
+      ["http://node.1/a b", false, "invalid"],
+      ["ftp://bad.invalid", false, "invalid"],
+      ["https://[v1.fe80]:0", false, "invalid"],
+      ["https://[v1.fe80]:65536", false, "invalid"],
+      ["https://[v1.fe80]:bad", false, "invalid"]
+    ]
+  },
+  {
+    "title": "numeric-suffix URLs accept valid ports and compare by host, scheme and effective port",
+    "field": {"key":"endpoint","type":"url"},
+    "initial": "http://node.1/v1",
+    "probes": [
+      ["http://NODE.1:80/v2", false, "http"],
+      ["HTTP://node.1:00080/@service", false, "http"],
+      ["http://node.1:81/v1", true, "http"],
+      ["https://node.1/v1", true, "https"],
+      ["http://node.2/v1", true, "http"]
+    ]
+  },
+  {
+    "title": "service origins normalize IPv4 ports without expanding shorthand or numeric hostnames",
+    "field": {"key":"service_endpoint","type":"string"},
+    "initial": "http://127.0.0.1",
+    "probes": [
+      ["http://127.0.0.1:80/path", false, "http"],
+      ["http://127.1/path", true, "http"],
+      ["http://2130706433/path", true, "http"],
+      ["http://127.0.0.1:65535/path", true, "http"]
+    ]
+  },
+  {
+    "title": "a service string default binds opaque overrides by exact value",
+    "field": {"key":"backend","type":"string","default":"https://host.test"},
+    "initial": "manual",
+    "probes": [
+      ["other", true, "opaque"],
+      ["manual", false, "opaque"]
+    ]
+  },
+  {
+    "title": "IPv6 address normalization preserves zone case and explicit protocol-relative ports",
+    "field": {"key":"proxy_host","type":"string"},
+    "initial": "//[fe80:0:0:0:0:0:0:1%25LAN]:80",
+    "probes": [
+      ["//[fe80::1%25LAN]:80/other", false, "//"],
+      ["//[fe80::1%25lan]:80/other", true, "//"],
+      ["//[fe80::1%25LAN]", true, "//"]
+    ]
+  },
+  {
+    "title": "urlsplit lowercases only the hostname prefix before the first percent sign",
+    "field": {"key":"endpoint","type":"url"},
+    "initial": "https://api%2Eexample.test/v1",
+    "probes": [
+      ["https://API%2Eexample.test:443/v2", false, "https"],
+      ["https://api%2eexample.test/v2", true, "https"],
+      ["https://api%2EExample.test/v2", true, "https"],
+      ["https://api.example.test/v2", true, "https"]
+    ]
+  },
+  {
+    "title": "IPvFuture bracketed hosts keep their literal identity and effective port",
+    "field": {"key":"endpoint","type":"url"},
+    "initial": "https://[v1.fe80]/v1",
+    "probes": [
+      ["https://[v1.FE80]:443/v2", false, "https"],
+      ["https://v1.fe80/v2", false, "https"],
+      ["https://[v1.fe80]:8443/v2", true, "https"],
+      ["https://[v2.fe80]/v1", true, "https"],
+      ["https://[vA.fe80]:1", true, "https"],
+      ["https://[vA.fe80]:65535", true, "https"]
+    ]
+  },
+  {
+    "title": "IPvFuture network paths preserve everything after the first percent, including later escapes",
+    "field": {"key":"service_endpoint","type":"string"},
+    "initial": "//[vF.API%2Ezone%2EDev]:80",
+    "probes": [
+      ["//[vf.api%2Ezone%2EDev]:80/v2", false, "//"],
+      ["//[vf.api%2ezone%2EDev]:80/v2", true, "//"],
+      ["//[vf.api%2Ezone%2Edev]:80/v2", true, "//"],
+      ["//[vf.api%2Ezone%2EDev]/v2", true, "//"]
+    ]
+  },
+  {
+    "title": "a URL-looking display string is not an endpoint",
+    "field": {"key":"provider_label","type":"string"},
+    "initial": "https://one.test",
+    "probes": [
+      ["https://two.test", false, null]
+    ]
+  },
+  {
+    "title": "first setting a previously absent optional URL warns; reverting removes the warning",
+    "field": {"key":"service","type":"url"},
+    "probes": [
+      [" https://first.test/v1 ", true, "https"],
+      ["  ", false, "opaque"]
+    ]
+  },
+  {
+    "title": "URL defaults, trimming, paths, query strings and fragments preserve the same origin",
+    "field": {"key":"service","type":"url","default":"http://first.test/v1"},
+    "probes": [
+      [" http://FIRST.test:80/v2?x=1#part ", false, "http"],
+      ["http://first.test:8080/v2", true, "http"],
+      ["", false, "http"]
+    ]
+  }
+]

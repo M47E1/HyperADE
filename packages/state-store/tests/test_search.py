@@ -111,6 +111,20 @@ class SearchTests(unittest.TestCase):
             self.assertEqual(dict(db.execute("SELECT * FROM revoked_generations")), {"desk": "old"})
             self.assertFalse(db.execute("SELECT * FROM node_generations").fetchall())
 
+    def test_quarantine_is_additive_on_v15_even_without_fts(self):
+        db = self.legacy_store(15, WithoutFts)
+        with db:
+            _migrate(db)
+            search.index_workspaces(db, "old", "codex", [dict(id="w", name="Library")])
+            search.index_workspaces(db, "owned", "codex", [dict(id="w", name="Other")])
+            db.execute("INSERT INTO search_quarantine VALUES ('old')")
+        with db:
+            _migrate(db)
+            search.purge_nodes(db, {"old", "owned"})
+            self.assertEqual(dict(db.execute("SELECT node_id, name FROM search_workspaces")), {"old": "Library"})
+            self.assertFalse(db.execute("SELECT 1 FROM node_generations").fetchone())
+            self.assertEqual([r[0] for r in db.execute("SELECT version FROM schema_version")], list(range(1, 16)))
+
     def test_existing_v3_store_migrates_in_place(self):
         db = self.legacy_store(3)
         with db:

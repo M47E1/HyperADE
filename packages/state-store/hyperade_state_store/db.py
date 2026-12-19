@@ -467,6 +467,8 @@ def _migrate(db):
 
 
 def _configure_search(db):
+    # Persist negative evidence with the index, independent of FTS availability and transport registries.
+    db.execute("CREATE TABLE IF NOT EXISTS search_quarantine (node_id TEXT PRIMARY KEY NOT NULL)")
     # Keep the ordinary table authoritative if a database moves between SQLite builds.
     if not any(row[0] == "fts5" for row in db.execute("PRAGMA module_list")):
         _drop_search_triggers(db)

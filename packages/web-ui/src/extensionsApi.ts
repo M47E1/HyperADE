@@ -69,6 +69,11 @@ export interface ExtensionConfigResponse {
   schema: ExtensionConfigField[];
 }
 
+export interface ExtensionConfigPreflight {
+  origin_changed: boolean;
+  origin_status: Record<string, 'http' | 'https' | '//' | 'opaque' | 'invalid'>;
+}
+
 export interface ExtensionScanResponse {
   id: string;
   name: string;
@@ -259,6 +264,17 @@ export function reloadExtensions(signal?: AbortSignal): Promise<ExtensionStateSn
 
 export function readExtensionConfig(id: string, signal?: AbortSignal): Promise<ExtensionConfigResponse> {
   return apiFetch<ExtensionConfigResponse>(`/api/extensions/${safeManagedExtId(id)}/config`, { signal });
+}
+
+export async function preflightExtensionConfig(id: string, normal: Record<string, unknown>, signal: AbortSignal) {
+  const result = await post<ExtensionConfigPreflight>(
+    `/api/extensions/${safeManagedExtId(id)}/config`, { _preflight: normal }, signal,
+  );
+  if (typeof result?.origin_changed !== 'boolean' || !result.origin_status ||
+      typeof result.origin_status !== 'object' || Array.isArray(result.origin_status)) {
+    throw new ApiError(502, undefined, 'invalid_config_preflight');
+  }
+  return result;
 }
 
 export function scanExtension(id: string, signal?: AbortSignal): Promise<ExtensionScanResponse> {

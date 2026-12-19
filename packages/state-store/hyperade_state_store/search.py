@@ -83,6 +83,9 @@ def index_workspaces(db, node, adapter, workspaces, version=0):
 
 def purge_nodes(db, nodes):
     for node in nodes:
+        # Neither SSH removal nor Mesh cleanup owns a previous, untagged index.
+        if db.execute("SELECT 1 FROM search_quarantine WHERE node_id=?", (node,)).fetchone():
+            continue
         db.execute("DELETE FROM search_threads WHERE node_id=?", (node,))
         db.execute("DELETE FROM search_workspaces WHERE node_id=?", (node,))
         db.execute("DELETE FROM artifact_streams WHERE node_id=?", (node,))

@@ -799,6 +799,28 @@ test('scheduleExtensionsRefresh survives unmount and cancels on epoch change or 
   assert.equal(busyHits, 1);
 });
 
+// Keep preflight traffic separate from real writes; resolve the debounce without wall-clock sleeps.
+function configEnv(ctx, handler, preview = () => ({ origin_changed: false, origin_status: {} })) {
+  ctx.mock.timers.enable({ apis: ['setTimeout'] });
+  const calls = [], previews = [];
+  setupEnv(ctx, entry => {
+    if (entry.body && Object.hasOwn(entry.body, '_preflight')) {
+      previews.push(entry);
+      return preview(entry.body._preflight);
+    }
+    calls.push(entry);
+    return handler(entry);
+  });
+  return { calls, previews };
+}
+
+async function checkedForm(ctx, render) {
+  render();
+  ctx.mock.timers.tick(200);
+  await setImmediate();
+  return render();
+}
+
 test('ExtensionConfigForm handles secret keep/clear/replace, required validation, and all 6 field types', async ctx => {
   mockState.resetState();
   const schema = [
@@ -810,7 +832,7 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
     { key: 'api_key', label: 'API Key', type: 'secret' },
     { key: 'req_key', label: 'Required Key', type: 'secret', required: true },
   ];
-  const { calls } = setupEnv(ctx, ({ url, method }) => {
+  const { calls, previews } = configEnv(ctx, ({ url, method }) => {
     if (url === '/api/extensions/rag/config' && method === 'GET') {
       return {
         schema,
@@ -837,7 +859,7 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   const render = fixture(ctx, () => ExtensionConfigForm(props));
   render();
   await setImmediate();
-  let tree = render();
+  let tree = await checkedForm(ctx, render);
   const pwInputs = find(tree, 'input').filter(i => i.type === 'password');
   assert.equal(pwInputs.length, 2);
   assert.equal(pwInputs[0].value, '');
@@ -858,9 +880,10 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   });
   assert.equal('api_key' in calls.at(-1).body, false);
   assert.equal('req_key' in calls.at(-1).body, false);
+  assert.deepEqual(previews[0].body, { _preflight: calls.at(-1).body });
 
   // Clicking Clear on optional secret sends null; typing new value into required secret sends string.
-  tree = render();
+  tree = await checkedForm(ctx, render);
   const clearBtns = find(tree, 'button').filter(b => textOf(b.children).trim() === i18n.t('clear'));
   clearBtns[0].onClick();
   find(render(), 'input').filter(i => i.type === 'password')[1].onInput({ currentTarget: { value: 'synthetic-token' } });
@@ -870,11 +893,15 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
   assert.equal(calls.at(-1).body.req_key, 'synthetic-token');
 
   // On the same secret field before submitting: Clear -> type new value -> submits the new string (not null or omitted).
+  await checkedForm(ctx, render);
   find(render(), 'button').filter(b => textOf(b.children).trim() === i18n.t('clear'))[0].onClick();
   find(render(), 'input').filter(i => i.type === 'password')[1].onInput({ currentTarget: { value: 'replaced-before-submit' } });
   find(render(), 'form')[0].onSubmit({ preventDefault() {} });
   await setImmediate();
   assert.equal(calls.at(-1).body.req_key, 'replaced-before-submit');
+  for (const { body } of previews) {
+    assert.equal('api_key' in body._preflight || 'req_key' in body._preflight, false);
+  }
 
   // Pure helper: clearing required secret fails validation; invalid number/url fail; optional blanks omit.
   const bad = buildConfigPayload(
@@ -882,6 +909,7 @@ test('ExtensionConfigForm handles secret keep/clear/replace, required validation
     { endpoint: 'ftp://bad.invalid', label: '', top_k: 'NaN', strict: false, mode: 'fast', api_key: '', req_key: '' },
     { req_key: true },
     { req_key: true },
+    { endpoint: 'invalid' },
   );
   assert.ok(bad.errors.endpoint);
   assert.ok(bad.errors.top_k);
@@ -909,14 +937,14 @@ test('T4: optional booleans stay mixed and absent until explicitly toggled; defa
     { key: 'explicitOff', type: 'boolean', label: 'Off', default: true },
     { key: 'fallback', type: 'boolean', label: 'Fallback', default: false },
   ];
-  const { calls } = setupEnv(ctx, ({ method }) => ({ schema, values: method === 'GET'
+  const { calls } = configEnv(ctx, ({ method }) => ({ schema, values: method === 'GET'
     ? { explicitOff: false, fallback: 'invalid' } : {} }));
   const render = fixture(ctx, () => ExtensionConfigForm({
     ext: { id: 'model-gateway', name: 'Gateway', config_schema: schema },
     epoch: 1, localSetup: true, demo: false, onSaved() {}, close() {},
   }));
   const submit = async () => {
-    find(render(), 'form')[0].onSubmit({ preventDefault() {} });
+    find(await checkedForm(ctx, render), 'form')[0].onSubmit({ preventDefault() {} });
     await setImmediate();
     return calls.at(-1).body;
   };
@@ -942,12 +970,20 @@ test('T4: optional booleans stay mixed and absent until explicitly toggled; defa
   assert.deepEqual(buildConfigPayload(required, { enabled: false }, {}, {}), { payload: { enabled: false }, errors: {} });
 });
 
-async function originEditor(ctx, field, initial) {
+// The Hub suite runs the same vectors through preflight and real saves. Use the
+// submitted patch to look up a response, never a second implementation of URL parsing.
+const originCases = JSON.parse(await readFile(new URL('./extension-origin-cases.json', import.meta.url), 'utf8'));
+async function originEditor(ctx, { field, initial, probes }) {
   mockState.resetState();
   const schema = [{ label: 'Service', ...field }, { key: 'token', label: 'Token', type: 'secret' }];
   const values = { token: { configured: true } };
   if (initial !== undefined) values[field.key] = initial;
-  setupEnv(ctx, () => ({ schema, values }));
+  const submitted = raw => field.type === 'url' ? raw.trim() || undefined : raw;
+  const replies = new Map(probes.map(([raw, origin_changed, status]) => [
+    submitted(raw), { origin_changed, origin_status: status ? { [field.key]: status } : {} },
+  ]));
+  const { calls, previews } = configEnv(ctx, () => ({ schema, values }),
+    patch => replies.get(patch[field.key]) ?? { origin_changed: false, origin_status: {} });
   const render = fixture(ctx, () => ExtensionConfigForm({
     ext: { id: 'rag', name: 'RAG', config_schema: schema },
     epoch: 1, localSetup: true, demo: false, onSaved() {}, close() {},
@@ -960,84 +996,43 @@ async function originEditor(ctx, field, initial) {
     assert.equal(find(view, 'input').find(i => i.type === 'password').placeholder,
       i18n.t(warn ? 'extCfgWillClear' : 'extCfgConfigured'), value);
   };
+  await checkedForm(ctx, render);
   check(false, 'unchanged');
-  return (value, warn) => {
+  for (const [value, warn, status] of probes) {
     const event = { currentTarget: { value } };
     if (field.type === 'select') find(render(), 'select')[0].onChange(event);
     else find(render(), 'input')[0].onInput(event);
+    await checkedForm(ctx, render);
+    const expected = submitted(value);
+    const last = previews.at(-1);
+    assert.equal(last.url, '/api/extensions/rag/config');
+    assert.equal(last.method, 'POST');
+    assert.deepEqual(last.body, { _preflight: expected === undefined ? {} : { [field.key]: expected } });
     check(warn, value);
-  };
+    assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, false);
+    if (status === 'invalid') {
+      find(render(), 'form')[0].onSubmit({ preventDefault() {} });
+      assert.ok(textOf(render()).includes(i18n.t('extCfgUrlInvalid')));
+      assert.equal(calls.length, 1);
+    }
+  }
 }
 
-test('T4: service select compares URL origins even when its key is not an address', async ctx => {
-  const edit = await originEditor(ctx, { key: 'region', type: 'select', options: [
-    'https://one.test/a', 'https://ONE.test:443/b', { value: 'https://two.test/a', label: 'Two' }, 'local',
-  ] }, 'https://one.test/a');
-  edit('https://ONE.test:443/b', false);
-  edit('https://two.test/a', true);
-  edit('local', true);
-  edit('https://one.test/a', false);
-});
+for (const scenario of originCases) {
+  test('T4: ' + scenario.title, ctx => originEditor(ctx, scenario));
+}
 
-test('T4: a URL option binds opaque choices by exact value', async ctx => {
-  const fields = { key: 'mode', type: 'select', options: ['local', 'manual', { value: '//api.test', label: 'API' }] };
-  const edit = await originEditor(ctx, fields, 'local');
-  edit('manual', true);
-  edit('local', false);
-  edit('//api.test', true);
-});
-
-test('T4: credentials, missing hosts, zero ports, whitespace and backslashes do not make a service select', async ctx => {
-  const options = ['local', 'https://user:pass@host.test', 'http://@host.test', 'http:///path', 'https://host.test:0',
-    'https://host.test:bad', 'http://a.test/ has spaces', 'https://a.test/\\path', 'http://a.test/\u0001'];
-  const edit = await originEditor(ctx, { key: 'data_origin', type: 'select', options }, 'local');
-  for (const value of options.slice(1)) edit(value, false);
-});
-
-test('T4: address-suffixed strings track changed or removed origins and distinguish network paths from HTTP', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service_endpoint', type: 'string' }, '//one.test/api');
-  edit('//ONE.test/path', false);
-  edit('//one.test:80/path', true);
-  edit('http://one.test/path', true);
-  edit('//two.test/path', true);
-  edit('local', true);
-  edit(' //one.test/api ', true);
-});
-
-test('T4: an ordinary string becomes a service binding on its first valid endpoint', async ctx => {
-  const edit = await originEditor(ctx, { key: 'model_service_uri', type: 'string' }, 'local');
-  edit('manual', false);
-  edit('https://one.test/api', true);
-  edit('local', false);
-});
-
-test('T4: an unset string endpoint binds a numeric DNS suffix without WHATWG host coercion', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service_endpoint', type: 'string' });
-  for (const invalid of ['http://name@node.1', 'http://@node.1', 'http://:80', 'http://node.1:0',
-    'http://node.1:65536', 'http://node.1:abc', 'http://node.1:1:2', 'http://node.1/a b']) edit(invalid, false);
-  edit('http://node.1/v1', true);
-  edit('//node.1:65535/api', true);
-  edit('', false);
-});
-
-test('T4: numeric-suffix URLs accept valid ports and compare by host, scheme and effective port', async ctx => {
+test('T4: typed URL submission trims values and honors Hub validation errors', () => {
   const field = { key: 'endpoint', type: 'url' };
-  const edit = await originEditor(ctx, field, 'http://node.1/v1');
-  edit('http://NODE.1:80/v2', false);
-  edit('HTTP://node.1:00080/@service', false);
-  edit('http://node.1:81/v1', true);
-  edit('https://node.1/v1', true);
-  edit('http://node.2/v1', true);
   assert.deepEqual(buildConfigPayload([field], { endpoint: ' http://node.1/v1 ' }, {}, {}),
     { payload: { endpoint: 'http://node.1/v1' }, errors: {} });
-});
-
-test('T4: service origins normalize IPv4 ports without expanding shorthand or numeric hostnames', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service_endpoint', type: 'string' }, 'http://127.0.0.1');
-  edit('http://127.0.0.1:80/path', false);
-  edit('http://127.1/path', true);
-  edit('http://2130706433/path', true);
-  edit('http://127.0.0.1:65535/path', true);
+  for (const port of [1, 65535]) {
+    const endpoint = 'https://[vA.fe80]:' + port;
+    assert.deepEqual(buildConfigPayload([field], { endpoint }, {}, {}), { payload: { endpoint }, errors: {} });
+  }
+  for (const port of ['0', '65536', 'bad']) {
+    assert.ok(buildConfigPayload([field], { endpoint: 'https://[v1.fe80]:' + port }, {}, {}, { endpoint: 'invalid' }).errors.endpoint);
+  }
 });
 
 test('T4: clearing optional URL and URL select keeps saved overrides and omits both keys from the actual POST', async ctx => {
@@ -1048,7 +1043,8 @@ test('T4: clearing optional URL and URL select keeps saved overrides and omits b
     { key: 'token', label: 'Token', type: 'secret' },
   ];
   const values = { endpoint: 'http://saved.test/path', region: 'https://first.test', token: { configured: true } };
-  const { calls } = setupEnv(ctx, () => ({ schema, values }));
+  const { calls, previews } = configEnv(ctx, () => ({ schema, values }),
+    patch => ({ origin_changed: patch.region === 'https://other.test', origin_status: { endpoint: 'http', region: 'https' } }));
   const render = fixture(ctx, () => ExtensionConfigForm({
     ext: { id: 'rag', name: 'RAG', config_schema: schema },
     epoch: 1, localSetup: true, demo: false, onSaved() {}, close() {},
@@ -1059,10 +1055,15 @@ test('T4: clearing optional URL and URL select keeps saved overrides and omits b
   const setRegion = value => find(render(), 'select')[0].onChange({ currentTarget: { value } });
   const warns = () => find(render(), 'small').some(h => h.children === i18n.t('extCfgOriginChanged'));
   input('url').onInput({ currentTarget: { value: '  ' } });
+  await checkedForm(ctx, render);
   assert.equal(warns(), false);
   setRegion('https://other.test');
+  await checkedForm(ctx, render);
+  assert.deepEqual(previews.at(-1).body, { _preflight: { region: 'https://other.test' } });
   assert.equal(warns(), true, 'other submitted changes still count');
   setRegion('');
+  await checkedForm(ctx, render);
+  assert.deepEqual(previews.at(-1).body, { _preflight: {} });
   assert.equal(warns(), false);
   assert.equal(input('password').placeholder, i18n.t('extCfgConfigured'));
   find(render(), 'form')[0].onSubmit({ preventDefault() {} });
@@ -1074,51 +1075,6 @@ test('T4: clearing optional URL and URL select keeps saved overrides and omits b
   assert.equal(warns(), false);
 });
 
-test('T4: a service string default binds opaque overrides by exact value', async ctx => {
-  const edit = await originEditor(ctx, { key: 'backend', type: 'string', default: 'https://host.test' }, 'manual');
-  edit('other', true);
-  edit('manual', false);
-});
-
-test('T4: IPv6 address normalization preserves zone case and explicit protocol-relative ports', async ctx => {
-  const edit = await originEditor(ctx, { key: 'proxy_host', type: 'string' }, '//[fe80:0:0:0:0:0:0:1%25LAN]:80');
-  edit('//[fe80::1%25LAN]:80/other', false);
-  edit('//[fe80::1%25lan]:80/other', true);
-  edit('//[fe80::1%25LAN]', true);
-});
-
-test('T4: urlsplit lowercases only the hostname prefix before the first percent sign', async ctx => {
-  const edit = await originEditor(ctx, { key: 'endpoint', type: 'url' }, 'https://api%2Eexample.test/v1');
-  edit('https://API%2Eexample.test:443/v2', false);
-  edit('https://api%2eexample.test/v2', true);
-  edit('https://api%2EExample.test/v2', true);
-  edit('https://api.example.test/v2', true);
-});
-
-test('T4: IPvFuture bracketed hosts keep their literal identity and effective port', async ctx => {
-  const field = { key: 'endpoint', type: 'url' };
-  const edit = await originEditor(ctx, field, 'https://[v1.fe80]/v1');
-  edit('https://[v1.FE80]:443/v2', false);
-  edit('https://v1.fe80/v2', false);
-  edit('https://[v1.fe80]:8443/v2', true);
-  edit('https://[v2.fe80]/v1', true);
-  for (const port of [1, 65535]) {
-    const endpoint = 'https://[vA.fe80]:' + port;
-    assert.deepEqual(buildConfigPayload([field], { endpoint }, {}, {}), { payload: { endpoint }, errors: {} });
-  }
-  for (const port of ['0', '65536', 'bad']) {
-    assert.ok(buildConfigPayload([field], { endpoint: 'https://[v1.fe80]:' + port }, {}, {}).errors.endpoint);
-  }
-});
-
-test('T4: IPvFuture network paths preserve everything after the first percent, including later escapes', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service_endpoint', type: 'string' }, '//[vF.API%2Ezone%2EDev]:80');
-  edit('//[vf.api%2Ezone%2EDev]:80/v2', false);
-  edit('//[vf.api%2ezone%2EDev]:80/v2', true);
-  edit('//[vf.api%2Ezone%2Edev]:80/v2', true);
-  edit('//[vf.api%2Ezone%2EDev]/v2', true);
-});
-
 for (const type of ['string', 'select']) {
   test('T4: changing the IPvFuture prefix from v to V warns about secret removal for ' + type, async ctx => {
     const lower = 'https://[v1.fe80]/v1';
@@ -1126,38 +1082,18 @@ for (const type of ['string', 'select']) {
     const same = 'https://[v1.FE80]:443/v2';
     const field = type === 'string' ? { key: 'service_endpoint', type }
       : { key: 'region', type, options: [lower, upper, same] };
-    const edit = await originEditor(ctx, field, lower);
-    edit(same, false);
-    edit(upper, true);
-    edit(lower, false);
+    await originEditor(ctx, { field, initial: lower, probes: [
+      [same, false, 'https'], [upper, true, 'opaque'], [lower, false, 'https'],
+    ] });
   });
 }
 
 test('T4: unsupported bracketed options compare as opaque values, including their paths', async ctx => {
   const upper = 'https://[V1.fe80]/v1';
   const other = 'https://[V1.fe80]/v2';
-  const edit = await originEditor(ctx, { key: 'region', type: 'select', options: [upper, other, 'https://[v1.fe80]/v1'] }, upper);
-  edit(other, true);
-  edit(upper, false);
-  assert.ok(buildConfigPayload([{ key: 'endpoint', type: 'url' }], { endpoint: upper }, {}, {}).errors.endpoint);
-});
-
-test('T4: a URL-looking display string is not an endpoint', async ctx => {
-  const edit = await originEditor(ctx, { key: 'provider_label', type: 'string' }, 'https://one.test');
-  edit('https://two.test', false);
-});
-
-test('T4: first setting a previously absent optional URL warns; reverting removes the warning', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service', type: 'url' });
-  edit(' https://first.test/v1 ', true);
-  edit('  ', false);
-});
-
-test('T4: URL defaults, trimming, paths, query strings and fragments preserve the same origin', async ctx => {
-  const edit = await originEditor(ctx, { key: 'service', type: 'url', default: 'http://first.test/v1' });
-  edit(' http://FIRST.test:80/v2?x=1#part ', false);
-  edit('http://first.test:8080/v2', true);
-  edit('', false);
+  const field = { key: 'region', type: 'select', options: [upper, other, 'https://[v1.fe80]/v1'] };
+  await originEditor(ctx, { field, initial: upper, probes: [[other, true, 'opaque'], [upper, false, 'opaque']] });
+  assert.ok(buildConfigPayload([{ key: 'endpoint', type: 'url' }], { endpoint: upper }, {}, {}, { endpoint: 'invalid' }).errors.endpoint);
 });
 
 test('T4: service origin change warns, then reconciles returned values and distinguishes explicit clears', async ctx => {
@@ -1170,7 +1106,13 @@ test('T4: service origin change warns, then reconciles returned values and disti
     manual: { configured: true }, newKey: { configured: false } };
   const saved = { schema, values: { endpoint: 'https://two.invalid/normalized', count: 9,
     stale: { configured: false }, manual: { configured: false }, newKey: { configured: true } } };
-  const { calls } = setupEnv(ctx, ({ method }) => method === 'GET' ? { schema, values: initial } : saved);
+  const invalid = ['not a url', 'ftp://two.invalid', '//one.invalid', 'http://@one.invalid'];
+  const changed = ['http://one.invalid', 'https://one.invalid:444', 'https://two.invalid'];
+  const { calls, previews } = configEnv(ctx, ({ method }) => method === 'GET' ? { schema, values: initial } : saved,
+    ({ endpoint }) => ({
+      origin_changed: changed.includes(endpoint) || endpoint === 'https://one.invalid',
+      origin_status: { endpoint: invalid.includes(endpoint) ? 'invalid' : 'https' },
+    }));
   const results = [];
   const render = fixture(ctx, () => ExtensionConfigForm({
     ext: { id: 'rag', name: 'RAG', config_schema: schema },
@@ -1179,24 +1121,29 @@ test('T4: service origin change warns, then reconciles returned values and disti
   render();
   await setImmediate();
   const input = (type, idx = 0) => find(render(), 'input').filter(i => i.type === type)[idx];
-  const editUrl = value => input('url').onInput({ currentTarget: { value } });
+  const editUrl = async value => {
+    input('url').onInput({ currentTarget: { value } });
+    await checkedForm(ctx, render);
+    assert.equal(previews.at(-1).body._preflight.endpoint, value);
+  };
   const warnings = () => find(render(), 'small').filter(s => s.children === i18n.t('extCfgOriginChanged')).length;
   for (const value of ['https://ONE.invalid:443/new?x=1', 'https://one.invalid/other']) {
-    editUrl(value);
+    await editUrl(value);
     assert.equal(warnings(), 0);
     assert.equal(input('password').placeholder, i18n.t('extCfgConfigured'));
   }
-  for (const value of ['not a url', 'ftp://two.invalid', '//one.invalid', 'http://@one.invalid']) {
-    editUrl(value);
+  for (const value of invalid) {
+    await editUrl(value);
     assert.equal(warnings(), 0, 'invalid URLs do not replace the stored endpoint');
-    const { errors, payload } = buildConfigPayload(schema, { endpoint: value }, {}, {});
+    const { errors, payload } = buildConfigPayload(schema, { endpoint: value }, {}, {}, { endpoint: 'invalid' });
     assert.ok(errors.endpoint);
     assert.equal(Object.hasOwn(payload, 'endpoint'), false);
     find(render(), 'form')[0].onSubmit({ preventDefault() {} });
     assert.equal(calls.length, 1, 'failed validation prevents saving');
+    assert.ok(textOf(render()).includes(i18n.t('extCfgUrlInvalid')));
   }
-  for (const value of ['http://one.invalid', 'https://one.invalid:444', 'https://two.invalid']) {
-    editUrl(value);
+  for (const value of changed) {
+    await editUrl(value);
     assert.equal(warnings(), 2);
     assert.notEqual(input('password').placeholder, i18n.t('extCfgConfigured'));
   }
@@ -1214,8 +1161,57 @@ test('T4: service origin change warns, then reconciles returned values and disti
   assert.equal(clear().length, 1);
   assert.equal(buttonText(render(), i18n.t('extCfgUndoClear')), undefined);
   assert.equal(warnings(), 0);
-  editUrl('https://one.invalid');
+  await editUrl('https://one.invalid');
   assert.equal(warnings(), 1);
+});
+
+test('Only the latest backend verdict can warn or enable saving; failure, retry and secrets stay isolated', async ctx => {
+  mockState.resetState();
+  const schema = [{ key: 'service_endpoint', label: 'Service', type: 'string' },
+    { key: 'token', label: 'Token', type: 'secret' }];
+  const pending = deferred();
+  const upper = 'https://[V1.fe80]/v1';
+  const values = { service_endpoint: 'https://[v1.fe80]/v1', token: { configured: true } };
+  const replies = [pending.promise, { origin_changed: true, origin_status: { service_endpoint: 'opaque' } },
+    {}, { origin_changed: false, origin_status: { service_endpoint: 'https' } }];
+  const { calls, previews } = configEnv(ctx, () => ({ schema, values }), () => replies.shift());
+  const render = fixture(ctx, () => ExtensionConfigForm({
+    ext: { id: 'rag', name: 'RAG', config_schema: schema },
+    epoch: 1, localSetup: true, demo: false, onSaved() {}, close() {},
+  }));
+  const input = (i, value) => find(render(), 'input')[i].onInput({ currentTarget: { value } });
+  const warns = () => textOf(render()).includes(i18n.t('extCfgOriginChanged'));
+  const blocked = () => {
+    assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, true);
+    find(render(), 'form')[0].onSubmit({ preventDefault() {} });
+    assert.equal(calls.length, 1);
+  };
+  render();
+  await setImmediate();
+  await checkedForm(ctx, render);
+  blocked();
+  input(0, upper);
+  blocked();
+  await checkedForm(ctx, render);
+  assert.equal(previews[0].signal.aborted, true);
+  assert.equal(warns(), true);
+  pending.resolve({ origin_changed: false, origin_status: { service_endpoint: 'https' } });
+  await setImmediate();
+  assert.equal(warns(), true);
+  input(1, 'synthetic-replacement');
+  assert.equal(warns(), false);
+  input(0, 'ftp://other.test');
+  await checkedForm(ctx, render);
+  blocked();
+  assert.deepEqual(previews.at(-1).body, { _preflight: { service_endpoint: 'ftp://other.test' } });
+  buttonText(render(), i18n.t('retry')).onClick();
+  input(1, '');
+  input(0, upper);
+  await checkedForm(ctx, render);
+  assert.equal(warns(), false, 'even the same IPvFuture spelling must follow the new Hub response');
+  assert.equal(buttonText(render(), i18n.t('extCfgSave')).disabled, false);
+  assert.deepEqual(previews[1].body, previews[3].body);
+  assert.doesNotMatch(await read('views/ExtensionConfigForm.tsx'), /serviceUrl|serviceOrigins|addressKeys|new URL\(|IPvFuture/);
 });
 
 test('T4: ExtensionsHub announces only automatic secret loss after a config save', async ctx => {

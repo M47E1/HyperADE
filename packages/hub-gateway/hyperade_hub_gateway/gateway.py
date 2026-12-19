@@ -606,12 +606,18 @@ class Gateway(SetupOnboarding):
             search_owners, active_legacy = set(), set()
         with self.store.transaction() as db:
             stored = dict(db.execute("SELECT node_id, generation FROM node_generations").fetchall())
-            if not self._registry_authoritative or ssh_ids.keys() - search_owners:
-                # First Mesh pairing creates nodes.json, but does not grant ownership on the next boot.
-                indexed = {row[0] for row in db.execute("""
-                    SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
-                unowned = indexed - search_owners - {self.local_id}
-                self._unowned_search_ids.update(unowned.intersection(ssh_ids) - peer_ids)
+            indexed = {row[0] for row in db.execute("""
+                SELECT node_id FROM search_threads UNION SELECT node_id FROM search_workspaces""")}
+            unowned = indexed - search_owners - {None, self.local_id}
+            quarantine = unowned.intersection(ssh_ids)
+            if self._registry_authoritative:
+                # An old Hub may already have removed the SSH entry. Don't adopt its leftover
+                # rows on first reuse, or interfere with normal generation-backed orphan cleanup.
+                quarantine.update(unowned - stored.keys())
+            db.executemany("INSERT OR IGNORE INTO search_quarantine(node_id) VALUES (?)",
+                           ((node,) for node in quarantine - peer_ids))
+            # Load even after the last SSH entry was removed, before recovery, cleanup or event pumps.
+            self._unowned_search_ids.update(row[0] for row in db.execute("SELECT node_id FROM search_quarantine"))
             if not self._registry_authoritative:
                 history = self._unregistered_mesh_history(db, stored, {} if ssh_err else ssh_ids,
                                                           unowned - active_legacy)
@@ -1057,6 +1063,8 @@ class Gateway(SetupOnboarding):
                 elif allowed is not None:
                     nodes[key] &= allowed
             nodes[self.local_id] = None
+            for quarantined in self._unowned_search_ids:
+                nodes.pop(quarantined, None)
             with self.store.transaction() as db:
                 hidden = self.room_runner.blind_threads(db)
                 rows = search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)
