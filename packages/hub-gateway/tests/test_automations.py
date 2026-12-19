@@ -885,8 +885,28 @@ class AutomationTests(unittest.TestCase):
             self.now += 10
             self.tick()
             self.assertEqual(send.call_count, 4)
-            self.assertEqual(service._draining, {})  # 409: no matching turn left to stop.
+            self.assertIn(second, service._draining)  # 409 stale_turn_seq (e.g. native steer) never proves termination.
             self.assertEqual([row["status"] for row in self.runs()], ["timeout", "timeout"])
+            self.now += 60
+            with self.assertRaises(AdapterError) as refused:
+                service.submit(AUTO, self.hub.mode_epoch())
+            self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
+        # Backed-off active probe keeps slot while still running, stale, or mismatched; releases when confirmed idle.
+        with patch.object(self.hub, "read_agent", return_value=(200, {"running": True, "node_instance_id": "unit", "turn_seq": 10})):
+            self.tick()
+            self.assertIn(second, service._draining)
+        self.now += 10
+        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "unit", "turn_seq": 8})):
+            self.tick()
+            self.assertIn(second, service._draining)
+        self.now += 10
+        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "other", "turn_seq": 10})):
+            self.tick()
+            self.assertIn(second, service._draining)
+        self.now += 20
+        with patch.object(self.hub, "read_agent", return_value=(200, {"running": False, "node_instance_id": "unit", "turn_seq": 10})):
+            self.tick()
+            self.assertNotIn(second, service._draining)
 
     def async_room(self):
         self.interval()
@@ -963,7 +983,42 @@ class AutomationTests(unittest.TestCase):
         self.wait_for(lambda: service.room_cancel.called)
         service.room_cancel.assert_called_once_with("r-1", run_id, 1)
         self.finished("timeout")
-        self.assertFalse(service._running or service._draining)
+        self.assertFalse(service._running)
+        self.assertIn(run_id, service._draining)
+        self.now += 60
+        with self.assertRaises(AdapterError) as refused:
+            service.submit(AUTO, self.hub.mode_epoch())
+        self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
+        service.finish_room_run(run_id, "failed")
+        self.assertFalse(service._draining)
+        self.assertEqual(self.runs()[0]["status"], "timeout")
+
+    def test_late_thread_receipt_and_busy_or_missing_stop_keep_slot(self):
+        service = self.hub.automations
+        self.interval(target_kind="thread", target={"thread_id": "existing", "adapter_id": "codex"})
+        calls = 0
+
+        def request(method, path, headers, raw):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.now += 10
+                self.tick()  # Times out while /turns is still in flight.
+                return reply({"thread_id": "existing", "turn_id": "late-1", "turn_seq": 3, "node_instance_id": "unit"})
+            return reply({"error": "thread_busy"}, 409)
+
+        with patch.object(self.hub.local, "request", side_effect=request):
+            run_id = self.next_run()
+            self.wait_for(lambda: calls == 2)
+            self.wait_for(lambda: run_id in service._draining)
+            self.finished("timeout")
+            self.now += 60
+            with self.assertRaises(AdapterError) as refused:
+                service.submit(AUTO, self.hub.mode_epoch())
+            self.assertEqual((refused.exception.status, refused.exception.code), (429, "max_concurrent"))
+            self.publish("turn.stopped", turn_id="late-1", node_instance_id="unit")
+            self.tick()
+            self.assertNotIn(run_id, service._draining)
 
     def test_room_timeout_cancels_once_and_drains_until_callback_or_idle(self):
         self.async_room()

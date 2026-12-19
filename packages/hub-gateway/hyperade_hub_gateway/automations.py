@@ -200,6 +200,8 @@ class _Run:
     projection: tuple[int, int, str] | None = None
     room: _RoomRun | None = None
     room_status: str | None = None
+    next_probe: float = 0.0
+    probe_step: float = 5.0
 
 
 class Automations:
@@ -319,7 +321,9 @@ class Automations:
         # A pending revision must differ from its predecessor even with a frozen/backwards clock.
         rule.update(patch, updated_at=max(now, math.nextafter(old["updated_at"], math.inf)) if old else now)
         target = _validate(rule, self.hub.local_id)
-        if rule["target_kind"] == "thread":
+        disabling_only = (bool(old) and not rule["enabled"] and rule["target_kind"] == old["target_kind"]
+                          and decode_json(old["target_json"]) == target)
+        if rule["target_kind"] == "thread" and not disabling_only:
             if target.get("thread_id"):
                 self._thread_target(target)  # May project a thread; no store lock here.
             else:
@@ -576,15 +580,23 @@ class Automations:
                 reason = exc.code if isinstance(exc, _InvalidThreadTarget) else None
                 self._finish(run, "timeout" if timeout else "failed", reason)
 
+    def _enqueue_drain(self, run):
+        run.probe_step = 5.0
+        run.next_probe = self.clock() + run.probe_step
+        self._draining[run.run_id] = run
+
     def _bind(self, run, *, task=None, room=None):
         with self._lock:
             run.task, run.room = task, room
             late = self._running.get(run.run_id) is not run
             status = run.room_status
+            drain = late and not status and not self.hub.closed.is_set() and (task is not None or room is not None)
+            if drain:
+                self._enqueue_drain(run)
         if status:
             self._finish(run, status)
-        elif late:
-            self._cancel(run)  # Timed out before the receipt. Do not resurrect the run.
+        elif drain:
+            self._cancel(run)  # Timed out before the receipt. Hold slot until ended; do not resurrect.
 
     def finish_room_run(self, run_id: str, status: str, summary: str | None = None) -> None:
         """Only accept terminal state, never runner output. A callback can beat dispatch."""
@@ -617,7 +629,7 @@ class Automations:
                                      (status, now, summary, run.run_id)).rowcount
             drain = status == "timeout" and (run.task is not None or run.room is not None and not run.room_status)
             if drain:
-                self._draining[run.run_id] = run
+                self._enqueue_drain(run)
             del self._running[run.run_id]
         if changed and not self.hub.demo_mode and not self.hub.closed.is_set():
             try:
@@ -640,13 +652,12 @@ class Automations:
             return
         try:
             ended = self._stop_thread(run)
-        except AdapterError as exc:
-            ended = exc.status in (404, 409)
         except Exception:
-            return  # Unknown delivery: keep the slot until the turn ends.
+            return  # Conflicts or unknown delivery: keep the slot until the turn ends.
         if ended:
             with self._lock:
-                self._draining.pop(run.run_id, None)
+                if self._draining.get(run.run_id) is run:
+                    del self._draining[run.run_id]
 
     def _stop_thread(self, run):
         """Return True only if this exact turn is already gone, not just on stop ACK."""
@@ -669,10 +680,36 @@ class Automations:
         headers = {"Content-Type": "application/json", "Content-Length": str(len(raw))}
         status, _, data = node.request("POST", target, headers, raw)
         if not 200 <= status < 300:
-            return status in (404, 409)
+            return False  # 404/409 (e.g. thread_busy, steer stale_turn_seq, mid-cancel) never prove termination.
         result = object_body(data)
         return result.get("running") is False or result.get("status") in (
             "completed", "failed", "cancelled", "canceled", "interrupted", "aborted", "stopped")
+
+    def _probe_thread(self, run):
+        """Actively reconcile a long-draining thread outside locks when a terminal event was dropped."""
+        with self.hub.store.transaction() as db:
+            row = self._turn_row(db, run)
+        if (not row or row["node_id"] != self.hub.local_id or row["turn_count"] != run.task.turn_count
+                or row["state"] in ("ABORTED", "DONE")):
+            return True
+        tid = quote(row["thread_id"], safe="")
+        path = f"/api/nodes/{row['node_id']}/agents/{row['adapter_id']}/threads/{tid}"
+        node, target = self.hub.route_node("GET", path, "")
+        if node is None or node is not self.hub.local:
+            return False
+        try:
+            status, detail = self.hub.read_agent(row["node_id"], node, target)
+        except Exception:
+            return False
+        if status != 200 or not isinstance(detail, dict):
+            return False
+        d_inst = detail.get("node_instance_id")
+        if d_inst and row["node_instance_id"] and d_inst != row["node_instance_id"]:
+            return False
+        d_seq = detail.get("turn_seq")
+        if row["turn_seq"] is not None and type(d_seq) is int and d_seq < row["turn_seq"]:
+            return False
+        return detail.get("running") is False
 
     def reconcile_stale_runs(self):
         with self._lock:
@@ -779,7 +816,7 @@ class Automations:
     def tick(self, epoch=None):
         if epoch is None:
             epoch = self.hub.mode_epoch()
-        finished = []
+        finished, probe = [], []
         with self.hub.write_scope(expected_epoch=epoch, allow_demo=False):
             with self._lock, self.hub.store.transaction() as db:
                 now = self.clock()
@@ -794,8 +831,17 @@ class Automations:
                     if (run.task and self._turn_status(db, run) is not None
                             or run.room and self._room_inactive(db, run.room, draining=True)):
                         del self._draining[run_id]
+                    elif run.task and now >= run.next_probe:
+                        probe.append(run)
+                        run.next_probe = now + run.probe_step
+                        run.probe_step = min(run.probe_step * 2.0, 60.0)
                 due = db.execute("""SELECT id FROM automations WHERE enabled=1 AND trigger_kind='interval'
                                     AND coalesce(last_triggered_at, created_at)+interval_s <= ?""", (now,)).fetchall()
+            for run in probe:
+                if self._probe_thread(run):
+                    with self._lock:
+                        if self._draining.get(run.run_id) is run:
+                            del self._draining[run.run_id]
             for run, status in finished:
                 self._finish(run, status)
             for row in due:
