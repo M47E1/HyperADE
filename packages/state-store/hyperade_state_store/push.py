@@ -23,6 +23,13 @@ def remove(db, subscription_id):
     return db.execute("DELETE FROM push_subscriptions WHERE subscription_id=?", (subscription_id,)).rowcount == 1
 
 
+def discard_events(db, removed):
+    """Channel edits do not invalidate device retries; only prune events that were disabled."""
+    rows = db.execute("SELECT id, payload_json FROM outbox WHERE kind GLOB ?", (_PREFIX + "*",))
+    obsolete = [(key,) for key, payload in rows if json.loads(payload)["type"] in removed]
+    db.executemany("DELETE FROM outbox WHERE id=?", obsolete)
+
+
 def mark_used(db, subscription_id):
     db.execute("UPDATE push_subscriptions SET last_used_at=? WHERE subscription_id=?", (time(), subscription_id))
 
@@ -78,8 +85,3 @@ class NotificationQueue(Outbox):
                 if row["kind"] != self.kind:
                     item["_channel"] = row["kind"].removeprefix(_PREFIX)
                 return row["id"], item
-
-    def discard(self, db):
-        super().discard(db)
-        for key in self.push_ids:
-            Outbox(self.store, _PREFIX + key).discard(db)

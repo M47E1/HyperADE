@@ -7,11 +7,11 @@ from pathlib import Path
 import socket
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from hyperade_notify import NotifyMessage, channels, webpush
+from hyperade_notify import NotifyDispatcher, NotifyMessage, channels, webpush
 
 
 def decode(value):
@@ -31,6 +31,30 @@ SUBSCRIPTION = dict(endpoint=ENDPOINT, p256dh=UA, auth=AUTH)
 
 def address(ip):
     return (socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 8443))
+
+
+class PushDispatcherTests(unittest.TestCase):
+    def test_drop_is_not_a_memory_push_target(self):
+        sender = Mock()
+        with NotifyDispatcher([], push_sender=sender) as worker:
+            worker.bind_outbox(Mock(push_ids=("psub-1",), next=Mock(return_value=None)))
+            worker.enqueue(NotifyMessage("drop.shared", "HyperADE Drop"))
+            self.assertTrue(worker.flush())
+            sender.assert_not_called()
+
+    def test_only_successful_push_starts_min_interval(self):
+        sender = Mock(side_effect=[False, True])
+        clock = Mock()
+        with NotifyDispatcher([], push_sender=sender, clock=clock, min_interval=2) as worker:
+            worker.bind_outbox(Mock(push_ids=("psub-1",), next=Mock(return_value=None)))
+            for tick, kind in enumerate(("turn.failed", "turn.approval_required", "turn.completed")):
+                clock.return_value = tick
+                worker.enqueue({"type": kind})
+                self.assertTrue(worker.flush())
+            self.assertEqual([call.args[1].event_type for call in sender.call_args_list],
+                             ["turn.failed", "turn.approval_required"])
+            stats = worker.stats()
+            self.assertEqual((stats["ignored"], stats["sent"], stats["rate_limited"]), (1, 1, 1))
 
 
 class LiteTests(unittest.TestCase):

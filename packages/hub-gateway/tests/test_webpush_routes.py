@@ -177,6 +177,64 @@ class PushRoutes(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             self.assertEqual(self.transport.call_count, 2)
 
+    def test_channel_edits_preserve_push_retries_and_filter_only_removed_events(self):
+        self.enable()
+        channel = {"type": "webhook", "url": "https://example.test/hook"}
+
+        def queued():
+            with self.hub.store.transaction() as db:
+                return [dict(row) for row in db.execute("SELECT * FROM outbox ORDER BY id")]
+
+        with patch("hyperade_hub_gateway.notify._save"), patch.object(webpush, "send", return_value=503) as send:
+            cfg = self.store.update({"enabled": True, "min_interval": 0, "add_channel": channel})
+            keys = [self.subscribe(), self.subscribe("2")]
+            self.transport.side_effect = TimeoutError
+            self.store.dispatch_event({"type": "turn.completed"})
+            self.store.dispatch_event({"type": "turn.failed"})
+            self.assertTrue(self.store._state[1].flush())
+            with self.hub.store.transaction() as db:
+                db.execute("UPDATE outbox SET next_retry_at=?", (time() + 3600,))
+            rows = queued()
+            pending = [row for row in rows if row["kind"].startswith("webpush:")]
+            self.assertEqual((len(rows), len(pending)), (6, 4))
+            self.assertTrue(all(row["attempts"] == 1 and row["status"] == "pending" for row in pending))
+            for edit in ({"enabled": False}, {"enabled": True},
+                         {"remove_channel_id": cfg["channels"][0]["id"]}, {"add_channel": channel}):
+                self.store.update(edit)
+                self.assertEqual(queued(), pending)
+
+            self.store.update({"events": ["turn.completed"]})
+            kept = [row for row in pending if json.loads(row["payload_json"])["type"] == "turn.completed"]
+            self.assertEqual(queued(), kept)
+            self.store.update({"events": cfg["events"]})
+            self.assertEqual(queued(), kept)
+            send.reset_mock()
+            send.return_value = 201
+            with self.hub.store.transaction() as db:
+                db.execute("UPDATE outbox SET next_retry_at=0")
+            self.assertTrue(self.store._state[1].flush())
+            self.assertEqual([call.args[0]["subscription_id"] for call in send.call_args_list], keys)
+            self.assertEqual(queued(), [])
+
+    def test_drop_does_not_rate_limit_next_push(self):
+        self.enable()
+        channel = {"type": "webhook", "url": "https://example.test/hook"}
+        with patch("hyperade_hub_gateway.notify._save"), patch.object(webpush, "send", return_value=201) as send:
+            self.store.update({"enabled": True, "channels": [channel], "min_interval": 2})
+            self.subscribe()
+            worker = self.store._state[1]
+            events = ["turn.approval_required", "turn.completed"]
+            with patch.object(worker, "_clock") as clock:
+                for i, kind in enumerate(events):
+                    clock.return_value = i * 4
+                    self.store.notify_drop_share("local", f"share-{i}", "example.txt", 12)
+                    self.assertTrue(worker.flush())
+                    clock.return_value += 1
+                    self.store.dispatch_event({"type": kind})
+                    self.assertTrue(worker.flush())
+            self.assertEqual(self.transport.call_count, 2)
+            self.assertEqual([call.args[2].event_type for call in send.call_args_list], events)
+
     def test_queued_push_never_moves_to_a_new_browser(self):
         self.enable()
         original = self.subscribe()

@@ -281,7 +281,8 @@ class NotifyStore:
     def _dispatcher(self, cfg):
         channels = cfg["channels"] if cfg["enabled"] else []
         if channels or self._push_ids:
-            return NotifyDispatcher([row["config"] for row in channels], transport=self._send, push_sender=self._send_push,
+            return NotifyDispatcher([row["config"] for row in channels], transport=self._send,
+                                    push_sender=self._send_push, push_events=cfg["events"],
                                     min_interval=cfg["min_interval"], dedup_ttl=cfg["dedup_ttl"])
         return None
 
@@ -325,13 +326,16 @@ class NotifyStore:
                 return self._public(cfg, old)
             active = self._dispatcher(updated)
             outbox = old.outbox if old else None
+            removed_events = set(cfg["events"]).difference(updated["events"]) if self._store else set()
             try:
                 self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
                 # Keep the old dispatcher live until both writes succeed. A
                 # failed preference save also rolls back removal of queued work.
-                with (self._store.transaction() if outbox else nullcontext()) as db:
+                with (self._store.transaction() if outbox or removed_events else nullcontext()) as db:
                     if outbox:
                         outbox.discard(db)
+                    if removed_events:
+                        push.discard_events(db, removed_events)
                     _save(self.root, updated)
             except BaseException as exc:
                 if active is not None:

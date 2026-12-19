@@ -7,12 +7,12 @@ from collections import OrderedDict, deque
 from copy import deepcopy
 
 from .channels import default_transport, format_request
-from .events import NotifyMessage, normalize_agent_event
+from .events import _TYPES, NotifyMessage, normalize_agent_event
 
 
 class NotifyDispatcher:
     def __init__(self, channels, *, max_queue=128, dedup_ttl=30.0, min_interval=0.0,
-                 timeout=5.0, transport=None, clock=time.monotonic, push_sender=None):
+                 timeout=5.0, transport=None, clock=time.monotonic, push_sender=None, push_events=None):
         if (type(max_queue) is not int or max_queue < 1
                 or not all(math.isfinite(x) and x >= 0 for x in (dedup_ttl, min_interval, timeout))
                 or timeout == 0):
@@ -26,6 +26,7 @@ class NotifyDispatcher:
         self._ttl, self._interval, self._timeout = dedup_ttl, min_interval, timeout
         self._transport = default_transport if transport is None else transport
         self._push_sender = push_sender
+        self._push_events = frozenset(_TYPES if push_events is None else push_events)
         self._clock = clock
         self._cv = threading.Condition()
         self._queue = deque()
@@ -84,8 +85,9 @@ class NotifyDispatcher:
         success = True
         destinations = (channel,)
         if channel is None:
-            push_ids = getattr(self.outbox, "push_ids", ()) if self._push_sender else ()
-            destinations = (*range(len(self._channels)), *push_ids)
+            destinations = range(len(self._channels))
+            if self._push_sender and message.event_type in self._push_events:
+                destinations = (*destinations, *getattr(self.outbox, "push_ids", ()))
         for index in destinations:
             try:
                 now = self._clock()
@@ -99,15 +101,14 @@ class NotifyDispatcher:
                 with self._cv:
                     if self._cancel_pending:
                         return False
+                if push and self._push_sender(index, message) is not True:
+                    self._inc("ignored")
+                    continue
                 self._last[index] = now
                 self._last.move_to_end(index)
                 if len(self._last) > self._dedup_limit:
                     self._last.popitem(last=False)
-                if push:
-                    if self._push_sender(index, message) is False:
-                        self._inc("ignored")
-                        continue
-                else:
+                if not push:
                     self._transport(request, timeout=self._timeout)
             except Exception:
                 success = False
