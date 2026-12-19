@@ -1804,16 +1804,22 @@ class Gateway(SetupOnboarding):
                 raise AdapterError(404, "not_found", "Unknown handoff target")
             yield node, node_identity, generation
 
-    def handoff_provenance(self, node_id, node, generation, args, root_sha256):
+    def handoff_provenance(self, node_id, generation, args, root_sha256, response):
         try:
-            result = project_handoff_provenance(self.store, node_id, args["adapter_id"], args["thread_id"],
-                                                generation, root_sha256=root_sha256)
+            return project_handoff_provenance(self.store, node_id, args["adapter_id"], args["thread_id"],
+                                              generation, root_sha256=root_sha256, response=response)
         except sqlite3.Error:
             raise AdapterError(503, "state_unavailable", "Cannot read handoff events") from None
+
+    def finish_handoff_prepare(self, node_id, node, identity, generation, origin):
         with self.lock:
-            if self._node(node_id, False) is not node or self._node_generation(node_id) != generation:
+            if (self._node(node_id, False) is not node or self._node_generation(node_id) != generation
+                    or self._node_identity(node_id, node) != identity):
                 raise AdapterError(409, "node_changed", "Handoff source is no longer active")
-        return result
+            if origin is not None:
+                handoff, workspace_id = origin
+                self.record_handoff_origin(handoff["handoff_id"], node_id, identity, workspace_id, node,
+                                           repo_ref=handoff["repo_ref"], patch_sha256=handoff["patch_sha256"])
 
     def _prune_handoff_origins(self, now):
         for hid in [k for k, entry in self._handoff_origins.items() if entry[5] <= now]:
@@ -1827,7 +1833,7 @@ class Gateway(SetupOnboarding):
         with self.lock:
             if (self.demo_mode or self.closed.is_set() or self._node(node_id, False) is not node
                     or self._node_identity(node_id, node) != node_generation):
-                return
+                raise AdapterError(409, "node_changed", "Handoff source is no longer active")
             self._prune_handoff_origins(now)
             self._handoff_origins[handoff_id] = (
                 node_id, node_generation, workspace_id, deepcopy(repo_ref), patch_sha256, now + 3600.0

@@ -35,7 +35,7 @@ from hyperade_ephemeral_worker.worker import (
 from hyperade_ops_dx.export_thread import export_thread
 from hyperade_ops_dx.second_look import SECOND_LOOK_LIMIT
 from hyperade_ops_dx.task_handoff import (
-    HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, HandoffError,
+    HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, MAX_HANDOFF_RESPONSE_BYTES, HandoffError,
     decode_handoff_request, decode_prepared_handoff,
 )
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json, validate_adapter_id, validate_node_id
@@ -1127,20 +1127,23 @@ class Handler(BaseHTTPRequestHandler):
                                            "Isolated worktree is required unless same-workspace reuse is verified")
                 body = encode_json(args)
                 headers["Content-Length"] = str(len(body))
-                result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
-                if action == "prepare" and result[0] == 200:
-                    try:
-                        data, source_ws, root_hash = decode_prepared_handoff(result[2])
-                        data["provenance"] = hub.handoff_provenance(node_id, node, event_gen, args, root_hash)
-                        handoff = data.get("handoff")
-                        if isinstance(source_ws, str) and source_ws:
-                            hub.record_handoff_origin(
-                                handoff["handoff_id"], node_id, node_gen, source_ws, node,
-                                repo_ref=handoff.get("repo_ref"), patch_sha256=handoff.get("patch_sha256"),
-                            )
-                        result = reply(data, 200)
-                    except ValueError:
-                        raise AdapterError(502, "invalid_node_response", "Invalid handoff") from None
+                origin = None
+                try:
+                    result = node.request(method, PREFIX + "/handoff/" + action, headers, body)
+                    if action == "prepare" and result[0] == 200:
+                        try:
+                            data, source_ws, root_hash = decode_prepared_handoff(result[2])
+                            data["provenance"] = hub.handoff_provenance(node_id, event_gen, args, root_hash, data)
+                            result = reply(data, 200)
+                            if len(result[2]) > MAX_HANDOFF_RESPONSE_BYTES:
+                                raise ValueError("Node handoff exceeds response limit even without evidence")
+                            if isinstance(source_ws, str) and source_ws:
+                                origin = data["handoff"], source_ws
+                        except ValueError:
+                            raise AdapterError(502, "invalid_node_response", "Invalid handoff") from None
+                finally:
+                    if action == "prepare":
+                        hub.finish_handoff_prepare(node_id, node, node_gen, event_gen, origin)
             return self._send(result)
         if method == "POST" and path == "/api/drop/handoff":
             if url.query:

@@ -197,7 +197,7 @@ class HubHTTP:
         self.addCleanup(server.shutdown)
         return server.server_port
 
-    def http(self, action, payload, status, *, headers=None, length=None, port=None):
+    def http(self, action, payload, status, *, headers=None, length=None, port=None, max_bytes=None):
         conn = HTTPConnection("127.0.0.1", port or self.port, timeout=45)
         path = ("/node/v1/" if port else "/api/") + action
         values = {"Content-Type": "application/json"} | ({HEADER_TOKEN: self.token} if headers is None else headers)
@@ -208,6 +208,9 @@ class HubHTTP:
             with conn.getresponse() as response:
                 raw = response.read()
                 self.assertEqual(response.status, status, raw[:250])
+                if max_bytes is not None:
+                    self.assertEqual(response.getheader("Content-Length"), str(len(raw)))
+                    self.assertLessEqual(len(raw), max_bytes)
                 return json.loads(raw)
         finally:
             conn.close()
@@ -354,6 +357,91 @@ class HandoffProjection(HubHTTP, unittest.TestCase):
 
         self.peer.request.side_effect = replace
         self.assertEqual(self.prepare(409)["error"], "node_changed")
+
+    def test_prepare_rechecks_source_after_projection_and_failed_requests(self):
+        project = self.hub.handoff_provenance
+
+        def replace_after_projection(*args, **kwargs):
+            evidence = project(*args, **kwargs)
+            self.hub.remote["desk"] = Mock(spec=RemoteNode)
+            return evidence
+
+        with patch.object(self.hub, "handoff_provenance", replace_after_projection):
+            self.assertEqual(self.prepare(409, source_workspace_id="ws")["error"], "node_changed")
+        self.hub.remote["desk"] = self.peer
+
+        def reconnect(*_):
+            self.peer._hub_conn_id = 42
+            return reply(dict(handoff=record(), patch=None, warnings=[]))
+
+        self.peer.request.side_effect = reconnect
+        self.assertEqual(self.prepare(409)["error"], "node_changed")
+
+        for changed in (False, True):
+            for interrupted in (False, True):
+                def fail(*_):
+                    if changed and interrupted:
+                        self.hub.remote["desk"] = Mock(spec=RemoteNode)
+                    elif changed:
+                        self.hub._ensure_mesh_generation("desk", force_new=True)
+                    if interrupted:
+                        raise OSError("interrupted")
+                    return reply({"error": "thread_busy"}, 423)
+
+                with self.subTest(changed=changed, interrupted=interrupted):
+                    self.peer.request.side_effect = fail
+                    status, error = (502, "request_failed") if interrupted else (423, "thread_busy")
+                    result = self.prepare(409 if changed else status)
+                    self.assertEqual(result["error"], "node_changed" if changed else error)
+        self.assertFalse(self.hub._handoff_origins)
+
+    def test_prepare_redacts_paths_attached_to_options_before_clipping(self):
+        tool = dict(kind="tool_call", name="run_command", status="ok")
+        command = (r"cc -I/srv/customer/include -L/opt/secret --config=/etc/app -isystem/custom/headers "
+                   r"-IC:\private\inc /FoD:\private\obj /Fo\\host\share\private /OUT:C:\secret\a.exe "
+                   r"-I/" + WIN_HOME.replace("\\", "/"))
+        self.emit(tool | dict(call_id="flags", summary=command))
+        self.emit(tool | dict(call_id="quoted", summary='cc "-I/srv/customer data/include"'))
+        self.emit(tool | dict(call_id="escaped", summary=r"cc -I/srv/customer\ data/include"))
+        self.emit(tool | dict(call_id="long", summary="cc " + "x" * 492 + " -I/srv/customer/include"))
+        checks = self.prepare()["provenance"]["verifications"]
+        self.assertEqual([v["call_id"] for v in checks], ["flags", "quoted", "escaped", "long"])
+        self.assertIn("<path>", checks[0]["summary"])
+        for check in checks:
+            self.assertLessEqual(len(check["summary"]), 512)
+            self.assertNotRegex(check["summary"], "srv|customer|include|secret|opt/|etc/|custom|private|RemoteName")
+
+    def test_prepare_caps_utf8_response_without_changing_v1_data(self):
+        text = "x" * (MAX_HANDOFF_PATCH_BYTES - 2) + "é"
+        raw = text.encode()
+        handoff = record() | dict(patch_bytes=len(raw), patch_sha256=sha256(raw).hexdigest())
+        warnings = ["keep this warning"]
+        paths = [f"src/{i:03}/" + "\u754c" * 3000 for i in range(128)]
+        for i, path in enumerate(paths):
+            self.emit(dict(kind="file_change", path=path, status="M"))
+            self.emit(dict(kind="tool_call", name="pytest", status="ok", call_id=str(i), summary='"' * 512))
+        self.peer.request.return_value = reply(dict(handoff=handoff, patch=text, warnings=warnings))
+
+        def fetch():
+            data = self.http("handoff/prepare", PREPARE | dict(node_id="desk"), 200, max_bytes=17 << 20)
+            self.assertEqual(data["handoff"], handoff)
+            self.assertEqual(data["warnings"], warnings)
+            self.assertEqual(verify_patch(data["handoff"], data["patch"]), raw)
+            return data["provenance"]
+
+        evidence = fetch()
+        self.assertEqual(evidence, fetch())
+        self.assertEqual((evidence["from_seq"], evidence["to_seq"]), (1, 256))
+        files, calls = evidence["files"], evidence["verifications"]
+        self.assertTrue(0 < len(files) < len(paths))
+        self.assertIn(len(calls), (len(files), len(files) + 1))
+        self.assertEqual([row["path"] for row in files], paths[-len(files):])
+        self.assertEqual([row["call_id"] for row in calls], [str(i) for i in range(128 - len(calls), 128)])
+
+        empty = dict(from_seq=1, to_seq=256, files=[], verifications=[])
+        base = dict(handoff=record(), patch=None, warnings=[], provenance=empty)
+        with patch("hyperade_ops_dx.task_handoff.MAX_HANDOFF_RESPONSE_BYTES", len(encode_json(base))):
+            self.assertEqual(self.prepare(), base)
 
 
 @unittest.skipUnless(shutil.which("git"), "Git required")

@@ -18,7 +18,8 @@ from hyperade_adapter_base.blocks import redact as redact_credentials
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_drop import is_plain_local
 from hyperade_ops_dx.export_thread import _ARTIFACT, _PEM, _SECRET, _redact
-from hyperade_protocol import decode_json, validate_adapter_id, validate_agent_event, validate_handoff, validate_node_id
+from hyperade_protocol import (decode_json, encode_json, validate_adapter_id, validate_agent_event, validate_handoff,
+                               validate_node_id)
 from hyperade_protocol.validation import validate_handoff_remote, validate_handoff_text
 
 try:
@@ -29,6 +30,7 @@ except ModuleNotFoundError:
 
 MAX_HANDOFF_PATCH_BYTES = 16 << 20
 MAX_HANDOFF_REQUEST_BYTES = MAX_HANDOFF_PATCH_BYTES + (256 << 10)
+MAX_HANDOFF_RESPONSE_BYTES = 17 << 20  # v1 MCP client limit for prepare.
 HANDOFF_LIMITS = {"prepare": 256 << 10, "apply": MAX_HANDOFF_REQUEST_BYTES}
 HANDOFF_ORIGIN_HEADER = "X-HyperADE-Handoff-Origin"
 _SCAN_ROWS = 2048
@@ -40,6 +42,10 @@ _COMMAND_TOOLS = frozenset((
 ))
 _VERIFICATION_NOTE = "tool_call status=ok does not prove test assertions passed"
 _HOME_TAIL = re.compile(r"""(?:"~[/\\][^"\r\n]*"|'~[/\\][^'\r\n]*'|~[/\\][^\s"'<>|;,)\]}]*)""")
+_OPTION_PATH = re.compile(
+    r"(?<![\w./\\-])(--?[A-Za-z][\w.-]*?[:=]?|/[A-Za-z][\w.-]*?(?:[:=]|(?=[A-Za-z]:|\\)))"
+    r"""(?:[A-Za-z]:)?[/\\][^\s"'<>|;]*"""
+)
 _LISTS = ("done_items", "open_questions", "constraints")
 _NODE_ARTIFACT = re.compile(r"""(?i)(?:https?://[^/\s]+)?/node/v1/artifacts/[^/\s]+/[^\s<>"')\]]+""")
 _URL_USERINFO = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@")
@@ -246,6 +252,11 @@ def _project_file(path, root_sha256):
 
 
 def _project_text(value):
+    # Attached paths have no word boundary after options such as -I, -isystem or /Fo.
+    if _OPTION_PATH.search(value):
+        if re.search(r"""["']|[\\^`]\s""", value):
+            return ""  # A quoted or escaped argument may continue beyond whitespace.
+        value = _OPTION_PATH.sub(r"\1<path>", value)
     # _clean applies _redact, which can leave a home-relative suffix. Don't export that suffix either.
     return _HOME_TAIL.sub("<path>", _clean(value))[:512]
 
@@ -268,7 +279,8 @@ def _handoff_window(store, node_id, adapter_id, thread_id, generation):
     return rows
 
 
-def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_generation, *, root_sha256=None):
+def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_generation, *, root_sha256=None,
+                               response=None):
     """Hub-only evidence, never part of the v1 handoff or the receiving agent's prompt."""
     result = dict(from_seq=None, to_seq=None, files=[], verifications=[])
     if store is None or node_generation is None:
@@ -279,6 +291,7 @@ def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_gener
     result.update(from_seq=rows[-1][0], to_seq=rows[0][0])
     files, calls = {}, set()
     checks = result["verifications"]
+    newest_first = []
     # Newest first: later upserts (including errors) supersede earlier statuses within a turn.
     for seq, raw in rows:
         if raw is None:
@@ -293,8 +306,9 @@ def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_gener
         block = payload["block"]
         if block["kind"] == "file_change" and len(files) < _PROJECTION_LIMIT:
             path = _project_file(block["path"], root_sha256)
-            if path:
-                files.setdefault(path, block["status"])
+            if path and path not in files:
+                files[path] = block["status"]
+                newest_first.append("files")
         elif block["kind"] == "tool_call" and len(checks) < _PROJECTION_LIMIT:
             key = payload["turn_id"], block["call_id"]
             if key in calls:
@@ -305,7 +319,19 @@ def project_handoff_provenance(store, node_id, adapter_id, thread_id, node_gener
             checks.append(dict(call_id=_project_text(block["call_id"]), name=_project_text(block["name"]),
                                status=block["status"], summary=_project_text(block.get("summary", "")),
                                note=_VERIFICATION_NOTE))
-    result["files"] = [dict(path=path, status=files[path]) for path in reversed(files)]
+            newest_first.append("verifications")
+    result["files"] = [dict(path=path, status=status) for path, status in files.items()]
+    if response is not None and newest_first:
+        # Measure with the Hub's wire codec once, then remove the oldest entry across both lists.
+        size = len(encode_json(dict(response, provenance=result)))
+        for kind in reversed(newest_first):
+            if size <= MAX_HANDOFF_RESPONSE_BYTES - 1024:
+                break
+            entries = result[kind]
+            size -= len(encode_json(entries.pop()))
+            if entries:
+                size -= 1  # Array separator.
+    result["files"].reverse()
     checks.reverse()
     return result
 
