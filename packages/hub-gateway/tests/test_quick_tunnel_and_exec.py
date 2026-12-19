@@ -1022,8 +1022,13 @@ class EphemeralIngressAndManagementTests(_HubFixture):
                         + b"a" * body_len
                     )
                     resp = b""
-                    while chunk := sock.recv(4096):
-                        resp += chunk
+                    try:
+                        while chunk := sock.recv(4096):
+                            resp += chunk
+                    except ConnectionResetError:
+                        # BSD may reset after the response if request bytes remain unread.
+                        if not resp:
+                            raise
                 self.assertTrue(resp.startswith(b"HTTP/1.1 400 "), resp[:80])
                 self.assertEqual(json.loads(resp.split(b"\r\n\r\n", 1)[1]), {"error": "invalid_request"})
         self.assertEqual(drained, [(True, True), (True, True)])

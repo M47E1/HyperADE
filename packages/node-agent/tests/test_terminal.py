@@ -253,6 +253,17 @@ class TerminalTests(unittest.TestCase):
         self.assertCountEqual([c.args for c in api.killpg.call_args_list],
                               [(g, sig) for sig in (15, 9) for g in (100, 200, 300, 500)])
 
+    def test_darwin_zombie_group_permission_error_after_term(self):
+        backend, api = self.mock_posix("darwin")
+        api.tcgetpgrp.return_value = backend.pid
+        api.killpg.side_effect = [None, PermissionError()]
+        backend.child.poll.return_value = 7
+        with patch.object(term.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(backend.terminate(), 7)
+        self.assertEqual([c.args for c in api.killpg.call_args_list], [(100, 15), (100, 9)])
+        backend.child.kill.assert_not_called()
+        backend.child.wait.assert_called_once_with(timeout=2)
+
     def test_bsd_ps_failure_falls_back_and_missing_groups_are_benign(self):
         backend, api = self.mock_posix("freebsd")
         api.killpg.side_effect = ProcessLookupError

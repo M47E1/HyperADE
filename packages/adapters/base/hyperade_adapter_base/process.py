@@ -1,6 +1,7 @@
 """Shared subprocess framing and safe Windows launcher arguments."""
 
 from collections.abc import Sequence
+from contextlib import suppress
 import os
 from pathlib import Path
 import re
@@ -142,15 +143,19 @@ def terminate_process(child, grace):
                 from ._winjob import terminate
                 terminate(tree)
             else:
-                try:
-                    os.killpg(tree, signal.SIGTERM)
-                    child.wait(timeout=grace)
-                except (ProcessLookupError, subprocess.TimeoutExpired):
-                    pass
-                try:
-                    os.killpg(tree, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                for sig, fallback in ((signal.SIGTERM, child.terminate), (signal.SIGKILL, child.kill)):
+                    try:
+                        os.killpg(tree, sig)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        # Darwin can report EPERM for a group of zombies.
+                        if child.poll() is not None:
+                            continue
+                        fallback()
+                    if sig == signal.SIGTERM:
+                        with suppress(subprocess.TimeoutExpired):
+                            child.wait(timeout=grace)
             child.wait(timeout=grace)
         except subprocess.TimeoutExpired:
             return False

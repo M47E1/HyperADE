@@ -3,9 +3,10 @@ import sys
 import unittest
 from pathlib import PureWindowsPath
 from queue import Queue
-from threading import Thread
+from threading import Lock, Thread
+from unittest.mock import Mock, patch
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, process
 from hyperade_adapter_base.process import attach_process_tree, start_process_group, terminate_process, windows_command
 
 
@@ -94,6 +95,24 @@ class WindowsCommandTests(unittest.TestCase):
 
 
 class ProcessTreeTests(unittest.TestCase):
+    def test_posix_killpg_permission_error_only_signals_live_child(self):
+        for code, expected_calls in ((0, 0), (None, 1)):
+            with self.subTest(code=code), patch.object(process, "os") as api, patch.object(process, "signal") as sig:
+                api.name = "posix"
+                api.killpg.side_effect = PermissionError
+                child = subprocess.Popen.__new__(subprocess.Popen)
+                child._hyperade_tree, child._hyperade_tree_lock = 123, Lock()
+                child.poll = Mock(return_value=code)
+                child.terminate, child.kill = Mock(), Mock()
+                child.wait = Mock(return_value=0)
+                if code is None:
+                    child.wait.side_effect = [subprocess.TimeoutExpired("child", 1), -9]
+                self.assertTrue(terminate_process(child, 1))
+                self.assertEqual([c.args for c in api.killpg.call_args_list], [(123, sig.SIGTERM), (123, sig.SIGKILL)])
+                self.assertEqual(child.terminate.call_count, expected_calls)
+                self.assertEqual(child.kill.call_count, expected_calls)
+                child.wait.assert_called_with(timeout=1)
+
     def test_stop_reaps_real_child_and_grandchild(self):
         # The grandchild holds stdout open and announces its own startup.
         parent = (

@@ -759,7 +759,7 @@ def _terminate_exec(child, job):
         if pgid is not None:
             try:
                 os.killpg(pgid, signal.SIGTERM)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             else:
                 deadline = time.monotonic() + 0.5
@@ -776,7 +776,7 @@ def _terminate_exec(child, job):
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             try:
                 os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
     try:
         if child.poll() is None:

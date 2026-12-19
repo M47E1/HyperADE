@@ -496,11 +496,27 @@ class _PosixPTY:
                     os.killpg(fg, 0)
                 except ProcessLookupError:
                     pass
+                except PermissionError as exc:
+                    if sys.platform != "darwin" or self.child.poll() is None:
+                        failure = exc
                 except OSError as exc:
                     failure = exc
                 else:
                     failure = OSError("unverified foreground process group")
         return seen, failure
+
+    def _signal_group(self, group, sig):
+        try:
+            os.killpg(group, sig)
+        except PermissionError:
+            # Darwin can report EPERM instead of ESRCH for a zombie group.
+            if sys.platform != "darwin":
+                raise
+            if group == self.pid and self.child.poll() is None:
+                if sig == signal.SIGTERM:
+                    self.child.terminate()
+                else:
+                    self.child.kill()
 
     def terminate(self):
         failure = None
@@ -510,7 +526,7 @@ class _PosixPTY:
                 failure = enum_failure
             for group in groups:
                 try:
-                    os.killpg(group, sig)
+                    self._signal_group(group, sig)
                 except ProcessLookupError:
                     pass
                 except OSError as exc:
