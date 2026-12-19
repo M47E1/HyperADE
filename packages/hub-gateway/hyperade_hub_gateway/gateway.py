@@ -67,6 +67,7 @@ from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteN
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
 from .room_broker import RoomBroker
+from .room_runner import RoomRunner
 from .ssh_nodes import SshNodeManager
 from .stt import ComposerStore
 from .tailscale import TAILNET, discover_peers
@@ -399,6 +400,7 @@ class Gateway(SetupOnboarding):
         self.ssh_nodes = SshNodeManager(self)
         self.approvals = ExternalApprovalStore(on_change=self._publish_approval, paused=demo)
         self.room_broker = RoomBroker(self)
+        self.room_runner = RoomRunner(self)
         self._init_setup()
         try:
             if not demo:
@@ -645,6 +647,7 @@ class Gateway(SetupOnboarding):
                 raise
             if added and not demo and getattr(self, "store", None) is not None:
                 inbox_service.observe_published(self, event, gen, filtered=filtered)
+                self.room_runner.observe(event)
             if added and not demo and (self.log.seq % 128 == 0 or event["type"] in
                                        ("turn.completed", "turn.failed", "turn.stopped", "turn.checkpoint")):
                 self._wake_reconciler()
@@ -898,7 +901,9 @@ class Gateway(SetupOnboarding):
                     nodes[key] &= allowed
             nodes[self.local_id] = None
             with self.store.transaction() as db:
-                return {"results": search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)}
+                hidden = self.room_runner.blind_threads(db)
+                rows = search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)
+                return {"results": [r for r in rows if not hidden(r)]}
 
     def read_agent(self, node_id, node, target):
         """Read a thread, thread page or workspace list through the authorized Node route."""
@@ -1794,6 +1799,7 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
+                        self.room_runner.enter_demo()
                         self.room_broker.enter_demo()
                         if isinstance(self.local, EmbeddedNode):
                             local_terminals = self.local.app.terminals
@@ -2220,6 +2226,7 @@ class Gateway(SetupOnboarding):
         self._reconcile_wake.set()
         self._agent_setup_cancel.set()
         self.approvals.close()
+        self.room_runner.close()
         self.room_broker.close()
         with self._decision_handlers_lock:
             self._decision_handlers.clear()

@@ -57,6 +57,7 @@ from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, obj
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
 from .room_broker import ROOM_MCP, handle_room_mcp
+from .room_runner import ROOM_DELETE, handle_rooms
 from .setup import SETUP_LIMIT
 from .ssh_nodes import SSH_ROOT
 from .stt import composer_route, handle_composer_route
@@ -522,7 +523,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._deny(405, "method_not_allowed")
             terminal = TERMINAL_ROUTE.fullmatch(path)
             if self.command != "POST" and content_length:
-                if terminal:
+                if terminal or path.startswith("/api/rooms/"):
                     self._drain_reject()
                 return self._deny(400, "invalid_request")
             if ephemeral_only:
@@ -538,6 +539,7 @@ class Handler(BaseHTTPRequestHandler):
             ssh = path == SSH_ROOT or path.startswith(SSH_ROOT + "/")
             if self.command == "DELETE" and not (
                 removal or OUTBOX_DELETE.fullmatch(self.path) or _CLIP_DELETE.fullmatch(self.path)
+                or ROOM_DELETE.fullmatch(url.path)
                 or (terminal and terminal[2] and not terminal[3])
                 or EXTENSION_DELETE.fullmatch(self.path) or _PUSH_DELETE.fullmatch(self.path) or ssh
             ):
@@ -589,8 +591,20 @@ class Handler(BaseHTTPRequestHandler):
                     raise AdapterError(405, "method_not_allowed", "Expected POST")
                 if self.path != path:
                     raise ValueError("Unexpected Room MCP path or query")
-                return self._send(handle_room_mcp(self, hub, path[len(ROOM_MCP):], epoch=epoch,
-                                                  owner=accepts(srv.token, self._one(HEADER_TOKEN))))
+                operation = path[len(ROOM_MCP):]
+                result = handle_room_mcp(self, hub, operation, epoch=epoch,
+                                         owner=accepts(srv.token, self._one(HEADER_TOKEN)))
+                if operation == "work":
+                    hub.room_runner.task_updated(object_body(result[2])["task"]["room_id"], epoch)
+                return self._send(result)
+            room_route = path == "/api/rooms" or path.startswith("/api/rooms/")
+            if room_route:
+                deferred_body = self.command == "POST"
+                if (hub.demo_mode or self._mobile() or "Authorization" in self.headers
+                        or "X-HyperADE-Room-Token" in self.headers
+                        or (srv.borrowed and not tunnel) or (tunnel and self.command != "GET")):
+                    self._drain_reject()
+                    return self._deny(403, "forbidden")
             access = access_exp = None
             method = "GET" if self.command == "HEAD" else self.command
             if composer or FILES_ROUTE.fullmatch(path):
@@ -696,10 +710,13 @@ class Handler(BaseHTTPRequestHandler):
                             return self._deny(403, "forbidden")
                         return self._send(registry.dispatch("bot-bridge", "POST", "inbound", {}, self.headers, body))
                 if candidate is None or not hub.ephemeral.accepts_compute_token(compute[1], candidate):
-                    if sl_match or composer or terminal:
+                    if sl_match or composer or terminal or room_route:
                         self._drain_reject()
                     return self._deny(401, "authentication_required")
                 scoped = candidate
+            if room_route:
+                return self._send(handle_rooms(self, hub, path, url, epoch=epoch,
+                                               owner_on_loopback=loop and self._primary_local(peer)))
             if made:
                 if not loop or scoped is not None or self._mobile():
                     self._drain_reject()

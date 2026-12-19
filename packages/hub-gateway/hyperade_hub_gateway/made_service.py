@@ -141,6 +141,8 @@ def _load_local_task(hub, task_id):
         raise AdapterError(403, "forbidden", "Artifacts are disabled in demo mode")
     with hub.store.transaction() as db:
         task = made.task(db, task_id)
+        if task and hub.room_runner.blind_threads(db)(task):
+            raise AdapterError(403, "blind_phase_isolated", "Blind turn artifacts are isolated")
     if task is None:
         raise AdapterError(404, "not_found", "Unknown task")
     local = hub.local
@@ -156,7 +158,7 @@ def _serve(hub, task_id, artifact_id, paths):
     root = _workspace(local, task)
     binding = made.Binding(task_id, task["node_id"], task["adapter_id"], str(root))
     with hub.store.transaction() as db:
-        if made.task(db, task_id) != task:
+        if made.task(db, task_id) != task or hub.room_runner.blind_threads(db)(task):
             raise made.BindingChanged()
         items = made.list_items(db, binding)
     if not paths and not artifact_id:
@@ -180,7 +182,7 @@ def _serve(hub, task_id, artifact_id, paths):
             items = made.register(db, binding, files)
         elif _item(made.list_items(db, binding), artifact_id) != item:
             raise AdapterError(409, "artifact_changed", "Artifact changed")
-        if made.task(db, task_id) != task:
+        if made.task(db, task_id) != task or hub.room_runner.blind_threads(db)(task):
             raise made.BindingChanged()  # Roll back the whole batch if the task moved.
     if artifact_id:
         return 200, download_headers(Path(path).name), data
