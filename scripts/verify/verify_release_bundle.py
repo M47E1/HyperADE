@@ -1,7 +1,7 @@
 """Verify trusted HyperADE release candidates in fresh directories (imports execute bundle code)."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -21,6 +21,8 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(ROOT / "scripts"))
 import audit_compliance as policy  # noqa: E402
 import build_modules as builder  # noqa: E402
+from hyperade_ops_dx import ext_cli  # noqa: E402
+from hyperade_protocol import decode_json  # noqa: E402
 from package_portable import _read as open_regular  # noqa: E402
 
 PYTHON = [sys.executable, "-I", "-S", "-B", "-X", "utf8"]
@@ -41,6 +43,34 @@ EXCLUDE = {".git", ".ssh", ".gnupg", ".aws", ".venv", "node_modules", "__pycache
 LOCAL = re.compile(r"(?i)(?<!\w)[a-z]:[/\\]+(?!windows\b)[\w.]|(?<![\w.-])/(?:mnt/[a-z]|private/tmp|tmp|Volumes)/[\w.]")
 PREACT = re.compile(r"(?im)^\s*(?:>\s*)?Copyright\s+(?:\(c\)|©)?\s*\d{4}[^\n]*(?:Jason Miller|Preact)\b")
 ARCHIVES = (".zip", ".tar.gz", ".pyz")
+# Check the actual PE signer and file identity in a single native Windows batch.
+# The bundle's dependency graph nominates candidates; it is not a trust anchor.
+VERIFY_RUNTIME = r"""
+$ErrorActionPreference = 'Stop'
+foreach ($file in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $file.path
+    if ($sig.Status -ne 'Valid') { continue }
+    $subject = $sig.SignerCertificate.Subject
+    $info = (Get-Item -LiteralPath $file.path).VersionInfo
+    if ($file.version -and $file.version -ne $info.FileVersionRaw.ToString()) { continue }
+    $name = [IO.Path]::GetFileNameWithoutExtension($file.path)
+    if ($subject -match '^CN=\.NET( DAC)?, O=Microsoft Corporation,') {
+        if ($info.ProductVersion -notmatch '^8[.,]0[.,]') { continue }
+    } elseif ($subject -notmatch '^CN=Microsoft (Corporation|Windows Software Compatibility Publisher), O=Microsoft Corporation,' -or
+              $name -notin 'Microsoft.DiaSymReader.Native.amd64','msquic','vcruntime140_cor3') {
+        continue
+    }
+    if ($name -match '^(PenImc|wpfgfx|PresentationNative|vcruntime140)_cor3$') { $name = $Matches[1] }
+    $original = $info.OriginalFilename -replace '\.dll$', ''
+    if ($original -eq $name -or
+        ($name -match '^mscordaccore_amd64_amd64_[0-9.]+$' -and $original -eq 'mscordaccore') -or
+        ($name -eq 'hostpolicy' -and $original -like '.NET Host Policy - 8.0.*') -or
+        ($name -eq 'hostfxr' -and $original -like '.NET Host FX Resolver - 8.0.*') -or
+        ($name -eq 'createdump' -and $original -eq 'FX_VER_INTERNALNAME_STR')) {
+        $file.id
+    }
+}
+"""
 IMPORTS = """
 import importlib, sys
 from pathlib import Path
@@ -86,15 +116,39 @@ def require(value, message):
         raise ValueError(message)
 
 
+def check_components(path, label):
+    for part in path.parts[1:]:
+        require(builder.plain_segment(part) and not policy.SECRET.fullmatch(part)
+                and part.casefold() not in EXCLUDE, f"unsafe {label} component")
+        builder._reject_sensitive_filename(part, label)
+
+
+@contextmanager
+def input_root(raw):
+    """Pin the supplied spelling before any realpath or lexical normalization."""
+    if isinstance(raw, builder.Directory):
+        raw.same_location()
+        yield raw
+        return
+    path = Path(raw)
+    require(".." not in path.parts and (path.is_absolute() or not path.anchor), "unsafe input root")
+    path = Path.cwd() / path
+    check_components(path, "input")
+    # Directory opens each ancestor with O_NOFOLLOW or OPEN_REPARSE_POINT.
+    # Its Windows handle path also expands short names under the pinned parent.
+    with builder.Directory(path) as folder:
+        require(folder.path == path, "input directory alias")
+        builder._reject_protected_path(folder.path, "input")
+        folder.same_location()
+        yield folder
+
+
 def validate_output(path, inputs=()):
     """Shared preflight for CLI reports and screenshots, repeated at commit time."""
     path = builder._no_parent_parts(path, "output")
     builder._reject_protected_path(path, "output")
     builder._reject_sensitive_path(path, "output")
-    for part in path.parts[1:]:
-        require(builder.plain_segment(part) and not policy.SECRET.fullmatch(part)
-                and part.casefold() not in EXCLUDE, "unsafe output component")
-        builder._reject_sensitive_filename(part, "output")
+    check_components(path, "output")
     require(path.name.casefold() not in {SUMS.casefold(), "registry.json", "manifest.json", "package.json"},
             "reserved output name")
     builder._expand_existing_prefix(path.parent)
@@ -108,8 +162,10 @@ def validate_output(path, inputs=()):
             "output would overwrite repository sources")
     for source in inputs:
         if source is not None:
-            source = Path(builder._canon_path(source))
-            require(not actual.is_relative_to(source) and not source.is_relative_to(actual), "output overlaps input")
+            # The CDP entry point supplies its Web UI root as a string.
+            with input_root(source) as folder:
+                require(not actual.is_relative_to(folder.path) and not folder.path.is_relative_to(actual),
+                        "output overlaps input")
     return path
 
 
@@ -142,7 +198,88 @@ def safe_name(name):
     return Path(*parts)
 
 
-def scan(path, problems=None, label=""):
+def runtime_declarations(root):
+    options = decode_json((root / "HyperADEShell.runtimeconfig.json").read_bytes())["runtimeOptions"]
+    deps = decode_json((root / "HyperADEShell.deps.json").read_bytes(), max_bytes=8 << 20)
+    target = ".NETCoreApp,Version=v8.0/win-x64"
+    if options["tfm"] != "net8.0" or deps["runtimeTarget"]["name"] != target:
+        return {}
+    declared = {}
+    for framework in options.get("includedFrameworks", []):
+        name, version = framework["name"], framework["version"]
+        if name not in {"Microsoft.NETCore.App", "Microsoft.WindowsDesktop.App"} or not re.fullmatch(r"8\.0\.\d+", version):
+            continue
+        key = f"runtimepack.{name}.Runtime.win-x64/{version}"
+        pack = deps["targets"][target].get(key, {})
+        for group in ("runtime", "native", "resources"):
+            for asset, metadata in pack.get(group, {}).items():
+                if group == "resources":
+                    locale, sep, file = asset.partition("/")
+                    if not sep or "/" in file or not file.endswith(".resources.dll") or locale != metadata.get("locale"):
+                        continue
+                elif "/" in asset:
+                    continue  # Runtime files are at the app root, never inside project subtrees.
+                declared[asset] = metadata.get("fileVersion")
+    return declared
+
+
+def runtime_assets(root, binaries):
+    """Identify signed win-x64 runtime-pack files, never project or NuGet assets."""
+    if os.name != "nt":
+        return set()  # Without Windows trust verification the strict scanner applies.
+    try:
+        declared = runtime_declarations(root)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        # Missing or unrecognizable metadata cannot grant any scanner exceptions.
+        return set()
+    candidates = []
+    for index, path in enumerate(binaries):
+        relative = path.relative_to(root).as_posix()
+        if relative in declared and not path.name.casefold().startswith("hyperadeshell"):
+            candidates.append(dict(id=index, path=str(path), version=declared[relative]))
+    if not candidates:
+        return set()
+    shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    with tempfile.TemporaryDirectory(prefix="signatures-") as home:
+        ids = run([shell, "-NoProfile", "-NonInteractive", "-Command", VERIFY_RUNTIME],
+                  home, isolated_env(home), stdin_data=json.dumps(candidates))
+    return {binaries[int(i)] for i in ids.splitlines()}
+
+
+API_FRAGMENT = re.compile(r"(?i)(?<=\w)tab[l]et|tab[l]et(?=\w)")
+UPSTREAM_SOURCE = re.compile(
+    r"(?i)(?:d:\\a\\_work\\\d+\\s\\(?:artifacts\\(?:bin|obj)|src\\(?:coreclr|Microsoft\.DotNet\.Wpf|vctools)"
+    r"|binaries\\amd64ret)|c:\\__w\\\d+\\s\\msquic\\(?:src|artifacts))\\[^:]+\.(?:pdb|c|cpp|h|hxx)")
+CREDENTIAL = re.compile(
+    r"(?i)\b(?:sk-[\w-]{12,}|gh[pousr]_\w{16,}|github_pat_\w+|AKIA[A-Z0-9]{16}|bearer\s+[\w.-]{12,})"
+    r"|://[^:/\s@]+:[^/\s@]+@|\b(?:password|api[_-]?key|(?:access[_-]?)?token|secret)\s*[:=]\s*[\w.-]{8,}")
+
+
+def binary_private(text, runtime):
+    if CREDENTIAL.search(text):
+        return True
+    flagged = private_text(text)
+    if not runtime or not flagged:
+        return bool(flagged)
+    # Signed framework metadata includes WPF pen APIs and incidental camel-case
+    # fragments. Never normalize the device word in a URL, path or on its own.
+    if not re.search(r"[:\\/]", text.removesuffix("/>")):
+        text = API_FRAGMENT.sub("<api>", text)
+    text = re.sub(r"(?<=>)F[0-9A-F]{64}(?=__Interface)", "<generated>", text)
+    if policy.PRIVATE.search(text) or policy.FORBIDDEN_WORD.search(text):
+        return True
+    # Microsoft embeds its public CI source/PDB names. Do not mistake short
+    # binary fragments, WPF pack URIs or escaped line endings for disk paths.
+    for match in LOCAL.finditer(text):
+        tail = text[match.start():]
+        if not (UPSTREAM_SOURCE.fullmatch(tail) or tail.startswith(("k://application:,,,/", "k://siteoforigin:,,,/"))
+                or re.fullmatch(r"[a-z]:\\[rn](?:\\n)?\s*\{\d+\}", tail)
+                or len(text) <= 10 and re.fullmatch(r"[a-zA-Z]:[/\\]\w[\w+]?(?:\|\w{4})?", tail)):
+            return True
+    return False
+
+
+def scan(path, problems=None, label="", *, runtime=False):
     if path.name.lower().endswith(ARCHIVES):
         return
     raw = path.read_bytes()
@@ -152,7 +289,7 @@ def scan(path, problems=None, label=""):
         # Inspect string literals rather than interpreting random bytes as file paths.
         for pattern, encoding in ((rb"[ -~]{5,}", "ascii"), (rb"(?:[ -~]\x00){5,}", "utf-16-le")):
             for match in re.finditer(pattern, raw):
-                require(not private_text(match[0].decode(encoding)), f"local or private text in {path.name}")
+                require(not binary_private(match[0].decode(encoding), runtime), f"local or private text in {path.name}")
         return
     else:
         text = raw.decode("utf-8-sig", errors="replace")
@@ -166,7 +303,7 @@ def scan(path, problems=None, label=""):
 
 
 @contextmanager
-def extract(archive, problems=None):
+def extract(archive, problems=None, *, module=False):
     """Never delegate path handling, special files or link creation to an extractor."""
     with tempfile.TemporaryDirectory(prefix="extract-") as tmp:
         dest = Path(tmp).resolve()
@@ -175,6 +312,9 @@ def extract(archive, problems=None):
         zipped = archive.suffix.lower() in {".zip", ".pyz"}
         full = re.fullmatch(r"HyperADE-(?:v[^/]+-)?win-x64-(commercial-)?full\.zip", archive.name)
         embedded = {}
+        binaries = []
+        if full:
+            app = dest / (WIN_ROOT + "-" + (full[1] or "") + "full")
         with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, "r:gz")) as src:
             for item in (src.infolist() if zipped else src):
                 if zipped:
@@ -183,7 +323,8 @@ def extract(archive, problems=None):
                     require(mode in (0, stat.S_IFDIR if directory else stat.S_IFREG), "non-regular ZIP entry")
                 else:
                     name, directory, size = item.name, item.isdir(), item.size
-                    require(directory or item.isreg(), "non-regular tar entry")
+                    # install.sh accepts only files. Only catalog modules publish directory entries.
+                    require(item.isfile() or (module and directory), "non-regular tar entry")
                 rel = safe_name(name.rstrip("/\\") if directory else name)
                 key = rel.as_posix().casefold()
                 require(key not in seen, f"duplicate archive entry: {rel}")
@@ -199,14 +340,19 @@ def extract(archive, problems=None):
                 with (src.open(item) if zipped else src.extractfile(item)) as reader, path.open("xb") as writer:
                     shutil.copyfileobj(reader, writer)
                 require(path.stat().st_size == size, f"unexpected extracted size: {rel}")
-                if full and rel.parts[:2] == (WIN_ROOT + "-" + (full[1] or "") + "full", "python"):
+                if full and path.parent == app / "python":
                     embedded[Path(*rel.parts[1:]).as_posix()] = sha(path)
+                elif full and path.is_relative_to(app) and path.suffix.lower() in {".dll", ".exe"}:
+                    binaries.append(path)  # Wait for the complete graph, independent of ZIP order.
                 else:
                     scan(path, problems, f"{archive.name}/{rel.as_posix()}")
         if full:
             rows = "".join(f"{key}\0{digest}\n" for key, digest in sorted(embedded.items()))
             require(hashlib.sha256(rows.encode()).hexdigest() == EMBED_TREE_SHA256,
                     "not the official embedded Python 3.12.10 distribution")
+            verified = runtime_assets(app, binaries)
+            for path in binaries:
+                scan(path, runtime=path in verified)
         require(total, "empty archive")
         yield dest, total
 
@@ -221,8 +367,9 @@ def isolated_env(home):
     return env
 
 
-def run(cmd, cwd, env, timeout=120):
-    result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+def run(cmd, cwd, env, timeout=120, *, stdin_data=None):
+    result = subprocess.run(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdin_data is None else None,
+                            input=stdin_data, capture_output=True,
                             encoding="utf-8", errors="replace", timeout=timeout)
     if result.returncode:
         tail = (result.stderr or result.stdout).strip().splitlines()
@@ -230,11 +377,15 @@ def run(cmd, cwd, env, timeout=120):
     return result.stdout
 
 
-def cold_start(root, kind, *args):
+def cold_start(root, kind, *args, embedded=None):
     with tempfile.TemporaryDirectory(prefix="import-") as home:
         # A loader that accidentally looks in cwd must not pass.
         cwd = home if kind == "loader" else root
-        run([*PYTHON, "-c", IMPORTS, kind, root, *args], cwd, isolated_env(home), 30)
+        python, code = PYTHON, IMPORTS
+        if embedded is not None:
+            python = [embedded, *PYTHON[1:]]
+            code = "import sys\nif sys.version_info[:3] != (3, 12, 10): raise RuntimeError('wrong embedded Python')\n" + code
+        run([*python, "-c", code, kind, root, *args], cwd, isolated_env(home), 30)
 
 
 def build_input(rel):
@@ -283,7 +434,7 @@ def stage_windows(work, dest, env):
         shutil.make_archive(str(dest / name), "zip", copy / "dist", folder)
 
 
-def stage(work, args, report):
+def stage(work, args, report, web=None):
     dest = work / "release"
     dest.mkdir()
     env = isolated_env(work)
@@ -291,7 +442,11 @@ def stage(work, args, report):
         stage_windows(work, dest, env)
     portable = work / "portable"
     cmd = [*PYTHON, ROOT / "scripts/package_portable.py", portable, "--archive", "tar.gz"]
-    if args.include_win:
+    if web is not None:
+        web.same_location()
+        require(builder.is_plain_local(web.path / "index.html", file=True), "missing plain Web UI index.html")
+        cmd.extend(["--web-dist", web.path])
+    elif args.include_win:
         cmd.extend(["--web-dist", work / "build/dist" / WIN_ROOT / "web-dist"])
     elif args.allow_demo_only:
         cmd.append("--allow-demo-only")
@@ -300,7 +455,7 @@ def stage(work, args, report):
     catalog = work / "modules"
     run([*PYTHON, ROOT / "scripts/build_modules.py", "--modules-dir", ROOT / "modules",
          "--out-dir", catalog, "--registry-out", catalog / "registry.json"], work, env)
-    if json.loads((catalog / "registry.json").read_bytes()) != json.loads((ROOT / "modules/registry.json").read_bytes()):
+    if read_catalog(catalog / "registry.json") != read_catalog(ROOT / "modules/registry.json"):
         report["errors"].append("staged registry differs from modules/registry.json")
     # Keep the packager's own hash. Never replace it with a freshly computed expected value.
     sums = (portable / SUMS).read_text(encoding="ascii")
@@ -313,14 +468,25 @@ def stage(work, args, report):
 
 def inventory(root):
     files = {}
-    require(root.is_dir() and not policy.indirect(root), "expected a plain release directory")
-    for path in root.rglob("*"):
-        require(not policy.indirect(path), "linked release entry")
-        name = path.relative_to(root).as_posix()
-        safe_name(name)
-        if not path.is_dir():
-            require(path.is_file() and path.stat().st_nlink == 1, "not a plain release file")
-            files[name] = path
+
+    def walk(folder, prefix):
+        with os.scandir(folder.scan_path) as entries:
+            for entry in entries:
+                name = prefix + entry.name
+                safe_name(name)
+                info = folder.file_stat(entry.name)
+                require(not builder._is_link_or_reparse(info), "linked release entry")
+                path = folder.path / entry.name
+                if stat.S_ISDIR(info.st_mode):
+                    with builder.Directory(path) as child:
+                        walk(child, name + "/")
+                else:
+                    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "not a plain release file")
+                    files[name] = path
+        folder.same_location()
+
+    with input_root(root) as folder:
+        walk(folder, "")
     return files
 
 
@@ -329,8 +495,8 @@ def checksums(files, partial):
         require(partial, f"missing {SUMS}")
         return None
     checked = set()
-    for line in files[SUMS].read_text(encoding="utf-8-sig").splitlines():
-        entry = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)", line)
+    for line in files[SUMS].read_bytes().decode("ascii").splitlines():
+        entry = re.fullmatch(r"([a-fA-F0-9]{64})[ \t]+\*?([A-Za-z0-9.+_-]+)", line)
         require(entry, "malformed SHA256SUMS entry")
         name = safe_name(entry[2]).as_posix()
         require(name != SUMS and name not in checked and name in files, f"missing or duplicate checksum target: {name}")
@@ -341,11 +507,20 @@ def checksums(files, partial):
     return len(checked)
 
 
+def read_catalog(path):
+    # Use the installer's schema, URL and byte limits without a network transport.
+    with open_regular(path) as source:
+        try:
+            return ext_cli.fetch_catalog(fetch=lambda _url, limit: source.read(limit + 1))
+        except ext_cli.ExtCliError as exc:
+            raise ValueError(f"registry.json: {exc.code}") from exc
+
+
 def registry(files):
     paths = [p for p in files.values() if p.name == "registry.json"]
     require(len(paths) == 1, "expected exactly one registry.json")
-    raw = json.loads(paths[0].read_bytes())
-    require(raw["schema"] == 1 and len(raw["modules"]) == 11, "expected registry schema 1 and 11 modules")
+    raw = read_catalog(paths[0])
+    require(len(raw["modules"]) == 11, "expected 11 registry modules")
     expected = {p.parent.name for p in (ROOT / "modules").glob("*/extension.json")}
     entries = {}
     for row in raw["modules"]:
@@ -384,7 +559,7 @@ def reject_nested_archives(root):
             "unexpected deeper archive nesting")
 
 
-def check_node(root, path, problems):
+def check_node(root, path, problems, *, embedded=None):
     sidecar = path.with_name(NODE + ".sha256")
     digest = sha(path)
     require(sidecar.is_file() and sidecar.read_text(encoding="ascii").strip() == digest,
@@ -392,19 +567,19 @@ def check_node(root, path, problems):
     with extract(path, problems) as (inner, _):
         reject_nested_archives(inner)
         require((inner / "__main__.py").is_file(), "missing node entry point")
-        cold_start(inner, "node")
+        cold_start(inner, "node", embedded=embedded)
     with tempfile.TemporaryDirectory(prefix="zipimport-") as home:
         output = run([*PYTHON, path, "--help"], root, isolated_env(home), 30)
         require("usage:" in output.lower(), "node zipapp did not render CLI help")
     # The installed loader, not a recursive filename match, defines placement.
     # It must open this exact pair without the source builder.
-    cold_start(root, "loader", str(path.relative_to(root)), digest)
+    cold_start(root, "loader", str(path.relative_to(root)), digest, embedded=embedded)
 
 
 def app_root(name, directory):
     if name.endswith(".tar.gz"):
-        require((directory / "manifest.json").is_file() and (directory / "hyperade.py").is_file(),
-                "portable archive must be flat")
+        require({"manifest.json", "hyperade", "hyperade.py"} <= {p.name for p in directory.iterdir() if p.is_file()},
+                "portable root must contain manifest.json, hyperade and hyperade.py")
         return directory, "portable"
     match = re.fullmatch(r"HyperADE-(?:v[^/]+-)?win-x64-(commercial-)?(lite|full)\.zip", name)
     require(match, "unexpected Windows archive name")
@@ -413,6 +588,21 @@ def app_root(name, directory):
     require([p.name for p in directory.iterdir()] == [folder] and (directory / folder).is_dir(),
             f"expected exactly one Windows root: {folder}/")
     return directory / folder, match[2]
+
+
+def read_manifest(root, edition):
+    # Production decode_json rejects duplicate keys at every nesting level.
+    limit = 32 << 20 if edition == "portable" else 1024
+    with (root / "manifest.json").open("rb") as source:
+        marker = decode_json(source.read(limit + 1), max_bytes=limit)
+    require(isinstance(marker, dict) and marker.get("edition") == edition
+            and type(marker.get("commercial")) is bool, "invalid artifact edition marker")
+    if edition == "portable":
+        require(type(marker.get("file_count")) is int and type(marker.get("total_bytes")) is int
+                and isinstance(marker.get("files"), list), "invalid portable manifest totals")
+    else:
+        require(marker.keys() == {"edition", "commercial"}, "unexpected Windows edition marker fields")
+    return marker
 
 
 def check_sprites(root, commercial):
@@ -458,9 +648,8 @@ def verify_app(name, root, row, problems, demo_only):
             problems.append(name + ": " + diagnostic)
 
     root, edition = app_root(name, root)
-    manifest = json.loads((root / "manifest.json").read_bytes())
+    manifest = read_manifest(root, edition)
     commercial = manifest["commercial"]
-    require(edition == manifest["edition"] and type(commercial) is bool, "wrong artifact edition")
     if name != "HyperADE-portable.tar.gz":
         require(("-commercial-" in name) == commercial, "artifact name differs from commercial marker")
     row.update(edition=edition, commercial=commercial)
@@ -483,7 +672,7 @@ def verify_app(name, root, row, problems, demo_only):
                 "portable manifest totals differ")
         for entry in manifest["files"]:
             path = members.pop(entry["path"])
-            require(entry["size"] == path.stat().st_size and entry["sha256"] == sha(path),
+            require(type(entry["size"]) is int and entry["size"] == path.stat().st_size and entry["sha256"] == sha(path),
                     "portable manifest hash or size mismatch: " + path.name)
     else:
         check_windows(root, edition)
@@ -498,10 +687,11 @@ def verify_app(name, root, row, problems, demo_only):
             with extract(nested, problems) as (inner, _):
                 reject_nested_archives(inner)
                 require(all(p.suffix == ".py" for p in inner.rglob("*") if p.is_file()), "non-source Lite adapter")
-    cold_start(root, "hub")
+    embedded = root / "python/python.exe" if edition == "full" and os.name == "nt" else None
+    cold_start(root, "hub", embedded=embedded)
     row["imports"] = "PASS"
     if len(nodes) == 1:
-        check_node(root, nodes[0], problems)
+        check_node(root, nodes[0], problems, embedded=embedded)
         row["node"] = "PASS"
 
 
@@ -554,7 +744,7 @@ def verify(root, catalog, args, report):
         report["artifacts"].append(row)
         prior = len(problems)
         try:
-            with extract(path, problems) as (directory, size):
+            with extract(path, problems, module=path.name in entries) as (directory, size):
                 row["extracted_bytes"] = size
                 if path.name in entries:
                     row["edition"] = "module"
@@ -586,6 +776,7 @@ def main():
     mode.add_argument("--bundle-dir", type=Path, help="Trusted release assets, not an unpacked installation")
     mode.add_argument("--stage-isolated", action="store_true")
     parser.add_argument("--modules-dir", type=Path, help="Separate registry.json and 11 module archives")
+    parser.add_argument("--web-dist", type=Path, help="Prebuilt Web UI for isolated portable staging")
     parser.add_argument("--include-win", action="store_true", help="Build both Windows Lite editions in a temporary copy")
     parser.add_argument("--allow-partial", action="store_true", help="Permit a portable subset and absent checksum file")
     parser.add_argument("--allow-demo-only", action="store_true", help="Explicitly allow a non-release portable without Web UI")
@@ -595,16 +786,26 @@ def main():
         parser.error("--include-win requires --stage-isolated")
     if args.modules_dir and args.stage_isolated:
         parser.error("--stage-isolated builds its own module catalog")
-    inputs = (args.bundle_dir, args.modules_dir)
-    if args.json:
+    if args.web_dist and (not args.stage_isolated or args.include_win):
+        parser.error("--web-dist requires --stage-isolated without --include-win")
+    with ExitStack() as opened:
         try:
-            validate_output(args.json, inputs)
+            inputs = tuple(opened.enter_context(input_root(path)) if path is not None else None
+                           for path in (args.bundle_dir, args.modules_dir, args.web_dist))
+            if args.json:
+                validate_output(args.json, inputs)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
+        return check_release(args, inputs)
+
+
+def check_release(args, inputs):
+    root, catalog, web = inputs
     report = dict(artifacts=[], errors=[], notes=[])
     try:
         with tempfile.TemporaryDirectory(prefix="release-") as tmp:
-            root, catalog = stage(Path(tmp).resolve(), args, report) if args.stage_isolated else inputs
+            if args.stage_isolated:
+                root, catalog = stage(Path(tmp).resolve(), args, report, web)
             verify(root, catalog, args, report)
     except (ValueError, OSError, KeyError, TypeError, tarfile.TarError, zipfile.BadZipFile,
             subprocess.SubprocessError) as exc:

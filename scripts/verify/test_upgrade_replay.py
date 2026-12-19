@@ -134,6 +134,7 @@ REGISTRY = {
 MESSAGE = "releasecheck [attachment]"
 OLD_TOKEN = "a" * 32
 PEER_GENERATION = "b" * 32
+REVOKED_GENERATION = "c" * 32
 EVENT = {"node_id": "local", "adapter_id": "codex", "thread_id": "t1",
          "type": "turn.completed", "payload": {"text": "releasecheck"}}
 
@@ -188,6 +189,12 @@ def fixture(data, version):
         db.execute("INSERT INTO messages_index(thread,slot,body) VALUES (1,'reply:1',?)", (body,))
         db.execute("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at)
                       VALUES ('local','codex','t1','DONE',1,2)""")
+        if version == 8:
+            # Same peer, two generations: a nonempty generation alone is not revocation.
+            db.executemany("""INSERT INTO tasks(node_id,adapter_id,thread_id,state,created_at,updated_at,
+                                                node_generation,revoked)
+                              VALUES ('peer','codex',?,'DONE',1,2,?,?)""",
+                           [("old", REVOKED_GENERATION, 1), ("active", PEER_GENERATION, 0)])
         db.execute("""INSERT INTO events(ts,node_id,adapter_id,thread_id,type,payload_json)
                       VALUES (?,'local','codex','t1','turn.completed',?)""", (time(), json.dumps(EVENT)))
         require(match(db, "releasecheck") == [1], "fixture did not populate FTS")
@@ -205,15 +212,28 @@ def logical_snapshot(db):
     }
 
 
-def check_current(db):
+def check_current(db, *, early_v8=False):
     from hyperade_state_store.db import _MIGRATIONS
 
     require(db.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "integrity check failed")
     require(not db.execute("PRAGMA foreign_key_check").fetchall(), "invalid references")
     versions = [r[0] for r in db.execute("SELECT version FROM schema_version ORDER BY version")]
     require(versions == list(range(1, len(_MIGRATIONS) + 1)) and len(versions) >= 15, f"versions: {versions}")
-    require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_generations'").fetchone(),
-            "missing node_generations table")
+    for table in ("node_generations", "revoked_generations"):
+        require(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone(),
+                f"missing {table} table")
+    # pk is the one-based position in the primary key, not just a boolean.
+    columns = [(r[1], r[2], r[3], r[5]) for r in db.execute("PRAGMA table_xinfo(revoked_generations)")]
+    require(columns == [("node_id", "TEXT", 1, 1), ("node_generation", "TEXT", 1, 2)],
+            f"incorrect revoked_generations columns or primary key: {columns}")
+    revoked = [tuple(r) for r in db.execute("SELECT node_id,node_generation FROM revoked_generations")]
+    require(revoked == ([("peer", REVOKED_GENERATION)] if early_v8 else []),
+            f"incorrect revoked_generations backfill: {revoked}")
+    if early_v8:
+        tasks = db.execute("""SELECT thread_id,node_generation,revoked FROM tasks
+                              WHERE node_id='peer' AND adapter_id='codex' ORDER BY thread_id""")
+        require([tuple(r) for r in tasks] == [("active", PEER_GENERATION, 0), ("old", REVOKED_GENERATION, 1)],
+                "historical task missing, generation changed or wrong revocation")
     for table, columns in (("node_generations", {"node_id", "generation"}),
                            ("tasks", {"node_generation"}), ("events", {"node_generation"})):
         require(columns <= {col[1] for col in db.execute(f"PRAGMA table_info({table})")},
@@ -259,9 +279,9 @@ def migrate(data, version, expected):
                     "failed upgrade did not roll back")
         raise BaselineGap(f"v{version} StateStore: {type(exc).__name__}: {exc}; transaction rolled back") from exc
     with closing(store), store.transaction() as db:
-        check_current(db)
+        check_current(db, early_v8=version == 8)
     with closing(StateStore(data)) as second, second.transaction() as db:
-        check_current(db)
+        check_current(db, early_v8=version == 8)
     return "upgraded and reopened; rows, generations, artifact masking and FTS insert/update/delete intact"
 
 
