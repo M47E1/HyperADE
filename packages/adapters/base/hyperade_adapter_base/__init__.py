@@ -3,13 +3,13 @@
 from .events import EventHub, IdempotencyLedger, strict_json_loads, utc_now
 from .protocol import (
     CAPABILITY_KEYS, EVENT_TYPES, AdapterError, AgentAdapter, AgentEvent, ContentBlock, Message,
-    TurnBlock, TurnMeta, TurnRequest, normalize_turn_request,
+    RoomMcpLaunch, TurnBlock, TurnMeta, TurnRequest, normalize_turn_request,
 )
 
 __all__ = (
     "CAPABILITY_KEYS", "EVENT_TYPES", "AdapterContractMixin", "AdapterError", "AgentAdapter", "AgentEvent",
     "ContentBlock", "Message", "TurnBlock", "TurnMeta", "EventHub", "IdempotencyLedger", "TurnRequest",
-    "normalize_turn_request", "strict_json_loads", "utc_now",
+    "RoomMcpLaunch", "normalize_turn_request", "strict_json_loads", "utc_now",
 )
 
 

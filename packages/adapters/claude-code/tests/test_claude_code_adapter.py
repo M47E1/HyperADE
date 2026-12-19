@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+from hyperade_adapter_base import AdapterContractMixin, AdapterError, RoomMcpLaunch, TurnRequest
 from hyperade_adapter_claude_code import ClaudeCodeAdapter, _windows_command
 from hyperade_adapter_claude_code._projection import clean
 
@@ -104,6 +104,175 @@ class MockProcess:
 
 
 class TestClaudeCodeAdapter(AdapterContractMixin, unittest.TestCase):
+    def room_launch(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        private = Path(temp.name).resolve() / ".hyperade-private"
+        private.mkdir(mode=0o700)
+        return RoomMcpLaunch("localhost", 1234, str(private / "seat.token"), seat_epoch=1, room_epoch=4)
+
+    def test_room_turn_steer_keeps_one_receipt_and_rotates_private_config(self):
+        launch = self.room_launch()
+        adapter, _, calls = self.make_fixture(hold=True)
+        token = "rmtok-" + "e" * 64
+        with patch.dict(os.environ, HYPERADE_ROOM_TOKEN=token):
+            first = adapter.start_turn(TurnRequest("go", request_id="original", room_mcp=launch))
+            tid = first["thread_id"]
+            paths = []
+            for index in range(2):
+                if index:
+                    steer = adapter.steer_or_stop(tid, "steer", "continue")
+                    self.assertEqual(steer["turn_id"], first["turn_id"])
+                    self.assertFalse(paths[0].parent.exists())
+                    self.assertNotEqual(steer.get("mode"), "restart")
+                argv, options, child = calls[index]
+                self.assertIn("--strict-mcp-config", argv)
+                config = Path(argv[argv.index("--mcp-config") + 1])
+                paths.append(config)
+                self.assertEqual(config.parent, Path(options["env"]["CLAUDE_CONFIG_DIR"]))
+                self.assertNotIn("HYPERADE_ROOM_TOKEN", options["env"])
+                self.assertGreaterEqual(int(options["env"]["MCP_TOOL_TIMEOUT"]), 160000)
+                settings = json.loads(config.read_bytes())["mcpServers"]
+                self.assertEqual(list(settings), ["hyperade-room"])
+                self.assertEqual(settings["hyperade-room"]["args"][7:], list(launch.mcp_args()))
+                self.assertNotIn(token, repr((argv, options, settings)))
+                self.assertNotIn(launch.token_file, repr(argv))
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+        self.assertNotEqual(*paths)
+        adapter.steer_or_stop(tid, "stop")
+        self.assertFalse(paths[1].parent.exists())
+        events = list(islice(adapter.stream_events(), adapter._hub.latest_seq()))
+        self.assertEqual([e.type for e in events if e.type in ("turn.started", "turn.completed", "turn.failed")],
+                         ["turn.started", "turn.failed"])
+        self.assertEqual(events[-1].payload["request_id"], "original")
+        self.assertEqual(calls[0][2].prompt, b"go")
+
+    def test_room_stream_tool_and_normal_text_eof(self):
+        launch = self.room_launch()
+        token = "rmtok-" + "3" * 64
+        normal = "user /src/user.py https://example.org/repo/?q=user\nreturn answer"
+
+        def frames(sid):
+            events = [stream(sid, "content_block_delta", index=0, delta={"type": "text_delta", "text": t})
+                      for t in ("user " + token[:23], token[23:] + " " + launch.token_file[:9],
+                                launch.token_file[9:] + " ", normal)]
+            return events + [{"type": "tool_use", "name": "Edit", "id": "t", "input": {"file_path": launch.token_file}},
+                             {"type": "tool_result", "tool_use_id": "t", "content": [
+                                 {"text": "ok!" + token[:-4]}, {"text": "answer"}]}, result(sid)]
+
+        adapter, _, calls = self.make_fixture(frames=frames)
+        tid = adapter.start_turn(TurnRequest("user", room_mcp=launch))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        text = "user [REDACTED] [REDACTED] " + normal
+        self.assertEqual(events[-1].payload["text"], text)
+        self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), text)
+        detail = adapter.get_thread(tid)
+        blocks = detail["messages"][-1]["blocks"]
+        self.assertEqual("".join(b["text"] for b in blocks if b["kind"] == "text"), text)
+        self.assertEqual([b["output"] for b in blocks if "output" in b], ["ok!\nanswer"])
+        self.assertEqual([b["path"] for b in blocks if "path" in b], ["[REDACTED]"])
+        for secret in (launch.token_file, token):
+            self.assertNotIn(secret, repr((events, detail)))
+        self.assertFalse(Path(calls[0][1]["env"]["CLAUDE_CONFIG_DIR"]).exists())
+
+    def test_room_text_and_thinking_tails_precede_the_next_block(self):
+        def frames(sid):
+            return [
+                stream(sid, "content_block_delta", index=0, delta={"type": "text_delta", "text": "user"}),
+                stream(sid, "content_block_start", index=1,
+                       content_block={"type": "tool_use", "id": "cmd", "name": "Read"}),
+                stream(sid, "content_block_delta", index=2, delta={"type": "text_delta", "text": "answer"}),
+                stream(sid, "content_block_delta", index=3, delta={"type": "thinking_delta", "thinking": "other"}),
+                stream(sid, "content_block_delta", index=4, delta={"type": "text_delta", "text": "!"}),
+                result(sid),
+            ]
+
+        adapter, _, _ = self.make_fixture(frames=frames)
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        reply = adapter.get_thread(tid)["messages"][-1]
+        self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                         [("text", "user"), ("tool_call", None), ("text", "answer"),
+                          ("thinking", "other"), ("text", "!")])
+        self.assertEqual(reply["text"], "useranswer!")
+        self.assertEqual(events[-1].payload["text"], reply["text"])
+        self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), reply["text"])
+
+    def test_indexed_text_reconciles_in_order_before_result_and_eof(self):
+        for room in (True, False):
+            for chunks, snapshot, final in (
+                    (("use", "ans"), ("user", "answer"), "user\nanswer"),
+                    (("user", "answer"), ("user", "answer"), "user\nanswer"),
+                    (("user", "answer"), (), None),
+                    (("use", "ans"), (), "user\nanswer"),
+                    (("user",), (), "user answer")):
+                with self.subTest(room=room, chunks=chunks, snapshot=snapshot, final=final):
+                    def frames(sid):
+                        rows = [stream(sid, "message_start", message={"id": "m"})]
+                        for index, text in enumerate(chunks):
+                            rows.extend([stream(sid, "content_block_start", index=index,
+                                                content_block={"type": "text", "text": ""}),
+                                         stream(sid, "content_block_delta", index=index,
+                                                delta={"type": "text_delta", "text": text}),
+                                         stream(sid, "content_block_stop", index=index)])
+                        if snapshot:
+                            full = assistant(sid, "m", "")
+                            full["message"]["content"] = [dict(type="text", text=t) for t in snapshot]
+                            rows.extend([full, full])
+                        if final is not None:
+                            rows.append(dict(result(sid), result=final))
+                        return rows
+
+                    adapter, _, _ = self.make_fixture(frames=frames)
+                    launch = self.room_launch() if room else None
+                    tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+                    events = self.events_through(adapter, "turn.completed")
+                    expected = "user answer" if len(chunks) == 1 else "user\nanswer"
+                    self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                     expected)
+                    self.assertEqual(events[-1].payload["text"], expected)
+                    self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+
+    def test_anonymous_complete_messages_do_not_share_a_streamed_prefix(self):
+        adapter, _, _ = self.make_fixture(frames=lambda sid: [
+            {"type": "assistant", "message": {"content": "user"}},
+            {"type": "tool_use", "id": "cmd", "name": "Read"},
+            {"type": "assistant", "message": {"content": "answer"}}, result(sid)])
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        reply = adapter.get_thread(tid)["messages"][-1]
+        self.assertEqual([(b["kind"], b.get("text")) for b in reply["blocks"]],
+                         [("text", "user"), ("tool_call", None), ("text", "answer")])
+        self.assertEqual(events[-1].payload["text"], "useranswer")
+
+    def test_room_result_extends_original_prefix_before_redaction(self):
+        token = "rmtok-" + "ca" * 32
+        adapter, _, _ = self.make_fixture(frames=lambda sid: [
+            stream(sid, "content_block_delta", index=0, delta=dict(type="text_delta", text="user " + token[:17])),
+            dict(result(sid), result="user " + token + " answer")])
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        events = self.events_through(adapter, "turn.completed")
+        expected = "user [REDACTED] answer"
+        self.assertEqual("".join(e.payload["text"] for e in events if e.type == "turn.delta"), expected)
+        self.assertEqual(adapter.get_thread(tid)["messages"][-1]["text"], expected)
+        self.assertNotIn(token, repr(events))
+
+    def test_room_launch_failures_leave_no_receipt_or_private_home(self):
+        launch = self.room_launch()
+        adapter, _, calls = self.make_fixture()
+        req = TurnRequest("user", request_id="unique", room_mcp=launch)
+        for failure in (patch.object(adapter, "_spawn", side_effect=OSError(launch.token_file)),
+                        patch("hyperade_adapter_claude_code.Thread", side_effect=RuntimeError)):
+            with failure, self.assertRaises(AdapterError) as caught:
+                adapter.start_turn(req)
+            self.assertNotIn(launch.token_file, str(caught.exception))
+            self.assertFalse(adapter._active or adapter._recent or adapter._ledger.get(req.request_id))
+            self.assertFalse(list(Path(launch.token_file).parent.iterdir()))
+        self.assertTrue(calls[0][2].exited.is_set())
+        self.assertEqual(adapter._hub.latest_seq(), 0)
+
     def make_adapter(self):
         return self.make_fixture()[0]
 

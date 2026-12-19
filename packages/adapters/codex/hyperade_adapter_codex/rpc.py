@@ -19,23 +19,33 @@ FLAGS = ("--enable", "default_mode_request_user_input",
 
 
 class RpcConnection:
-    def __init__(self, argv, spawn, on_message, on_lost, timeout):
-        try:
-            self.proc = start_process_group(spawn, windows_command(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE)
-        except OSError as exc:
-            raise AdapterError(503, "offline", "Cannot start Codex") from exc
+    def __init__(self, argv, spawn, on_message, on_lost, timeout, room=None):
+        self.room = room
         self.timeout, self.on_message, self.on_lost = timeout, on_message, on_lost
         self.identity = object()
         self.lock, self.dead, self.outbox = Lock(), Event(), Queue()
         self.ids, self.pending, self.writes = count(1), {}, set()
         self.stderr_tail = b""
         self.ready = False
-        self.workers = [Thread(target=self._worker, args=(fn, pipe), daemon=True) for fn, pipe in (
-            (self._drain, self.proc.stderr), (self._write, self.proc.stdin), (self._read, self.proc.stdout),
-        )]
-        for worker in self.workers:
-            worker.start()
+        self.workers = []
+        try:
+            options = {"env": room.process.env, "cwd": str(room.process.home)} if room else {}
+            self.proc = start_process_group(spawn, windows_command(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.PIPE, **options)
+        except (OSError, ValueError):
+            raise AdapterError(503, "offline", "Cannot start Codex") from None
+        if room:
+            room.process.child = self.proc
+        try:
+            for fn, pipe in ((self._drain, self.proc.stderr), (self._write, self.proc.stdin), (self._read, self.proc.stdout)):
+                worker = Thread(target=self._worker, args=(fn, pipe), daemon=True)
+                worker.start()
+                self.workers.append(worker)
+        except BaseException:
+            self.close()
+            for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                pipe.close()
+            raise
 
     @staticmethod
     def _worker(fn, pipe):
@@ -52,10 +62,11 @@ class RpcConnection:
         return not self.dead.is_set() and self.proc.poll() is None
 
     @classmethod
-    def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None):
+    def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None, room=None):
+        extra = room.process.configure("codex") if room else []
         for flags in (FLAGS, ()):
-            conn = cls([exe, "app-server", *flags, "--listen", "stdio://"],
-                       spawn, on_message, on_lost, timeout)
+            conn = cls([exe, "app-server", *flags, *extra, "--listen", "stdio://"],
+                       spawn, on_message, on_lost, timeout, room)
             try:
                 conn.call("initialize", {
                     "clientInfo": {"name": "hyperade", "version": "1.0.0"},
@@ -64,10 +75,10 @@ class RpcConnection:
                 conn._submit({"method": "initialized", "params": {}}, deadline=deadline)
                 conn.ready = True
                 return conn
-            except AdapterError:
+            except BaseException as exc:
                 conn.close()
                 # Only retry startup, and only with evidence that flags were rejected.
-                if not flags or not re.search(
+                if room or not isinstance(exc, AdapterError) or not flags or not re.search(
                     rb"(unexpected|unknown|unrecognized|unsupported|invalid)[^\n]*"
                     rb"(--enable|--disable|default_mode_request_user_input|defer_async_user_messaging)",
                     conn.stderr_tail.lower(),
@@ -113,16 +124,25 @@ class RpcConnection:
             request_id = next(self.ids)
         reply = self._submit({"method": method, "id": request_id, "params": params}, request_id,
                              best_effort=best_effort, deadline=deadline)
+        if self.room:
+            if method == "turn/start" and "result" in reply:
+                return self.room.turn_fields(reply["result"])
+            reply, _ = self.room.guard.message(reply)
         if "error" not in reply:
             return reply["result"]
         error = reply["error"]
-        message = str(error.get("message", "Codex RPC failed"))
-        lower = message.lower()
+        lower = str(error.get("message", "")).lower()
+        message = "Room RPC failed" if self.room else str(error.get("message", "Codex RPC failed"))
         if error.get("code") == -32601:
             raise AdapterError(400, "unsupported", message)
         if error.get("code") in (404, -32004) or any(term in lower for term in (
             "not found", "no rollout", "unknown thread", "no such thread", "no thread with",
         )):
+            # Only an explicit missing session on resume may clear a Room seat binding.
+            # Never relay arbitrary RPC diagnostics or turn a route/workspace 404 into a reset.
+            if self.room and method == "thread/resume" and lower.strip() in (
+                    "thread not found", "unknown thread", "session not found"):
+                message = "thread not found"
             raise AdapterError(404, "not_found", message)
         raise AdapterError(400, "rpc_error", message)
 
@@ -174,7 +194,8 @@ class RpcConnection:
     def _drain(self):
         try:
             while chunk := self.proc.stderr.read1(4096):
-                self.stderr_tail = (self.stderr_tail + chunk)[-8192:]
+                if not self.room:
+                    self.stderr_tail = (self.stderr_tail + chunk)[-8192:]
         except (OSError, ValueError):
             pass
 

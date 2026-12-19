@@ -40,6 +40,7 @@ from hyperade_ops_dx.task_handoff import (
     HANDOFF_LIMITS, HANDOFF_ORIGIN_HEADER, MAX_HANDOFF_RESPONSE_BYTES, HandoffError,
     decode_handoff_request, decode_prepared_handoff,
 )
+from hyperade_adapter_base.protocol import reject_room_fields
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json, validate_adapter_id, validate_node_id
 from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
@@ -1396,6 +1397,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == PREFIX + "/media":
                 limit = MEDIA_LIMIT
             body = self._body(limit) if method == "POST" else None
+            if (method == "POST" and path.startswith(PREFIX + "/agents/")
+                    and path.endswith(("/turns", "/steer", "/stop", "/approve"))):
+                reject_room_fields(self.headers)
+                if separator:
+                    raise AdapterError(400, "invalid_request", "Unexpected turn query")
+                if path.endswith("/stop") and body:
+                    reject_room_fields(object_body(body))
             if method == "POST" and re.fullmatch(PREFIX + r"/agents/[^/]+/(turns|threads/[^/]+/(approve|steer))", target):
                 return hub.task_request(node_id, node, target, headers, body, expected_epoch=epoch,
                                         owner_on_loopback=owner_on_loopback)

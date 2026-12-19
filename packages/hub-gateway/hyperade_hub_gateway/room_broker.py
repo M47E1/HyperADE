@@ -11,6 +11,7 @@ from threading import Condition
 from time import monotonic, time
 
 from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base.protocol import ROOM_TOKEN
 from hyperade_protocol import decode_json
 from hyperade_state_store import made, rooms
 
@@ -87,7 +88,7 @@ def _received(msg):
                 char_len=msg["char_len"])
 
 
-def _send(db, room, scope, token, to_seat_id, message, expect_reply=True, reply_to_msg_id=None):
+def _send(db, room, scope, to_seat_id, message, expect_reply=True, reply_to_msg_id=None):
     rid = scope.room_id
     if not isinstance(message, str) or type(expect_reply) is not bool or to_seat_id == scope.seat_id:
         raise rooms.InvalidRoomInput()
@@ -115,7 +116,7 @@ def _send(db, room, scope, token, to_seat_id, message, expect_reply=True, reply_
                                 WHERE root_id=? AND room_id=? AND used_count<max_count""", (now, root, rid))
         if not charged.rowcount:
             raise AdapterError(429, "question_budget_exhausted", "Question budget exhausted")
-    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=message.replace(token, "[redacted]"),
+    saved = rooms.append_message(db, rid, root_id=root, kind=kind, body=ROOM_TOKEN.sub("[redacted]", message),
                                  from_seat_id=scope.seat_id,
                                  to_seat_id=to_seat_id, reply_to_msg_id=reply_to_msg_id,
                                  expected_room_epoch=scope.room_epoch, expected_seat_epoch=scope.seat_epoch)
@@ -322,7 +323,8 @@ class RoomBroker:
             room, seat = _live(db, scope.room_id, scope.seat_id, scope.seat_epoch, scope.room_epoch)
             yield db, scope, room, seat
 
-    def call(self, token, operation, args, *, expected_epoch=None, owner_on_loopback=False, cancel_event=None):
+    def call(self, token, operation, args, *, expected_epoch=None, owner_on_loopback=False, cancel_event=None,
+             seat_epoch=None, room_epoch=None):
         if operation not in _FIELDS:
             raise AdapterError(404, "not_found", "Unknown Room tool")
         required, optional = _FIELDS[operation]
@@ -330,6 +332,13 @@ class RoomBroker:
                 or any(value is None for value in args.values())):
             raise AdapterError(400, "invalid_request", "Missing or unexpected Room tool fields")
         try:
+            # Optional V1 headers can narrow, never supply or change, the immutable token binding.
+            if seat_epoch is not None or room_epoch is not None:
+                with self._cv:
+                    scope = self._scope(token)
+                    if (seat_epoch is not None and seat_epoch != str(scope.seat_epoch)
+                            or room_epoch is not None and room_epoch != str(scope.room_epoch)):
+                        raise rooms.StaleEpoch()
             if operation == "wait":
                 return self._wait(token, *_wait_args(**args), cancel_event)
             if operation == "work":
@@ -340,7 +349,7 @@ class RoomBroker:
                         return _peers(db, scope.room_id)
                     if operation == "read":
                         return _read(db, room, scope, **args)
-                    result = _send(db, room, scope, token, **args)
+                    result = _send(db, room, scope, **args)
                 self._cv.notify_all()  # Commit before notifying. No lost wakeup between poll and wait.
                 return result
         except rooms.RoomError as exc:
@@ -359,7 +368,7 @@ class RoomBroker:
         if action not in ("claim", "update", "done", "need") or not isinstance(args.get("summary", ""), str):
             raise rooms.InvalidRoomInput()
         if summary is not None:
-            summary = summary.replace(token, "[redacted]")
+            summary = ROOM_TOKEN.sub("[redacted]", summary)
         claim = action == "claim"
         prepared = None
         # Usually one transaction. Only file/binding checks require a second pass.
@@ -494,6 +503,8 @@ def handle_room_mcp(handler, hub, operation, *, epoch, owner, on_work=None):
         handler.close_connection = True
         cancel = _Disconnect(handler.connection)
     data = hub.room_broker.call(token, operation, args, expected_epoch=epoch,
+                                seat_epoch=handler._one("X-HyperADE-Seat-Epoch"),
+                                room_epoch=handler._one("X-HyperADE-Room-Epoch"),
                                 owner_on_loopback=owner, cancel_event=cancel)
     if operation == "work" and on_work is not None:
         on_work(data["task"]["room_id"])

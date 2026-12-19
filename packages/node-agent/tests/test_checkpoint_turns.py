@@ -1,5 +1,6 @@
 """Real adapters with the existing isolated scripted CLI peers and a real Git root."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -7,7 +8,7 @@ from time import monotonic
 import unittest
 from unittest.mock import patch
 
-from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
+from hyperade_adapter_base import AdapterError, AgentEvent, RoomMcpLaunch, utc_now
 import hyperade_git_ops as ops
 import test_agent_turn_routes as turns
 
@@ -69,6 +70,31 @@ class CheckpointTurns(unittest.TestCase):
         self.file.write_bytes(b"final\n")
         self.app.steer_or_stop(aid, first["thread_id"], "stop")
         self.check_after(aid, first["thread_id"], first["turn_id"])
+
+    def test_room_steer_holds_original_lease_and_checkpoint(self):
+        self.fx.codex_peer.hold = True
+        private = self.fx.root / ".hyperade-private"
+        private.mkdir(mode=0o700)
+        launch = RoomMcpLaunch("127.0.0.1", 1234, str(private / "seat.token"))
+        adapter = self.app._adapter("codex")
+        with patch.object(adapter, "start_turn", wraps=adapter.start_turn) as start:
+            receipt = self.app.start_turn("codex", {"prompt": "user", "workspace_id": str(self.repo)},
+                                          room_mcp=launch)
+            self.assertIs(start.call_args.args[0].room_mcp, launch)
+        tid = receipt["thread_id"]
+        self.app.steer_or_stop("codex", tid, "steer", "answer")
+        self.file.write_bytes(b"final\n")
+        self.app.steer_or_stop("codex", tid, "stop", expected_turn_seq=receipt["turn_seq"])
+        self.check_after("codex", tid, receipt["turn_id"])
+        self.assertFalse(adapter.conn or adapter._rooms or list(private.iterdir()))
+        binding = self.app._binding_path(("codex", tid))
+        self.assertEqual(json.loads(binding.read_bytes()), str(self.repo))
+        later = self.app.start_turn("codex", {"prompt": "next", "thread_id": tid, "workspace_id": str(self.repo)})
+        self.assertGreater(later["turn_seq"], receipt["turn_seq"])
+        with self.assertRaises(AdapterError) as stale:
+            self.app.steer_or_stop("codex", tid, "stop", expected_turn_seq=receipt["turn_seq"])
+        self.assertEqual(stale.exception.code, "stale_turn_seq")
+        self.assertIn(tid, adapter.active)
 
     def test_stopped_event_finishes_checkpoint_without_reporting_success(self):
         aid = "codex"

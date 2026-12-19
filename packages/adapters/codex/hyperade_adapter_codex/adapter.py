@@ -9,7 +9,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 from time import monotonic
 from typing import ClassVar
 from uuid import uuid4
@@ -18,8 +18,11 @@ from hyperade_adapter_base import (
     AdapterError,
     EventHub,
     IdempotencyLedger,
+    normalize_turn_request,
     strict_json_loads,
 )
+from hyperade_adapter_base.room_process import RoomHomes
+from hyperade_adapter_base.room_projection import compact_terminal
 from hyperade_adapter_base.discovery import UNCHANGED, discover_cli as find_cli
 from hyperade_adapter_base.discovery import launch_executable
 from hyperade_adapter_base.probe import (
@@ -30,6 +33,7 @@ from hyperade_adapter_base.models import curated_models, model_catalog, model_ro
 from hyperade_adapter_base.workspaces import WorkspaceCatalog
 
 from ._projection import Items, messages
+from ._room import RoomLink
 from .approvals import blocked_prompt, has_secret, require_reviewable
 from .rpc import MAX_LINE, RpcConnection
 
@@ -41,6 +45,7 @@ UNCERTAIN = {"disconnected", "timed_out", "protocol_error"}
 MAX_DELTA_EVENT, MAX_STRUCTURED_EVENT = 32 << 10, 256 << 10
 _SSE_OVERHEAD = 4096  # Envelope, bounded thread ID and SSE framing.
 _SUMMARY_FIELDS = ("threadId", "turnId", "turn_id", "itemId", "request_id", "method", "status", "code")
+_ROOM_PAGE = "hyperade.room:"
 
 
 def _json_size(value):
@@ -63,10 +68,10 @@ def _summary_fields(payload):
     return {key: payload[key] for key in _SUMMARY_FIELDS if _wire_text(payload.get(key))}
 
 
-def _bounded_payload(payload):
+def _bounded_payload(payload, *, terminal=False):
     if _json_size(payload) <= MAX_STRUCTURED_EVENT - _SSE_OVERHEAD:
         return payload
-    return dict(_summary_fields(payload), truncated=True)
+    return compact_terminal(payload) if terminal else dict(_summary_fields(payload), truncated=True)
 
 
 def _approval_payload(payload):
@@ -119,9 +124,10 @@ class CodexAdapter:
         if codex_home is not None:
             self.spawn = partial(self.spawn, env=dict(os.environ, CODEX_HOME=str(self.home.absolute())))
         self.conn, self.closed = None, False
-        self.connect_lock, self.state_lock, self.submit_lock = Lock(), Lock(), Lock()
+        self.connect_lock, self.state_lock, self.submit_lock = Lock(), Condition(Lock()), Lock()
         self.events, self.ledger = EventHub(node_id, self.id), IdempotencyLedger()
         self.active, self.approvals, self.finished = {}, {}, OrderedDict()
+        self._homes, self._rooms, self._room_threads = RoomHomes(), set(), OrderedDict()
         self.turn_items = {}
         self.pages, self.generation, self.workspace_ids = {}, 0, {}
         roots = workspace_roots if workspace_roots is not None else os.environ.get("CODEX_WORKSPACE_ROOTS", "").split(os.pathsep)
@@ -286,13 +292,18 @@ class CodexAdapter:
 
     def _summary(self, thread):
         tid, path = thread["id"], thread.get("cwd") or ""
+        if not isinstance(path, str) or not isinstance(thread.get("status") or {}, dict):
+            raise AdapterError(502, "protocol_error", "Invalid Codex thread summary")
         if os.path.isabs(path) and path not in self.thread_roots:
             if len(self.thread_roots) >= 256:
                 self.thread_roots.pop(next(iter(self.thread_roots)))
             self.thread_roots[path] = None
         stamp = thread.get("updatedAt")
         if isinstance(stamp, (int, float)):
-            stamp = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+            try:
+                stamp = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
+            except (ValueError, OverflowError, OSError):
+                stamp = ""
         return {"id": tid, "title": thread.get("name") or thread.get("title") or "Untitled",
                 "updated_at": stamp or "", "preview": thread.get("preview") or "",
                 "running": tid in self.active or (thread.get("status") or {}).get("type") == "active",
@@ -307,21 +318,74 @@ class CodexAdapter:
             if cached and cached[0] > monotonic():
                 return deepcopy(cached[1])
             generation = self.generation
-        result = conn.call("thread/list", {"sortKey": "updated_at", "sortDirection": "desc",
-                                          "limit": limit, "cursor": cursor})
+            rooms = {tid: self._listed(row) for tid, row in reversed(self._room_threads.items())}
+        rows, next_cursor = self._thread_page(conn, rooms, cursor, limit)
         with self.state_lock:
-            next_cursor = result.get("nextCursor")
-            page = {"threads": [self._summary(row) for row in result["data"]],
-                    "next_cursor": next_cursor, "has_more": next_cursor is not None}
+            page = {"threads": rows, "next_cursor": next_cursor, "has_more": next_cursor is not None}
             if generation == self.generation:
                 if len(self.pages) >= 64:
                     self.pages.pop(next(iter(self.pages)))
                 self.pages[key] = (monotonic() + 5, page)
             return deepcopy(page)
 
+    def _thread_page(self, conn, rooms, cursor, limit):
+        # Private homes are invisible to thread/list. Page the newest Room summaries
+        # first, then the resident's native cursors, excluding shadowed IDs throughout.
+        rows = []
+        if cursor is None or cursor.startswith(_ROOM_PAGE):
+            position = "0" if cursor is None else cursor[len(_ROOM_PAGE):]
+            if not (len(position) <= 9 and position.isascii() and position.isdecimal()):
+                raise AdapterError(400, "invalid_request", "Invalid Room cursor")
+            start = int(position)
+            rows = list(rooms.values())[start:start + limit]
+            if start + limit < len(rooms):
+                return rows, _ROOM_PAGE + str(start + limit)
+            cursor = None
+        seen = set()
+        while True:
+            if not isinstance(cursor, (str, type(None))) or cursor in seen:
+                raise AdapterError(502, "protocol_error", "Invalid Codex thread cursor")
+            seen.add(cursor)
+            slots = limit - len(rows)
+            result = conn.call("thread/list", {"sortKey": "updated_at", "sortDirection": "desc",
+                                              "limit": slots or limit, "cursor": cursor})
+            native = [row for row in result["data"] if row["id"] not in rooms]
+            if not slots and native:
+                # Look ahead past duplicate-only pages without consuming the next native row.
+                return rows, cursor if cursor is not None else _ROOM_PAGE + str(len(rooms))
+            with self.state_lock:
+                rows.extend(self._listed(row) for row in native)
+            cursor = result.get("nextCursor")
+            if cursor is None or not rooms:
+                return rows, cursor
+
+    def _listed(self, row):
+        if cached := self._room_threads.get(row["id"]):
+            return {k: v for k, v in cached.items() if k != "messages"}
+        return self._summary(row)
+
     def get_thread(self, thread_id):
-        conn, params = self._connection(), {"threadId": thread_id}
+        with self.state_lock:
+            active = self.active.get(thread_id)
+            conn = active[0] if active else None
+            if conn is None and thread_id in self._room_threads:
+                return dict(deepcopy(self._room_threads[thread_id]), pending_approvals=[])
+        conn = conn or self._connection()
+        try:
+            return self._read_thread(conn, thread_id)
+        except (AttributeError, TypeError, KeyError, ValueError):
+            raise AdapterError(502, "protocol_error", "Invalid Codex thread detail") from None
+        except AdapterError:
+            with self.state_lock:
+                if conn.room and thread_id in self._room_threads and thread_id not in self.active:
+                    return dict(deepcopy(self._room_threads[thread_id]), pending_approvals=[])
+            raise
+
+    def _read_thread(self, conn, thread_id):
+        params = {"threadId": thread_id}
         thread = conn.call("thread/read", params)["thread"]
+        if thread.get("id") != thread_id:
+            raise AdapterError(502, "protocol_error", "Unexpected Codex thread")
         turns, seen = [], set()
         try:
             while True:
@@ -341,13 +405,18 @@ class CodexAdapter:
             turns = conn.call("thread/read", {"threadId": thread_id, "includeTurns": True})["thread"]["turns"]
         rows = [message for turn in turns for message in messages(turn)]
         with self.state_lock:
-            return dict(self._summary(thread), messages=rows, pending_approvals=deepcopy([
-                row[3] for row in self.approvals.values() if row[1] == thread_id and row[0].alive
-            ]))
+            if conn.room and self.active.get(thread_id) != (conn, conn.room.turn):
+                if thread_id not in self._room_threads:
+                    raise AdapterError(404, "not_found", "Room thread retired")
+                return dict(deepcopy(self._room_threads[thread_id]), pending_approvals=[])
+            detail = dict(self._summary(thread), messages=rows, pending_approvals=[
+                row[3] for row in self.approvals.values() if row[:2] == (conn, thread_id) and conn.alive
+            ])
+            # RPC replies and stored approval payloads were projected before any clipping.
+            return deepcopy(detail)
 
     def start_turn(self, req):
-        if not isinstance(req.prompt, str) or not req.prompt.strip():
-            raise AdapterError(400, "invalid_request", "Prompt must not be blank")
+        req = normalize_turn_request(req)
         images, paths = [], []
         for part in req.attachments:
             if not isinstance(part, dict):
@@ -371,7 +440,16 @@ class CodexAdapter:
                 raise AdapterError(previous.status, previous.code, str(previous))
             if previous is not None:
                 return dict(previous)
-            conn, params = self._connection(), {}
+            params = {}
+            with self.state_lock:
+                if req.thread_id and (current := self.active.get(req.thread_id)) and (req.room_mcp or current[0].room):
+                    raise AdapterError(409, "thread_busy", "Thread already has a turn")
+                # The terminal revokes the capability immediately, but the CLI may still
+                # be flushing its transcript. Never resume from the previous snapshot.
+                if req.room_mcp and req.thread_id and not self.state_lock.wait_for(
+                        lambda: all(c.room.thread != req.thread_id for c in self._rooms), self.timeout):
+                    raise AdapterError(409, "thread_busy", "Previous Room process is still exiting")
+            conn = None if req.room_mcp else self._connection()
             if req.workspace_id is not None:
                 for workspace in self.list_workspaces():
                     if req.workspace_id in (workspace["id"], workspace["path"]):
@@ -379,39 +457,107 @@ class CodexAdapter:
                         break
                 else:
                     raise AdapterError(400, "invalid_request", "Unknown workspace")
-            dispatched = False
+            if req.room_mcp:
+                conn = self._open_room(req, params.setdefault("cwd", os.getcwd()))
             try:
-                if req.thread_id:
-                    thread = conn.call("thread/resume", dict(params, threadId=req.thread_id, excludeTurns=True))
-                else:
-                    thread = conn.call("thread/start", params)
-                tid = _receipt_field(thread, "thread", "id")
-                params = dict(params, threadId=tid, input=inputs)
-                for key in ("model", "effort"):
-                    if (value := getattr(req, key)) is not None:
-                        params[key] = value
-                # Reserve the request ID before handing the write to the transport.
-                # Any unexpected failure must leave a non-replayable record behind.
-                if req.request_id:
-                    self.ledger.put(req.request_id, AdapterError(
-                        503, "disconnected", "Codex turn receipt is uncertain"))
-                dispatched = True
-                reply = conn.call("turn/start", params)
-                turn = _receipt_field(reply, "turn", "id")
-                status = _receipt_field(reply, "turn", "status", "inProgress")
-            except AdapterError as exc:
-                if req.request_id and (dispatched or exc.code in UNCERTAIN):
-                    self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
-                raise
-            result = {"thread_id": tid, "turn_id": turn, "status": status}
-            if req.request_id:
-                self.ledger.put(req.request_id, result)
+                return self._submit_turn(req, inputs, params, conn)
+            finally:
+                if conn.room:
+                    self._retire_idle(conn)
+
+    def _open_room(self, req, cwd):
+        exe = launch_executable(self.exe, self._explicit_exe)
+        if self.closed or not exe:
+            raise AdapterError(503, "offline", "Codex is not available")
+        room = RoomLink(self._homes.prepare(req.room_mcp, cwd, req.thread_id))
+        try:
+            conn = RpcConnection.connect(exe, self.spawn, self._message, self._lost, self.timeout, room=room)
+        except BaseException as exc:
+            self._homes.release(room.process)
+            if isinstance(exc, (ValueError, OSError, RuntimeError)):
+                raise AdapterError(503, "offline", "Cannot start Room connection") from None
+            raise
+        with self.state_lock:
+            if not self.closed and conn.alive:
+                self._rooms.add(conn)
+                return conn
+        conn.close()
+        self._homes.release(room.process)
+        raise AdapterError(503, "disconnected", "Room connection lost")
+
+    def _retire_idle(self, conn):
+        with self.state_lock:
+            if self.active.get(conn.room.thread) == (conn, conn.room.turn):
+                return
+        conn.close()
+
+    def _submit_turn(self, req, inputs, params, conn):
+        dispatched = False
+        try:
+            if conn.room:
+                inputs, _ = conn.room.guard.message(inputs)
+            if req.thread_id:
+                thread = conn.call("thread/resume", dict(params, threadId=req.thread_id, excludeTurns=True))
+            else:
+                thread = conn.call("thread/start", params)
+            tid = _receipt_field(thread, "thread", "id")
             with self.state_lock:
-                if not self.closed:
-                    self._started(conn, tid, turn)
-                    if not conn.alive and self.active.get(tid) == (conn, turn):
-                        self._ended(conn, tid, turn, "failed", {"code": "disconnected"})
-            return dict(result)
+                if conn.room and (tid in self.active or req.thread_id and tid != req.thread_id):
+                    raise AdapterError(409, "thread_busy", "Conflicting Room thread")
+                if conn.room:
+                    row = self._summary(thread["thread"])
+                    # Pin the transcript before dispatch: EOF can race the turn/start reply.
+                    conn.room.thread = tid
+            params = dict(params, threadId=tid, input=inputs)
+            for key in ("model", "effort"):
+                if (value := getattr(req, key)) is not None:
+                    params[key] = value
+            # Reserve the request ID before handing the write to the transport.
+            # Any unexpected failure must leave a non-replayable record behind.
+            if req.request_id:
+                self.ledger.put(req.request_id, AdapterError(
+                    503, "disconnected", "Codex turn receipt is uncertain"))
+            dispatched = True
+            reply = conn.call("turn/start", params)
+            if conn.room and isinstance(reply, dict) and reply.get("accepted") is False:
+                result = {"accepted": False, "status": "rejected", "thread_id": tid}
+                if req.request_id:
+                    self.ledger.put(req.request_id, result)
+                return result
+            turn = _receipt_field(reply, "turn", "id")
+            status = _receipt_field(reply, "turn", "status", "inProgress")
+            if conn.room and (reply.get("accepted", True) is not True or status not in ("inProgress", "running", "completed")
+                              or reply["turn"].get("threadId", tid) != tid):
+                raise AdapterError(502, "protocol_error", "Invalid Room turn status")
+        except AdapterError as exc:
+            if req.request_id and (dispatched or exc.code in UNCERTAIN):
+                self.ledger.put(req.request_id, AdapterError(exc.status, exc.code, str(exc)))
+            raise
+        result = {"thread_id": tid, "turn_id": turn, "status": status}
+        if req.request_id:
+            self.ledger.put(req.request_id, result)
+        with self.state_lock:
+            if not self.closed:
+                if conn.room:
+                    early = conn.room.bind(turn)
+                    previous = self._room_threads.get(tid, {}).get("messages", [])
+                    row.update(running=True, messages=previous[-63:] + [{"role": "user", "text": inputs[0]["text"]}])
+                    self._room_threads[tid] = row
+                    self._room_threads.move_to_end(tid)
+                else:
+                    self._room_threads.pop(tid, None)
+                self._started(conn, tid, turn)
+                if conn.room:
+                    try:
+                        for msg in early:
+                            self._room_message(conn, msg)
+                        if status == "completed":
+                            self._ended(conn, tid, turn, status, reply)
+                    except (AdapterError, ValueError, TypeError, KeyError, AttributeError):
+                        self._ended(conn, tid, turn, "failed", {"code": "protocol_error"})
+                if not conn.alive and self.active.get(tid) == (conn, turn):
+                    self._ended(conn, tid, turn, "failed", {"code": "disconnected"})
+        return dict(result)
 
     def steer_or_stop(self, thread_id, action, text=""):
         if action not in ("steer", "stop") or (
@@ -425,7 +571,17 @@ class CodexAdapter:
             raise AdapterError(404, "not_found", "No active turn on this connection")
         conn, turn = active
         if action == "stop":
-            return conn.call("turn/interrupt", {"threadId": thread_id, "turnId": turn})
+            try:
+                return conn.call("turn/interrupt", {"threadId": thread_id, "turnId": turn})
+            except AdapterError:
+                if not conn.room:
+                    raise
+                return {"ok": True}  # This dedicated connection is being torn down.
+            finally:
+                if conn.room:
+                    conn.close()
+        if conn.room:
+            text = conn.room.guard.final_text(text)
         return conn.call("turn/steer", {"threadId": thread_id, "expectedTurnId": turn,
                                        "input": [{"type": "text", "text": text}]})
 
@@ -497,76 +653,111 @@ class CodexAdapter:
             remaining = native.pop("items")
             payload = dict(payload, turn=native)
         if self.active.get(tid) == (conn, turn):
+            if conn.room:
+                for msg in conn.room.flush(remaining):
+                    self._dispatch(conn, msg)
+                remaining = None
             del self.active[tid]
             items = self.turn_items.pop(tid)
             if isinstance(remaining, list):
                 for item in remaining:
                     items.project(item)
             items.blocks.finish()
+            if conn.room:
+                row = self._room_threads[tid]
+                text = conn.room.guard.final_text("".join(conn.room.answer))
+                if not text and isinstance(payload.get("text"), str):
+                    text = payload["text"]
+                if text or items.blocks:
+                    row["messages"].append(items.reply(text))
+                row.update(running=False, preview=text[:240] or row["preview"])
+                if len(self._room_threads) > 128:
+                    for old in list(self._room_threads):
+                        if old not in self.active and old != tid:
+                            del self._room_threads[old]
+                            break
         for req, entry in list(self.approvals.items()):
             if entry[:2] == (conn, tid) and entry[3].get("turnId") == turn:
                 del self.approvals[req]
         kind = "turn.completed" if status == "completed" else "turn.failed"
-        self.events.publish(kind, _bounded_payload(dict(payload, turn_id=turn, status=status)), thread_id=tid)
+        terminal = _bounded_payload(dict(payload, turn_id=turn, status=status), terminal=True)
+        self.events.publish(kind, terminal, thread_id=tid)
         self._updated(tid)
 
     def _message(self, conn, msg):
-        method, p = msg["method"], msg.get("params") or {}
-        tid = p.get("threadId") or (p.get("thread") or {}).get("id")
-        if "id" in msg and (method not in APPROVALS or not _wire_text(tid)):
+        if "id" in msg and msg["method"] not in APPROVALS:
             conn.send({"id": msg["id"], "error": {"code": -32601, "message": "Method not supported"}})
-            return
-        if tid is not None and not _wire_text(tid):
-            raise ValueError("Invalid Codex thread ID")
-        if "id" not in msg and method == "item/agentMessage/delta" and tid:
-            for payload in _delta_payloads(p):
-                with self.state_lock:
-                    if self.closed or not conn.alive:
-                        return
-                    if self.active.get(tid) == (conn, p.get("turnId")):
-                        self.turn_items[tid].delta("text", p.get("itemId"), payload["delta"])
-                    self.events.publish("turn.delta", payload, thread_id=tid)
             return
         with self.state_lock:
             if self.closed or not conn.alive:
                 return
-            if "id" in msg:
-                key = uuid4().hex
-                payload = _approval_payload(dict(p, request_id=key, method=method))
-                self.approvals[key] = (conn, tid, msg["id"], payload)
-                self.events.publish("turn.approval_required", payload, thread_id=tid)
-                self._updated(tid)
-            elif method == "serverRequest/resolved":
-                for key, entry in list(self.approvals.items()):
-                    if entry[:3] == (conn, tid, p.get("requestId")):
-                        del self.approvals[key]
-                        self._updated(tid)
-            elif method == "turn/started" and tid:
-                self._started(conn, tid, _receipt_field(p, "turn", "id"))
-            elif method.startswith("item/") and self.active.get(tid) == (conn, p.get("turnId")):
-                items = self.turn_items[tid]
-                if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
-                    items.delta("thinking", p.get("itemId"), p.get("delta"))
-                elif method == "item/commandExecution/outputDelta":
-                    items.output(p.get("itemId"), p.get("delta"))
-                elif method in ("item/started", "item/completed"):
-                    items.project(p.get("item"), started=method == "item/started")
-            elif method == "turn/completed" and tid:
-                turn = _receipt_field(p, "turn", "id")
-                status = _receipt_field(p, "turn", "status")
-                if tid not in self.active:
-                    self._started(conn, tid, turn)
-                self._ended(conn, tid, turn, status, p)
-            elif method == "error" and not p.get("willRetry"):
-                if tid and _wire_text(p.get("turnId")):
-                    self._ended(conn, tid, p["turnId"], "failed", p)
-                else:
-                    self.events.publish("turn.failed", _bounded_payload(p), thread_id=tid)
-            elif method.startswith("thread/") and tid:
-                self._updated(tid)
+            if not conn.room:
+                self._dispatch(conn, msg)
+                return
+            if conn.room.early is not None:
+                conn.room.buffer(msg, _json_size(msg))
+                return
+            self._room_message(conn, msg)
+        self._retire_idle(conn)
+
+    def _room_message(self, conn, msg):
+        if self.active.get(conn.room.thread) == (conn, conn.room.turn):
+            for safe in conn.room.project(msg):
+                self._dispatch(conn, safe)
+
+    def _dispatch(self, conn, msg):
+        method, p = msg["method"], msg.get("params") or {}
+        tid = p.get("threadId") or (p.get("thread") or {}).get("id")
+        if (tid is not None or "id" in msg) and not _wire_text(tid):
+            raise ValueError("Invalid Codex thread ID")
+        if "id" not in msg and method == "item/agentMessage/delta" and tid:
+            for payload in _delta_payloads(p):
+                if self.active.get(tid) == (conn, p.get("turnId")):
+                    self.turn_items[tid].delta("text", p.get("itemId"), payload["delta"])
+                if payload["delta"] or not conn.room:
+                    self.events.publish("turn.delta", payload, thread_id=tid)
+            return
+        if "id" in msg:
+            key = uuid4().hex
+            payload = _approval_payload(dict(p, request_id=key, method=method))
+            self.approvals[key] = (conn, tid, msg["id"], payload)
+            self.events.publish("turn.approval_required", payload, thread_id=tid)
+            self._updated(tid)
+        elif method == "serverRequest/resolved":
+            for key, entry in list(self.approvals.items()):
+                if entry[:3] == (conn, tid, p.get("requestId")):
+                    del self.approvals[key]
+                    self._updated(tid)
+        elif method == "turn/started" and tid:
+            self._started(conn, tid, _receipt_field(p, "turn", "id"))
+        elif method.startswith("item/") and self.active.get(tid) == (conn, p.get("turnId")):
+            items = self.turn_items[tid]
+            if method in ("item/reasoning/summaryTextDelta", "item/reasoning/textDelta"):
+                items.delta("thinking", p.get("itemId"), p.get("delta"))
+            elif method == "item/commandExecution/outputDelta":
+                items.output(p.get("itemId"), p.get("delta"))
+            elif method in ("item/started", "item/completed"):
+                items.project(p.get("item"), started=method == "item/started")
+        elif method == "turn/completed" and tid:
+            turn = _receipt_field(p, "turn", "id")
+            status = _receipt_field(p, "turn", "status")
+            if tid not in self.active:
+                self._started(conn, tid, turn)
+            self._ended(conn, tid, turn, status, p)
+        elif method == "error" and not p.get("willRetry"):
+            if tid and _wire_text(p.get("turnId")):
+                self._ended(conn, tid, p["turnId"], "failed", p)
+            else:
+                self.events.publish("turn.failed", _bounded_payload(p), thread_id=tid)
+        elif method.startswith("thread/") and tid:
+            self._updated(tid)
 
     def _lost(self, conn, code):
         with self.state_lock:
+            if conn in self._rooms:
+                self._rooms.remove(conn)
+                self._homes.release(conn.room.process, conn.room.thread)
+                self.state_lock.notify_all()
             if self.closed:
                 return
             self._invalidate()
@@ -586,10 +777,14 @@ class CodexAdapter:
                 if self.closed:
                     return
                 self.closed = True
+                rooms = list(self._rooms)
                 self.active.clear()
                 self.turn_items.clear()
                 self.approvals.clear()
             if self.conn:
                 self.conn.close()
                 self.conn = None
+            for conn in rooms:
+                conn.close()
+            self._homes.close()
             self.events.close()

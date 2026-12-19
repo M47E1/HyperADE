@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, AgentEvent, RoomMcpLaunch, utc_now
+from hyperade_node_agent.app import NodeEventBus
+from hyperade_node_agent.routes import dispatch
 from hyperade_adapter_agy_acp import AgyAcpAdapter
 from hyperade_adapter_claude_code import ClaudeCodeAdapter
 from hyperade_adapter_codex import CodexAdapter
@@ -63,6 +65,47 @@ class AgentTurnRoutesTest(unittest.TestCase):
         with self.assertRaises(AdapterError) as exc:
             self.request(method, path, body)
         self.assertEqual((exc.exception.status, exc.exception.code), (status, code))
+
+    def test_room_only_local_keyword_never_header_query_or_json(self):
+        private = self.root / ".hyperade-private"
+        private.mkdir(mode=0o700)
+        launch = RoomMcpLaunch("localhost", 1234, str(private / "opaque.token"))
+        route = ["agents", "claude-code", "turns"]
+        body = b'{"prompt":"user","request_id":"one"}'
+        for options in ({"remote_peer": "peer"}, {"borrowed": True}, {"remote_session": "opaque"}):
+            with self.assertRaises(AdapterError) as error:
+                dispatch(self.app, "POST", route, {}, {}, body, room_mcp=launch, **options)
+            self.assertEqual(error.exception.status, 403)
+        for name in ("room_mcp", "Room-MCP", "X-HyperADE-Room-MCP", "x_hyperade_room_mcp"):
+            with self.assertRaises(AdapterError):
+                dispatch(self.app, "POST", route, {}, {name: "x"}, body)
+            with self.assertRaises(AdapterError):
+                dispatch(self.app, "POST", route, {name: ""}, {}, body)
+            with self.assertRaises(AdapterError):
+                dispatch(self.app, "POST", route, {}, {}, json.dumps({"prompt": "bad", name: None}).encode())
+        with self.assertRaises(AdapterError):
+            dispatch(self.app, "POST", route, {}, {}, body, room_mcp={})
+        self.assertFalse(self.claude_calls)
+        result = dispatch(self.app, "POST", route, {}, {}, body, room_mcp=launch)
+        self.assertEqual(result, dispatch(self.app, "POST", route, {}, {}, body, room_mcp=launch))
+        self.assertNotIn(b"opaque.token", result[2])
+        self.assertEqual(len(self.claude_calls), 1)
+        self.assertIn("--strict-mcp-config", self.claude_calls[0][0])
+
+    def test_large_terminal_preserves_conflicting_evidence(self):
+        bus = NodeEventBus("local")
+        proof = dict(turn_id="t", turnId="t", seat_epoch=7, room_epoch=2, turn_seq=4,
+                     request_id="r", node_instance_id="n", initial_thread_id="initial", status="completed")
+        for kind in ("turn.completed", "turn.failed", "turn.stopped"):
+            payload = dict(proof, text="x" * (600 << 10), error="too long" * 1024)
+            bus.publish("codex", AgentEvent(1, utc_now(), "local", "codex", kind, payload, "thread"))
+        reader = bus.stream(heartbeat_seconds=0.1)
+        for kind in ("turn.completed", "turn.failed", "turn.stopped"):
+            got = next(reader)
+            self.assertEqual(got.type, kind)
+            self.assertEqual({k: got.payload[k] for k in proof}, proof)
+            self.assertTrue(got.payload["truncated"])
+            self.assertNotIn("text", got.payload)
 
     def test_workspace_models_and_upload_reach_each_native_adapter(self):
         _, image = self.request("POST", "/media", PNG, HDR)

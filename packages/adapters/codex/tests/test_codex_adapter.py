@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from itertools import islice
 from pathlib import Path
 from subprocess import TimeoutExpired
@@ -11,7 +11,7 @@ from threading import Event, Thread
 from time import monotonic, sleep
 from unittest.mock import patch
 
-from hyperade_adapter_base import AdapterContractMixin, AdapterError, TurnRequest
+from hyperade_adapter_base import AdapterContractMixin, AdapterError, RoomMcpLaunch, TurnRequest
 from hyperade_adapter_codex import CodexAdapter
 
 
@@ -60,6 +60,7 @@ class FakeCodex:
         self.approvals = ()
         self.notifications, self.history = [], []
         self.delta, self.completion_details, self.reply_override = "Hi", {}, None
+        self.missing_message = "thread not found"
         for tid in ("saved-1", "saved-2"):
             self.threads[tid] = self.thread(tid)
 
@@ -103,7 +104,7 @@ class FakeCodex:
                               "nextCursor": str(end) if end < len(self.threads) else None}
                 elif method in ("thread/read", "thread/resume"):
                     if p["threadId"] not in self.threads:
-                        send(id=request, error={"code": -32600, "message": "thread not found"})
+                        send(id=request, error={"code": -32600, "message": self.missing_message})
                         continue
                     result = {"thread": self.threads[p["threadId"]]}
                 elif method == "thread/turns/list":
@@ -157,6 +158,376 @@ class FakeCodex:
 
 
 class CodexTests(AdapterContractMixin, unittest.TestCase):
+    def room_launch(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        private = Path(temp.name).resolve() / ".hyperade-private"
+        private.mkdir(mode=0o700)
+        return RoomMcpLaunch("127.0.0.1", 12345, str(private / "opaque seat.token"), seat_epoch=2, room_epoch=9)
+
+    def test_room_config_and_owner_only_teardown(self):
+        a, b = self.room_launch(), self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold = True
+        resident = adapter._connection()
+        token = "rmtok-" + "c" * 64
+        with patch.dict(os.environ, HYPERADE_ROOM_TOKEN=token), patch.object(adapter, "spawn", wraps=adapter.spawn) as spawn:
+            req = TurnRequest("user", request_id="once", room_mcp=a)
+            first = adapter.start_turn(req)
+            self.assertEqual(adapter.start_turn(req), first)
+            second = adapter.start_turn(TurnRequest("two", room_mcp=b))
+        self.assertEqual(spawn.call_count, 2)
+        homes = []
+        for call, launch in zip(spawn.call_args_list, (a, b)):
+            argv, env = call.args[0], call.kwargs["env"]
+            self.assertIn("--strict-config", argv)
+            self.assertNotIn("HYPERADE_ROOM_TOKEN", env)
+            home = Path(env["CODEX_HOME"])
+            homes.append(home)
+            config = (home / "config.toml").read_text("utf-8").splitlines()
+            self.assertEqual(config[0], "[mcp_servers.hyperade-room]")
+            settings = {key: json.loads(value) for key, value in (line.split(" = ") for line in config[1:])}
+            self.assertEqual(settings["args"][7:], list(launch.mcp_args()))
+            self.assertTrue(settings["required"])
+            self.assertGreaterEqual(settings["tool_timeout_sec"], 160)
+            self.assertFalse({"--http", "--allow-spawn"} & set(settings["args"]))
+            self.assertNotIn(token, repr((env, argv, config, self.fake.received)))
+            self.assertNotIn(launch.token_file, repr((argv, self.fake.received)))
+        self.assertNotEqual(*homes)
+        self.assertIsNot(adapter.active[first["thread_id"]][0], adapter.active[second["thread_id"]][0])
+        adapter.steer_or_stop(first["thread_id"], "steer", "answer")
+        adapter.steer_or_stop(first["thread_id"], "stop")
+        self.assertFalse(homes[0].exists())
+        self.assertTrue(homes[1].exists())
+        self.assertTrue(resident.alive)
+        self.assertIs(adapter.conn, resident)
+        adapter.close()
+        self.assertFalse(homes[1].exists() or adapter._rooms)
+
+    def test_live_detail_structured_and_finished_cache_share_projection(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold = True
+        token = "rmtok-" + "1b" * 32
+        tid = "saved-1"
+        self.fake.threads[tid].update(preview="preview:" + token, name="summary:" + launch.token_file)
+        tool = dict(type="commandExecution", id="cmd", command="run " + token, aggregatedOutput="ok!" + token[:-1])
+        change = dict(type="fileChange", id="files", status="completed",
+                      changes=[dict(kind="add", path=launch.token_file), dict(kind="edit", path="src/user.py")])
+        self.fake.history = [tool, change]
+        self.fake.notifications = [
+            ("item/agentMessage/delta", {"delta": "user " + token[:20]}),
+            ("item/reasoning/textDelta", {"delta": token[:40], "itemId": "thinking"}),
+            ("item/agentMessage/delta", {"delta": token[20:] + " "}),
+            ("item/reasoning/textDelta", {"delta": token[40:] + " answer", "itemId": "thinking"}),
+            ("item/completed", {"item": change}), ("item/completed", {"item": tool}),
+        ]
+        self.fake.delta = "answer"
+        receipt = adapter.start_turn(TurnRequest("user", thread_id=tid, room_mcp=launch))
+        conn, turn = adapter.active[tid]
+        self.assertEqual(turn, receipt["turn_id"])
+        adapter._message(conn, {"method": "item/commandExecution/requestApproval", "id": 9,
+                                "params": dict(threadId=tid, turnId=turn, command=["run", token])})
+        detail = adapter.get_thread(tid)
+        self.assertEqual(detail["preview"], "preview:[REDACTED]")
+        self.assertEqual(detail["title"], "summary:[REDACTED]")
+        blocks = detail["messages"][-1]["blocks"]
+        self.assertEqual(blocks[0]["summary"], "run [REDACTED]")
+        self.assertEqual(blocks[0]["output"], "ok!")
+        self.assertEqual([b["path"] for b in blocks if "path" in b], ["[REDACTED]", "src/user.py"])
+        approval, = detail["pending_approvals"]
+        self.assertEqual(approval["command"], ["run", "[REDACTED]"])
+        self.assertTrue(approval["filtered"] and approval["has_secret"])
+        self.assertEqual(adapter.get_pending_approval(tid, approval["request_id"]), approval)
+        with self.assertRaises(AdapterError):
+            adapter.answer_approval(tid, approval["request_id"], "accept")
+        adapter._message(conn, {"method": "turn/completed", "params": {
+            "threadId": tid, "turn": {"status": "completed", "id": turn}, "summary": token}})
+        final = adapter.get_thread(tid)
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        expected = "user [REDACTED] answer"
+        self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), expected)
+        self.assertEqual(final["preview"], expected)
+        self.assertFalse(final["running"] or final["pending_approvals"] or adapter.conn or conn.alive)
+        self.assertEqual(adapter.get_thread(tid), final)
+        for secret in (token, launch.token_file):
+            self.assertNotIn(secret, repr((detail, final, events, adapter._room_threads)))
+
+    def test_room_fast_terminal_and_disconnect_do_not_replay(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.delta = "user\nhttps://example.org/path/?q=answer\nreturn answer"
+        req = TurnRequest("go", request_id="first", room_mcp=launch)
+        tid = adapter.start_turn(req)["thread_id"]
+        self.assertEqual(adapter.get_thread(tid)["preview"], self.fake.delta)
+        self.assertFalse(adapter._rooms or adapter.active or adapter.conn)
+        self.fake.drop = True
+        lost = TurnRequest("next", request_id="lost", thread_id=tid, room_mcp=launch)
+        for _ in range(2):
+            with self.assertRaises(AdapterError):
+                adapter.start_turn(lost)
+        self.assertEqual(adapter.get_thread(tid)["preview"], self.fake.delta)
+        self.assertEqual(len(self.fake.argv), 2)
+        self.assertFalse(adapter.active or adapter._rooms)
+
+    def test_room_bad_receipt_and_spawn_rollback(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.reply_override = {"turn": {"id": "rmtok-" + "b" * 64, "status": "inProgress"}}
+        with self.assertRaises(AdapterError):
+            adapter.start_turn(TurnRequest("go", room_mcp=launch))
+        with patch.object(adapter, "spawn", side_effect=OSError(launch.token_file)), self.assertRaises(AdapterError) as exc:
+            adapter.start_turn(TurnRequest("go", room_mcp=launch))
+        self.assertNotIn(launch.token_file, str(exc.exception))
+        self.assertFalse(adapter.active or adapter._rooms or adapter._room_threads or adapter.events.latest_seq())
+        self.assertFalse(list(Path(launch.token_file).parent.iterdir()))
+
+    def test_room_resume_waits_for_retiring_process_transcript(self):
+        first, second = self.room_launch(), self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.hold = True
+        tid = adapter.start_turn(TurnRequest("first", room_mcp=first))["thread_id"]
+        conn, turn = adapter.active[tid]
+        relative = Path("sessions/2026/12/19") / f"rollout-2026-12-19T12-12-12-{tid}.jsonl"
+        transcript = conn.room.process.home / relative
+        transcript.parent.mkdir(parents=True)
+        stopping, release, starting = Event(), Event(), Event()
+        terminate = conn.proc.terminate
+
+        def delayed_exit():
+            stopping.set()
+            try:
+                self.assertTrue(release.wait(3))
+                transcript.write_bytes(b'{"turn":"first"}\n')
+            finally:
+                terminate()
+
+        def resume():
+            starting.set()
+            return adapter.start_turn(TurnRequest("second", thread_id=tid, room_mcp=second))
+
+        terminal = dict(method="turn/completed", params=dict(threadId=tid, turn=dict(id=turn, status="completed")))
+        with patch.object(conn.proc, "terminate", delayed_exit), ThreadPoolExecutor(2) as pool:
+            closing = pool.submit(adapter._message, conn, terminal)
+            try:
+                self.assertTrue(stopping.wait(2))
+                self.assertFalse(adapter.get_thread(tid)["running"])
+                next_turn = pool.submit(resume)
+                self.assertTrue(starting.wait(1))
+                with self.assertRaises((TimeoutError, FutureTimeoutError)):
+                    next_turn.result(0.1)
+            finally:
+                release.set()
+            closing.result(3)
+            self.assertEqual(next_turn.result(3)["thread_id"], tid)
+        self.assertFalse(transcript.exists())
+        new_home = adapter.active[tid][0].room.process.home
+        self.assertEqual((new_home / relative).read_bytes(), b'{"turn":"first"}\n')
+
+    def test_room_truncation_before_caps_and_cross_item_fidelity(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        token = "rmtok-" + "3f" * 32
+        cut = "x" * 65518
+        self.fake.notifications = [
+            ("item/agentMessage/delta", dict(itemId="a", delta="user")),
+            ("item/agentMessage/delta", dict(itemId="b", delta=" answer " + token[:20])),
+            ("item/agentMessage/delta", dict(itemId="c", delta=token[20:])),
+            ("item/commandExecution/outputDelta", dict(itemId="cmd", delta=cut + token[:34])),
+            ("item/commandExecution/outputDelta", dict(itemId="cmd", delta=token[34:] + "line" * 10)),
+            ("item/completed", dict(item={"id": "cmd", "type": "commandExecution", "summary": token})),
+        ]
+        self.fake.delta = " end!"
+        tid = adapter.start_turn(TurnRequest("user", room_mcp=launch))["thread_id"]
+        detail = adapter.get_thread(tid)
+        self.assertEqual(detail["preview"], "user answer [REDACTED] end!")
+        tool, = [b for b in detail["messages"][-1]["blocks"] if b["kind"] == "tool_call"]
+        self.assertTrue(tool["truncated"])
+        self.assertEqual(tool["summary"], "[REDACTED]")
+        self.assertTrue(tool["output"].startswith(cut + "[REDACTED]"))
+        self.assertNotIn("rmtok-", repr(detail))
+
+    def room_reply(self, notifications, remaining=(), *, delta=""):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        self.fake.notifications = notifications
+        self.fake.history = list(remaining)
+        self.fake.delta = delta
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+        detail = adapter.get_thread(tid)
+        self.assertFalse(detail["running"])
+        self.assertEqual(adapter.get_thread(tid), detail)
+        events = list(islice(adapter.stream_events(), adapter.events.latest_seq()))
+        return detail, events
+
+    def test_room_final_items_redact_before_join_and_preview(self):
+        token = "rmtok-" + "5a" * 32
+        for cut in (1, 4, 6, 32, len(token) - 1):
+            with self.subTest(cut=cut):
+                items = [dict(type="agentMessage", id="one", text="user " + token[:cut]),
+                         dict(type="agentMessage", id="two", text=token[cut:] + " answer")]
+                detail, events = self.room_reply([], items)
+                expected = "user [REDACTED] answer"
+                self.assertEqual(detail["messages"][-1]["text"], expected)
+                self.assertEqual(detail["preview"], expected)
+                self.assertNotIn(token, repr((detail, events)))
+                self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                 expected)
+
+    def test_room_pending_characters_stay_with_their_block(self):
+        delta = "item/agentMessage/delta"
+        tool = dict(type="commandExecution", id="cmd", command="pwd", status="completed")
+        detail, events = self.room_reply([
+            (delta, dict(itemId="one", delta="user")),
+            ("item/completed", dict(item=tool)),
+            (delta, dict(itemId="two", delta="answer")),
+        ])
+        message = detail["messages"][-1]
+        self.assertEqual(message["text"], "useranswer")
+        self.assertEqual([(b["kind"], b.get("text")) for b in message["blocks"]],
+                         [("text", "user"), ("tool_call", None), ("text", "answer")])
+        for key, expected in (("one", "user"), ("two", "answer")):
+            self.assertEqual("".join(e.payload["delta"] for e in events
+                                     if e.type == "turn.delta" and e.payload.get("itemId") == key), expected)
+
+    def test_room_immediate_receipt_and_stream_to_final_share_one_scanner(self):
+        launch = self.room_launch()
+        adapter = self.make_adapter()
+        token = "rmtok-" + "91" * 32
+        items = [dict(type="agentMessage", id="a", text="user " + token[:2]),
+                 dict(type="agentMessage", id="b", text=token[2:] + " answer"),
+                 dict(type="fileChange", id=token, status="completed")]
+        self.fake.reply_override = dict(turn=dict(id="immediate", status="completed", items=items))
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=launch))["thread_id"]
+        immediate = adapter.get_thread(tid)
+        self.assertFalse(immediate["running"] or adapter._rooms)
+        self.assertEqual(immediate["preview"], "user [REDACTED] answer")
+        streamed = [("item/agentMessage/delta", dict(itemId="a", delta=items[0]["text"]))]
+        detail, events = self.room_reply(streamed, items)
+        self.assertEqual(detail["preview"], immediate["preview"])
+        self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), detail["preview"])
+        self.assertNotIn(token, repr((immediate, detail, events)))
+
+    def test_room_streamed_and_final_only_text_in_order_exactly_once(self):
+        first = dict(type="agentMessage", id="one", text="user")
+        second = dict(type="agentMessage", id="two", text=" answer")
+        for live in (True, False):
+            with self.subTest(live=live):
+                notices = [("item/agentMessage/delta", dict(itemId="one", delta="user"))]
+                if live:
+                    notices.append(("item/completed", dict(item=second)))
+                detail, events = self.room_reply(notices, [first, second])
+                self.assertEqual(detail["preview"], "user answer")
+                self.assertEqual(detail["messages"][-1]["text"], "user answer")
+                self.assertEqual("".join(e.payload["block"]["text"] for e in events if e.type == "turn.block"),
+                                 "user answer")
+
+    def test_room_same_item_snapshots_extend_only_the_original_prefix(self):
+        token = "rmtok-" + "d4" * 32
+        for prefix, complete, expected in (
+                ("user", "user answer", "user answer"),
+                ("user " + token[:21], "user " + token + " answer", "user [REDACTED] answer")):
+            for early in (True, False):
+                with self.subTest(early=early, length=len(prefix)):
+                    item = dict(type="agentMessage", id="a", text=complete)
+                    notices = [("item/agentMessage/delta", dict(itemId="a", delta=t))
+                               for t in (prefix[:2], prefix[2:])]
+                    if early:
+                        notices.extend([("item/completed", dict(item=item))] * 2)
+                    detail, events = self.room_reply(notices, [item])
+                    self.assertEqual(detail["messages"][-1]["text"], expected)
+                    self.assertEqual(detail["preview"], expected)
+                    self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), expected)
+                    self.assertNotIn(token, repr((detail, events)))
+
+    def test_room_same_item_thinking_and_terminal_extension(self):
+        notices = [
+            ("item/reasoning/textDelta", dict(itemId="r", delta="check")),
+            ("item/completed", dict(item=dict(id="r", type="reasoning", summary=["checking"]))),
+            ("item/agentMessage/delta", dict(itemId="t", delta="use")),
+            ("item/completed", dict(item=dict(id="t", type="agentMessage", text="user"))),
+        ]
+        detail, _ = self.room_reply(notices, [dict(type="agentMessage", id="t", text="user answer")])
+        reply = detail["messages"][-1]
+        self.assertEqual(reply["text"], "user answer")
+        self.assertEqual(reply["blocks"][0], {"kind": "thinking", "text": "checking"})
+
+    def test_room_resume_preserves_missing_thread_diagnostic(self):
+        adapter = self.make_adapter()
+        launch = self.room_launch()
+        for diagnostic, expected in (("Workspace not found", "Room RPC failed"),
+                                     ("thread not found", "thread not found")):
+            with self.subTest(diagnostic=diagnostic):
+                self.fake.missing_message = diagnostic
+                with self.assertRaises(AdapterError) as caught:
+                    adapter.start_turn(TurnRequest("resume", thread_id="thread-1", room_mcp=launch))
+                exc = caught.exception
+                self.assertEqual((exc.status, exc.code, exc.message), (404, "not_found", expected))
+                self.assertFalse(adapter.active or adapter._rooms)
+        self.assertFalse(any(r.get("method") == "turn/start" for r in self.fake.received))
+        self.assertTrue(adapter.start_turn(TurnRequest("fresh", room_mcp=launch))["thread_id"])
+
+    def test_room_threads_listed_across_distinct_homes_and_native_pages(self):
+        adapter = self.make_adapter()
+        resident = adapter.spawn
+        private = FakeCodex(str(self.home))
+        private.threads.clear()
+        private.hold = True
+        token = "rmtok-" + "a7" * 32
+        private.delta = "answer " + token
+        adapter.spawn = lambda argv, **kw: (private.spawn if "--strict-config" in argv else resident)(argv, **kw)
+        self.assertEqual(len(adapter.list_threads(limit=10)["threads"]), 2)
+        tid = adapter.start_turn(TurnRequest("go", room_mcp=self.room_launch()))["thread_id"]
+        self.assertEqual(tid, "thread-0")
+        self.assertNotIn(tid, self.fake.threads)
+        page = adapter.list_threads(limit=10)
+        self.assertIn(tid, [row["id"] for row in page["threads"] if row["running"]])
+        conn, turn = adapter.active[tid]
+        adapter._message(conn, dict(method="turn/completed",
+                                    params=dict(threadId=tid, turn=dict(id=turn, status="completed"))))
+        page = adapter.list_threads(limit=10)
+        self.assertFalse(page["has_more"])
+        row, = [r for r in page["threads"] if r["id"] == tid]
+        self.assertEqual(row["preview"], "answer [REDACTED]")
+        self.assertEqual(adapter.get_thread(tid)["preview"], row["preview"])
+        self.assertFalse(row["running"])
+        self.assertNotIn("messages", row)
+        row["preview"] = "mutated"
+        self.assertNotIn("mutated", repr(adapter.list_threads(limit=10)))
+        # The resident can later report the same ID; never duplicate it or expose its stale preview.
+        self.fake.threads[tid] = dict(self.fake.thread(tid), preview=token)
+        private.hold = False
+        other = adapter.start_turn(TurnRequest("next", room_mcp=self.room_launch()))["thread_id"]
+        for limit in (1, 2, 3, 4, 10):
+            with self.subTest(limit=limit):
+                ids, cursor = [], None
+                for _ in range(5):
+                    page = adapter.list_threads(limit=limit, cursor=cursor)
+                    self.assertNotIn(token, repr(page))
+                    self.assertTrue(0 < len(page["threads"]) <= limit)
+                    ids.extend(r["id"] for r in page["threads"])
+                    cursor = page["next_cursor"]
+                    self.assertEqual(page["has_more"], cursor is not None)
+                    if cursor is None:
+                        break
+                self.assertIsNone(cursor)
+                self.assertCountEqual(ids, [tid, other, "saved-1", "saved-2"])
+
+    def test_room_reply_independent_of_exhausted_tool_budget(self):
+        commands = [("item/completed", dict(item=dict(type="commandExecution", id=str(i),
+                    command="run", status="completed", aggregatedOutput="x" * (64 << 10)))) for i in range(4)]
+        for streamed in (True, False):
+            with self.subTest(streamed=streamed):
+                items = [] if streamed else [dict(type="agentMessage", id="final", text="answer")]
+                detail, events = self.room_reply(commands, items, delta="answer" if streamed else "")
+                reply = detail["messages"][-1]
+                self.assertEqual(reply["text"], "answer")
+                self.assertEqual(detail["preview"], "answer")
+                self.assertEqual([b["kind"] for b in reply["blocks"]], ["tool_call"] * 4)
+                self.assertLessEqual(len(json.dumps(reply["blocks"]).encode()), 256 << 10)
+                if streamed:
+                    self.assertEqual("".join(e.payload["delta"] for e in events if e.type == "turn.delta"), "answer")
+
     def make_adapter(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

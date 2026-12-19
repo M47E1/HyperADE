@@ -1,10 +1,39 @@
 """Read-only, bounded sampling of native JSONL transcripts."""
 
+from datetime import datetime, timezone
+from hashlib import sha256
 from itertools import chain, islice
 import os
 from pathlib import Path
 import stat
 from threading import Lock
+
+from .protocol import AdapterError
+
+
+def offset(cursor, limit):
+    if isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal():
+        digits = cursor.lstrip("0")
+        cursor = int(digits or "0") if len(digits) <= 20 else 10**20
+    if (cursor is not None and (type(cursor) is not int or cursor < 0)) or type(limit) is not int or limit < 1:
+        raise AdapterError(400, "invalid_request", "Expected a nonnegative decimal cursor and positive limit")
+    return cursor or 0
+
+
+def stamp(seconds=None):
+    return (datetime.now(timezone.utc) if seconds is None else
+            datetime.fromtimestamp(seconds, timezone.utc)).isoformat(timespec="microseconds")
+
+
+def title(text, fallback):
+    return " ".join(text.split())[:80] or fallback
+
+
+def workspace(path):
+    if not path:
+        return None
+    key = sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return {"id": key, "name": Path(path).name or path, "path": path}
 
 
 def clean(info, kind):

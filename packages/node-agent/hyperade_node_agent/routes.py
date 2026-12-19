@@ -4,6 +4,7 @@ import re
 from urllib.parse import unquote
 
 from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base.protocol import ROOM_ADAPTERS, reject_room_fields
 from hyperade_artifact_sandbox import ArtifactMissing
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION, DropError
 from hyperade_drop.protocol import validate_chunk_headers, validate_session_id
@@ -152,7 +153,7 @@ def _checkpoints(app, method, aid, tid, tail, query, body):
     raise AdapterError(404, "not_found", "Unknown checkpoint route")
 
 
-def _agent(app, method, parts, query, payload, cached_health, remote=False):
+def _agent(app, method, parts, query, payload, cached_health, remote=False, room_mcp=None):
     match method, parts:
         case "GET", [aid, "threads"] if query.keys() <= {"cursor", "limit"}:
             limit = number(query.get("limit", "40"), 3)
@@ -182,6 +183,9 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
         case "GET", [aid, "threads", tid] if not query:
             return app.get_thread(aid, tid, remote=True) if remote else app.get_thread(aid, tid)
         case "POST", [aid, "turns"] if not query:
+            reject_room_fields(payload)
+            if room_mcp is not None:
+                return app.start_turn(aid, payload, room_mcp=room_mcp)
             return app.start_turn(aid, payload)
         case "POST", [aid, "threads", tid, ("steer" | "stop") as action] if not query:
             text = payload.get("text", "")
@@ -199,12 +203,16 @@ def _agent(app, method, parts, query, payload, cached_health, remote=False):
 
 
 def dispatch(app, method, parts, query, headers, body, *, cached_health=False, remote_peer=None, remote_session=None,
-             allow_drop_share=False, borrowed=False):
+             allow_drop_share=False, borrowed=False, room_mcp=None):
     # Even an embedded app can also serve a paired peer. No transport route
     # (including the generic in-process proxy) grants terminal access.
     if parts[:1] == ["terminals"]:
         raise AdapterError(403, "forbidden", "Terminals require the local desktop")
     remote = remote_peer is not None
+    if room_mcp is not None and (remote or remote_session is not None or borrowed or method != "POST" or query
+                                 or len(parts) != 3 or parts[0] != "agents" or parts[1] not in ROOM_ADAPTERS
+                                 or parts[2] != "turns"):
+        raise AdapterError(403, "forbidden", "Room launch requires a local turn")
 
     def drop_reply(status, receipt):
         # Keep one session store. Only the identity on the wire depends on the route.
@@ -222,13 +230,14 @@ def dispatch(app, method, parts, query, headers, body, *, cached_health=False, r
     if method == "POST" and len(parts) == 3 and parts[0] == "agents" and parts[2] == "workspaces" and not query:
         return json_reply(201, app.create_workspace(parts[1], json_body(body)))
     if len(parts) >= 3 and parts[0] == "agents":
+        reject_room_fields(headers, query)
         if parts[2] == "git" and parts[3:] not in (["summary"], ["diff"]):
             return _git_action(app, method, parts[1], "/".join(parts[3:]), query, body, borrowed)
         if parts[2] == "worktrees":
             return _worktrees(app, method, parts[1], parts[3:], query, body, remote)
         if len(parts) >= 5 and parts[2] == "threads" and parts[4] == "checkpoints":
             return _checkpoints(app, method, parts[1], parts[3], parts[5:], query, body)
-        value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote)
+        value = _agent(app, method, parts[1:], query, json_body(body), cached_health, remote, room_mcp)
         return json_reply(200, {"ok": True} if value is None else value)
     if not query:
         match method, parts:

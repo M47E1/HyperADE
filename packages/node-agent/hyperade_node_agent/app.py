@@ -24,6 +24,8 @@ import hyperade_git_diff as git_diff
 import hyperade_mesh_auth as mesh
 import hyperade_protocol as wire
 from hyperade_adapter_base import AdapterError, AgentAdapter, AgentEvent, IdempotencyLedger, normalize_turn_request, utc_now
+from hyperade_adapter_base.protocol import ROOM_ADAPTERS
+from hyperade_adapter_base.room_projection import compact_terminal
 from hyperade_adapter_base.workspaces import workspace_request
 from hyperade_artifact_sandbox import ArtifactStore
 from hyperade_artifact_sandbox.policy import sensitive_segment
@@ -202,8 +204,10 @@ class NodeEventBus:
         except (ValueError, TypeError):
             _LOG.warning("Ignoring an unserializable event for %s", adapter_id)
             return
-        if len(data) >= MAX_EVENT_FRAME:
-            return
+        # Reserve the SSE sequence prefix as well; losing a terminal can strand a live capability.
+        if len(data) >= MAX_EVENT_FRAME - 64 and event.type in ("turn.completed", "turn.failed", "turn.stopped"):
+            value["payload"] = compact_terminal(value["payload"])
+            data = wire.encode_json(dict(value, node_id=self.node_id, adapter_id=adapter_id))[1:]
         with self._condition:
             seq = self._seq + 1
             prefix = b'id: %d\ndata: {"seq":%d,' % (seq, seq)
@@ -345,6 +349,7 @@ class NodeApp(AgentManagement):
         self._managed_custom, self._retired = {}, set()
         self.terminals = TerminalManager(self._terminal_workspace)
         self._turn_lock, self._turns, self._busy = Lock(), {}, set()
+        self._room_threads = set()
         self._receipts, self._pending = {}, {}
         self._checkpoint_lock = Lock()
         self._checkpoint_turns, self._checkpoint_writes = set(), set()
@@ -1177,7 +1182,7 @@ class NodeApp(AgentManagement):
         finally:
             run.lock.release()
 
-    def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False):
+    def _write_turn(self, adapter, tid, expected, write, *, request_id=None, start=False, room=False, steer=False):
         replay = (adapter.id, request_id) if request_id is not None else None
         with self._turn_lock:
             ledger = self._receipts.get(adapter.id)
@@ -1201,7 +1206,15 @@ class NodeApp(AgentManagement):
             with self._turn_lock:
                 target = result.get("thread_id", tid) if isinstance(result, dict) else tid
                 canonical = self._turn_key(adapter, target) or key
-                seq = max(self._turns.get(key, 0), self._turns.get(canonical, 0)) + 1
+                # A Room steer stays inside the original lease, including a Claude process replacement.
+                seq = max(self._turns.get(key, 0), self._turns.get(canonical, 0))
+                if not (steer and key in self._room_threads and canonical == key):
+                    seq += 1
+                    self._room_threads.discard(key)
+                    if canonical is not None:
+                        self._room_threads.discard(canonical)
+                        if room:
+                            self._room_threads.add(canonical)
                 if canonical is not None:
                     self._turns[canonical] = seq
                 if start:
@@ -1222,14 +1235,16 @@ class NodeApp(AgentManagement):
                     self._pending.pop(replay).set_exception(exc)
             raise
 
-    def start_turn(self, adapter_id, payload, *, prepare_workspace=None):
+    def start_turn(self, adapter_id, payload, *, prepare_workspace=None, room_mcp=None):
         self._require_configured(adapter_id)
         adapter = self._adapter(adapter_id)
         expected = None
         if isinstance(payload, Mapping) and "expected_turn_seq" in payload:
             payload = dict(payload)
             expected = wire.validate_turn_seq(payload.pop("expected_turn_seq"))
-        req = normalize_turn_request(payload)
+        req = normalize_turn_request(payload, room_mcp=room_mcp)
+        if req.room_mcp and (adapter_id not in ROOM_ADAPTERS or prepare_workspace):
+            raise AdapterError(403, "forbidden", "Room launch requires a local Room adapter")
         if req.attachments:
             raise AdapterError(400, "invalid_request", "Use media_ids instead of client attachments")
 
@@ -1241,7 +1256,8 @@ class NodeApp(AgentManagement):
                 turn = replace(req, attachments=attachments)
             return self._start_checkpoint(adapter, turn, prepare_workspace)
 
-        return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id, start=True)
+        return self._write_turn(adapter, req.thread_id, expected, write, request_id=req.request_id,
+                                start=True, room=req.room_mcp is not None)
 
     def steer_or_stop(self, adapter_id, thread_id, action, text="", *, expected_turn_seq=None):
         if action == "steer":
@@ -1260,7 +1276,7 @@ class NodeApp(AgentManagement):
                     run.turn_id = result["turn_id"]
                 return result
 
-        return self._write_turn(adapter, thread_id, expected_turn_seq, write)
+        return self._write_turn(adapter, thread_id, expected_turn_seq, write, steer=action == "steer")
 
     def answer_approval(self, adapter_id, thread_id, request_id, decision):
         adapter = self._adapter(adapter_id)
@@ -1271,10 +1287,10 @@ class NodeApp(AgentManagement):
     def stream_events(self, since_seq=0, heartbeat_seconds=15.0, stop_event=None):
         return self.events.stream(since_seq, heartbeat_seconds, stop_event)
 
-    def request(self, method, target, headers, body, *, allow_drop_share=False):
+    def request(self, method, target, headers, body, *, allow_drop_share=False, room_mcp=None):
         """Dispatch a trusted in-process request without HTTP transport authentication."""
         return dispatch(self, method, *split_target(target), headers, body, cached_health=True,
-                        allow_drop_share=allow_drop_share)
+                        allow_drop_share=allow_drop_share, room_mcp=room_mcp)
 
     def _check_media_quota(self, incoming):
         if not is_plain_local(self._media):

@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 
 from hyperade_adapter_base import AdapterError, normalize_turn_request, utc_now
 from hyperade_git_ops import create_worktree, delete_worktree, list_worktrees
+from hyperade_loopback_auth.fs import read_private
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode
 from hyperade_hub_gateway.remote import RemoteNode, reply
@@ -63,6 +64,7 @@ class RoomRunnerTests(unittest.TestCase):
         self.repo = self.root / "source"
         self.catalog = {name: str(self.root / name) for name in ("source", "second", "third")}
         self.calls = []
+        self.launches = {}
         self.serial = count(1)
         self.seq = count(1)
         self.tree_lock = Lock()
@@ -84,11 +86,20 @@ class RoomRunnerTests(unittest.TestCase):
         self.server = stack.enter_context(running(GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN)))
         self.port = self.server.server_port
 
-    def node_request(self, *args):
+    def node_request(self, *args, room_mcp=None):
         self.assertFalse(self.hub.lock._is_owned())
         self.assertTrue(self.hub.store._lock.acquire(timeout=2), "Node request under SQLite transaction")
         self.hub.store._lock.release()
+        if room_mcp is not None:
+            self.assertNotIn(b"room_mcp", args[3])
+            self.assertNotIn(b"rmtok-", args[3])
+            return NodeApp.request(self, *args, room_mcp=room_mcp)
         return NodeApp.request(self.app, *args)
+
+    def start_turn(self, adapter, payload, *, room_mcp):
+        req = normalize_turn_request(payload, room_mcp=room_mcp)
+        self.launches[req.request_id] = req.room_mcp
+        return self.app.start_turn(adapter, payload)
 
     def start(self, adapter, payload):
         req = normalize_turn_request(payload)
@@ -166,6 +177,149 @@ class RoomRunnerTests(unittest.TestCase):
         env = self.runner.mcp_env(self.rid, seat["id"], seat["epoch"])
         return self.api("POST", "/mcp/" + operation, args, status,
                         headers={HEADER: env["HYPERADE_ROOM_TOKEN"]}, auth=False)
+
+    def test_room_local_capability_lifetime_epoch_and_wire_isolation(self):
+        a, b = self.room(READER, SECOND, mode="independent")
+        self.send("user " + "rmtok-" + "a" * 64)
+        first, second = self.call_for(a), self.call_for(b)
+        paths = []
+        for seat, (body, receipt) in ((a, first), (b, second)):
+            launch = self.launches[body["request_id"]]
+            self.assertEqual((launch.hub_host, launch.hub_port), ("127.0.0.1", self.port))
+            self.assertEqual((launch.seat_epoch, launch.room_epoch), (seat["epoch"], 1))
+            self.assertNotIn("rmtok-", repr((body, receipt, launch.mcp_args(), self.messages())))
+            self.assertEqual(set(body), {"workspace_id", "prompt", "request_id"})
+            path = Path(launch.token_file)
+            paths.append(path)
+            self.assertEqual(path.suffix, ".token")
+            self.assertTrue(path.is_relative_to(self.hub.data))
+            raw = read_private(path, max_bytes=128)
+            self.assertRegex(raw, rb"^rmtok-[0-9a-f]{64}\n$")
+            self.assertIn(raw.decode().strip(), self.hub.room_broker._tokens)
+            self.assertNotIn(path.name, repr((body, receipt, launch)))
+        self.assertNotEqual(*paths)
+        with self.hub.store.transaction() as db:
+            dump = "\n".join(db.iterdump())
+            for marker in ("rmtok-", "room_mcp", *(p.name for p in paths)):
+                self.assertNotIn(marker, dump)
+        self.publish(first, seat_epoch=a["epoch"] + 1)
+        self.assertTrue(paths[0].exists())
+        self.finish(first)
+        self.assertFalse(paths[0].exists())
+        self.assertTrue(paths[1].exists())
+        self.api("POST", self.path + "/pause", {})
+        self.assertFalse(self.runner._files or self.hub.room_broker._tokens or paths[1].exists())
+
+    def test_room_revoke_before_progress_and_retry_locked_file(self):
+        self.room(READER)
+        self.send()
+        path = Path(next(iter(self.launches.values())).token_file)
+        original = Path.unlink
+        def deny(file, **options):
+            if file == path:
+                raise PermissionError()
+            return original(file, **options)
+        with patch.object(self.runner, "_submit") as submit, patch.object(Path, "unlink", deny), \
+                self.assertLogs("hyperade_hub_gateway.room_runner", "WARNING") as logs:
+            self.publish(self.calls[0], text="answer")
+            submit.assert_called_once()
+            self.assertFalse(self.hub.room_broker._tokens)
+            self.assertTrue(path.exists())
+        self.assertNotIn(path.name, repr(logs.output))
+        self.runner.close()
+        self.assertFalse(path.exists() or self.runner._files)
+
+    def test_room_epoch_headers_and_demo_stop_the_original_turn(self):
+        self.room(READER)
+        self.send()
+        launch, = self.launches.values()
+        path = Path(launch.token_file)
+        headers = {HEADER: read_private(path, max_bytes=128).decode().strip(),
+                   "X-HyperADE-Seat-Epoch": str(launch.seat_epoch),
+                   "X-HyperADE-Room-Epoch": str(launch.room_epoch)}
+        self.api("POST", "/mcp/peers", {}, headers=headers, auth=False)
+        for key in ("X-HyperADE-Seat-Epoch", "X-HyperADE-Room-Epoch"):
+            self.api("POST", "/mcp/peers", {}, 409, headers=headers | {key: "42"}, auth=False)
+        self.hub.toggle_demo(True)
+        self.assertFalse(path.exists() or self.hub.room_broker._tokens)
+        self.app.steer_or_stop.assert_called_once_with("codex", self.calls[0][1]["thread_id"], "stop", "",
+                                                       expected_turn_seq=self.calls[0][1]["turn_seq"])
+
+    def test_room_no_listener_or_dispatch_error_fails_closed(self):
+        self.room(READER)
+        with patch.object(self.hub, "_primary", None):
+            with self.assertRaises(AdapterError) as err:
+                self.runner.message(self.rid, "user")
+            self.assertEqual(err.exception.code, "room_mcp_unavailable")
+        self.assertFalse(self.hub.room_broker._tokens or self.calls)
+        self.app.start_turn.side_effect = AdapterError(400, "invalid_request", "Error")
+        self.send(status=400)
+        self.assertFalse(self.hub.room_broker._tokens or self.runner._files)
+        self.assertFalse(Path(next(iter(self.launches.values())).token_file).exists())
+
+    def test_shutdown_wins_between_route_and_send(self):
+        self.room(READER)
+        self.send()
+        turn, = self.runner._running.values()
+        send = self.runner._send_stop
+        routed, release = Event(), Event()
+
+        def delayed(*args):
+            routed.set()
+            self.assertTrue(release.wait(3))
+            send(*args)
+
+        with patch.object(self.runner, "_send_stop", delayed), ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(self.runner._stop, [turn])
+            try:
+                self.assertTrue(routed.wait(2))
+                self.runner.close()
+            finally:
+                release.set()
+            worker.result(3)
+        self.app.steer_or_stop.assert_not_called()
+        self.assertFalse(self.runner._files)
+
+    def test_shutdown_serializes_with_actual_stop_and_busy_retry(self):
+        self.room(READER)
+        self.send()
+        turn, = self.runner._running.values()
+        stopping, release, sealing = Event(), Event(), Event()
+        def stop(*args, **kwargs):
+            if self.app.steer_or_stop.call_count == 1:
+                raise AdapterError(409, "thread_busy", "busy")
+            stopping.set()
+            self.assertTrue(release.wait(4))
+            return {"ok": True}
+        def seal():
+            sealing.set()
+            self.runner.seal()
+        self.app.steer_or_stop.side_effect = stop
+        with self.assertLogs("hyperade_hub_gateway.room_runner", "WARNING"):
+            self.runner._stop([turn])
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                self.assertTrue(stopping.wait(3))
+                sealed = pool.submit(seal)
+                self.assertTrue(sealing.wait(2))
+                self.assertFalse(self.runner._sealed.wait(0.1))
+            finally:
+                release.set()
+            sealed.result(3)
+        self.runner._stop([turn])
+        self.assertEqual(self.app.steer_or_stop.call_count, 2)
+        for call in self.app.steer_or_stop.call_args_list:
+            self.assertEqual(call.kwargs["expected_turn_seq"], turn.receipt["turn_seq"])
+
+    def test_forged_launch_rejected_before_node_forward(self):
+        path = "/api/nodes/local/agents/codex/turns"
+        for query, body, headers in (
+                ("", {"prompt": "user", "room_mcp": None}, {}),
+                ("?X-HyperADE-Room-MCP=", {"prompt": "user"}, {}),
+                ("", {"prompt": "user"}, {"X-HyperADE-Room-MCP": "bad"})):
+            result = self.api("POST", path + query, body, 400, headers=headers)
+            self.assertEqual(result["error"], "invalid_request")
+        self.app.request.assert_not_called()
 
     def test_slug_boundaries(self):
         self.assertEqual(worktree_task_id("R_O_OM.1", "..J&J...", 10), "rm-room1-j-j-e10")
@@ -617,6 +771,13 @@ class RoomRunnerTests(unittest.TestCase):
             seat, = self.state()["seats"]
             self.assertEqual(seat["thread_id"], None if message == "thread not found" else "thread-1")
             self.assertEqual(seat["epoch"], 1)
+        self.app.start_turn.side_effect = self.start
+        self.send()
+        payload, receipt = self.calls[-1]
+        self.assertNotIn("thread_id", payload)
+        self.assertEqual(receipt["thread_id"], "thread-2")
+        self.assertEqual(self.state()["seats"][0]["thread_id"], receipt["thread_id"])
+        self.finish(self.calls[-1])
 
     @unittest.skipUnless(shutil.which("git"), "Git required")
     def test_checkout_http_only_projection_delete_guard_and_afresh_keep_dirty_tree(self):
@@ -1533,6 +1694,9 @@ class RoomRunnerTests(unittest.TestCase):
         node.request.side_effect = remote
         self.send()
         self.assertTrue(self.state()["seats"][0]["worktree_task_id"])
+        self.assertFalse(self.launches or self.runner._files)
+        self.assertNotIn("room_mcp", node.request.call_args.kwargs)
+        self.assertNotIn("rmtok-", repr(node.request.call_args))
 
     def test_failed_room_projection_does_not_strand_a_committed_reservation(self):
         self.room(READER)

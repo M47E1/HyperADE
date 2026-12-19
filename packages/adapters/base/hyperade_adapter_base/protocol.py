@@ -1,7 +1,8 @@
 """Shared adapter shapes, independent of transport."""
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
 import re
 from typing import Any, Iterator, Literal, Mapping, Protocol, TypedDict
 
@@ -98,6 +99,59 @@ class AdapterError(Exception):
         self.message: str = message
 
 
+ROOM_ADAPTERS = ("codex", "claude-code")
+ROOM_TOKEN = re.compile(r"rmtok-[0-9a-f]{64}")
+
+
+def reject_room_fields(*sources):
+    """Reserved on all wire transports, even if null or spelled as a header."""
+    for source in sources:
+        for key in source:
+            if key.lower().replace("-", "_").removeprefix("x_hyperade_") in (
+                    "room_mcp", "room_token", "room_token_file"):
+                raise AdapterError(400, "invalid_request", "Room launch is local only")
+
+
+def _private_path(value):
+    if not isinstance(value, str) or not value.isprintable() or len(value) > 4096 or ROOM_TOKEN.search(value):
+        return False
+    path = Path(value)
+    blocked = {"." + agent for agent in ("claude", "codex")}
+    return (path.is_absolute() and path.suffix == ".token" and not value.startswith(("//", "\\\\"))
+            and all(part not in (".", "..") and part.rstrip(" .").lower() not in blocked
+                    and ".sqlite" not in part.lower() and ":" not in part for part in path.parts[1:]))
+
+
+@dataclass(frozen=True, slots=True)
+class RoomMcpLaunch:
+    """In-process capability. No token contents, environment or executable override."""
+    hub_host: str
+    hub_port: int
+    token_file: str = field(repr=False)
+    hub_token_file: str | None = field(default=None, repr=False)
+    seat_epoch: int | None = None
+    room_epoch: int | None = None
+
+    def __post_init__(self):
+        if (self.hub_host not in ("127.0.0.1", "::1", "localhost")
+                or type(self.hub_port) is not int or not 1 <= self.hub_port <= 65535
+                or not _private_path(self.token_file)
+                or self.hub_token_file is not None and (not _private_path(self.hub_token_file)
+                                                        or self.hub_token_file == self.token_file)
+                or any(v is not None and (type(v) is not int or not 1 <= v < 2**63)
+                       for v in (self.seat_epoch, self.room_epoch))):
+            raise AdapterError(400, "invalid_request", "Invalid Room launch")
+
+    def mcp_args(self):
+        args = ["--room-only", "--room-token-file", self.token_file,
+                "--hub-host", self.hub_host, "--hub-port", str(self.hub_port)]
+        for flag, value in (("--token-file", self.hub_token_file), ("--seat-epoch", self.seat_epoch),
+                            ("--room-epoch", self.room_epoch)):
+            if value is not None:
+                args.extend((flag, str(value)))
+        return tuple(args)
+
+
 @dataclass(frozen=True)
 class TurnRequest:
     prompt: str
@@ -108,14 +162,26 @@ class TurnRequest:
     request_id: str | None = None
     attachments: tuple[dict[str, Any], ...] = ()
     media_ids: tuple[str, ...] = ()
+    room_mcp: RoomMcpLaunch | None = field(default=None, kw_only=True, repr=False)
+
+    def __post_init__(self):
+        if self.room_mcp is not None and type(self.room_mcp) is not RoomMcpLaunch:
+            raise AdapterError(400, "invalid_request", "Invalid Room launch")
+        if self.room_mcp and any(isinstance(v, str) and ROOM_TOKEN.search(v)
+                                 for v in (self.thread_id, self.request_id, self.workspace_id, self.model, self.effort)):
+            raise AdapterError(400, "invalid_request", "Invalid Room metadata")
 
 
-_TURN_FIELDS = tuple(field.name for field in fields(TurnRequest))
+_TURN_FIELDS = tuple(f.name for f in fields(TurnRequest) if f.name != "room_mcp")
 
 
-def normalize_turn_request(req: TurnRequest | Mapping[str, Any]) -> TurnRequest:
+def normalize_turn_request(req: TurnRequest | Mapping[str, Any], *, room_mcp=None) -> TurnRequest:
     """Validate a request without stripping meaningful prompt whitespace."""
     if isinstance(req, TurnRequest):
+        if req.room_mcp is not None:
+            if room_mcp is not None:
+                raise AdapterError(400, "invalid_request", "Duplicate Room launch")
+            room_mcp = req.room_mcp
         data = {name: getattr(req, name) for name in _TURN_FIELDS}
     elif not isinstance(req, Mapping):
         raise AdapterError(400, "invalid_request", "Expected a turn request")
@@ -140,7 +206,7 @@ def normalize_turn_request(req: TurnRequest | Mapping[str, Any]) -> TurnRequest:
                    for item in media)):
         raise AdapterError(400, "invalid_request", "Expected up to eight plain media IDs")
     data["media_ids"] = tuple(media)
-    return TurnRequest(**data)
+    return TurnRequest(**data, room_mcp=room_mcp)
 
 
 @dataclass(frozen=True)

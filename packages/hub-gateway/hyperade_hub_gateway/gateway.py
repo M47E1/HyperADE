@@ -22,6 +22,7 @@ from urllib.parse import quote, unquote
 
 from hyperade_adapter_base import AdapterError, utc_now
 from hyperade_adapter_base.blocks import redact
+from hyperade_adapter_base.protocol import ROOM_ADAPTERS, reject_room_fields
 from hyperade_adapter_base.probe import stop_probe_on
 from hyperade_artifact_sandbox.policy import plain_segment, sensitive_segment
 from hyperade_loopback_auth import current
@@ -1184,10 +1185,16 @@ class Gateway(SetupOnboarding):
         return current_id
 
     def task_request(self, node_id, node, target, headers, body, *, expected_epoch=None, expected_session=None,
-                     validate_receipt=None, owner_on_loopback=False):
+                     validate_receipt=None, owner_on_loopback=False, room_mcp=None):
         """Only successful user commands can reopen a finished turn or answer a wait."""
-        _, adapter, *path, action = target.removeprefix(PREFIX + "/").split("/")
+        route, _, query = target.partition("?")
+        _, adapter, *path, action = route.removeprefix(PREFIX + "/").split("/")
         request = object_body(body)
+        reject_room_fields(headers, request, (unquote(pair.partition("=")[0]) for pair in query.split("&")))
+        if room_mcp is not None and (not isinstance(node, EmbeddedNode) or node is not self.local
+                                     or expected_session is not None or adapter not in ROOM_ADAPTERS
+                                     or target != f"{PREFIX}/agents/{adapter}/turns"):
+            raise AdapterError(403, "forbidden", "Room launch requires the embedded node")
         thread = unquote(path[-1]) if path else None
         approval = ((node_id, adapter, thread), request.get("request_id")) if action == "approve" else None
         with self.write_scope(expected_epoch=expected_epoch, allow_demo=isinstance(node, DemoNode)):
@@ -1201,6 +1208,8 @@ class Gateway(SetupOnboarding):
                     if settled is not None:
                         return settled
                 options = {"expected_session": expected_session} if expected_session is not None else {}
+                if room_mcp is not None:
+                    options["room_mcp"] = room_mcp
                 result = node.request("POST", target, headers, body, **options)
                 if not 200 <= result[0] < 300:
                     return result
@@ -1996,6 +2005,7 @@ class Gateway(SetupOnboarding):
             self._switching_thread = tid
         committed = False
         failed_runs = []
+        retired = []
         local_terminals = None
         cancelled_setup = None
         try:
@@ -2036,7 +2046,7 @@ class Gateway(SetupOnboarding):
                         self._mode_epoch += 1
                     committed = True
                     if enabled:
-                        failed_runs = self.room_runner.clear_runs()
+                        failed_runs = self.room_runner.clear_runs(retired)
                         self.room_broker.enter_demo()
                         self.automations.stop()
                         if isinstance(self.local, EmbeddedNode):
@@ -2121,6 +2131,7 @@ class Gateway(SetupOnboarding):
                 self._mode_switching = False
                 self._switching_thread = None
                 self._mode_cv.notify_all()
+            self.room_runner._stop(retired)
             self.room_runner.notify_runs(failed_runs)
 
     def second_look(self, node_id, adapter_id, raw_tid, body, *, expected_epoch=None):
@@ -2487,6 +2498,8 @@ class Gateway(SetupOnboarding):
                     self.store.close()
 
     def close(self, timeout=None):
+        if hasattr(self, "room_runner"):
+            self.room_runner.seal()
         with self._mode_cv:
             if self._closing:
                 return

@@ -16,12 +16,15 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 from secrets import token_hex
 import sqlite3
+from threading import Event, Lock
 from time import monotonic, time
 from urllib.parse import quote, urlencode
 
-from hyperade_adapter_base import AdapterError
+from hyperade_adapter_base import AdapterError, RoomMcpLaunch
+from hyperade_adapter_base.protocol import ROOM_ADAPTERS, ROOM_TOKEN
 from hyperade_adapter_base.blocks import redact
 from hyperade_drop import is_plain_local
+from hyperade_loopback_auth.fs import write_private
 from hyperade_protocol import DEFAULT_MAX_JSON_BYTES, decode_json, encode_json
 from hyperade_protocol.extensions import extension_query
 from hyperade_state_store import rooms
@@ -29,7 +32,7 @@ from hyperade_state_store.artifacts import strip_artifacts
 
 from .inbox_service import _UNSET, turn_evidence
 from .local import EmbeddedNode, object_body
-from .remote import JSON, JSON_LIMIT, missing_session_message, reply
+from .remote import JSON, JSON_LIMIT, PREFIX, missing_session_message, reply
 
 _LOG = logging.getLogger(__name__)
 _MAX_BRANCH_RETRIES = 16
@@ -106,7 +109,7 @@ def _same_node(turn, node):
 
 
 def _safe(text):
-    return redact(strip_artifacts(re.sub(r"rmtok-[a-f0-9]{64}", "[REDACTED]", text)))
+    return redact(strip_artifacts(ROOM_TOKEN.sub("[REDACTED]", text)))
 
 
 def _overlaps(roots, node, path):
@@ -304,6 +307,7 @@ class _Turn:
     owner: bool
     task: dict | None = None
     token: str | None = field(default=None, repr=False)
+    token_file: Path | None = field(default=None, repr=False)
     request_id: str = field(default_factory=lambda: "room-" + token_hex(16))
     turn_count: int | None = None
     unconfirmed: bool = False
@@ -404,6 +408,51 @@ class RoomRunner:
         self._pending_advance = {}
         self._workers = ThreadPoolExecutor(max_workers=12, thread_name_prefix="room-start")
         self._callbacks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="room-progress")
+        self._stop_gate, self._sealed = Lock(), Event()
+        self._file_lock, self._files = Lock(), set()
+
+    def _issue(self, turn):
+        turn.token = self.hub.room_broker.issue_seat_scope(
+            *turn.key, turn.seat["epoch"], room_epoch=turn.room["epoch"])
+        if not isinstance(turn.node, EmbeddedNode) or turn.origin[1] not in ROOM_ADAPTERS:
+            return None
+        listener = self.hub._primary
+        if (not listener or listener.listener_closed.is_set() or not listener.loopback_only
+                or listener.server_address[0] not in ("127.0.0.1", "::1")):
+            raise AdapterError(503, "room_mcp_unavailable", "Room MCP requires a local listener")
+        path = self.hub.data / ".hyperade-private" / "room" / (token_hex(16) + ".token")
+        launch = RoomMcpLaunch(listener.server_address[0], listener.server_port, str(path),
+                               seat_epoch=turn.seat["epoch"], room_epoch=turn.room["epoch"])
+        with self._file_lock:
+            if self._sealed.is_set():
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
+            self._files.add(path)
+            turn.token_file = path
+            try:
+                write_private(path, (turn.token + "\n").encode("ascii"))
+            except (OSError, ValueError):
+                raise AdapterError(503, "room_mcp_unavailable", "Cannot create private Room token") from None
+        return launch
+
+    def _unlink(self, path):
+        for _ in range(3):
+            try:
+                path.unlink(missing_ok=True)
+                self._files.discard(path)
+                return
+            except OSError:
+                pass
+        _LOG.warning("Room token file locked; cleanup deferred")
+
+    def _revoke(self, turn):
+        # A blocked unlink cannot keep the capability alive.
+        if turn.token:
+            self.hub.room_broker.revoke_seat_scope(turn.token)
+            turn.token = None
+        if turn.token_file:
+            with self._file_lock:
+                self._unlink(turn.token_file)
+                turn.token_file = None
 
     def blind_threads(self, db):
         """Also cover the gap between node acceptance and receipt, and native thread renames."""
@@ -773,9 +822,7 @@ class RoomRunner:
         for key, turn in list(self._running.items()):
             if key[0] == rid and (sid is None or key[1] == sid):
                 retired.append(self._running.pop(key))
-                if sid and turn.token:
-                    self.hub.room_broker.revoke_seat_scope(turn.token)
-                turn.token = None
+                self._revoke(turn)
                 self._end_start(turn.request_id, keep_isolation=True)
         return retired
 
@@ -821,12 +868,25 @@ class RoomRunner:
         finish.callback(self.notify_runs, runs)
         finish.callback(self._stop, retired)
 
-    def _stop(self, turns):
+    def seal(self):
+        # Shared linearization point with the actual send, not with route lookup.
+        # No Hub or SQLite lock is held here or while calling the node.
+        with self._stop_gate:
+            self._sealed.set()
+
+    def _send_stop(self, turn, node, target):
+        data = encode_json({"expected_turn_seq": turn.receipt["turn_seq"]})
+        with self._stop_gate:
+            if self._sealed.is_set() or self.hub.closed.is_set():
+                return
+            self._result(node.request("POST", target, {"Content-Type": JSON}, data))
+
+    def _stop(self, turns, *, retry=False):
         for turn in turns:
             receipt = turn.receipt
-            if not receipt or turn.unconfirmed or type(receipt.get("turn_seq")) is not int:
+            if self._sealed.is_set() or not receipt or turn.unconfirmed or type(receipt.get("turn_seq")) is not int:
                 continue
-            with suppress(AdapterError, rooms.RoomError, OSError, HTTPException, ValueError, RuntimeError, sqlite3.Error):
+            try:
                 with self.hub.lock:
                     node = self.hub._node(turn.origin[0], False)
                     if self.hub._node_generation(turn.origin[0]) != turn.generation or not _same_node(turn, node):
@@ -836,8 +896,28 @@ class RoomRunner:
                             self._verify_receipt(db, turn)
                 # Do not stop a later user turn on a recycled thread.
                 tid = quote(receipt["thread_id"], safe="")
-                self._request(turn.seat, "POST", f"threads/{tid}/stop",
-                              {"expected_turn_seq": receipt["turn_seq"]}, node=node)
+                if self.hub.demo_mode and isinstance(node, EmbeddedNode):
+                    # Demo routes now point at simulations. Only the pinned local process is ours.
+                    current, target = node, f"{PREFIX}/agents/{turn.origin[1]}/threads/{tid}/stop"
+                else:
+                    current, target = self._route(turn.seat, "POST", f"threads/{tid}/stop")
+                if current is node:
+                    self._send_stop(turn, node, target)
+            except AdapterError as exc:
+                if exc.code == "thread_busy" and isinstance(turn.node, EmbeddedNode):
+                    if retry:
+                        return False
+                    _LOG.warning("Room stop deferred during a thread write")
+                    with suppress(RuntimeError):
+                        self._workers.submit(self._retry_stop, turn)
+            except (rooms.RoomError, OSError, HTTPException, ValueError, RuntimeError, sqlite3.Error):
+                _LOG.warning("Room stop not confirmed")
+        return True
+
+    def _retry_stop(self, turn):
+        while not self._sealed.wait(0.1):
+            if self._stop([turn], retry=True):
+                return
 
     def _release(self, db, rid, sid=None):
         blind = rooms.get_room(db, rid)["phase"] == "blind_collect"
@@ -1151,6 +1231,7 @@ class RoomRunner:
                 mentions: Collection[str] | None = None):
         if not isinstance(body, str) or not body.strip():
             raise rooms.InvalidRoomInput()
+        body = ROOM_TOKEN.sub("[REDACTED]", body)
         names = (frozenset(m.lower() for m in mentions) if mentions is not None else
                  frozenset(re.findall(r"(?<![a-z0-9_@])@([a-z0-9][a-z0-9-]{0,31})(?![a-z0-9-])", body.lower())))
 
@@ -1369,8 +1450,7 @@ class RoomRunner:
                             WHERE t.node_id=? AND t.adapter_id=? AND t.node_generation=? AND NOT t.revoked""",
                                           (*turn.origin, *turn.origin, turn.generation))
                         known = frozenset(tid for row in rows for tid in row if tid)
-                turn.token = self.hub.room_broker.issue_seat_scope(
-                    *turn.key, turn.seat["epoch"], room_epoch=turn.room["epoch"])
+                launch = self._issue(turn)
                 turn.since = self.hub.log.cursor()
                 self._isolated[turn.request_id] = _Isolation(
                     key=turn.key, origin=turn.origin, generation=turn.generation, thread_id=turn.seat["thread_id"],
@@ -1381,7 +1461,7 @@ class RoomRunner:
                     turn.collection.pending.add((*turn.origin, turn.workspace_id))
 
             tier = _TIERS[turn.seat["permission_tier"]]
-            prompt = f"{_RULES}\n{tier}\n\n{turn.prompt}"
+            prompt = f"{_RULES}\n{tier}\n\n" + ROOM_TOKEN.sub("[REDACTED]", turn.prompt)
             if turn.collection:
                 prompt = "Answer independently. Do not access peer messages, search or artifacts.\n" + prompt
             body = {"workspace_id": turn.workspace_id, "request_id": turn.request_id, "prompt": prompt}
@@ -1402,7 +1482,7 @@ class RoomRunner:
             turn.unconfirmed = True
             response = self.hub.task_request(turn.seat["node_id"], turn.node, target,
                                              {"Content-Type": JSON, "Content-Length": str(len(raw))}, raw,
-                                             validate_receipt=validate)
+                                             validate_receipt=validate, room_mcp=launch)
             receipt = self._result(response, embedded=isinstance(turn.node, EmbeddedNode))
             try:
                 with self.hub.lock:
@@ -1415,10 +1495,14 @@ class RoomRunner:
                             for event in self._frames(db, turn, aliases_only=True):
                                 self._matches(turn, event)
                         state = self._live(db, turn)
+                        terminal = early and any(e["type"] in _END and self._matches(turn, e)
+                                                 for e in self._frames(db, turn))
                         turn.seat = rooms.seat_touch_activity(
                             db, *turn.key, thread_id=receipt["thread_id"], **turn.guards,
                             **self._context(turn.seat, turn.owner))
                     turn.unconfirmed = False
+                    if terminal:
+                        self._revoke(turn)
                     if turn.collection:
                         turn.collection.pending.discard((*turn.origin, turn.workspace_id))
                     self._end_start(turn.request_id, turn)
@@ -1451,6 +1535,8 @@ class RoomRunner:
 
     def _failed_start(self, turn, exc):
         rid, sid = turn.key
+        with self.hub.lock:
+            self._revoke(turn)
         if isinstance(exc, AdapterError) and 400 <= exc.status < 500 and exc.status != 408 and exc.code in _REJECTED:
             turn.unconfirmed = False
         if turn.unconfirmed and (turn.collection or turn.receipt):
@@ -1671,6 +1757,8 @@ class RoomRunner:
             for tid in ids:
                 turn.remember(tid)
             return False
+        if event["type"] in _END and not turn.matches_receipt(payload):
+            return False
         return turn.receipt["turn_id"] == (payload.get("turn_id") or payload.get("turnId"))
 
     def renamed_prompt_ids(self, event, generation):
@@ -1694,6 +1782,8 @@ class RoomRunner:
                 matched = turn.generation == generation and self._matches(turn, event)
                 if (matched or self.hub._node_generation(turn.origin[0]) != turn.generation
                         or node is not None and (node is not turn.node or not _same_node(turn, node))):
+                    if matched or self.hub._node_generation(turn.origin[0]) != turn.generation or not _same_node(turn, node):
+                        self._revoke(turn)
                     self._submit(turn)
             if event["type"] == "thread.updated":
                 # A stopped or rebound participant can still be renamed by a late node frame.
@@ -1706,7 +1796,7 @@ class RoomRunner:
         """A detail read can settle the task without a replayable terminal SSE frame."""
         with self.hub.lock:
             for turn in self._running.values():
-                if turn.request_id == request_id and turn.receipt and turn.token:
+                if turn.request_id == request_id and turn.receipt:
                     self._submit(turn)
                     break
 
@@ -1718,6 +1808,7 @@ class RoomRunner:
                     self._lift_isolation(*record.key)
             for turn in self._running.values():
                 if turn.origin[0] == node_id:
+                    self._revoke(turn)
                     self._submit(turn)
 
     @staticmethod
@@ -1842,8 +1933,12 @@ class RoomRunner:
         # In the same transaction as cancel_stale_room. A failed switch retains all runs.
         self.reconcile_stale(db)
 
-    def clear_runs(self):
+    def clear_runs(self, retired=None):
         # Demo revokes live scopes, but is not an operator resume: keep _isolated.
+        for turn in self._running.values():
+            if retired is not None and isinstance(turn.node, EmbeddedNode):
+                retired.append(turn)
+            self._revoke(turn)
         self._running.clear()
         self._blind.clear()
         self._early_prompts.clear()
@@ -1862,6 +1957,10 @@ class RoomRunner:
         self.clear_runs()
 
     def close(self):
+        self.seal()
+        with self._file_lock:
+            for path in list(self._files):
+                self._unlink(path)
         # Gateway.close has a bounded lock deadline even if another component is stuck.
         if self.hub.lock.acquire(blocking=False):
             try:

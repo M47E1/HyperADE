@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from contextlib import suppress
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -9,7 +10,50 @@ import signal
 import subprocess
 from threading import Event, Lock, Thread
 
-from .protocol import AdapterError
+from .protocol import AdapterError, ROOM_TOKEN
+
+
+@dataclass
+class ProcessTurn:
+    process: object
+    thread: dict
+    initial: str
+    request_id: str | None
+    model: str | None
+    effort: str | None
+    blocks: object
+    room: object = None
+    cancelled: bool = False
+    done: Event = field(default_factory=Event)
+    ready: Event = field(default_factory=Event)
+    reply: list[str] = field(default_factory=list)
+
+
+def launch_turn(spawn, argv, cwd, room=None):
+    options = {}
+    if room:
+        argv.extend(room.configure("claude-code"))
+        options["env"] = room.env
+        if any(ROOM_TOKEN.search(v) for v in argv):
+            raise AdapterError(400, "invalid_request", "Invalid Room argument")
+    child = start_process_group(spawn, windows_command(argv), cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+    if room:
+        room.child = child
+    return child
+
+
+def discard_process(child):
+    if child is None:
+        return
+    try:
+        try:
+            child.stdin.close()
+        finally:
+            terminate_process(child, 2)
+    finally:
+        for pipe in (child.stdout, child.stderr):
+            pipe.close()
 
 
 def windows_command(argv, system=None):
@@ -65,7 +109,8 @@ def stream_prompt(child, prompt, limit, receive, *, exit_timeout=None):
     def write():
         try:
             with child.stdin:
-                child.stdin.write(prompt)
+                if child.stdin.write(prompt) != len(prompt):
+                    input_failed.set()
         except (OSError, ValueError):
             input_failed.set()
 
@@ -85,7 +130,7 @@ def stream_prompt(child, prompt, limit, receive, *, exit_timeout=None):
             receive(raw)
     code = child.wait() if exit_timeout is None else child.wait(timeout=exit_timeout)
     writer.join(0.2)
-    return code, input_failed.is_set()
+    return code, input_failed.is_set() or writer.is_alive()
 
 
 def spawn_kwargs():

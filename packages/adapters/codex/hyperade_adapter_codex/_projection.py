@@ -72,7 +72,8 @@ class Items:
             if output is None:
                 result = item.get("result")
                 output = item.get("contentItems") or (result.get("content") if isinstance(result, dict) else result)
-            self.blocks.tool(key, item.get("tool") or kind, status, summary=item.get("command") or item.get("server"),
+            summary = item.get("command") or item.get("summary") or item.get("server")
+            self.blocks.tool(key, item.get("tool") or kind, status, summary=summary,
                              output=output_text(output), duration_ms=item.get("durationMs"), truncated=truncated)
         elif not started and kind == "fileChange" and item.get("status") == "completed":
             for change in item.get("changes", []):

@@ -1,21 +1,12 @@
 from collections import deque
-from datetime import datetime, timezone
-from hashlib import sha256
 import os
 from pathlib import Path
 from time import monotonic
-from hyperade_adapter_base import AdapterError, strict_json_loads
+from hyperade_adapter_base import strict_json_loads
 from hyperade_adapter_base.blocks import TurnBlocks, output_text
-from hyperade_adapter_base.transcript import TranscriptIndex, clean, sample_lines
+from hyperade_adapter_base.transcript import TranscriptIndex, clean, offset, sample_lines, stamp, title as session_title, workspace
 LINE_LIMIT = 4 << 20
 
-def offset(cursor, limit):
-    if isinstance(cursor, str) and cursor.isascii() and cursor.isdecimal():
-        digits = cursor.lstrip("0")
-        cursor = int(digits or "0") if len(digits) <= 20 else 10**20
-    if (cursor is not None and (type(cursor) is not int or cursor < 0)) or type(limit) is not int or limit < 1:
-        raise AdapterError(400, "invalid_request", "Expected a nonnegative decimal cursor and positive limit")
-    return cursor or 0
 def frame(raw):
     try:
         return obj(strict_json_loads(raw, max_bytes=LINE_LIMIT))
@@ -55,16 +46,8 @@ class Reply(TurnBlocks):
                     created = (result["originalFile"] is None if "originalFile" in result
                                else (output or "").startswith("File created successfully"))
                 self.file(path, "A" if name == "Write" and created else "M")
-def stamp(seconds=None):
-    return (datetime.now(timezone.utc) if seconds is None else
-            datetime.fromtimestamp(seconds, timezone.utc)).isoformat(timespec="microseconds")
 def title(text):
-    return " ".join(text.split())[:80] or "Claude Code session"
-def workspace(path):
-    if not path:
-        return None
-    key = sha256(os.path.normcase(path).encode("utf-8", "surrogatepass")).hexdigest()[:16]
-    return {"id": key, "name": Path(path).name or path, "path": path}
+    return session_title(text, "Claude Code session")
 def session(path, *, detail=True):
     modified, lines = sample_lines(path, 64 << 10, 448 << 10)
     name, cwd, messages = None, None, deque(maxlen=129)
