@@ -158,16 +158,28 @@ def _discard(handle):
     _set_info(handle, 4, c.byref(delete_pending), c.sizeof(delete_pending))  # FileDispositionInfo
 
 
+def _mkdir_private(path, security):
+    if not _create_directory(str(path), c.byref(security)):
+        error = c.get_last_error()
+        if error != 183:  # ERROR_ALREADY_EXISTS
+            raise c.WinError(error)
+
+
 @contextmanager
 def _parent_handles(path, *, create):
     with ExitStack() as stack:
+        security = None
         for directory in reversed(path.parents):
-            if create and directory.parent != directory:
-                try:
-                    directory.mkdir()
-                except FileExistsError:
-                    pass
-            _safe_stat(directory.lstat(), directory=True)
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                if not create or directory.parent == directory:
+                    raise
+                if security is None:
+                    security = stack.enter_context(_security())
+                _mkdir_private(directory, security)
+                info = directory.lstat()
+            _safe_stat(info, directory=True)
             # Deny deletion/rename while walking the remaining components.
             handle = _open(directory, 0x80, 3, _OPEN, _REPARSE | _BACKUP)
             stack.callback(_close, handle)
@@ -183,10 +195,8 @@ def _parent_handles(path, *, create):
 @contextmanager
 def private_directory(path, *, create):
     with _parent_handles(path, create=False), _security() as security:
-        if create and not _create_directory(str(path), c.byref(security)):
-            error = c.get_last_error()
-            if error != 183:  # ERROR_ALREADY_EXISTS
-                raise c.WinError(error)
+        if create:
+            _mkdir_private(path, security)
         handle = _open(path, _READ, 3, _OPEN, _REPARSE | _BACKUP)
         try:
             _inspect(handle, directory=True)
@@ -204,11 +214,15 @@ def exclusive_file(path):
         try:
             _inspect(handle)
             _check_private(handle, security)
-            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY | os.O_NOINHERIT)
         except BaseException:
             _close(handle)
             raise
-        return os.fdopen(fd, "r+b", buffering=0)
+        try:
+            return os.fdopen(fd, "r+b", buffering=0)
+        except BaseException:
+            os.close(fd)  # open_osfhandle transferred ownership to the CRT.
+            raise
 
 
 def read_private(path, *, max_bytes=None):

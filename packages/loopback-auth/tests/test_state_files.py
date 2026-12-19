@@ -1,7 +1,9 @@
 import os
 import stat
+import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -33,6 +35,88 @@ class ReservedNames(unittest.TestCase):
 
 
 class StateDirectory(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows protected DACL")
+    def test_new_parents_are_private_and_existing_parents_untouched(self):
+        from hyperade_loopback_auth import _windows
+
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp).resolve() / "existing"
+            parent.mkdir()
+            leaf = parent / "nodes" / "node"
+            with patch.object(_windows, "_mkdir_private", wraps=_windows._mkdir_private) as mkdir:
+                fs.ensure_state_dir(leaf)
+                fs.ensure_state_dir(leaf)
+            self.assertEqual([call.args[0] for call in mkdir.call_args_list], [leaf.parent, leaf])
+            for directory in (leaf.parent, leaf):
+                with fs.private_directory(directory):  # Checks owner and exact protected DACL.
+                    pass
+
+    @unittest.skipUnless(os.name == "nt", "Windows CRT handle ownership")
+    def test_fdopen_failure_closes_noninheritable_lock_fd(self):
+        from hyperade_loopback_auth import _windows
+
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp).resolve() / ".hub.lock"
+            crt = _windows.msvcrt
+            with (patch.object(crt, "open_osfhandle", wraps=crt.open_osfhandle) as convert,
+                  patch.object(os, "fdopen", side_effect=OSError("fdopen failed")) as wrap,
+                  patch.object(os, "close", wraps=os.close) as close,
+                  self.assertRaisesRegex(OSError, "fdopen failed")):
+                fs.instance_lock(path)
+            self.assertTrue(convert.call_args.args[1] & os.O_NOINHERIT)
+            close.assert_called_once_with(wrap.call_args.args[0])
+            with fs.instance_lock(path):
+                pass
+
+    def test_directory_flock_survives_marker_inode_change(self):
+        # Model independent opens of one directory and different marker inodes on any host.
+        locked = set()
+        markers = iter((10, 11))
+        parents = iter((1, 2, 3))
+
+        @contextmanager
+        def parent(*args, **kwargs):
+            fd = next(parents)
+            try:
+                yield fd
+            finally:
+                locked.discard(fd)
+
+        def flock(fd, flags):
+            self.assertEqual(flags, 6)
+            if fd < 10 and any(other < 10 for other in locked):
+                raise BlockingIOError()
+            locked.add(fd)
+
+        info = SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_uid=7, st_dev=1, st_ino=2)
+        posix = SimpleNamespace(name="posix", O_RDWR=2, O_CREAT=64, O_NOFOLLOW=16, O_NONBLOCK=4,
+                                open=Mock(side_effect=markers), fstat=Mock(return_value=info),
+                                lstat=Mock(return_value=info), path=os.path, close=locked.remove, geteuid=lambda: 7)
+        api = SimpleNamespace(flock=flock, LOCK_EX=2, LOCK_NB=4)
+        with (patch.object(fs, "os", posix), patch.object(fs, "Path", PurePosixPath),
+              patch.object(fs, "_posix_parent", parent), patch.dict(sys.modules, fcntl=api)):
+            with fs.instance_lock("/state/.hub.lock"):
+                with self.assertRaises(fs.InstanceBusy):
+                    fs.instance_lock("/state/.hub.lock")
+                self.assertEqual(locked, {1, 10})
+            with fs.instance_lock("/state/.hub.lock"):
+                self.assertEqual(locked, {3, 11})
+            self.assertFalse(locked)
+
+    @unittest.skipUnless(os.name == "posix", "native directory flock")
+    def test_removing_or_replacing_held_marker_cannot_bypass_lock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = fs.ensure_state_dir(Path(temp).resolve() / "hub") / ".hub.lock"
+            with fs.instance_lock(path):
+                path.unlink()
+                with self.assertRaises(fs.InstanceBusy):
+                    fs.instance_lock(path)
+                path.touch(mode=0o600)
+                with self.assertRaises(fs.InstanceBusy):
+                    fs.instance_lock(path)
+            with fs.instance_lock(path):
+                pass
+
     def test_instance_lock_excludes_a_second_opener_and_can_be_reacquired(self):
         with tempfile.TemporaryDirectory() as temp:
             path = fs.ensure_state_dir(Path(temp).resolve() / "hub") / ".hub.lock"

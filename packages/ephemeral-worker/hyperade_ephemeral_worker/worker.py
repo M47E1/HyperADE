@@ -12,11 +12,13 @@ import os
 import re
 import secrets
 import signal
+import socket
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -1049,13 +1051,31 @@ class Worker:
     def _http(self, method, path, raw, headers, *, timeout, limit):
         factory = http.client.HTTPSConnection if self.endpoint.scheme == "https" else http.client.HTTPConnection
         conn = factory(self.endpoint.hostname, self.endpoint.port, timeout=timeout)
-        try:
-            deadline = time.monotonic() + timeout
-            conn.request(method, self.endpoint.path.rstrip("/") + path, raw, headers)
+        deadline = time.monotonic() + timeout
+
+        def receive():
             with conn.getresponse() as response:
                 if response.status != 200:
                     raise TunnelRejected(response.status)
                 return _object(_bounded(response, limit, deadline))
+
+        try:
+            conn.request(method, self.endpoint.path.rstrip("/") + path, raw, headers)
+            if path != API + "poll":
+                return receive()
+            # A stalled tunnel need not return even the first header. Keep the main
+            # thread responsive without shortening the budget for a large task body.
+            sock = conn.sock  # getresponse() can detach it on Connection: close.
+            with ThreadPoolExecutor(max_workers=1) as reader:
+                pending = reader.submit(receive)
+                while not wait((pending,), timeout=0.1).done:
+                    if self._stopped():
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass  # The response may have just closed the socket.
+                        break
+                return pending.result()
         finally:
             conn.close()
 
@@ -1350,7 +1370,7 @@ class Worker:
                 path, raw = API + "disconnect", _dump({})
                 headers = {"Content-Type": "application/json",
                            **mac_headers(sid, key, "POST", path, raw, self.clock())}
-                self._http("POST", path, raw, headers, timeout=3, limit=65536)
+                self._http("POST", path, raw, headers, timeout=0.5 if self.stopping.is_set() else 3, limit=65536)
             except (OSError, http.client.HTTPException, ValueError, TunnelRejected):
                 pass
 

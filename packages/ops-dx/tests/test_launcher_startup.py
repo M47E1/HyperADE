@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import UnavailableNode
+from hyperade_hub_gateway.paths import STARTUP_HEADER, default_data_dir
 from hyperade_hub_gateway.server import GatewayServer
 from hyperade_loopback_auth import ENV_TOKEN
 from hyperade_ops_dx import launcher
@@ -130,3 +131,92 @@ class StartupTests(unittest.TestCase):
             self.assertIn("configuration mismatch", self.invoke(*self.args, *listen, "--open", status=2))
             issue.assert_not_called()
             browse.assert_not_called()
+
+    def test_default_app_does_not_attach_by_address_or_ignore_effective_web_root(self):
+        dist = self.root / "custom-web"
+        dist.mkdir()
+        (dist / "index.html").write_text("test", encoding="utf-8")
+        default = default_data_dir()
+        with (patch.object(launcher, "_browse") as browse, patch.object(launcher, "resolve_web_dist", return_value=None)):
+            for data, web in ((self.data, None), (self.data, dist), (default, dist)):
+                self.data = data
+                with (self.subTest(default=data == default, web=web is not None),
+                      self.running(web_dist=web) as server, patch.object(server.browser, "issue") as issue):
+                    self.assertEqual(default.exists(), data == default)
+                    text = self.invoke("--demo", "--app", "--listen", f"127.0.0.1:{server.server_port}", status=2)
+                    self.assertIn("configuration mismatch", text)
+                    self.assertEqual(default.exists(), data == default)
+                    issue.assert_not_called()
+            browse.assert_not_called()
+
+    def test_auto_selected_web_and_startup_extension_environment_must_match(self):
+        dist = self.root / "auto-web"
+        dist.mkdir()
+        (dist / "index.html").write_text("test", encoding="utf-8")
+        with (self.running(web_dist=dist) as server, patch.object(launcher, "_browse") as browse,
+              patch.object(launcher, "resolve_web_dist", return_value=dist)):
+            args = [*self.args, "--app", "--listen", f"127.0.0.1:{server.server_port}"]
+            self.invoke(*args)
+            with (patch.dict(os.environ, HYPERADE_EXT_DIRS=str(self.root / "changed")),
+                  patch.object(server.browser, "issue") as issue):
+                self.assertIn("configuration mismatch", self.invoke(*args, status=2))
+                issue.assert_not_called()
+            browse.assert_called_once()
+
+    def test_post_rechecks_mode_epoch_registry_and_probe_before_signing(self):
+        send = http.client.HTTPConnection.request
+        receive = http.client.HTTPConnection.getresponse
+
+        def request(conn, method, path, **kwargs):
+            if method == "POST" and path == "/api/browser/ticket":
+                self.assertIn(STARTUP_HEADER, kwargs["headers"])
+                hub = server.gateway
+                if change == "registry":
+                    with hub.lock:
+                        hub.registry["hub"]["listen"] = "127.0.0.1:6215"
+                elif change == "missing":
+                    del kwargs["headers"][STARTUP_HEADER]
+                else:
+                    hub.toggle_demo(True)
+                    if change == "roundtrip":
+                        hub.toggle_demo(False)
+            return send(conn, method, path, **kwargs)
+
+        def getresponse(conn):
+            response = receive(conn)
+            statuses.append(response.status)
+            return response
+
+        for change in ("mode", "roundtrip", "registry", "missing"):
+            statuses = []
+            with (self.subTest(change=change), self.running(demo=False) as server,
+                  patch.object(launcher, "_browse") as browse, patch.object(server.browser, "issue") as issue,
+                  patch.object(http.client.HTTPConnection, "request", request),
+                  patch.object(http.client.HTTPConnection, "getresponse", getresponse)):
+                text = self.invoke("--open", "--listen", f"127.0.0.1:{server.server_port}",
+                                   "--data-dir", str(self.data), status=2)
+                self.assertEqual(statuses[-1], 409)
+                self.assertIn("mode or configuration changed", text)
+                issue.assert_not_called()
+                browse.assert_not_called()
+
+    def test_protected_paths_are_rejected_before_probe_or_start(self):
+        with (patch("hyperade_hub_gateway.paths.read_registry") as read,
+              patch("hyperade_loopback_auth.current") as credential,
+              patch("hyperade_hub_gateway.gateway.Gateway") as create,
+              patch.object(launcher, "resolve_web_dist") as resolve):
+            for agent in ("codex", "Claude"):
+                protected = self.root / ("." + agent)
+                for flag in ("--data-dir", "--config", "--web-dist", "--ext-dir"):
+                    path = protected / ("nodes.json" if flag == "--config" else "state")
+                    for extra in ([], ["--open"], ["--app"]):
+                        with self.subTest(agent=agent, flag=flag, extra=extra):
+                            text = self.invoke(*self.args, flag, str(path), *extra, status=2)
+                            self.assertIn("Protected startup location", text)
+                with patch.dict(os.environ, LOCALAPPDATA=str(protected), XDG_STATE_HOME=str(protected)):
+                    self.assertIn("Protected startup location", self.invoke(*self.args, "--app", status=2))
+                self.assertFalse(protected.exists())
+            read.assert_not_called()
+            credential.assert_not_called()
+            create.assert_not_called()
+            resolve.assert_not_called()

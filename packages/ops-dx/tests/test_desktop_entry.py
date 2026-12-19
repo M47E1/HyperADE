@@ -258,7 +258,8 @@ class AppTests(IsolatedHome):
 
     def test_real_hub_reused_without_duplicate_startup(self):
         token = "a" * 64
-        hub = Gateway(data_dir=self.home / "running", demo=True)
+        from hyperade_hub_gateway.paths import default_data_dir
+        hub = Gateway(data_dir=default_data_dir(), demo=True)
         with GatewayServer(("127.0.0.1", 0), hub, token=token) as server:
             worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
             worker.start()

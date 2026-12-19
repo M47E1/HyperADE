@@ -9,7 +9,7 @@ from hyperade_loopback_auth.fs import InstanceBusy, default_token_path, ensure_s
 from hyperade_loopback_auth.shutdown import serve, shutdown_signals
 
 from .gateway import Gateway
-from .paths import default_data_dir
+from .paths import default_data_dir, startup_paths
 from .server import GatewayServer
 
 
@@ -31,6 +31,7 @@ def main():
 
 
 def _run(args, requested):
+    startup_paths(args.data_dir, args.config, args.ext_dir, args.web_dist, shared_token=not args.isolated_token)
     if os.name == "posix" and not args.isolated_token:
         ensure_state_dir(default_token_path().parent)
     hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=args.web_dist, demo=args.demo,

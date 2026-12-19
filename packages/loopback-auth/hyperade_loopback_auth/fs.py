@@ -1,10 +1,11 @@
 """Private, single-link token files. Never follow a path component indirectly."""
 
+import errno
 import os
 import re
 import secrets
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 
@@ -164,8 +165,18 @@ class InstanceBusy(RuntimeError):
     """Another Hub holds the data directory lock."""
 
 
+class _PosixLock(ExitStack):
+    closed = False
+
+    def __exit__(self, *exc):
+        try:
+            return super().__exit__(*exc)
+        finally:
+            self.closed = True
+
+
 def instance_lock(path):
-    """Keep the returned file open for the lifetime of the instance. Never unlink the lock."""
+    """Keep both the directory and its marker locked until the instance is closed."""
     path = _path(path)
     if os.name == "nt":
         from . import _windows
@@ -177,23 +188,29 @@ def instance_lock(path):
     else:
         import fcntl
 
-        with _posix_parent(path, create=False) as parent:
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-            fd = os.open(path.name, flags, 0o600, dir_fd=parent)
-            try:
+        try:
+            with _PosixLock() as held:
+                parent = held.enter_context(_posix_parent(path, create=False))
+                # Unlinking or replacing a marker cannot transfer a directory lock.
+                operation = fcntl.LOCK_EX | fcntl.LOCK_NB
+                try:
+                    fcntl.flock(parent, operation)
+                except OSError as exc:
+                    if exc.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP):
+                        raise
+                flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+                fd = os.open(path.name, flags, 0o600, dir_fd=parent)
+                held.callback(os.close, fd)
                 info = os.fstat(fd)
                 _safe_stat(info)
                 if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
                     raise PermissionError("lock must be owned by this user and mode 0600")
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, operation)
                 if not os.path.samestat(info, os.lstat(path.name, dir_fd=parent)):
                     raise PermissionError("lock file changed during startup")
-                return os.fdopen(fd, "r+b", buffering=0)
-            except BlockingIOError:
-                os.close(fd)
-            except BaseException:
-                os.close(fd)
-                raise
+                return held.pop_all()
+        except BlockingIOError:
+            pass
     raise InstanceBusy("Another Hub is already using this data directory. "
                        "Use the running Hub's listen address or choose a different --data-dir.")
 

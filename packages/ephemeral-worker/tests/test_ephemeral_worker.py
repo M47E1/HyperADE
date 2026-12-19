@@ -5,8 +5,11 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -150,6 +153,52 @@ class WorkerTests(unittest.TestCase):
             worker.run()
         self.assertTrue(worker.stopping.is_set())
         self.assertIsNone(worker.sid)
+
+    def test_signal_interrupts_real_poll_stalled_before_response_headers(self):
+        disconnected, cancelled = Event(), Event()
+        worker = self.worker()
+        worker.sid, worker.key = "a" * 32, bytes(32)
+        worker.drop = drop = MagicMock()
+        signals = []
+
+        class StalledHub(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == w.API + "poll":
+                    time.sleep(0.15)
+                    signals.append(time.monotonic())
+                    worker._on_signal(w.signal.SIGTERM, None)
+                    self.connection.settimeout(4)
+                    try:
+                        if not self.connection.recv(1):
+                            cancelled.set()
+                    except ConnectionResetError:
+                        cancelled.set()
+                    except TimeoutError:
+                        pass
+                elif self.path == w.API + "disconnect":
+                    disconnected.set()
+                    self.send_response_only(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), StalledHub) as server:
+            worker.endpoint = w.urlsplit(f"http://127.0.0.1:{server.server_port}")
+            thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                with patch.object(worker, "telemetry", return_value={}):
+                    worker.run()
+                self.assertLess(time.monotonic() - signals[0], 1.5)
+                self.assertTrue(cancelled.wait(1))
+                self.assertTrue(disconnected.is_set())
+                self.assertTrue(worker.stopping.is_set())
+                self.assertIsNone(worker.sid)
+                drop.close.assert_called_once()
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
     def test_missing_gpu_probe_is_safe(self):
         with patch.object(w.subprocess, "run", side_effect=FileNotFoundError) as run:

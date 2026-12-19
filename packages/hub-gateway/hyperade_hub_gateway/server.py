@@ -56,7 +56,7 @@ from .gateway import (AGENT_MANAGEMENT, CHECKPOINT_ROUTE, FILES_ROUTE, GIT_ACTIO
 from .local import OPEN_TARGETS, EmbeddedNode, chunk_args, launch_workspace, object_body
 from .made_service import MADE_ROUTE, handle_made
 from .notify import NOTIFY_LIMIT
-from .paths import startup_id
+from .paths import STARTUP_HEADER, startup_id
 from .room_broker import ROOM_MCP, handle_room_mcp
 from .room_runner import ROOM_DELETE, handle_rooms
 from .setup import SETUP_LIMIT
@@ -356,6 +356,24 @@ class Handler(BaseHTTPRequestHandler):
             return COOKIE in cookie and srv.browser.accepts(cookie[COOKIE].value)
         return hub.ingress == "tailscale-direct" or hub.access.verify(self._one("Cf-Access-Jwt-Assertion"))
 
+    def _startup_id(self):
+        # Caller holds the registry and mode locks, in that order.
+        hub = self.server.gateway
+        return startup_id(self.server.token, hub.data, hub.config, hub.registry, hub._startup_ext_dirs,
+                          hub.web_dist, hub.demo_mode, hub._mode_epoch)
+
+    def _issue_ticket(self):
+        expected = self._one(STARTUP_HEADER)
+        probed = getattr(self, "_startup_probe", None)
+        if expected is None and probed is None:  # Ordinary non-launcher ticket exchange.
+            return self.server.browser.issue()
+        hub = self.server.gateway
+        with hub.lock, hub._mode_cv:
+            if (self.server.borrowed or hub._mode_switching or hub._closing or hub.closed.is_set()
+                    or not accepts(probed, expected) or not accepts(self._startup_id(), expected)):
+                raise AdapterError(409, "startup_changed", "Hub mode or configuration changed")
+            return self.server.browser.issue()
+
     def _primary_local(self, peer):
         srv = self.server
         if not peer.is_loopback or srv.borrowed or not srv.loopback_only or srv.gateway.demo_mode:
@@ -652,8 +670,9 @@ class Handler(BaseHTTPRequestHandler):
                 nonce = self._one(HEADER_NONCE)
                 probe = loop and nonce and nonce.isascii() and len(nonce) <= 256
                 if probe and not srv.borrowed and url.query in ("startup", "startup=web"):
-                    health["startup"] = startup_id(srv.token, hub.data, hub.config, hub.registry, hub._ext_dirs,
-                                                   hub.web_dist if url.query == "startup=web" else None, hub.demo_mode)
+                    with hub.lock, hub._mode_cv:
+                        self._startup_probe = self._startup_id()
+                        health.update(startup=self._startup_probe, demo_mode=hub.demo_mode, mode_epoch=hub._mode_epoch)
                 result = reply(health)
                 if probe:
                     result[1][HEADER_PROOF] = proof(srv.token, nonce)
@@ -665,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
                 if self._length():
                     return self._deny(400, "unexpected_body")
                 try:
-                    ticket = srv.browser.issue()
+                    ticket = self._issue_ticket()
                 except OverflowError:
                     return self._deny(429, "too_many_tickets")
                 return self._send((200, {"Content-Type": "text/plain", "Cache-Control": "no-store"},

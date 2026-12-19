@@ -55,8 +55,32 @@ class _HubModeMismatch(RuntimeError):
     """The verified Hub is not in the requested mode."""
 
 
+def _check_startup(conn, authority, token, demo, settings):
+    """Read the startup snapshot on the already verified, non-reconnecting socket."""
+    from hyperade_hub_gateway.paths import startup_id
+    from hyperade_loopback_auth import HEADER_NONCE, accepts
+    from hyperade_loopback_auth.auth import _fixed_body, _pinned
+    from hyperade_protocol import decode_json
+
+    if settings is None:
+        raise _HubModeMismatch("Cannot reuse the existing Hub without startup settings.")
+    sock = conn.sock
+    fd = sock.fileno()
+    conn.request("GET", "/api/health?startup", headers={"Host": authority, HEADER_NONCE: secrets.token_hex(24)})
+    with conn.getresponse() as response:
+        health = decode_json(_fixed_body(response, 4096))
+    _pinned(conn, sock, fd)
+    epoch = health.get("mode_epoch") if isinstance(health, dict) else None
+    if type(epoch) is int and epoch >= 0 and health.get("demo_mode") is demo:
+        expected = startup_id(token, **settings, demo=demo, mode_epoch=epoch)
+        if accepts(expected, health.get("startup")):
+            return expected
+    raise _HubModeMismatch("Cannot reuse the existing Hub: data directory or configuration mismatch. "
+                           "Check --data-dir, --config, --web-dist, --ext-dir and --demo.")
+
+
 def mint_loopback_ticket(host, port, token, *, timeout=2.0, expected_demo=None, expected_startup=None) -> str:
-    from hyperade_loopback_auth import HEADER_TOKEN, accepts, checked, verify_peer
+    from hyperade_loopback_auth import HEADER_TOKEN, checked, verify_peer
 
     ip = _ip_literal(host)
     if not ip.is_loopback:
@@ -64,11 +88,10 @@ def mint_loopback_ticket(host, port, token, *, timeout=2.0, expected_demo=None, 
     authority = _authority(ip, port)
     conn = http.client.HTTPConnection(str(ip), port, timeout=timeout)
     try:
-        probe = {}
-        if expected_startup is not None:
-            probe["health_path"] = "/api/health?startup" + ("=web" if expected_startup["web_dist"] else "")
-        body = verify_peer(conn, token, host=authority, **probe)  # Pins the socket; no auto-reconnect.
+        body = verify_peer(conn, token, host=authority)  # Pins the socket; no auto-reconnect.
+        headers = {"Host": authority, HEADER_TOKEN: token}
         if expected_demo is not None:
+            from hyperade_hub_gateway.paths import STARTUP_HEADER
             from hyperade_protocol import decode_json
 
             health = decode_json(body)
@@ -76,14 +99,11 @@ def mint_loopback_ticket(host, port, token, *, timeout=2.0, expected_demo=None, 
                 mode = "demo" if expected_demo else "live"
                 raise _HubModeMismatch(f"Cannot reuse the existing Hub: expected {mode} mode. "
                                        "Check --demo or choose another --listen address.")
-            if expected_startup is not None:
-                from hyperade_hub_gateway.paths import startup_id
-
-                if not accepts(startup_id(token, **expected_startup, demo=expected_demo), health.get("startup")):
-                    raise _HubModeMismatch("Cannot reuse the existing Hub: data directory or configuration mismatch. "
-                                           "Check --data-dir, --config, --web-dist and --ext-dir.")
-        conn.request("POST", "/api/browser/ticket", headers={"Host": authority, HEADER_TOKEN: token})
+            headers[STARTUP_HEADER] = _check_startup(conn, authority, token, expected_demo, expected_startup)
+        conn.request("POST", "/api/browser/ticket", headers=headers)
         with conn.getresponse() as response:
+            if response.status == 409:
+                raise _HubModeMismatch("Cannot reuse the existing Hub: mode or configuration changed. Retry startup.")
             if (response.status != 200 or response.headers.get_all("Content-Length") != ["64"]
                     or response.headers.get_all("Transfer-Encoding") is not None or response.length != 64):
                 raise ConnectionError(f"Browser ticket exchange failed (HTTP {response.status})")
@@ -159,35 +179,19 @@ def _ticket_url(host, port, token, **expected):
     raise RuntimeError("Hub verification or browser ticket exchange failed")
 
 
-def _reuse_app(args, browser, *, check_config=False):
-    from hyperade_drop.fs import Directory
-    from hyperade_loopback_auth import current, default_token_path
-    from hyperade_protocol import decode_json, validate_nodes_registry
-    from .desktop_entry import check_location
+def _reuse_app(args, browser, *, paths=None):
+    from hyperade_hub_gateway.paths import read_registry, startup_paths
+    from hyperade_loopback_auth import current
 
     # Resolve the same listener as Gateway, without opening its database, loading
     # extensions, or creating a second embedded node just to probe a running one.
-    data = Path(args.data_dir).absolute()
-    check_location(data)
-    listen = args.listen
-    expected = {}
-    if not listen or check_config:
-        config = Path(args.config).absolute() if args.config else data / "nodes.json"
-        check_location(config.parent if config.name == "nodes.json" else config)
-        try:
-            with Directory(config.parent) as parent, parent.open_read(config.name) as stream:
-                registry = validate_nodes_registry(decode_json(stream.read((1 << 20) + 1)))
-        except FileNotFoundError:
-            registry = {"schema": 1, "hub": {"ingress_mode": "tailscale-direct"}, "nodes": []}
-        listen = listen or registry["hub"].get("listen")
-        if check_config:
-            expected["expected_startup"] = dict(data=data, config=config, registry=registry,
-                                                ext_dirs=getattr(args, "ext_dir", None),
-                                                web_dist=args.web_dist)
-    host, port = parse_listen(listen or DEFAULT_LISTEN)
+    data, config, dirs, web = paths or startup_paths(
+        args.data_dir, getattr(args, "config", None), getattr(args, "ext_dir", None),
+        getattr(args, "web_dist", None), shared_token=True)
+    registry = read_registry(config)
+    host, port = parse_listen(args.listen or registry["hub"].get("listen") or DEFAULT_LISTEN)
     if not port or not _ip_literal(host).is_loopback:
         return None
-    check_location(default_token_path().parent)
     try:
         token = current()
     except FileNotFoundError:
@@ -196,6 +200,9 @@ def _reuse_app(args, browser, *, check_config=False):
         if _port_in_use(host, port):
             raise RuntimeError("Cannot verify the existing listener without a local Hub credential") from None
         return None
+    expected = {}
+    if getattr(args, "app", False) or getattr(args, "open", False):
+        expected["expected_startup"] = dict(data=data, config=config, registry=registry, ext_dirs=dirs, web_dist=web)
     url = _ticket_url(host, port, token, expected_demo=args.demo, **expected)
     if url is None:
         return None
@@ -235,31 +242,38 @@ def run_up(args, *, open_browser=None, stop_event=None, out=None) -> dict:
 
 
 def _run_up(args, open_browser, stop_event, out, requested):
+    from hyperade_hub_gateway.paths import DEFAULT_WEB, startup_paths
+    from . import startup_path
+
     desktop = getattr(args, "parent_stdin", False)
     app = getattr(args, "app", False)
     if not args.qr and (args.qr_host is not None or args.qr_svg is not None):
         raise ValueError("--qr-host and --qr-svg require --qr")
     if app and args.qr:
         raise ValueError("Use --open instead of --app when generating a phone QR")
+    dirs = getattr(args, "ext_dir", None)
+    data, config, extensions, web = startup_paths(
+        args.data_dir, args.config, dirs, args.web_dist, shared_token=not args.isolated_token)
+    if args.qr_svg is not None:
+        startup_path(args.qr_svg)
+    dist = args.web_dist if desktop else resolve_web_dist(args.web_dist)
+    effective_web = startup_path(dist or DEFAULT_WEB)
     if (app or args.open) and not (desktop or args.isolated_token or args.qr):
-        # A plain desktop shortcut can attach by address before a default data dir exists.
-        by_address = (app and getattr(args, "default_data", False) and not Path(args.data_dir).exists()
-                      and not (args.config or args.web_dist or args.ext_dir or os.environ.get("HYPERADE_EXT_DIRS")))
-        reused = _reuse_app(args, open_browser, check_config=not by_address)
+        if args.web_dist and dist != web:
+            raise _HubModeMismatch("Web UI configuration mismatch. Check --web-dist for a valid build.")
+        reused = _reuse_app(args, open_browser, paths=(data, config, extensions, effective_web))
         if reused is not None:
             return reused
-    dist = args.web_dist if desktop else resolve_web_dist(args.web_dist)
     if not desktop and not args.demo and dist is None:
         from hyperade_hub_gateway.paths import INSTANCE_LOCK
         from hyperade_loopback_auth.fs import instance_lock
 
         # Prefer the actionable duplicate error, but don't initialize a new directory without UI.
-        marker = Path(args.data_dir) / INSTANCE_LOCK
+        marker = data / INSTANCE_LOCK
         if marker.is_file():
             instance_lock(marker).close()
         raise RuntimeError("Web UI is not built. Run npm run build in packages/web-ui, pass --web-dist, or use --demo.")
 
-    from hyperade_hub_gateway.extensions import resolve_ext_dirs
     from hyperade_hub_gateway.gateway import Gateway
     from hyperade_hub_gateway.server import GatewayServer
     from hyperade_mesh_auth import is_allowed_ip
@@ -267,16 +281,11 @@ def _run_up(args, open_browser, stop_event, out, requested):
 
     stop = stop_event if stop_event is not None else Event()
     out = out if out is not None else sys.stdout
-    dirs = getattr(args, "ext_dir", None)
     if os.name == "posix" and not args.isolated_token:
         from hyperade_loopback_auth.fs import default_token_path, ensure_state_dir
-        from .desktop_entry import check_location
 
-        state = default_token_path().parent
-        check_location(state)
-        ensure_state_dir(state)
-    hub = Gateway(data_dir=args.data_dir, config=args.config, web_dist=dist, demo=args.demo,
-                  ext_dirs=dirs if desktop else resolve_ext_dirs(dirs))
+        ensure_state_dir(default_token_path().parent)
+    hub = Gateway(data_dir=data, config=config, web_dist=effective_web, demo=args.demo, ext_dirs=dirs)
     server = worker = None
     warnings = []
     try:
@@ -351,7 +360,12 @@ def _run_up(args, open_browser, stop_event, out, requested):
             print(f"QR SVG: {qr_svg_path}" if qr_svg_path else qr_svg, file=out, flush=True)
         if args.open or app:
             if loopback:
-                open_url = _ticket_url(host, server.server_port, server.token)
+                expected = dict(data=data, config=config, registry=hub.registry, ext_dirs=extensions,
+                                web_dist=effective_web)
+                open_url = _ticket_url(host, server.server_port, server.token,
+                                       expected_demo=args.demo, expected_startup=expected)
+                if open_url is None:
+                    raise RuntimeError("Cannot reach the newly started Hub.")
             _browse(open_url, open_browser, app=app)
             if app:
                 open_url = base_url
@@ -381,7 +395,7 @@ def main(argv=None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--listen", help=f"IP:port (default: config or {DEFAULT_LISTEN}; 0 picks a free port)")
-    parser.add_argument("--data-dir", help="Hub state (default: user-local hub-data)")
+    parser.add_argument("--data-dir", default=str(default_data_dir()), help="Hub state (default: user-local hub-data)")
     parser.add_argument("--config")
     parser.add_argument("--web-dist")
     parser.add_argument("--ext-dir", action="append", help="Explicit extension directory or collection root")
@@ -392,9 +406,6 @@ def main(argv=None) -> int:
     for flag in ("demo", "isolated-token", "open", "qr"):
         parser.add_argument("--" + flag, action="store_true")
     args = parser.parse_args(argv)
-    args.default_data = args.data_dir is None
-    if args.default_data:
-        args.data_dir = str(default_data_dir())
     try:
         run_up(args)
     except KeyboardInterrupt:

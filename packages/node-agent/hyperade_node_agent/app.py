@@ -31,6 +31,7 @@ from hyperade_drop import DropError, DropSessionStore, is_plain_local, recent_fi
 from hyperade_drop.outbox import Outbox
 from hyperade_drop.protocol import clean_drop_name, plain_segment
 from hyperade_loopback_auth.fs import ensure_state_dir, read_private, write_private
+from hyperade_ops_dx import startup_path
 from hyperade_ops_dx.handoff import read_drop_file, stage_drop_to_media
 
 from . import __version__
@@ -273,7 +274,16 @@ class NodeApp(AgentManagement):
         self.instance_id = token_hex(8)
         self.name, self.icon, self.drop_enabled = name, icon, bool(drop_enabled)
         self.allowed_cidrs = tuple(str(ip_network(cidr)) for cidr in allowed_cidrs)
-        self.data_dir = Path(data_dir if data_dir is not None else _default_data(node_id)).absolute()
+        self.data_dir = startup_path(data_dir if data_dir is not None else _default_data(node_id))
+        self.drop_dir = startup_path(drop_dir if drop_dir is not None else self.data_dir / "drop")
+        if outbox_dir:
+            startup_path(outbox_dir)
+        if allowed_roots is None:
+            allowed_roots = (self.data_dir / "artifacts",)
+        allowed_roots = (allowed_roots,) if isinstance(allowed_roots, (str, os.PathLike)) else tuple(allowed_roots)
+        ext_dirs = tuple(ext_dirs or ())
+        for root in (*allowed_roots, *ext_dirs):
+            startup_path(root)
         self._media = self.data_dir / "media"
         for directory in (self.data_dir, self._media):
             ensure_state_dir(directory)
@@ -319,13 +329,9 @@ class NodeApp(AgentManagement):
         self._sessions = sessions = mesh.SessionStore()
         self._acceptor = mesh.SessionAcceptor(self.mesh_node_id, private_seed, self._keys.get, sessions)
         self.mac_verifier, self.mesh_verifier = mesh.SessionMacVerifier(sessions), mesh.MeshVerifier(self._keys.get)
-        if allowed_roots is None:
-            allowed_roots = (self.data_dir / "artifacts",)
-        allowed_roots = (allowed_roots,) if isinstance(allowed_roots, (str, os.PathLike)) else tuple(allowed_roots)
         self.artifacts, self.events = ArtifactStore(allowed_roots, node_id=node_id), NodeEventBus(self.mesh_node_id)
         self.mesh_artifacts = (ArtifactStore(allowed_roots, node_id=self.mesh_node_id)
                                if embedded else self.artifacts)
-        self.drop_dir = Path(drop_dir if drop_dir is not None else self.data_dir / "drop").absolute()
         self._adapters, self._health, self._lock, self._closing, self._closed = {}, {}, Lock(), Event(), Event()
         self._discovery_lock = RLock()
         self._agent_config = self.data_dir / "agent-config.json"

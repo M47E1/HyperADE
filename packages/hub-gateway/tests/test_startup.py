@@ -5,9 +5,11 @@ import io
 import subprocess
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 
 from hyperade_hub_gateway import __main__ as cli
@@ -45,6 +47,28 @@ class InstanceTests(unittest.TestCase):
             cancel.assert_not_called()
             self.assertEqual(request(server.server_port, "GET", "/api/health")[0], 200)
 
+    def test_hub_and_demo_reject_protected_locations_before_creating_any_state(self):
+        with (patch.object(gateway, "ensure_state_dir") as mkdir, patch.object(cli, "ensure_state_dir") as shared,
+              patch.object(gateway, "instance_lock") as lock, patch.object(gateway, "read_registry") as read):
+            for demo in (True, False):
+                for agent in ("claude", "CODEX"):
+                    protected = self.data.parent / ("." + agent)
+                    for option, path in (("data_dir", protected / "hub"), ("config", protected / "nodes.json"),
+                                         ("config", self.data.parent / "auth.json"), ("web_dist", protected)):
+                        settings = {"data_dir": self.data, option: path}
+                        with self.subTest(demo=demo, agent=agent, option=option):
+                            with self.assertRaisesRegex(PermissionError, "Protected startup location"):
+                                gateway.Gateway(**settings, demo=demo)
+                            args = ["hub", "--data-dir", str(self.data), "--" + option.replace("_", "-"), str(path)]
+                            with (patch.object(sys, "argv", args + (["--demo"] if demo else [])),
+                                  redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as failure):
+                                cli.main()
+                            self.assertEqual(failure.exception.code, 2)
+                            self.assertIn("Protected startup location", error.getvalue())
+            for operation in (mkdir, shared, lock, read):
+                operation.assert_not_called()
+            self.assertFalse(self.data.exists())
+
     def test_excludes_other_process_even_in_demo_and_releases_on_close(self):
         with closing(gateway.Gateway(data_dir=self.data, demo=True)):
             script = Path(__file__).resolve().parents[3] / "scripts/hyperade.py"
@@ -66,6 +90,53 @@ class InstanceTests(unittest.TestCase):
             gateway.Gateway(data_dir=self.data)
         with closing(gateway.Gateway(data_dir=self.data, local_node=UnavailableNode())) as hub:
             self.assertIsNotNone(hub.store)
+
+    def test_timed_close_keeps_instance_through_live_open_recovery_and_last_store_close(self):
+        for stage in ("open", "recover"):
+            started, proceed, closing_store, finish = (Event() for _ in range(4))
+            store_type = gateway.StateStore
+
+            def block():
+                started.set()
+                self.assertTrue(proceed.wait(5))
+
+            def construct(data):
+                if stage == "open":
+                    block()
+                return store_type(data)
+
+            original_close = store_type.close
+
+            def close_store(store):
+                closing_store.set()
+                self.assertTrue(finish.wait(5))
+                original_close(store)
+
+            with (self.subTest(stage=stage), closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub,
+                  patch.object(gateway, "StateStore", side_effect=construct) as opened,
+                  patch.object(store_type, "close", autospec=True, side_effect=close_store) as closed,
+                  patch.object(hub.automations, "reconcile_stale_runs", side_effect=block),
+                  ThreadPoolExecutor(2) as pool):
+                switch = pool.submit(hub.toggle_demo, False)
+                try:
+                    self.assertTrue(started.wait(3))
+                    pool.submit(hub.close, timeout=0.01).result(timeout=2)
+                    hub.close()
+                    with self.assertRaises(InstanceBusy):
+                        gateway.Gateway(data_dir=self.data)
+                    proceed.set()
+                    self.assertTrue(closing_store.wait(3))
+                    with self.assertRaises(InstanceBusy):
+                        gateway.Gateway(data_dir=self.data)
+                finally:
+                    proceed.set()
+                    finish.set()
+                with self.assertRaises(gateway.AdapterError):
+                    switch.result(timeout=3)
+                opened.assert_called_once()
+                closed.assert_called_once()
+            with closing(gateway.Gateway(data_dir=self.data, demo=True)):
+                pass
 
     def test_sse_quota_leaves_health_available_and_releases_on_error_and_disconnect(self):
         with (closing(gateway.Gateway(data_dir=self.data, demo=True)) as hub,

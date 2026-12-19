@@ -54,7 +54,10 @@ def main(*, stop_requested=None):
     if args.print_pair_code and (args.print_bound or args.port == 0):
         parser.error("bound JSON and pairing code cannot share stdout")
     with shutdown_signals() as requested:
-        _run(args, requested, stop_requested)
+        try:
+            _run(args, requested, stop_requested)
+        except PermissionError as exc:
+            parser.exit(2, f"hyperade node: {exc}\n")
 
 
 def _run(args, requested, stop_requested):

@@ -64,7 +64,7 @@ from .ephemeral import EphemeralManager, EphemeralNode
 from .onboarding import SetupOnboarding
 from .local import EmbeddedNode, UnavailableNode, create_local_node, object_body
 from .notify import NotifyStore
-from .paths import INSTANCE_LOCK
+from .paths import INSTANCE_LOCK, read_registry, startup_paths
 from .remote import (JSON, JSON_LIMIT, MEDIA_LIMIT, PREFIX, CursorReset, RemoteNode, adapter_allowlist,
                      drop_media_name, pair_remote_node, reply, snapshot_capabilities, snapshot_compute,
                      valid_media_mime, validate_reverse_peer)
@@ -342,46 +342,48 @@ class Gateway(SetupOnboarding):
                  lan_source_ip=_lan_source_ip, ephemeral_endpoint=None, clock=None,
                  heartbeat_timeout_s=25.0, grace_period_s=120.0, room_dispatch=None):
         self._started_at = datetime.now(timezone.utc)
-        data = ensure_state_dir(data_dir)
-        self.config, self.theme = Path(config) if config else data / "nodes.json", data / "theme-custom"
+        self._ext_dirs = tuple(ext_dirs or ())
+        data, self.config, self._startup_ext_dirs, self.web_dist = startup_paths(
+            data_dir, config, self._ext_dirs, web_dist)
+        ensure_state_dir(data)
+        self.theme = data / "theme-custom"
         self.demo_mode, self.discover, self.pair = demo, discover, pair
         self._lan_source_ip = lan_source_ip
-        self._ext_dirs = tuple(ext_dirs or ())
         self.local, self.data, self.seed_path, self.remote = local_node, data, data / "identity" / "mesh.key", {}
-        self.web_dist = web_dist
         # Even a demo Hub can enter _real() later. Hold through the last store close.
+        self._mode_cv = Condition()
+        self._closing = False
+        self._instance_refs = 1
+        self.store = None
         self._instance_lock = instance_lock(data / INSTANCE_LOCK)
         try:
-            self._start(notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s, room_dispatch)
+            with self._hold_instance():
+                self._start(notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s,
+                            room_dispatch)
         except BaseException:
-            self._instance_lock.close()
+            if not self._closing:  # Failure before _start could call close().
+                self._release_instance()
             raise
 
     def _start(self, notify_transport, ephemeral_endpoint, clock, heartbeat_timeout_s, grace_period_s, room_dispatch):
         data, demo = self.data, self.demo_mode
         self.theme.mkdir(mode=0o700, exist_ok=True)
         self.theme_store = ThemeStore(self.theme)
-        try:
-            with self.config.open("rb") as stream:
-                registry = decode_json(stream.read((1 << 20) + 1))
-        except FileNotFoundError:
-            registry = {"schema": 1, "hub": {"ingress_mode": "tailscale-direct"}, "nodes": []}
-        self.registry = validate_nodes_registry(registry)
-        cfg = registry["hub"]
+        self.registry = read_registry(self.config)
+        cfg = self.registry["hub"]
         self.networks = tuple(map(ipaddress.ip_network, cfg.get("allowed_cidrs", DEFAULT_ALLOWED_CIDRS)))
         self._lan_networks = tuple(map(ipaddress.ip_network, cfg.get("lan_pair_cidrs", ())))
         self.access = AccessVerifier(**cfg.get("cloudflare_access", {}))
         self.ingress = "cloudflare-access" if self.access.enabled else cfg["ingress_mode"]
-        self.assets = AssetCache(self.web_dist or Path(__file__).with_name("demo-web"))
+        self.assets = AssetCache(self.web_dist)
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
         self._decision_handlers, self._decision_handlers_lock = {}, Lock()
-        self.store = self._reconciler = None
+        self._reconciler = None
         self._search_version = 0
         self._reconcile_pending, self._reconcile_wake = {}, Event()
         self.log = EventLog(generation_of=self._node_generation)
         # Only owner-initiated requests take this guard; incoming Node callbacks never do.
         self._mesh_requests = Lock()
-        self._mode_cv = Condition()
         self._write_local = local()
         self._drain_timeout = 10.0
         self._close_lock_timeout = 2.0
@@ -399,7 +401,6 @@ class Gateway(SetupOnboarding):
         self._node_instances = {}
         self._probe_locks = {}
         self._retired_instances = deque(maxlen=64)
-        self._closing = False
         self.updater = UpdateManager(data)
         self.local_id = validate_node_id(getattr(self.local, "node_id", "local"))
         self.local_ip = "127.0.0.1"
@@ -436,6 +437,7 @@ class Gateway(SetupOnboarding):
             raise
 
     def _real(self):
+        # Both initial startup and the entire mode transition hold an instance reference.
         with self._setup_lock, self.lock:
             if self._closing or self.closed.is_set():
                 raise AdapterError(503, "hub_closing", "Hub is shutting down")
@@ -443,6 +445,8 @@ class Gateway(SetupOnboarding):
         fresh = self.store is None
         if fresh:
             self.store = StateStore(self.data)
+        if self.closed.is_set():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         try:
             if fresh:
                 self.automations.reconcile_stale_runs()  # First live boot only, never a resume from demo.
@@ -460,10 +464,12 @@ class Gateway(SetupOnboarding):
                     UNION ALL SELECT read_version FROM search_workspaces)""").fetchone()[0]
                 self._search_version = max(self._search_version, latest or 0)
         except BaseException:
-            if fresh:
+            if fresh and not self.closed.is_set():
                 store, self.store = self.store, None
                 store.close()
             raise
+        if self.closed.is_set():
+            raise AdapterError(503, "hub_closing", "Hub is shutting down")
         if not self.demo_mode and self.log.store is not self.store:
             self.log = EventLog(self.store, generation_of=self._node_generation)
             self.notify_store.bind_store(self.store)
@@ -1847,7 +1853,7 @@ class Gateway(SetupOnboarding):
                     self._mode_cv.wait(rem)
                 if self._closing or self.closed.is_set():
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
-            with self._acquire_lifecycle_locks(deadline):
+            with self._hold_instance(), self._acquire_lifecycle_locks(deadline):
                 if self._closing or self.closed.is_set():
                     raise AdapterError(503, "hub_closing", "Hub is shutting down")
                 if enabled != self.demo_mode or (not enabled and self._recovery_pending):
@@ -2298,19 +2304,42 @@ class Gateway(SetupOnboarding):
             return None, ""
         return node, PREFIX + suffix + ("?" + query if query else "")
 
+    @contextmanager
+    def _hold_instance(self):
+        # close() may time out waiting for the lifecycle locks even while StateStore
+        # is still constructing (and hence not yet visible in self.store).
+        with self._mode_cv:
+            if self._closing:
+                raise AdapterError(503, "hub_closing", "Hub is shutting down")
+            self._instance_refs += 1
+        try:
+            yield
+        finally:
+            self._release_instance()
+
+    def _release_instance(self):
+        with self._mode_cv:
+            self._instance_refs -= 1
+            if self._instance_refs:
+                return
+        with self._instance_lock:
+            if self.store is not None:
+                try:
+                    search.update(self.store, search.flush)
+                finally:
+                    self.store.close()
+
     def close(self, timeout=None):
-        self.closed.set()
         with self._mode_cv:
             if self._closing:
                 return
+            self.closed.set()
             self._closing = True
             self._mode_cv.notify_all()
-        with self._instance_lock:
-            try:
-                self._close_services(timeout)
-            finally:
-                if self.store is not None:
-                    self.store.close()
+        try:
+            self._close_services(timeout)
+        finally:
+            self._release_instance()
 
     def _close_services(self, timeout):
         self.ephemeral.begin_close()
@@ -2366,5 +2395,3 @@ class Gateway(SetupOnboarding):
             self.local.close()
         if self._reconciler is not None:
             self._reconciler.join(timeout=2 if timeout is None else max(0.0, deadline - monotonic()))
-        if self.store is not None:
-            search.update(self.store, search.flush)
