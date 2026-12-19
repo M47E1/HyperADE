@@ -322,8 +322,9 @@ class RemoteNode:
                 failed = response.status == 401 and response.headers.get("X-HyperADE-Auth-Failed") == "1"
                 if session.version == 2:
                     if _media(response) == aead.CONTENT_TYPE:
-                        cipher = session.frames(method, target, stream_id, status=response.status)
-                        yield aead.Response(response, cipher)
+                        status = aead.inner_status(response.status, response.headers)
+                        cipher = session.frames(method, target, stream_id, status=status)
+                        yield aead.Response(response, cipher, status=status)
                         return
                     # A plaintext error can invalidate a session, never authenticate a result or replay a write.
                     if failed:

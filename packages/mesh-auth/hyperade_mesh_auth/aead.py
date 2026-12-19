@@ -9,7 +9,9 @@ CIPHER = "chacha20-poly1305"
 CONTENT_TYPE = "application/vnd.hyperade.aead.v2"
 INNER_TYPE = "X-HyperADE-Inner-Type"
 INNER_LENGTH = "X-HyperADE-Inner-Length"
+INNER_STATUS = "X-HyperADE-Inner-Status"
 HEADER_STREAM_ID = "X-HyperADE-Stream-Id"
+BODYLESS_STATUSES = frozenset((204, 205, 304))
 STREAM_LIMIT = 1 << 60
 FRAME_LIMIT = 1 << 31
 MAX_PLAINTEXT = 256 << 10
@@ -170,16 +172,21 @@ class _FrameSource(io.RawIOBase):
         return count
 
 
-def outer_headers(headers, length, *, block_size=MAX_PLAINTEXT):
+def outer_headers(headers, length, *, block_size=MAX_PLAINTEXT, status=None):
     """None denotes the chunked live event stream, not an empty body."""
+    if status in BODYLESS_STATUSES and length != 0:
+        raise ValueError("Invalid bodyless mesh response length")
     result = {}
     inner = "application/octet-stream"
+    skip = ("content-length", "transfer-encoding", INNER_TYPE.lower(), INNER_LENGTH.lower(), INNER_STATUS.lower())
     for key, value in headers.items():
         if key.lower() == "content-type":
             inner = value
-        elif key.lower() not in ("content-length", "transfer-encoding", INNER_TYPE.lower(), INNER_LENGTH.lower()):
+        elif key.lower() not in skip:
             result[key] = value
     result.update({"Content-Type": CONTENT_TYPE, INNER_TYPE: inner})
+    if status in BODYLESS_STATUSES:
+        result[INNER_STATUS] = str(status)
     if length is None:
         result["Transfer-Encoding"] = "chunked"
     else:
@@ -191,6 +198,21 @@ def outer_headers(headers, length, *, block_size=MAX_PLAINTEXT):
     return result
 
 
+def inner_status(outer_status, headers):
+    """Unwrap HTTP bodyless statuses transported inside outer 200 to carry an authenticated FINAL frame."""
+    statuses = headers.get_all(INNER_STATUS, [])
+    if not statuses:
+        if outer_status in BODYLESS_STATUSES:
+            raise ValueError("Bodyless encrypted mesh status must be wrapped")
+        return outer_status
+    if len(statuses) != 1 or outer_status != 200 or not re.fullmatch(r"[0-9]{3}", statuses[0]):
+        raise ValueError("Invalid encrypted mesh status")
+    code = int(statuses[0])
+    if code not in BODYLESS_STATUSES:
+        raise ValueError("Invalid encrypted mesh status")
+    return code
+
+
 def inner_headers(headers):
     """Restore plaintext framing and retain raw duplicate application headers for downstream checks."""
     types = headers.get_all(INNER_TYPE, [])
@@ -200,8 +222,9 @@ def inner_headers(headers):
             or len(lengths) > 1 or lengths and not re.fullmatch(r"[0-9]{1,20}", lengths[0])):
         raise ValueError("Invalid encrypted mesh headers")
     inner = HTTPMessage()
+    skip = ("content-type", "content-length", INNER_TYPE.lower(), INNER_LENGTH.lower(), INNER_STATUS.lower())
     for key, value in headers.items():
-        if key.lower() not in ("content-type", "content-length", INNER_TYPE.lower(), INNER_LENGTH.lower()):
+        if key.lower() not in skip:
             inner[key] = value
     inner["Content-Type"] = types[0]
     if lengths:
@@ -212,10 +235,10 @@ def inner_headers(headers):
 class Response:
     """Present authenticated plaintext to existing bounded, line and readinto consumers."""
 
-    def __init__(self, response, cipher):
+    def __init__(self, response, cipher, *, status=None):
         headers = response.headers
         self.headers = inner_headers(headers)
-        self.status = response.status
+        self.status = response.status if status is None else status
         self.length = int(self.headers["Content-Length"]) if "Content-Length" in self.headers else None
         if response.chunked:
             if (headers.get_all("Transfer-Encoding") != ["chunked"] or "Content-Length" in headers
@@ -224,6 +247,8 @@ class Response:
         elif (self.headers.get_content_type() == "text/event-stream" or response.length is None
               or headers.get_all("Content-Length") != [str(response.length)] or "Transfer-Encoding" in headers):
             raise ValueError("Invalid encrypted response length")
+        if self.status in BODYLESS_STATUSES and self.length != 0:
+            raise ValueError("Invalid bodyless encrypted response")
         # Authenticate the status before callers act on it (including 409 and empty 416).
         self._reader = cipher.reader(response, wire_length=response.length, length=self.length, prime=True)
 

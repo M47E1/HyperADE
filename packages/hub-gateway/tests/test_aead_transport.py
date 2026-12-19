@@ -9,10 +9,12 @@ from contextlib import ExitStack, closing, nullcontext
 from dataclasses import asdict
 from http.client import HTTPConnection
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hyperade_adapter_base import AdapterError, AgentEvent, utc_now
 from hyperade_drop import HEADER_OFFSET, HEADER_SESSION
+from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.remote import PREFIX, CursorReset, RemoteNode
 from hyperade_mesh_auth import (
     ClientHandshake,
@@ -49,11 +51,15 @@ class RecordingHandler(_Handler):
             # Simulate stripping the encrypted envelope, including forged auth failures.
             self._reply_session = None
             status, headers, data = self.server.plaintext, JSON | {"X-HyperADE-Auth-Failed": "1"}, b'{"ok":true}'
+        elif self._reply_session and self.server.override_status is not None:
+            status, headers, data = self.server.override_status, {}, b""
         return super()._send(status, headers, data)
 
     def send_header(self, key, value):
+        if key == aead.INNER_STATUS and self.server.tamper_inner_status is not None:
+            value = self.server.tamper_inner_status
         if key in ("Content-Type", "Content-Length", "Content-Range", "Content-Disposition",
-                   "Transfer-Encoding", aead.INNER_TYPE, aead.INNER_LENGTH):
+                   "Transfer-Encoding", aead.INNER_TYPE, aead.INNER_LENGTH, aead.INNER_STATUS):
             self.server.sent.append((self.path, key, value))
         return super().send_header(key, value)
 
@@ -80,7 +86,7 @@ class TransportFixture(unittest.TestCase):
         server = NodeServer(self.app, port=0)
         server.RequestHandlerClass = RecordingHandler
         server.seen, server.sent = [], []
-        server.reject_v2 = server.plaintext = None
+        server.reject_v2 = server.plaintext = server.override_status = server.tamper_inner_status = None
         self.server = self.stack.enter_context(running(server))
         self.peer = {"id": "desk", "name": "Desk", "public_key": self.app.public_key, "adapters": [],
                      "tailscale_ip": "127.0.0.1", "port": server.server_port}
@@ -233,6 +239,29 @@ class EncryptedTests(TransportFixture):
             with self.subTest(status=status), self.assertRaises(ValueError):
                 self.post(client, path, {"challenge_id": "00" * 16})
             self.assertEqual(self.paths().count(path), index)
+        gw = SimpleNamespace(remote={"desk": client})
+        self.server.plaintext = 401
+        before = self.paths().count(path)
+        self.assertFalse(Gateway._confirm_remote_pair(gw, "desk", "00" * 16))
+        self.assertEqual(self.paths().count(path), before + 1)
+
+    def test_bodyless_statuses_wrap_authenticated_final_and_reject_tamper(self):
+        client = self.client()
+        client.refresh_adapters()
+        for code in (204, 205, 304):
+            self.server.sent.clear()
+            self.server.override_status = code
+            with self.subTest(code=code), client._signed("GET", STATUS, {}, None) as response:
+                self.assertEqual((response.status, response.read()), (code, b""))
+                self.assertNotIn(aead.INNER_STATUS, {k for k, _ in response.getheaders()})
+                self.assertIn((STATUS, "Content-Length", "21"), self.server.sent)
+                self.assertIn((STATUS, aead.INNER_STATUS, str(code)), self.server.sent)
+        self.server.override_status = 204
+        for forged in ("304", "200", "999", "0204"):
+            self.server.tamper_inner_status = forged
+            with self.subTest(forged=forged), self.assertRaises(ValueError):
+                with client._signed("GET", STATUS, {}, None):
+                    pass
 
     def test_sse_split_event_concurrent_streams_and_revocation_eof(self):
         client = self.client(transport="lan")

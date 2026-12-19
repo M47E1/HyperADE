@@ -1481,7 +1481,9 @@ class Gateway(SetupOnboarding):
                 status, _, body = client.request("POST", PREFIX + "/pair/confirm", {"Content-Type": JSON},
                                                  encode_json({"challenge_id": challenge_id}))
                 return status == 200 and decode_json(body) == {"confirmed": True}
-            except (OSError, http.client.HTTPException, ValueError, AdapterError):
+            except (ValueError, AdapterError):
+                return False
+            except (OSError, http.client.HTTPException):
                 pass
         return False
 

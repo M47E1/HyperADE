@@ -103,10 +103,11 @@ class _Handler(BaseHTTPRequestHandler):
             with data.stack if download else nullcontext():
                 length = data.length if download else len(data)
                 block_size = BUFFER_SIZE if download else aead.MAX_PLAINTEXT
-                headers = aead.outer_headers(headers, length, block_size=block_size)
+                wire_status = 200 if status in aead.BODYLESS_STATUSES else status
+                headers = aead.outer_headers(headers, length, block_size=block_size, status=status)
                 cipher = self._reply_session.frames(self.command, self.path, self._stream_id, status=status)
                 self._sending = True
-                self.send_response(status)
+                self.send_response(wire_status)
                 for name, value in headers.items():
                     self.send_header(name, value)
                 self.end_headers()
