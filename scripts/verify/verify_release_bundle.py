@@ -65,7 +65,8 @@ foreach ($file in ([Console]::In.ReadToEnd() | ConvertFrom-Json)) {
     if ($subject -match '^CN=\.NET( DAC)?, O=Microsoft Corporation,') {
         if ($info.ProductVersion -notmatch '^8[.,]0[.,]') { continue }
     } elseif ($subject -notmatch '^CN=Microsoft (Corporation|Windows Software Compatibility Publisher), O=Microsoft Corporation,' -or
-              $name -notin 'Microsoft.DiaSymReader.Native.amd64','msquic','vcruntime140_cor3') {
+              $name -notin 'Microsoft.DiaSymReader.Native.amd64','msquic','vcruntime140_cor3',
+                           'Microsoft.Web.WebView2.Core','Microsoft.Web.WebView2.WinForms','Microsoft.Web.WebView2.Wpf') {
         continue
     }
     if ($name -match '^(PenImc|wpfgfx|PresentationNative|vcruntime140)_cor3$') { $name = $Matches[1] }
@@ -267,6 +268,15 @@ def runtime_declarations(root):
                 elif "/" in asset:
                     continue  # Runtime files are at the app root, never inside project subtrees.
                 declared[asset] = metadata.get("fileVersion")
+    for key, pkg in deps["targets"][target].items():
+        name, sep, version = key.partition("/")
+        if not sep or name not in {"Microsoft.Web.WebView2.Core", "Microsoft.Web.WebView2.WinForms",
+                                   "Microsoft.Web.WebView2.Wpf"} or not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+            continue
+        asset = f"{name}.dll"
+        metadata = pkg.get("runtime", {}).get(asset)
+        if isinstance(metadata, dict) and metadata.get("fileVersion"):
+            declared[asset] = metadata["fileVersion"]
     return declared
 
 
@@ -294,7 +304,7 @@ def runtime_assets(root, binaries):
 API_FRAGMENT = re.compile(r"(?i)(?<=\w)tab[l]et|tab[l]et(?=\w)")
 UPSTREAM_SOURCE = re.compile(
     r"(?i)(?:d:\\a\\_work\\\d+\\s\\(?:artifacts\\(?:bin|obj)|src\\(?:coreclr|Microsoft\.DotNet\.Wpf|vctools)"
-    r"|binaries\\amd64ret)|c:\\__w\\\d+\\s\\msquic\\(?:src|artifacts))\\[^:]+\.(?:pdb|c|cpp|h|hxx)")
+    r"|third_party\\edge_webview2\\win\\[^:]+|binaries\\amd64ret)|c:\\__w\\\d+\\s\\msquic\\(?:src|artifacts))\\[^:]+\.(?:pdb|c|cpp|h|hxx)")
 CREDENTIAL = re.compile(
     r"(?i)\b(?:sk-[\w-]{12,}|gh[pousr]_\w{16,}|github_pat_\w+|AKIA[A-Z0-9]{16}|bearer\s+[\w.-]{12,})"
     r"|://[^:/\s@]+:[^/\s@]+@|\b(?:password|api[_-]?key|(?:access[_-]?)?token|secret)\s*[:=]\s*[\w.-]{8,}")
@@ -385,9 +395,10 @@ def extract(archive, problems=None, *, module: dict | None = None):
         total = 0
         zipped = archive.suffix.lower() in {".zip", ".pyz"}
         full = edition == "full"
+        win_auth = edition in {"lite", "full"} and os.name == "nt"
         embedded = {}
         binaries = []
-        if full:
+        if full or win_auth:
             app = dest / folder
         stream = module_stream(archive, module) if module is not None else None
         with (zipfile.ZipFile(archive) if zipped else tarfile.open(archive, "r:gz", fileobj=stream)) as src:
@@ -418,7 +429,7 @@ def extract(archive, problems=None, *, module: dict | None = None):
                 require(path.stat().st_size == size, f"unexpected extracted size: {rel}")
                 if full and path.parent == app / "python":
                     embedded[Path(*rel.parts[1:]).as_posix()] = sha(path)
-                elif full and path.is_relative_to(app) and path.suffix.lower() in {".dll", ".exe"}:
+                elif (full or win_auth) and path.is_relative_to(app) and path.suffix.lower() in {".dll", ".exe"}:
                     binaries.append(path)  # Wait for the complete graph, independent of ZIP order.
                 else:
                     scan(path, problems, f"{archive.name}/{rel.as_posix()}")
@@ -426,6 +437,7 @@ def extract(archive, problems=None, *, module: dict | None = None):
             rows = "".join(f"{key}\0{digest}\n" for key, digest in sorted(embedded.items()))
             require(hashlib.sha256(rows.encode()).hexdigest() == EMBED_TREE_SHA256,
                     "not the official embedded Python 3.12.10 distribution")
+        if full or win_auth:
             verified = runtime_assets(app, binaries)
             for path in binaries:
                 scan(path, runtime=path in verified)
@@ -452,7 +464,7 @@ def run(cmd, cwd, env, timeout=120, *, stdin_data=None):
     if result.returncode:
         if "scripts/package-win.ps1" in cmd:
             # PowerShell appends error metadata after the actual throw. Keep its measured byte count.
-            size = re.search(r"Uncompressed Lite package must be smaller than 4 MiB:\s+(\d+)\s+bytes\.",
+            size = re.search(r"Uncompressed Lite package must be smaller than \d+ MiB:\s+(\d+)\s+bytes\.",
                              result.stderr + "\n" + result.stdout)
             if size:
                 raise WindowsLiteTooLarge(size, "-Commercial" in cmd)
