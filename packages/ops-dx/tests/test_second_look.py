@@ -270,7 +270,7 @@ class SecondLookUnitTests(unittest.TestCase):
                     focus='inspect --config="/clientX dir/a" --verbose')
         status, _, raw = run_second_look(hub, "local", "codex", "source", json.dumps(args).encode())
         self.assertEqual(status, 201)
-        prompt = json.loads(hub.task_request.call_args.args[5])["prompt"]
+        prompt = json.loads(hub.task_request.call_args.args[4])["prompt"]
         self.assertIn("cc -I<path> --check /api/users/42", prompt)
         self.assertIn('inspect --config="<path>" --verbose', prompt)
         self.assertNotRegex(str((prompt, raw)), "clientX|headers")
