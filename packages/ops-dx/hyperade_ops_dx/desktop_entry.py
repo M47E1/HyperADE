@@ -96,9 +96,10 @@ def _entries(launcher, service, port=None):
         if service:
             config = _absolute(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
             unit = render(config / "systemd/user/hyperade-hub.service", _unit_arg)
-            # Derive old bytes from our template, never normalize a user's unit.
-            legacy = b"".join(line for line in unit.data.splitlines(keepends=True)
-                              if not line.startswith((b"WorkingDirectory=", b"Environment=PATH=", b'Environment="PATH=')))
+            # Derive v1.0.0 bytes from our template, never normalize a user's unit.
+            added = (b'Environment="PATH=', b"# Keep CWD-based adapters out of HOME and the Hub's private state.",
+                     b"StateDirectory=", b"StateDirectoryMode=", b"WorkingDirectory=")
+            legacy = b"".join(line for line in unit.data.splitlines(keepends=True) if not line.startswith(added))
             yield unit._replace(legacy=legacy)
 
 

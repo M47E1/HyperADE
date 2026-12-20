@@ -206,15 +206,22 @@ class DesktopTests(IsolatedHome):
         self.invoke("darwin", "remove", status=2)
         self.assertEqual(self.command.read_bytes(), b"unrelated")
 
+    def legacy_linux_unit(self):
+        # v1.0.0:packaging/linux/hyperade-hub.service, independent of the current template.
+        template = (b"[Unit]\nDescription=HyperADE Hub\n\n[Service]\nType=simple\n"
+                    b"ExecStart={{COMMAND}} up\nRestart=on-failure\nRestartSec=5\nUMask=0077\n"
+                    b"\n[Install]\nWantedBy=default.target\n")
+        command = [sys.executable, "-I", "-S", "-B", str(self.script)]
+        return template.replace(b"{{COMMAND}}", " ".join(map(desktop._unit_arg, command)).encode())
+
     def test_exact_legacy_services_upgrade_without_enabling_or_resetting_login(self):
         with patch.object(subprocess, "run") as run:
             self.invoke("linux", "install", "--service")
             current = self.unit.read_bytes()
-            self.assertIn(b"WorkingDirectory=", current)
-            self.assertIn(b"PATH=", current)
-            old = b"".join(line for line in current.splitlines(keepends=True)
-                           if not line.startswith(b"WorkingDirectory=") and b"PATH=" not in line)
-            self.unit.write_bytes(old)
+            self.assertIn(b'Environment="PATH=', current)
+            self.assertIn(b"StateDirectory=hyperade-service\nStateDirectoryMode=0700\n"
+                          b"WorkingDirectory=%S/hyperade-service\n", current)
+            self.unit.write_bytes(self.legacy_linux_unit())
             self.invoke("linux", "install", "--service")
             self.assertEqual(self.unit.read_bytes(), current)
 
@@ -238,7 +245,7 @@ class DesktopTests(IsolatedHome):
                 if platform == "darwin":
                     edited = plistlib.dumps(dict(plistlib.loads(service.legacy), KeepAlive=True))
                 else:
-                    edited = service.legacy + b"# local choice\n"
+                    edited = self.legacy_linux_unit().replace(b"RestartSec=5", b"RestartSec=6")
                 path.write_bytes(edited)
                 for action in ("install", "remove"):
                     self.assertIn("Refusing", self.invoke(platform, action, "--service", status=2))

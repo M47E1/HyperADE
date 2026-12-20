@@ -1654,12 +1654,7 @@ class Gateway(SetupOnboarding):
         row = None
         reverse = None
         try:
-            try:
-                result = self.pair(ip, port, code, identity, **options)
-            except (AdapterError, OSError, http.client.HTTPException, ValueError) as exc:
-                code = _handshake_error(getattr(exc, "code", None))
-                status = exc.status if isinstance(exc, AdapterError) else 400 if isinstance(exc, ValueError) else 502
-                return reply({"error": code, **_handshake_fields(aead.is_available(), error=code)}, status)
+            result = self.pair(ip, port, code, identity, **options)
             peer = {k: v for k, v in result.items() if k not in ("mutual", "reverse_peer", "confirmation_id")}
             if "mutual_node" in options and result.get("mutual") is True:
                 reverse = validate_reverse_peer(result.get("reverse_peer"), ip, identity, options["mutual_node"], peer)
@@ -1697,7 +1692,6 @@ class Gateway(SetupOnboarding):
                     if saved_host:
                         self._save_setup(host_node=previous_host)
                     raise
-                client = self.remote.get(row["id"])
             if reverse:
                 self._mesh_changed()
             response = {"paired": True, "peer": peer, "transport": transport}
@@ -1705,11 +1699,6 @@ class Gateway(SetupOnboarding):
             if reverse and confirmation:
                 # Do not notify the receiving side until our trust and registry writes succeed.
                 response["host_confirmed"] = self._confirm_remote_pair(row["id"], confirmation)
-            error = getattr(client, "_hub_handshake_error", None)
-            if response.get("host_confirmed") is False and not error:
-                error = "handshake_failed"
-            response.update(_handshake_fields(aead.is_available(), transport=transport,
-                                              online=getattr(client, "connected", False), error=error))
             if "mutual" in request:
                 response["mutual"] = reverse is not None
             return reply(response, 201)
@@ -2550,6 +2539,9 @@ class Gateway(SetupOnboarding):
 
     @contextmanager
     def _hold_instance(self):
+        if getattr(self, "_mode_cv", None) is None:
+            yield
+            return
         # close() may time out waiting for the lifecycle locks even while StateStore
         # is still constructing (and hence not yet visible in self.store).
         with self._mode_cv:

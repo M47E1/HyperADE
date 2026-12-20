@@ -36,7 +36,7 @@ class _EntryScripts(HTMLParser):
 
 
 def _entry_scripts(data):
-    if len(data) > 8 << 20 or not data.strip():
+    if len(data) > 8 << 20:
         raise ValueError("Invalid index.html")
     parser = _EntryScripts()
     parser.feed(data.decode("utf-8"))

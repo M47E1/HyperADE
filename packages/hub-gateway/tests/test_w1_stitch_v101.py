@@ -4,6 +4,7 @@ import io
 import json
 import os
 import secrets
+import sys
 import unittest
 from contextlib import ExitStack, redirect_stderr
 from functools import partial
@@ -12,6 +13,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+sys.path.append(str(Path(__file__).resolve().parents[2] / "mcp-server"))
 
 from hyperade_adapter_base import AdapterError
 from hyperade_hub_gateway import inbox_service
@@ -61,6 +64,7 @@ class RoomMcpTests(LiveHub):
         self.assertEqual(status, 200)
         room = view["room"]
         self.turn = _Turn(room, seat, "root", "review", True, node=Mock(spec=EmbeddedNode))
+        self.turn.node.request = Mock()
         self.addCleanup(runner._revoke, self.turn)
         launch = runner._issue(self.turn)
         self.argv = list(launch.mcp_args())
@@ -250,9 +254,7 @@ class MeshTests(LiveHub):
         with patch.object(hub, "_save_registry", persist):
             status, result = self.pair()
             self.assertEqual(status, 201)
-            self.assertEqual(result["peer"], self.peer)
-            self.assertEqual(result["handshake_status"], "saved")
-            self.assertIsNone(result["handshake_error"])
+            self.assertEqual(result, {"paired": True, "peer": self.peer, "transport": "tailscale"})
             first = hub._node_generation("peer")
             self.assertTrue(first)
             with patch.object(hub.remote["peer"], "revoke", return_value=True):
@@ -332,17 +334,24 @@ class MeshTests(LiveHub):
             self.assertIs(self.hub.discover_nodes()["crypto_available"], False)
             self.assertEqual(self.pair()[0], 201)
             node = self.hub.remote["peer"]
-            self.assertEqual(snapshot()["handshake_status"], "saved")
+            saved = snapshot()
+            self.assertIs(saved["crypto_available"], False)
+            self.assertEqual(saved["handshake_status"], "saved")
+            self.assertIsNone(saved["handshake_error"])
 
-            def rejected(_since):
+            def rejected(code, _since):
                 node.stopped.set()
-                raise AdapterError(502, "encryption_required", "private address")
+                raise AdapterError(502, code, "private address")
 
-            self.hub._pump("peer", rejected, node)
-            failed = snapshot()
-            self.assertEqual((failed["handshake_status"], failed["handshake_error"]), ("failed", "encryption_required"))
-            self.assertNotIn("private address", json.dumps(failed))
-            node.stopped.clear()
+            for code in ("optional_crypto_required", "encryption_required", "internal_secret"):
+                with self.subTest(code=code):
+                    self.hub._pump("peer", partial(rejected, code), node)
+                    node.stopped.clear()
+                    failed = snapshot()
+                    expected = code if code != "internal_secret" else "handshake_failed"
+                    self.assertEqual((failed["handshake_status"], failed["handshake_error"]), ("failed", expected))
+                    self.assertNotIn("private address", json.dumps(failed))
+                    self.assertNotIn("internal_secret", json.dumps(failed))
             node._set_connected(True)
             online = snapshot()
             self.assertTrue(online["online"])
@@ -351,19 +360,13 @@ class MeshTests(LiveHub):
             node._set_connected(False)
             self.assertEqual(snapshot()["handshake_status"], "saved")
 
-    def test_failed_pair_only_exposes_public_codes(self):
-        for code in ("optional_crypto_required", "encryption_required", "internal_secret"):
-            with self.subTest(code=code), patch.object(aead, "is_available", return_value=True):
-                self.hub.pair.side_effect = AdapterError(502, code, "internal_secret 10.1.2.3")
-                status, data = self.pair()
-                self.assertEqual(status, 502)
-                self.assertIs(data["crypto_available"], True)
-                self.assertEqual(data["handshake_status"], "failed")
-                expected = code if code != "internal_secret" else "handshake_failed"
-                self.assertEqual((data["error"], data["handshake_error"]), (expected, expected))
-                self.assertNotIn("internal_secret", json.dumps(data))
-                self.assertNotIn("10.1.2.3", json.dumps(data))
-                self.assertFalse(self.hub._peers())
+    def test_pair_propagates_adapter_error_unchanged(self):
+        error = AdapterError(502, "encryption_required", "private address")
+        self.hub.pair.side_effect = error
+        with self.assertRaises(AdapterError) as caught:
+            self.pair()
+        self.assertIs(caught.exception, error)
+        self.assertFalse(self.hub._peers())
 
 
 class ApprovalTests(LiveHub):
