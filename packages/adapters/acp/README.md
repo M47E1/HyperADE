@@ -1,6 +1,6 @@
 # ACP v1 adapters
 
-Python 3.10+; no pip dependencies. Add this directory and the repository's `adapters/base`, `protocol`, and `drop-v2` package roots to `PYTHONPATH`.
+Python 3.10+; no pip dependencies. Add this directory and the repository's `adapters/base`, `protocol`, `drop-v2`, and `ops-dx` package roots to `PYTHONPATH`.
 
 `AcpAdapter` runs a resident ACP CLI over stdio. Built-in presets:
 

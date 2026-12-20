@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+#### Project Beacon
+
+- **Verify.** Save a local workspace check, review redacted results and send up to two repair prompts before manual intervention.
+- **Usage and handoff.** See reported token counts and duration in Commander. A quota failure offers a preselected handoff target, including after reload.
+- **Live preview.** Preview a local worktree on one of its ten slot ports and share the URL with the thread.
+- **ACP.** Gemini CLI and OpenCode guard writes in `read_only` and classify 429 and rate-limit RPC errors for handoff.
+
 ## [1.1.0] — 2026-12-21
 
 #### Project Aegis

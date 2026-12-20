@@ -33,6 +33,7 @@ _OPS_DX_RUNTIME = frozenset({
     "hyperade_ops_dx/handoff.py",
     "hyperade_ops_dx/task_handoff.py",
     "hyperade_ops_dx/export_thread.py",
+    "hyperade_ops_dx/usage_ledger.py",
 })
 
 

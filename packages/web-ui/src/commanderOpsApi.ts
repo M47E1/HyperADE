@@ -2,7 +2,54 @@ import { WORKTREE_ENV_KEYS, WORKTREE_PORT_BASE, WORKTREE_PORT_STRIDE } from '../
 import { agentPath, apiFetch, fetchApiResponse, post, segment, threadPath } from './api';
 import { t } from './i18n';
 import { readWorkspaces } from './routeApi';
-import type { AgentTarget, Checkpoint, GitDiffResponse, Workspace } from './types';
+import type { AgentTarget, Checkpoint, GitDiffResponse, ThreadUsageSummary, Workspace } from './types';
+
+export interface VerifyProfile { argv: string[]; timeout_s: number }
+export interface VerifyProfileResponse { workspace_id: string; profile: VerifyProfile | null }
+export type VerifyNextStep = 'verified_green' | 'retry_turn' | 'circuit_broken_needs_human';
+export interface VerifyRunRequest {
+  workspace_id: string; worktree_path?: string; round_idx?: number; max_rounds?: number;
+}
+export interface VerifyRunResponse {
+  exit_code: number | null; timed_out: boolean; duration_ms: number; output_tail: string;
+  next_step: VerifyNextStep; repair_prompt: string | null; round_idx: number; max_rounds: number;
+}
+
+const profiles = '/api/verify-profiles';
+export const readVerifyProfile = (workspace_id: string, signal?: AbortSignal) =>
+  apiFetch<VerifyProfileResponse>(profiles + '?' + new URLSearchParams({ workspace_id }), { signal });
+export const saveVerifyProfile = (workspace_id: string, argv: string[] | null, timeout_s?: number, signal?: AbortSignal) =>
+  apiFetch<VerifyProfileResponse>(profiles, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace_id, argv, timeout_s }), signal,
+  });
+export const runVerify = (target: AgentTarget, req: VerifyRunRequest, signal?: AbortSignal) =>
+  post<VerifyRunResponse>(agentPath(target) + '/verify', req, signal);
+
+export const verifyLocked = (roundIdx: number, result?: VerifyRunResponse) =>
+  result?.next_step === 'circuit_broken_needs_human' ||
+  (result?.next_step !== 'verified_green' && Math.max(roundIdx, result?.round_idx ?? 0) >= 2);
+
+export function parseVerifyArgv(raw: string): string[] | null {
+  const value = raw.trim();
+  if (!value.startsWith('[')) return value ? value.split(/\s+/) : [];
+  try {
+    const args: unknown = JSON.parse(value);
+    return Array.isArray(args) && args.length && args.every(arg => typeof arg === 'string' && arg.trim()) ? args : null;
+  } catch { return null; }
+}
+
+export function formatUsageCapsule(summary: ThreadUsageSummary) {
+  const count = (n: number) => n < 1000 ? n : Math.round(n / 100) / 10 + 'k';
+  const tokens = summary.has_tokens
+    ? t('cmdUsageTokens', { input: count(summary.total_input_tokens), output: count(summary.total_output_tokens) })
+    : t('cmdUsageUnavailable');
+  const ms = summary.total_duration_ms;
+  return ms > 0 ? tokens + ' · ' + (ms < 1000 ? ms + 'ms' : Math.round(ms / 100) / 10 + 's') : tokens;
+}
+
+export const isLoopbackHost = (hostname: string) => ['127.0.0.1', 'localhost', '::1', '[::1]'].includes(hostname);
+export const slotPorts = (portBase: number) => Number.isInteger(portBase) && portBase >= 1024 && portBase + 9 <= 65535
+  ? Array.from({ length: 10 }, (_, i) => portBase + i) : [];
 
 export type Worktree = {
   task_id: string; branch: string; head?: string | null; dirty?: boolean | null; dirty_count?: number | null;

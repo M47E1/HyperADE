@@ -19,8 +19,8 @@ ADAPTER_FIXTURES = ("adapters/base/tests",)
 SUITES = {
     "protocol": (), "loopback-auth": (), "mesh-auth": (), "drop-v2": (),
     "artifact-sandbox": (), "adapters/base": (),
-    "adapters/acp": ("adapters/base", "protocol", "drop-v2", *ADAPTER_FIXTURES),
-    "adapters/agy-acp": ("adapters/base", "adapters/acp", "protocol", "drop-v2"),
+    "adapters/acp": ("adapters/base", "protocol", "drop-v2", "ops-dx", *ADAPTER_FIXTURES),
+    "adapters/agy-acp": ("adapters/base", "adapters/acp", "protocol", "drop-v2", "ops-dx"),
     "adapters/claude-code": ("adapters/base",),
     "adapters/codex": ("adapters/base",),
     "adapters/dsh": ("adapters/base", "drop-v2", "protocol", *ADAPTER_FIXTURES),

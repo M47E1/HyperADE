@@ -76,6 +76,7 @@ export interface HandoffApplyResponse {
 }
 
 export interface HandoffSource {
+  preferredAdapterId?: string;
   paneId: string;
   nodeId: string;
   adapterId: string;

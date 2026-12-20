@@ -23,6 +23,7 @@ from .permissions import always_ask, permission_action
 from .transport import UNCERTAIN, AcpClient
 
 UPDATES = {"agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"}
+_READ_ONLY_GATED = frozenset({"gemini-cli", "opencode"})
 _MODES = {
     "claude-acp": {"read_only": "plan", "workspace_auto": "acceptEdits", "full_access": "bypassPermissions"},
     "agy-acp": {p: p for p in EXECUTION_POLICIES if p != "default"},
@@ -156,6 +157,8 @@ class AcpAdapter:
         self.policy_support = (dict.fromkeys(EXECUTION_POLICIES, "enforced") if self.id in _MODES else
                                dict(default="enforced", read_only="prompt_only", workspace_auto="prompt_only",
                                     full_access="unsupported"))
+        if self.id in _READ_ONLY_GATED:
+            self.policy_support["read_only"] = "enforced"
         if skip_permissions:
             self.policy_support["read_only"] = "prompt_only"
         self.permissions = {}
@@ -324,11 +327,12 @@ class AcpAdapter:
             raise AdapterError(400, "invalid_request", "Unknown or different workspace")
         policy = req.execution_policy
         mode = _MODES.get(self.id, {}).get(policy)
-        conn = self.client.connection(policy=policy if mode else "default", extra_env=req.worktree_env)
+        isolated = mode is not None or policy == "read_only"
+        conn = self.client.connection(policy=policy if isolated else "default", extra_env=req.worktree_env)
         conn.worktree_root = Path(roots[workspace]) if req.worktree_env else None
         prompt, items = prompt_images(req.prompt, req.attachments, allow_images=conn.image,
                                       native_types=("image", "audio", "resource", "resource_link"))
-        if self.policy_support[policy] == "prompt_only":
+        if self.policy_support[policy] == "prompt_only" or (policy == "read_only" and mode is None):
             instruction = ("Read only. Do not write files or run mutating commands." if policy == "read_only"
                            else "Edit only inside this worktree. Ask before destructive or external actions.")
             prompt = instruction + "\n\n" + prompt

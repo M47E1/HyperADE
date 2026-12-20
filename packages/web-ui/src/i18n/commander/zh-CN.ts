@@ -1,4 +1,12 @@
 export default {
+  "cmdVerify": "校验",
+  "cmdVerifyGreen": "已通过",
+  "cmdVerifyHuman": "需人工介入",
+  "cmdPreview": "预览",
+  "cmdUsageTokens": "{input}/{output} 词元",
+  "cmdUsageUnavailable": "词元 N/A",
+  "cmdQuotaLimit": "智能体已触发限流或额度已用尽。",
+  "cmdQuotaHandoff": "交接 → {label}",
   "policyTitle": "执行策略",
   "policyDefault": "默认",
   "policyRead": "只读",

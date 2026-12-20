@@ -39,6 +39,7 @@ from hyperade_ops_dx.handoff import plan_cross_node_handoff
 from hyperade_ops_dx.launcher import web_cache_error
 from hyperade_ops_dx.second_look import run_second_look
 from hyperade_ops_dx.task_handoff import project_handoff_provenance
+from hyperade_ops_dx.usage_ledger import classify_quota_failure, summarize_thread_usage
 from hyperade_protocol import (
     ADAPTER_IDS,
     DEFAULT_ALLOWED_CIDRS,
@@ -417,6 +418,7 @@ class Gateway(SetupOnboarding):
         if self.web_error:
             logger.warning("Web UI unavailable: %s", self.web_error)
         self.closed, self.lock, self.pair_lock = Event(), RLock(), RLock()
+        self._verify_lock = Lock()
         self._decision_handlers, self._decision_handlers_lock = {}, Lock()
         self._reconciler = None
         self._search_version = 0
@@ -1164,6 +1166,21 @@ class Gateway(SetupOnboarding):
                 rows = search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)
                 return {"results": [r for r in rows if not hidden(r)]}
 
+    def _thread_failure(self, node_id, adapter, thread, generation, data):
+        if self.store is None:
+            return data.get("error_code"), data.get("error") or data.get("last_error")
+        if not self.demo_mode and generation is not None and not self.closed.is_set():
+            with self.store.transaction() as db:
+                row = db.execute("""SELECT type, payload_json FROM events
+                                    WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=?
+                                      AND type IN ('turn.completed','turn.failed','turn.stopped')
+                                    ORDER BY seq DESC LIMIT 1""", (node_id, adapter, thread, generation)).fetchone()
+            if row and row[0] == "turn.failed":
+                payload = decode_json(row[1], max_bytes=JSON_LIMIT).get("payload")
+                if isinstance(payload, dict):
+                    return payload.get("code"), payload.get("message") or payload.get("error")
+        return None, None
+
     def read_agent(self, node_id, node, target):
         """Read a thread, thread page or workspace list through the authorized Node route."""
         adapter, resource, *rest = target.partition("?")[0].removeprefix(PREFIX + "/agents/").split("/")
@@ -1182,12 +1199,16 @@ class Gateway(SetupOnboarding):
         except ValueError:
             return result, None
         result, data = inbox_service.sanitize_thread_detail(result, data)
-        if rest and not search.valid_detail(data):
-            return result, None
+        if rest:
+            if not search.valid_detail(data):
+                return result, None
+            thread = unquote(rest[0])
+        project_usage = bool(rest) and isinstance(data.get("messages"), list)
         with self.lock:
+            if project_usage:
+                failure = self._thread_failure(node_id, adapter, thread, generation, data)
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
-                    thread = unquote(rest[0])
                     detail = {"id": thread, **data}
                     if self.store is not None and generation is not None and self._node_generation(node_id) == generation:
                         inbox_service.sync_thread_detail(self, (node_id, adapter, thread), generation, detail, read_started)
@@ -1198,6 +1219,22 @@ class Gateway(SetupOnboarding):
                     if node_id not in self._unowned_search_ids and search.valid_rows(rows):
                         project = search.index_list if resource == "threads" else search.index_workspaces
                         search.update(self.store, project, node_id, adapter, rows, version)
+        if project_usage:
+            # EmbeddedNode.adapters exposes the local health snapshot without a remote probe.
+            catalog = getattr(node, "adapters", None)
+            online = []
+            if isinstance(catalog, dict):
+                for aid, meta in catalog.items():
+                    if not isinstance(meta, dict) and callable(getattr(meta, "health", None)):
+                        meta = meta.health()
+                    if isinstance(meta, dict) and meta.get("online") is True:
+                        online.append(aid)
+            hint = classify_quota_failure(*failure, current_adapter=adapter, available_adapters=online)
+            data["usage_summary"] = summarize_thread_usage(data["messages"]).to_dict()
+            data["quota_hint"] = dict(hint.to_dict(), suggested_adapters=list(hint.suggested_adapters))
+            raw = encode_json(data)
+            headers = {k: v for k, v in result[1].items() if k.lower() != "content-length"}
+            result = result[0], {**headers, "Content-Length": str(len(raw))}, raw
         return result, data
 
     @staticmethod

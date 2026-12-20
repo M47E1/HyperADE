@@ -1,4 +1,12 @@
 export default {
+  "cmdVerify": "Verify",
+  "cmdVerifyGreen": "VERIFIED",
+  "cmdVerifyHuman": "NEEDS HUMAN",
+  "cmdPreview": "Preview",
+  "cmdUsageTokens": "{input}/{output} tok",
+  "cmdUsageUnavailable": "Tokens N/A",
+  "cmdQuotaLimit": "Agent rate limit or quota reached.",
+  "cmdQuotaHandoff": "Handoff → {label}",
   "policyTitle": "Execution policy",
   "policyDefault": "Default",
   "policyRead": "Read only",

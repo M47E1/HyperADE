@@ -132,7 +132,15 @@ class StateRoutes(unittest.TestCase):
 
         node = Mock(side_effect=delayed)
         with self.hub(node) as hub:
-            self.assertEqual(request(self.port, "GET", path)[2], older[2])
+            self.assertEqual(json.loads(request(self.port, "GET", path)[2]), {
+                **json.loads(older[2]),
+                "usage_summary": {
+                    "turns_with_metrics": 0, "has_tokens": False, "total_input_tokens": 0,
+                    "total_output_tokens": 0, "total_duration_ms": 0.0, "total_files_changed": 0,
+                    "last_model": None, "last_effort": None,
+                },
+                "quota_hint": {"is_quota_error": False, "suggested_adapters": [], "reason": None},
+            })
             self.assertFalse(self.search("stale"))
             self.assertTrue(self.search("newest"))
             for raw in (b"not json", b'{"messages":[],"text":"' + b"x" * (4 << 20) + b'"}'):

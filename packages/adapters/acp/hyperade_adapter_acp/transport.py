@@ -13,6 +13,7 @@ from hyperade_adapter_base import AdapterError, strict_json_loads
 from hyperade_adapter_base.discovery import launch_executable
 from hyperade_adapter_base.probe import acquire_probe_lock, check_probe_cancelled, login_required, wait_probe
 from hyperade_adapter_base.process import close_process_tree, start_process_group, terminate_process, windows_command
+from hyperade_ops_dx.usage_ledger import classify_quota_failure
 
 MAX_LINE = 4 << 20
 UNCERTAIN = {"disconnected", "protocol_error", "timed_out"}
@@ -191,7 +192,13 @@ def _rpc_error(error):
     message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
     if code in (-32601, "unsupported"):
         return AdapterError(400, "unsupported", message)
-    lower = (message + " " + str(error.get("data", ""))).lower().replace("_", " ")
+    data = error.get("data", "")
+    fields = data if isinstance(data, dict) else {}
+    if (classify_quota_failure(code, message).is_quota_error
+            or classify_quota_failure(fields.get("code"), str(data)).is_quota_error
+            or any(fields.get(k) in (429, "429") for k in ("status", "statusCode", "status_code"))):
+        return AdapterError(429, "rate_limited", message)
+    lower = (message + " " + str(data)).lower().replace("_", " ")
     if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):
         return AdapterError(503, "auth_required", message)
     if code == 504 or any(s in lower for s in ("timed out", "timeout", "deadline exceeded")):

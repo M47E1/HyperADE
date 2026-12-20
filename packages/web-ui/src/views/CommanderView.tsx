@@ -2,7 +2,8 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post, segment } from '../api';
-import { createWorktree, readCheckpointDiff, type CreatedTree, type GitAction, type SecondLookResponse } from '../commanderOpsApi';
+import { createWorktree, formatUsageCapsule, isLoopbackHost, readCheckpointDiff, slotPorts, verifyLocked, worktreePort,
+  type CreatedTree, type GitAction, type SecondLookResponse, type VerifyRunResponse } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
 import type * as ExtensionsApi from '../extensionsApi';
@@ -40,6 +41,8 @@ import UsageBadge from './UsageBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
+const VerifyModal = lazy(() => withScope('modals', import('./VerifyModal')));
+const LivePreviewDrawer = lazy(() => withScope('modals', import('./LivePreviewDrawer')));
 const WorktreeHygieneDrawer = lazy(() => withScope('modals', import('./WorktreeHygieneDrawer')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
@@ -1421,6 +1424,36 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const canOpenMade = localDesktop && !demo && !switching && tab === 'commander' && node.id === mesh.self?.id
     && node.transport === 'loopback' && !unavailable && !!thread;
   useEffect(() => { setMadeScope(''); }, [scope, canOpenMade]);
+  const [verify, setVerify] = useState<{ scope: string; roundIdx: number; result?: VerifyRunResponse }>();
+  const [verifyOpen, setVerifyOpen] = useState('');
+  const [previewOpen, setPreviewOpen] = useState('');
+  useEffect(() => {
+    setVerify(undefined);
+    setVerifyOpen('');
+    setPreviewOpen('');
+  }, [diffScope]);
+  const { roundIdx, result } = verify?.scope === diffScope ? verify : { roundIdx: 0, result: undefined };
+  const canVerify = !demo && canFullAccess && !!activeWorkspaceId;
+  const previewPortBase = tree ? worktreePort(tree) : undefined;
+  const canPreview = !demo && localDesktop && !switching && tab === 'commander' && node.id === mesh.self?.id
+    && node.transport === 'loopback' && previewPortBase != null && slotPorts(previewPortBase).length === 10
+    && isLoopbackHost(location.hostname);
+  const canSendToThread = !!thread && ready && !running && !switching;
+  const openHandoff = (preferredAdapterId?: string) => onOpenHandoff({
+    paneId: 'primary', nodeId: target.node, adapterId: target.adapter, threadId: thread,
+    workspaceId: activeWorkspaceId || undefined, workspaceName: activeWorkspaceName,
+    title: live.detail?.title || listedThread?.title, preferredAdapterId,
+  });
+  const quota = live.detail?.quota_hint;
+  const suggestions = !demo && thread && quota?.is_quota_error ? quota.suggested_adapters : [];
+  const quotaFallbackAdapter = suggestions.find(id => node.adapters.some(a => a.id === id && a.online)) ?? suggestions[0];
+  const threadAlert = (live.error || (!running && quotaFallbackAdapter)) && <div class="cmd-alert">
+    <span role="alert">{live.error ? (isOfflineError(live.error) ? offlineHint : live.error) : t('cmdQuotaLimit')}</span>
+    {quotaFallbackAdapter && <button type="button" class="cmd-quota-switch" disabled={!!busy}
+      onClick={() => openHandoff(quotaFallbackAdapter)}>{t('cmdQuotaHandoff', {
+        label: agentDisplay(quotaFallbackAdapter, node.adapters.find(a => a.id === quotaFallbackAdapter)?.display_name),
+      })}</button>}
+  </div>;
   const globalSearchButton = <button type="button" class="war-mini-btn" style={{ display: 'inline-flex', flexShrink: 0 }}
     title={wait || t('cmdSearchShortcut')} aria-label={t('globalSearch')} aria-haspopup="dialog"
     aria-keyshortcuts="Control+Shift+F Meta+Shift+F" disabled={!!busy} onClick={() => setGlobalSearch(true)}>
@@ -1580,6 +1613,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             <h3>{live.detail?.title || listedThread?.title || (thread ? t('threadInfo') : t('newThread', { node: node.name, label }))}</h3>
             <small>{node.name} · {label}{activeWorkspaceName ? ' · ' + activeWorkspaceName : ''}{demo ? t('simulated') : ''}</small>
           </div>
+          {thread && live.detail?.usage_summary && <span class="badge cmd-usage-pill">{formatUsageCapsule(live.detail.usage_summary)}</span>}
           {(mobile || indexCollapsed) && globalSearchButton}
           {isSplit && focusedPaneId === 'primary' && <span class="badge">{t('splitFocused')}</span>}
           {tree && !demo && <WorktreeBadge key={scope + tree.task_id} target={target} tree={tree}
@@ -1603,6 +1637,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
           {canOpenMade && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
+          {canVerify && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
+            onClick={() => setVerifyOpen(diffScope)}>{t('cmdVerify')}
+            {result?.next_step === 'verified_green' ? <span class="badge good">{t('cmdVerifyGreen')}</span>
+              : result && verifyLocked(roundIdx, result) && <span class="badge danger">{t('cmdVerifyHuman')}</span>}
+          </button>}
+          {canPreview && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
+            onClick={() => setPreviewOpen(diffScope)}>{t('cmdPreview')}</button>}
           {repo?.git && !demo && activeWorkspaceId && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             disabled={blocked} onClick={() => setHygiene(diffScope)}>{t('treeHygiene')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
@@ -1618,15 +1659,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             </svg>
           </button>}
           {thread && !demo && <button type="button" class="war-mini-btn cmd-handoff-btn" disabled={blocked}
-            title={blockHint || t('handoffTitle')} onClick={() => onOpenHandoff({
-              paneId: 'primary',
-              nodeId: target.node,
-              adapterId: target.adapter,
-              threadId: thread,
-              workspaceId: activeWorkspaceId || undefined,
-              workspaceName: activeWorkspaceName,
-              title: live.detail?.title || listedThread?.title,
-            })}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
+            title={blockHint || t('handoffTitle')} onClick={() => openHandoff()}><ArrowLeftRight size={13}/>{t('handoffOpen')}</button>}
           {!mobile && !demo && <button type="button" class="war-mini-btn cmd-fanout-btn" disabled={Boolean(busy)}
             title={wait || t('fanoutTitle')} onClick={() => onOpenFanout({ workspaceId: activeWorkspaceId, workspaceName: activeWorkspaceName })}><Route size={13}/>{t('fanoutOpen')}</button>}
           {canCompare && <button type="button" class="war-mini-btn"
@@ -1689,7 +1722,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             confirm={target.adapter === 'pi-rpc'} answer={decision => {
               if (!blocked && isCurrent()) void act('approval', () => submitApproval(target, thread, epoch, approval, decision));
             }}/>)}
-          {live.error && <div class="cmd-alert"><span role="alert">{isOfflineError(live.error) ? offlineHint : live.error}</span></div>}
+          {threadAlert}
         </div>
         <div class="cmd-dock">
           {exportFile && <div class="cmd-alert" role="status">{t('cmdExportReady', { file: exportFile })}</div>}
@@ -1897,6 +1930,23 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             });
           }
         }}/>}
+      {canVerify && verifyOpen === diffScope && <Suspense fallback={null}>
+        <VerifyModal key={diffScope} target={target} workspaceId={activeWorkspaceId} roundIdx={roundIdx} result={result}
+          close={() => setVerifyOpen('')} canSendRepair={canSendToThread}
+          onResult={next => setVerify({ scope: diffScope, roundIdx, result: next })}
+          onReset={() => setVerify(undefined)}
+          onSendRepair={(repairPrompt, nextRound) => {
+            setVerifyOpen('');
+            // A delivery callback keeps the composer's draft and attachments out of this turn.
+            sendPrompt(repairPrompt, () => {
+              if (isCurrent()) setVerify({ scope: diffScope, roundIdx: nextRound });
+            });
+          }}/>
+      </Suspense>}
+      {canPreview && previewOpen === diffScope && <Suspense fallback={null}>
+        <LivePreviewDrawer key={previewPortBase} portBase={previewPortBase} close={() => setPreviewOpen('')}
+          onSendToThread={canSendToThread ? text => sendPrompt(text, () => {}) : undefined}/>
+      </Suspense>}
       {hygiene === diffScope && !demo && <Suspense fallback={null}>
         <WorktreeHygieneDrawer target={target} workspaceId={activeWorkspaceId} localSetup={localSetup} demo={demo}
           disabled={gitDisabled} busy={busy === 'git'} run={runGit}

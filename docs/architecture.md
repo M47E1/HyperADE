@@ -112,6 +112,12 @@ SQLite v16 adds policy fields to tasks and room seats and a `worktree_slots` tab
 
 `GET /worktrees?workspace_id=…` includes nullable `slot_id` and `port_base` plus `linked_dirs`. Prune takes `workspace_id` and optional `target_ref` (default `HEAD`; the drawer sends the primary commit). It removes only clean, unlocked, merged managed checkouts. The Hub rejects batches containing a Room reservation. Inspect `target_ref`, `pruned` and `skipped`: `branch_not_deleted` means the checkout was removed but the branch remains.
 
+### Project Beacon
+
+- **BEACON-1 · Verify.** T3 loopback owner only: `GET /api/verify-profiles?workspace_id=…` reads a profile; `PUT /api/verify-profiles` saves argv and timeout (120 s default, 1–600 s), or deletes it with null or empty argv. Profiles live in private `<data_dir>/verify-profiles.json`, not the checkout. `POST /api/nodes/{node}/agents/{adapter}/verify` runs the saved command and returns a redacted output tail. Start at round 0; each user-confirmed repair sends one prompt to the current thread. After two repairs a failing check requires human intervention and an explicit counter reset.
+- **BEACON-2 · Usage and handoff.** Thread detail can include `usage_summary` (reported metrics only; absent token counts show N/A) and `quota_hint`. On quota failure Commander prefers the first online suggestion and opens the existing handoff review without applying it.
+- **BEACON-3 · Live preview.** On a local loopback desktop, the browser loads a sandboxed iframe directly from `http://127.0.0.1` on a managed worktree port (`port_base` through `port_base + 9`). No Hub proxy or new route. Sending the preview shares the validated URL and optional note, not the page contents.
+
 ## Decisions, reviews and task transfer
 
 - **Decision inbox:** Claim a pending item as `resolving` in a transaction, dispatch outside that transaction, then persist the outcome. A competing response gets `409 approval_in_progress`. A forbidden decision (`403`) leaves the item `pending` with its original handler on both approval paths. Uncertain delivery goes to `needs_reconcile`, not an implicit approval or a blind retry. A filtered item can be declined or cancelled, never approved or answered, including through the external response route.

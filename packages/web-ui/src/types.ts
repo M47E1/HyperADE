@@ -221,7 +221,24 @@ export interface Approval {
   questions?: ApprovalQuestion[];
 }
 export type ApprovalDecision = 'accept' | 'decline' | 'cancel' | { optionId: string } | Record<string, { answers: string[] }>;
+export interface ThreadUsageSummary {
+  turns_with_metrics: number;
+  has_tokens: boolean;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_duration_ms: number;
+  total_files_changed: number;
+  last_model: string | null;
+  last_effort: string | null;
+}
+export interface QuotaFallbackHint {
+  is_quota_error: boolean;
+  suggested_adapters: string[];
+  reason: string | null;
+}
 export interface ThreadDetail extends Thread {
+  usage_summary?: ThreadUsageSummary;
+  quota_hint?: QuotaFallbackHint;
   messages: Message[];
   pending_approvals?: Approval[];
   artifacts?: Artifact[];

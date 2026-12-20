@@ -47,9 +47,11 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const initialNode = useMemo(() => hosts.find(h => h.id === source.nodeId) ?? hosts[0], [hosts, source.nodeId]);
   const [targetNodeId, setTargetNodeId] = useState(() => initialNode?.id ?? '');
   const selectedNode = useMemo(() => hosts.find(h => h.id === targetNodeId) ?? hosts[0], [hosts, targetNodeId]);
-  const [targetAdapterId, setTargetAdapterId] = useState(() =>
-    selectedNode ? defaultAdapterFor(selectedNode.adapters, selectedNode.id === source.nodeId ? source.adapterId : undefined) : '',
-  );
+  const preferred = (host?: typeof selectedNode) => host?.adapters.find(a => a.id === source.preferredAdapterId)?.id;
+  const initialAdapter = (host?: typeof selectedNode) => preferred(host) ??
+    (host ? defaultAdapterFor(host.adapters, host.id === source.nodeId ? source.adapterId : undefined) : '');
+  const [targetAdapterId, setTargetAdapterId] = useState(() => initialAdapter(selectedNode));
+  const pickedAdapter = useRef(false);
   const [wsState, setWsState] = useState<{ scope: string; rows: Workspace[]; ready: boolean }>(
     () => ({ scope: '', rows: [], ready: false }),
   );
@@ -110,21 +112,19 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
       if (targetAdapterId) setTargetAdapterId('');
       return;
     }
-    if (selectedNode.id !== targetNodeId) {
-      setTargetNodeId(selectedNode.id);
+    const changedNode = selectedNode.id !== targetNodeId;
+    if (changedNode) setTargetNodeId(selectedNode.id);
+    const suggestion = preferred(selectedNode);
+    if (changedNode || !selectedNode.adapters.some(a => a.id === targetAdapterId) ||
+        (!pickedAdapter.current && suggestion && suggestion !== targetAdapterId)) {
+      pickedAdapter.current = false;
+      setTargetAdapterId(initialAdapter(selectedNode));
       setTargetWorkspaceId('');
       setWsState({ scope: '', rows: [], ready: false });
       setMismatchScope('');
       setAllowMismatch(false);
     }
-    if (!selectedNode.adapters.some(a => a.id === targetAdapterId)) {
-      setTargetAdapterId(defaultAdapterFor(selectedNode.adapters, selectedNode.id === source.nodeId ? source.adapterId : undefined));
-      setTargetWorkspaceId('');
-      setWsState({ scope: '', rows: [], ready: false });
-      setMismatchScope('');
-      setAllowMismatch(false);
-    }
-  }, [selectedNode, targetNodeId, targetAdapterId, source.nodeId, source.adapterId]);
+  }, [selectedNode, targetNodeId, targetAdapterId, source.nodeId, source.adapterId, source.preferredAdapterId]);
 
   useEffect(() => {
     setMismatchScope('');
@@ -303,9 +303,8 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
             <select value={targetNodeId} disabled={applying} onChange={e => {
               const nextId = e.currentTarget.value;
               const nextNode = hosts.find(h => h.id === nextId);
-              const nextAdapter = nextNode
-                ? defaultAdapterFor(nextNode.adapters, nextNode.id === source.nodeId ? source.adapterId : undefined)
-                : '';
+              const nextAdapter = initialAdapter(nextNode);
+              pickedAdapter.current = false;
               setTargetNodeId(nextId);
               setTargetAdapterId(nextAdapter);
               setTargetWorkspaceId('');
@@ -322,6 +321,7 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
             <span>{t('handoffTargetAdapter')}</span>
             <select value={targetAdapterId} disabled={applying || !selectedNode?.adapters.length} onChange={e => {
               const nextAdapter = e.currentTarget.value;
+              pickedAdapter.current = true;
               setTargetAdapterId(nextAdapter);
               setTargetWorkspaceId('');
               setWsState({ scope: '', rows: [], ready: false });

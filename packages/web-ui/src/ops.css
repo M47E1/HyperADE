@@ -822,6 +822,18 @@
     font-size: 15px;
   }
 
+  .cmd-usage-pill {
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .cmd-verify-tail {
+    max-height: 32dvh;
+    overflow: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
   .cmd-chat-title,.cmd-chat-title :is(h3,small) {
     display: block;
     overflow: hidden;
@@ -1419,6 +1431,15 @@
     width: 28px;
     height: 28px;
     padding: 0;
+  }
+
+  .cmd-alert>button.cmd-quota-switch {
+    width: auto;
+    max-width: 60%;
+    padding: 0 8px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
   }
 
   .cmd-back {

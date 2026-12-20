@@ -1,0 +1,140 @@
+"""Protocol peers only: no installed agent CLI or authenticated session."""
+
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from adapter_fixtures import until, write_json
+from hyperade_adapter_acp import ACP_PRESETS, AcpAdapter
+from hyperade_adapter_acp.transport import _rpc_error
+from hyperade_adapter_base import AdapterError, TurnRequest
+from test_acp_adapter import Peer
+
+PRESETS = {"gemini-cli": ("gemini", "--acp"), "opencode": ("opencode", "acp")}
+PREFIX = "Read only. Do not write files or run mutating commands.\n\n"
+
+
+class BeaconPresets(unittest.TestCase):
+    def adapter(self, aid, *, skip=False):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        peer = Peer()
+        preset = ACP_PRESETS[aid]
+        self.assertEqual((preset["command"], *preset["args"]), PRESETS[aid])
+        adapter = AcpAdapter(adapter_id=aid, display_name=preset["display_name"], cli_name=preset["command"],
+                             cli_args=preset["args"], exe=str(Path(sys.executable).resolve()), spawn=peer.spawn,
+                             workspace_roots=[root], data_dir=root / "threads", skip_permissions=skip,
+                             timeout=2, prompt_timeout=10)
+        self.addCleanup(adapter.close)
+        self.assertEqual(adapter.health()["policy_support"], dict(
+            default="enforced", read_only="prompt_only" if skip else "enforced",
+            workspace_auto="prompt_only", full_access="unsupported"))
+        return adapter, peer
+
+    def test_gated_read_only_survives_steer_without_session_mode(self):
+        tools = [{"kind": "edit"}, {"kind": "write"}, {"kind": "execute"}, {"kind": "mystery"},
+                 {"kind": "read", "content": [{"type": "diff"}]}, {"kind": "search", "title": "Write file"},
+                 {"kind": "read", "rawInput": {"command": "fixture"}}]
+        for aid in PRESETS:
+            with self.subTest(aid=aid):
+                adapter, peer = self.adapter(aid)
+                with self.assertRaises(AdapterError) as error:
+                    adapter.start_turn(TurnRequest("blocked", execution_policy="full_access"))
+                self.assertEqual((error.exception.status, error.exception.code), (400, "unsupported_policy"))
+                self.assertFalse(peer.args)
+                default = adapter.client.connection()
+                peer.hold = peer.ask = True
+                answers = lambda: [m["result"]["outcome"] for m in peer.inbox if m.get("id") == "permission"]
+                with patch.object(adapter.events, "publish", wraps=adapter.events.publish) as published:
+                    for i, tool in enumerate(tools):
+                        peer.tool = tool
+                        if i == len(tools) - 1:
+                            peer.reject = None
+                        if not i:
+                            tid = adapter.start_turn(TurnRequest("0", execution_policy="read_only"))["thread_id"]
+                            self.assertIsNot(adapter.active[tid].conn, default)
+                            self.assertIs(adapter.client.connections[("read_only", ())], adapter.active[tid].conn)
+                        else:
+                            turn = adapter.steer_or_stop(tid, "steer", str(i))
+                            self.assertEqual((turn["execution_policy"], turn["policy_enforcement"]), ("read_only", "enforced"))
+                        until(lambda: len(answers()) == i + 1)
+                        self.assertEqual(answers()[-1], {"outcome": "selected", "optionId": "no"}
+                                         if peer.reject else {"outcome": "cancelled"})
+                        self.assertEqual(adapter.get_thread(tid)["pending_approvals"], [])
+                    self.assertFalse(any(c.args[0] == "turn.approval_required" for c in published.call_args_list))
+                self.assertEqual([tuple(argv[1:]) for argv in peer.args], [PRESETS[aid][1:]] * 2)
+                self.assertFalse(any(m.get("method") == "session/set_mode" for m in peer.inbox))
+                prompts = [m["params"]["prompt"][0]["text"] for m in peer.inbox if m.get("method") == "session/prompt"]
+                self.assertEqual(prompts, [PREFIX + str(i) for i in range(len(tools))])
+                self.assertEqual(adapter.get_thread(tid)["messages"][0]["text"], "0")
+                adapter.steer_or_stop(tid, "stop")
+
+    def test_read_and_search_can_be_approved_but_never_silently_granted(self):
+        for aid in PRESETS:
+            adapter, peer = self.adapter(aid)
+            peer.ask = peer.hold = True
+            for kind in ("read", "search"):
+                peer.tool = {"kind": kind, "title": "Inspect"}
+                tid = adapter.start_turn(TurnRequest("inspect", execution_policy="read_only"))["thread_id"]
+                pending = lambda: adapter.get_thread(tid)["pending_approvals"]
+                until(pending)
+                item, = pending()
+                self.assertEqual(item["tool_call"], peer.tool)
+                start = len(peer.inbox)
+                adapter.answer_approval(tid, item["request_id"], "accept")
+                until(lambda: len(peer.inbox) > start)
+                self.assertEqual(peer.inbox[start]["result"]["outcome"], {"outcome": "selected", "optionId": "yes"})
+                adapter.steer_or_stop(tid, "stop")
+
+    def test_permission_bypass_downgrades_but_retains_instruction(self):
+        for aid in PRESETS:
+            adapter, peer = self.adapter(aid, skip=True)
+            peer.hold = True
+            tid = adapter.start_turn(TurnRequest("inspect", execution_policy="read_only"))["thread_id"]
+            until(lambda: any(m.get("method") == "session/prompt" for m in peer.inbox))
+            self.assertEqual(peer.inbox[-1]["params"]["prompt"][0]["text"], PREFIX + "inspect")
+            self.assertEqual(adapter.steer_or_stop(tid, "steer", "again")["policy_enforcement"], "prompt_only")
+            adapter.steer_or_stop(tid, "stop")
+
+    def test_rpc_429_publishes_failure_without_changing_message(self):
+        def respond(pipe, **msg):
+            if msg.get("result") == {"stopReason": "end_turn"}:
+                del msg["result"]
+                msg["error"] = {"code": 429, "message": "Try again later"}
+            write_json(pipe, **msg)
+
+        for aid in PRESETS:
+            adapter, peer = self.adapter(aid)
+            with patch("test_acp_adapter.write_json", respond), \
+                    patch.object(adapter.events, "publish", wraps=adapter.events.publish) as publish:
+                tid = adapter.start_turn(TurnRequest("test"))["thread_id"]
+                until(lambda: any(c.args[0] == "turn.failed" for c in publish.call_args_list))
+                failure, = [c for c in publish.call_args_list if c.args[0] == "turn.failed"]
+                self.assertEqual(failure.kwargs["thread_id"], tid)
+                self.assertEqual(failure.args[1]["code"], "rate_limited")
+                self.assertEqual(failure.args[1]["message"], "Try again later")
+
+    def test_rpc_status_and_normal_error_fidelity(self):
+        for code, message, data in (
+            (429, "try later", None), ("429", "try later", None), ("resource_exhausted", "try later", None),
+            (-32000, "HTTP 429", None), (-32001, "quota exceeded", None), (0, "Rate-limited", None),
+            (0, "RESOURCE_EXHAUSTED", None), (0, "Too Many Requests", None),
+            (0, "provider", {"status": 429}), (0, "provider", {"code": "insufficient_quota"}),
+            (0, "provider", {"message": "rate_limit_exceeded"}),
+        ):
+            with self.subTest(code=code, message=message, data=data):
+                error = _rpc_error(dict(code=code, message=message, data=data))
+                self.assertEqual((error.status, error.code, str(error)), (429, "rate_limited", message))
+        for code, message, status, expected in (
+            (404, "404 not found", 404, "not_found"), (401, "sign in", 503, "auth_required"),
+            (504, "timeout", 504, "timed_out"), (409, "busy", 409, "session_busy"),
+            (-32800, "cancelled", 400, "cancelled"), (-32601, "method", 400, "unsupported"),
+            *((0, msg, 400, "rpc_error") for msg in ("not rate limited", "not a rate limit error", "disk quota",
+                "disk quota exceeded", "exit code 429", "process returned 429", "line 429: syntax error",
+                "HTTP 4290", "no longer rate limited", "context length exceeded")),
+        ):
+            error = _rpc_error(dict(code=code, message=message))
+            self.assertEqual((error.status, error.code, str(error)), (status, expected, message))

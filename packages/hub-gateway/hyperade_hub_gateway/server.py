@@ -47,11 +47,11 @@ from hyperade_protocol.extensions import extension_query
 from hyperade_protocol.listeners import BorrowedListener, tailnet_ipv4
 from hyperade_qr import build_public_https_url
 
-from . import __version__, automations
+from . import __version__, automations, verify
 from .access import extract_access_jwt
 from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
-from .auth_tiers import FULL_ACCESS_TURN
+from .auth_tiers import FULL_ACCESS_TURN, VERIFY_RUN
 from .demo import DemoNode
 from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, INVITE,
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
@@ -234,7 +234,8 @@ class Handler(BaseHTTPRequestHandler):
             return data.send(self, status, headers)
         self.send_response(status)
         for k, v in headers.items():
-            self.send_header(k, v)
+            if status == 304 or k.lower() != "content-length":
+                self.send_header(k, v)
         if status != 304:
             self.send_header("Content-Length", str(len(data)))
         if self.close_connection:
@@ -568,6 +569,12 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None):
                 return self._deny(400, "invalid_request")
             content_length = self._length()
+            run = verify.RUN_ROUTE.fullmatch(path) if self.command == VERIFY_RUN.method else None
+            if run or (self.command, path) in verify.PROFILE_ROUTES:
+                deferred_body = True
+                if content_length > verify.LIMIT:
+                    self._drain_reject(64 << 10)
+                return self._send(reply(verify.handle(self, path, url.query, run, hub.mode_epoch())))
             lan_put = self.command == "PUT" and path == _LAN_SECURITY
             if self.command in ("PUT", "PATCH", "OPTIONS") and not lan_put:
                 if 0 < content_length <= max(APPROVAL_LIMIT, 16384):

@@ -21,6 +21,9 @@ class RouteSpec(NamedTuple):
 
 
 FULL_ACCESS_TURN = RouteSpec("POST", "/turns", AuthTier.T3_LOOPBACK_OWNER)
+VERIFY_PROFILES_GET = RouteSpec("GET", "/api/verify-profiles", AuthTier.T3_LOOPBACK_OWNER)
+VERIFY_PROFILES_PUT = RouteSpec("PUT", "/api/verify-profiles", AuthTier.T3_LOOPBACK_OWNER)
+VERIFY_RUN = RouteSpec("POST", "/verify", AuthTier.T3_LOOPBACK_OWNER)
 
 
 def require_loopback_owner(is_direct_loopback_owner: bool):

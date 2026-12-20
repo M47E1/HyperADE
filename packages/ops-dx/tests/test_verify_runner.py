@@ -17,8 +17,7 @@ from unittest.mock import patch
 PACKAGE = Path(__file__).resolve().parents[1]
 BASE = PACKAGE.parent / "adapters" / "base"
 with patch.object(sys, "path", [str(PACKAGE), str(BASE), *sys.path]):
-    import hyperade_verify_runner as vr
-    from hyperade_verify_runner import runner
+    from hyperade_ops_dx import verify_runner as vr
     from hyperade_adapter_base.blocks import redact
 
 
@@ -314,9 +313,9 @@ class Adversarial(Workspace):
             if "late" in text:
                 readers.append(threading.current_thread())
                 release.wait(10)
-            return vr.redact_output(text)
+            return redact(text)
 
-        with patch("hyperade_verify_runner.runner.redact_output", delayed_redaction), \
+        with patch.object(vr, "redact_output", delayed_redaction), \
                 patch("threading.excepthook", errors.append):
             try:
                 profile = self.profile("print('ready'); print('late' + 'x' * 65532, end='')")
@@ -357,7 +356,7 @@ class Adversarial(Workspace):
             raise subprocess.TimeoutExpired("tool", seconds)
 
         profile = self.profile("pass", timeout=0.5)
-        with patch.object(runner, "start_process_group") as spawn, patch.object(runner, "terminate_process") as stop:
+        with patch.object(vr, "start_process_group") as spawn, patch.object(vr, "terminate_process") as stop:
             proc = spawn.return_value
             proc.stdout = io.BufferedReader(HeldPipe())
             proc.wait.side_effect = timeout
@@ -383,7 +382,7 @@ class Adversarial(Workspace):
             self.assertEqual(closers, readers)
 
     def test_reader_start_failure_releases_pipe_and_tree(self):
-        with patch.object(runner, "start_process_group") as spawn, patch.object(runner, "terminate_process") as stop:
+        with patch.object(vr, "start_process_group") as spawn, patch.object(vr, "terminate_process") as stop:
             with patch.object(threading.Thread, "start", side_effect=RuntimeError("thread unavailable")):
                 self.assertRaises(RuntimeError, vr.run_verify, self.profile("pass"), self.roots)
             stop.assert_called_once_with(spawn.return_value, 1)

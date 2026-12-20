@@ -1,0 +1,22 @@
+@layer views {
+  dialog:has(.slot-preview) {
+    width: min(94vw, 1080px);
+  }
+  .slot-preview > .row {
+    align-items: end;
+  }
+  .slot-preview > .row .field:last-of-type {
+    flex: 1 1 12rem;
+    min-width: 0;
+  }
+  .slot-preview code {
+    overflow-wrap: anywhere;
+  }
+  .slot-preview iframe {
+    width: 100%;
+    height: 54dvh;
+    background: white;
+    border: 1px solid var(--hair);
+    border-radius: var(--ctrl-radius);
+  }
+}
