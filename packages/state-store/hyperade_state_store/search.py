@@ -62,12 +62,18 @@ def _rebuild_fts(db):
         if not db.in_transaction:
             raise
         # A damaged shadow can prevent FTS5 from opening the table for DROP.
-        # Borrow this SQLite build's complete shadow set solely for disposal.
+        # Preserve FTS5's PRIMARY KEY and WITHOUT ROWID clauses, lost with CREATE TABLE AS.
         db.execute("CREATE VIRTUAL TABLE temp.fresh_fts USING fts5(body)")
+        shadow_ddl = dict(db.execute(
+            "SELECT name, sql FROM temp.sqlite_master WHERE type='table' AND name LIKE 'fresh_fts_%'"))
         for name in _FTS_SHADOWS:
-            suffix = name.removeprefix("messages_fts_")
+            temp_name = "fresh_fts_" + name.removeprefix("messages_fts_")
+            sql = shadow_ddl.get(temp_name)
+            if not sql:
+                raise sqlite3.DatabaseError("Missing FTS5 shadow definition")
             db.execute("DROP TABLE IF EXISTS " + name)
-            db.execute(f"CREATE TABLE {name} AS SELECT * FROM temp.fresh_fts_{suffix}")
+            db.execute(sql.replace(temp_name, name, 1))
+            db.execute(f"INSERT INTO {name} SELECT * FROM temp.{temp_name}")
         db.execute("DROP TABLE temp.fresh_fts")
         db.execute("DROP TABLE messages_fts")
     for name in _FTS_SHADOWS:  # An absent virtual table can leave orphan shadows.
