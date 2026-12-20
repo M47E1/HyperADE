@@ -6,13 +6,58 @@ function el(tag, className, text) {
 }
 
 function safeHttpUrl(raw) {
-  if (typeof raw !== "string" || !raw) return null;
+  if (typeof raw !== "string" || !/^https?:\/\//i.test(raw) || /[^\x21-\x7e]|\\/.test(raw)) return null;
   try {
     const parsed = new URL(raw);
+    if (parsed.username || parsed.password || parsed.hash || parsed.port === "0") return null;
     return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.href : null;
   } catch {
     return null;
   }
+}
+
+function sourceEditor() {
+  const editor = el("details", "hm-feed-hint");
+  const label = el("label", "hm-feed-sources", "Paste your saved list or enter one HTTP(S) URL per line (up to 16).");
+  const input = el("textarea");
+  input.rows = 5;
+  input.spellcheck = false;
+  input.placeholder = "https://example.org/rss\nhttps://example.org/news.atom";
+  label.append(input);
+  const copy = el("button", "hm-feed-btn", "Copy for Settings");
+  copy.type = "button";
+  const link = el("a", "hm-feed-link", "Settings → Extensions");
+  link.href = "#settings/extensions";
+  const actions = el("div", "hm-feed-actions");
+  actions.append(copy, link);
+  const hint = "Copy the list, paste it into Feed URLs in Settings, save there, then click Refresh.";
+  const status = el("output", "", hint);
+  editor.append(el("summary", "", "Edit feed URLs"), label, actions, status);
+
+  // Only the owner's settings form saves sources. Never send draft URLs to refresh.
+  const sources = () => [...new Set(input.value.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean))];
+  input.addEventListener("input", event => {
+    if (event.inputType === "insertFromPaste") input.value = sources().join("\n");
+    status.textContent = hint;
+  });
+  copy.addEventListener("click", async () => {
+    const urls = sources();
+    if (!urls.length || urls.length > 16 || urls.some(s => s.length > 2048 || !safeHttpUrl(s))) {
+      status.textContent = "Check that you have 1–16 HTTP(S) URLs without credentials or fragments.";
+      return;
+    }
+    input.value = urls.join("\n");
+    const line = urls.join(", ");
+    try {
+      await navigator.clipboard.writeText(line);
+      status.textContent = "Copied. Paste into Feed URLs in Settings and save, then click Refresh.";
+    } catch {
+      input.value = line;
+      input.select();
+      status.textContent = "Copy the selected line manually, then paste into Feed URLs in Settings and save.";
+    }
+  });
+  return editor;
 }
 
 export function mount(_slot, container, api) {
@@ -42,21 +87,16 @@ export function mount(_slot, container, api) {
   actions.append(refreshBtn, readAllBtn);
   head.append(titleWrap, actions);
 
-  const hint = el("div", "hm-feed-hint");
-  hint.hidden = true;
-  hint.append(el("span", "", "No feeds configured. Add RSS, Atom, or JSON Feed URLs via "));
-  const link = el("a", "hm-feed-link", "Settings -> Extensions");
-  link.href = "#settings/extensions";
-  hint.append(link, el("span", "", " (when available) or "));
-  hint.append(el("code", "", "POST /api/extensions/info-feed/config"));
-  hint.append(el("span", "", ", then click Refresh."));
+  const editor = sourceEditor();
+  const readError = el("p", "hm-feed-errors", "Could not save read status. Please try again.");
+  readError.hidden = true;
 
   const errBox = el("ul", "hm-feed-errors");
   errBox.hidden = true;
   const empty = el("p", "hm-feed-empty", "Click Refresh to fetch configured feeds.");
   const list = el("div", "hm-feed-list");
 
-  root.append(head, hint, errBox, empty, list);
+  root.append(head, editor, readError, errBox, empty, list);
   container.replaceChildren(root);
 
   function syncButtons() {
@@ -77,6 +117,7 @@ export function mount(_slot, container, api) {
   function enqueueMutation(fn, isRefresh = false) {
     const myMutId = ++latestMutId;
     mutEpoch += 1;
+    if (!pendingMuts) readError.hidden = true;
     pendingMuts += 1;
     if (isRefresh) pendingRefresh += 1;
     syncButtons();
@@ -119,13 +160,40 @@ export function mount(_slot, container, api) {
     }
   }
 
+  function markRead(body, btn) {
+    const myRender = renderSeq;
+    if (btn) {
+      btn.disabled = true;
+      pendingBtns.add(btn);
+    }
+    void enqueueMutation(async (myMutId) => {
+      try {
+        await api.fetchExt("read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        batchSucceeded = true;
+      } catch {
+        if (!disposed && myRender === renderSeq) {
+          readError.hidden = false;
+          if (btn) {
+            pendingBtns.delete(btn);
+            btn.disabled = false;
+          }
+        }
+      }
+      if (!disposed && myMutId === latestMutId) await syncAfterMutation(myMutId);
+    });
+  }
+
   function render(data) {
-    const myRender = ++renderSeq;
+    renderSeq += 1;
     pendingBtns.clear();
     const configured = Boolean(data?.configured);
     const items = Array.isArray(data?.items) ? data.items : [];
     const errors = Array.isArray(data?.errors) ? data.errors : [];
-    hint.hidden = configured;
+    if (!configured) editor.open = true;
     setUnread(data?.unread ?? 0);
 
     errBox.replaceChildren();
@@ -162,30 +230,7 @@ export function mount(_slot, container, api) {
       if (!item.read) {
         const btn = el("button", "hm-feed-mark", "Mark read");
         btn.type = "button";
-        btn.addEventListener("click", () => {
-          btn.disabled = true;
-          pendingBtns.add(btn);
-          void enqueueMutation(async (myMutId) => {
-            let ok = true;
-            try {
-              await api.fetchExt("read", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ id: item.id }),
-              });
-              batchSucceeded = true;
-            } catch {
-              ok = false;
-            }
-            if (!ok && !disposed && myRender === renderSeq) {
-              pendingBtns.delete(btn);
-              btn.disabled = false;
-            }
-            if (!disposed && myMutId === latestMutId) {
-              await syncAfterMutation(myMutId);
-            }
-          });
-        });
+        btn.addEventListener("click", () => markRead({ id: item.id }, btn));
         foot.append(btn);
       }
       card.append(foot);
@@ -235,23 +280,7 @@ export function mount(_slot, container, api) {
     }, true);
   });
 
-  readAllBtn.addEventListener("click", () => {
-    void enqueueMutation(async (myMutId) => {
-      try {
-        await api.fetchExt("read", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ all: true }),
-        });
-        batchSucceeded = true;
-      } catch {
-        // Re-sync below to reflect authoritative server state.
-      }
-      if (!disposed && myMutId === latestMutId) {
-        await syncAfterMutation(myMutId);
-      }
-    });
-  });
+  readAllBtn.addEventListener("click", () => markRead({ all: true }));
 
   void load();
   return () => {

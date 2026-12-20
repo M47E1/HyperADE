@@ -30,7 +30,7 @@
 .hm-issues :is(p, label) { font-size: 13px; color: var(--muted); }
 .hm-issues label { gap: 4px; }
 .hm-issues :is(code, pre) { font: 13px/1.5 var(--mono, monospace); white-space: pre-wrap; }
-.hm-issues :is(code, header span) { color: var(--mint-ink, var(--accent)); }
+.hm-issues :is(code, header span, a) { color: var(--mint-ink, var(--accent)); }
 .hm-issues :is(button, input, select) {
   font: inherit;
   color: var(--ink);

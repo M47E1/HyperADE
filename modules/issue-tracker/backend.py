@@ -1,5 +1,6 @@
 """Owner-triggered, read-only issue templates and worktree suggestions."""
 
+from base64 import b64encode
 from http.client import HTTPSConnection, HTTPException
 import ipaddress
 import json
@@ -17,7 +18,7 @@ from time import monotonic
 from urllib.parse import quote, unquote, urlencode, urlsplit
 
 _DEFAULT = {"provider": "github_gh", "base_url": "", "project": "", "repo": "",
-            "allow_loopback": False, "api_key": ""}
+            "allow_loopback": False, "api_key": "", "jira_email": ""}
 _CONFIG_LIMIT = 16 << 10
 _RESPONSE_LIMIT = 256 << 10
 _TIMEOUT = 10
@@ -81,6 +82,37 @@ def _endpoint(url, allow_loopback):
     return host, parts.port or 443
 
 
+def _valid_repo(repo):
+    return (isinstance(repo, str) and len(repo) <= 200 and _REPO.fullmatch(repo)
+            and all(p not in (".", "..") and not p.startswith("-") for p in repo.split("/")))
+
+
+def _valid_email(email):
+    if not isinstance(email, str) or len(email) > 254 or not email.isascii():
+        return False
+    local, _, domain = email.partition("@")
+    return (re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}", local)
+            and not local.startswith(".") and not local.endswith(".") and ".." not in local
+            and "." in domain and all(_HOST_LABEL.fullmatch(label) for label in domain.lower().split(".")))
+
+
+def _jira_basic(cfg):
+    if cfg["provider"] == "jira" and cfg.get("jira_email") and cfg["api_key"]:
+        pair = f"{cfg['jira_email']}:{cfg['api_key']}"
+        return b64encode(pair.encode("ascii")).decode("ascii")
+    return ""
+
+
+def _private_values(cfg):
+    return tuple(filter(None, (cfg["api_key"], cfg.get("jira_email"), _jira_basic(cfg))))
+
+
+def _reject_echo(value, private):
+    decoded = unquote(value)
+    if any(token in value or token in decoded for token in private):
+        raise ValueError
+
+
 def _settings(raw, old):
     changes = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
     if not isinstance(changes, dict) or changes.keys() - _DEFAULT.keys():
@@ -89,11 +121,9 @@ def _settings(raw, old):
     cfg = {**old, **changes}
     provider, repo, project = cfg["provider"], cfg["repo"], cfg["project"]
     if (provider not in ("github_gh", "linear", "jira", "gitlab") or type(cfg["allow_loopback"]) is not bool
-            or not isinstance(repo, str) or len(repo) > 200
+            or (repo != "" and not _valid_repo(repo))
             or not isinstance(project, str) or len(project) > 160 or project != project.strip()
             or not project.isprintable() or not isinstance(cfg["base_url"], str) or len(cfg["base_url"]) > 2048):
-        raise ValueError
-    if repo and (not _REPO.fullmatch(repo) or any(p in (".", "..") or p.startswith("-") for p in repo.split("/"))):
         raise ValueError
     if project and provider == "jira" and not re.fullmatch(r"[A-Za-z0-9_]{1,32}", project):
         raise ValueError
@@ -105,14 +135,19 @@ def _settings(raw, old):
     if supplied is not None and (not isinstance(supplied, str) or not re.fullmatch(r"[!-~]{0,2048}", supplied)):
         raise ValueError
     changed = provider != old["provider"] or origin != _endpoint(old["base_url"], old["allow_loopback"])
+    if changed and "jira_email" not in changes:
+        cfg["jira_email"] = ""
+    if cfg["jira_email"] != "" and (provider != "jira" or not _valid_email(cfg["jira_email"])):
+        raise ValueError
     if changed or supplied is None:
         cfg["api_key"] = ""
     if supplied and not (changed and supplied == old["api_key"]):
         if not origin or provider == "github_gh":
             raise ValueError
         cfg["api_key"] = supplied
-    if cfg["api_key"] and any(cfg["api_key"] in value for value in (cfg["base_url"], repo, project)):
-        raise ValueError
+    private = _private_values(cfg)
+    for value in (cfg["base_url"], repo, project):
+        _reject_echo(value, private)
     return cfg
 
 
@@ -153,10 +188,19 @@ def _save(path, cfg):
 
 
 def _github(repo):
+    if not _valid_repo(repo):
+        raise ValueError
     exe = shutil.which("gh")
-    # Reject relative matches (including the implicit current directory on
-    # older Windows versions) and command scripts that invoke a shell.
-    if not exe or not os.path.isabs(exe) or (os.name == "nt" and not exe.lower().endswith(".exe")):
+    if not exe and os.name == "nt":
+        exe = shutil.which("gh.cmd")
+    if (not exe or not os.path.isabs(exe) or not exe.isprintable()
+            or os.path.basename(exe).lower() not in ("gh", "gh.exe", "gh.cmd")
+            or ".." in re.split(r"[/\\]", exe)
+            or (os.name == "nt" and not re.match(r"^[A-Za-z]:[\\/]", exe))):
+        raise FileNotFoundError
+    # Windows may interpret a batch file even with shell=False. Only plain
+    # paths and the same validated owner/repo may reach that boundary.
+    if exe.lower().endswith(".cmd") and not re.fullmatch(r"(?:[A-Za-z]:)?[\w. ~+/\\-]+", exe):
         raise FileNotFoundError
     env = {k: os.environ[k] for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "SYSTEMROOT",
                                       "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN")
@@ -218,7 +262,8 @@ def _template(cfg):
             "fields": "summary,status,labels",
         })
         if key:
-            headers["Authorization"] = "Bearer " + key
+            basic = _jira_basic(cfg)
+            headers["Authorization"] = "Basic " + basic if basic else "Bearer " + key
     else:
         if key:
             headers["Authorization"] = key
@@ -271,13 +316,12 @@ def _remote(cfg):
 def _issues(cfg, rows):
     if not isinstance(rows, list):
         raise ValueError
-    key = cfg["api_key"]
+    private = _private_values(cfg)
 
     def text(value, limit):
         if not isinstance(value, str) or not value.isprintable():
             raise ValueError
-        if key and (key in value or key in unquote(value)):
-            raise ValueError
+        _reject_echo(value, private)
         return value[:limit]
 
     issues = []
@@ -303,7 +347,8 @@ def _issues(cfg, rows):
             url = cfg["base_url"] + "/browse/" + number
         url = text(url, 1024)
         parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or parts.query or parts.fragment:
+        if (parts.scheme not in ("https", "http") or not parts.hostname or "@" in parts.netloc
+                or "\\" in url or parts.query or parts.fragment):
             url = ""
         item = {"number": number, "title": title, "url": url,
                 "state": text(state.get("name") if isinstance(state, dict) else state, 64),
@@ -339,6 +384,7 @@ def register_hub(ctx):
                 return 503, {"error": "storage_unavailable"}
         visible = dict(cfg)
         visible["has_api_key"] = bool(visible.pop("api_key"))
+        visible["has_jira_email"] = bool(visible.pop("jira_email"))
         return visible
 
     def pull(req):

@@ -16,11 +16,6 @@
         "kind": "fleet_compute_card",
         "id": "compute-card",
         "label": "OpenAI-Compatible"
-      },
-      {
-        "kind": "topology_node_card",
-        "id": "node-card",
-        "label": "Local LLM"
       }
     ]
   },
@@ -43,7 +38,7 @@
       "label": "Provider Label",
       "type": "string",
       "default": "Local / OpenAI API",
-      "description": "Display label shown on compute and topology cards."
+      "description": "Display label shown on the compute card."
     },
     {
       "key": "timeout_sec",

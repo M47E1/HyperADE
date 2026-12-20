@@ -19,6 +19,7 @@
 .hm-feed-title,
 .hm-feed-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -92,6 +93,29 @@
 .hm-feed-link {
   color: var(--accent);
   text-decoration: underline;
+}
+
+.hm-feed-hint summary {
+  cursor: pointer;
+  color: var(--ink);
+}
+
+.hm-feed-sources,
+.hm-feed-hint output {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.hm-feed-sources textarea {
+  min-width: 0;
+  padding: 8px;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--hair);
+  border-radius: 6px;
+  font: 13px/1.5 var(--mono, monospace);
+  resize: vertical;
 }
 
 .hm-feed-empty {

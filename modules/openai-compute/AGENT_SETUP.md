@@ -1,6 +1,6 @@
 # OpenAI-Compatible Compute — Agent Setup
 
-ID: `openai-compute` | Target: `hub` | Slots: `fleet_compute_card`, `topology_node_card`
+ID: `openai-compute` | Target: `hub` | Slot: `fleet_compute_card`
 
 ## Quick Setup
 

@@ -1,4 +1,5 @@
 const SYNC_EVENT = "hm-openai-compute-updated";
+const MAX_CHIPS = 16;
 let nextProbeSeq = 0;
 
 function el(tag, className, text) {
@@ -15,11 +16,8 @@ export function mount(slot, container, api) {
   let loadSeq = 0;
   let localProbing = false;
   let activeProbeSeq = 0;
-  const kind = typeof slot === "string" ? slot : slot?.kind;
-  const compact = kind === "topology_node_card";
-  const maxChips = compact ? 6 : 16;
 
-  const root = el("section", compact ? "hm-oai hm-oai-compact" : "hm-oai");
+  const root = el("section", "hm-oai");
   const head = el("div", "hm-oai-head");
   const title = el("strong", "hm-oai-title", (slot && slot.label) || "OpenAI-Compatible");
   const controls = el("div", "hm-oai-controls");
@@ -82,11 +80,11 @@ export function mount(slot, container, api) {
 
     chips.replaceChildren();
     const models = Array.isArray(data.models) ? data.models : [];
-    for (const id of models.slice(0, maxChips)) {
+    for (const id of models.slice(0, MAX_CHIPS)) {
       chips.append(el("span", "hm-oai-chip", String(id)));
     }
-    if (models.length > maxChips) {
-      chips.append(el("span", "hm-oai-chip hm-oai-more", `+${models.length - maxChips} more`));
+    if (models.length > MAX_CHIPS) {
+      chips.append(el("span", "hm-oai-chip hm-oai-more", `+${models.length - MAX_CHIPS} more`));
     }
     if (typeof api.notifyLayout === "function") api.notifyLayout();
   }

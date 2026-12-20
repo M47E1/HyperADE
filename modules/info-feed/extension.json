@@ -6,7 +6,7 @@
   "target": "hub",
   "author": "HyperADE",
   "description": "Configurable RSS, Atom, and JSON Feed briefing tab with manual refresh and unread badge counts.",
-  "permissions_note": "Fetches configured HTTP(S) feed URLs only when manually refreshed; redirects are disabled. Stores read item hashes in its private extension data directory.",
+  "permissions_note": "Fetches configured HTTP(S) URLs only on manual refresh. Follows up to three same-origin 301/302 redirects, including same-host upgrades from HTTP to HTTPS. Stores read item hashes in private extension data.",
   "backend": "backend.py",
   "ui": {
     "entry": "ui/index.js",
@@ -27,7 +27,7 @@
       "key": "feed_urls",
       "label": "Feed URLs",
       "type": "string",
-      "description": "Newline- or comma-separated RSS, Atom, or JSON Feed HTTP(S) URLs (up to 16)."
+      "description": "Up to 16 RSS, Atom, or JSON Feed HTTP(S) URLs. Use commas here or prepare a multiline list in Info Feed → Edit feed URLs."
     },
     {
       "key": "max_items",

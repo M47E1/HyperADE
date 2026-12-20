@@ -9,11 +9,6 @@
   font-family: var(--ui, inherit);
 }
 
-.hm-oai-compact {
-  padding: 9px 11px;
-  gap: 6px;
-}
-
 .hm-oai-head {
   display: flex;
   flex-wrap: wrap;

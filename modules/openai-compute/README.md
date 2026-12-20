@@ -1,10 +1,10 @@
 # OpenAI-Compatible Compute (`openai-compute`)
 
-Zero-dependency module that probes an OpenAI-compatible `/models` endpoint (such as Ollama, LM Studio, vLLM, or a hosted API) and displays model availability in HyperADE compute and topology cards.
+Zero-dependency module that probes an OpenAI-compatible `/models` endpoint (such as Ollama, LM Studio, vLLM, or a hosted API) and displays model availability on the HyperADE compute card.
 
 ## Features
 
-- **Two UI slots**: `fleet_compute_card` (`OpenAI-Compatible`) and compact `topology_node_card` (`Local LLM`), kept in sync after probing.
+- **One UI slot**: `fleet_compute_card` (`OpenAI-Compatible`). The module does not register a second card on each topology node.
 - **On-demand probing**: never calls external endpoints on startup or page load; `GET models` returns cached state and `POST probe` queries `<base_url>/models`.
 - **Safe HTTP handling**: HTTP(S) only, no embedded credentials, redirects disabled, 1 MiB response cap, up to 200 model IDs, bounded timeout (1-60s), and literal `api_key` masking.
 

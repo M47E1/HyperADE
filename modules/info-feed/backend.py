@@ -1,22 +1,25 @@
 """Hub backend for the Info Feed demo module (RSS, Atom, and JSON Feed)."""
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from contextlib import contextmanager
 import hashlib
 from html.parser import HTMLParser
-from http.client import HTTPException
+from http.client import HTTPConnection, HTTPException
 import json
 import math
 import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import stat
 import threading
 import time
-from urllib import error as urlerror, parse as urlparse, request as urlrequest
+from urllib import parse as urlparse
 import xml.etree.ElementTree as ET
 
 _MAX_FEEDS = 16
+_MAX_REDIRECTS = 3
 _MAX_RESP_BYTES = 1 << 20
 _MAX_REQ_BYTES = 16 << 10
 _MAX_STATE_BYTES = 64 << 10
@@ -31,11 +34,6 @@ _XML_DECL_RE = re.compile(r"\A<\?xml(?:\s+[^?>]*)?\?>", re.IGNORECASE)
 _XML_ENC_ANY_RE = re.compile(r"\bencoding\s*=", re.IGNORECASE)
 _XML_ENC_RE = re.compile(r"""\bencoding\s*=\s*(?:"([^"]*)"|'([^']*)')""", re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z")
-
-
-class _NoRedirect(urlrequest.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class _TextExtractor(HTMLParser):
@@ -78,7 +76,7 @@ def _validate_url(raw):
     except ValueError:
         return None
     if (parts.scheme not in ("http", "https") or not parts.hostname
-            or "@" in parts.netloc or parts.username is not None or parts.password is not None
+            or not re.fullmatch(r"(?:[a-zA-Z0-9_.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]{1,5})?", parts.netloc)
             or parts.fragment or port == 0):
         return None
     return url, parts
@@ -145,6 +143,51 @@ def _parse_feed_urls(raw):
     return urls, errors
 
 
+def _port(parts):
+    return parts.port or (443 if parts.scheme == "https" else 80)
+
+
+def _redirect_target(parts, location):
+    if not location or not location.isprintable() or "\\" in location:
+        return None
+    try:
+        valid = _validate_url(urlparse.urljoin(parts.geturl(), location))
+    except ValueError:
+        return None
+    if not valid or valid[1].hostname != parts.hostname:
+        return None
+    target = valid[1]
+    before, after = (parts.scheme, _port(parts)), (target.scheme, _port(target))
+    if before == after or (before == ("http", 80) and after == ("https", 443)):
+        return target
+    return None
+
+
+@contextmanager
+def _feed_response(parts, peer, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    # Only the configured URL chooses an address. Pin it across redirects,
+    # preserving the original DNS name for Host, SNI and certificate checks.
+    conn = HTTPConnection(peer or parts.hostname, _port(parts), timeout=remaining)
+    try:
+        conn.connect()
+        peer = peer or conn.sock.getpeername()[0]
+        if parts.scheme == "https":
+            conn.sock = ssl.create_default_context().wrap_socket(conn.sock, server_hostname=parts.hostname)
+        path = urlparse.urlunsplit(("", "", parts.path or "/", parts.query, ""))
+        conn.request("GET", path, headers={
+            "Host": parts.netloc,
+            "Accept": "application/feed+json, application/json, application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9",
+            "User-Agent": "HyperADE-Info-Feed/0.1",
+        })
+        with conn.getresponse() as resp:
+            yield peer, resp
+    finally:
+        conn.close()
+
+
 def _read_limited(stream, limit, deadline):
     buf = bytearray()
     while True:
@@ -156,6 +199,20 @@ def _read_limited(stream, limit, deadline):
         buf.extend(chunk)
         if len(buf) > limit:
             raise ValueError("response_too_large")
+
+
+def _merge_items(feeds, cap):
+    # A duplicate doesn't spend a feed's turn. Exhausted feeds drop out.
+    pending = deque(map(iter, feeds))
+    merged = {}
+    while pending and len(merged) < cap:
+        source = pending.popleft()
+        for item in source:
+            if item["id"] not in merged:
+                merged[item["id"]] = item
+                pending.append(source)
+                break
+    return list(merged.values())
 
 
 def _make_item(entry_id, title, link, summary, published, source):
@@ -355,20 +412,18 @@ def _load_read_ids(data_dir):
 def _save_read_ids(data_dir, read_ids):
     path = _state_path(data_dir)
     if path is None:
-        return
+        raise OSError("invalid read state directory")
     try:
         info = path.lstat()
     except FileNotFoundError:
         info = None
-    except OSError:
-        return
     if info is not None and (_is_link_or_reparse(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-        return
+        raise OSError("invalid read state file")
     payload = json.dumps(list(read_ids.keys()), separators=(",", ":")).encode("utf-8")
     tmp = path.parent / f"read.json.{secrets.token_hex(8)}.tmp"
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
-        fd = os.open(tmp, flags, 0o600)
         with os.fdopen(fd, "wb") as stream:
             stream.write(payload)
         os.replace(tmp, path)
@@ -377,24 +432,17 @@ def _save_read_ids(data_dir, read_ids):
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+        raise
 
 
 def register_hub(ctx):
     lock = threading.Lock()
-    opener = urlrequest.build_opener(urlrequest.ProxyHandler({}), _NoRedirect())
     data_dir = getattr(ctx, "data_dir", None)
     read_ids = _load_read_ids(data_dir)
     items = []
     errors = []
+    first_feed = 0
     closed = False
-
-    def _remember_read(item_id):
-        if item_id in read_ids:
-            read_ids.move_to_end(item_id)
-        else:
-            read_ids[item_id] = None
-            while len(read_ids) > _MAX_READ_IDS:
-                read_ids.popitem(last=False)
 
     def _unread_count_locked():
         return sum(1 for item in items if item["id"] not in read_ids)
@@ -413,32 +461,32 @@ def register_hub(ctx):
         urls, _ = _parse_feed_urls(cfg.get("feed_urls"))
         return bool(urls)
 
-    def _fetch_one(url, parts):
-        host = parts.hostname or "feed"
+    def _fetch_one(parts):
+        host = parts.hostname
         deadline = time.monotonic() + _TIMEOUT_SEC
+        peer = None
+        seen = set()
         try:
-            req = urlrequest.Request(
-                url,
-                headers={
-                    "Accept": "application/feed+json, application/json, application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9",
-                    "User-Agent": "HyperADE-Info-Feed/0.1",
-                },
-                method="GET",
-            )
-            with opener.open(req, timeout=_TIMEOUT_SEC) as resp:
-                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                raw = _read_limited(resp, _MAX_RESP_BYTES, deadline)
-        except urlerror.HTTPError as exc:
-            code = exc.code
-            exc.close()
-            if 300 <= code < 400:
-                return [], f"{host}: redirect blocked (HTTP {code})"
-            return [], f"{host}: HTTP {code}"
+            while True:
+                seen.add(parts)
+                with _feed_response(parts, peer, deadline) as (peer, resp):
+                    code = resp.status
+                    if 300 <= code < 400:
+                        target = _redirect_target(parts, resp.headers.get("Location"))
+                        if code not in (301, 302) or not target or target in seen or len(seen) > _MAX_REDIRECTS:
+                            return [], f"{host}: redirect blocked (HTTP {code})"
+                        parts = target
+                        continue
+                    if not 200 <= code < 300:
+                        return [], f"{host}: HTTP {code}"
+                    ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    raw = _read_limited(resp, _MAX_RESP_BYTES, deadline)
+                    break
         except TimeoutError:
             return [], f"{host}: request timed out"
         except ValueError:
             return [], f"{host}: feed exceeded 1 MiB limit"
-        except (urlerror.URLError, HTTPException, OSError):
+        except (HTTPException, OSError):
             return [], f"{host}: network error"
         try:
             text = _decode_utf8_strict(raw)
@@ -473,17 +521,17 @@ def register_hub(ctx):
             return _snapshot_locked(configured)
 
     def refresh(_req):
+        nonlocal first_feed
         cfg = ctx.get_config() or {}
         urls, next_errors = _parse_feed_urls(cfg.get("feed_urls"))
         cap = _clamp_max_items(cfg.get("max_items"))
-        merged = []
-        seen = set()
-        for url, parts in urls:
+        feeds = []
+        for _, parts in urls:
             with lock:
                 if closed:
                     return 503, {"error": "extension_closed"}
             try:
-                fetched, err = _fetch_one(url, parts)
+                fetched, err = _fetch_one(parts)
             except (
                 ET.ParseError, UnicodeDecodeError, ValueError, TypeError,
                 KeyError, LookupError, AttributeError, OSError, HTTPException,
@@ -492,23 +540,20 @@ def register_hub(ctx):
                 fetched, err = [], f"{parts.hostname or 'feed'}: failed to parse feed"
             if err:
                 next_errors.append(err)
-            for item in fetched:
-                if item["id"] in seen:
-                    continue
-                seen.add(item["id"])
-                merged.append(item)
-                if len(merged) >= cap:
-                    break
-            if len(merged) >= cap:
-                break
+            if fetched:
+                feeds.append(fetched)
         with lock:
             if closed:
                 return 503, {"error": "extension_closed"}
-            items[:] = merged[:cap]
+            # When even one per source won't fit, rotate on manual refresh.
+            start = first_feed % len(feeds) if len(feeds) > cap else 0
+            first_feed = start + cap if len(feeds) > cap else 0
+            items[:] = _merge_items(feeds[start:] + feeds[:start], cap)
             errors[:] = next_errors[:32]
             return _snapshot_locked(bool(urls))
 
     def mark_read(req):
+        nonlocal read_ids
         raw = req.body or b""
         if len(raw) > _MAX_REQ_BYTES:
             return 413, {"error": "payload_too_large"}
@@ -523,12 +568,18 @@ def register_hub(ctx):
         if not mark_all and (not isinstance(target_id, str) or not _HEX64_RE.fullmatch(target_id)):
             return 400, {"error": "invalid_request"}
         with lock:
-            if mark_all:
-                for item in items:
-                    _remember_read(item["id"])
-            else:
-                _remember_read(target_id)
-            _save_read_ids(data_dir, read_ids)
+            updated = read_ids.copy()
+            targets = [item["id"] for item in items] if mark_all else [target_id]
+            for item_id in targets:
+                updated[item_id] = None
+                updated.move_to_end(item_id)
+            while len(updated) > _MAX_READ_IDS:
+                updated.popitem(last=False)
+            try:
+                _save_read_ids(data_dir, updated)
+            except OSError:
+                return 500, {"error": "read_state_save_failed"}
+            read_ids = updated
             count = _unread_count_locked()
         return {"unread": count, "count": count}
 
