@@ -2,7 +2,7 @@ import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
 import type { GitAction, Patch, Worktree, readCheckpointDiff } from '../commanderOpsApi';
-import { commentsMarkdown, type DiffComment } from '../diffParser';
+import { commentsMarkdown, lineLabel, loadDiffComments, saveDiffComments, type DiffComment } from '../diffParser';
 import { gitActions, PUSH_REMOTE, type PrStatus } from '../gitActionsApi';
 import { language, t, translationFailed } from '../i18n';
 import { readGitDiff, readGitSummary } from '../routeApi';
@@ -28,6 +28,7 @@ type Props = {
   tree?: Worktree; sessions?: Map<string, DiffSession>;
   demo?: boolean; isolating?: boolean; disabled?: boolean; busy?: boolean; revision?: number; run?: GitAction;
   stillValid?: () => boolean;
+  onSecondLook?: (text: string) => void;
   fill?: (text: string) => boolean; send?: (text: string, delivered: () => void, report: (message: string) => void) => void;
 };
 type Confirm = { kind: 'discard'; path: string } | { kind: 'push' | 'pr'; branch: string }
@@ -90,7 +91,7 @@ function FileActions({ file, disabled, hint, stage, unstage, discard }: {
 }
 
 export default function GitDiffModal({ target, workspaceId, workspaceName, primaryId, openPrimary, thread = '', root, request, readCheckpoint, tree,
-  demo, isolating, disabled, busy, revision, run, stillValid, fill, send, close, sessions }: Props) {
+  demo, isolating, disabled, busy, revision, run, stillValid, fill, send, onSecondLook, close, sessions }: Props) {
   const seq = request?.seq;
   const history = seq != null;
   const directory = root ?? workspaceId;
@@ -116,12 +117,15 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
   const api = useMemo(() => gitActions(target, workspaceId), [target, workspaceId]);
   const workspace = workspaceKey(target, workspaceId);
   const base = primaryId && workspaceKey(target, primaryId);
-  const sessionKey = JSON.stringify([target.node, target.adapter, workspaceId, thread, seq]);
+  const head = !history && !demo && summary?.head;
+  const sessionKey = JSON.stringify([target.node, target.adapter, workspaceId, thread, head || seq]);
+  const storageKey = head ? 'hyperade:review:' + sessionKey : '';
   const session = useMemo<DiffSession>(() => {
-    const value = sessions?.get(sessionKey) ?? { drafts: new Map() };
+    const value: DiffSession = sessions?.get(sessionKey) ?? { drafts: new Map() };
+    if (storageKey && !value.comments) value.comments = loadDiffComments(storageKey);
     sessions?.set(sessionKey, value);
     return value;
-  }, [sessions, sessionKey]);
+  }, [sessions, sessionKey, storageKey]);
   // A receipt can arrive after switching to a checkpoint and reopening this review.
   const [, redraw] = useState(0);
   useEffect(() => {
@@ -133,7 +137,10 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
     Object.assign(session, fields);
     changes.dispatchEvent(new Event(sessionKey));
   }, [session, sessionKey]);
-  const change = useCallback((comments: DiffComment[]) => update({ comments }), [update]);
+  const change = useCallback((comments: DiffComment[]) => {
+    if (storageKey) saveDiffComments(storageKey, comments);
+    update({ comments });
+  }, [update, storageKey]);
   const { comments = emptyComments, drafts, message = '', pr } = session;
   const undo = !history && !demo && undoPoints.get(workspace);
   const branch = tree?.branch.startsWith('hyperade/') && summary?.branch === tree.branch ? tree.branch : '';
@@ -323,16 +330,19 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
         <button type="button" class="primary" disabled={!send || busy} title={!send || busy ? composerHint : undefined} onClick={() => {
           if (busy) return;
           setError('');
-          send?.(commentsMarkdown(comments), () => change((session.comments ?? []).filter(note => !comments.includes(note))), setError);
+          send?.(commentsMarkdown(comments, summary?.head), () => change((session.comments ?? []).filter(note => !comments.includes(note))), setError);
         }}>{t('diffSend', { count: comments.length })}</button>
         <button type="button" disabled={!fill || busy} title={!fill || busy ? composerHint : undefined} onClick={() => {
-          if (insert(commentsMarkdown(comments))) change([]);
+          if (insert(commentsMarkdown(comments, summary?.head))) change([]);
         }}>{t('diffFill')}</button>
+        {!history && onSecondLook && <button type="button" disabled={busy} onClick={() => onSecondLook(commentsMarkdown(comments, summary?.head))}>
+          {t('secondLookOpen')}
+        </button>}
         <button type="button" disabled={busy} title={busyHint} onClick={() => change([])}>{t('diffClear')}</button>
         <details>
           <summary>{t('diffReview')}</summary>
-          {comments.map(note => <div class="diff-note row wrap" key={JSON.stringify([note.path, note.side, note.line, note.snippet])}>
-            <code>{note.path}:{note.line} ({t(note.side === 'old' ? 'diffOld' : 'diffNew')})</code>
+          {comments.map(note => <div class="diff-note row wrap" key={JSON.stringify([note.path, note.side, lineLabel(note), note.snippet])}>
+            <code>{note.path}:{lineLabel(note)} ({t(note.side === 'old' ? 'diffOld' : 'diffNew')})</code>
             <p>{note.snippet}{'\n'}{note.comment}</p>
             <button type="button" disabled={busy} title={busyHint} onClick={() => change(comments.filter(item => item !== note))}>{t('diffDelete')}</button>
           </div>)}
@@ -402,7 +412,7 @@ export default function GitDiffModal({ target, workspaceId, workspaceName, prima
         {selected && <code>{selected}</code>}
         {patch?.truncated && <Notice>{t('shortPatch')}</Notice>}
         {files?.length === 0 && <p class="empty">{path ? t('emptyPatch') : t('noChanges')}</p>}
-        {files?.map(file => <DiffPane key={language + file.path} file={file} split={split} comments={comments} drafts={drafts} change={change} disabled={!!busy}/>)}
+        {files?.map(file => <DiffPane key={sessionKey + language + file.path} file={file} split={split} comments={comments} drafts={drafts} change={change} disabled={!!busy}/>)}
       </div>
       {summary?.is_git_repo && <div class="diff-writes">
         <textarea rows={2} value={message} aria-label={t('diffMessage')} placeholder={t('diffMessage')}

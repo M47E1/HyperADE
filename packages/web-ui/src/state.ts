@@ -84,6 +84,7 @@ interface State {
   threads: ReadonlyMap<string, LiveThread>;
   usage: ReadonlyMap<string, ObservedTurn>;
   pendingApprovals: number;
+  inboxCount: number;
   threadLists: ReadonlyMap<string, number>;
   runningLists: ReadonlyMap<string, RunningObservation>;
   recovery: number;
@@ -96,7 +97,7 @@ function locationTab(): Tab {
 
 function modeState(epoch: number) {
   return {
-    epoch, roomsUnavailable: false, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
+    epoch, inboxCount: 0, roomsUnavailable: false, theme: defaultTheme, themeError: '', extensions: [], extensionsError: '', extensionsLoading: false,
     commanderBusy: new Map(), threads: new Map(), usage: new Map(), threadLists: new Map(), runningLists: new Map(),
   };
 }
@@ -890,6 +891,12 @@ export function dismissApproval(key: string, request: string, epoch: number) {
   const next = { ...getThreadState(current, key) };
   resolveApproval(next, request);
   putThread(key, next);
+}
+
+export function setInboxPending(inboxCount: number) {
+  if (!Number.isSafeInteger(inboxCount) || inboxCount < 0) return false;
+  if (inboxCount !== current.inboxCount) update({ inboxCount });
+  return true;
 }
 
 function resolveApproval(row: LiveThread, request: string) {

@@ -315,7 +315,7 @@ test('Cloudflare onboarding uses local JSON routes with exact request methods an
   ]);
 });
 
-test('QR modal defaults to Cloudflare, switches tabs, and opens the offline five-step tutorial', async t => {
+test('QR modal defaults to Tailscale, expands Cloudflare and opens the offline five-step tutorial', async t => {
   const dataModule = code => `data:text/javascript;base64,${Buffer.from(code).toString('base64')}`;
   const modal = await moduleUrl('views/QrModal.tsx', {
     'preact/hooks': dataModule('export const useState = value => globalThis.qrHarness.useState(value), useEffect = () => {};'),
@@ -351,8 +351,12 @@ test('QR modal defaults to Cloudflare, switches tabs, and opens the offline five
     button.props.onClick();
   }
   const initial = render(parent, QrModal, props);
-  assert.equal(walk(initial).find(n => n.type === 'button' && n.props['aria-pressed']).props.children, 'Cloudflare 公网入口');
-  const cfPanel = walk(initial).find(n => n.type.name === 'CloudflarePanel');
+  assert.ok(walk(initial).some(n => n.type.name === 'TailscalePanel'));
+  assert.ok(!walk(initial).some(n => n.type.name === 'CloudflarePanel'));
+  const advanced = walk(initial).find(n => n.type === 'details' && n.props.class === 'qr-advanced');
+  assert.ok(!advanced.props.open);
+  advanced.props.onToggle({ currentTarget: { open: true } });
+  const cfPanel = walk(render(parent, QrModal, props)).find(n => n.type.name === 'CloudflarePanel');
   assert.ok(cfPanel);
   const panel = () => render(child, cfPanel.type, cfPanel.props);
   assert.equal(walk(panel()).filter(n => n.type === 'li').length, 0);
@@ -361,7 +365,7 @@ test('QR modal defaults to Cloudflare, switches tabs, and opens the offline five
   assert.ok(walk(panel()).some(n => n.type === 'code' && n.props.children === 'brew install cloudflared'));
   click(panel(), '配置教程');
   assert.equal(walk(panel()).filter(n => n.type === 'li').length, 0);
-  click(initial, 'Tailscale / 纯内网');
+  advanced.props.onToggle({ currentTarget: { open: false } });
   assert.ok(walk(render(parent, QrModal, props)).some(n => n.type.name === 'TailscalePanel'));
   const qr = { url: 'https://mobile.example.com/', svg: '<svg/>' };
   const configured = { config: { enabled: true }, listener_running: true, demo_mode: false, ...qr };

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
-import { deleteWorktree, readWorktrees, type GitAction, type Worktree } from '../commanderOpsApi';
+import { deleteWorktree, readWorktrees, worktreePort, type GitAction, type Worktree } from '../commanderOpsApi';
 import { t, translationFailed } from '../i18n';
 import { readGitSummary } from '../routeApi';
 import type { AgentTarget } from '../types';
@@ -50,7 +50,8 @@ export function useRepository(target: AgentTarget, id: string, recovery: number,
       // A branch name alone does not prove this is a managed checkout; wait for worktrees before marking ready.
       const entries = await readWorktrees(target, id, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
       if (signal.aborted) return;
-      const tree = entries.find(row => row.is_hyperade && row.branch === summary.branch && (!path || row.path === path));
+      const tree = entries.find((row): row is typeof row & Worktree =>
+        row.is_hyperade && !!row.task_id && row.branch === summary.branch && (!path || row.path === path));
       setRepo({ scope, value: tree ? { id, git, tree, primaryPath: entries[0].path } : { id, git, unborn: summary.unborn } });
     }).catch(error => {
       if (!signal.aborted) setRepo({ scope, value: { id, git, error: errorText(error) } });
@@ -98,6 +99,7 @@ export function WorktreeBadge({ target, workspace, tree, disabled, busy, allowFo
   return <>
     <span class="cmd-tree">
       <code title={tree.branch}>{tree.branch}</code>
+      {tree.slot_id != null && <span class="badge">#{tree.slot_id} · {worktreePort(tree)}</span>}
       <button type="button" disabled={disabled} onClick={() => setOpen(true)}>{t('cleanTree')}</button>
     </span>
     {open && <Modal title={t('cleanTreeTitle', { branch: tree.branch })} close={close} busy={busy}>

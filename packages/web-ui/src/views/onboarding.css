@@ -1,4 +1,14 @@
 @layer views {
+  .onboarding-direct {
+    background: color-mix(in srgb, var(--accent) 12%, var(--panel));
+    padding: 14px;
+    gap: 6px;
+  }
+  .onboarding-advanced summary {
+    cursor: pointer;
+    color: var(--muted);
+  }
+
   .onboarding-banner {
     flex: none;
     margin-bottom: 12px;

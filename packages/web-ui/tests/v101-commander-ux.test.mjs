@@ -138,7 +138,8 @@ test('global search has a mobile path and a separate shortcut; IME, Ctrl+K, repl
 test('Diff gutters advertise annotations; the number, side and untrusted snippet survive a click', async ctx => {
   const { default: Diff } = await import(await moduleUrl('views/DiffPane.tsx', {
     ...deps, 'preact/compat': data('export const memo = fn => fn;'),
-    '../diffParser': data('export const LINE_PAGE=400, splitDiff=()=>[], parseUnified=text=>text?[{old:7,new:8,text,kind:"context"}]:[];'),
+    '../diffParser': data('export * from ' + JSON.stringify(await moduleUrl('diffParser.ts')) +
+      '; export const parseUnified=text=>text?[{old:7,new:8,text,kind:"context"}]:[];'),
   }));
   const file = { path: 'a\\b.ts', diff: '<x> + y' };
   const drafts = new Map();

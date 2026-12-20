@@ -11,19 +11,16 @@ import {
 import type { CloudflareState } from './setupApi';
 
 export default function QrModal({ close }: { close: () => void }) {
-  const [tab, setTab] = useState<'cloudflare' | 'tailscale'>('cloudflare');
+  const [advanced, setAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const local = ['localhost', '[::1]'].includes(location.hostname) || /^127(?:\.\d{1,3}){3}$/.test(location.hostname);
   return <Modal title={t('qrTitle')} close={close} busy={busy}>
     <div class="stack">
-      <div class="row wrap" role="group" aria-label={t('mobileMethod')}>
-        <button type="button" class={tab === 'cloudflare' ? 'primary' : ''} aria-pressed={tab === 'cloudflare'}
-          disabled={busy} onClick={() => setTab('cloudflare')}>{t('publicAccess')}</button>
-        <button type="button" class={tab === 'tailscale' ? 'primary' : ''} aria-pressed={tab === 'tailscale'}
-          disabled={busy} onClick={() => setTab('tailscale')}>{t('privateAccess')}</button>
-      </div>
-      {tab === 'cloudflare' ? <CloudflarePanel local={local} onBusy={setBusy}/>
-        : <TailscalePanel local={local} onBusy={setBusy}/>}
+      {!advanced && <><strong>{t('directTitle')}</strong><TailscalePanel local={local} onBusy={setBusy}/></>}
+      <details class="qr-advanced" onToggle={e => setAdvanced(e.currentTarget.open)}>
+        <summary onClick={e => { if (busy) e.preventDefault(); }}>{t('advancedAccess')}</summary>
+        {advanced && <CloudflarePanel local={local} onBusy={setBusy}/>}
+      </details>
     </div>
   </Modal>;
 }

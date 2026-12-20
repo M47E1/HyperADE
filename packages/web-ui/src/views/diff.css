@@ -1,4 +1,13 @@
 @layer views {
+  .diff-note small {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .diff-number:hover {
+    cursor: pointer;
+    text-decoration: underline;
+  }
+
   /* Only the open dock takes a grid track. Leave the ordinary Commander grid intact. */
   @media (min-width:1200px) {
     .commander.war-deck:has(> .diff-dock) {

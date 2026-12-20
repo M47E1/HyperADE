@@ -12,7 +12,7 @@ const ambientDots:[number,number][]=([
  [22,42],[96,14],[184,14],[270,16],[342,64],[20,118],[336,162],[140,180],[262,178],[28,162]
 ])
 
-export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard,visibleRoster}:TopologyProps & {onJumpCard:(id:string)=>void;visibleRoster:TopologyNode[]}) {
+export const MobileMesh = memo(function MobileMesh({data,onPair,visibleRoster}:TopologyProps & {visibleRoster:TopologyNode[]}) {
  const reduced=useReducedMotion(),[selected,setFocus]=useState<string|null>(null);
  const {nodes,edges,by}=meshGraph(data,true);
  const focus=selected&&by[selected]?selected:null;
@@ -21,7 +21,6 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard,visib
  const focusedNode=focus?by[focus]:null;
  const target=focusedNode?.agent;
  const canLocate=target&&availableLocalAgents(visibleRoster.find(n=>n.id===target.node)).some(a=>a.id===target.adapter);
- const isLiveNode=(id:string)=>by[id]?.live;
  return <section className="mobile-mesh" aria-label={t('matrix')}>
   <div className="mesh-head">
    <h2>{t('matrix')}</h2>
@@ -54,7 +53,7 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard,visib
     </g>
     <g className="mesh-nodes">
      {nodes.map(n=>{
-      const live=isLiveNode(n.id),sel=focus===n.id,dim=focus&&!linked.has(n.id)
+      const {live}=n,sel=focus===n.id,dim=focus&&!linked.has(n.id)
       const r=n.host?3.9:live?3.1:2.5
       const ly=n.y<22?n.y+11:n.y<28?n.y-7:n.y+11
       return <g key={n.id} data-mesh-node={n.id} className={'mesh-node'+(live?' is-live':'')+(sel?' is-sel':'')+(n.host?' is-host':'')}
@@ -78,7 +77,11 @@ export const MobileMesh = memo(function MobileMesh({data,onPair,onJumpCard,visib
        {!data.demo && data.localSetup && <ProbeButton target={focusedNode.agent}/>}</>}
      {focusedNode.id==='ts'&&<button type="button" disabled={!data.ready||data.demo} onClick={onPair}><Radio size={12}/>{t('pair')}</button>}
      {focusedNode.cardId&&canLocate&&
-      <button type="button" aria-label={t('locate')} onClick={()=>{onJumpCard(focusedNode.cardId!);setFocus(null)}}><ArrowDown size={12}/>{t('card')}</button>}
+      <button type="button" aria-label={t('locate')} onClick={()=>{
+       document.querySelector(`.mobile-topology [data-node="${CSS.escape(focusedNode.cardId!)}"]`)
+        ?.scrollIntoView({behavior:reduced?'auto':'smooth',block:'center'});
+       setFocus(null)
+      }}><ArrowDown size={12}/>{t('card')}</button>}
      <button type="button" className="mesh-pill-close" aria-label={t('closePopover')} onClick={()=>setFocus(null)}><X size={13}/></button>
     </div>
    </div>}

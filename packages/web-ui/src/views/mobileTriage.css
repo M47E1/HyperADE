@@ -1,0 +1,23 @@
+@layer views {
+  .mobile-triage {
+    flex: none;
+    min-width: 0;
+    padding: 12px;
+    background: color-mix(in srgb, var(--accent) 14%, var(--panel));
+  }
+  .mobile-triage :is(input, select, button) {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .mobile-triage .inbox-actions button {
+    flex: 1;
+    font-weight: 700;
+  }
+  .mobile-triage .inbox-actions button:not(.primary) {
+    background: var(--ink);
+    color: var(--panel);
+  }
+  .mobile-triage .inbox-card-filtered .primary {
+    display: none;
+  }
+}

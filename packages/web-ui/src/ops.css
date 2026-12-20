@@ -1,4 +1,21 @@
 @layer views {
+  .cmd-policy {
+    gap: 4px;
+  }
+  .cmd-policy .btn {
+    padding: 5px 8px;
+    font-size: 12px;
+  }
+  .cmd-policy .badge {
+    margin-inline-start: 5px;
+    font-size: 10px;
+  }
+  .cmd-policy-alert {
+    padding: 4px 10px;
+    background: color-mix(in srgb, #ffb020 28%, var(--card));
+    color: var(--ink);
+  }
+
   @media (min-width:891px) {
     .is-commander .commander {
       flex: 1;

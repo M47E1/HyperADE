@@ -140,7 +140,7 @@ test('a lost create receipt is reconciled before retry; a failed start keeps the
     let serial = 0;
     export let created;
     const noop = () => {}, batch = {}, pinned = {}, retryId = {}, treeTask = {}, stagedDraftRef = {}, newId = () => 'request-' + ++serial;
-    export async function send(target, thread, draftTree, isolated, model, effort) {
+    export async function send(target, thread, draftTree, isolated, model, effort, executionPolicy = 'default') {
       const live = { detail: { workspace_id: 'isolated' } }, selection = { workspace: 'base' };
       const canSend = true, isCurrent = () => true, running = false, scope = 'draft', draft = 'hello', attachments = [], attachedContexts = [];
       const isolate = !thread && isolated && !draftTree, source = 'base', expectedSeq = () => 3;

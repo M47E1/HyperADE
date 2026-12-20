@@ -2,7 +2,7 @@ import { language, t } from '../i18n';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiFetch, errorText } from '../api';
 import { Check, ic } from '../icons';
-import { useStore } from '../state';
+import * as store from '../state';
 import { commercial, presets, type Preset, type ThemeConfig } from '../types';
 import { autoCheckUpdates } from '../updatePreferences';
 import type { UpdateCheck } from './UpdateModal';
@@ -26,7 +26,7 @@ export function ThemePresets({ preset, disabled, chooseTheme }: SwitchProps & { 
 }
 
 export function ThemeSwitches({ disabled, chooseTheme }: SwitchProps) {
-  const theme = useStore(state => state.theme);
+  const theme = store.useStore(state => state.theme);
   const locale = language === 'en' ? 'zh-CN' : 'en';
   const portrait = theme.sprite_enabled ? t('switchToMinimal') : t('switchToSprites');
   const translate = locale === 'en' ? t('switchToEnglish') : t('switchToChinese');
@@ -44,15 +44,16 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
   preset: Preset; mobile: boolean; inSettings: boolean;
   openSettings: () => void; setInbox: (open: boolean) => void;
 }) {
-  const canCheck = useStore(state => state.mesh?.can_check_update === true && !state.switching);
-  const demo = useStore(state => state.demo === true || state.mesh?.demo_mode === true);
-  const inboxReady = useStore(state => Boolean(state.mesh) && !state.switching) && !demo;
+  const setInboxCount = store.setInboxPending;
+  const canCheck = store.useStore(state => state.mesh?.can_check_update === true && !state.switching);
+  const demo = store.useStore(state => state.demo === true || state.mesh?.demo_mode === true);
+  const inboxReady = store.useStore(state => Boolean(state.mesh) && !state.switching) && !demo;
   const [open, setOpen] = useState(false);
   const [badge, setBadge] = useState('');
   const [info, setInfo] = useState<UpdateCheck>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [inboxCount, setInboxCount] = useState(0);
+  const inboxCount = store.useStore(state => state.inboxCount);
   const request = useRef<AbortController>();
 
   async function check(force = false) {
@@ -94,24 +95,17 @@ export function useTopbarTools({ preset, mobile, disabled, inSettings, openSetti
       return;
     }
     const abort = new AbortController();
-    const loadCount = async () => {
-      try {
-        const res = await apiFetch<{ pending_count?: unknown }>('/api/inbox?status=pending&limit=1', { signal: abort.signal });
-        if (!abort.signal.aborted && typeof res.pending_count === 'number' && Number.isFinite(res.pending_count))
-          setInboxCount(Math.max(0, Math.trunc(res.pending_count)));
-      } catch { /* Keep top bar quiet when offline; SSE or opening retries. */ }
+    const { signal } = abort;
+    let revision = 0;
+    const loadCount = async (event?: Event) => {
+      const request = ++revision;
+      if (event && setInboxCount((event as CustomEvent).detail?.pending_count)) return;
+      const data = await apiFetch<{ pending_count: number }>('/api/inbox?status=pending&limit=1', { signal }).catch(() => null);
+      if (data && !signal.aborted && request === revision) setInboxCount(data.pending_count);
     };
-    const onUpdated = (event: Event) => {
-      const count = (event as CustomEvent).detail?.pending_count;
-      if (typeof count === 'number' && Number.isSafeInteger(count) && count >= 0) setInboxCount(count);
-      else void loadCount();
-    };
-    window.addEventListener('inbox.updated', onUpdated);
+    window.addEventListener('inbox.updated', loadCount, { signal });
     void loadCount();
-    return () => {
-      window.removeEventListener('inbox.updated', onUpdated);
-      abort.abort();
-    };
+    return () => abort.abort();
   }, [inboxReady]);
 
   const inboxTitle = inboxCount > 0 ? t('inboxPending', { count: inboxCount }) : t('inboxTitle');

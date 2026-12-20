@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 
 const defaultImports = {};
+defaultImports['../../protocol/ts'] = defaultImports['../../../protocol/ts'] =
+  new URL('../../protocol/ts/index.ts', import.meta.url).href;
 
 export async function moduleUrl(name, imports = {}, project = source => source) {
   const source = await readFile(new URL(`../src/${name}`, import.meta.url), 'utf8');
@@ -25,6 +27,7 @@ await i18n.setLocale('zh-CN');
 for (const scope of ['board', 'mesh', 'commander', 'drop', 'settings', 'modals']) await i18n.withScope(scope, Promise.resolve());
 
 const jsx = { 'preact/jsx-runtime': import.meta.resolve('preact/jsx-runtime') };
+defaultImports['./PolicySelector'] = await moduleUrl('views/PolicySelector.tsx', jsx);
 export const kitUrl = await moduleUrl('kit.tsx', {
   preact: import.meta.resolve('preact'), 'preact/hooks': import.meta.resolve('preact/hooks'),
   ...jsx,

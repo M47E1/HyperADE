@@ -236,9 +236,9 @@ export function DecisionItemCard({
 }
 
 // Both launchers share the Hub snapshot and write lock, never their answer drafts.
-type Snapshot = { items: DecisionItem[]; count?: number; loading: boolean; error: string; busyId: string | null };
-const emptyInbox: Snapshot = { items: [], loading: true, error: '', busyId: null };
-const subscribers = new Set<(value: Snapshot) => void>();
+type Snapshot = { items: DecisionItem[]; count?: number; loading: boolean; stale: boolean; error: string; busyId: string | null };
+const emptyInbox: Snapshot = { items: [], loading: true, stale: true, error: '', busyId: null };
+const subscribers = new Map<(value: Snapshot) => void, number>();
 let inbox = emptyInbox;
 let readSeq = 0;
 let sessionAbort: AbortController | undefined;
@@ -246,7 +246,7 @@ let resolving: DecisionItem | undefined;
 
 function publish(patch: Partial<Snapshot>) {
   inbox = { ...inbox, ...patch };
-  subscribers.forEach(notify => notify(inbox));
+  for (const notify of subscribers.keys()) notify(inbox);
 }
 
 function validCount(value: unknown): value is number {
@@ -263,33 +263,36 @@ function inboxUpdated(event: Event) {
 function reloadInbox() {
   if (!subscribers.size) return;
   const seq = ++readSeq;
-  publish({ loading: true, error: '' });
+  publish({ loading: true, stale: true, error: '' });
   // Coalesce this turn's invalidations. Supersede earlier reads without aborting the session.
   queueMicrotask(async () => {
     if (seq !== readSeq || !sessionAbort || sessionAbort.signal.aborted) return;
     const isCurrent = () => seq === readSeq && subscribers.size > 0 && !sessionAbort?.signal.aborted;
     try {
-      const res = await apiFetch<InboxResponse>('/api/inbox?status=pending&limit=50', { signal: sessionAbort.signal });
+      const limit = Math.max(...subscribers.values());
+      const res = await apiFetch<InboxResponse>(`/api/inbox?status=pending&limit=${limit}`, { signal: sessionAbort.signal });
       if (!isCurrent()) return;
       const items = new Map<string, DecisionItem>();
       if (Array.isArray(res.items)) for (const row of res.items) {
         if (row?.id && (!row.status || row.status === 'pending')) items.set(row.id, row);
       }
       const count = validCount(res.pending_count) ? res.pending_count : items.size;
-      publish({ items: [...items.values()], count, loading: false });
+      publish({ items: [...items.values()], count, loading: false, stale: false });
     } catch (err) {
       if (isCurrent()) publish({ error: errorText(err), loading: false });
     }
   });
 }
 
-function subscribeInbox(notify: (value: Snapshot) => void) {
-  subscribers.add(notify);
+function subscribeInbox(notify: (value: Snapshot) => void, limit: number) {
+  const previous = Math.max(0, ...subscribers.values());
+  subscribers.set(notify, limit);
   if (subscribers.size === 1) {
     sessionAbort = new AbortController();
     window.addEventListener('inbox.updated', inboxUpdated);
     reloadInbox();
-  } else notify(inbox);
+  } else if (limit > previous && (inbox.loading || inbox.items.length === previous)) reloadInbox();
+  else notify(inbox);
   return () => {
     subscribers.delete(notify);
     if (subscribers.size) return;
@@ -302,15 +305,16 @@ function subscribeInbox(notify: (value: Snapshot) => void) {
   };
 }
 
-export default function DecisionInbox({ revision, onCount, close, localSetup = false }: {
-  revision: number;
+type InboxProps = {
+  revision?: number;
   localSetup?: boolean;
   onCount: (count: number) => void;
-  close: () => void;
-}) {
+};
+
+export function useDecisionInbox({ revision, onCount, localSetup = false, triage = false }: InboxProps & { triage?: boolean }) {
   const localSetupRef = useRef(localSetup);
   localSetupRef.current = localSetup;
-  const [{ items, count, loading, error, busyId }, setInbox] = useState(emptyInbox);
+  const [{ items, count, loading, stale, error, busyId }, setInbox] = useState(emptyInbox);
   const [choices, setChoices] = useState(() => new Map<string, string>());
   const [reasons, setReasons] = useState<Record<string, string>>({});
   const [freeAnswers, setFreeAnswers] = useState<Record<string, string>>({});
@@ -318,7 +322,7 @@ export default function DecisionInbox({ revision, onCount, close, localSetup = f
   const [notes, setNotes] = useState<Record<string, string>>({});
   const lastRevision = useRef(revision);
   const lastCount = useRef<number>();
-  useEffect(() => subscribeInbox(setInbox), []);
+  useEffect(() => subscribeInbox(setInbox, triage ? 20 : 50), [triage]);
   useEffect(() => {
     if (lastRevision.current !== revision && !inbox.loading) reloadInbox();
     lastRevision.current = revision;
@@ -330,8 +334,8 @@ export default function DecisionInbox({ revision, onCount, close, localSetup = f
   }, [count, onCount]);
 
   async function submit(item: DecisionItem, decision: DecisionAction, explicitAnswer?: string | Record<string, unknown>) {
-    if (resolving || inbox.loading || !subscribers.has(setInbox) || !inbox.items.includes(item)) return;
-    if (item.source === 'mcp' && decision === 'cancel' && !localSetupRef.current) return;
+    if (resolving || inbox.loading || inbox.stale || !subscribers.has(setInbox) || !inbox.items.includes(item)) return;
+    if (decision === 'cancel' && (triage || (item.source === 'mcp' && !localSetupRef.current))) return;
     if (item.filtered && (decision === 'accept' || decision === 'answer')) return;
     if (item.kind === 'approval' && item.options?.length) {
       if (decision === 'accept') return;
@@ -353,7 +357,7 @@ export default function DecisionInbox({ revision, onCount, close, localSetup = f
       } else if (trimmedReason && res.reason_forwarded === false) {
         setNotes(prev => ({ ...prev, [item.id]: t('inboxReasonSavedLocally') }));
       }
-      reloadInbox();
+      window.dispatchEvent(new Event('inbox.updated'));
     } catch (err) {
       if (resolving !== item) return;
       if (err instanceof ApiError && err.code === 'needs_reconcile') {
@@ -370,33 +374,39 @@ export default function DecisionInbox({ revision, onCount, close, localSetup = f
     }
   }
 
+  const card = (item: DecisionItem) => <DecisionItemCard key={item.id} item={item} busy={loading || stale || busyId !== null}
+    canCancel={!triage && (item.source !== 'mcp' || localSetup)}
+    choice={choices.get(item.id)} onChoice={value => setChoices(prev => new Map(prev).set(item.id, value))}
+    reason={answerFor(reasons, item.id)}
+    freeAnswer={answerFor(freeAnswers, item.id)}
+    answersById={questionAnswers.get(item.id) ?? emptyAnswers}
+    note={answerFor(notes, item.id)}
+    onReason={value => setReasons(prev => ({ ...prev, [item.id]: value }))}
+    onFreeAnswer={value => setFreeAnswers(prev => ({ ...prev, [item.id]: value }))}
+    onQuestionAnswer={(qid, value) => setQuestionAnswers(prev => {
+      const answers: Record<string, string> = Object.assign(Object.create(null), prev.get(item.id));
+      answers[qid] = value;
+      return new Map(prev).set(item.id, answers);
+    })}
+    onSubmit={(decision, answer) => void submit(item, decision, answer)}/>;
+  const refreshing = loading || busyId !== null;
+  const refresh = <button type="button" class="btn" disabled={refreshing}
+    title={refreshing ? t('readingData') : undefined} onClick={reloadInbox}>{t('refresh')}</button>;
+  return { items, count, loading, error, busyId, card, refresh };
+}
+
+export default function DecisionInbox({ close, ...props }: InboxProps & { close: () => void }) {
+  const { items, count, loading, error, busyId, card, refresh } = useDecisionInbox(props);
   return <Modal title={t('inboxTitle')} close={close} busy={busyId !== null}>
     <div class="stack">
       <div class="row spread wrap">
         <span class="muted">{count ? t('inboxPending', { count }) : ''}</span>
-        <button type="button" disabled={loading || busyId !== null}
-          title={loading || busyId !== null ? t('readingData') : undefined} onClick={reloadInbox}>{t('refresh')}</button>
+        {refresh}
       </div>
       {error && <Notice error>{error}</Notice>}
       {loading && items.length === 0 && <Notice>{t('readingData')}</Notice>}
       {!loading && items.length === 0 && !error && <Notice>{t('inboxEmpty')}</Notice>}
-      {items.length > 0 && <div class="stack inbox-list">
-        {items.map(item => <DecisionItemCard key={item.id} item={item} busy={loading || busyId !== null}
-          canCancel={item.source !== 'mcp' || localSetup}
-          choice={choices.get(item.id)} onChoice={value => setChoices(prev => new Map(prev).set(item.id, value))}
-          reason={answerFor(reasons, item.id)}
-          freeAnswer={answerFor(freeAnswers, item.id)}
-          answersById={questionAnswers.get(item.id) ?? emptyAnswers}
-          note={answerFor(notes, item.id)}
-          onReason={value => setReasons(prev => ({ ...prev, [item.id]: value }))}
-          onFreeAnswer={value => setFreeAnswers(prev => ({ ...prev, [item.id]: value }))}
-          onQuestionAnswer={(qid, value) => setQuestionAnswers(prev => {
-            const answers: Record<string, string> = Object.assign(Object.create(null), prev.get(item.id));
-            answers[qid] = value;
-            return new Map(prev).set(item.id, answers);
-          })}
-          onSubmit={(decision, answer) => void submit(item, decision, answer)}/>)}
-      </div>}
+      {items.length > 0 && <div class="stack inbox-list">{items.map(card)}</div>}
     </div>
   </Modal>;
 }

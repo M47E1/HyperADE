@@ -42,6 +42,7 @@ class Element {
   oninput = null;
   onchange = null;
   onsubmit = null;
+  ontoggle = null;
   constructor(name, data) {
     this.nodeType = name ? 1 : 3;
     this.localName = name;
@@ -358,7 +359,13 @@ for (const view of ['setup', 'qr', 'tailscale']) {
       else { state.demo = false; state.modeError = ''; state.mesh.local_setup = true; }
     };
     await mount(view === 'setup' ? 'setup' : 'qr');
-    if (view === 'tailscale') await flush(() => button('privateAccess').fire('click'));
+    if (view !== 'setup') {
+      assert.ok(root.textContent.includes(labels.directTitle));
+      assert.equal(requests(cloudflarePath).length, 0);
+      const advanced = root.all('details').find(el => el.class === 'qr-advanced');
+      assert.ok(!advanced.open);
+      if (view === 'qr') await flush(() => { advanced.open = true; advanced.fire('toggle'); });
+    }
     assert.equal(requests(setupPath).length + requests(firewallPath).length, 0);
     assert.equal(button('firewallCheck'), undefined);
     const key = view === 'setup' ? 'setupExitDemo' : 'qrExitDemo';

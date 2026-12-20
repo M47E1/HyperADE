@@ -88,6 +88,15 @@ export default function OnboardingModal({ open, step, onStepChange, onPause, onC
             <strong>{t('pairHosts')}</strong><small>{t('pairCardHint')}</small><span aria-hidden="true">→</span>
           </button>
         </div>
+        <section class="onboarding-direct stack">
+          <strong>{t('directTitle')}</strong>
+          {local?.tailscale_ip && <code>{local.tailscale_ip}</code>}
+          <small>{t('directHint')}</small>
+        </section>
+        <details class="onboarding-advanced">
+          <summary>{t('advancedAccess')}</summary>
+          <p>{t('advancedHint')}</p>
+        </details>
       </div>}
       {step === 2 && <div class="onboarding-integration stack">
         <h3>{t('integration')}</h3>

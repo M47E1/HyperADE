@@ -1,16 +1,36 @@
+import { WORKTREE_ENV_KEYS, WORKTREE_PORT_BASE, WORKTREE_PORT_STRIDE } from '../../protocol/ts';
 import { agentPath, apiFetch, fetchApiResponse, post, segment, threadPath } from './api';
 import { t } from './i18n';
 import { readWorkspaces } from './routeApi';
 import type { AgentTarget, Checkpoint, GitDiffResponse, Workspace } from './types';
 
-export type Worktree = { task_id: string; branch: string };
+export type Worktree = {
+  task_id: string; branch: string; head?: string; dirty?: boolean | null; dirty_count?: number | null;
+  ahead?: number | null; behind?: number | null; slot_id?: number | null; port_base?: number | null; linked_dirs?: string[];
+};
 export type CreatedTree = Worktree & { workspace_id: string; workspace: Workspace };
 export type GitAction = (write: () => Promise<void>, report: (message: string) => void) => void;
-type TreeEntry = Worktree & { path: string; is_hyperade: boolean };
+export type WorktreeEntry = Omit<Worktree, 'task_id'> & { task_id: string | null; path: string; is_hyperade: boolean };
+type PruneEntry = Pick<Worktree, 'task_id' | 'branch'> & { branch_deleted?: boolean };
+export type PruneResult = {
+  target_ref: string; pruned: (PruneEntry & { ok?: boolean })[]; skipped: (PruneEntry & { reason: string })[];
+};
 export type Patch = Pick<GitDiffResponse, 'files' | 'diff' | 'truncated' | 'redacted' | 'binary'>;
 
 export const readWorktrees = (target: AgentTarget, workspace_id: string, signal: AbortSignal) =>
-  apiFetch<TreeEntry[]>(`${agentPath(target)}/worktrees?${new URLSearchParams({ workspace_id })}`, { signal });
+  apiFetch<WorktreeEntry[]>(`${agentPath(target)}/worktrees?${new URLSearchParams({ workspace_id })}`, { signal });
+
+export const pruneWorktrees = (target: AgentTarget, workspace_id: string, target_ref?: string) =>
+  post<PruneResult>(`${agentPath(target)}/worktrees/prune`, { workspace_id, target_ref });
+
+export const worktreePort = (entry: WorktreeEntry | Worktree) =>
+  entry.port_base ?? (entry.slot_id == null ? undefined : WORKTREE_PORT_BASE + entry.slot_id * WORKTREE_PORT_STRIDE);
+
+export function worktreeEnvSnippet(entry: WorktreeEntry | Worktree) {
+  if (!entry.task_id || entry.slot_id == null) return '';
+  const values = [entry.task_id, entry.slot_id, worktreePort(entry)];
+  return WORKTREE_ENV_KEYS.map((key, i) => key + '=' + values[i]).join(' ');
+}
 
 export async function createWorktree(target: AgentTarget, workspace_id: string, task_id: string, retry: boolean) {
   const signal = AbortSignal.timeout(60_000);
@@ -23,7 +43,7 @@ export async function createWorktree(target: AgentTarget, workspace_id: string, 
       const workspace = (await readWorkspaces(target, signal)).find(row => row.path && row.path === entry.path);
       if (!entry.is_hyperade || entry.task_id !== task_id || !workspace?.id || workspace.id === workspace_id)
         throw new Error(t('worktreeAck'));
-      return { task_id, branch, workspace, workspace_id: workspace.id };
+      return { ...entry, task_id, branch, workspace, workspace_id: workspace.id };
     }
   }
   const tree = await post<CreatedTree>(`${agentPath(target)}/worktrees`, { workspace_id, task_id }, signal);

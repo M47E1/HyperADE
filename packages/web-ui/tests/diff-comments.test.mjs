@@ -342,7 +342,7 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
     return `
       import { startTurn } from '../routeApi';
       import { readCheckpointDiff } from '../commanderOpsApi';
-      export function bind(target, isolated, thread = '', draft = '', attachments = []) {
+      export function bind(target, isolated, thread = '', draft = '', attachments = [], executionPolicy = 'default') {
         const selection = { workspace: 'w' }, workspaces = [{ id: 'w' }], useRepository = () => [{ git: true }];
         const demo = false, blocked = false, uploading = false, running = false, restart = false, busy = '';
         const treeTask = {}, recovery = 0, isolationHint = () => '', created = undefined;
@@ -378,6 +378,10 @@ test('Commander blocks cross-worktree handoff and sends only comments, preservin
   assert.deepEqual(calls, [[agent + '/turns', 'POST', {
     prompt: markdown, thread_id: 't', workspace_id: 'w', request_id: 'id', expected_turn_seq: 2,
   }]]);
+  const readOnly = bind(target, false, 't', '', [], 'read_only');
+  readOnly.send(markdown, () => {});
+  await readOnly.finish();
+  assert.deepEqual(calls[1][2], { ...calls[0][2], execution_policy: 'read_only' });
 });
 
 test('Commander verifies the primary session before switching and only populates the verified scope', async () => {

@@ -1,5 +1,5 @@
 export type Side = 'old' | 'new';
-export type DiffComment = { path: string; line: number; side: Side; snippet: string; comment: string };
+export type DiffComment = { path: string; line: number; endLine?: number; side: Side; snippet: string; comment: string };
 export type DiffLine = {
   kind: 'meta' | 'hunk' | 'context' | 'add' | 'delete';
   text: string;
@@ -9,6 +9,7 @@ export type DiffLine = {
 };
 export type DiffRow = { left?: DiffLine; right?: DiffLine; full?: DiffLine };
 export const LINE_PAGE = 400;
+export const MAX_COMMENT_CHARS = 2000;
 
 export function parseUnified(patch: string): DiffLine[] {
   const lines = patch.split(/\r?\n/);
@@ -55,9 +56,36 @@ export function splitDiff(lines: DiffLine[]): DiffRow[] {
   return rows;
 }
 
-export function commentsMarkdown(comments: DiffComment[]) {
-  return comments.map(({ path, line, side, snippet, comment }) => {
-    const fence = '`'.repeat(1 + Math.max(0, ...Array.from(path.matchAll(/`+/g), m => m[0].length)));
-    return `### ${fence}${path}:${line}${fence} (${side})\n\n>     ${snippet}\n\n${comment}`;
+export function lineLabel({ line, endLine }: DiffComment) {
+  return endLine != null && endLine > line ? line + '-' + endLine : String(line);
+}
+
+export function commentsMarkdown(comments: DiffComment[], head?: string | null) {
+  const prefix = head ? 'Review on `' + head.slice(0, 7) + '`\n\n' : '';
+  return prefix + comments.map(note => {
+    const { path, line, endLine, side, comment } = note;
+    const snippet = endLine != null && endLine > line
+      ? note.snippet.slice(0, 1024).replaceAll('\n', '\n>     ') : note.snippet;
+    const fence = '`'.repeat(1 + (path.match(/`+/g) ?? []).reduce((max, s) => Math.max(max, s.length), 0));
+    return `### ${fence}${path}:${lineLabel(note)}${fence} (${side})\n\n>     ${snippet}\n\n${comment}`;
   }).join('\n\n');
+}
+
+export function loadDiffComments(key: string): DiffComment[] {
+  try {
+    const rows = JSON.parse(sessionStorage.getItem(key) ?? '[]');
+    if (Array.isArray(rows)) return rows.filter(row =>
+      typeof row?.path === 'string' && row.path && (row.side === 'new' || row.side === 'old') &&
+      Number.isSafeInteger(row.line) && row.line > 0 &&
+      (row.endLine === undefined || (Number.isSafeInteger(row.endLine) && row.endLine >= row.line)) &&
+      typeof row.snippet === 'string' && typeof row.comment === 'string' && row.comment.trim());
+  } catch { /* Storage may be unavailable or malformed. */ }
+  return [];
+}
+
+export function saveDiffComments(key: string, comments: DiffComment[]) {
+  try {
+    if (comments.length) sessionStorage.setItem(key, JSON.stringify(comments));
+    else sessionStorage.removeItem(key);
+  } catch { /* Keep the in-memory review. */ }
 }

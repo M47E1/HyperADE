@@ -10,6 +10,7 @@ import { Modal, Notice } from '../ui';
 export const SECOND_LOOK_MAX_FOCUS = 1000;
 
 export interface SecondLookSource {
+  initialFocus?: string;
   nodeId: string;
   adapterId: string;
   threadId: string;
@@ -23,14 +24,15 @@ export interface SecondLookErrorInfo {
   key?: Key;
 }
 
-type AdapterLike = Pick<MeshAdapter, 'id' | 'capabilities'> & {
+type AdapterLike = Pick<MeshAdapter, 'id' | 'capabilities' | 'policy_support'> & {
   read_only_mode?: unknown;
   skip_permissions?: unknown;
 };
 
-export function classifyAdapterReadOnly(adapter?: AdapterLike): ReadOnlyMode {
-  if (!adapter || adapter.skip_permissions === true) return 'prompt_only';
-  const caps = adapter.capabilities as Record<string, unknown> | undefined;
+export function classifyAdapterReadOnly(adapter?: AdapterLike, local = true): ReadOnlyMode | 'unsupported' {
+  if (adapter?.policy_support?.read_only) return adapter.policy_support.read_only;
+  if (!local || !adapter || adapter.skip_permissions === true) return 'prompt_only';
+  const caps = adapter.capabilities;
   if (adapter.id === 'agy-acp' && caps?.approvals === false) return 'prompt_only';
   if (adapter.read_only_mode === 'enforced' || caps?.read_only_enforced === true) return 'enforced';
   return 'prompt_only';
@@ -92,7 +94,7 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
   const [targetAdapterId, setTargetAdapterId] = useState(() =>
     selectedNode ? defaultAdapterFor(selectedNode.adapters, selectedNode.id === source.nodeId ? source.adapterId : undefined) : '',
   );
-  const [focus, setFocus] = useState('');
+  const [focus, setFocus] = useState(() => sliceCodePoints(source.initialFocus ?? '', SECOND_LOOK_MAX_FOCUS));
   const [includeDiff, setIncludeDiff] = useState(true);
   const [confirmTarget, setConfirmTarget] = useState(false);
   const [targetPrompt, setTargetPrompt] = useState<{ scope: string; reason?: string }>();
@@ -140,7 +142,8 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
   }, [result, selectedNode, targetNodeId, targetAdapterId, source.nodeId, source.adapterId]);
 
   const selectedAdapter = selectedNode?.adapters.find(a => a.id === targetAdapterId);
-  const targetValid = Boolean(selectedNode && selectedAdapter);
+  const readOnlyMode = classifyAdapterReadOnly(selectedAdapter, selectedNode?.id === selfId);
+  const targetValid = Boolean(selectedNode && selectedAdapter && readOnlyMode !== 'unsupported');
   const targetScope = JSON.stringify([targetNodeId, targetAdapterId]);
   const diffScope = JSON.stringify([targetNodeId, targetAdapterId, includeDiff]);
   const isCrossNode = Boolean(targetNodeId && targetNodeId !== source.nodeId);
@@ -156,12 +159,12 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
           : undefined
   );
   const sensitiveWarnings = sensitivePrompt?.scope === diffScope ? sensitivePrompt.warnings : undefined;
-  const readOnlyMode = selectedNode?.id === selfId ? classifyAdapterReadOnly(selectedAdapter) : 'prompt_only';
   const focusCount = [...focus].length;
   const canSubmit = !demo && !submitting && targetValid && !result
     && (!needsTargetConfirm || confirmTarget)
     && (!sensitiveWarnings || confirmSensitive);
   const submitHint = demo ? t('secondLookErrForbidden') : submitting ? t('secondLookStarting')
+    : readOnlyMode === 'unsupported' ? t('policyUnsupported')
     : !targetValid ? t('secondLookNoTargets') : needsTargetConfirm && !confirmTarget ? t(secondLookTargetReasonKey(targetReason))
     : sensitiveWarnings && !confirmSensitive ? t('secondLookConfirmSensitive') : undefined;
 
@@ -292,11 +295,12 @@ export default function SecondLookModal({ source, epoch, canSplit, close, onOpen
               resetTargetConfirmations();
             }}>
               {(selectedNode?.adapters ?? []).map(adapter =>
-                <option key={adapter.id} value={adapter.id}>{agentDisplay(adapter.id, adapter.display_name)}</option>)}
+                <option key={adapter.id} value={adapter.id} disabled={adapter.policy_support?.read_only === 'unsupported'}>
+                  {agentDisplay(adapter.id, adapter.display_name)}</option>)}
             </select>
           </label>
         </div>
-        {readOnlyMode === 'enforced' ? <div class="row wrap">
+        {readOnlyMode === 'unsupported' ? null : readOnlyMode === 'enforced' ? <div class="row wrap">
           <span class="badge">{t('secondLookModeEnforced')}</span>
           <small class="muted">{t('secondLookModeEnforcedHint')}</small>
         </div> : <div class="cmd-warn-banner" role="status">

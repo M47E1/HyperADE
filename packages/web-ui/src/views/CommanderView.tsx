@@ -30,6 +30,8 @@ import { Modal } from '../ui';
 import { Artifacts, useArtifactPreview } from '../ReplyArtifacts';
 import { checkpointSeq, finalProjection, MessageBlocks, splitHistory, turnMessages, TurnDiff, type DiffRequest } from './MessageBlocks';
 import type { HandoffSource } from '../handoffApi';
+import type { ExecutionPolicy } from '../../../protocol/ts';
+import { PolicySelector, policyErrorKey } from './PolicySelector';
 import type { SecondLookSource } from './SecondLookModal';
 import { clampExtraPanes, isSplitDiffValid, maxSplitColumns, resolveRedirectThread, type PaneIdentity, type RaceMeta, type SplitPaneState } from '../splitHelpers';
 import type { PaneLocalState, PaneRetryState, PaneStatus, ReviewStore, SplitDiffActions, SplitDiffRequest } from './SplitAgentPane';
@@ -38,6 +40,7 @@ import UsageBadge from './UsageBadge';
 
 const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 const GitDiffModal = lazy(() => withScope('modals', import('./GitDiffModal')));
+const WorktreeHygieneDrawer = lazy(() => withScope('modals', import('./WorktreeHygieneDrawer')));
 const AgentManagerModal = lazy(() => withScope('modals', import('./AgentManagerModal')));
 const GlobalSearchModal = lazy(() => import('./GlobalSearchModal'));
 const TerminalDrawer = lazy(() => import('./TerminalDrawer'));
@@ -383,6 +386,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const [workspaceError, setWorkspaceError] = useState('');
   const [detailError, setDetailError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [hygiene, setHygiene] = useState('');
+  const [policy, setPolicy] = useState<ExecutionPolicy>('default');
   const [listRefresh, setListRefresh] = useState(0);
   const [detailRefresh, setDetailRefresh] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -611,6 +616,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   useEffect(() => {
     pinned.current = true;
     setExportOpen(false);
+    setPolicy('default');
+    setHygiene('');
     const prevScope = prevScopeRef.current;
     prevScopeRef.current = { paneId: primaryPaneId, targetKey: primaryTargetKey, thread, workspace: selection.workspace };
     const pending = primaryReview.current;
@@ -746,6 +753,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             case 'invalid_request': return reportError(t('projectInvalidRequest'));
           }
         }
+        const policyError = kind === 'send' && policyErrorKey(error);
+        if (policyError) return reportError(t(policyError));
         const conflict = (kind === 'send' || kind === 'steer' || kind === 'stop') && turnConflict(error);
         const localOnly = error instanceof ApiError && (error.code === 'checkpoint_restore_local_only' || error.code === 'worktree_force_local_only');
         reportError(localOnly ? t('desktopGitOnly') : conflict || errorText(error));
@@ -832,6 +841,13 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
       setPatch({ ...request, scope: diffScope });
     }, [diffScope, onCloseSplitDiff]) };
   const diffOpen = patch?.scope === diffScope;
+  const policySupport = health?.policy_support ?? agent?.policy_support;
+  const localSetup = mesh?.local_setup === true;
+  const canFullAccess = localSetup && !demo && node.transport === 'loopback';
+  const inWorktree = !!tree || isolate;
+  const executionPolicy = demo || policySupport?.[policy] === 'unsupported' ||
+    (policy === 'full_access' && !canFullAccess) || (policy === 'workspace_auto' && !inWorktree) ? 'default' : policy;
+  useEffect(() => { if (executionPolicy !== policy) setPolicy('default'); }, [executionPolicy, policy]);
   const lastReply = useMemo(() => !demo && thread && !blocked && onOpenSecondLook && live.detail
     ? secondLookReplyIndex(live.detail, running || !final) : -1,
     [demo, thread, blocked, onOpenSecondLook, live.detail, running, final]);
@@ -1230,6 +1246,7 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         const contextBlock = !delivered && attachedContexts.length && extMod ? extMod.formatContextBlock(attachedContexts) : '';
         const fullPrompt = contextBlock ? `${contextBlock}\n\n${prompt}` : prompt;
         const body = { prompt: fullPrompt, thread_id: thread || undefined,
+          ...(executionPolicy !== 'default' && { execution_policy: executionPolicy }),
           workspace_id: workspace || undefined,
           model: model || undefined, effort: effort || undefined, media_ids: media_ids.length ? media_ids : undefined };
         const context = JSON.stringify(body);
@@ -1583,6 +1600,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             title={t('terminalTitle')} onClick={() => setTerminalScope(terminalTarget)}>{t('terminalTitle')}</button>}
           {canOpenMade && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
+          {repo?.git && !demo && activeWorkspaceId && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
+            disabled={blocked} onClick={() => setHygiene(diffScope)}>{t('treeHygiene')}</button>}
           {activeWorkspaceId && <button type="button" class="war-mini-btn" aria-pressed={diffOpen && !patch.seq}
             onClick={() => rowProps.openDiff({})}>{t('gitChanges')}</button>}
           {thread && !demo && checkpoint != null && <button type="button" class="war-mini-btn"
@@ -1763,7 +1782,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
               </button>
             </span>)}
           </div>}
-          {(showIsolation || (supportsModels && !!catalog?.models.length)) && <div class="cmd-turn-tools">
+          {(!demo || (supportsModels && !!catalog?.models.length)) && <div class="cmd-turn-tools">
+            {!demo && <PolicySelector value={executionPolicy} onChange={setPolicy} disabled={blocked || running}
+              policySupport={policySupport} readOnlyEnforced={capabilities.read_only_enforced}
+              inWorktree={inWorktree} canFullAccess={canFullAccess}/>}
             {showIsolation && <label class="cmd-isolate">
               <input type="checkbox" role="switch" checked={isolated} disabled={blocked || !!draftTree}
                 onChange={e => setIsolated(e.currentTarget.checked)}/>{t('isolatedWorktree')}
@@ -1872,12 +1894,21 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             });
           }
         }}/>}
+      {hygiene === diffScope && !demo && <Suspense fallback={null}>
+        <WorktreeHygieneDrawer target={target} workspaceId={activeWorkspaceId} localSetup={localSetup} demo={demo}
+          disabled={gitDisabled} busy={busy === 'git'} run={runGit}
+          close={() => setHygiene('')} onPruned={() => { refreshWorkspaces(); setListRefresh(v => v + 1); retryRepo(); }}/>
+      </Suspense>}
       {diffOpen && <Suspense fallback={null}>
         <GitDiffModal key={JSON.stringify([diffScope, patch.seq])}
           target={target} workspaceId={activeWorkspaceId} workspaceName={activeWorkspaceName} root={activeWorkspace?.path}
           primaryId={primaryId} openPrimary={openPrimary}
           thread={thread} request={patch} readCheckpoint={readCheckpointDiff} tree={tree} sessions={reviews.sessions}
           demo={demo} revision={live.detailVersion} isolating={isolate}
+          onSecondLook={thread && !demo ? initialFocus => {
+            setPatch(undefined);
+            onOpenSecondLook?.({ nodeId: target.node, adapterId: target.adapter, threadId: thread, initialFocus });
+          } : undefined}
           disabled={gitDisabled} busy={!!busy} run={runGit} close={() => setPatch(undefined)}
           fill={!blocked && !demo && !isolate ? fillPrompt : undefined}
           send={ready && !demo && !isolate && !restart && (thread || (!draft && !attachments.length)) ? sendPrompt : undefined}/>
@@ -1886,6 +1917,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
         <GitDiffModal key={'split:' + JSON.stringify([splitDiff.paneId, splitDiff.target.node, splitDiff.target.adapter, splitDiff.workspaceId, splitDiff.thread, splitDiff.request?.seq])}
           target={splitDiff.target} workspaceId={splitDiff.workspaceId} workspaceName={splitDiff.workspaceName} root={splitDiff.root}
           primaryId={splitRepo?.primaryId} thread={splitDiff.thread} request={splitDiff.request} readCheckpoint={readCheckpointDiff}
+          onSecondLook={splitDiff.thread && !demo ? initialFocus => {
+            onCloseSplitDiff();
+            onOpenSecondLook?.({ nodeId: splitDiff.target.node, adapterId: splitDiff.target.adapter, threadId: splitDiff.thread!, initialFocus });
+          } : undefined}
           fill={reviewReady ? text => currentSplitActions()?.fill(text) ?? false : undefined}
           send={reviewReady && splitStatus.sendReady ? (text, delivered, report) => currentSplitActions()?.send(text, delivered, report) : undefined}
           openPrimary={reviewReady && splitStatus.openReady ? async (workspace, prompt) =>

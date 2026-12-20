@@ -1,5 +1,5 @@
 import type { Locale } from './i18n';
-import type { Message } from '../../protocol/ts';
+import type { ExecutionPolicy, Message, PolicyEnforcement, PolicySupport } from '../../protocol/ts';
 export type { Message, ContentBlock, TurnMeta, TurnBlock, EventType as AgentEventType, AgentEvent } from '../../protocol/ts';
 
 export const tabs = ['topology', 'commander', 'drop', 'theme'] as const;
@@ -176,10 +176,10 @@ export interface Checkpoint {
 }
 export interface WorkspaceRequest { name: string; parent_id?: string; git_init: boolean }
 export interface AgentTarget { node: string; adapter: AdapterId }
-export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces', boolean>>;
+export type AgentCapabilities = Partial<Record<'steer' | 'approvals' | 'media' | 'models' | 'workspaces' | 'read_only_enforced', boolean>>;
 export type ProbeStatus = 'ready' | 'needs_login' | 'error' | 'not_installed' | 'unverified';
 export const probeLabel = { ready: 'connected', needs_login: 'login', error: 'startError', not_installed: 'missing', unverified: 'checking' } as const;
-export interface AgentHealth { online: boolean; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
+export interface AgentHealth { online: boolean; policy_support?: PolicySupport; capabilities?: AgentCapabilities; steer_mode?: 'native' | 'restart'; probe_status?: ProbeStatus }
 export interface MeshAdapter extends Partial<AgentHealth> { id: AdapterId; display_name?: string }
 export interface ModelCatalog {
   models: { id: string; label: string; efforts: string[]; default_effort: string | null }[];
@@ -228,11 +228,15 @@ export interface ThreadDetail extends Thread {
   node_instance_id?: string;
 }
 export interface TurnRequest {
+  execution_policy?: ExecutionPolicy;
   prompt: string; thread_id?: string; workspace_id?: string; request_id: string;
   model?: string; effort?: string; media_ids?: string[];
   expected_turn_seq?: number;
 }
-export interface TurnReceipt { thread_id: string; turn_id?: string; status: string; turn_seq?: number; node_instance_id?: string }
+export interface TurnReceipt {
+  thread_id: string; turn_id?: string; status: string; turn_seq?: number; node_instance_id?: string;
+  execution_policy?: ExecutionPolicy; policy_enforcement?: PolicyEnforcement;
+}
 
 export interface DropFile { name: string; size: number; mtime: number }
 export interface DropRecent { files: DropFile[]; truncated?: boolean }
