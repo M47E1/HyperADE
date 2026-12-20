@@ -1,106 +1,297 @@
-.room-ui {
-  --room-fill: color-mix(in srgb, var(--second) 9%, var(--card));
-  --room-hot: color-mix(in srgb, var(--accent) 19%, var(--card));
-  min-width: 0;
-  overflow-wrap: anywhere;
-  line-height: 1.45;
-  accent-color: var(--accent-ink);
-}
-.room-ui :is(h1, h2, h3):not(:where(dialog *)) { font-weight: 750; line-height: 1.25 }
-.room-ui h1 { font-size: 21px }
-.room-ui h2:not(:where(dialog *)) { font-size: 19px }
-.room-ui h3:not(:where(dialog *)) { font-size: 16px }
-.room-ui :is(.row > *, select, input, textarea, fieldset) { min-width: 0; max-width: 100% }
-.room-ui :where(button:not(.primary,.icon-button,dialog *), .room-link) {
-  min-height: 34px;
-  padding: 6px 12px;
-  background: var(--room-fill);
-  border: 1px solid var(--btn-border);
-  border-radius: var(--ctrl-radius);
-  clip-path: none;
-  font-weight: 600;
-}
-.room-ui :is(button:not(.primary,.icon-button):enabled:hover, .room-link:hover, button[aria-current], button[aria-pressed=true]):not(:where(dialog *)) {
-  background: var(--room-hot);
-  color: var(--accent-ink);
-}
-.room-ui .room-danger { color: color-mix(in srgb, var(--bad) 57%, var(--ink)) }
-.room-ui textarea { flex: 1; width: 100%; resize: vertical; line-height: 1.5 }
-.room-ui input[type=checkbox] { flex: none; width: 17px; height: 17px; margin: 0; clip-path: none }
-.room-form { border: 0; margin: 0; padding: 0 }
-.room-fields, .room-cards, .room-layout { display: grid; gap: 14px }
-.room-fields, .room-cards { grid-template-columns: repeat(2, minmax(0, 1fr)) }
-.room-layout { grid-template-columns: clamp(240px, 21vw, 320px) minmax(0, 1fr) }
-.room-layout, .room-cards { align-items: start }
-.room-list { max-height: 64dvh; overflow-y: auto; gap: 5px }
-.room-choice { justify-content: space-between; text-align: start; gap: 10px }
-.room-choice strong { flex: 1 }
-.room-count, .room-log small { color: var(--muted); font: 12px var(--mono) }
-.room-banner {
-  padding: 12px 14px;
-  font-weight: 700;
-  background: color-mix(in srgb, var(--warn) 20%, var(--panel));
-  border-radius: 10px;
-}
-.room-fold > summary { cursor: pointer; font-size: 15px; font-weight: 700; padding: 4px }
-.room-fold > summary::marker { color: var(--second-ink) }
-.room-fold > summary .room-count { margin-inline: 6px }
-.room-fold[open] > summary { margin-bottom: 10px }
-.room-tile, .room-receiver { padding: 12px; background: var(--card); border-radius: 10px }
-.room-start { background: var(--room-fill) }
-.room-start ol { list-style: decimal; padding-inline-start: 1.5em; line-height: 1.7 }
-.room-tile .room-badge, .room-message .room-badge { background: var(--panel) }
-.room-badge {
-  display: inline-flex;
-  width: fit-content;
-  padding: 4px 9px;
-  border-radius: 12px;
-  background: var(--room-fill);
-  color: var(--muted);
-  font: 600 12px/1.3 var(--ui);
-}
-.room-badge:is([data-state=active], [data-state=ok], [data-state=done], [data-state=idle]) { color: var(--mint-ink) }
-.room-badge:is([data-state=busy], [data-state=doing], [data-state=running]) { color: var(--second-ink) }
-.room-badge:is([data-state=need], [data-state=waiting], [data-state=paused]) { color: var(--accent-ink) }
-.room-badge:is([data-state=failed], [data-state=timeout], [data-state=full_access]) {
-  background: color-mix(in srgb, var(--bad) 20%, var(--panel));
-  color: var(--ink);
-}
-.room-preview pre {
-  max-height: 12em;
-  overflow: auto;
-  background: var(--bg);
-  padding: 9px;
-  font: 12px/1.55 var(--mono);
-}
-.room-copy, .room-preview pre { white-space: pre-wrap; overflow-wrap: anywhere }
-.room-feed[hidden] { display: none }
-.room-log { max-height: 47dvh; overflow-y: auto; padding: 4px; overscroll-behavior: contain }
-.room-message {
-  align-self: flex-start;
-  max-width: min(92%, 80ch);
-  background: var(--card);
-  padding: 11px 14px;
-  border-radius: 12px;
-}
-.room-message .room-copy { margin-top: 6px; line-height: 1.6 }
-.room-message[data-kind=user] { align-self: flex-end; background: var(--room-hot) }
-.room-message[data-kind=question] { background: color-mix(in srgb, var(--warn) 14%, var(--card)) }
-.room-message[data-kind=answer] { background: color-mix(in srgb, var(--mint-ink) 12%, var(--card)) }
-.room-message[data-kind=review] { background: color-mix(in srgb, var(--second) 16%, var(--card)) }
-.room-message[data-kind=system] { align-self: center; color: var(--muted); background: var(--bg) }
-.room-map { overflow: auto; max-height: 48dvh; background: var(--bg); border-radius: 12px }
-.room-map svg { margin: auto }
-.room-map g { cursor: pointer }
-.room-map g:hover rect { fill: var(--room-hot) }
-.room-map text:first-of-type { font: 600 14px var(--mono) }
+@layer views {
+  .room-ui {
+    --room-fill: color-mix(in srgb, var(--second) 9%, var(--card));
+    --room-hot: color-mix(in srgb, var(--accent) 19%, var(--card));
+    min-width: 0;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+    accent-color: var(--accent-ink);
+  }
 
-@media (max-width: 890px) {
-  main > .room-ui { padding: 10px }
-  .room-layout, .room-cards, .room-fields { grid-template-columns: minmax(0, 1fr); gap: 10px }
-  .room-ui .panel { padding: 12px }
-  .room-list { max-height: 23dvh }
-  .room-message { max-width: 100% }
-  .room-ui :is(button, select, .room-link, summary):not(:where(dialog *)) { min-height: 40px }
-  .room-ui :is(input, textarea, select) { font-size: 16px }
+  .room-ui :is(h1, h2, h3):not(:where(dialog *)) {
+    font-weight: 750;
+    line-height: 1.25;
+  }
+
+  .room-ui h1 {
+    font-size: 21px;
+  }
+
+  .room-ui h2:not(:where(dialog *)) {
+    font-size: 19px;
+  }
+
+  .room-ui h3:not(:where(dialog *)) {
+    font-size: 16px;
+  }
+
+  .room-ui :is(.row > *, select, input, textarea, fieldset) {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .room-ui :where(button:not(.primary,.icon-button,dialog *), .room-link) {
+    min-height: 34px;
+    padding: 6px 12px;
+    background: var(--room-fill);
+    border: 1px solid var(--btn-border);
+    border-radius: var(--ctrl-radius);
+    clip-path: none;
+    font-weight: 600;
+  }
+
+  .room-ui :is(button:not(.primary,.icon-button):enabled:hover, .room-link:hover, button[aria-current], button[aria-pressed=true]):not(:where(dialog *)) {
+    background: var(--room-hot);
+    color: var(--accent-ink);
+  }
+
+  .room-ui .room-danger {
+    color: color-mix(in srgb, var(--bad) 57%, var(--ink));
+  }
+
+  .room-ui textarea {
+    flex: 1;
+    width: 100%;
+    resize: vertical;
+    line-height: 1.5;
+  }
+
+  .room-ui input[type=checkbox] {
+    flex: none;
+    width: 17px;
+    height: 17px;
+    margin: 0;
+    clip-path: none;
+  }
+
+  .room-form {
+    border: 0;
+    margin: 0;
+    padding: 0;
+  }
+
+  .room-fields, .room-cards, .room-layout {
+    display: grid;
+    gap: 14px;
+  }
+
+  .room-fields, .room-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .room-layout {
+    grid-template-columns: clamp(240px, 21vw, 320px) minmax(0, 1fr);
+  }
+
+  .room-layout, .room-cards {
+    align-items: start;
+  }
+
+  .room-list {
+    max-height: 64dvh;
+    overflow-y: auto;
+    gap: 5px;
+  }
+
+  .room-choice {
+    justify-content: space-between;
+    text-align: start;
+    gap: 10px;
+  }
+
+  .room-choice strong {
+    flex: 1;
+  }
+
+  .room-count, .room-log small {
+    color: var(--muted);
+    font: 12px var(--mono);
+  }
+
+  .room-banner {
+    padding: 12px 14px;
+    font-weight: 700;
+    background: color-mix(in srgb, var(--warn) 20%, var(--panel));
+    border-radius: 10px;
+  }
+
+  .room-fold > summary {
+    cursor: pointer;
+    font-size: 15px;
+    font-weight: 700;
+    padding: 4px;
+  }
+
+  .room-fold > summary::marker {
+    color: var(--second-ink);
+  }
+
+  .room-fold > summary .room-count {
+    margin-inline: 6px;
+  }
+
+  .room-fold[open] > summary {
+    margin-bottom: 10px;
+  }
+
+  .room-tile, .room-receiver {
+    padding: 12px;
+    background: var(--card);
+    border-radius: 10px;
+  }
+
+  .room-start {
+    background: var(--room-fill);
+  }
+
+  .room-start ol {
+    list-style: decimal;
+    padding-inline-start: 1.5em;
+    line-height: 1.7;
+  }
+
+  .room-tile .room-badge, .room-message .room-badge {
+    background: var(--panel);
+  }
+
+  .room-badge {
+    display: inline-flex;
+    width: fit-content;
+    padding: 4px 9px;
+    border-radius: 12px;
+    background: var(--room-fill);
+    color: var(--muted);
+    font: 600 12px/1.3 var(--ui);
+  }
+
+  .room-badge:is([data-state=active], [data-state=ok], [data-state=done], [data-state=idle]) {
+    color: var(--mint-ink);
+  }
+
+  .room-badge:is([data-state=busy], [data-state=doing], [data-state=running]) {
+    color: var(--second-ink);
+  }
+
+  .room-badge:is([data-state=need], [data-state=waiting], [data-state=paused]) {
+    color: var(--accent-ink);
+  }
+
+  .room-badge:is([data-state=failed], [data-state=timeout], [data-state=full_access]) {
+    background: color-mix(in srgb, var(--bad) 20%, var(--panel));
+    color: var(--ink);
+  }
+
+  .room-preview pre {
+    max-height: 12em;
+    overflow: auto;
+    background: var(--bg);
+    padding: 9px;
+    font: 12px/1.55 var(--mono);
+  }
+
+  .room-copy, .room-preview pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .room-feed[hidden] {
+    display: none;
+  }
+
+  .room-log {
+    max-height: 47dvh;
+    overflow-y: auto;
+    padding: 4px;
+    overscroll-behavior: contain;
+  }
+
+  .room-message {
+    align-self: flex-start;
+    max-width: min(92%, 80ch);
+    background: var(--card);
+    padding: 11px 14px;
+    border-radius: 12px;
+  }
+
+  .room-message .room-copy {
+    margin-top: 6px;
+    line-height: 1.6;
+  }
+
+  .room-message[data-kind=user] {
+    align-self: flex-end;
+    background: var(--room-hot);
+  }
+
+  .room-message[data-kind=question] {
+    background: color-mix(in srgb, var(--warn) 14%, var(--card));
+  }
+
+  .room-message[data-kind=answer] {
+    background: color-mix(in srgb, var(--mint-ink) 12%, var(--card));
+  }
+
+  .room-message[data-kind=review] {
+    background: color-mix(in srgb, var(--second) 16%, var(--card));
+  }
+
+  .room-message[data-kind=system] {
+    align-self: center;
+    color: var(--muted);
+    background: var(--bg);
+  }
+
+  .room-map {
+    overflow: auto;
+    max-height: 48dvh;
+    background: var(--bg);
+    border-radius: 12px;
+  }
+
+  .room-map svg {
+    margin: auto;
+  }
+
+  .room-map g {
+    cursor: pointer;
+  }
+
+  .room-map g:hover rect {
+    fill: var(--room-hot);
+  }
+
+  .room-map text:first-of-type {
+    font: 600 14px var(--mono);
+  }
+
+  @media (max-width: 890px) {
+    main > .room-ui {
+      padding: 10px;
+    }
+
+    .room-layout, .room-cards, .room-fields {
+      grid-template-columns: minmax(0, 1fr);
+      gap: 10px;
+    }
+
+    .room-ui .panel {
+      padding: 12px;
+    }
+
+    .room-list {
+      max-height: 23dvh;
+    }
+
+    .room-message {
+      max-width: 100%;
+    }
+
+    .room-ui :is(button, select, .room-link, summary):not(:where(dialog *)) {
+      min-height: 40px;
+    }
+
+    .room-ui :is(input, textarea, select) {
+      font-size: 16px;
+    }
+  }
 }

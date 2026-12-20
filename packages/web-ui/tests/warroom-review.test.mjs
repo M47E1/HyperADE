@@ -748,7 +748,7 @@ async function layoutDeclarations(files) {
   return (selector, media) => {
     const declarations = {};
     css.walkRules(rule => {
-      if (rule.selectors.includes(selector) && (!media || rule.parent.params === media))
+      if (rule.selectors.some(s => s.replace(/,\s+/g, ',') === selector) && (!media || rule.parent.params === media))
         rule.walkDecls(({ prop, value }) => { declarations[prop] = value; });
     });
     return declarations;

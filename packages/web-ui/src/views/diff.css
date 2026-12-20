@@ -1,66 +1,287 @@
-/* Only the open dock takes a grid track. Leave the ordinary Commander grid intact. */
-@media (min-width:1200px) {
-  .commander.war-deck:has(> .diff-dock){grid-template-columns:minmax(256px,24%) minmax(0,1fr) auto}
-}
-.diff-dock,dialog[open]:has(> .diff-review){
-  display:flex;flex-direction:column;min-height:0;min-width:0;padding:12px;gap:10px;
-  background:var(--panel);color:var(--ink);overflow-wrap:anywhere
-}
-.diff-dock{position:relative;max-width:min(760px,calc(70vw - 410px))}
-.diff-dock h2,dialog:has(> .diff-review)>.dialog-heading h2{font-size:15px;font-weight:750}
-.diff-dock>header{flex:none}
-.diff-dock h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.diff-grip{position:absolute;inset:0 100% 0 auto;width:12px;cursor:col-resize;touch-action:none;user-select:none}
-.diff-grip::after{content:"⋮";position:absolute;top:48%;width:100%;text-align:center;color:var(--muted)}
-dialog[open]:has(> .diff-review){
-  width:100%;height:100dvh;max-width:none;max-height:none;margin:0;inset:0;border:0;border-radius:0;clip-path:none;
-  background:linear-gradient(var(--panel),var(--panel)),var(--bg);
-  padding-block:max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom))
-}
-dialog:has(> .diff-review)>.dialog-heading{margin:0}
-.diff-review,.diff-scroll,.diff-writes,.diff-file,.diff-list,.diff-conflicts{display:flex;flex-direction:column;gap:8px;min-width:0}
-.diff-review,.diff-scroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
-.diff-review{font-size:12px}
-.diff-review>.diff-scroll{min-height:100px}
-.diff-review>:not(.diff-scroll),.diff-scroll>*{flex:none}
-.diff-review .row{gap:5px}
-.diff-review button,.diff-dock>header button{
-  min-height:28px;padding:4px 8px;clip-path:none;border-radius:var(--ctrl-radius);font-size:12px
-}
-.diff-dock :where(button:not(.primary,.danger)){font-weight:600;background:var(--btn-bg);border:1px solid var(--btn-border)}
-.diff-review button[aria-pressed=true]{color:var(--accent-ink);background:color-mix(in srgb,var(--accent) 16%,var(--card))}
-.diff-review textarea{width:100%;min-width:0;resize:vertical;max-height:22dvh;line-height:1.45}
-.diff-list,.diff-conflicts pre{max-height:18dvh;overflow:auto;gap:3px}
-.diff-item>button:first-child{justify-content:start;flex:1 1 100px;min-width:0;text-align:start;font:12px var(--mono)}
-.diff-item code{white-space:pre;color:var(--muted)}
-.diff-file{gap:6px;padding-block:4px;content-visibility:auto;contain-intrinsic-size:auto 160px}
-.diff-file strong{flex:1;min-width:80px;font:600 12px var(--mono)}
-.diff-lines{background:var(--bg);font:12px/1.6 var(--mono);tab-size:4}
-.diff-meta,.diff-cell code,.diff-note p,.diff-conflicts pre{white-space:pre-wrap;overflow-wrap:anywhere}
-.diff-meta{padding:2px 6px;color:var(--muted)}
-.diff-meta[data-kind=hunk]{color:var(--second-ink);background:color-mix(in srgb,var(--second) 14%,transparent)}
-.diff-split,.diff-cell{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
-.diff-cell{grid-template-columns:4.5em 4.5em minmax(0,1fr);align-items:start}
-.diff-split .diff-cell{grid-template-columns:4.5em minmax(0,1fr)}
-.diff-cell[data-kind=add]{background:color-mix(in srgb,var(--mint-ink) 15%,transparent)}
-.diff-cell[data-kind=delete]{background:color-mix(in srgb,var(--bad) 15%,transparent)}
-.diff-cell code{font:inherit;padding:2px 5px}
-.diff-cell .diff-number{
-  min-height:23px;padding:2px 4px;color:var(--muted);background:none;clip-path:none;border:0;box-shadow:none;
-  justify-content:end;font:inherit;user-select:none
-}
-.diff-note,.diff-feedback,.diff-conflicts{padding:8px;background:color-mix(in srgb,var(--second) 10%,var(--panel))}
-.diff-note{font:13px/1.45 var(--ui)}
-.diff-note p{flex:1 1 110px}
-.diff-feedback details{max-height:20dvh;min-width:0;overflow:auto}
-.diff-feedback details[open]{flex-basis:100%}
-.diff-feedback summary{cursor:pointer}
-.diff-writes{max-height:35dvh;overflow:auto;gap:5px}
-.diff-writes>*{flex:none}
-.diff-writes a{color:var(--accent-ink);text-decoration:underline}
-@media (max-width:760px) {
-  .diff-review button{min-height:34px}
-  .diff-cell{grid-template-columns:3.5em 3.5em minmax(0,1fr)}
-  .diff-split .diff-cell{grid-template-columns:3.5em minmax(0,1fr)}
-  .diff-cell .diff-number{min-height:30px;font-size:11px}
+@layer views {
+  /* Only the open dock takes a grid track. Leave the ordinary Commander grid intact. */
+  @media (min-width:1200px) {
+    .commander.war-deck:has(> .diff-dock) {
+      grid-template-columns: minmax(256px,24%) minmax(0,1fr) auto;
+    }
+  }
+
+  .diff-dock,dialog[open]:has(> .diff-review) {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+    padding: 12px;
+    gap: 10px;
+    background: var(--panel);
+    color: var(--ink);
+    overflow-wrap: anywhere;
+  }
+
+  .diff-dock {
+    position: relative;
+    max-width: min(760px,calc(70vw - 410px));
+  }
+
+  .diff-dock h2,dialog:has(> .diff-review)>.dialog-heading h2 {
+    font-size: 15px;
+    font-weight: 750;
+  }
+
+  .diff-dock>header {
+    flex: none;
+  }
+
+  .diff-dock h2 {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .diff-grip {
+    position: absolute;
+    inset: 0 100% 0 auto;
+    width: 12px;
+    cursor: col-resize;
+    touch-action: none;
+    user-select: none;
+  }
+
+  .diff-grip::after {
+    content: "⋮";
+    position: absolute;
+    top: 48%;
+    width: 100%;
+    text-align: center;
+    color: var(--muted);
+  }
+
+  dialog[open]:has(> .diff-review) {
+    width: 100%;
+    height: 100dvh;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    inset: 0;
+    border: 0;
+    border-radius: 0;
+    clip-path: none;
+    background: linear-gradient(var(--panel),var(--panel)),var(--bg);
+    padding-block: max(12px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom));
+  }
+
+  dialog:has(> .diff-review)>.dialog-heading {
+    margin: 0;
+  }
+
+  .diff-review,.diff-scroll,.diff-writes,.diff-file,.diff-list,.diff-conflicts {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .diff-review,.diff-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  .diff-review {
+    font-size: 12px;
+  }
+
+  .diff-review>.diff-scroll {
+    min-height: 100px;
+  }
+
+  .diff-review>:not(.diff-scroll),.diff-scroll>* {
+    flex: none;
+  }
+
+  .diff-review .row {
+    gap: 5px;
+  }
+
+  .diff-review button,.diff-dock>header button {
+    min-height: 28px;
+    padding: 4px 8px;
+    clip-path: none;
+    border-radius: var(--ctrl-radius);
+    font-size: 12px;
+  }
+
+  .diff-dock :where(button:not(.primary,.danger)) {
+    font-weight: 600;
+    background: var(--btn-bg);
+    border: 1px solid var(--btn-border);
+  }
+
+  .diff-review button[aria-pressed=true] {
+    color: var(--accent-ink);
+    background: color-mix(in srgb,var(--accent) 16%,var(--card));
+  }
+
+  .diff-review textarea {
+    width: 100%;
+    min-width: 0;
+    resize: vertical;
+    max-height: 22dvh;
+    line-height: 1.45;
+  }
+
+  .diff-list,.diff-conflicts pre {
+    max-height: 18dvh;
+    overflow: auto;
+    gap: 3px;
+  }
+
+  .diff-item>button:first-child {
+    justify-content: start;
+    flex: 1 1 100px;
+    min-width: 0;
+    text-align: start;
+    font: 12px var(--mono);
+  }
+
+  .diff-item code {
+    white-space: pre;
+    color: var(--muted);
+  }
+
+  .diff-file {
+    gap: 6px;
+    padding-block: 4px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 160px;
+  }
+
+  .diff-file strong {
+    flex: 1;
+    min-width: 80px;
+    font: 600 12px var(--mono);
+  }
+
+  .diff-lines {
+    background: var(--bg);
+    font: 12px/1.6 var(--mono);
+    tab-size: 4;
+  }
+
+  .diff-meta,.diff-cell code,.diff-note p,.diff-conflicts pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .diff-meta {
+    padding: 2px 6px;
+    color: var(--muted);
+  }
+
+  .diff-meta[data-kind=hunk] {
+    color: var(--second-ink);
+    background: color-mix(in srgb,var(--second) 14%,transparent);
+  }
+
+  .diff-split,.diff-cell {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+
+  .diff-cell {
+    grid-template-columns: 4.5em 4.5em minmax(0,1fr);
+    align-items: start;
+  }
+
+  .diff-split .diff-cell {
+    grid-template-columns: 4.5em minmax(0,1fr);
+  }
+
+  .diff-cell[data-kind=add] {
+    background: color-mix(in srgb,var(--mint-ink) 15%,transparent);
+  }
+
+  .diff-cell[data-kind=delete] {
+    background: color-mix(in srgb,var(--bad) 15%,transparent);
+  }
+
+  .diff-cell code {
+    font: inherit;
+    padding: 2px 5px;
+  }
+
+  .diff-cell .diff-number {
+    min-height: 23px;
+    padding: 2px 4px;
+    color: var(--muted);
+    background: none;
+    clip-path: none;
+    border: 0;
+    box-shadow: none;
+    justify-content: end;
+    font: inherit;
+    user-select: none;
+  }
+
+  .diff-note,.diff-feedback,.diff-conflicts {
+    padding: 8px;
+    background: color-mix(in srgb,var(--second) 10%,var(--panel));
+  }
+
+  .diff-note {
+    font: 13px/1.45 var(--ui);
+  }
+
+  .diff-note p {
+    flex: 1 1 110px;
+  }
+
+  .diff-feedback details {
+    max-height: 20dvh;
+    min-width: 0;
+    overflow: auto;
+  }
+
+  .diff-feedback details[open] {
+    flex-basis: 100%;
+  }
+
+  .diff-feedback summary {
+    cursor: pointer;
+  }
+
+  .diff-writes {
+    max-height: 35dvh;
+    overflow: auto;
+    gap: 5px;
+  }
+
+  .diff-writes>* {
+    flex: none;
+  }
+
+  .diff-writes a {
+    color: var(--accent-ink);
+    text-decoration: underline;
+  }
+
+  @media (max-width:760px) {
+    .diff-review button {
+      min-height: 34px;
+    }
+
+    .diff-cell {
+      grid-template-columns: 3.5em 3.5em minmax(0,1fr);
+    }
+
+    .diff-split .diff-cell {
+      grid-template-columns: 3.5em minmax(0,1fr);
+    }
+
+    .diff-cell .diff-number {
+      min-height: 30px;
+      font-size: 11px;
+    }
+  }
 }

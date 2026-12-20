@@ -504,7 +504,7 @@ test('Commander remains lazy, with matched strings, no hard-coded CJK or left ac
   assert.doesNotMatch(api + state, /commanderOpsApi|\/worktrees|\/checkpoints/);
   assert.match(view, /!demo && !thread && .*repo\.git/);
   assert.match(view, /supportsModels && !!catalog\?\.models\.length && <ModelPicker/);
-  assert.match(css, /\.cmd-turns article\[data-role\]\{content-visibility:auto;contain-intrinsic-size:auto/);
+  assert.match(css, /\.cmd-turns article\[data-role\]\s*\{\s*content-visibility:\s*auto;\s*contain-intrinsic-size:\s*auto/);
   const sources = await Promise.all(['views/MessageBlocks.tsx', 'views/WorktreeBadge.tsx', 'ReplyReader.tsx'].map(read));
   assert.doesNotMatch(view + sources.join(''), /[\u3400-\u9fff]/);
   assert.doesNotMatch(css, /border-(left|inline-start)\s*:/);

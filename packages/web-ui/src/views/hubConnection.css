@@ -1,3 +1,20 @@
-.hub-connection{flex:none;margin:5px 12px;padding:6px 10px;border:1px solid var(--hair);border-radius:8px;background:var(--panel);font-size:13px}
-.hub-connection button{flex:none;white-space:nowrap}
-.hub-connection button:enabled:hover{border-color:var(--accent-ink)}
+@layer views {
+  .hub-connection {
+    flex: none;
+    margin: 5px 12px;
+    padding: 6px 10px;
+    border: 1px solid var(--hair);
+    border-radius: 8px;
+    background: var(--panel);
+    font-size: 13px;
+  }
+
+  .hub-connection button {
+    flex: none;
+    white-space: nowrap;
+  }
+
+  .hub-connection button:enabled:hover {
+    border-color: var(--accent-ink);
+  }
+}

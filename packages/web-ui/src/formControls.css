@@ -1,65 +1,295 @@
-/* Shared by non-topology routes and modals. */
-.empty{border-radius:var(--dialog-radius);min-width:0;background:var(--panel);padding:9px 12px;color:var(--muted);overflow-wrap:anywhere}
-.field{display:grid;gap:5px;min-width:0}.field>span,.field>label,.muted{color:var(--muted)}
-.field select,.field input:not([type=checkbox],[type=radio]){width:100%}
-.toggle-label{cursor:pointer;min-height:28px}
-.toggle-label input{cursor:inherit;flex:none;margin:0}
-.badge{display:inline-flex;align-items:center;gap:5px;font:700 10px/1.3 var(--mono);letter-spacing:.065em;background:var(--card);padding:4px 7px;clip-path:var(--chamfer-4);color:var(--muted)}
-.badge.good{color:var(--mint-ink)} .badge.warning{color:var(--warn)} .badge.danger{color:var(--bad)}
-.dot{display:inline-block;flex:none;width:6px;height:6px;background:var(--subtle);border-radius:50%}
-.dot.online{background:var(--mint-ink);box-shadow:0 0 8px color-mix(in srgb,var(--mint-ink),transparent 40%)}
-@media(prefers-reduced-motion:no-preference){
-  .btn-refresh svg{transition:transform .24s cubic-bezier(.34,1.4,.64,1)}
-  @media(hover:hover){
-    .btn-refresh:not(:disabled):hover svg{transform:rotate(42deg)}
+@layer tokens {
+  :root {
+    --dialog-shadow: 0 24px 64px rgba(8,4,18,.48);
+  }
+
+  :root[data-theme=light] {
+    --dialog-shadow: 0 20px 56px rgba(56,25,49,.2);
   }
 }
-@media(prefers-reduced-motion:reduce){
-  .btn-refresh svg{rotate:none!important;transform:none!important}
-}
 
-:root{--dialog-shadow:0 24px 64px rgba(8,4,18,.48)}
-:root[data-theme=light]{--dialog-shadow:0 20px 56px rgba(56,25,49,.2)}
-dialog{
-  max-width:min(95vw,580px);width:100%;max-height:90dvh;overflow:auto;
-  padding:22px 24px;color:var(--ink);background:var(--panel);
-  border:1px solid color-mix(in srgb,var(--hair) 90%,var(--ink) 10%);
-  border-radius:var(--dialog-radius);clip-path:none;box-shadow:var(--dialog-shadow)
-}
-dialog::backdrop{background:#110b1c99}
-dialog .dialog-heading{padding-bottom:12px;margin-bottom:16px;border-bottom:1px solid color-mix(in srgb,var(--hair) 55%,transparent)}
-:where(.panel) h2{font-size:16px;font-weight:750;line-height:1.35}
-dialog h2{font-size:18px;font-weight:750;line-height:1.3;letter-spacing:-.01em}
-dialog h3,:where(.panel) h3{font-size:15px;font-weight:650;color:var(--ink);line-height:1.35}
-dialog p,:where(.panel) p{font-size:13px;line-height:1.6;color:var(--muted)}
-.page-heading h1{font-size:20px;font-weight:800}
-:where(dialog,.panel,.theme-page) :where(input:not([type=checkbox],[type=radio]),textarea,select){
-  border-radius:var(--ctrl-radius);clip-path:none;outline-offset:2px;border:1px solid var(--btn-border);accent-color:var(--accent-ink)
-}
-:where(input[type=checkbox],input[type=radio]){padding:0;outline-offset:2px;accent-color:var(--accent-ink)}
-.icon-button{flex:none;width:32px;height:32px;min-height:32px;padding:0;border-radius:var(--ctrl-radius)}
-.file-button{position:relative;display:inline-flex;align-items:center;justify-content:center;gap:6px}
-.file-button svg{max-width:1.35em}
-.file-button:not(.file-disabled){cursor:pointer}
-.file-button:not(.file-disabled):hover{--btn-bg:var(--btn-bg-hover);--btn-border:var(--btn-border-hover)}
-.file-button:not(.file-disabled):active{translate:0 1px}
-.file-button.primary:not(.file-disabled):hover{background:color-mix(in srgb,var(--accent),#fff 14%)}
-.file-button input{opacity:0;position:absolute;inset:0;width:100%;cursor:inherit}
-.file-button:focus-within{outline:2px solid var(--accent-ink);outline-offset:2px}
-button:is(.danger,.ext-danger-btn){
-  color:var(--bad);background:color-mix(in srgb,var(--bad) 10%,var(--panel));
-  border:1px solid color-mix(in srgb,var(--bad) 60%,var(--panel))
-}
-button:is(.danger,.ext-danger-btn):hover:enabled{background:color-mix(in srgb,var(--bad) 18%,var(--panel));border-color:var(--bad)}
-dialog :where(button[role=tab],button[role=option]){box-shadow:none;border-color:transparent}
-dialog button[role=tab]{padding:5px 10px}
-dialog button[role=tab]:enabled:hover{background:var(--btn-bg-hover)}
-.node-icon{display:grid;place-items:center;width:38px;height:38px;flex:none;background:var(--accent);color:#24172b;clip-path:var(--chamfer-8)}
-.node-icon svg{width:23px;height:23px}.node-image{object-fit:cover;width:100%;height:100%}
-.peer-row{padding:9px;background:var(--card);border-radius:var(--ctrl-radius);overflow-wrap:anywhere}
-.pair-code{font:700 19px var(--mono);letter-spacing:.12em}
-.compute-actions{margin-top:6px}
-@media(max-width:480px){
-  dialog{padding:18px 16px}
-  .compute-actions>button{flex:1 1 100%}
+@layer components {
+  /* Shared by non-topology routes and modals. */
+  .empty {
+    border-radius: var(--dialog-radius);
+    min-width: 0;
+    background: var(--panel);
+    padding: 9px 12px;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  .field {
+    display: grid;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .field>span,.field>label,.muted {
+    color: var(--muted);
+  }
+
+  .field select,.field input:not([type=checkbox],[type=radio]) {
+    width: 100%;
+  }
+
+  .toggle-label {
+    cursor: pointer;
+    min-height: 28px;
+  }
+
+  .toggle-label input {
+    cursor: inherit;
+    flex: none;
+    margin: 0;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font: 700 10px/1.3 var(--mono);
+    letter-spacing: .065em;
+    background: var(--card);
+    padding: 4px 7px;
+    clip-path: var(--chamfer-4);
+    color: var(--muted);
+  }
+
+  .badge.good {
+    color: var(--mint-ink);
+  }
+
+  .badge.warning {
+    color: var(--warn);
+  }
+
+  .badge.danger {
+    color: var(--bad);
+  }
+
+  .dot {
+    display: inline-block;
+    flex: none;
+    width: 6px;
+    height: 6px;
+    background: var(--subtle);
+    border-radius: 50%;
+  }
+
+  .dot.online {
+    background: var(--mint-ink);
+    box-shadow: 0 0 8px color-mix(in srgb,var(--mint-ink),transparent 40%);
+  }
+
+  @media (prefers-reduced-motion:no-preference) {
+    .btn-refresh svg {
+      transition: transform .24s cubic-bezier(.34,1.4,.64,1);
+    }
+
+    @media (hover:hover) {
+      .btn-refresh:not(:disabled):hover svg {
+        transform: rotate(42deg);
+      }
+    }
+  }
+
+  @media (prefers-reduced-motion:reduce) {
+    .btn-refresh svg {
+      rotate: none !important;
+      transform: none !important;
+    }
+  }
+
+  dialog {
+    max-width: min(95vw,580px);
+    width: 100%;
+    max-height: 90dvh;
+    overflow: auto;
+    padding: 22px 24px;
+    color: var(--ink);
+    background: var(--panel);
+    border: 1px solid color-mix(in srgb,var(--hair) 90%,var(--ink) 10%);
+    border-radius: var(--dialog-radius);
+    clip-path: none;
+    box-shadow: var(--dialog-shadow);
+  }
+
+  dialog::backdrop {
+    background: #110b1c99;
+  }
+
+  dialog .dialog-heading {
+    padding-bottom: 12px;
+    margin-bottom: 16px;
+    border-bottom: 1px solid color-mix(in srgb,var(--hair) 55%,transparent);
+  }
+
+  :where(.panel) h2 {
+    font-size: 16px;
+    font-weight: 750;
+    line-height: 1.35;
+  }
+
+  dialog h2 {
+    font-size: 18px;
+    font-weight: 750;
+    line-height: 1.3;
+    letter-spacing: -.01em;
+  }
+
+  dialog h3,:where(.panel) h3 {
+    font-size: 15px;
+    font-weight: 650;
+    color: var(--ink);
+    line-height: 1.35;
+  }
+
+  dialog p,:where(.panel) p {
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+
+  .page-heading h1 {
+    font-size: 20px;
+    font-weight: 800;
+  }
+
+  :where(dialog,.panel,.theme-page) :where(input:not([type=checkbox],[type=radio]),textarea,select) {
+    border-radius: var(--ctrl-radius);
+    clip-path: none;
+    outline-offset: 2px;
+    border: 1px solid var(--btn-border);
+    accent-color: var(--accent-ink);
+  }
+
+  :where(input[type=checkbox],input[type=radio]) {
+    padding: 0;
+    outline-offset: 2px;
+    accent-color: var(--accent-ink);
+  }
+
+  .icon-button {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    min-height: 32px;
+    padding: 0;
+    border-radius: var(--ctrl-radius);
+  }
+
+  .file-button {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .file-button svg {
+    max-width: 1.35em;
+  }
+
+  .file-button:not(.file-disabled) {
+    cursor: pointer;
+  }
+
+  .file-button:not(.file-disabled):hover {
+    --btn-bg: var(--btn-bg-hover);
+    --btn-border: var(--btn-border-hover);
+  }
+
+  .file-button:not(.file-disabled):active {
+    translate: 0 1px;
+  }
+
+  .file-button.primary:not(.file-disabled):hover {
+    background: color-mix(in srgb,var(--accent),#fff 14%);
+  }
+
+  .file-button input {
+    opacity: 0;
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    cursor: inherit;
+  }
+
+  .file-button:focus-within {
+    outline: 2px solid var(--accent-ink);
+    outline-offset: 2px;
+  }
+
+  button:is(.danger,.ext-danger-btn,.btn-danger) {
+    color: var(--bad);
+    background: color-mix(in srgb,var(--bad) 10%,var(--panel));
+    border: 1px solid color-mix(in srgb,var(--bad) 60%,var(--panel));
+  }
+
+  button:is(.danger,.ext-danger-btn,.btn-danger):hover:enabled {
+    background: color-mix(in srgb,var(--bad) 18%,var(--panel));
+    border-color: var(--bad);
+  }
+
+  dialog :where(button[role=tab],button[role=option]) {
+    box-shadow: none;
+    border-color: transparent;
+  }
+
+  dialog button[role=tab] {
+    padding: 5px 10px;
+  }
+
+  dialog button[role=tab]:enabled:hover {
+    background: var(--btn-bg-hover);
+  }
+
+  .node-icon {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    flex: none;
+    background: var(--accent);
+    color: #24172b;
+    clip-path: var(--chamfer-8);
+  }
+
+  .node-icon svg {
+    width: 23px;
+    height: 23px;
+  }
+
+  .node-image {
+    object-fit: cover;
+    width: 100%;
+    height: 100%;
+  }
+
+  .peer-row {
+    padding: 9px;
+    background: var(--card);
+    border-radius: var(--ctrl-radius);
+    overflow-wrap: anywhere;
+  }
+
+  .pair-code {
+    font: 700 19px var(--mono);
+    letter-spacing: .12em;
+  }
+
+  .compute-actions {
+    margin-top: 6px;
+  }
+
+  @media (max-width:480px) {
+    dialog {
+      padding: 18px 16px;
+    }
+
+    .compute-actions>button {
+      flex: 1 1 100%;
+    }
+  }
 }

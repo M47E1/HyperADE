@@ -1,54 +1,91 @@
-dialog.terminal-drawer[open] {
-  --terminal-bg: #10141d;
-  --terminal-fg: #f0f4fc;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  width: min(96vw, 1320px);
-  max-width: none;
-  height: clamp(260px, 56dvh, 780px);
-  margin: auto auto 0;
-  padding: 12px 16px;
-  overflow: hidden;
-  border: 0;
-  background: var(--bg);
-  color: var(--ink);
+@layer views {
+  dialog.terminal-drawer[open] {
+    --terminal-bg: #10141d;
+    --terminal-fg: #f0f4fc;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: min(96vw, 1320px);
+    max-width: none;
+    height: clamp(260px, 56dvh, 780px);
+    margin: auto auto 0;
+    padding: 12px 16px;
+    overflow: hidden;
+    border: 0;
+    background: var(--bg);
+    color: var(--ink);
+  }
+
+  .terminal-drawer > header {
+    flex-wrap: wrap;
+  }
+
+  .terminal-drawer bdi {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    font: 13px var(--mono);
+    color: var(--muted);
+  }
+
+  .terminal-drawer [role=status] {
+    font-size: 13px;
+    color: var(--accent-ink);
+  }
+
+  .terminal-drawer .terminal-notice {
+    padding: 6px 10px;
+    background: var(--card);
+    color: var(--ink);
+  }
+
+  .terminal-drawer button {
+    min-height: 30px;
+    padding: 5px 12px;
+    background: var(--card);
+  }
+
+  .terminal-drawer button:hover {
+    background: color-mix(in srgb, var(--card) 78%, var(--accent));
+  }
+
+  .terminal-screen {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-gutter: stable;
+    white-space: pre;
+    font: 14px/20px var(--mono);
+    font-variant-ligatures: none;
+    background: var(--terminal-bg);
+    color: var(--terminal-fg);
+    cursor: text;
+  }
+
+  .terminal-line {
+    min-height: 1lh;
+  }
+
+  .terminal-cell {
+    position: absolute;
+    visibility: hidden;
+    user-select: none;
+  }
+
+  .terminal-drawer > textarea:not(.sr-only) {
+    flex: none;
+    resize: none;
+    font: 14px/20px var(--mono);
+    color: var(--ink);
+    background: var(--card);
+  }
+
+  .terminal-drawer textarea::placeholder {
+    color: var(--muted);
+    opacity: 1;
+  }
 }
-.terminal-drawer > header { flex-wrap: wrap; }
-.terminal-drawer bdi {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font: 13px var(--mono);
-  color: var(--muted);
-}
-.terminal-drawer [role=status] { font-size: 13px; color: var(--accent-ink); }
-.terminal-drawer .terminal-notice { padding: 6px 10px; background: var(--card); color: var(--ink); }
-.terminal-drawer button { min-height: 30px; padding: 5px 12px; background: var(--card); }
-.terminal-drawer button:hover { background: color-mix(in srgb, var(--card) 78%, var(--accent)); }
-.terminal-screen {
-  position: relative;
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  white-space: pre;
-  font: 14px/20px var(--mono);
-  font-variant-ligatures: none;
-  background: var(--terminal-bg);
-  color: var(--terminal-fg);
-  cursor: text;
-}
-.terminal-line { min-height: 1lh; }
-.terminal-cell { position: absolute; visibility: hidden; user-select: none; }
-.terminal-drawer > textarea:not(.sr-only) {
-  flex: none;
-  resize: none;
-  font: 14px/20px var(--mono);
-  color: var(--ink);
-  background: var(--card);
-}
-.terminal-drawer textarea::placeholder { color: var(--muted); opacity: 1; }

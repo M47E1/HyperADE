@@ -813,5 +813,5 @@ test('the new panel, CSS and API stay behind the existing lazy route, with no ra
   assert.match(panel, /import '\.\/diff\.css'/);
   assert.doesNotMatch(panel + pane, /dangerouslySetInnerHTML|\.innerHTML|[\u3400-\u9fff]/);
   assert.doesNotMatch(css, /border-(left|inline-start)\s*:/);
-  assert.match(css, /@media \(min-width:1200px\)[\s\S]+:has\(> \.diff-dock\).*grid-template-columns/);
+  assert.match(css, /@media \(min-width:1200px\)[\s\S]+:has\(> \.diff-dock\)\s*\{\s*grid-template-columns/);
 });

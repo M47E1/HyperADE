@@ -6,6 +6,7 @@ import { apiUrl, i18n, localeUrl, moduleUrl, typesUrl } from './load.mjs';
 
 const setupApi = await import(await moduleUrl('views/setupApi.ts', { '../api': apiUrl }));
 const source = path => readFile(new URL('../src/' + path, import.meta.url), 'utf8');
+const layerChildren = css => css.nodes.flatMap(n => n.name?.toLowerCase() === 'layer' && n.nodes ? n.nodes : []);
 
 function props(css, selector) {
   const result = {};
@@ -93,7 +94,7 @@ test('shell and topology controls retain their own surfaces and hit targets afte
   assert.equal(props(style, '.unit-copy :is(button,a,input,textarea,select,[contenteditable])')['pointer-events'], 'auto');
   assert.equal(props(style, 'input:is([type=checkbox],[type=radio])')['clip-path'], 'none');
   const controls = postcss.parse(await source('controls.css'));
-  const standalone = controls.nodes.find(rule => rule.selector?.includes('.hub-connection button'));
+  const standalone = layerChildren(controls).find(n => n.selector?.includes('.hub-connection button'));
   for (const target of ['main>.row.wrap>button', '.empty-note>button', '.approval-jump']) assert.ok(standalone.selector.includes(target));
   assert.equal(standalone.nodes.find(d => d.prop === 'background').value, 'var(--btn-bg)');
   assert.equal(props(controls, '.approval-jump')['align-self'], 'flex-start');
@@ -123,7 +124,7 @@ test('Commander widgets stay horizontal and only direct dock forms receive compo
   css.walkRules(rule => assert.doesNotMatch(rule.selector, /\.cmd-chat\s+form\b/));
   assert.equal(props(css, '.cmd-dock > form').display, 'flex');
   assert.equal(props(css, '.cmd-dock > form .cmd-input-wrap')['flex-basis'], '100%');
-  const short = css.nodes.find(n => n.name === 'media' && n.params === '(max-height:560px)');
+  const short = layerChildren(css).find(n => n.name === 'media' && n.params === '(max-height:560px)');
   for (const rule of [props(short, '.cmd-dock > form'), props(css, 'html.is-vv-kbd .cmd-dock > form')]) {
     assert.equal(rule.position, 'static');
     assert.equal(rule.contain, 'layout');
@@ -152,7 +153,7 @@ test('shared form styles gate dialogs and settings, but never block the topology
   for (const scope of ['board', 'mesh']) assert.equal(await withScope(scope, Promise.resolve(scope)), scope);
   for (const scope of ['modals', 'settings']) await assert.rejects(withScope(scope, Promise.resolve()), /form CSS unavailable/);
   const css = postcss.parse(await source('formControls.css'));
-  const dialog = css.nodes.find(rule => rule.selector === 'dialog');
+  const dialog = layerChildren(css).find(n => n.selector === 'dialog');
   assert.equal(dialog.nodes.find(d => d.prop === 'clip-path').value, 'none');
   assert.equal(dialog.nodes.find(d => d.prop === 'border-radius').value, 'var(--dialog-radius)');
 });

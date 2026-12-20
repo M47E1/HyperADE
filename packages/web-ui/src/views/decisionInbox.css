@@ -1,8 +1,45 @@
-.inbox-list{max-height:62vh;overflow:auto;gap:10px}
-.inbox-card{padding:12px;border:1px solid var(--hair);border-radius:10px;background:var(--card);gap:8px;overflow-wrap:anywhere}
-.inbox-card-filtered{background:color-mix(in srgb,var(--bad) 10%,var(--card))}
-.inbox-meta{font:11px/1.4 var(--mono);color:var(--muted)}
-.inbox-summary{margin:0;white-space:pre-wrap;font-size:13px;line-height:1.45}
-.inbox-inputs{gap:6px}
-.inbox-inputs input{width:100%;box-sizing:border-box}
-.inbox-actions{gap:8px}
+@layer views {
+  .inbox-list {
+    max-height: 62vh;
+    overflow: auto;
+    gap: 10px;
+  }
+
+  .inbox-card {
+    padding: 12px;
+    border: 1px solid var(--hair);
+    border-radius: 10px;
+    background: var(--card);
+    gap: 8px;
+    overflow-wrap: anywhere;
+  }
+
+  .inbox-card-filtered {
+    background: color-mix(in srgb,var(--bad) 10%,var(--card));
+  }
+
+  .inbox-meta {
+    font: 11px/1.4 var(--mono);
+    color: var(--muted);
+  }
+
+  .inbox-summary {
+    margin: 0;
+    white-space: pre-wrap;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+
+  .inbox-inputs {
+    gap: 6px;
+  }
+
+  .inbox-inputs input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .inbox-actions {
+    gap: 8px;
+  }
+}

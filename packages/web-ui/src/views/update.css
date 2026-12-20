@@ -1,8 +1,48 @@
-.shell-update,.shell-inbox{position:relative}
-.update-dot{width:6px;height:6px;border-radius:50%;background:var(--accent-ink)}
-.inbox-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--warn);color:var(--warn-ink);font:700 10px/1 var(--mono)}
-@media(max-width:450px),(min-width:891px) and (max-width:1440px){
- .update-dot{position:absolute;top:3px;right:2px}
- .shell-inbox:has(.inbox-badge){align-items:flex-end;padding-bottom:2px}
- .inbox-badge{position:absolute;top:0;right:0;min-width:13px;height:12px;padding:0 3px;font-size:9px}
+@layer views {
+  .shell-update,.shell-inbox {
+    position: relative;
+  }
+
+  .update-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-ink);
+  }
+
+  .inbox-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--warn);
+    color: var(--warn-ink);
+    font: 700 10px/1 var(--mono);
+  }
+
+  @media (max-width:450px),(min-width:891px) and (max-width:1440px) {
+    .update-dot {
+      position: absolute;
+      top: 3px;
+      right: 2px;
+    }
+
+    .shell-inbox:has(.inbox-badge) {
+      align-items: flex-end;
+      padding-bottom: 2px;
+    }
+
+    .inbox-badge {
+      position: absolute;
+      top: 0;
+      right: 0;
+      min-width: 13px;
+      height: 12px;
+      padding: 0 3px;
+      font-size: 9px;
+    }
+  }
 }

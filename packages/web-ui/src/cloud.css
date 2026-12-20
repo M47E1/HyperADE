@@ -1,36 +1,247 @@
-/* Cloud-only topology styles. Shared constellation primitives stay in style.css. */
-.desktop-cloud{flex:1;min-height:0;display:flex;flex-direction:column;gap:10px;overflow:hidden}
-.cloud-stage{position:relative;flex:1;min-height:0;border:0;background:radial-gradient(circle,var(--mesh-dot) 1.1px,transparent 1.1px),color-mix(in srgb,var(--panel) 82%,transparent);background-size:18px 18px,100% 100%;overflow:hidden;display:grid;place-items:center;border-radius:0;clip-path:var(--chamfer-12)}
-.cloud-stage svg{width:100%;height:100%;max-height:100%;display:block}
-.cloud-node{cursor:pointer;transition:opacity .18s}
-.cloud-node .mesh-dot{stroke-width:1.8}
-.cloud-node.is-live .mesh-dot,.cloud-node.is-agent .mesh-dot{filter:drop-shadow(0 0 6px color-mix(in srgb,var(--accent) 55%,transparent))}
-.cloud-node text{font:650 11px var(--mono);fill:var(--mesh-ink);letter-spacing:.35px;paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round;pointer-events:none}
-.cloud-node.is-live text,.cloud-node.is-host text,.cloud-node.is-agent text{fill:var(--ink);font-weight:750}
-.cloud-popover{position:absolute;right:14px;bottom:14px;display:flex;align-items:center;flex-wrap:wrap;max-width:calc(100% - 28px);overflow-wrap:anywhere;gap:12px;padding:10px 14px;border:0;background:var(--card);box-shadow:0 10px 28px rgba(14,8,28,.45);z-index:3;border-radius:0;clip-path:var(--chamfer-8)}
-.cloud-popover strong{display:block;font-size:13px;color:var(--ink)}
-.cloud-popover span{display:block;font-size:11px;color:var(--muted)}
-.cloud-pop-act{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.cloud-pop-act button{white-space:nowrap;flex-shrink:0;min-height:30px;padding:5px 10px;font-size:11px;background:var(--btn-bg);color:var(--ink);border:1px solid var(--btn-border);border-radius:var(--ctrl-radius);clip-path:none}
-.cloud-pop-act button:enabled:hover{background:var(--btn-bg-hover)}
-.cloud-dock{flex:none;display:flex;align-items:center;justify-content:flex-end;gap:12px;padding:8px 12px;border:0;background:var(--panel);min-height:54px;border-radius:0;clip-path:var(--chamfer-12)}
-.cloud-dock-right{display:flex;align-items:center;gap:10px;flex:none}
-.view-deck .desktop-cloud{padding-bottom:clamp(52px,5vh,68px)}
-.cloud-stage .net-cue{display:flex;align-items:center;gap:12px;position:absolute;top:13px;left:16px;font-size:12px;height:25px;color:var(--muted);pointer-events:none}
-.cloud-stage .net-cue .net-label{display:flex;align-items:center;gap:7px;font-weight:600}
-.net-cue i{display:block;flex:none;background:var(--mint-ink);width:6px;height:6px;border-radius:50%}
-.cloud-stage .net-cue strong{font-weight:700;color:var(--ink);letter-spacing:.02em}
-.cloud-sector-lbl{font:700 8.5px var(--mono);fill:var(--muted);letter-spacing:1.6px;opacity:.56;pointer-events:none}
-.cloud-sector-rule{stroke:var(--hair);stroke-width:.7;stroke-dasharray:3 5;opacity:.34;pointer-events:none}
-.hub-plate{fill:var(--bg);fill-opacity:.91;stroke:var(--hair);stroke-width:.85;stroke-opacity:.55}
-:root[data-theme=light] .hub-plate{fill:#f7f1f5;fill-opacity:.94}
-.cloud-node.is-host .hub-plate{stroke:var(--accent);stroke-opacity:.42}
-.cloud-stage .mesh-node text.mesh-info{font:550 8.6px var(--ui);letter-spacing:.15px;stroke-width:3px;fill:var(--mesh-ink)}
-.cloud-stage .mesh-node.is-host text.mesh-info{font-weight:600}
-.cloud-stage .mesh-live>g>line[stroke-width="1.9"],.cloud-stage .mesh-live>g>path[stroke-width="1.9"]{stroke-width:1.65}
-.cloud-stage .mesh-idle line,.cloud-stage .mesh-idle path{stroke-width:.88}
-.cloud-node.is-ephemeral text{fill:var(--warn)}
+@layer views {
+  /* Cloud-only topology styles. Shared constellation primitives stay in style.css. */
+  .desktop-cloud {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    overflow: hidden;
+  }
 
-.view-deck[data-view=cloud] .mode-rail:before,.view-deck[data-view=cloud] .mode-rail:after,.view-deck[data-view=cloud] .mode-rail .rail-cap{opacity:0}
-.view-deck[data-view=cloud] .topo-mode-switch{background:var(--bg)}
-.view-deck[data-view=cloud] .topo-mode-switch:before{transform:translateX(calc(100% + 2px))}
+  .cloud-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    border: 0;
+    background: radial-gradient(circle,var(--mesh-dot) 1.1px,transparent 1.1px),color-mix(in srgb,var(--panel) 82%,transparent);
+    background-size: 18px 18px,100% 100%;
+    overflow: hidden;
+    display: grid;
+    place-items: center;
+    border-radius: 0;
+    clip-path: var(--chamfer-12);
+  }
+
+  .cloud-stage svg {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    display: block;
+  }
+
+  .cloud-node {
+    cursor: pointer;
+    transition: opacity .18s;
+  }
+
+  .cloud-node .mesh-dot {
+    stroke-width: 1.8;
+  }
+
+  .cloud-node.is-live .mesh-dot,.cloud-node.is-agent .mesh-dot {
+    filter: drop-shadow(0 0 6px color-mix(in srgb,var(--accent) 55%,transparent));
+  }
+
+  .cloud-node text {
+    font: 650 11px var(--mono);
+    fill: var(--mesh-ink);
+    letter-spacing: .35px;
+    paint-order: stroke;
+    stroke: var(--bg);
+    stroke-width: 4px;
+    stroke-linejoin: round;
+    pointer-events: none;
+  }
+
+  .cloud-node.is-live text,.cloud-node.is-host text,.cloud-node.is-agent text {
+    fill: var(--ink);
+    font-weight: 750;
+  }
+
+  .cloud-popover {
+    position: absolute;
+    right: 14px;
+    bottom: 14px;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    max-width: calc(100% - 28px);
+    overflow-wrap: anywhere;
+    gap: 12px;
+    padding: 10px 14px;
+    border: 0;
+    background: var(--card);
+    box-shadow: 0 10px 28px rgba(14,8,28,.45);
+    z-index: 3;
+    border-radius: 0;
+    clip-path: var(--chamfer-8);
+  }
+
+  .cloud-popover strong {
+    display: block;
+    font-size: 13px;
+    color: var(--ink);
+  }
+
+  .cloud-popover span {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  .cloud-pop-act {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .cloud-pop-act button {
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-height: 30px;
+    padding: 5px 10px;
+    font-size: 11px;
+    background: var(--btn-bg);
+    color: var(--ink);
+    border: 1px solid var(--btn-border);
+    border-radius: var(--ctrl-radius);
+    clip-path: none;
+  }
+
+  .cloud-pop-act button:enabled:hover {
+    background: var(--btn-bg-hover);
+  }
+
+  .cloud-dock {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 12px;
+    padding: 8px 12px;
+    border: 0;
+    background: var(--panel);
+    min-height: 54px;
+    border-radius: 0;
+    clip-path: var(--chamfer-12);
+  }
+
+  .cloud-dock-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: none;
+  }
+
+  .view-deck .desktop-cloud {
+    padding-bottom: clamp(52px,5vh,68px);
+  }
+
+  .cloud-stage .net-cue {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: absolute;
+    top: 13px;
+    left: 16px;
+    font-size: 12px;
+    height: 25px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+
+  .cloud-stage .net-cue .net-label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+  }
+
+  .net-cue i {
+    display: block;
+    flex: none;
+    background: var(--mint-ink);
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+
+  .cloud-stage .net-cue strong {
+    font-weight: 700;
+    color: var(--ink);
+    letter-spacing: .02em;
+  }
+
+  .cloud-sector-lbl {
+    font: 700 8.5px var(--mono);
+    fill: var(--muted);
+    letter-spacing: 1.6px;
+    opacity: .56;
+    pointer-events: none;
+  }
+
+  .cloud-sector-rule {
+    stroke: var(--hair);
+    stroke-width: .7;
+    stroke-dasharray: 3 5;
+    opacity: .34;
+    pointer-events: none;
+  }
+
+  .hub-plate {
+    fill: var(--bg);
+    fill-opacity: .91;
+    stroke: var(--hair);
+    stroke-width: .85;
+    stroke-opacity: .55;
+  }
+
+  :root[data-theme=light] .hub-plate {
+    fill: #f7f1f5;
+    fill-opacity: .94;
+  }
+
+  .cloud-node.is-host .hub-plate {
+    stroke: var(--accent);
+    stroke-opacity: .42;
+  }
+
+  .cloud-stage .mesh-node text.mesh-info {
+    font: 550 8.6px var(--ui);
+    letter-spacing: .15px;
+    stroke-width: 3px;
+    fill: var(--mesh-ink);
+  }
+
+  .cloud-stage .mesh-node.is-host text.mesh-info {
+    font-weight: 600;
+  }
+
+  .cloud-stage .mesh-live>g>line[stroke-width="1.9"],.cloud-stage .mesh-live>g>path[stroke-width="1.9"] {
+    stroke-width: 1.65;
+  }
+
+  .cloud-stage .mesh-idle line,.cloud-stage .mesh-idle path {
+    stroke-width: .88;
+  }
+
+  .cloud-node.is-ephemeral text {
+    fill: var(--warn);
+  }
+
+  .view-deck[data-view=cloud] .mode-rail:before,
+  .view-deck[data-view=cloud] .mode-rail:after,
+  .view-deck[data-view=cloud] .mode-rail .rail-cap {
+    opacity: 0;
+  }
+
+  .view-deck[data-view=cloud] .topo-mode-switch {
+    background: var(--bg);
+  }
+
+  .view-deck[data-view=cloud] .topo-mode-switch:before {
+    transform: translateX(calc(100% + 2px));
+  }
+}

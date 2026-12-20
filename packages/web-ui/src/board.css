@@ -1,77 +1,411 @@
-/* DesktopBoard Wave 4B styles: Fleet Strip, 4-tier density, compute cards, single-node wings. Zero Left Accent Borders. */
-.fleet-strip{flex:none;display:flex;align-items:center;gap:7px;height:34px;padding:3px 9px;margin-bottom:6px;background:color-mix(in srgb,var(--panel) 88%,transparent);clip-path:var(--chamfer-8);overflow-x:auto;overflow-y:hidden;scrollbar-width:none;white-space:nowrap}
-.fleet-strip::-webkit-scrollbar{display:none}
-.fleet-label{flex:none;font:700 9.5px/1 var(--mono);letter-spacing:1.1px;color:var(--second-ink);margin-right:2px}
-.fleet-pill{flex:none;display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;background:var(--card);color:var(--ink);clip-path:var(--chamfer-6);font:600 11.5px/1 var(--ui);transition:background-color .15s,transform .15s}
-.fleet-pill:hover{background:color-mix(in srgb,var(--card) 82%,var(--accent))}
-.fleet-pill.is-left{background:color-mix(in srgb,var(--accent) 26%,var(--card))}
-.fleet-pill.is-right{background:color-mix(in srgb,#5cd2ff 24%,var(--card))}
-.fleet-pill .f-dot{width:6px;height:6px;border-radius:50%;background:var(--mint-ink);flex:none}
-.fleet-pill .f-dot.off{background:var(--subtle)}
-.fleet-pill .f-dot.cloud{background:var(--warn);box-shadow:0 0 6px var(--warn)}
-.fleet-pill .f-tag{font:700 8.5px/1 var(--mono);padding:2px 5px;clip-path:var(--chamfer-4);background:color-mix(in srgb,var(--ink) 11%,transparent);color:var(--muted)}
-.fleet-pill.is-left .f-seat{background:var(--accent);color:#1b1026}
-.fleet-pill.is-right .f-seat{background:#5cd2ff;color:#0c1d2b}
-.fleet-pill small{font:9.5px/1 var(--mono);color:var(--muted)}
-.fleet-add{flex:none;margin-left:auto;height:26px;padding:0 9px;background:color-mix(in srgb,var(--panel) 60%,transparent);border:1px dashed var(--btn-border);color:var(--muted);font:650 10.5px/1 var(--mono);clip-path:none;border-radius:var(--ctrl-radius)}
-.fleet-add:hover{color:var(--accent-ink);border-color:var(--accent-ink)}
+@layer views {
+  /* DesktopBoard Wave 4B styles: Fleet Strip, 4-tier density, compute cards, single-node wings. Zero Left Accent Borders. */
+  .fleet-strip {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 34px;
+    padding: 3px 9px;
+    margin-bottom: 6px;
+    background: color-mix(in srgb,var(--panel) 88%,transparent);
+    clip-path: var(--chamfer-8);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    white-space: nowrap;
+  }
 
-.seat-tools{display:inline-flex;align-items:center;gap:4px;margin-left:6px}
-.seat-btn{height:22px;padding:0 6px;background:color-mix(in srgb,var(--panel) 84%,transparent);color:var(--muted);font:700 9.5px/1 var(--mono);clip-path:var(--chamfer-4)}
-.seat-btn[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 28%,var(--card));color:var(--ink)}
-.seat-btn:hover{color:var(--ink);background:var(--card)}
-.device-icon.is-cloud{background:var(--warn);color:var(--warn-ink)}
+  .fleet-strip::-webkit-scrollbar {
+    display: none;
+  }
 
-/* Case B: cap stage height on 1-2 agent hosts so flex never stretches into a giant brick */
-.device-col.is-minimal .unit.stage{flex:0 1 auto;max-height:132px}
+  .fleet-label {
+    flex: none;
+    font: 700 9.5px/1 var(--mono);
+    letter-spacing: 1.1px;
+    color: var(--second-ink);
+    margin-right: 2px;
+  }
 
-/* Pairing controls are only mounted in DesktopBoard. */
-.peer-pair{position:relative;isolation:isolate;overflow:hidden;padding:12px}
-.peer-pair>:not(.dot-matrix-field){position:relative;z-index:1}
-.is-topology .is-standby > .peer-pair{min-height:clamp(64px,11vh,108px);margin-block:clamp(8px,1.6vh,18px) auto}
-.relay>.module-heading .signature{height:clamp(22px,3.6cqh,30px);padding:0 8px;flex:none;font:600 11px/1.3 var(--ui);clip-path:var(--chamfer-4);background:var(--btn-bg);white-space:nowrap}
-.relay .signature svg:first-child{color:var(--mint-ink)}
-.relay .signature svg:last-child{color:var(--subtle);transition:transform .18s ease}
-.relay .signature[aria-expanded=true]{width:min(100%,222px);padding-inline:5px}
-.relay .signature[aria-expanded=true] svg:last-child{transform:scaleY(-1);color:var(--link)}
-.relay .port-rail{flex:1;animation:rail-appear .15s ease-out both}
-@keyframes rail-appear{from{opacity:.15;transform:translateY(-2px)}to{opacity:1;transform:none}}
-@container (max-height:716px){
- .relay>.module-heading .signature{padding-inline:2px;gap:4px}
+  .fleet-pill,.fleet-add {
+    flex: none;
+    height: 26px;
+    padding: 0 9px;
+  }
+
+  .fleet-pill {
+    background: var(--card);
+    color: var(--ink);
+    font: 600 11.5px/1 var(--ui);
+    transition: background-color .15s,transform .15s;
+  }
+
+  .fleet-pill:hover {
+    background: color-mix(in srgb,var(--card) 82%,var(--accent));
+  }
+
+  .fleet-pill.is-left {
+    background: color-mix(in srgb,var(--accent) 26%,var(--card));
+  }
+
+  .fleet-pill.is-right {
+    background: color-mix(in srgb,#5cd2ff 24%,var(--card));
+  }
+
+  .fleet-pill .f-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--mint-ink);
+    flex: none;
+  }
+
+  .fleet-pill .f-dot.off {
+    background: var(--subtle);
+  }
+
+  .fleet-pill .f-dot.cloud {
+    background: var(--warn);
+    box-shadow: 0 0 6px var(--warn);
+  }
+
+  .fleet-pill .f-tag {
+    font: 700 8.5px/1 var(--mono);
+    padding: 2px 5px;
+    clip-path: var(--chamfer-4);
+    background: color-mix(in srgb,var(--ink) 11%,transparent);
+    color: var(--muted);
+  }
+
+  .fleet-pill.is-left .f-seat {
+    background: var(--accent);
+    color: #1b1026;
+  }
+
+  .fleet-pill.is-right .f-seat {
+    background: #5cd2ff;
+    color: #0c1d2b;
+  }
+
+  .fleet-pill small {
+    font: 9.5px/1 var(--mono);
+    color: var(--muted);
+  }
+
+  .fleet-add {
+    margin-left: auto;
+    background: color-mix(in srgb,var(--panel) 60%,transparent);
+    border: 1px dashed var(--btn-border);
+    color: var(--muted);
+    font: 650 10.5px/1 var(--mono);
+    clip-path: none;
+    border-radius: var(--ctrl-radius);
+  }
+
+  .fleet-add:hover {
+    color: var(--accent-ink);
+    border-color: var(--accent-ink);
+  }
+
+  .seat-tools {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 6px;
+  }
+
+  .seat-btn {
+    height: 22px;
+    padding: 0 6px;
+    background: color-mix(in srgb,var(--panel) 84%,transparent);
+    color: var(--muted);
+    font: 700 9.5px/1 var(--mono);
+    clip-path: var(--chamfer-4);
+  }
+
+  .seat-btn[aria-pressed=true] {
+    background: color-mix(in srgb,var(--accent) 28%,var(--card));
+    color: var(--ink);
+  }
+
+  .seat-btn:hover {
+    color: var(--ink);
+    background: var(--card);
+  }
+
+  .device-icon.is-cloud {
+    background: var(--warn);
+    color: var(--warn-ink);
+  }
+
+  /* Case B: cap stage height on 1-2 agent hosts so flex never stretches into a giant brick */
+  .device-col.is-minimal .unit.stage {
+    flex: 0 1 auto;
+    max-height: 132px;
+  }
+
+  /* Pairing controls are only mounted in DesktopBoard. */
+  .peer-pair,.micro-card,.compute-stage {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+  }
+
+  .peer-pair {
+    white-space: normal;
+    padding: 12px;
+  }
+
+  .is-topology .is-standby > .peer-pair {
+    min-height: clamp(64px,11vh,108px);
+    margin-block: clamp(8px,1.6vh,18px) auto;
+  }
+
+  .relay>.module-heading .signature {
+    height: clamp(22px,3.6cqh,30px);
+    padding: 0 8px;
+    flex: none;
+    font: 600 11px/1.3 var(--ui);
+    clip-path: var(--chamfer-4);
+    background: var(--btn-bg);
+    white-space: nowrap;
+  }
+
+  .relay .signature svg:first-child {
+    color: var(--mint-ink);
+  }
+
+  .relay .signature svg:last-child {
+    color: var(--subtle);
+    transition: transform .18s ease;
+  }
+
+  .relay .signature[aria-expanded=true] {
+    width: min(100%,222px);
+    padding-inline: 5px;
+  }
+
+  .relay .signature[aria-expanded=true] svg:last-child {
+    transform: scaleY(-1);
+    color: var(--link);
+  }
+
+  .relay .port-rail {
+    flex: 1;
+    animation: rail-appear .15s ease-out both;
+  }
+
+  @keyframes rail-appear {
+    from {
+      opacity: .15;
+      transform: translateY(-2px);
+    }
+
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  @container (max-height:716px) {
+    .relay>.module-heading .signature {
+      padding-inline: 2px;
+      gap: 4px;
+    }
+  }
+
+  @container (max-width:200px) {
+    .relay>.module-heading .signature {
+      font-size: 10.5px;
+      gap: 3px;
+      padding-inline: 0;
+    }
+  }
+
+  /* Dense seats fold idle cards into two-column micro cards. */
+  .idle-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    gap: 5px;
+  }
+
+  .micro-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 6px 8px;
+    min-height: 42px;
+    background: var(--card);
+    clip-path: var(--chamfer-6);
+    cursor: pointer;
+    transition: background-color .15s;
+  }
+
+  .micro-card:hover {
+    background: color-mix(in srgb,var(--card) 86%,var(--accent));
+  }
+
+  :is(.micro-card,.peer-pair,.compute-stage)>:not(.dot-matrix-field) {
+    position: relative;
+    z-index: 1;
+  }
+
+  .micro-copy {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .micro-copy strong {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font: 700 11.5px/1.2 var(--ui);
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .micro-copy small {
+    font: 9px/1.2 var(--mono);
+    color: var(--muted);
+  }
+
+  .micro-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--mint-ink);
+    flex: none;
+  }
+
+  .micro-dot.off {
+    background: var(--subtle);
+  }
+
+  .micro-ops {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  /* Case A: Compute-only ephemeral / endpoint card */
+  .compute-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 12px 14px;
+    min-height: 112px;
+    background: radial-gradient(ellipse at 85% 20%,color-mix(in srgb,var(--warn) 24%,transparent),transparent 62%),var(--card);
+    clip-path: var(--chamfer-12);
+  }
+
+  .compute-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .compute-head small {
+    display: block;
+    font: 700 8.5px/1.2 var(--mono);
+    letter-spacing: 1px;
+    color: var(--warn);
+  }
+
+  .compute-head strong {
+    display: block;
+    font: 800 16px/1.25 var(--ui);
+    color: var(--ink);
+    margin-top: 2px;
+  }
+
+  .compute-ttl {
+    flex: none;
+    padding: 3px 7px;
+    background: var(--card);
+    color: var(--warn);
+    font: 700 9.5px/1 var(--mono);
+    clip-path: var(--chamfer-4);
+  }
+
+  .compute-bar {
+    height: 6px;
+    background: color-mix(in srgb,var(--ink) 11%,transparent);
+    clip-path: var(--chamfer-4);
+    overflow: hidden;
+  }
+
+  .compute-bar i {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg,var(--warn),var(--accent));
+  }
+
+  .compute-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    font: 600 10.5px/1.3 var(--mono);
+    color: var(--muted);
+  }
+
+  .compute-sub {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 11px;
+    background: var(--card);
+    clip-path: var(--chamfer-8);
+  }
+
+  .compute-sub small {
+    display: block;
+    font: 700 8.5px var(--mono);
+    letter-spacing: 1px;
+    color: var(--muted);
+  }
+
+  .compute-sub strong {
+    display: block;
+    font: 700 12.5px/1.3 var(--ui);
+    color: var(--ink);
+  }
+
+  .compute-sub p {
+    font: 10.5px/1.3 var(--ui);
+    color: var(--muted);
+    margin-top: 2px;
+  }
+
+  .compute-pill {
+    flex: none;
+    padding: 3px 8px;
+    background: color-mix(in srgb,var(--mint-ink) 20%,var(--panel));
+    color: var(--mint-ink);
+    font: 700 9.5px var(--mono);
+    clip-path: var(--chamfer-4);
+  }
+
+  /* Ephemeral reverse tunnel orb highlight */
+  .relay .orbit-zone[data-ephemeral=true] {
+    --pulse: var(--warn);
+  }
+
+  .relay .orbit-zone[data-ephemeral=true] .orb {
+    outline: 1.5px dashed var(--warn);
+    outline-offset: 4px;
+  }
+
+  :root[data-theme=light] .micro-card .chip {
+    background: color-mix(in srgb,var(--panel) 90%,var(--accent) 10%);
+    color: var(--ink);
+  }
 }
-@container (max-width:200px){
- .relay>.module-heading .signature{font-size:10.5px;gap:3px;padding-inline:0}
-}
-
-/* Dense seats fold idle cards into two-column micro cards. */
-.idle-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px}
-.micro-card{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;min-height:42px;background:var(--card);clip-path:var(--chamfer-6);cursor:pointer;transition:background-color .15s}
-.micro-card:hover{background:color-mix(in srgb,var(--card) 86%,var(--accent))}
-.micro-card>:not(.dot-matrix-field){position:relative;z-index:1}
-.micro-copy{min-width:0;display:flex;flex-direction:column;gap:2px}
-.micro-copy strong{display:flex;align-items:center;gap:5px;font:700 11.5px/1.2 var(--ui);color:var(--ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.micro-copy small{font:9px/1.2 var(--mono);color:var(--muted)}
-.micro-dot{width:5px;height:5px;border-radius:50%;background:var(--mint-ink);flex:none}
-.micro-dot.off{background:var(--subtle)}
-.micro-ops{display:flex;align-items:center;gap:4px;flex:none}
-
-/* Case A: Compute-only ephemeral / endpoint card */
-.compute-stage{position:relative;isolation:isolate;overflow:hidden;display:flex;flex-direction:column;gap:7px;padding:12px 14px;min-height:112px;background:radial-gradient(ellipse at 85% 20%,color-mix(in srgb,var(--warn) 24%,transparent),transparent 62%),var(--card);clip-path:var(--chamfer-12)}
-.compute-stage>:not(.dot-matrix-field){position:relative;z-index:1}
-.compute-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
-.compute-head small{display:block;font:700 8.5px/1.2 var(--mono);letter-spacing:1px;color:var(--warn)}
-.compute-head strong{display:block;font:800 16px/1.25 var(--ui);color:var(--ink);margin-top:2px}
-.compute-ttl{flex:none;padding:3px 7px;background:var(--card);color:var(--warn);font:700 9.5px/1 var(--mono);clip-path:var(--chamfer-4)}
-.compute-bar{height:6px;background:color-mix(in srgb,var(--ink) 11%,transparent);clip-path:var(--chamfer-4);overflow:hidden}
-.compute-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--warn),var(--accent))}
-.compute-meta{display:flex;flex-wrap:wrap;gap:8px 14px;font:600 10.5px/1.3 var(--mono);color:var(--muted)}
-.compute-sub{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 11px;background:var(--card);clip-path:var(--chamfer-8)}
-.compute-sub small{display:block;font:700 8.5px var(--mono);letter-spacing:1px;color:var(--muted)}
-.compute-sub strong{display:block;font:700 12.5px/1.3 var(--ui);color:var(--ink)}
-.compute-sub p{font:10.5px/1.3 var(--ui);color:var(--muted);margin-top:2px}
-.compute-pill{flex:none;padding:3px 8px;border:0;cursor:pointer;background:color-mix(in srgb,var(--mint-ink) 20%,var(--panel));color:var(--mint-ink);font:700 9.5px var(--mono);clip-path:var(--chamfer-4)}
-
-/* Ephemeral reverse tunnel orb highlight */
-.relay .orbit-zone[data-ephemeral=true]{--pulse:var(--warn)}
-.relay .orbit-zone[data-ephemeral=true] .orb{outline:1.5px dashed var(--warn);outline-offset:4px}
-:root[data-theme=light] .micro-card .chip{background:color-mix(in srgb,var(--panel) 90%,var(--accent) 10%);color:var(--ink)}
