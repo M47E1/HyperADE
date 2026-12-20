@@ -148,7 +148,7 @@ export default {
   "board": "Board",
   "cloud": "Cloud",
   "meshTag": "OPEN CORE // MESH ·",
-  "footer": "Hyper ADE　·　v1.0.1",
+  "footer": "Hyper ADE　·　v1.0.2",
   "runtime": "OpenAI-Compatible Runtime",
   "localHarness": "LOCAL HARNESS",
   "coreTag": "LOCAL CORE",

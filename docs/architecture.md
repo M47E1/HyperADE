@@ -40,7 +40,7 @@ flowchart LR
 
 ## Route reference
 
-This reference describes [v1.0.1 (unreleased)](../CHANGELOG.md#unreleased), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
+This reference describes [v1.0.2](../CHANGELOG.md#102--2026-12-21), which uses SQLite schema v15. Product milestones, SQLite schema versions and the Node protocol version are independent. The [v0.6.1 smoke checklist](smoke-checklist.md) covers only part of the surface below.
 
 | Surface | Routes and scope |
 | --- | --- |

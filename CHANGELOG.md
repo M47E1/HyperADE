@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [1.0.2] — 2026-12-21
+
 #### Windows desktop
 
 - **Hub ownership.** `--external-hub` or `ExternalHubOnly` makes the shell wait for an external Hub without starting a managed one. Explicit `--demo` ignores the `ExternalHubOnly` preference. Outside external-only mode, `start_managed_hub` lets the user explicitly switch to a managed Hub.

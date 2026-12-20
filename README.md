@@ -11,7 +11,7 @@
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B_stdlib_(0_deps)-3776ab" alt="Python 3.10+ stdlib (0 deps)" /></a>
   <a href="docs/architecture.md"><img src="https://img.shields.io/badge/Zero-Docker_%26_Electron-0f766e" alt="Zero Docker & Electron" /></a>
   <a href="docs/packaging.md"><img src="https://img.shields.io/badge/Platform-Windows_%7C_macOS_%7C_Linux-334155" alt="Windows | macOS | Linux" /></a>
-  <a href="CHANGELOG.md#101--2026-12-20"><img src="https://img.shields.io/badge/Release-v1.0.1-2563eb" alt="v1.0.1 (2026-12-20)" /></a>
+  <a href="CHANGELOG.md#102--2026-12-21"><img src="https://img.shields.io/badge/Release-v1.0.2-2563eb" alt="v1.0.2 (2026-12-21)" /></a>
 </p>
 
 <p align="center">
@@ -52,7 +52,7 @@
 - **One control plane for desktop and phone:** Follow sessions, review changes and handle approvals that the CLI exposes. High-risk requests never pass on timeout. Git write actions require the local desktop owner.
 - **Private mesh and 100 GiB Drop v2:** 1-RTT Ed25519 + X25519 pairing over Tailscale; chunked streaming transfers with resume, atomic non-overwriting writes, sandboxed HTML/image previews, and Drop → Commander media handoff.
 - **Lightweight runtime:** Python 3.10+ core (`dependencies = []`) and a Windows WPF/WebView2 shell. The Windows Lite ZIP must be `< 3.00 MiB`, excluding system runtimes. By default, Lite runs with `-I -S -B` and no third-party Python packages.
-- **[Optional crypto](docs/architecture.md#aead-v2-message-body-encryption):** For Web Push or LAN AEAD v2, run `hyperade crypto enable` to install `cryptography>=42,<45` in a private virtual environment. Check it with `hyperade crypto status`. In v1.0.1, `HyperADEShell.exe`, the `install.sh` and Homebrew launchers, `hyperade up` and `hyperade hub` use the verified environment with `-I -B`. For v1.0.0 builds, follow the [source installation instructions](docs/packaging.md#optional-crypto).
+- **[Optional crypto](docs/architecture.md#aead-v2-message-body-encryption):** For Web Push or LAN AEAD v2, run `hyperade crypto enable` to install `cryptography>=42,<45` in a private virtual environment. Check it with `hyperade crypto status`. In v1.0.2, `HyperADEShell.exe`, the `install.sh` and Homebrew launchers, `hyperade up` and `hyperade hub` use the verified environment with `-I -B`. For v1.0.0 builds, follow the [source installation instructions](docs/packaging.md#optional-crypto).
 
 ### How HyperADE compares
 
@@ -75,7 +75,7 @@
 
 ## Capability matrix
 
-The table groups features by development milestone, not release tag. [v1.0.1](CHANGELOG.md#101--2026-12-20) (2026-12-20) retains SQLite schema v15 from [v1.0.0](CHANGELOG.md#100--2026-12-20). Only English (`en`) and Simplified Chinese (`zh-CN`) are maintained.
+The table groups features by development milestone, not release tag. [v1.0.2](CHANGELOG.md#102--2026-12-21) (2026-12-21) retains SQLite schema v15 from [v1.0.0](CHANGELOG.md#100--2026-12-20). Only English (`en`) and Simplified Chinese (`zh-CN`) are maintained.
 
 | Version | Workflow | What you can do and where it stops |
 | --- | --- | --- |
@@ -94,9 +94,9 @@ The table groups features by development milestone, not release tag. [v1.0.1](CH
 | v0.7.0 | Desktop entry & modules | Windows Full/Lite installers; macOS and Linux desktop shortcuts open the browser. `quota-panel` and `bot-bridge` join the five original optional modules. |
 | v0.8.0 | Multi-agent rooms | A separate ledger tracks seats, tasks, messages and live output. Permission checks and a turn limit keep unattended work bounded. |
 | v0.8.0 | Room workflows | Non-read-only seats in Git repositories use separate worktrees. Read-only seats and eligible local non-Git workspaces may use the original workspace. Use `divide` for implementation and review. In `independent`, ask without an `@` mention to collect blind answers before synthesis. |
-| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | The Hub limits questions and detects wait cycles. All five stdio-only tools return objects in `structuredContent`; peers returns `{"peers": [...]}`. In v1.0.1, `claude-code` and `codex` use temporary per-turn `--room-only` configuration without changing user settings. |
+| v0.8.0 | [Room MCP](docs/architecture.md#room-mcp) | The Hub limits questions and detects wait cycles. All five stdio-only tools return objects in `structuredContent`; peers returns `{"peers": [...]}`. In v1.0.2, `claude-code` and `codex` use temporary per-turn `--room-only` configuration without changing user settings. |
 | v0.8.0 | Automation | Run on an `interval` ≥ 60s or a `custom_v2` / `github` webhook verified with HMAC-SHA256. Explicitly opt in to inject redacted `SOUL.md` and `MEMORY.md` from the local workspace (16 KiB combined). No automatic push or merge. |
-| v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups milestones into 5m windows and folds windows that ended more than 30m ago. In v1.0.1 it reads recorded room events, up to 200 per page. |
+| v0.9.0 | Room map & Chronicle | Follow seat interactions on the SVG map. Chronicle groups milestones into 5m windows and folds windows that ended more than 30m ago. In v1.0.2 it reads recorded room events, up to 200 per page. |
 | v0.9.0 | 11 official optional modules | `design-picker`, `issue-tracker`, `cloud-vm-recipes` and `model-gateway` bring the catalog to 11. Modules are installed separately and disabled by default. |
 | v0.9.0 | LAN AEAD v2 | Pair only on a trusted LAN: the initial HTTP exchange is unencrypted. Subsequent LAN Mesh sessions require optional crypto on both ends. AEAD v2 (RFC 8439 ChaCha20-Poly1305) encrypts request and response bodies with no fallback to v1. |
 
@@ -153,7 +153,7 @@ Install via PowerShell to `%LOCALAPPDATA%\HyperADE\app` (a fresh install default
 
 *Flags: `-Edition full|lite`, `-Commercial`, `-Commercial:$false`, `-Version <tag>`, `-InstallDir <path>`, `-SkipShortcut`.*
 
-For manual downloads, check the tag on [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest). The v1.0.1 build produces eight application packages, separate from the [module archives and catalog](modules/README.md):
+For manual downloads, check the tag on [GitHub Releases](https://github.com/M47E1/HyperADE/releases/latest). The v1.0.2 build produces eight application packages, separate from the [module archives and catalog](modules/README.md):
 
 - **Windows Full and Lite Setup EXE (2):** Standard only. Run the installer directly; there is no `-commercial` Setup EXE.
 - **Windows Full and Lite portable ZIP (4):** Both come in standard and `-commercial` editions. Unzip the archive and run `HyperADEShell.exe`.
@@ -252,7 +252,7 @@ The [adapter guide](docs/adapter-guide.md) covers built-in presets, custom ACP c
 
 ## Verification and measurements
 
-The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.0.1. `scripts/audit_compliance.py --check-bundle` enforces a hard release gate for the initial Web UI JS + CSS: `< 61,440 B` (`< 60 KiB`) after gzip compression. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
+The [v0.6.1 smoke checklist](docs/smoke-checklist.md) covers only part of v1.0.2. `scripts/audit_compliance.py --check-bundle` enforces a hard release gate for the initial Web UI JS + CSS: `< 61,440 B` (`< 60 KiB`) after gzip compression. Measure the candidate with `scripts/bench_baseline.py` and record the commit and environment; earlier benchmarks do not describe this build.
 
 ## License & artwork notice
 
