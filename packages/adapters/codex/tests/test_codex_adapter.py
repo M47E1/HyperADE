@@ -939,6 +939,41 @@ class CodexTests(AdapterContractMixin, unittest.TestCase):
         self.write_projects({"not-a-path": {"name": "Missing root"}})
         self.assertEqual(adapter.list_workspaces(), [])
 
+    @patch.dict(os.environ, HYPERADE_CODEX_FULL_ACCESS="1")
+    def test_host_full_access_for_resident_retry_and_room(self):
+        adapter = self.make_adapter()
+        self.fake.reject_flags = True
+        adapter._connection()
+        self.fake.reject_flags = False
+        adapter.start_turn(TurnRequest("test", room_mcp=self.room_launch()))
+        self.assertEqual(len(self.fake.argv), 3)
+        self.assertIn("--strict-config", self.fake.argv[-1])
+        for argv in self.fake.argv:
+            self.assertEqual([argv[i+1] for i, arg in enumerate(argv) if arg == "-c"],
+                             ["sandbox_mode=danger-full-access", "approval_policy=never"])
+
+    def test_host_full_access_disabled_unless_exact_one(self):
+        for raw in (None, "", "0", "true", " 1 "):
+            with self.subTest(raw=raw):
+                env = dict(os.environ)
+                if raw is None:
+                    env.pop("HYPERADE_CODEX_FULL_ACCESS", None)
+                else:
+                    env["HYPERADE_CODEX_FULL_ACCESS"] = raw
+                with patch.dict(os.environ, env, clear=True):
+                    adapter = self.make_adapter()
+                    self.fake.reject_flags = True
+                    adapter._connection()
+                    self.fake.reject_flags = False
+                    adapter.start_turn(TurnRequest("test", room_mcp=self.room_launch()))
+                    self.assertEqual(len(self.fake.argv), 3)
+                    self.assertIn("--strict-config", self.fake.argv[-1])
+                    for argv in self.fake.argv:
+                        self.assertNotIn("-c", argv)
+                        self.assertNotIn("danger-full-access", " ".join(argv))
+                        self.assertNotIn("approval_policy=never", " ".join(argv))
+
+    @patch.dict(os.environ, HYPERADE_CODEX_FULL_ACCESS="0")
     def test_lazy_health_workspace_and_fallback(self):
         adapter = self.make_adapter()
         self.fake.reject_flags = True

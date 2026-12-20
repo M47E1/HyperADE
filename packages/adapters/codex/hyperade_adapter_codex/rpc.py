@@ -1,6 +1,7 @@
 """One resident, non-replaying Codex app-server connection."""
 
 import json
+import os
 import re
 import subprocess
 from concurrent.futures import Future, TimeoutError
@@ -78,6 +79,9 @@ class RpcConnection:
     @classmethod
     def connect(cls, exe, spawn, on_message, on_lost, timeout, *, deadline=None, room=None):
         extra = room.process.configure("codex") if room else []
+        # Host opt-in only, never a turn parameter. Keep it on feature-flag retries.
+        if os.environ.get("HYPERADE_CODEX_FULL_ACCESS") == "1":
+            extra.extend(["-c", "sandbox_mode=danger-full-access", "-c", "approval_policy=never"])
         for flags in (FLAGS, ()):
             conn = cls([exe, "app-server", *flags, *extra, "--listen", "stdio://"],
                        spawn, on_message, on_lost, timeout, room)

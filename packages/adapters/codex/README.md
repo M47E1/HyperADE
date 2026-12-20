@@ -1,5 +1,7 @@
 # Codex 适配器
 
+默认沿用 Codex 自身权限。仅当主机所有者在启动 HyperADE 前设置环境变量 `HYPERADE_CODEX_FULL_ACCESS=1` 时，常驻和 Room 的新 Codex 进程均以 `danger-full-access`、`approval_policy=never` 启动。此设置也影响经配对设备提交的任务；仅在信任全部调用方时启用。移除变量并重启服务可恢复默认行为。
+
 Python 3.10+，仅用标准库和同仓的 `hyperade_adapter_base`。把 `packages/adapters/base` 和本目录加入 `PYTHONPATH`，再导入 `from hyperade_adapter_codex import CodexAdapter`。无需安装依赖。
 
 - 默认从 PATH 查找 `codex`，Windows 不搜索当前目录或相对路径。可用 `exe=` 和 `codex_home=` 指定二进制和子进程的数据目录。`health()` 不启动进程；`online` 表示发现了可用路径，`connected` 单独表示已握手的进程仍存活。
