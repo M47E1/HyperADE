@@ -41,6 +41,7 @@
   border-radius: 12px;
   background: var(--panel);
 }
+.hm-gateway .hm-gateway-channel { grid-row: span 2; }
 .hm-gateway .hm-gateway-row { align-items: end; }
 .hm-gateway label:not(.hm-gateway-clear) {
   display: grid;

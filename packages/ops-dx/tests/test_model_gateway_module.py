@@ -33,12 +33,25 @@ PREFIX = "/api/ext/model-gateway/"
 TOKEN = "ba" * 32
 KEY = "fixture-primary-key"
 OTHER = "fixture-secondary-key"
+CLIENT = "fixture-client-key"
+BEARER = {"Authorization": "Bearer " + CLIENT}
 ADDRESS = "93.184.216.34"
 PRIMARY = {"id": "main", "base_url": "https://one.example.test/v1", "api_key": KEY,
            "model_map": {"fast": "provider/model-1"}, "timeout_s": 8}
 SECONDARY = {"id": "backup", "base_url": "https://two.example.test:8443/api/v1", "api_key": OTHER}
 CHAT = {"model": "fast", "messages": [{"role": "user", "content": "hello"}], "temperature": 0.5}
+STREAM = dict(CHAT, stream=True, stream_options={"include_usage": True})
+SSE_TYPE = "Content-Type: text/event-stream; charset=UTF-8\r\n"
 DENIED = {"error": "direct_loopback_owner_required"}
+INVALID_KEY = {"error": "invalid_client_key"}
+
+
+def delta(text, *, tool=None):
+    fields = {"content": text}
+    if tool is not None:
+        fields = {"tool_calls": [{"index": tool, "function": {"arguments": text}}]}
+    chunk = {"choices": [{"index": 0, "delta": fields}]}
+    return b"data: " + json.dumps(chunk, ensure_ascii=False).encode() + b"\n\n"
 
 
 def answer(address):
@@ -91,19 +104,20 @@ class ModuleTests(unittest.TestCase):
         self.ctx._activate()
         self.addCleanup(self.ctx._close)
 
-    def call(self, path="config", body=None, *, status=200, direct=True, headers=None, query=None):
+    def call(self, path="config", body=None, *, status=200, direct=True, headers=None, query=None, raw_response=False):
         raw = b"" if body is None else body if isinstance(body, bytes) else json.dumps(body).encode()
         req = ExtensionRequest("GET" if body is None else "POST", path, query or {}, headers or {}, raw,
                                direct_loopback_owner=direct)
         actual, response_headers, data = self.ctx._dispatch(req)
         self.assertEqual(actual, status, data[:180])
         self.assertNotIn("authorization", str(response_headers).lower())
-        for key in (KEY, OTHER):
+        for key in (KEY, OTHER, CLIENT):
+            self.assertNotIn(key, str(response_headers))
             self.assertNotIn(key.encode(), data)
-        return json.loads(data)
+        return (response_headers, data) if raw_response else json.loads(data)
 
-    def configure(self):
-        return self.call(body={"enabled": True, "active_channel": "main", "channels": [PRIMARY, SECONDARY]})
+    def configure(self, **settings):
+        return self.call(body={"enabled": True, "active_channel": "main", "channels": [PRIMARY, SECONDARY], **settings})
 
     def test_stale_revision_rejected_and_windows_requires_private_storage(self):
         first = self.call(body={"channels": [PRIMARY], "expected_revision": 0})
@@ -167,6 +181,107 @@ class ModuleTests(unittest.TestCase):
         with patch.object(self.backend, "_send") as send:
             self.call("v1/models", status=503)
             send.assert_not_called()
+
+    def test_host_defaults_bad_timeout_and_recoverable_veto(self):
+        self.assertFalse(self.call()["host_blocked"])
+        for timeout in (None, False, 0, 61, "invalid"):
+            self.ctx.config["timeout_s"] = timeout
+            self.assertEqual(self.call()["default_timeout_s"], 30)
+        self.assertEqual(self.configure()["channels"][1]["timeout_s"], 30)
+        for setting in (False, "false", 1):
+            self.ctx.config["enabled"] = setting
+            self.assertTrue(self.call(body={"enabled": False})["host_blocked"])
+            self.call(body={"enabled": True}, status=403)
+        del self.ctx.config["enabled"]
+        self.assertTrue(self.call(body={"enabled": True})["enabled"])
+
+    def test_legacy_storage_without_client_key_recovers_invalid_channel_timeout(self):
+        legacy = {"channels": [dict(PRIMARY, timeout_s=0)], "active_channel": "main"}
+        self.ctx.write_private("channels.json", json.dumps(legacy).encode())
+        current = self.call(body={"enabled": True})
+        self.assertFalse(current["has_client_key"])
+        self.assertEqual(current["channels"][0]["timeout_s"], 30)
+        with provider({"data": []}):
+            self.call("v1/models", headers=BEARER)
+
+    def test_client_key_is_private_retained_across_switches_and_explicitly_cleared(self):
+        self.assertFalse(self.call()["has_client_key"])
+        saved = self.configure(client_key=CLIENT)
+        self.assertTrue(saved["has_client_key"])
+        self.assertNotIn("client_key", saved)
+        self.ctx._close()
+        self.mount()
+        self.assertEqual(self.call(), saved)
+        self.assertTrue(self.call(body={"client_key": ""})["has_client_key"])
+        self.assertTrue(self.call("active", {"active_channel": "backup"})["has_client_key"])
+        self.call(body={"clear_client_key": True, "expected_revision": saved["revision"]}, status=409)
+        path = self.directory / "channels.json"
+        self.assertEqual(json.loads(path.read_bytes())["client_key"], CLIENT)
+        with patch.object(self.backend, "_send") as send:
+            self.assertEqual(self.call("v1/models", status=401), INVALID_KEY)
+            send.assert_not_called()
+        cleared = self.call(body={"clear_client_key": True})
+        self.assertFalse(cleared["has_client_key"])
+        self.assertNotIn(CLIENT.encode(), path.read_bytes())
+        self.assertNotIn("clear_client_key", json.loads(path.read_bytes()))
+        with provider({"data": []}) as wire:
+            self.call("v1/models")
+            self.assertIn(b"Authorization: Bearer " + OTHER.encode(), wire.sent())
+
+    def test_client_key_validation_is_atomic_and_protects_public_fields(self):
+        before = self.configure(client_key=CLIENT)
+        for bad in (None, False, 1, [], "x" * 1025, "two words", "a\r\nb", "a\x7f", 'a"b', "a\\b", "é"):
+            self.call(body={"client_key": bad}, status=400)
+        for bad in ({"clear_client_key": 1}, {"client_key": "new", "clear_client_key": True},
+                    {"client_key": "provider/model-1"},
+                    {"clear_client_key": True, "channels": [dict(PRIMARY, model_map={"fast": CLIENT})]}):
+            self.call(body=bad, status=400)
+        self.call("active", {"active_channel": "backup", "clear_client_key": True}, status=400)
+        self.assertEqual(self.call(), before)
+        self.assertTrue(self.call(body={"client_key": "x" * 1024})["has_client_key"])
+
+    def test_bearer_never_grants_owner_or_settings_access(self):
+        self.configure(client_key=CLIENT)
+        with patch.object(self.ctx, "get_config", side_effect=AssertionError("before authentication")):
+            for path, body in (("config", None), ("config", {"enabled": False}),
+                               ("active", {"active_channel": "backup"})):
+                for headers in (BEARER, {"authorization": ""}, {"AuThOrIzAtIoN": "Basic invalid"}):
+                    self.assertEqual(self.call(path, body, headers=headers, status=403), DENIED)
+            for path, body in (("v1/models", None), ("v1/chat/completions", STREAM)):
+                self.assertEqual(self.call(path, body, headers=BEARER, direct=False, status=403), DENIED)
+
+    def test_forwarding_authentication_precedes_network_and_uses_constant_time_comparison(self):
+        self.configure(client_key=CLIENT)
+        with (patch.object(self.backend, "_send") as send,
+              patch.object(self.backend.hmac, "compare_digest", wraps=self.backend.hmac.compare_digest) as compare):
+            for path, body in (("v1/models", None), ("v1/chat/completions", STREAM)):
+                for value in (None, "", "Basic abc", "Bearer", "Bearer ", "Bearer a b", "Bearer é", "Bearer wrong"):
+                    headers = {} if value is None else {"authorization": value}
+                    self.assertEqual(self.call(path, body, headers=headers, status=401), INVALID_KEY)
+            send.assert_not_called()
+            compare.assert_any_call("wrong", CLIENT)
+            send.return_value = {"data": []}
+            self.call("v1/models", headers={"Authorization": "bEaReR " + CLIENT})
+            compare.assert_any_call(CLIENT, CLIENT)
+
+    def test_sdk_without_a_client_key_accepts_only_optional_bearer_and_preserves_json(self):
+        self.configure()
+        headers = {HEADER_TOKEN: TOKEN, "Authorization": "Bearer sdk-placeholder"}
+        for path, body, result in (("v1/models", None, {"data": [{"id": "fast"}]}),
+                                   ("v1/chat/completions", dict(CHAT, stream=False), {"choices": []})):
+            with patch.object(self.backend, "_send") as send:
+                for bad in ("", "Basic abc", "Bearer ", "Bearer a b"):
+                    self.assertEqual(self.call(path, body, headers={"Authorization": bad}, status=401), INVALID_KEY)
+                send.assert_not_called()
+            with provider(result) as wire:
+                self.assertEqual(self.call(path, body, headers=headers), result)
+                head, payload = wire.sent().split(b"\r\n\r\n", 1)
+                self.assertIn(b"Accept: application/json", head)
+                self.assertIn(b"Authorization: Bearer " + KEY.encode(), head)
+                self.assertNotIn(TOKEN.encode(), head)
+                self.assertNotIn(b"sdk-placeholder", head)
+                if body:
+                    self.assertEqual(json.loads(payload), dict(body, model="provider/model-1"))
 
     def test_key_lifecycle_is_bound_to_channel_id_and_canonical_origin(self):
         self.configure()
@@ -286,6 +401,87 @@ class ModuleTests(unittest.TestCase):
                 self.assertNotIn(private, head)
             self.assertEqual(json.loads(payload), dict(CHAT, model="provider/model-1"))
 
+    def test_stream_preserves_sse_bytes_and_chat_options_with_pinned_provider_credentials(self):
+        self.configure(client_key=CLIENT)
+        events = (b": keepalive\r\n\r\nid: 1\r\nevent: message\r\ndata: {\"choices\":\r\n"
+                  b"data: [{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n"
+                  + delta("hello → world") + b'data: {"choices":[],"usage":{"total_tokens":8}}\n\ndata: [DONE]\n\n')
+        body = dict(STREAM, metadata={"model": "fast"}, stop=["stop", "end"])
+        # HTTP chunk boundaries need not coincide with SSE records or UTF-8 code points.
+        cut = events.index("→".encode()) + 1
+        chunked = b"".join(f"{len(part):x}\r\n".encode() + part + b"\r\n" for part in (events[:cut], events[cut:]))
+        upstream_headers = SSE_TYPE + "Transfer-Encoding: chunked\r\nX-Provider-Only: hidden\r\n"
+        with provider(chunked + b"0\r\n\r\n", headers=upstream_headers) as wire:
+            headers, data = self.call("v1/chat/completions", body, headers={**BEARER, HEADER_TOKEN: TOKEN},
+                                      raw_response=True)
+            self.assertEqual(data, events)
+            headers = {key.lower(): value for key, value in headers.items()}
+            self.assertEqual(headers["content-type"], "text/event-stream; charset=utf-8")
+            self.assertEqual(headers["cache-control"], "no-store")
+            self.assertEqual(headers["x-content-type-options"], "nosniff")
+            self.assertNotIn("x-provider-only", headers)
+            wire.tcp.connect.assert_called_once_with((ADDRESS, 443))
+            self.assertEqual(wire.wrap.call_args.kwargs["server_hostname"], "one.example.test")
+            head, payload = wire.sent().split(b"\r\n\r\n", 1)
+            self.assertIn(b"Accept: text/event-stream", head)
+            self.assertIn(b"Authorization: Bearer " + KEY.encode(), head)
+            for secret in (CLIENT, TOKEN, OTHER):
+                self.assertNotIn(secret.encode(), wire.sent())
+            self.assertEqual(json.loads(payload), dict(body, model="provider/model-1"))
+
+    def test_stream_and_json_reject_reflected_secrets_including_escaped_and_split_values(self):
+        self.configure(client_key=CLIENT)
+        for leak in (delta(KEY), delta(OTHER), delta(CLIENT), b": " + OTHER.encode() + b"\n\n",
+                     delta(CLIENT).replace(b"client", b"cl\\u0069ent"), delta(KEY[:8]) + delta(KEY[8:]),
+                     delta(OTHER[:8], tool=0) + delta("{}", tool=1) + delta(OTHER[8:], tool=0),
+                     b'data: {"choices":[], "Authorization" : "opaque"}\n\n',
+                     b'data: {"choices":[], "authoriz\\u0061tion":"opaque"}\n\n'):
+            with provider(delta("safe prefix") + leak, headers=SSE_TYPE):
+                self.assertEqual(self.call("v1/chat/completions", STREAM, headers=BEARER, status=502),
+                                 {"error": "provider_unavailable"})
+        with provider({"data": [{CLIENT: 1}]}):
+            self.call("v1/models", headers=BEARER, status=502)
+
+    def test_stream_keeps_independent_tool_arguments_separate(self):
+        self.configure()
+        events = (delta('{"b":"', tool=1) + delta('{"a":"fixture-', tool=0)
+                  + delta('primary-key"}', tool=1) + delta('value"}', tool=0))
+        with provider(events, headers=SSE_TYPE):
+            self.assertEqual(self.call("v1/chat/completions", STREAM, raw_response=True)[1], events)
+
+    def test_stream_rejects_wrong_media_incomplete_or_invalid_events_and_provider_errors(self):
+        self.configure()
+        valid = delta("private provider text")
+        for headers in ("", "Content-Type: application/json\r\n", "Content-Type: text/event-stream-fake\r\n",
+                        "Content-Type: text/event-stream; charset=latin1\r\n", SSE_TYPE + SSE_TYPE,
+                        SSE_TYPE + "Content-Encoding: gzip\r\n"):
+            with provider(valid, headers=headers):
+                self.assertEqual(self.call("v1/chat/completions", STREAM, status=502),
+                                 {"error": "provider_unavailable"})
+        for reply in (b"", b": keepalive\n\n", b'{"choices":[]}', b"data: [DONE]\n\n", valid[:-1],
+                      b"data: \xff\n\n", b"data: invalid\n\n", valid + b'data: {"error":"private"}\n\n',
+                      b"event: error\n" + valid, valid + b'{"error":"private"}', valid + b"data: [DONE]\n\n" + valid):
+            with provider(reply, headers=SSE_TYPE):
+                self.assertEqual(self.call("v1/chat/completions", STREAM, status=502),
+                                 {"error": "provider_unavailable"})
+        with provider(valid, status=503, headers=SSE_TYPE):
+            self.assertEqual(self.call("v1/chat/completions", STREAM, status=502), {"error": "provider_error"})
+        with provider(valid, headers=SSE_TYPE) as wire:
+            wire.tcp.connect.side_effect = TimeoutError(KEY)
+            self.assertEqual(self.call("v1/chat/completions", STREAM, status=504), {"error": "provider_timeout"})
+
+    def test_stream_enforces_declared_and_actual_response_limit(self):
+        self.configure()
+        limit = self.backend._RESPONSE_LIMIT
+        end = b"\n\n" + delta("ok")
+        exact = b":" + b"x" * (limit - len(end) - 1) + end
+        with provider(exact, headers=f"Content-Type: text/event-stream\r\nContent-Length: {limit}\r\n"):
+            self.assertEqual(self.call("v1/chat/completions", STREAM, raw_response=True)[1], exact)
+        for body, length in ((b":" + exact, ""), (delta("ok"), f"Content-Length: {limit + 1}\r\n")):
+            with provider(body, headers=SSE_TYPE + length):
+                self.assertEqual(self.call("v1/chat/completions", STREAM, status=502),
+                                 {"error": "provider_unavailable"})
+
     def test_switch_routes_models_and_chat_to_one_provider_without_fallback(self):
         self.configure()
         self.assertEqual(self.call("active", {"active_channel": "backup"})["active_channel"], "backup")
@@ -339,10 +535,13 @@ class ModuleTests(unittest.TestCase):
         with patch.object(socket, "getaddrinfo") as dns:
             self.call("v1/chat/completions", b"x" * (DEFAULT_MAX_JSON_BYTES + 1), status=413)
             # The wire request fits but the alias expansion does not.
-            raw = json.dumps(CHAT, separators=(",", ":")).encode()
-            self.call("v1/chat/completions", raw.replace(b"hello", b"x" * (DEFAULT_MAX_JSON_BYTES - len(raw) + 5)),
-                      status=413)
-            for bad in (dict(CHAT, stream=True), dict(CHAT, messages=[]), dict(CHAT, temperature=float("nan")),
+            for body in (CHAT, STREAM):
+                raw = json.dumps(body, separators=(",", ":")).encode()
+                expanded = raw.replace(b"hello", b"x" * (DEFAULT_MAX_JSON_BYTES - len(raw) + 5))
+                self.call("v1/chat/completions", expanded, status=413)
+            for stream in (0, 1, None, "true", [], {}):
+                self.call("v1/chat/completions", dict(CHAT, stream=stream), status=400)
+            for bad in (dict(CHAT, messages=[]), dict(CHAT, temperature=float("nan")),
                         b'{"model":"fast","model":"other","messages":[{}]}', {"model": "missing"}, []):
                 self.call("v1/chat/completions", bad, status=400)
             self.call("v1/models", query={"url": "https://other.test"}, status=400)
@@ -355,8 +554,13 @@ class ModuleTests(unittest.TestCase):
                 self.call("v1/models", status=502)
 
 
+@unittest.skipUnless(shutil.which("node"), "Node is required for the panel checks")
 class PanelTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("node"), "Node is required for the DOM fixture")
+    def test_panel_syntax(self):
+        result = subprocess.run([shutil.which("node"), "--check", str(MODULE / "ui/index.js")],
+                                capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_masking_switch_serialized_save_and_late_completion(self):
         script = r"""
 import assert from "node:assert/strict";
@@ -372,38 +576,78 @@ class Element {
 globalThis.document = {createElement: tag => new Element(tag)};
 const {mount} = await import(pathToFileURL(process.argv[1]).href);
 const container = new Element("div");
-const data = {enabled: true, active_channel: "a", channels: ["a", "b"].map(id =>
+const data = {enabled: true, has_client_key: false, revision: 1, active_channel: "a", channels: ["a", "b"].map(id =>
   ({id, base_url: "https://" + id + ".test/v1", timeout_s: 5, model_map: {}, has_api_key: true}))};
 const flush = () => new Promise(resolve => setImmediate(resolve));
 let finish;
 const calls = [];
 const unmount = mount("nav_tab", container, {fetchExt: async (path, init) => {
-  calls.push([path, init && JSON.parse(init.body)]);
+  const patch = init && JSON.parse(init.body);
+  calls.push([path, patch]);
   if (!init) return data;
   if (path === "active") return {...data, active_channel: "b"};
+  if (!patch.channels) {
+    if (patch.clear_client_key) data.has_client_key = false;
+    if (patch.client_key) data.has_client_key = true;
+    data.revision++;
+    return data;
+  }
   return new Promise(resolve => {finish = resolve;});
 }});
 await flush();
 assert.deepEqual(calls, [["config", undefined]]);
-const secret = container.all("input").find(i => i.type === "password");
-assert.equal(secret.value, "");
-assert.equal(secret.autocomplete, "new-password");
+const [secret, client] = container.all("input").filter(i => i.type === "password");
+const [providerClear, clientClear] = container.all("input").filter(i => i.type === "checkbox");
+for (const input of [secret, client]) {
+  assert.equal(input.value, "");
+  assert.equal(input.autocomplete, "new-password");
+  assert.equal(input.maxLength, 1024);
+}
+const submit = (form = 0) => container.all("form")[form].events.submit({preventDefault() {}});
+assert.equal(clientClear.disabled, true);
+client.value = "local-only";
+submit(1);
+submit(1);
+assert.equal(client.value, "");
+await flush();
+assert.deepEqual(calls[1], ["config", {client_key: "local-only", expected_revision: 1}]);
+assert.equal(client.placeholder, "Key stored");
+assert.equal(clientClear.disabled, false);
+submit(1);
+await flush();
+assert.deepEqual(calls[2], ["config", {client_key: "", expected_revision: 2}]);
+assert.equal(client.placeholder, "Key stored");
+client.value = "discard";
+clientClear.checked = true;
+clientClear.events.change();
+assert.equal(client.value, "");
+assert.equal(client.disabled, true);
+assert.equal(secret.disabled, false);
+assert.equal(providerClear.checked, false);
+submit(1);
+await flush();
+assert.deepEqual(calls[3], ["config", {clear_client_key: true, expected_revision: 3}]);
+assert.equal(client.placeholder, "No key stored");
+assert.equal(clientClear.disabled, true);
+assert.equal(client.disabled, false);
 const picker = container.all("select")[0];
 picker.value = "b";
 picker.events.change();
 await container.all("button").find(b => b.textContent === "Make active").events.click();
-assert.deepEqual(calls[1], ["active", {active_channel: "b"}]);
+assert.deepEqual(calls[4], ["active", {active_channel: "b", expected_revision: 4}]);
 assert.equal(container.all("h3")[0].textContent, "b");
 secret.value = "replacement";
 container.all("textarea")[0].value = "fast = provider/new";
-const submit = () => container.all("form")[0].events.submit({preventDefault() {}});
 submit();
 submit();
-assert.equal(calls.length, 3);
-assert.deepEqual(calls[2][1].channels, [{id:"a"}, {id:"b", base_url:"https://b.test/v1",
+assert.equal(calls.length, 6);
+assert.deepEqual(calls[5][1].channels, [{id:"a"}, {id:"b", base_url:"https://b.test/v1",
   timeout_s:5, api_key:"replacement", model_map:{fast:"provider/new"}}]);
+assert.equal("client_key" in calls[5][1], false);
 assert.equal(secret.value, "");
+client.value = "discard";
 unmount();
+assert.equal(client.value, "");
 finish(data);
 await flush();
 assert.equal(container.children.length, 0);
@@ -431,8 +675,10 @@ class HubIngressTests(unittest.TestCase):
         self.addCleanup(self.hub.close)
         self.server = self.start(GatewayServer(("127.0.0.1", 0), self.hub, token=TOKEN))
 
-    def http(self, status, headers=None, *, server=None, owner=True, body=None):
-        headers = {"X-Direct-Loopback-Owner": "true", **(headers or {})}
+    def http(self, status, headers=None, *, server=None, owner=True, body=None, path="config"):
+        headers = dict(headers or {})
+        if path == "config":
+            headers["X-Direct-Loopback-Owner"] = "true"
         if owner:
             headers[HEADER_TOKEN] = TOKEN
         if body is not None:
@@ -440,11 +686,12 @@ class HubIngressTests(unittest.TestCase):
             body = json.dumps(body).encode()
         conn = HTTPConnection("127.0.0.1", (server or self.server).server_port, timeout=5)
         try:
-            conn.request("GET" if body is None else "POST", PREFIX + "config", body, headers)
+            conn.request("GET" if body is None else "POST", PREFIX + path, body, headers)
             with conn.getresponse() as response:
                 data = response.read()
                 self.assertEqual(response.status, status, data[:180])
                 self.assertNotIn(KEY.encode(), data)
+                self.assertNotIn(CLIENT.encode(), data)
                 return json.loads(data)
         finally:
             conn.close()
@@ -463,6 +710,8 @@ class HubIngressTests(unittest.TestCase):
         self.assertEqual(self.http(403, {"Host": tunnel.tunnel_host, "Cf-Access-Jwt-Assertion": "fixture"},
                                    server=tunnel, owner=False), DENIED)
         self.assertEqual(self.http(403, {"Authorization": "Bearer scoped"}), DENIED)
+        self.assertEqual(self.http(403, BEARER, body={"enabled": True}), DENIED)
+        self.assertEqual(self.http(403, BEARER, path="active", body={"active_channel": "main"}), DENIED)
         # Bearer alone is not Hub owner auth. Exercise scoped dispatch separately,
         # since the HTTP auth stage only creates scopes on /api/compute/ paths.
         self.http(401, {"Authorization": "Bearer scoped"}, owner=False)
@@ -474,3 +723,14 @@ class HubIngressTests(unittest.TestCase):
                                            owner_on_loopback=True, local_desktop=True)
         self.assertEqual((status, json.loads(raw)), (403, DENIED))
         self.assertFalse(self.http(200)["enabled"])
+
+    def test_real_sdk_bearer_needs_owner_and_reaches_only_forwarding_routes(self):
+        # Keep forwarding off: an authenticated request reaches the local veto, never a provider.
+        disabled = {"error": "forwarding_disabled"}
+        self.assertEqual(self.http(503, BEARER, path="v1/models"), disabled)
+        self.assertTrue(self.http(200, body={"client_key": CLIENT})["has_client_key"])
+        for path, body in (("v1/models", None), ("v1/chat/completions", STREAM)):
+            self.http(401, BEARER, path=path, body=body, owner=False)
+            self.assertEqual(self.http(401, path=path, body=body), INVALID_KEY)
+            self.assertEqual(self.http(401, {"Authorization": "Bearer wrong"}, path=path, body=body), INVALID_KEY)
+            self.assertEqual(self.http(503, BEARER, path=path, body=body), disabled)

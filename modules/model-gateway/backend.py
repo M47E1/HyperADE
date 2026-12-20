@@ -1,6 +1,8 @@
 """Opt-in, single-hop HTTPS forwarding for a direct local Hub owner."""
 
+import hmac
 from http.client import HTTPException, HTTPSConnection
+from io import StringIO
 import ipaddress
 import json
 import os
@@ -18,7 +20,7 @@ _CONFIG_LIMIT = 64 << 10
 _REQUEST_LIMIT = 1 << 20  # Hub DEFAULT_MAX_JSON_BYTES
 _RESPONSE_LIMIT = 2 << 20
 _DEFAULT_TIMEOUT_S = 30
-_DEFAULTS = {"enabled": False, "active_channel": "", "channels": [], "revision": 0}
+_DEFAULTS = {"enabled": False, "active_channel": "", "channels": [], "client_key": "", "revision": 0}
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,159}")
@@ -47,7 +49,8 @@ def _encode(value):
 
 
 def _object(raw):
-    value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_no_constant)
+    text = raw if isinstance(raw, str) else raw.decode("utf-8")
+    value = json.loads(text, object_pairs_hook=_unique, parse_constant=_no_constant)
     if not isinstance(value, dict):
         raise ValueError
     return value
@@ -156,17 +159,17 @@ def _read_response(response, deadline):
         if not chunk:
             if size is not None and len(data) != int(size):
                 raise ValueError
-            return _object(data)
+            return bytes(data)
         data.extend(chunk)
     raise ValueError
 
 
-def _send(channel, resource, payload):
+def _send(channel, resource, payload, *, stream=False):
     url = channel["base_url"] + "/" + resource
     timeout = _safe_timeout(channel.get("timeout_s"))
     deadline = monotonic() + timeout
     opener = request.build_opener(request.ProxyHandler({}), _NoRedirect(), _PinnedHTTPS(_resolve(url)))
-    headers = {"Accept": "application/json", "Accept-Encoding": "identity"}
+    headers = {"Accept": "text/event-stream" if stream else "application/json", "Accept-Encoding": "identity"}
     if payload is not None:
         headers["Content-Type"] = "application/json"
     req = request.Request(url, data=payload, headers=headers)
@@ -175,7 +178,12 @@ def _send(channel, resource, payload):
     if remaining <= 0:
         raise TimeoutError
     with opener.open(req, timeout=remaining) as response:
-        return _read_response(response, deadline)
+        if stream and (response.status != 200 or len(response.headers.get_all("Content-Type", ())) != 1
+                       or response.headers.get_content_type() != "text/event-stream"
+                       or response.headers.get_content_charset("utf-8") != "utf-8"):
+            raise ValueError
+        raw = _read_response(response, deadline)
+        return raw if stream else _object(raw)
 
 
 def _timeout(value):
@@ -189,6 +197,13 @@ def _safe_timeout(value, fallback=_DEFAULT_TIMEOUT_S):
         return _timeout(value)
     except ValueError:
         return fallback
+
+
+def _key(value):
+    if (not isinstance(value, str) or not re.fullmatch(r"[!-~]{0,1024}", value)
+            or '"' in value or "\\" in value):
+        raise ValueError
+    return value
 
 
 def _channel(row, previous, timeout, *, strict_timeout=True):
@@ -210,40 +225,43 @@ def _channel(row, previous, timeout, *, strict_timeout=True):
         # Both URLs are canonical HTTPS URLs, with the default port elided.
         same_origin = parse.urlsplit(url).netloc == parse.urlsplit(old["base_url"]).netloc
         key = old["api_key"] if same_origin else ""
-    if (not isinstance(key, str) or not re.fullmatch(r"[!-~]{0,1024}", key)
-            or '"' in key or "\\" in key):
-        raise ValueError
     value = row.get("timeout_s", old.get("timeout_s", timeout))
-    return {"id": name, "base_url": url, "model_map": aliases, "api_key": key,
+    return {"id": name, "base_url": url, "model_map": aliases, "api_key": _key(key),
             "timeout_s": _timeout(value) if strict_timeout else _safe_timeout(value, timeout)}
 
 
-def _contains_key(raw, channels):
-    return any(ch["api_key"] and ch["api_key"].encode() in raw for ch in channels)
+def _keys(cfg):
+    values = [cfg["client_key"], *(ch["api_key"] for ch in cfg["channels"])]
+    return [value.encode() for value in values if value]
 
 
-def _merge(old, patch, timeout, initial="", *, strict_timeout=True):
-    if "revision" in patch or patch.keys() - _DEFAULTS.keys() or type(patch.get("enabled", False)) is not bool:
-        raise ValueError
+def _merge(old, patch, timeout, initial="", *, loading=False):
     cfg = {**old, **patch}
+    clear = False if loading else cfg.pop("clear_client_key", False)
+    if "revision" in patch or cfg.keys() - _DEFAULTS.keys() or type(cfg["enabled"]) is not bool:
+        raise ValueError
+    replacement = _key(patch.get("client_key", ""))
+    if type(clear) is not bool or (clear and replacement):
+        raise ValueError
+    cfg["client_key"] = "" if clear else replacement or old["client_key"]
     if not isinstance(cfg["channels"], list) or len(cfg["channels"]) > 16:
         raise ValueError
     previous = {ch["id"]: ch for ch in old["channels"]}
-    channels = [_channel(row, previous, timeout, strict_timeout=strict_timeout) for row in cfg["channels"]]
+    channels = [_channel(row, previous, timeout, strict_timeout=not loading) for row in cfg["channels"]]
     names = {ch["id"] for ch in channels}
     if len(names) != len(channels):
         raise ValueError
+    cfg["channels"] = channels
     # Do not publish a key pasted into a URL, channel name or alias, including
     # a previous credential being cleared in this same transaction.
     visible = _encode([[ch["id"], ch["base_url"], ch["model_map"]] for ch in channels])
-    if _contains_key(visible, channels + old["channels"]):
+    if any(key in visible for key in _keys(cfg) + _keys(old)):
         raise ValueError
     if not previous and "active_channel" not in patch and initial in names:
         cfg["active_channel"] = initial
     active = cfg["active_channel"]
     if not isinstance(active, str) or (active and active not in names):
         raise ValueError
-    cfg["channels"] = channels
     return cfg
 
 
@@ -255,7 +273,7 @@ def _public(cfg, blocked, timeout):
         rows.append(row)
     return {"enabled": cfg["enabled"] and not blocked, "active_channel": cfg["active_channel"],
             "channels": rows, "host_blocked": blocked, "default_timeout_s": timeout,
-            "revision": cfg["revision"]}
+            "has_client_key": bool(cfg["client_key"]), "revision": cfg["revision"]}
 
 
 def _path(directory):
@@ -300,7 +318,7 @@ def _load(ctx):
     revision = saved.pop("revision", 0)
     if type(revision) is not int or not 0 <= revision < 2**53:
         raise ValueError
-    cfg = _merge(_DEFAULTS, saved, _DEFAULT_TIMEOUT_S, strict_timeout=False)
+    cfg = _merge(_DEFAULTS, saved, _DEFAULT_TIMEOUT_S, loading=True)
     cfg["revision"] = revision
     return cfg
 
@@ -332,16 +350,108 @@ def _save(ctx, cfg):
         raise
 
 
-def _forward(req, channel, channels):
+def _authorized(values, key):
+    if not values:
+        return not key
+    if len(values) != 1 or not isinstance(values[0], str):
+        return False
+    match = re.fullmatch(r"Bearer +([!-~]+)", values[0], re.ASCII | re.IGNORECASE)
+    return match is not None and (not key or hmac.compare_digest(match[1], key))
+
+
+def _check_bytes(raw, keys):
+    if (len(raw) > _RESPONSE_LIMIT or any(key in raw for key in keys)
+            or re.search(rb'"authorization"\s*:', raw, re.IGNORECASE)):
+        raise ValueError
+
+
+def _check_result(result, field, keys):
+    if "error" in result or not isinstance(result.get(field), list):
+        raise ValueError
+    # Re-encode decoded JSON to catch escaped reflections, including object keys.
+    _check_bytes(_encode(result), keys)
+
+
+def _events(raw):
+    """Read complete SSE data records without changing the bytes delivered to the client."""
+    lines = []
+    for line in StringIO(raw.decode("utf-8-sig"), newline=None):
+        if line == "\n":
+            if lines:
+                yield "\n".join(lines)
+                lines.clear()
+            continue
+        field, _, value = line.removesuffix("\n").partition(":")
+        if field == "data":
+            lines.append(value.removeprefix(" "))
+        elif field == "event" and value.strip().lower() == "error":
+            raise ValueError
+        elif field not in ("", "event", "id", "retry"):
+            raise ValueError
+    if lines:
+        raise ValueError  # Truncated event.
+
+
+def _indexed(items):
+    if not isinstance(items, list):
+        raise ValueError
+    for position, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError
+        index = item.get("index", position)
+        if type(index) is not int:
+            raise ValueError
+        yield index, item
+
+
+def _check_stream(raw, keys):
+    _check_bytes(raw, keys)  # Includes comments and event metadata.
+    seen = done = False
+    fragments = {}
+
+    # Clients concatenate strings by choice and tool index, not by event.
+    def collect(scope, fields):
+        if not isinstance(fields, dict):
+            raise ValueError
+        for name, value in fields.items():
+            if isinstance(value, str):
+                fragments.setdefault((scope, name), []).append(value)
+
+    for data in _events(raw):
+        if done:
+            raise ValueError
+        if data == "[DONE]":
+            done = True
+            continue
+        chunk = _object(data)
+        _check_result(chunk, "choices", keys)
+        seen = True
+        for index, choice in _indexed(chunk["choices"]):
+            delta = choice.get("delta")
+            if delta is None:
+                continue
+            collect(index, delta)
+            collect((index, None), delta.get("function_call") or {})
+            for number, tool in _indexed(delta.get("tool_calls") or []):
+                collect((index, number), tool.get("function") or {})
+    if not seen:
+        raise ValueError
+    for parts in fragments.values():
+        _check_bytes("".join(parts).encode(), keys)
+
+
+def _forward(req, channel, keys):
     payload = None
+    stream = False
     if req.method == "POST":
         try:
             obj = _object(req.body)
             model, messages = obj.get("model"), obj.get("messages")
+            stream = obj.get("stream", False)
             if (not isinstance(model, str) or not _MODEL.fullmatch(model)
                     or not isinstance(messages, list) or not messages
                     or not all(isinstance(message, dict) for message in messages)
-                    or obj.get("stream", False) is not False):
+                    or type(stream) is not bool):
                 raise ValueError
             obj["model"] = channel["model_map"].get(model, model)
             payload = _encode(obj)
@@ -350,14 +460,12 @@ def _forward(req, channel, channels):
         except (ValueError, RecursionError):
             return 400, {"error": "invalid_chat_request"}
     try:
-        result = _send(channel, req.subpath.removeprefix("v1/"), payload)
-        field = "data" if payload is None else "choices"
-        if "error" in result or not isinstance(result.get(field), list):
-            raise ValueError
-        # Re-encode decoded JSON to catch escaped reflections, including object keys.
-        raw = _encode(result)
-        if len(raw) > _RESPONSE_LIMIT or _contains_key(raw, channels) or b'"authorization":' in raw.lower():
-            raise ValueError
+        result = _send(channel, req.subpath.removeprefix("v1/"), payload, stream=stream)
+        if stream:
+            _check_stream(result, keys)
+            return 200, {"Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store",
+                         "X-Content-Type-Options": "nosniff"}, result
+        _check_result(result, "data" if payload is None else "choices", keys)
         return result
     except error.HTTPError as exc:
         exc.close()
@@ -380,11 +488,12 @@ def register_hub(ctx):
     def handle(req):
         if getattr(req, "direct_loopback_owner", False) is not True:
             return 403, {"error": "direct_loopback_owner_required"}
-        if "authorization" in req.headers:
+        settings = req.subpath in ("config", "active")
+        auth = [value for name, value in req.headers.items() if name.lower() == "authorization"]
+        if settings and auth:
             return 403, {"error": "direct_loopback_owner_required"}
         if req.query:
             return 400, {"error": "unexpected_query"}
-        settings = req.subpath in ("config", "active")
         if len(req.body) > (_CONFIG_LIMIT if settings else _REQUEST_LIMIT):
             return 413, {"error": "payload_too_large"}
         with lock:
@@ -420,6 +529,8 @@ def register_hub(ctx):
                     except OSError:
                         return 503, {"error": "storage_unavailable"}
                 return _public(cfg, blocked, timeout)
+            if not _authorized(auth, cfg["client_key"]):
+                return 401, {"error": "invalid_client_key"}
             if blocked or not cfg["enabled"]:
                 return 503, {"error": "forwarding_disabled"}
             channel = next((ch for ch in cfg["channels"] if ch["id"] == cfg["active_channel"]), None)
@@ -428,7 +539,7 @@ def register_hub(ctx):
             if not channel["api_key"]:
                 return 503, {"error": "api_key_required"}
         # A request uses a single snapshot. Never hold the settings lock across I/O.
-        return _forward(req, channel, cfg["channels"])
+        return _forward(req, channel, _keys(cfg))
 
     ctx.on_close(close)
     ctx.route("GET", "config", handle)

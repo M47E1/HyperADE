@@ -17,6 +17,31 @@ function button(title) {
   return node;
 }
 
+function keyFields(title, clearTitle) {
+  const input = el("input");
+  input.type = "password";
+  input.autocomplete = "new-password";
+  input.maxLength = 1024;
+  const clear = el("input");
+  clear.type = "checkbox";
+  const label = el("label", undefined, "hm-gateway-clear");
+  label.append(clear, el("span", clearTitle));
+  clear.addEventListener("change", () => {
+    input.value = "";
+    input.disabled = clear.checked;
+  });
+  return {
+    input, clear, fields: [field(title, input), label],
+    reset(stored) {
+      input.value = "";
+      input.disabled = false;
+      input.placeholder = stored ? "Key stored" : "No key stored";
+      clear.checked = false;
+      clear.disabled = !stored;
+    },
+  };
+}
+
 function aliases(text) {
   const map = Object.create(null);
   for (const line of text.split(/\r?\n/)) {
@@ -45,10 +70,9 @@ export function mount(_slot, container, api) {
   const destination = el("code");
   const toggle = button("Enable forwarding");
   routing.append(el("small", "ACTIVE CHANNEL"), active, destination, toggle,
-    el("p", "Only direct local Hub requests can use this gateway. Enabling it sends chat content and the selected key to this provider."),
-    el("code", "/api/ext/model-gateway/v1"));
+    el("p", "Only direct local Hub requests can use this gateway. Enabling it sends chat content and the channel API key to this provider."));
 
-  const editor = el("form");
+  const editor = el("form", undefined, "hm-gateway-channel");
   const picker = el("select");
   const activate = button("Make active");
   const choose = el("div", undefined, "hm-gateway-row");
@@ -71,14 +95,7 @@ export function mount(_slot, container, api) {
   timeout.required = true;
   const identity = el("div", undefined, "hm-gateway-row");
   identity.append(field("Channel ID", id), field("Timeout (s)", timeout));
-  const secret = el("input");
-  secret.type = "password";
-  secret.autocomplete = "new-password";
-  secret.maxLength = 1024;
-  const clear = el("input");
-  clear.type = "checkbox";
-  const clearLabel = el("label", undefined, "hm-gateway-clear");
-  clearLabel.append(clear, el("span", "Clear stored key on save"));
+  const provider = keyFields("API key", "Clear stored key on save");
   const map = el("textarea");
   map.rows = 3;
   map.placeholder = "fast = provider-model";
@@ -86,10 +103,20 @@ export function mount(_slot, container, api) {
   const save = el("button", "Save channel");
   save.type = "submit";
   editor.append(choose, identity, field("Base URL · public HTTPS only", base),
-    field("API key", secret), clearLabel,
+    ...provider.fields,
     el("p", "A blank key keeps the saved key only for the same host and port. Changing either clears it."),
     field("Model aliases · one alias = model per line", map), save);
-  controls.append(routing, editor);
+
+  const access = el("form");
+  const client = keyFields("Client key (optional)", "Clear client key on save");
+  const policy = el("p");
+  const saveClient = el("button", "Save client key");
+  saveClient.type = "submit";
+  access.append(el("h3", "SDK & CLI access"), el("code", "/api/ext/model-gateway/v1"),
+    el("p", "Send X-HyperADE-Token to the local Hub. SSE responses are checked in full before delivery."),
+    policy, ...client.fields,
+    el("p", "This key applies to all channels and stays local. Leave blank to keep it."), saveClient);
+  controls.append(routing, editor, access);
   root.append(head, status, controls);
   container.replaceChildren(root);
 
@@ -99,11 +126,7 @@ export function mount(_slot, container, api) {
     id.readOnly = Boolean(row);
     base.value = row?.base_url ?? "";
     timeout.value = String(row?.timeout_s ?? config.default_timeout_s);
-    secret.value = "";
-    secret.disabled = false;
-    secret.placeholder = row?.has_api_key ? "Key stored" : "No key stored";
-    clear.checked = false;
-    clear.disabled = !row?.has_api_key;
+    provider.reset(row?.has_api_key);
     map.value = Object.entries(row?.model_map ?? {}).map(([a, b]) => a + " = " + b).join("\n");
     activate.disabled = !row || row.id === config.active_channel;
   }
@@ -119,6 +142,10 @@ export function mount(_slot, container, api) {
     state.dataset.ready = ready ? "1" : "0";
     toggle.textContent = data.enabled ? "Disable forwarding" : "Enable forwarding";
     toggle.disabled = data.host_blocked || (!data.enabled && !current?.has_api_key);
+    client.reset(data.has_client_key);
+    policy.textContent = data.has_client_key
+      ? "Use the client key as the SDK Bearer token."
+      : "Bearer is optional. If your SDK requires a key, use a non-secret placeholder.";
     picker.replaceChildren();
     for (const ch of data.channels) {
       const option = el("option", ch.id + (ch === current ? " · active" : ""));
@@ -136,7 +163,7 @@ export function mount(_slot, container, api) {
   async function update(path, patch, selected) {
     if (disposed || controls.disabled) return;
     controls.disabled = true;
-    secret.value = "";
+    provider.input.value = client.input.value = "";
     status.textContent = "Saving…";
     try {
       const payload = config && typeof config.revision === "number"
@@ -165,9 +192,10 @@ export function mount(_slot, container, api) {
   }
 
   picker.addEventListener("change", edit);
-  clear.addEventListener("change", () => {
-    secret.value = "";
-    secret.disabled = clear.checked;
+  access.addEventListener("submit", event => {
+    event.preventDefault();
+    const patch = client.clear.checked ? { clear_client_key: true } : { client_key: client.input.value };
+    void update("config", patch, picker.value);
   });
   activate.addEventListener("click", () => update("active", { active_channel: picker.value }, picker.value));
   toggle.addEventListener("click", () => update("config", { enabled: !config.enabled }, picker.value));
@@ -186,7 +214,7 @@ export function mount(_slot, container, api) {
       return;
     }
     const row = { id: id.value, base_url: base.value, timeout_s: Number(timeout.value),
-      api_key: clear.checked ? null : secret.value, model_map };
+      api_key: provider.clear.checked ? null : provider.input.value, model_map };
     const channels = config.channels.map(ch => ch.id === row.id ? row : { id: ch.id });
     if (!picker.value) channels.push(row);
     void update("config", { channels }, row.id);
@@ -203,7 +231,7 @@ export function mount(_slot, container, api) {
   });
   return () => {
     disposed = true;
-    secret.value = "";
+    provider.input.value = client.input.value = "";
     container.replaceChildren();
   };
 }
