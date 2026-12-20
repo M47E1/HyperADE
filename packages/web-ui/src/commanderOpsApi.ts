@@ -5,10 +5,13 @@ import { readWorkspaces } from './routeApi';
 import type { AgentTarget, Checkpoint, GitDiffResponse, ThreadUsageSummary, Workspace } from './types';
 
 export interface VerifyProfile { argv: string[]; timeout_s: number }
-export interface VerifyProfileResponse { workspace_id: string; profile: VerifyProfile | null }
+export interface VerifyProfileResponse {
+  workspace_id: string; profile: VerifyProfile | null; round_idx?: number; circuit_broken?: boolean;
+}
 export type VerifyNextStep = 'verified_green' | 'retry_turn' | 'circuit_broken_needs_human';
 export interface VerifyRunRequest {
   workspace_id: string; worktree_path?: string; round_idx?: number; max_rounds?: number;
+  thread_id?: string; reset_rounds?: boolean; reset_only?: boolean;
 }
 export interface VerifyRunResponse {
   exit_code: number | null; timed_out: boolean; duration_ms: number; output_tail: string;
@@ -16,14 +19,23 @@ export interface VerifyRunResponse {
 }
 
 const profiles = '/api/verify-profiles';
-export const readVerifyProfile = (workspace_id: string, signal?: AbortSignal) =>
-  apiFetch<VerifyProfileResponse>(profiles + '?' + new URLSearchParams({ workspace_id }), { signal });
+export function readVerifyProfile(workspace_id: string, scope?: { adapter_id?: string; thread_id?: string }, signal?: AbortSignal) {
+  const query = new URLSearchParams({ workspace_id });
+  if (scope?.adapter_id?.trim() && scope.thread_id?.trim()) {
+    query.set('adapter_id', scope.adapter_id);
+    query.set('thread_id', scope.thread_id);
+  }
+  return apiFetch<VerifyProfileResponse>(profiles + '?' + query, { signal });
+}
 export const saveVerifyProfile = (workspace_id: string, argv: string[] | null, timeout_s?: number, signal?: AbortSignal) =>
   apiFetch<VerifyProfileResponse>(profiles, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ workspace_id, argv, timeout_s }), signal,
   });
 export const runVerify = (target: AgentTarget, req: VerifyRunRequest, signal?: AbortSignal) =>
   post<VerifyRunResponse>(agentPath(target) + '/verify', req, signal);
+export const resetVerifyRounds = (target: AgentTarget, workspace_id: string, thread_id: string, signal?: AbortSignal) =>
+  post<{ ok: true; round_idx: 0; circuit_broken: false }>(agentPath(target) + '/verify',
+    { workspace_id, thread_id, reset_only: true }, signal);
 
 export const verifyLocked = (roundIdx: number, result?: VerifyRunResponse) =>
   result?.next_step === 'circuit_broken_needs_human' ||

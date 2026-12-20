@@ -24,6 +24,7 @@ TEXT_TYPES = {".html": "text/html", ".js": "text/javascript", ".mjs": "text/java
               ".svg": "image/svg+xml", ".txt": "text/plain"}
 CSP = ("default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
        "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+LOCAL_PREVIEW_CSP = CSP + "; frame-src 'self' http://127.0.0.1:*"
 
 
 def safe_read(path, limit):
@@ -102,7 +103,7 @@ class AssetCache:
                     "without symlinks or reparse points.")
         return None
 
-    def get(self, path, headers):
+    def get(self, path, headers, *, allow_loopback_preview=False):
         if path not in self.files and (path.startswith("/assets/") or "." in path.rsplit("/", 1)[-1]):
             return 404, {}, b""
         entry = self.files.get(path, self.files.get("/index.html"))
@@ -111,7 +112,7 @@ class AssetCache:
         data, zipped, mime, tag, policy = entry
         out = {"Content-Type": mime, "ETag": tag, "Cache-Control": policy, "X-Content-Type-Options": "nosniff"}
         if mime == "text/html":
-            out["Content-Security-Policy"] = CSP
+            out["Content-Security-Policy"] = LOCAL_PREVIEW_CSP if allow_loopback_preview else CSP
         if zipped is not None:
             out["Vary"] = "Accept-Encoding"
             if _gzip_ok(headers.get("Accept-Encoding", "")):

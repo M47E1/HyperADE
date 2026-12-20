@@ -42,7 +42,13 @@ export default function HandoffModal({ source, epoch, close, onComplete }: {
   const nodes = useStore(state => state.nodes);
   const selfId = useStore(state => state.mesh?.self?.id);
   const demo = useStore(state => state.demo);
-  const hosts = useMemo(() => (demo ? [] : eligibleHostNodes(nodes, selfId)), [nodes, selfId, demo]);
+  const hosts = useMemo(() => {
+    if (demo) return [];
+    // Filter before both preferred and default selection so neither can pick an offline quota target.
+    const candidates = source.preferredAdapterId
+      ? nodes.map(node => ({ ...node, adapters: node.adapters.filter(a => a.online !== false) })) : nodes;
+    return eligibleHostNodes(candidates, selfId);
+  }, [nodes, selfId, demo, source.preferredAdapterId]);
 
   const initialNode = useMemo(() => hosts.find(h => h.id === source.nodeId) ?? hosts[0], [hosts, source.nodeId]);
   const [targetNodeId, setTargetNodeId] = useState(() => initialNode?.id ?? '');

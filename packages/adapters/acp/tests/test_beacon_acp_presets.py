@@ -22,15 +22,18 @@ class BeaconPresets(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
         peer = Peer()
-        preset = ACP_PRESETS[aid]
-        self.assertEqual((preset["command"], *preset["args"]), PRESETS[aid])
+        if aid == "custom":
+            preset = dict(command="custom", display_name="Custom", args=())
+        else:
+            preset = ACP_PRESETS[aid]
+            self.assertEqual((preset["command"], *preset["args"]), PRESETS[aid])
         adapter = AcpAdapter(adapter_id=aid, display_name=preset["display_name"], cli_name=preset["command"],
                              cli_args=preset["args"], exe=str(Path(sys.executable).resolve()), spawn=peer.spawn,
                              workspace_roots=[root], data_dir=root / "threads", skip_permissions=skip,
                              timeout=2, prompt_timeout=10)
         self.addCleanup(adapter.close)
         self.assertEqual(adapter.health()["policy_support"], dict(
-            default="enforced", read_only="prompt_only" if skip else "enforced",
+            default="enforced", read_only="prompt_only" if skip or aid == "custom" else "enforced",
             workspace_auto="prompt_only", full_access="unsupported"))
         return adapter, peer
 
@@ -99,6 +102,18 @@ class BeaconPresets(unittest.TestCase):
             self.assertEqual(adapter.steer_or_stop(tid, "steer", "again")["policy_enforcement"], "prompt_only")
             adapter.steer_or_stop(tid, "stop")
 
+    def test_custom_prompt_only_switch_does_not_require_session_load(self):
+        adapter, peer = self.adapter("custom")
+        tid = adapter.start_turn(TurnRequest("first"))["thread_id"]
+        until(lambda: tid not in adapter.active)
+        second = adapter.start_turn(TurnRequest("inspect", thread_id=tid, execution_policy="read_only"))
+        self.assertEqual(second["thread_id"], tid)
+        until(lambda: tid not in adapter.active)
+        self.assertEqual(len(peer.args), 1)
+        self.assertFalse(any(m.get("method") == "session/load" for m in peer.inbox))
+        prompts = [m["params"]["prompt"][0]["text"] for m in peer.inbox if m.get("method") == "session/prompt"]
+        self.assertEqual(prompts, ["first", PREFIX + "inspect"])
+
     def test_rpc_429_publishes_failure_without_changing_message(self):
         def respond(pipe, **msg):
             if msg.get("result") == {"stopReason": "end_turn"}:
@@ -117,6 +132,12 @@ class BeaconPresets(unittest.TestCase):
                 self.assertEqual(failure.args[1]["code"], "rate_limited")
                 self.assertEqual(failure.args[1]["message"], "Try again later")
 
+    def test_rpc_metadata_is_not_an_error_message(self):
+        for data in ({"rate_limit": False}, {"quota_exceeded": False, "usage_limit": 10},
+                     {"meta": {"status": 429}}, {"trace": "HTTP 429"}, {"error": {"rate_limited": False}}):
+            error = _rpc_error(dict(code=401, message="sign in", data=data))
+            self.assertEqual((error.status, error.code, str(error)), (503, "auth_required", "sign in"))
+
     def test_rpc_status_and_normal_error_fidelity(self):
         for code, message, data in (
             (429, "try later", None), ("429", "try later", None), ("resource_exhausted", "try later", None),
@@ -124,6 +145,10 @@ class BeaconPresets(unittest.TestCase):
             (0, "RESOURCE_EXHAUSTED", None), (0, "Too Many Requests", None),
             (0, "provider", {"status": 429}), (0, "provider", {"code": "insufficient_quota"}),
             (0, "provider", {"message": "rate_limit_exceeded"}),
+            (0, "provider", "HTTP 429"), (0, "provider", {"error_code": "rate_limited"}),
+            (0, "provider", {"detail": "quota exceeded"}), (0, "provider", {"reason": "rate limited"}),
+            (0, "provider", {"error": "RESOURCE_EXHAUSTED"}), (0, "provider", {"error": {"statusCode": 429}}),
+            (0, "provider", {"error": {"message": "Too Many Requests"}}),
         ):
             with self.subTest(code=code, message=message, data=data):
                 error = _rpc_error(dict(code=code, message=message, data=data))

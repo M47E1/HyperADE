@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { ApiError, errorText } from '../api';
-import { parseVerifyArgv, readVerifyProfile, runVerify, saveVerifyProfile, verifyLocked,
+import { parseVerifyArgv, readVerifyProfile, resetVerifyRounds, runVerify, saveVerifyProfile, verifyLocked,
   type VerifyProfile, type VerifyRunResponse } from '../commanderOpsApi';
 import { t } from '../i18n';
 import type { AgentTarget } from '../types';
@@ -17,9 +17,10 @@ function verifyError(error: unknown) {
   }
 }
 
-export default function VerifyModal({ target, workspaceId, roundIdx, result, canSendRepair, onResult,
-  onSendRepair, onReset, close }: {
-  target: AgentTarget; workspaceId: string; roundIdx: number; result?: VerifyRunResponse;
+export default function VerifyModal({ target, workspaceId, threadId, roundIdx, circuitBroken, result, canSendRepair,
+  onResult, onSyncState, onSendRepair, onReset, close }: {
+  target: AgentTarget; workspaceId: string; threadId: string; roundIdx: number; circuitBroken: boolean; result?: VerifyRunResponse;
+  onSyncState: (roundIdx: number, circuitBroken: boolean) => void;
   canSendRepair: boolean; onResult: (result?: VerifyRunResponse) => void;
   onSendRepair: (prompt: string, nextRound: number) => void; onReset: () => void; close: () => void;
 }) {
@@ -28,13 +29,13 @@ export default function VerifyModal({ target, workspaceId, roundIdx, result, can
   const [timeout, setTimeoutValue] = useState('120');
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState('');
-  const abort = useMemo(() => new AbortController(), [workspaceId]);
+  const abort = useMemo(() => new AbortController(), [workspaceId, target.adapter, threadId]);
   const { signal } = abort;
   const argv = parseVerifyArgv(raw);
   const seconds = Number(timeout || 120);
-  const valid = !!argv?.length && Number.isInteger(seconds) && seconds >= 1 && seconds <= 600;
+  const valid = !!argv?.length && Number.isFinite(seconds) && seconds > 0 && seconds <= 600;
   const saved = !!profile && seconds === profile.timeout_s && JSON.stringify(argv) === JSON.stringify(profile.argv);
-  const locked = verifyLocked(roundIdx, result);
+  const locked = verifyLocked(roundIdx, result) || Boolean(circuitBroken);
 
   function populate(next: VerifyProfile | null) {
     setProfile(next);
@@ -42,20 +43,33 @@ export default function VerifyModal({ target, workspaceId, roundIdx, result, can
     setTimeoutValue(String(next?.timeout_s ?? 120));
   }
 
-  async function perform(action: 'load' | 'save' | 'clear' | 'run') {
+  async function perform(action: 'load' | 'save' | 'clear' | 'run' | 'reset') {
     setBusy(true);
     setError('');
     try {
-      if (action === 'run') {
+      if (action === 'reset') {
+        if (threadId) {
+          const ack = await resetVerifyRounds(target, workspaceId, threadId, signal);
+          if (!ack?.ok || ack.round_idx !== 0 || ack.circuit_broken !== false) throw new Error(t('requestFailed'));
+        }
+        if (!signal.aborted) onReset();
+      } else if (action === 'run') {
         if (result && !locked) onResult(undefined);
-        const next = await runVerify(target, { workspace_id: workspaceId, round_idx: roundIdx, max_rounds: 2 }, signal);
+        const next = await runVerify(target, {
+          workspace_id: workspaceId, thread_id: threadId || undefined, round_idx: roundIdx, max_rounds: 2,
+        }, signal);
         if (!signal.aborted) onResult(next);
+      } else if (action === 'load') {
+        const scope = threadId ? { adapter_id: target.adapter, thread_id: threadId } : undefined;
+        const { profile, round_idx, circuit_broken } = await readVerifyProfile(workspaceId, scope, signal);
+        if (signal.aborted) return;
+        populate(profile);
+        if (round_idx != null && circuit_broken != null) onSyncState(round_idx, circuit_broken);
       } else {
-        const response = action === 'load' ? await readVerifyProfile(workspaceId, signal)
-          : await saveVerifyProfile(workspaceId, action === 'clear' ? null : argv, action === 'clear' ? undefined : seconds, signal);
+        const response = await saveVerifyProfile(workspaceId, action === 'clear' ? null : argv, action === 'clear' ? undefined : seconds, signal);
         if (!signal.aborted) {
           populate(response.profile);
-          if (action !== 'load' && !locked) onResult(undefined);
+          if (!locked) onResult(undefined);
         }
       }
     } catch (err) {
@@ -76,7 +90,7 @@ export default function VerifyModal({ target, workspaceId, roundIdx, result, can
         <input value={raw} disabled={busy} placeholder='["pytest", "-q"]' onInput={e => setRaw(e.currentTarget.value)}/>
       </label>
       <label class="field">{t('verifyTimeout')}
-        <input type="number" min={1} max={600} placeholder="120" disabled={busy}
+        <input type="number" min="0.1" max="600" step="any" placeholder="120" disabled={busy}
           value={timeout} onInput={e => setTimeoutValue(e.currentTarget.value)}/>
       </label>
       {raw.trim() && !valid && <span role="alert">{t('verifyInvalid')}</span>}
@@ -99,7 +113,7 @@ export default function VerifyModal({ target, workspaceId, roundIdx, result, can
         <button type="button" class="primary" disabled={busy || !saved || !canSendRepair} onClick={() => {
           if (!busy && saved && canSendRepair && result.repair_prompt) onSendRepair(result.repair_prompt, result.round_idx + 1);
         }}>{t('verifyRepair')}</button>}
-      {(locked || roundIdx > 0) && <button type="button" disabled={busy} onClick={onReset}>{t('verifyReset')}</button>}
+      {(locked || roundIdx > 0) && <button type="button" disabled={busy} onClick={() => perform('reset')}>{t('verifyReset')}</button>}
     </div>
   </Modal>;
 }

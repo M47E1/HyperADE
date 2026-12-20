@@ -188,15 +188,29 @@ class AcpConnection:
                 worker.join(timeout=1)
 
 
+def _quota_data(code, data):
+    if isinstance(data, str):
+        return classify_quota_failure(code, data).is_quota_error
+    if not isinstance(data, dict):
+        return False
+    for fields in (data, data.get("error")):
+        if not isinstance(fields, dict):
+            continue
+        for key in ("code", "error_code", "status", "statusCode", "status_code"):
+            if key in fields and classify_quota_failure(fields[key], None).is_quota_error:
+                return True
+        for key in ("message", "detail", "reason", "error"):
+            if isinstance(fields.get(key), str) and classify_quota_failure(None, fields[key]).is_quota_error:
+                return True
+    return False
+
+
 def _rpc_error(error):
     message, code = str(error.get("message", "ACP RPC failed")), error.get("code")
     if code in (-32601, "unsupported"):
         return AdapterError(400, "unsupported", message)
     data = error.get("data", "")
-    fields = data if isinstance(data, dict) else {}
-    if (classify_quota_failure(code, message).is_quota_error
-            or classify_quota_failure(fields.get("code"), str(data)).is_quota_error
-            or any(fields.get(k) in (429, "429") for k in ("status", "statusCode", "status_code"))):
+    if classify_quota_failure(code, error.get("message")).is_quota_error or _quota_data(code, data):
         return AdapterError(429, "rate_limited", message)
     lower = (message + " " + str(data)).lower().replace("_", " ")
     if code in (-32000, 401) or any(s in lower for s in ("auth required", "authentication required", "sign in")):

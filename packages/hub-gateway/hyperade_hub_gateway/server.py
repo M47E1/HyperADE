@@ -51,7 +51,7 @@ from . import __version__, automations, verify
 from .access import extract_access_jwt
 from .approvals import APPROVAL_LIMIT, APPROVALS_PREFIX, handle_approval_route
 from .assets import THEME_LIMIT, THEME_TYPES, serve_theme
-from .auth_tiers import FULL_ACCESS_TURN, VERIFY_RUN
+from .auth_tiers import FULL_ACCESS_TURN, VERIFY_PROFILES_GET, VERIFY_PROFILES_PUT, VERIFY_RUN, require_loopback_owner
 from .demo import DemoNode
 from .ephemeral import (COMPUTE_METHODS, COMPUTE_ROUTE, EPHEMERAL_EXEC_ROUTE, INVITE,
                         QUICK_TUNNEL, REVERSE_ROUTES, WORKER, EphemeralNode)
@@ -80,6 +80,9 @@ UPDATE = "/api/system/update/"
 OPEN_WORKSPACE = "/api/local/open-workspace"
 _FIREWALL = "/api/setup/firewall"
 _LAN_SECURITY = "/api/setup/lan-security"
+_PROFILE_ROUTES = {VERIFY_PROFILES_GET[:2], VERIFY_PROFILES_PUT[:2]}
+_VERIFY_RUN = re.compile(r"/api/nodes/([^/]+)/agents/([^/]+)" + VERIFY_RUN.path)
+_VERIFY_LIMIT = 16 << 10
 _SETUP_ROUTES = {
     "/api/setup/state": "GET", "/api/setup/rescan": "POST",
     _FIREWALL: "GET", _LAN_SECURITY: "GET",
@@ -556,6 +559,40 @@ class Handler(BaseHTTPRequestHandler):
             raise
         return self._send(reply({"ok": True}))
 
+    def _verify_route(self, path, query, run, epoch):
+        srv, hub = self.server, self.server.gateway
+        peer = self._ingress(hub)
+        node_id = run[1] if run else hub.local_id
+        node = hub._node(node_id, False) if node_id == hub.local_id else None
+        require_loopback_owner(peer is not None and not srv.tunnel_mode and self._direct_desktop(peer)
+                               and isinstance(node, EmbeddedNode) and node is hub.local)
+        if not self._owner(peer, accepts(srv.token, self._one(HEADER_TOKEN))):
+            raise AdapterError(401, "authentication_required", "Authentication required")
+        if self.command == "GET":
+            params = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3, errors="strict")
+            if (self._length() or params.keys() - {"workspace_id", "adapter_id", "thread_id"}
+                    or any(len(values) != 1 for values in params.values())):
+                raise ValueError("Invalid profile query")
+            body = {name: values[0] for name, values in params.items()}
+        else:
+            if self.path != path:
+                raise ValueError("Unexpected query")
+            self._require_json()
+            body = object_body(self._body(_VERIFY_LIMIT))
+            if not run and body.keys() - {"workspace_id", "argv", "timeout_s"}:
+                raise ValueError("Unexpected profile fields")
+        wid = verify.identifier(body.get("workspace_id"), 512)
+        with hub.write_scope(expected_epoch=epoch, allow_demo=False):
+            if run:
+                return verify.run(hub, node.app, validate_adapter_id(run[2]), wid, body)
+            adapter = validate_adapter_id(body["adapter_id"]) if "adapter_id" in body else None
+            key = verify.thread_key(adapter, wid, body)
+            profile = verify.verify_profile(hub, wid, body if self.command == "PUT" else None)
+            result = dict(workspace_id=wid, profile=profile)
+            if key is not None:
+                result.update(verify.breaker_state(hub, key))
+            return result
+
     def _handle(self):
         srv, hub = self.server, self.server.gateway
         tunnel = getattr(srv, "tunnel_mode", False) is True
@@ -569,12 +606,12 @@ class Handler(BaseHTTPRequestHandler):
                     or self._one("Transfer-Encoding") is not None):
                 return self._deny(400, "invalid_request")
             content_length = self._length()
-            run = verify.RUN_ROUTE.fullmatch(path) if self.command == VERIFY_RUN.method else None
-            if run or (self.command, path) in verify.PROFILE_ROUTES:
+            run = _VERIFY_RUN.fullmatch(path) if self.command == VERIFY_RUN.method else None
+            if run or (self.command, path) in _PROFILE_ROUTES:
                 deferred_body = True
-                if content_length > verify.LIMIT:
+                if content_length > _VERIFY_LIMIT:
                     self._drain_reject(64 << 10)
-                return self._send(reply(verify.handle(self, path, url.query, run, hub.mode_epoch())))
+                return self._send(reply(self._verify_route(path, url.query, run, hub.mode_epoch())))
             lan_put = self.command == "PUT" and path == _LAN_SECURITY
             if self.command in ("PUT", "PATCH", "OPTIONS") and not lan_put:
                 if 0 < content_length <= max(APPROVAL_LIMIT, 16384):
@@ -956,7 +993,8 @@ class Handler(BaseHTTPRequestHandler):
                 owner = self._direct_desktop(peer)
             try:
                 turn = method == FULL_ACCESS_TURN.method and path.endswith(FULL_ACCESS_TURN.path)
-                direct = (turn or path == "/api/mesh/state") and loop and scoped is None and self._direct_desktop(peer)
+                direct = ((turn or path == "/api/mesh/state" or not path.startswith("/api"))
+                          and loop and scoped is None and self._direct_desktop(peer))
                 return self._dispatch(method, path, url, scoped=scoped, owner_on_loopback=owner,
                                       direct_loopback_owner=direct,
                                       git_body=git_body, export_body=export_body, sl_match=sl_match, epoch=epoch,
@@ -1195,7 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith(("/drop/", "/outbox/")):
                 return self._deny(404, "not_found")
             if not path.startswith("/api"):
-                return self._send(hub.assets.get(path, self.headers))
+                return self._send(hub.assets.get(path, self.headers, allow_loopback_preview=direct_loopback_owner))
         if path.startswith("/api/ext/"):
             ext_id, sep, relative = path[len("/api/ext/"):].partition("/")
             if not sep:

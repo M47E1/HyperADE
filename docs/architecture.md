@@ -114,9 +114,9 @@ SQLite v16 adds policy fields to tasks and room seats and a `worktree_slots` tab
 
 ### Project Beacon
 
-- **BEACON-1 · Verify.** T3 loopback owner only: `GET /api/verify-profiles?workspace_id=…` reads a profile; `PUT /api/verify-profiles` saves argv and timeout (120 s default, 1–600 s), or deletes it with null or empty argv. Profiles live in private `<data_dir>/verify-profiles.json`, not the checkout. `POST /api/nodes/{node}/agents/{adapter}/verify` runs the saved command and returns a redacted output tail. Start at round 0; each user-confirmed repair sends one prompt to the current thread. After two repairs a failing check requires human intervention and an explicit counter reset.
-- **BEACON-2 · Usage and handoff.** Thread detail can include `usage_summary` (reported metrics only; absent token counts show N/A) and `quota_hint`. On quota failure Commander prefers the first online suggestion and opens the existing handoff review without applying it.
-- **BEACON-3 · Live preview.** On a local loopback desktop, the browser loads a sandboxed iframe directly from `http://127.0.0.1` on a managed worktree port (`port_base` through `port_base + 9`). No Hub proxy or new route. Sending the preview shares the validated URL and optional note, not the page contents.
+- **BEACON-1 · Verify.** T3 loopback owner only. `PUT /api/verify-profiles` requires explicit `argv` (`null` or `[]` deletes); `0 < timeout_s <= 600` (default 120). Profiles stay in private `<data_dir>/verify-profiles.json`. `GET /api/verify-profiles?workspace_id=…&adapter_id=…&thread_id=…` includes the two-round breaker, persisted per thread in `verify-state.json` until a green pass or explicit reset. `POST /api/nodes/{node}/agents/{adapter}/verify` returns redacted output or resets without running (`thread_id`, `reset_only: true`).
+- **BEACON-2 · Usage and handoff.** Thread detail can include `usage_summary` (reported metrics only; absent token counts show N/A) and `quota_hint`. Commander offers handoff review only for an online suggestion; otherwise the quota notice remains.
+- **BEACON-3 · Live preview.** Live direct desktop loopback HTML allows `frame-src 'self' http://127.0.0.1:*` for `LivePreviewDrawer`. Its sandboxed iframe connects directly to a worktree slot (`port_base` through `port_base + 9`), without a Hub proxy. Sharing sends only the validated URL and optional note.
 
 ## Decisions, reviews and task transfer
 

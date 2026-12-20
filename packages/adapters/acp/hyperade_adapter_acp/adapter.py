@@ -327,7 +327,7 @@ class AcpAdapter:
             raise AdapterError(400, "invalid_request", "Unknown or different workspace")
         policy = req.execution_policy
         mode = _MODES.get(self.id, {}).get(policy)
-        isolated = mode is not None or policy == "read_only"
+        isolated = mode or (policy == "read_only" and self.id in _READ_ONLY_GATED)
         conn = self.client.connection(policy=policy if isolated else "default", extra_env=req.worktree_env)
         conn.worktree_root = Path(roots[workspace]) if req.worktree_env else None
         prompt, items = prompt_images(req.prompt, req.attachments, allow_images=conn.image,

@@ -1,7 +1,7 @@
 export default {
   "verifyTitle": "Verify workspace",
   "verifyCommand": "Command (JSON argv or space-separated)",
-  "verifyTimeout": "Timeout in seconds (1–600)",
+  "verifyTimeout": "Timeout in seconds (0 < t ≤ 600)",
   "verifySave": "Save profile",
   "verifyClear": "Clear profile",
   "verifyRun": "Run verify",

@@ -2,7 +2,7 @@ import { t, language, translationFailed, withScope } from '../i18n';
 import { lazy, memo, Suspense } from 'preact/compat';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, errorText, post, segment } from '../api';
-import { createWorktree, formatUsageCapsule, isLoopbackHost, readCheckpointDiff, slotPorts, verifyLocked, worktreePort,
+import { createWorktree, formatUsageCapsule, isLoopbackHost, readCheckpointDiff, readVerifyProfile, slotPorts, verifyLocked, worktreePort,
   type CreatedTree, type GitAction, type SecondLookResponse, type VerifyRunResponse } from '../commanderOpsApi';
 import { answerApproval, createWorkspace, MAX_MEDIA_COUNT, MAX_MEDIA_SIZE, readAgent, readGitDiff, readModels, readThreads, readWorkspaces, startTurn, turnConflict, uploadMedia } from '../routeApi';
 import { subscribeHandoffs, takeHandoffs } from '../handoff';
@@ -1424,16 +1424,30 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
   const canOpenMade = localDesktop && !demo && !switching && tab === 'commander' && node.id === mesh.self?.id
     && node.transport === 'loopback' && !unavailable && !!thread;
   useEffect(() => { setMadeScope(''); }, [scope, canOpenMade]);
-  const [verify, setVerify] = useState<{ scope: string; roundIdx: number; result?: VerifyRunResponse }>();
+  type VerifyState = { roundIdx: number; circuitBroken?: boolean; result?: VerifyRunResponse };
+  const [verify, setVerify] = useState<Record<string, VerifyState>>({});
+  const verifyState = verify[diffScope];
+  const { roundIdx = 0, circuitBroken = false, result } = verifyState ?? {};
+  const updateVerify = (next: VerifyState) => setVerify(prev => ({ ...prev, [diffScope]: next }));
   const [verifyOpen, setVerifyOpen] = useState('');
+  const verifyActive = verifyOpen === diffScope;
   const [previewOpen, setPreviewOpen] = useState('');
+  useEffect(() => { setVerify({}); }, [primaryTargetKey]);
   useEffect(() => {
-    setVerify(undefined);
     setVerifyOpen('');
     setPreviewOpen('');
   }, [diffScope]);
-  const { roundIdx, result } = verify?.scope === diffScope ? verify : { roundIdx: 0, result: undefined };
   const canVerify = !demo && canFullAccess && !!activeWorkspaceId;
+  // Restore the header on reload, without loading the dialog or caching its command.
+  useEffect(() => {
+    if (!canVerify || !thread || verifyState || verifyActive) return;
+    const abort = new AbortController();
+    void readVerifyProfile(activeWorkspaceId, { adapter_id: target.adapter, thread_id: thread }, abort.signal)
+      .then(({ round_idx, circuit_broken }) => {
+        if (!abort.signal.aborted && round_idx != null) updateVerify({ roundIdx: round_idx, circuitBroken: circuit_broken });
+      }).catch(() => { /* The dialog retries and displays read errors. */ });
+    return () => abort.abort();
+  }, [canVerify, diffScope, verifyState, verifyActive]);
   const previewPortBase = tree ? worktreePort(tree) : undefined;
   const canPreview = !demo && localDesktop && !switching && tab === 'commander' && node.id === mesh.self?.id
     && node.transport === 'loopback' && previewPortBase != null && slotPorts(previewPortBase).length === 10
@@ -1445,9 +1459,10 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
     title: live.detail?.title || listedThread?.title, preferredAdapterId,
   });
   const quota = live.detail?.quota_hint;
-  const suggestions = !demo && thread && quota?.is_quota_error ? quota.suggested_adapters : [];
-  const quotaFallbackAdapter = suggestions.find(id => node.adapters.some(a => a.id === id && a.online)) ?? suggestions[0];
-  const threadAlert = (live.error || (!running && quotaFallbackAdapter)) && <div class="cmd-alert">
+  const quotaError = !demo && !!thread && quota?.is_quota_error;
+  const suggestions = quotaError ? quota.suggested_adapters : [];
+  const quotaFallbackAdapter = suggestions.find(id => node.adapters.some(a => a.id === id && a.online !== false));
+  const threadAlert = (live.error || (!running && quotaError)) && <div class="cmd-alert">
     <span role="alert">{live.error ? (isOfflineError(live.error) ? offlineHint : live.error) : t('cmdQuotaLimit')}</span>
     {quotaFallbackAdapter && <button type="button" class="cmd-quota-switch" disabled={!!busy}
       onClick={() => openHandoff(quotaFallbackAdapter)}>{t('cmdQuotaHandoff', {
@@ -1639,8 +1654,8 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             title={t('madeTitle')} onClick={() => setMadeScope(scope)}>{t('madeOpen')}</button>}
           {canVerify && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             onClick={() => setVerifyOpen(diffScope)}>{t('cmdVerify')}
-            {result?.next_step === 'verified_green' ? <span class="badge good">{t('cmdVerifyGreen')}</span>
-              : result && verifyLocked(roundIdx, result) && <span class="badge danger">{t('cmdVerifyHuman')}</span>}
+            {circuitBroken || verifyLocked(roundIdx, result) ? <span class="badge danger">{t('cmdVerifyHuman')}</span>
+              : result?.next_step === 'verified_green' && <span class="badge good">{t('cmdVerifyGreen')}</span>}
           </button>}
           {canPreview && <button type="button" class="war-mini-btn" aria-haspopup="dialog"
             onClick={() => setPreviewOpen(diffScope)}>{t('cmdPreview')}</button>}
@@ -1930,16 +1945,22 @@ function AgentPane({ target, selection, epoch, offline, agent, node, roster, com
             });
           }
         }}/>}
-      {canVerify && verifyOpen === diffScope && <Suspense fallback={null}>
-        <VerifyModal key={diffScope} target={target} workspaceId={activeWorkspaceId} roundIdx={roundIdx} result={result}
+      {canVerify && verifyActive && <Suspense fallback={null}>
+        <VerifyModal key={diffScope} target={target} workspaceId={activeWorkspaceId} threadId={thread}
+          roundIdx={roundIdx} circuitBroken={circuitBroken} result={result}
           close={() => setVerifyOpen('')} canSendRepair={canSendToThread}
-          onResult={next => setVerify({ scope: diffScope, roundIdx, result: next })}
-          onReset={() => setVerify(undefined)}
+          onSyncState={(idx, broken) => updateVerify({ roundIdx: idx, circuitBroken: broken,
+            result: idx === roundIdx && broken === circuitBroken ? result : undefined })}
+          onResult={next => updateVerify(next?.next_step === 'verified_green' ? { roundIdx: 0, result: next } : {
+            roundIdx: next?.round_idx ?? roundIdx, result: next,
+            circuitBroken: circuitBroken || next?.next_step === 'circuit_broken_needs_human',
+          })}
+          onReset={() => updateVerify({ roundIdx: 0 })}
           onSendRepair={(repairPrompt, nextRound) => {
             setVerifyOpen('');
             // A delivery callback keeps the composer's draft and attachments out of this turn.
             sendPrompt(repairPrompt, () => {
-              if (isCurrent()) setVerify({ scope: diffScope, roundIdx: nextRound });
+              if (isCurrent()) updateVerify({ roundIdx: nextRound });
             });
           }}/>
       </Suspense>}

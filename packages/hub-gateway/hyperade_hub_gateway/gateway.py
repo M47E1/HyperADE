@@ -122,6 +122,33 @@ GIT_ACTION_ROUTE = re.compile(
 AGENT_MANAGEMENT = re.compile(r"/agents/(?:setup|rescan|path|custom-acp|[a-z0-9][a-z0-9_-]{0,31}/probe)")
 
 
+def _failure_error(payload):
+    turn = payload.get("turn")
+    nested = turn.get("error") if isinstance(turn, dict) else None
+    codes, messages = [], []
+    for error in (payload, payload.get("error") or payload.get("last_error"), nested):
+        if isinstance(error, str):
+            messages.append(error)
+        if not isinstance(error, dict):
+            continue
+        info = error.get("codexErrorInfo")
+        if isinstance(info, dict):
+            # Codex may tag a status with its error variant, e.g. httpConnectionFailed.
+            for detail in (info, *info.values()):
+                if isinstance(detail, dict) and type(detail.get("httpStatusCode")) in (int, str):
+                    codes.append(detail["httpStatusCode"])
+        for field in ("code", "error_code", "status", "httpStatusCode", "codexErrorInfo"):
+            value = error.get(field)
+            if type(value) in (int, str):
+                codes.append(re.sub(r"(?<=[a-z])(?=[A-Z])", "_", value) if isinstance(value, str) else value)
+        for field in ("message", "additionalDetails"):
+            if isinstance(error.get(field), str):
+                messages.append(error[field])
+    # A generic outer failure code must not mask an explicit provider status.
+    code = next((c for c in codes if classify_quota_failure(c, None).is_quota_error), codes[0] if codes else None)
+    return code, "\n".join(messages) or None
+
+
 def _drop_enabled(node):
     if isinstance(node, DemoNode):
         return True
@@ -1166,19 +1193,19 @@ class Gateway(SetupOnboarding):
                 rows = search.query(db, q, nodes=nodes, node_id=node, adapter_id=adapter, limit=limit)
                 return {"results": [r for r in rows if not hidden(r)]}
 
-    def _thread_failure(self, node_id, adapter, thread, generation, data):
+    def _thread_failure(self, key, data):
         if self.store is None:
-            return data.get("error_code"), data.get("error") or data.get("last_error")
-        if not self.demo_mode and generation is not None and not self.closed.is_set():
+            return _failure_error(data)
+        if key is not None:
             with self.store.transaction() as db:
                 row = db.execute("""SELECT type, payload_json FROM events
                                     WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=?
                                       AND type IN ('turn.completed','turn.failed','turn.stopped')
-                                    ORDER BY seq DESC LIMIT 1""", (node_id, adapter, thread, generation)).fetchone()
+                                    ORDER BY seq DESC LIMIT 1""", key).fetchone()
             if row and row[0] == "turn.failed":
                 payload = decode_json(row[1], max_bytes=JSON_LIMIT).get("payload")
                 if isinstance(payload, dict):
-                    return payload.get("code"), payload.get("message") or payload.get("error")
+                    return _failure_error(payload)
         return None, None
 
     def read_agent(self, node_id, node, target):
@@ -1203,10 +1230,18 @@ class Gateway(SetupOnboarding):
             if not search.valid_detail(data):
                 return result, None
             thread = unquote(rest[0])
-        project_usage = bool(rest) and isinstance(data.get("messages"), list)
+        usage = summarize_thread_usage(data["messages"]) if rest and isinstance(data.get("messages"), list) else None
+        metrics = []
         with self.lock:
-            if project_usage:
-                failure = self._thread_failure(node_id, adapter, thread, generation, data)
+            if usage is not None:
+                live = not self.demo_mode and self.store is not None and generation is not None and not self.closed.is_set()
+                key = (node_id, adapter, thread, generation) if live else None
+                failure = self._thread_failure(key, data)
+                if live and not usage.turns_with_metrics:
+                    with self.store.transaction() as db:
+                        metrics = db.execute("""SELECT payload_json FROM events
+                                                WHERE node_id=? AND adapter_id=? AND thread_id=? AND node_generation=?
+                                                  AND type='turn.metrics' ORDER BY seq ASC LIMIT 500""", key).fetchall()
             if not self.demo_mode and not self.closed.is_set() and self._node(node_id, False) is node:
                 if rest:
                     detail = {"id": thread, **data}
@@ -1219,7 +1254,7 @@ class Gateway(SetupOnboarding):
                     if node_id not in self._unowned_search_ids and search.valid_rows(rows):
                         project = search.index_list if resource == "threads" else search.index_workspaces
                         search.update(self.store, project, node_id, adapter, rows, version)
-        if project_usage:
+        if usage is not None:
             # EmbeddedNode.adapters exposes the local health snapshot without a remote probe.
             catalog = getattr(node, "adapters", None)
             online = []
@@ -1230,7 +1265,9 @@ class Gateway(SetupOnboarding):
                     if isinstance(meta, dict) and meta.get("online") is True:
                         online.append(aid)
             hint = classify_quota_failure(*failure, current_adapter=adapter, available_adapters=online)
-            data["usage_summary"] = summarize_thread_usage(data["messages"]).to_dict()
+            if metrics:
+                usage = summarize_thread_usage(decode_json(row[0], max_bytes=JSON_LIMIT) for row in metrics)
+            data["usage_summary"] = usage.to_dict()
             data["quota_hint"] = dict(hint.to_dict(), suggested_adapters=list(hint.suggested_adapters))
             raw = encode_json(data)
             headers = {k: v for k, v in result[1].items() if k.lower() != "content-length"}

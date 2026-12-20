@@ -12,10 +12,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from hyperade_hub_gateway import auth_tiers, verify
+from hyperade_hub_gateway.assets import AssetCache, CSP, LOCAL_PREVIEW_CSP
 from hyperade_hub_gateway.gateway import Gateway
 from hyperade_hub_gateway.local import EmbeddedNode, UnavailableNode
 from hyperade_hub_gateway.remote import PREFIX, reply
 from hyperade_hub_gateway.server import GatewayServer, Handler
+from hyperade_loopback_auth.fs import write_private
 from hyperade_node_agent import NodeApp
 from hyperade_state_store import events
 from hyperade_ops_dx.verify_runner import DEFAULT_TIMEOUT_S, VerifyResult
@@ -55,6 +57,28 @@ class BeaconRoutes(unittest.TestCase):
         for method, path, body in ROUTES:
             self.assertEqual(self.api(method, path, body, 403, **kwargs), {"error": "owner_loopback_required"})
 
+    def test_live_preview_csp_only_for_direct_desktop(self):
+        (self.repo / "index.html").write_bytes(b"<p>fixture</p>")
+        self.hub.assets = AssetCache(self.repo)
+
+        def policy(headers=None, server=self.server):
+            status, out, _ = request(server.server_port, "GET", "/", headers=headers)
+            self.assertEqual(status, 200)
+            return out["Content-Security-Policy"]
+
+        self.assertEqual(policy(), LOCAL_PREVIEW_CSP)
+        self.assertEqual(LOCAL_PREVIEW_CSP, CSP + "; frame-src 'self' http://127.0.0.1:*")
+        self.assertNotIn("127.0.0.1:*", CSP)
+        for headers in ({"User-Agent": "Mobile"}, {"Authorization": "Bearer fixture"}, {"Forwarded": "for=proxy"}):
+            self.assertEqual(policy(headers), CSP)
+        with patch.object(self.hub, "demo_mode", True):
+            self.assertEqual(policy(), CSP)
+        with patch.object(self.server, "borrowed", True), patch("hyperade_protocol.listeners.tailnet_ipv4"), \
+                patch("hyperade_hub_gateway.server.tailnet_ipv4"):
+            self.assertEqual(policy(), CSP)
+        with running(self.server.tunnel_listener(0, "mobile.example.test", Mock())) as tunnel:
+            self.assertEqual(policy({"Host": tunnel.tunnel_host, "Cf-Access-Jwt-Assertion": "test"}, tunnel), CSP)
+
     def test_owner_matrix_before_payload_or_execution(self):
         for spec in (auth_tiers.VERIFY_PROFILES_GET, auth_tiers.VERIFY_PROFILES_PUT, auth_tiers.VERIFY_RUN):
             self.assertIs(spec.tier, auth_tiers.AuthTier.T3_LOOPBACK_OWNER)
@@ -93,6 +117,7 @@ class BeaconRoutes(unittest.TestCase):
             self.assertEqual(self.api("PUT", PROFILES, PUT), dict(WS, profile=profile))
             profile.update(argv=["tool", "new"], timeout_s=2.5)
             self.api("PUT", PROFILES, WS | profile)
+            self.assertEqual(self.api("PUT", PROFILES, WS, 400), {"error": "invalid_request"})
             self.assertEqual(json.loads(self.file.read_bytes()), {"ws": profile})
             self.assertEqual(self.api("GET", GET), dict(WS, profile=profile))
             self.assertEqual(self.api("PUT", PROFILES, dict(WS, argv=delete)), empty)
@@ -109,7 +134,9 @@ class BeaconRoutes(unittest.TestCase):
         self.assertEqual(other.read_bytes(), b"{}")
 
     def test_strict_queries_json_fields_and_budget(self):
-        for suffix in ("", "?workspace_id=", "?workspace_id=ws&workspace_id=", "?workspace_id=ws&x=1", "?x=ws"):
+        for suffix in ("", "?workspace_id=", "?workspace_id=ws&workspace_id=", "?workspace_id=ws&x=1", "?x=ws",
+                       "?workspace_id=ws&thread_id=t", "?workspace_id=ws&adapter_id=bad!",
+                       "?workspace_id=ws&adapter_id=codex&thread_id="):
             self.api("GET", PROFILES + suffix, status=400)
         for method, path, body in ROUTES[1:]:
             self.api(method, path + "?x=1", body, 400)
@@ -126,7 +153,9 @@ class BeaconRoutes(unittest.TestCase):
         self.api("PUT", PROFILES, PUT)
         with patch.object(verify, "run_verify") as run:
             for bad in ({"round_idx": True}, {"round_idx": -1}, {"round_idx": 1.0}, {"max_rounds": True},
-                        {"max_rounds": 3}, {"max_rounds": -1}, {"max_rounds": "2"}, {"argv": ["tool"]}):
+                        {"max_rounds": 3}, {"max_rounds": -1}, {"max_rounds": "2"}, {"argv": ["tool"]},
+                        {"thread_id": None}, {"thread_id": " "}, {"thread_id": "x\n"}, {"thread_id": "t" * 257},
+                        {"reset_only": True}, {"reset_only": 0}, {"reset_rounds": 1}):
                 self.api("POST", RUN, WS | bad, 400)
             run.assert_not_called()
 
@@ -172,6 +201,53 @@ class BeaconRoutes(unittest.TestCase):
         result = self.api("POST", RUN, WS)
         self.assertEqual((result["next_step"], result["repair_prompt"]), ("verified_green", None))
 
+    def test_thread_breaker_persists_across_switch_and_reset(self):
+        profile = self.api("PUT", PROFILES, PUT)
+        thread = dict(WS, thread_id="t")
+        query = GET + "&adapter_id=codex&thread_id=t"
+        empty = dict(profile, round_idx=0, circuit_broken=False)
+        self.assertEqual(self.api("GET", query), empty)
+        self.assertEqual(self.api("GET", GET + "&adapter_id=codex"), profile)
+        failed = VerifyResult(False, 1, False, 3, "failure", False, ("tool",))
+        with patch.object(verify, "run_verify", return_value=failed) as run:
+            self.api("POST", RUN, dict(thread, round_idx=1))
+            self.assertEqual(self.api("POST", RUN, thread)["round_idx"], 1)
+            self.assertEqual(self.api("POST", RUN, dict(thread, round_idx=2))["next_step"],
+                             "circuit_broken_needs_human")
+            self.assertEqual(self.api("GET", query), dict(profile, round_idx=2, circuit_broken=True))
+            self.assertEqual(self.api("GET", query + "2"), empty)
+            self.assertEqual(self.api("GET", query.replace("codex", "opencode")), empty)
+            self.assertEqual(self.api("GET", GET), profile)
+            self.assertEqual(self.api("POST", RUN, WS)["next_step"], "retry_turn")
+            result = self.api("POST", RUN, dict(thread, round_idx=0))
+            self.assertEqual((result["round_idx"], result["next_step"], result["repair_prompt"]),
+                             (2, "circuit_broken_needs_human", None))
+            state = json.loads((self.hub.data / "verify-state.json").read_bytes())
+            self.assertEqual(state, {json.dumps(["codex", "ws", "t"]): dict(round_idx=2, circuit_broken=True)})
+            run.reset_mock()
+            self.assertEqual(self.api("POST", RUN, dict(thread, reset_only=True)),
+                             dict(ok=True, round_idx=0, circuit_broken=False))
+            run.assert_not_called()
+            self.assertEqual(self.api("GET", query), empty)
+            self.api("POST", RUN, dict(thread, max_rounds=0))
+            self.assertIsNone(self.api("POST", RUN, thread)["repair_prompt"])
+            self.assertEqual(self.api("POST", RUN, dict(thread, reset_rounds=True))["next_step"], "retry_turn")
+            self.api("POST", RUN, dict(thread, round_idx=2))
+            run.return_value = VerifyResult(True, 0, False, 3, "ok", False, ("tool",))
+            self.assertEqual(self.api("POST", RUN, thread)["next_step"], "verified_green")
+            self.assertEqual(self.api("GET", query), empty)
+
+    def test_breaker_lru_preserves_recently_read_thread(self):
+        self.api("PUT", PROFILES, PUT)
+        path = self.hub.data / "verify-state.json"
+        keys = [json.dumps(["codex", "ws", str(i)]) for i in range(257)]
+        state = {"round_idx": 2, "circuit_broken": True}
+        write_private(path, json.dumps(dict.fromkeys(keys[:-1], state)).encode())
+        self.assertTrue(self.api("GET", GET + "&adapter_id=codex&thread_id=0")["circuit_broken"])
+        with patch.object(verify, "run_verify", return_value=VerifyResult(False, 1, False, 1, "", False, ("tool",))):
+            self.api("POST", RUN, dict(WS, thread_id="256"))
+        self.assertEqual(list(json.loads(path.read_bytes())), [*keys[2:-1], keys[0], keys[-1]])
+
     def test_exec_errors_sanitized_and_no_hub_lock(self):
         self.api("PUT", PROFILES, PUT)
 
@@ -209,7 +285,23 @@ class BeaconRoutes(unittest.TestCase):
         first = self.api("GET", path)
         self.assertFalse(first["usage_summary"]["has_tokens"])
         self.assertEqual(first["quota_hint"], clear)
-        messages[0]["meta"].update(input_tokens=7, output_tokens=3, model="fixture")
+        for payload in ({"turn": {"error": {"message": "HTTP 429 Too Many Requests", "httpStatusCode": 429}}},
+                        {"code": "failed", "error": {"httpStatusCode": 429, "message": "try later"}},
+                        {"turn": {"error": {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 429}}}}},
+                        {"error": {"codexErrorInfo": "usageLimitReached"}},
+                        {"error": {"status": "RESOURCE_EXHAUSTED"}}, {"turn": {"error": "HTTP 429"}},
+                        {"error": {"additionalDetails": "quota exceeded"}}):
+            log("turn.failed", **payload)
+            self.assertTrue(self.api("GET", path)["quota_hint"]["is_quota_error"])
+        log("turn.metrics", input_tokens=91, output_tokens=92, generation="previous")
+        log("turn.metrics", input_tokens=95, thread="other")
+        log("turn.metrics", turn_id="one", input_tokens=12, output_tokens=5)
+        log("turn.metrics", turn_id="one", input_tokens=14, output_tokens=6)
+        messages[0].pop("meta")
+        usage = self.api("GET", path)["usage_summary"]
+        self.assertEqual((usage["turns_with_metrics"], usage["total_input_tokens"], usage["total_output_tokens"]),
+                         (1, 14, 6))
+        messages[0]["meta"] = dict(duration_ms=2, input_tokens=7, output_tokens=3, model="fixture")
         log("turn.failed", code=429)
         log("turn.completed", generation="previous")
         log("turn.stopped", thread="other")
@@ -236,6 +328,9 @@ class BeaconRoutes(unittest.TestCase):
         node.request = lambda *_: reply(dict(messages=[], last_error="RESOURCE_EXHAUSTED"))
         with patch.object(self.hub, "store", None):
             result, detail = self.hub.read_agent("stub", node, PREFIX + "/agents/codex/threads/t")
+            node.request = lambda *_: reply(dict(messages=[], turn={"error": {"httpStatusCode": 429}}))
+            _, nested = self.hub.read_agent("stub", node, PREFIX + "/agents/codex/threads/t")
+            self.assertEqual(nested["quota_hint"]["reason"], "quota_error_code")
         self.assertEqual(json.loads(result[2]), detail)
         self.assertEqual(detail["quota_hint"]["suggested_adapters"], ["opencode"])
         self.assertFalse(detail["usage_summary"]["has_tokens"])

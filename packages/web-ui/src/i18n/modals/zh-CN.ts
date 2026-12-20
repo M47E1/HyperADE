@@ -1,7 +1,7 @@
 export default {
   "verifyTitle": "校验工作区",
   "verifyCommand": "命令（JSON 参数数组或空格分隔）",
-  "verifyTimeout": "超时秒数（1–600）",
+  "verifyTimeout": "超时秒数（0 < t ≤ 600）",
   "verifySave": "保存配置",
   "verifyClear": "清除配置",
   "verifyRun": "运行校验",

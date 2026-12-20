@@ -17,7 +17,7 @@ const deps = {
 };
 const view = (name, imports = {}) => moduleUrl('views/' + name + '.tsx', { ...deps, ...imports },
   src => src.replace(/^import '.*\.css';/gm, ''));
-const { parseVerifyArgv, formatUsageCapsule } = await import(deps['../commanderOpsApi']);
+const { parseVerifyArgv, formatUsageCapsule, readVerifyProfile } = await import(deps['../commanderOpsApi']);
 const { default: VerifyModal } = await import(await view('VerifyModal'));
 const { default: Drawer, isLoopbackHost, slotPorts, buildSlotPreviewUrl } = await import(await view('LivePreviewDrawer'));
 await i18n.setLocale('en');
@@ -64,15 +64,16 @@ test('verify argv accepts plain words or explicit JSON strings, not empty comman
 const profile = { argv: ['npm', 'test'], timeout_s: 120 };
 const green = { next_step: 'verified_green', round_idx: 0, max_rounds: 2, repair_prompt: null,
   duration_ms: 124, exit_code: 0, timed_out: false, output_tail: 'ok [redacted]' };
-async function verify(ctx, run) {
+async function verify(ctx, run, threadId = '', persisted = {}) {
   const calls = hub(ctx, (url, body) => url.endsWith('/verify') ? run(body)
-    : { workspace_id: 'w 1', profile: !body ? profile : body.argv && { argv: body.argv, timeout_s: body.timeout_s } });
+    : { workspace_id: 'w 1', ...persisted, profile: !body ? profile : body.argv && { argv: body.argv, timeout_s: body.timeout_s } });
   const repairs = [];
   const props = {
-    target, workspaceId: 'w 1', roundIdx: 0, canSendRepair: true,
+    target, workspaceId: 'w 1', threadId, roundIdx: 0, circuitBroken: false, canSendRepair: true,
+    onSyncState(idx, broken) { props.roundIdx = idx; props.circuitBroken = broken; },
     onResult(result) { props.result = result; },
     onSendRepair(prompt, next) { repairs.push([prompt, next]); props.roundIdx = next; props.result = undefined; },
-    onReset() { props.roundIdx = 0; props.result = undefined; },
+    onReset() { props.onSyncState(0, false); props.result = undefined; },
   };
   const paint = mount(ctx, () => VerifyModal(props));
   await flush();
@@ -90,13 +91,15 @@ test('verify reads and saves the profile, runs only saved argv, shows green and 
   assert.equal(find(paint(), 'input')[0].value, JSON.stringify(profile.argv));
   input(paint(), 0, 'pytest -q');
   assert.ok(button(paint(), 'Run verify').disabled);
-  for (const value of ['0', '601', '1.2']) {
+  for (const value of ['0', '601', '-1']) {
     input(paint(), 1, value);
     assert.ok(button(paint(), 'Save profile').disabled);
   }
-  input(paint(), 1, '600');
+  assert.equal(find(paint(), 'input')[1].step, 'any');
+  input(paint(), 1, '2.5');
   await click('Save profile');
-  assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', { workspace_id: 'w 1', argv: ['pytest', '-q'], timeout_s: 600 }]);
+  assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', { workspace_id: 'w 1', argv: ['pytest', '-q'], timeout_s: 2.5 }]);
+  assert.equal(find(paint(), 'input')[1].value, '2.5');
   await click('Run verify');
   assert.deepEqual(calls.at(-1), ['/api/nodes/desk/agents/codex/verify', 'POST', { workspace_id: 'w 1', round_idx: 0, max_rounds: 2 }]);
   assert.match(text(paint()), /VERIFIED.*124 ms.*Exit 0/);
@@ -105,6 +108,43 @@ test('verify reads and saves the profile, runs only saved argv, shows green and 
   assert.deepEqual(calls.at(-1), ['/api/verify-profiles', 'PUT', { workspace_id: 'w 1', argv: null }]);
   assert.ok(button(paint(), 'Run verify').disabled);
   assert.equal(find(paint(), 'input')[0].value, '');
+});
+
+test('verify profile omits incomplete thread scopes', async ctx => {
+  const calls = hub(ctx, () => ({ workspace_id: 'w', profile: null }));
+  for (const scope of [{ adapter_id: 'codex' }, { thread_id: 't' }, { adapter_id: ' ', thread_id: 't' }]) {
+    await readVerifyProfile('w', scope);
+    assert.equal(calls.at(-1)[0], '/api/verify-profiles?workspace_id=w');
+  }
+});
+
+test('a reloaded thread stays locked until the Hub accepts its reset-only request', async ctx => {
+  let reset = Response.json({ error: 'owner_loopback_required' }, { status: 403 });
+  const { paint, click, calls, props } = await verify(ctx, body => {
+    if (!body.reset_only) return { ...green, round_idx: 2, exit_code: 1, next_step: 'circuit_broken_needs_human' };
+    return reset;
+  }, 't/1', { round_idx: 2, circuit_broken: true });
+  assert.equal(calls[0][0], '/api/verify-profiles?workspace_id=w+1&adapter_id=codex&thread_id=t%2F1');
+  assert.equal(props.circuitBroken, true);
+  assert.match(text(paint()), /NEEDS HUMAN/);
+  await click('Run verify');
+  const path = '/api/nodes/desk/agents/codex/verify';
+  assert.deepEqual(calls.at(-1), [path, 'POST', { workspace_id: 'w 1', thread_id: 't/1', round_idx: 2, max_rounds: 2 }]);
+  await click('Reset round counter');
+  assert.ok(text(paint()).includes(i18n.t('verifyOwnerOnly')));
+  assert.match(text(paint()), /NEEDS HUMAN/);
+  assert.equal(props.roundIdx, 2);
+  assert.equal(button(paint(), 'Send repair to thread'), undefined);
+  reset = { ok: false };
+  await click('Reset round counter');
+  assert.match(text(paint()), /NEEDS HUMAN/);
+  reset = { ok: true, round_idx: 0, circuit_broken: false };
+  await click('Reset round counter');
+  assert.deepEqual(calls.at(-1), [path, 'POST', { workspace_id: 'w 1', thread_id: 't/1', reset_only: true }]);
+  assert.equal(props.roundIdx, 0);
+  assert.equal(props.circuitBroken, false);
+  assert.equal(props.result, undefined);
+  assert.doesNotMatch(text(paint()), /NEEDS HUMAN|Reset round counter/);
 });
 
 test('two confirmed repair turns only, then human reset even if a retry is suggested again', async ctx => {
@@ -133,29 +173,72 @@ test('two confirmed repair turns only, then human reset even if a retry is sugge
     assert.equal(button(paint(), 'Send repair to thread'), undefined);
   }
   await click('Reset round counter');
+  assert.equal(calls.some(([, , body]) => body?.reset_only), false);
   await click('Run verify');
   assert.equal(calls.at(-1)[2].round_idx, 0);
 });
 
-test('Commander advances the scoped counter only on delivery to the current thread', async () => {
-  const { bind } = await import(await moduleUrl('views/CommanderView.tsx', deps, src => [
-    "export function bind(sendPrompt, isCurrent, setVerify, setVerifyOpen) {",
-    "const VerifyModal='dialog', target={}, activeWorkspaceId='w', diffScope='scope', canSendToThread=true, roundIdx=0, result=null;",
-    'return (' + src.slice(src.indexOf('<VerifyModal key='), src.indexOf('/>', src.indexOf('<VerifyModal key=')) + 2) + ').props; }',
-  ].join('\n')));
-  let pending, saved, open = 'scope', current = false;
-  const modal = bind((prompt, delivered) => { pending = { prompt, delivered }; }, () => current,
-    value => { saved = value; }, value => { open = value; });
-  modal.onSendRepair('repair', 1);
-  assert.equal(open, '');
+test('Commander restores the header, retains per-thread results and counts only delivered repairs', async ctx => {
+  const { bind } = await import(await moduleUrl('views/CommanderView.tsx', deps, src => {
+    const header = src.indexOf('<button', src.indexOf('{canVerify && <button'));
+    const modal = src.indexOf('<VerifyModal key=');
+    return [
+      "import { useState, useEffect } from 'preact/hooks'; import { t } from '../i18n';",
+      "import { readVerifyProfile, verifyLocked } from '../commanderOpsApi';",
+      "export function bind(target, thread, sendPrompt, isCurrent) {",
+      "const VerifyModal='dialog', activeWorkspaceId='w', canSendToThread=true, demo=false, canFullAccess=true;",
+      src.match(/const primaryTargetKey = [^;]+;/)[0], src.match(/const diffScope = [^;]+;/)[0],
+      src.slice(src.indexOf('  type VerifyState ='), src.indexOf('  const previewPortBase =')),
+      'return {verifyOpen, header: (' + src.slice(header, src.indexOf('</button>', header) + 9) + '),',
+      'modal: (' + src.slice(modal, src.indexOf('/>', modal) + 2) + ').props}; }',
+    ].join('\n');
+  }));
+  const calls = hub(ctx, url => ({ profile, round_idx: url.endsWith('=a') ? 2 : 0, circuit_broken: url.endsWith('=a') }));
+  let pending, thread = 'a', current = false;
+  const paint = mount(ctx, () => bind(target, thread, (prompt, delivered) => { pending = { prompt, delivered }; }, () => current));
+  await flush();
+  const first = paint();
+  assert.match(text(first.header), /NEEDS HUMAN/);
+  const broken = { ...green, round_idx: 2, next_step: 'circuit_broken_needs_human', output_tail: 'thread A' };
+  act(() => { first.modal.onResult(broken); first.header.props.onClick(); });
+  assert.ok(paint().verifyOpen);
+  thread = 'b';
+  paint();
+  await flush();
+  assert.equal(paint().verifyOpen, '');
+  assert.equal(paint().modal.result, undefined);
+  assert.equal(paint().modal.circuitBroken, false);
+  const modal = paint().modal;
+  act(() => { modal.onSendRepair('repair', 1); });
   assert.equal(pending.prompt, 'repair');
-  assert.equal(saved, undefined);
-  pending.delivered();
-  assert.equal(saved, undefined);
+  assert.equal(paint().modal.roundIdx, 0);
+  act(() => { pending.delivered(); });
+  assert.equal(paint().modal.roundIdx, 0);
   current = true;
-  modal.onSendRepair('repair', 1);
-  pending.delivered();
-  assert.deepEqual(saved, { scope: 'scope', roundIdx: 1 });
+  act(() => { modal.onSendRepair('repair', 1); pending.delivered(); });
+  assert.equal(paint().modal.roundIdx, 1);
+  thread = 'a';
+  const restored = paint().modal;
+  assert.equal(restored.threadId, 'a');
+  assert.equal(restored.roundIdx, 2);
+  assert.equal(restored.circuitBroken, true);
+  assert.equal(restored.result, broken);
+  act(() => { restored.onResult(green); });
+  assert.match(text(paint().header), /VERIFIED/);
+  assert.equal(paint().modal.roundIdx, 0);
+  assert.equal(paint().modal.circuitBroken, false);
+  thread = 'b';
+  const second = paint().modal;
+  assert.equal(second.roundIdx, 1);
+  act(() => { second.onSyncState(1, true); });
+  const locked = paint();
+  assert.match(text(locked.header), /NEEDS HUMAN/);
+  act(() => { locked.modal.onReset(); });
+  assert.equal(paint().modal.roundIdx, 0);
+  assert.equal(paint().modal.circuitBroken, false);
+  thread = 'a';
+  assert.match(text(paint().header), /VERIFIED/);
+  assert.equal(calls.length, 2);
 });
 
 test('verify maps Hub error codes instead of showing raw details or a stale success', async ctx => {
@@ -205,7 +288,12 @@ test('Commander offers a quota handoff on live errors and idle reloads, with the
     assert.deepEqual(sent, { paneId: 'primary', nodeId: 'desk', adapterId: 'codex', threadId: 't',
       workspaceId: 'w', workspaceName: 'Workspace', title: 'Title', preferredAdapterId: 'opencode' });
   }
-  assert.ok(button(show({ ...quota, suggested_adapters: ['other'] }), 'Handoff → other'));
+  for (const suggested_adapters of [['other'], ['missing'], []]) {
+    const bar = show({ ...quota, suggested_adapters });
+    assert.match(text(bar), /rate limit/);
+    assert.equal(find(bar, 'button').length, 0);
+    assert.equal(find(show({ ...quota, suggested_adapters }, { error: '429' }), 'button').length, 0);
+  }
   for (const hint of [undefined, { ...quota, is_quota_error: false }, { ...quota, suggested_adapters: [] }]) {
     assert.equal(find(show(hint, { error: '429' }), 'button').length, 0);
   }
@@ -213,7 +301,7 @@ test('Commander offers a quota handoff on live errors and idle reloads, with the
 });
 
 test('HandoffModal preselects the preferred adapter without overriding a manual choice', async ctx => {
-  const state = data("export const state={epoch:1,nodes:[{id:'desk',online:true,adapters:[{id:'codex'},{id:'other'},{id:'opencode'}]}]}, useStore=f=>f(state), getState=()=>state, beginWrite=()=>()=>{};");
+  const state = data("export const state={epoch:1,nodes:[{id:'desk',online:true,adapters:[{id:'codex'},{id:'other'},{id:'opencode',online:false}]}]}, useStore=f=>f(state), getState=()=>state, beginWrite=()=>()=>{};");
   const { default: HandoffModal } = await import(await view('HandoffModal', {
     '../state': state, '../handoffApi': await moduleUrl('handoffApi.ts', { './api': apiUrl, './splitHelpers': await moduleUrl('splitHelpers.ts') }),
   }));
@@ -224,9 +312,17 @@ test('HandoffModal preselects the preferred adapter without overriding a manual 
   const paint = mount(ctx, () => HandoffModal({ source, epoch: 1 }));
   await flush();
   const adapter = () => find(paint(), 'select')[1];
+  assert.equal(adapter().value, 'other');
+  assert.ok(!calls.some(([url]) => url.includes('/agents/opencode/workspaces')));
+  const mesh = (await import(state)).state;
+  const [host] = mesh.nodes;
+  mesh.nodes = [{ ...host, adapters: host.adapters.map(a => ({ ...a, online: true })) }];
+  paint();
+  await flush();
   assert.equal(adapter().value, 'opencode');
   assert.ok(calls.some(([url]) => url.includes('/agents/opencode/workspaces')));
-  act(() => { adapter().onChange({ currentTarget: { value: 'other' } }); });
+  const online = adapter();
+  act(() => { online.onChange({ currentTarget: { value: 'other' } }); });
   await flush();
   assert.equal(adapter().value, 'other');
   assert.ok(!calls.some(([url]) => url.endsWith('/apply')));
