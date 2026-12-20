@@ -14,6 +14,7 @@ class Hyperade < Formula
     libexec.install Dir["*"]
     python = Formula["python@3.12"].opt_bin/"python3.12"
     launcher = opt_prefix/"libexec/hyperade.py"
+    # hyperade.py uses crypto_env.relaunch_hub to switch to a verified crypto-venv (-I -B).
     (bin/"hyperade").write <<~SH
       #!/bin/sh
       exec #{Shellwords.join([python.to_s, "-I", "-S", "-B", launcher.to_s])} "$@"
@@ -23,5 +24,6 @@ class Hyperade < Formula
 
   test do
     system bin/"hyperade", "desktop", "install", "--help"
+    system bin/"hyperade", "crypto", "--help"
   end
 end

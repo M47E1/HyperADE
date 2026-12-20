@@ -34,8 +34,8 @@ import sys
 def main():
     if sys.version_info < (3, 10):
         sys.exit("HyperADE requires Python 3.10 or newer.")
-    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor,ext,mcp,desktop} [args...]")
-    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp", "desktop"))
+    parser = argparse.ArgumentParser(usage="%(prog)s {hub,node,demo,up,doctor,ext,mcp,desktop,crypto} [args...]")
+    parser.add_argument("mode", choices=("hub", "node", "demo", "up", "doctor", "ext", "mcp", "desktop", "crypto"))
     parser.add_argument("args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     sys.dont_write_bytecode = True
@@ -52,6 +52,9 @@ def main():
         from hyperade_ops_dx.desktop_entry import main as run
         # Keep the installer's atomic "current" path across upgrades.
         return run(args.args, launcher=Path(__file__).absolute())
+    elif args.mode == "crypto":
+        from hyperade_ops_dx.crypto_env import main as run
+        return run(args.args)
     elif args.mode == "doctor":
         from hyperade_ops_dx.doctor import main as run
     elif args.mode == "ext":
@@ -66,6 +69,8 @@ def main():
         if args.mode == "demo":
             extra.append("--demo")
     sys.argv = [f"{parser.prog} {args.mode}", *extra, *args.args]
+    if args.mode in ("up", "hub", "demo"):
+        return run(launcher=Path(__file__).absolute())
     return run()
 
 

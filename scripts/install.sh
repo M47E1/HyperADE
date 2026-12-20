@@ -54,6 +54,7 @@ def install(root, wrapper):
         parser.error("--from-dir requires --version")
 
     current = root / "current"
+    # Keep v1.0.0's -I -S -B wrapper; hyperade.py uses crypto_env.relaunch_hub for a verified crypto-venv (-I -B) on demand.
     script = b'#!/bin/sh\nexec python3 -I -S -B "$HOME/.local/share/hyperade/current/hyperade.py" "$@"\n'
     if wrapper.is_symlink() or (wrapper.exists() and wrapper.read_bytes() != script):
         sys.exit(f"Refusing to replace an unrelated command: {wrapper}")

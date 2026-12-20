@@ -25,7 +25,8 @@ python -B -m hyperade_hub_gateway --demo --web-dist packages/web-ui/dist --data-
 - Hub 配对：`POST /api/mesh/pair` 接收 `{"code":"123456","peer":{"tailscale_ip":"100.64.0.2","port":18090}}`，也接受扁平字段。六位码在远端生成，地址字段沿用 `tailscale_ip`。默认只向 Tailscale 地址发起配对；成功响应含 `transport`（`tailscale` 或 `lan`）。保存 `nodes.json` 和私有目录 `DATA_DIR/identity/`，否则已配对节点不再认可 Hub 身份。
 - LAN 直连配对只在受信任私网中通过 `hub.lan_pair_cidrs` 显式启用（例如 `["192.168.1.0/24"]`）。目标和 Hub 的 LAN 源地址都必须命中此名单，远端 Node 也须通过 `--allow-cidr` 允许 Hub 源地址。该名单只控制 Hub 向外配对，不改变 `hub.allowed_cidrs` 的 HTTP 入站限制；仅添加入站网段也不会开启 LAN 配对。
 - 首次配对经 HTTP 交换配对码与节点身份信息，此时尚未建立加密会话。配对后的 LAN Mesh 会话强制使用 AEAD v2（RFC 8439 ChaCha20-Poly1305）加密请求与响应消息体，两端均须启用可选的 `hyperade[crypto]`，不允许回退到 v1。
-- v1.0.0 官方独立启动器（`HyperADEShell.exe`、`install.sh`、Homebrew、`hyperade desktop`）以 `-I -S -B` 隔离启动 Python。如需 LAN AEAD v2 或 Web Push，请在普通 Python 环境中进入源码根目录，执行 `pip install '.[crypto]'`，再用该环境的标准解释器启动 Hub。LAN 对端的 Node 也须按此方式启动。
+- 自 `v1.0.1` 起，CLI、`HyperADEShell.exe`、`install.sh` 和 Homebrew 的启动器默认以 `-I -S -B` 隔离启动。需要 LAN AEAD v2 或 Web Push 时，请显式执行 `hyperade crypto enable` 并重启 Hub。真实模式下，启动器会自动验证私有 `crypto-venv`，仅在验证通过后才用该环境的解释器以 `-I -B` 启动 Hub。
+- 源码用户仍可在源码根目录执行 `pip install '.[crypto]'`，再用该 Python 环境启动 Hub。LAN 对端的 Node 也须在启用了 `hyperade[crypto]` 的环境中启动，仅在 Hub 上启用并不会配置对端。
 - 节点接口：将 `/api/nodes/{id}` 替换为 `/node/v1`，保留原始 path/query。远端适配器 health、扩展遥测和 Drop 能力来自会话认证的 `GET /node/v1/status`，不是公开的 `GET /node/v1/health`。首次收到有效快照前，远端引擎列表为空，Drop 不可用。
 - Drop 块用 session MAC 签名绑定会话、偏移、长度和内容摘要，标准 8 MiB 块不落临时盘。只有节点返回 `401` 且带 `X-HyperADE-Auth-Failed: 1` 时才重新握手并重试；适配器错误和传输失败不会触发 POST 重发。
 - 可注入本机节点：`Gateway(local_node=...)` 接收带 `node_id`、`name`、`adapters`、`request(method, target, headers, body)` 和 `close()` 的对象。返回 `(status, headers, bytes)`。Drop 块的 `body` 是可增量读取的输入；其他 POST 是 bytes。事件可提供 `events(since)`（产出线协议字典），或使用适配器的 `stream_events(since_seq=...)`。

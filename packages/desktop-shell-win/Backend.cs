@@ -54,7 +54,35 @@ internal sealed class Backend(int port, bool demo) : IDisposable
         // closing its end of the stdin pipe exits the bootstrap without starting a Hub.
         // Embeddable Python ignores PYTHONPATH. Pass absolute import roots separately
         // from Hub arguments; consume the JSON before invoking the Hub entry point.
-        const string bootstrap = "import sys;\nif sys.stdin.buffer.readline() == b'go\\n':\n import json, runpy; sys.path[:0] = json.loads(sys.argv.pop(1)); runpy.run_module('hyperade_ops_dx.launcher', run_name='__main__', alter_sys=True)";
+        const string bootstrap = """
+            import sys
+            if sys.stdin.buffer.readline() != b'go\n':
+                raise SystemExit(0)
+
+            import json, runpy
+            imports = json.loads(sys.argv.pop(1))
+            sys.path[:0] = imports
+            if "--demo" not in sys.argv[1:]:
+                import os
+                from pathlib import Path
+                from hyperade_ops_dx.crypto_env import resolve_hub_python
+
+                data_dir = Path(sys.argv[sys.argv.index("--data-dir") + 1])
+                py, flags = resolve_hub_python(data_dir)
+                if "-S" not in flags or os.path.normcase(py) != os.path.normcase(sys.executable):
+                    import subprocess
+                    # The job already owns this process. Inherit stdin for EOF, not a second "go".
+                    child_bootstrap = (
+                        "import json, runpy, sys; sys.path[:0] = json.loads(sys.argv.pop(1)); "
+                        "runpy.run_module('hyperade_ops_dx.launcher', run_name='__main__', alter_sys=True)"
+                    )
+                    proc = subprocess.run(
+                        [py, *flags, "-X", "utf8", "-c", child_bootstrap, json.dumps(imports), *sys.argv[1:]],
+                        shell=False,
+                    )
+                    raise SystemExit(proc.returncode)
+            runpy.run_module('hyperade_ops_dx.launcher', run_name='__main__', alter_sys=True)
+            """;
         foreach (string arg in new[] { "-I", "-S", "-B", "-X", "utf8", "-c", bootstrap, JsonSerializer.Serialize(imports),
             "--listen", Origin.Authority, "--parent-stdin", "--data-dir", Path.Combine(Program.DataDirectory, "hub-data") })
             start.ArgumentList.Add(arg);
